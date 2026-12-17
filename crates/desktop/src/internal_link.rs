@@ -85,13 +85,79 @@ pub(crate) fn resolve(state: &mut State) {
         match history_target(state, link) {
             PeerLookup::Pending => return,
             PeerLookup::Resolved(Some(row)) if row.archived => {
-                "このエージェントはアーカイブされています"
+                state.pending_agent_link = None;
+                open_archived(state, &row);
+                return;
             }
             _ => "エージェントを開けませんでした",
         }
     };
     state.pending_agent_link = None;
     crate::sidebar_archive::toast(state, crate::i18n::tr(state.settings.lang(), message));
+}
+
+pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry) {
+    use crate::state::{
+        AgentSession, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab, select_workspace,
+    };
+    let agent_id = row.agent_id.clone();
+    let tab = WorkspaceTab::ArchivedAgent {
+        agent_id: agent_id.clone(),
+    };
+    let slot = WorkspaceTabSlot::Other(tab.clone());
+    if let Some(owner) = state.workspace_tabs.iter().find_map(|(id, layout)| {
+        layout
+            .panes()
+            .any(|(pane, _)| pane.slots.contains(&slot))
+            .then(|| id.clone())
+    }) {
+        state.page = Page::Workspace;
+        select_workspace(state, &owner);
+        open_workspace_tab(state, tab);
+        return;
+    }
+    let workspace = state
+        .workspaces
+        .iter()
+        .find(|ws| Some(&ws.id) == row.workspace_id.as_ref())
+        .or_else(|| state.selected_workspace())
+        .or_else(|| state.workspaces.first());
+    let Some(workspace) = workspace.map(|ws| ws.id.clone()) else {
+        let message = crate::i18n::tr(
+            state.settings.lang(),
+            "このエージェントはアーカイブされています",
+        );
+        crate::sidebar_archive::toast(state, message);
+        return;
+    };
+    state.page = Page::Workspace;
+    select_workspace(state, &workspace);
+    let mut session = AgentSession {
+        id: agent_id.clone(),
+        title: row.title.clone(),
+        provider: row.provider.clone(),
+        ..Default::default()
+    };
+    session.config.cwd = row.cwd.clone();
+    state
+        .history_controls
+        .archived_tabs
+        .insert(agent_id.clone(), session);
+    let (reply, rx) = crate::bridge::ProjectReply::channel();
+    if let Some(commands) = &state.bridge_commands
+        && commands
+            .send(crate::bridge::BridgeCommand::FetchArchivedTimeline {
+                agent_id: agent_id.clone(),
+                reply,
+            })
+            .is_ok()
+    {
+        state
+            .history_controls
+            .archived_reads
+            .insert(agent_id.clone(), rx);
+    }
+    open_workspace_tab(state, tab);
 }
 
 // Share the sender-link cache so a cold launch can also resolve an archived agent.

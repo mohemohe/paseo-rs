@@ -1108,13 +1108,14 @@ fn can_push(git: &GitSummary) -> bool {
 
 fn can_merge_pr(git: &GitSummary) -> bool {
     git.pr.enabled
+        && !git.pr.read_only
         && !git.on_base
         && !git.is_dirty
         && git.ahead_of_base > 0
         && !git.pr.methods.is_empty()
         && (!git.pr.requires_sync
-            || (git.ahead.unwrap_or_default() == 0
-                && git.behind.unwrap_or_default() == 0
+            || (git.ahead == Some(0)
+                && git.behind == Some(0)
                 && (git.base_ref.is_none() || git.behind_of_base == 0)))
 }
 
@@ -1134,6 +1135,13 @@ pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
                 .filter(|m| git.pr.methods.contains(m))
                 .unwrap_or(git.pr.methods[0]),
         ))
+    } else if !git.on_base && git.pr.enabled && git.pr.url.is_some() {
+        Some(GitAction::ViewPr)
+    } else if !git.on_base
+        && git.pr.url.is_none()
+        && git_action_unavailable(git, GitAction::CreatePr).is_none()
+    {
+        Some(GitAction::CreatePr)
     } else {
         [
             GitAction::MergeLocally,
@@ -1156,11 +1164,13 @@ pub(crate) fn secondary_git_actions(
         Some(PullAndPush),
         (!git.on_base).then_some(UpdateFromBase),
         (!git.on_base && git.can_merge_locally).then_some(MergeLocally),
-        (!git.on_base).then_some(if git.pr.url.is_some() {
-            ViewPr
-        } else {
-            CreatePr
-        }),
+        (!git.on_base && (!git.pr.read_only || git.pr.url.is_some())).then_some(
+            if git.pr.url.is_some() {
+                ViewPr
+            } else {
+                CreatePr
+            },
+        ),
     ]
     .into_iter()
     .flatten()
@@ -1186,6 +1196,7 @@ pub(crate) fn secondary_git_actions(
 /// actions muted, and choosing one shows the message instead of running it.
 pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Option<&'static str> {
     match action {
+        GitAction::CreatePr if git.pr.read_only => Some("PR機能が無効です"),
         GitAction::CreatePr | GitAction::ViewPr if !git.pr.enabled => Some("PR機能が無効です"),
         GitAction::CreatePr => {
             (git.ahead_of_base == 0).then_some("PRを作成するコミットがありません")
@@ -1440,6 +1451,30 @@ pub(crate) fn finish_git_action(
         }
         return;
     }
+    if matches!(action, GitAction::CreatePr | GitAction::MergePr(_)) {
+        let lang = state.settings.lang();
+        state.merge_toast = None;
+        if let Some(message) = error {
+            state.git_actions.remove(workspace_id);
+            let fallback = if action == GitAction::CreatePr {
+                "PRの作成に失敗しました。"
+            } else {
+                "PRのマージに失敗しました。"
+            };
+            let message = if message.is_empty() {
+                tr(lang, fallback)
+            } else {
+                &message
+            };
+            crate::sidebar_archive::toast(state, message);
+            return;
+        }
+        if action == GitAction::CreatePr {
+            crate::sidebar_archive::toast(state, tr(lang, action.success_label()));
+        } else {
+            state.merge_toast = Some((workspace_id.to_owned(), None));
+        }
+    }
     if action == GitAction::Commit {
         let lang = state.settings.lang();
         if let Some(message) = error {
@@ -1488,6 +1523,15 @@ pub(crate) fn expire_git_successes(state: &mut State, now: f64, tx: &mut Tx) -> 
     }
     let mut changed = false;
     let mut next_due: Option<f64> = None;
+    if let Some((_, expires)) = &mut state.merge_toast {
+        let until = *expires.get_or_insert(now + 5.0);
+        if now >= until {
+            state.merge_toast = None;
+            changed = true;
+        } else {
+            next_due = Some(until);
+        }
+    }
     state.git_actions.retain(|_, entry| {
         if entry.status != GitActionStatus::Succeeded {
             return true;

@@ -1394,6 +1394,19 @@ fn primary_git_action_follows_upstream_policy() {
         has_remote: true,
         ..GitSummary::default()
     };
+    let mut feature = GitSummary {
+        ahead_of_base: 1,
+        can_merge_locally: true,
+        base_ref: Some("main".into()),
+        ..tracked.clone()
+    };
+    feature.pr.enabled = true;
+    assert_eq!(primary(Some(feature.clone())), Some(GitAction::CreatePr));
+    feature.pr.url = Some("https://example.org/pull/1".into());
+    assert_eq!(primary(Some(feature.clone())), Some(GitAction::ViewPr));
+    feature.behind_of_base = 1;
+    feature.can_merge_locally = false;
+    assert_eq!(primary(Some(feature)), Some(GitAction::ViewPr));
     // No checkout, or nothing to do: no primary action.
     assert_eq!(primary(None), None);
     assert_eq!(primary(Some(tracked.clone())), None);
@@ -2701,6 +2714,84 @@ fn git_menu_without_primary_gates_refresh_and_expires_mock_success() {
 }
 
 #[test]
+fn git_gitea_writes_depend_on_daemon() {
+    use crate::state::{GitSummary, PrMethod::Merge};
+    let state = git_workspace(&[]);
+    for forge in ["gitea", "forgejo"] {
+        for (version, writable) in [("0.1.0", false), ("0.21.5", true)] {
+            let mut git = GitSummary {
+                ahead: Some(0),
+                behind: Some(0),
+                ahead_of_base: 1,
+                ..Default::default()
+            };
+            let mut payload: paseo_protocol::forge::CheckoutPrStatusPayload =
+                serde_json::from_value(serde_json::json!({
+                    "cwd":"/repo", "githubFeaturesEnabled":true, "forge":forge,
+                    "status":null, "error":null, "requestId":"r"
+                }))
+                .unwrap();
+            git.pr = crate::state::GitPr::from_status(&payload, Some(version));
+            let menu = |git: &GitSummary| {
+                sidebar_actions::secondary_git_actions(&state, git).collect::<Vec<_>>()
+            };
+            assert_eq!(menu(&git).contains(&GitAction::CreatePr), writable);
+            assert_eq!(
+                git_primary_for(git.clone()) == Some(GitAction::CreatePr),
+                writable
+            );
+            payload.status.0 = Some(
+                serde_json::from_value(serde_json::json!({
+                    "url":"https://example.org/pulls/1","title":"Feature","state":"open",
+                    "headRefName":"feature","baseRefName":"main","isDraft":false,"isMerged":false,
+                    "mergeable":"MERGEABLE","forge":forge,
+                    "forgeSpecific":{"forge":"gitea","mergeable":true,"hasMerged":false}
+                }))
+                .unwrap(),
+            );
+            git.pr = crate::state::GitPr::from_status(&payload, Some(version));
+            assert!(menu(&git).contains(&GitAction::ViewPr));
+            assert_eq!(menu(&git).contains(&GitAction::MergePr(Merge)), writable);
+        }
+    }
+}
+
+#[test]
+fn git_pr_completion_toasts_and_merge_archive() {
+    let mut rt = runtime(git_workspace(&[]));
+    let id = rt.state.selected_workspace.clone();
+    for action in [
+        GitAction::CreatePr,
+        GitAction::MergePr(crate::state::PrMethod::Merge),
+    ] {
+        for error in [Some("failed".to_owned()), None] {
+            let success = error.is_none();
+            rt.update(|state, _| {
+                sidebar_actions::finish_git_action(state, &id, action, error.clone());
+            });
+            rt.frame(0.1);
+            assert!(rt.state.visible_error.is_none());
+            let key = if success && action != GitAction::CreatePr {
+                "git-merge-toast"
+            } else {
+                "sidebar-toast"
+            };
+            let tree = rt.accessibility_tree();
+            let label = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some(key))
+                .and_then(|(_, node)| node.label())
+                .unwrap();
+            assert_eq!(label, error.as_deref().unwrap_or(action.success_label()));
+        }
+    }
+    rt.click("git-merge-toast-archive");
+    assert!(!rt.state.workspaces.iter().any(|row| row.id == id));
+    assert!(rt.state.merge_toast.is_none());
+}
+
+#[test]
 fn git_pr_actions_follow_status_and_checkout_readiness() {
     use crate::state::{GitSummary, PrMethod::*};
     use sidebar_actions::{git_action_unavailable, secondary_git_actions};
@@ -2728,7 +2819,7 @@ fn git_pr_actions_follow_status_and_checkout_readiness() {
             }}
         }
     })).unwrap();
-    git.pr = crate::state::GitPr::from_status(&payload);
+    git.pr = crate::state::GitPr::from_status(&payload, None);
     let actions = menu(&git);
     assert!(actions.windows(3).any(|w| w
         == [
@@ -2746,7 +2837,14 @@ fn git_pr_actions_follow_status_and_checkout_readiness() {
     assert!(!menu(&git).contains(&GitAction::MergePr(Squash)));
     git.is_dirty = false;
     payload.status.0.as_mut().unwrap().github = None;
-    git.pr = crate::state::GitPr::from_status(&payload);
+    git.pr = crate::state::GitPr::from_status(&payload, None);
+    for (ahead, behind) in [(None, None), (None, Some(0)), (Some(0), None)] {
+        git.ahead = ahead;
+        git.behind = behind;
+        assert!(!menu(&git).contains(&GitAction::MergePr(Merge)));
+    }
+    git.ahead = Some(0);
+    git.behind = Some(0);
     assert!(menu(&git).contains(&GitAction::MergePr(Merge)));
     git.behind = Some(1);
     assert!(!menu(&git).contains(&GitAction::MergePr(Rebase)));
@@ -3450,11 +3548,13 @@ fn t3_peer_links_resolve_host_and_archive() {
     };
     rt.state.bridge_commands = Some(commands);
     rt.click(&archived);
-    assert!(
-        received
-            .try_iter()
-            .any(|cmd| matches!(cmd, BridgeCommand::RefreshHistoryAgent { .. }))
-    );
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::FetchArchivedTimeline { agent_id, .. }) if agent_id == "old"
+    ));
+    assert!(received.try_recv().is_err());
+    assert!(rt.find("archived-agent-indicator").is_some());
+    assert!(rt.find("composer-box").is_none());
 }
 
 #[test]
@@ -3763,7 +3863,7 @@ fn pending_agent_link_waits_for_directory() {
 }
 
 #[test]
-fn archived_agent_link_notifies_without_restoring() {
+fn archived_agent_link_opens_read_only_without_restoring() {
     let (mut state, commands) = live_state();
     state.server_info = Some(archive_server());
     state.directory_loaded = true;
@@ -3772,10 +3872,43 @@ fn archived_agent_link_notifies_without_restoring() {
 
     crate::internal_link::resolve(&mut state);
 
+    let BridgeCommand::FetchArchivedTimeline { agent_id, reply } = commands.try_recv().unwrap()
+    else {
+        panic!("expected archived timeline read");
+    };
+    assert_eq!(agent_id, "old");
     assert!(commands.try_recv().is_err());
+    reply.send(Ok(vec![crate::state::TimelineEntry {
+        id: "saved".into(),
+        kind: crate::state::TimelineKind::User,
+        body: "Archived prompt".into(),
+        ..Default::default()
+    }]));
+    assert!(state.poll_timeline_viewport());
     assert!(state.pending_agent_link.is_none());
     assert!(state.history_controls.reopening.is_none());
     assert!(matches!(&state.history, HistoryState::Loaded(rows) if rows[0].archived));
+    let rt = runtime(state);
+    assert!(rt.find("tab-archived-old").is_some());
+    assert!(rt.find("archived-agent-indicator").is_some());
+    assert!(rt.find("timeline-entry-saved").is_some());
+    assert!(rt.find("composer-box").is_none());
+}
+
+#[test]
+fn archived_agent_link_without_workspace_notifies_without_restoring() {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    state.workspaces.clear();
+    state.directory_loaded = true;
+    state.history = HistoryState::Loaded(vec![history_fixture("old")]);
+    state.pending_agent_link = crate::internal_link::parse_agent_link("paseo://h/host/agent/old");
+
+    crate::internal_link::resolve(&mut state);
+
+    assert!(state.pending_agent_link.is_none());
+    assert!(state.history_controls.reopening.is_none());
+    assert!(commands.try_recv().is_err());
     let message = crate::i18n::tr(
         state.settings.lang(),
         "このエージェントはアーカイブされています",

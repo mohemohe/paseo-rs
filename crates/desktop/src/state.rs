@@ -165,6 +165,7 @@ pub use paseo_protocol::checkout::CheckoutPrMergeMethod as PrMethod;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitPr {
+    pub read_only: bool,
     pub enabled: bool,
     pub url: Option<String>,
     /// Ready methods in menu order, before checkout-specific checks.
@@ -380,6 +381,9 @@ impl ThemePreference {
 /// A tab of the selected workspace other than one of its agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
+    ArchivedAgent {
+        agent_id: String,
+    },
     WorkingDiff,
     File {
         path: String,
@@ -410,6 +414,7 @@ impl WorkspaceTab {
     /// The stable element key of the tab's chip.
     pub fn key(&self) -> String {
         match self {
+            Self::ArchivedAgent { agent_id } => format!("tab-archived-{agent_id}"),
             Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
             Self::WorkingDiff => "tab-working-diff".into(),
             Self::Setup => "tab-setup".into(),
@@ -747,6 +752,8 @@ pub(crate) struct WorkspaceRecovery {
 
 #[derive(Default)]
 pub(crate) struct HistoryControls {
+    pub archived_tabs: BTreeMap<String, AgentSession>,
+    pub archived_reads: BTreeMap<String, HistoryReply<Vec<TimelineEntry>>>,
     pub recovery: WorkspaceRecovery,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
@@ -1577,6 +1584,7 @@ pub struct State {
     pub(crate) base_pending: Option<(String, String)>,
     pub(crate) base_error: Option<(String, String)>,
     /// The latest git action per workspace id.
+    pub merge_toast: Option<(String, Option<f64>)>,
     pub git_actions: BTreeMap<String, GitActionState>,
     pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
     pub(crate) selected_project: Option<String>,
@@ -2002,6 +2010,7 @@ impl Default for State {
             base_refs: Default::default(),
             base_pending: None,
             base_error: None,
+            merge_toast: None,
             git_actions: BTreeMap::new(),
             add_project_dialog: None,
             selected_project: None,
@@ -3137,7 +3146,22 @@ impl State {
     /// but keep older-history requests exclusive to the focused agent.
     pub(crate) fn poll_timeline_viewport(&mut self) -> bool {
         // This workspace poll runs after directory changes, even for background tabs.
-        self.poll_files()
+        let mut changed = false;
+        self.history_controls.archived_reads.retain(|id, rx| {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Ok(Ok(entries)) => {
+                    if let Some(agent) = self.history_controls.archived_tabs.get_mut(id) {
+                        agent.timeline = entries;
+                    }
+                }
+                _ => {}
+            }
+            changed = true;
+            false
+        });
+        changed
+            | self.poll_files()
             | self.poll_explorer_search(std::time::Instant::now())
             | self.poll_agent_viewport()
     }
@@ -5590,6 +5614,10 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
     };
     state.layout.dirty = true;
     tabs.remove(index);
+    if let WorkspaceTab::ArchivedAgent { agent_id } = tab {
+        state.history_controls.archived_reads.remove(agent_id);
+        state.history_controls.archived_tabs.remove(agent_id);
+    }
     if let WorkspaceTab::File { path } = tab
         && let Some(file) = state
             .files
