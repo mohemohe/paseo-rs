@@ -1452,7 +1452,7 @@ async fn run_actor(
             ActorInput::Frame(frame) => {
                 if !failed {
                     let control_effect =
-                        handle_frame(&frame, &shared, &control, &events, &translator);
+                        handle_frame(&frame, &shared, &control, &events, &mut translator);
                     match control_effect {
                         FrameControlEffect::InterruptAccepted(completion) => {
                             let request_id = completion.request_id.clone();
@@ -2075,7 +2075,7 @@ fn handle_frame(
     shared: &Arc<SharedSession>,
     control: &ClaudeControlClient,
     events: &UnboundedSender<AgentStreamEvent>,
-    translator: &ClaudeEventTranslator,
+    translator: &mut ClaudeEventTranslator,
 ) -> FrameControlEffect {
     let mut control_effect = FrameControlEffect::None;
     match frame {
@@ -2139,7 +2139,7 @@ fn handle_frame(
                     }
                 }
             }
-            _ => respond_to_non_tool_request(shared, control, request),
+            _ => respond_to_non_tool_request(shared, control, request, events, translator),
         },
         ClaudeInboundFrame::ControlCancelRequest { request_id } => {
             let (cancelled_host_kind, permission) = {
@@ -2173,7 +2173,7 @@ fn handle_frame(
                     && let Ok(success) = &completed.result
                 {
                     if shared.commit_ready_if_starting() {
-                        redeliver_pending_requests(success, shared, control, events);
+                        redeliver_pending_requests(success, shared, control, events, translator);
                     } else {
                         completed.result = Err(ClaudeControlError::ChannelClosed {
                             request_id: completed.request_id.clone(),
@@ -2226,6 +2226,8 @@ fn respond_to_non_tool_request(
     shared: &SharedSession,
     control: &ClaudeControlClient,
     request: &ClaudeControlRequest,
+    events: &UnboundedSender<AgentStreamEvent>,
+    translator: &mut ClaudeEventTranslator,
 ) {
     let id = &request.request_id;
     let field = |key: &str| match &request.request {
@@ -2265,10 +2267,33 @@ fn respond_to_non_tool_request(
                 .into_iter()
                 .collect(),
         ),
-        "hook_callback" => ClaudeControlResponse::error(
-            id,
-            format!("No hook callback found for ID: {}", field("callback_id")),
-        ),
+        "hook_callback" => {
+            let callback = field("callback_id");
+            if let Some((event, _)) = crate::control::OBSERVATION_HOOKS
+                .iter()
+                .find(|(_, id)| *id == callback)
+                && let ClaudeControlRequestInner::Unknown { raw, .. } = &request.request
+            {
+                if let Some(input) = raw.get("input") {
+                    if *event == "Stop" {
+                        // Older CLIs omit the roster. Only an explicit empty list clears it.
+                        if input["hook_event_name"] == "Stop"
+                            && let Some(crons) = input["session_crons"].as_array()
+                        {
+                            lock_control(&shared.control).session_crons = crons.len();
+                        }
+                    } else if let Some(update) = translator.observe_subagent_hook(input) {
+                        let _ = events.send(update);
+                    }
+                }
+                ClaudeControlResponse::success(id, Default::default())
+            } else {
+                ClaudeControlResponse::error(
+                    id,
+                    format!("No hook callback found for ID: {callback}"),
+                )
+            }
+        }
         "mcp_message" => ClaudeControlResponse::error(
             id,
             format!("SDK MCP server not found: {}", field("server_name")),
@@ -2301,6 +2326,7 @@ fn redeliver_pending_requests(
     shared: &Arc<SharedSession>,
     control: &ClaudeControlClient,
     events: &UnboundedSender<AgentStreamEvent>,
+    translator: &mut ClaudeEventTranslator,
 ) {
     for request in success
         .pending_permission_requests
@@ -2309,7 +2335,7 @@ fn redeliver_pending_requests(
         .chain(&success.pending_elicitation_requests)
     {
         let ClaudeControlRequestInner::CanUseTool(can_use_tool) = &request.request else {
-            respond_to_non_tool_request(shared, control, request);
+            respond_to_non_tool_request(shared, control, request, events, translator);
             continue;
         };
         if try_bypass_ask(shared, control, &request.request_id, can_use_tool) {
@@ -4459,7 +4485,7 @@ mod tests {
 
         let control = test_control(&shared);
         let late = can_use_tool_frame("control-late-canceled-permission", tool_id);
-        let _ = handle_frame(&late, &shared, &control, &events, &translator);
+        let _ = handle_frame(&late, &shared, &control, &events, &mut translator);
         assert!(
             event_receiver.try_recv().is_err(),
             "a permission for the already-canceled tool must not surface as actionable UI"
@@ -4467,7 +4493,7 @@ mod tests {
 
         let successor =
             can_use_tool_frame("control-successor-permission", "toolu-unrelated-successor");
-        let _ = handle_frame(&successor, &shared, &control, &events, &translator);
+        let _ = handle_frame(&successor, &shared, &control, &events, &mut translator);
         let event = event_receiver
             .try_recv()
             .expect("unrelated successor permission must remain actionable");

@@ -21,6 +21,7 @@ pub(crate) struct Tracker {
 struct Child {
     state: State,
     model: Option<String>,
+    effort: Option<String>,
     tokens: Option<String>,
     legacy: bool,
     backgrounded: bool,
@@ -90,6 +91,7 @@ impl Child {
         let subtitle = [
             self.state.title.as_deref(),
             self.model.as_deref(),
+            self.effort.as_deref(),
             self.tokens.as_deref(),
         ]
         .into_iter()
@@ -133,6 +135,32 @@ impl Tracker {
             .get(id)
             .cloned()
             .or_else(|| self.children.contains_key(id).then(|| id.into()))
+    }
+
+    pub fn observe_hook(&mut self, input: &serde_json::Value) -> Option<Event> {
+        let task = input["agent_id"].as_str()?.trim();
+        let level = input["effort"]["level"].as_str()?.trim();
+        let child = self.children.get_mut(self.aliases.get(task)?)?;
+        if level.is_empty() || child.legacy {
+            return None;
+        }
+        child.effort = Some(if level == "xhigh" {
+            "Extra High".into()
+        } else {
+            level
+                .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+                .filter_map(|part| {
+                    let mut chars = part.chars();
+                    Some(format!(
+                        "{}{}",
+                        chars.next()?.to_uppercase(),
+                        chars.as_str()
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        child.refresh_subtitle()
     }
 
     pub fn task(&mut self, task: &ClaudeTaskEvent) -> Vec<Event> {
@@ -232,6 +260,7 @@ impl Tracker {
                     Child {
                         state,
                         model: None,
+                        effort: None,
                         tokens: None,
                         legacy: false,
                         backgrounded: is_backgrounded.unwrap_or(false),
@@ -521,6 +550,7 @@ impl Tracker {
                     Child {
                         state,
                         model: None,
+                        effort: None,
                         tokens: None,
                         legacy: true,
                         backgrounded: false,

@@ -3284,6 +3284,13 @@ impl ClaudeEventTranslator {
         Some(ids)
     }
 
+    pub(crate) fn observe_subagent_hook(
+        &mut self,
+        input: &serde_json::Value,
+    ) -> Option<AgentStreamEvent> {
+        self.subagents.observe_hook(input)
+    }
+
     pub(crate) fn finish_subagents(&mut self) -> Vec<AgentStreamEvent> {
         self.subagents.retire()
     }
