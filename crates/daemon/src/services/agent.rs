@@ -7094,10 +7094,12 @@ async fn interrupt_active_turn(
         return Ok(None);
     }
     let timeout = inner.interrupt_session_timeout();
-    match tokio::time::timeout(timeout, session.interrupt(false)).await {
+    let outcome = tokio::time::timeout(timeout, session.interrupt(false)).await;
+    match outcome {
         Ok(Ok(receipt)) => Ok(Some(receipt)),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => {
+            session.expire_pending_interrupts();
             tracing::warn!(
                 agent_id,
                 timeout_ms = %timeout.as_millis(),

@@ -684,6 +684,31 @@ impl ClaudeControlClient {
         }
     }
 
+    /// Give up on interrupt requests that never received a `control_response`,
+    /// mirroring upstream, which stops waiting on `query.interrupt()` after its
+    /// timeout and writes nothing else on the wire. Each cancelled request is
+    /// reported through the same failure path as a rejected interrupt so the
+    /// translator releases any deferred result and the runtime stops counting it
+    /// as pending work.
+    pub(crate) fn expire_pending_interrupts(&self) {
+        let expired = {
+            let mut state = lock_control(&self.state);
+            let request_ids = state
+                .pending_host
+                .iter()
+                .filter(|(_, pending)| pending.kind == PendingControlKind::Interrupt)
+                .map(|(request_id, _)| request_id.clone())
+                .collect::<Vec<_>>();
+            for request_id in &request_ids {
+                let _ = state.cancel_host(request_id);
+            }
+            request_ids
+        };
+        for request_id in expired {
+            self.notify_lifecycle(ControlLifecycleEvent::InterruptFailed(request_id));
+        }
+    }
+
     pub(crate) fn enqueue_frame(
         &self,
         frame: &ClaudeOutboundFrame,
