@@ -4544,7 +4544,7 @@ fn reply_links_open_urls_and_files_in_mock_mode() {
         "ftp://example.com",
         "http://",
     ] {
-        crate::sidebar_actions::open_timeline_link(&mut state, target);
+        crate::sidebar_actions::open_timeline_link(&mut state, None, target);
     }
     assert_eq!(
         state.outgoing_actions,

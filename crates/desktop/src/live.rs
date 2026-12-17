@@ -126,45 +126,51 @@ pub(crate) fn sync_browser_host(state: &mut State) {
 fn refresh_browser_proxy(state: &mut State) {
     use crate::browser_tabs::BrowserProxyRoute;
 
-    let connect_listen = state.browser_proxy_connect_listen.clone();
-    let server_id = state.browser_proxy_server_id.clone();
-    let home = state.browser_proxy_home.clone();
-    // The browser proxy exists for remote daemons only. A daemon on this Mac, even one bound
-    // to a LAN address, must keep its existing local data store (macOS 14+ isolates it when
-    // the proxy route changes the data store identifier).
-    let remote = state.browser_proxy_local_daemon == Some(false);
-    let tunnel_supported = state
-        .server_info
-        .as_ref()
-        .is_some_and(|info| info.features.contains("networkTunnel"));
-
-    if let (Some(connect_listen), Some(server_id), Some(home)) = (connect_listen, server_id, home)
-        && remote
-        && tunnel_supported
-    {
-        match crate::browser_proxy::host::HostBrowserProxy::acquire(
-            connect_listen.as_str(),
-            &home,
-            bridge::desktop_identity(),
-            None,
+    let Some(server_id) = state.browser_proxy_server_id.clone() else {
+        return;
+    };
+    // The browser proxy exists for remote hosts only. A daemon on this Mac, even one bound to a
+    // LAN address, must keep its existing local data store (macOS 14+ isolates it when the proxy
+    // route changes the data store identifier).
+    let routing = state.host_browser_routing(&server_id);
+    let route = if routing.is_remote_supported() {
+        match (
+            state.browser_proxy_connect_listen.clone(),
+            state.browser_proxy_home.clone(),
         ) {
-            Ok(proxy) => {
-                let port = proxy.port();
-                state.browser_proxy = Some(proxy);
-                state
-                    .browser_tabs
-                    .borrow_mut()
-                    .set_proxy(Some(BrowserProxyRoute { port, server_id }));
+            (Some(connect_listen), Some(home)) => {
+                // A remote session is routed through the manager, so the tunnel target is the
+                // displayed host's server id.
+                match crate::browser_proxy::host::HostBrowserProxy::acquire(
+                    connect_listen.as_str(),
+                    &home,
+                    bridge::desktop_identity(),
+                    Some(server_id.clone()),
+                ) {
+                    Ok(proxy) => {
+                        let port = proxy.port();
+                        state.browser_proxies.insert(server_id.clone(), proxy);
+                        Some(BrowserProxyRoute {
+                            port,
+                            server_id: server_id.clone(),
+                        })
+                    }
+                    Err(_) => {
+                        state.browser_proxies.remove(&server_id);
+                        None
+                    }
+                }
             }
-            Err(_) => {
-                state.browser_proxy = None;
-                state.browser_tabs.borrow_mut().set_proxy(None);
+            _ => {
+                state.browser_proxies.remove(&server_id);
+                None
             }
         }
     } else {
-        state.browser_proxy = None;
-        state.browser_tabs.borrow_mut().set_proxy(None);
-    }
+        state.browser_proxies.remove(&server_id);
+        None
+    };
+    state.browser_tabs.borrow_mut().set_proxy(&server_id, route);
 }
 
 #[cfg(target_os = "macos")]
@@ -353,7 +359,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 server_id,
                 endpoint,
                 connect_listen,
-                local_daemon,
+                local_daemon: _,
                 home,
             } => {
                 state.connect_drafts(&server_id, &endpoint);
@@ -362,7 +368,6 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
                 state.browser_proxy_connect_listen = Some(connect_listen);
-                state.browser_proxy_local_daemon = Some(local_daemon);
                 state.browser_proxy_server_id = Some(server_id);
                 state.browser_proxy_home = Some(home);
                 refresh_browser_proxy(state);

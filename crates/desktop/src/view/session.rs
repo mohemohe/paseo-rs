@@ -1494,6 +1494,7 @@ fn assistant_message(
                 })
                 .collect();
             let workspace = workspace.map(str::to_owned);
+            let link_host = server.map(str::to_owned);
             let resolve = images.resolver(reply_id, server, cwd, state);
             let markdown = Markdown::new(entry.body.clone())
                 .images(resolve)
@@ -1502,8 +1503,8 @@ fn assistant_message(
                 .hard_breaks(true)
                 .selectable(true)
                 .copy_source(true)
-                .on_link_tx(|state: &mut State, url: &str, _: &mut Tx| {
-                    open_timeline_link(state, url);
+                .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
+                    open_timeline_link(state, link_host.as_deref(), url);
                 })
                 .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
                 .code_link(t.accent_bright, file_links::inline_code_target)

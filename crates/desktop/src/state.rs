@@ -32,6 +32,7 @@ use crate::timeline;
 
 mod browser_events;
 mod browser_host;
+mod browser_routing;
 mod connected_hosts;
 mod host_devices;
 mod host_directories;
@@ -1867,9 +1868,12 @@ pub struct State {
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
     archived_browser_urls: BTreeMap<String, String>,
     pub(crate) browser_tabs: Rc<std::cell::RefCell<crate::browser_tabs::BrowserTabs>>,
-    pub(crate) browser_proxy: Option<std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
+    /// Browser proxies by host server id; each stays alive while the state holds it.
+    pub(crate) browser_proxies:
+        BTreeMap<String, std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
+    /// Daemon features of remote hosts learned while reading their agents (browser routing).
+    pub(crate) remote_host_features: BTreeMap<String, BTreeSet<String>>,
     pub(crate) browser_proxy_connect_listen: Option<crate::bridge::ConnectListen>,
-    pub(crate) browser_proxy_local_daemon: Option<bool>,
     pub(crate) browser_proxy_server_id: Option<String>,
     pub(crate) browser_proxy_home: Option<std::path::PathBuf>,
     pub(crate) browser_webview_available: bool,
@@ -2320,9 +2324,8 @@ impl Default for State {
             browsers: BTreeMap::new(),
             archived_browser_urls: BTreeMap::new(),
             browser_tabs: Default::default(),
-            browser_proxy: None,
+            browser_proxies: BTreeMap::new(),
             browser_proxy_connect_listen: None,
-            browser_proxy_local_daemon: None,
             browser_proxy_server_id: None,
             browser_proxy_home: None,
             browser_webview_available: false,
@@ -2380,6 +2383,7 @@ impl Default for State {
             manager_server_info: None,
             active_host: None,
             host_directories: BTreeMap::new(),
+            remote_host_features: BTreeMap::new(),
             pending_host_workspace: None,
             support: Default::default(),
             host_name: TextEdit::new(""),
@@ -3974,13 +3978,22 @@ impl State {
         request_id: u64,
         result: Result<crate::bridge::RemoteAgentPage, String>,
     ) {
+        if self.remote_agent.as_ref().is_none_or(|view| {
+            view.request_id != request_id
+                || view.server_id != server_id
+                || view.agent_id != agent_id
+        }) {
+            return;
+        }
+        if let Ok(page) = &result
+            && let Some(features) = &page.host_features
+        {
+            self.remote_host_features
+                .insert(server_id.clone(), features.clone());
+        }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
         };
-        if view.request_id != request_id || view.server_id != server_id || view.agent_id != agent_id
-        {
-            return;
-        }
         view.loading = false;
         let mut pending_permissions_updated = false;
         let read_ok = match result {
@@ -4136,13 +4149,23 @@ impl State {
         event: RemoteAgentLiveEvent,
     ) {
         let mut prune_permissions = false;
+        if self
+            .remote_agent
+            .as_ref()
+            .is_none_or(|view| view.server_id != server_id || view.agent_id != agent_id)
+        {
+            return;
+        }
+        if let RemoteAgentLiveEvent::Page(page) = &event
+            && let Some(features) = &page.host_features
+        {
+            self.remote_host_features
+                .insert(server_id.to_owned(), features.clone());
+        }
         {
             let Some(view) = self.remote_agent.as_mut() else {
                 return;
             };
-            if view.server_id != server_id || view.agent_id != agent_id {
-                return;
-            }
             view.live = true;
             match event {
                 RemoteAgentLiveEvent::Page(page) => {
@@ -4703,6 +4726,7 @@ impl State {
         self.prune_workspace_browsers(false);
         let mut focus_changed = false;
         let mut promoted = false;
+        let displayed_host = displayed_host_id(self);
         for workspace in &self.workspaces {
             let layout = self.workspace_tabs.entry(workspace.id.clone()).or_default();
             let mut missing = workspace
@@ -4737,10 +4761,14 @@ impl State {
                     }
                     WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
                         if let Some(url) = self.archived_browser_urls.remove(browser_id) {
-                            self.browsers.insert(
-                                browser_id.clone(),
-                                crate::browser::BrowserState::new(&workspace.id, Some(url)),
-                            );
+                            self.browsers.insert(browser_id.clone(), {
+                                let host = if workspace.server_id.trim().is_empty() {
+                                    displayed_host.clone()
+                                } else {
+                                    workspace.server_id.clone()
+                                };
+                                crate::browser::BrowserState::new(&workspace.id, &host, Some(url))
+                            });
                         }
                         true
                     }
@@ -7169,14 +7197,31 @@ impl State {
             self.open_menu = None;
             return;
         }
-        self.insert_browser_tab(self.selected_workspace.clone(), url);
+        let host = self.browser_tab_host();
+        let _ = self.ensure_browser_proxy_for_host(&host);
+        self.insert_browser_tab_on_host(self.selected_workspace.clone(), host, url);
     }
 
-    fn new_browser_tab(&mut self, workspace: &str, url: Option<String>) -> String {
+    /// Opens a tab attached to `server_id` in the selected workspace, as a link on that host did.
+    pub(crate) fn open_browser_tab_for_host(
+        &mut self,
+        server_id: &str,
+        url: Option<String>,
+    ) -> bool {
+        if self.selected_workspace().is_none() {
+            self.open_menu = None;
+            return false;
+        }
+        let host = self.resolve_browser_host(server_id);
+        self.insert_browser_tab_on_host(self.selected_workspace.clone(), host, url);
+        true
+    }
+
+    fn new_browser_tab(&mut self, workspace: &str, server_id: &str, url: Option<String>) -> String {
         let browser_id = paseo_client::new_request_id();
         self.browsers.insert(
             browser_id.clone(),
-            crate::browser::BrowserState::new(workspace, url),
+            crate::browser::BrowserState::new(workspace, server_id, url),
         );
         browser_id
     }

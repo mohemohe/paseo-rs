@@ -275,10 +275,11 @@ pub fn open_fake_browser(
     else {
         panic!("expected a selected browser tab")
     };
+    let server_id = state.browsers[browser_id].server_id.clone();
     state
         .browser_tabs
         .borrow_mut()
-        .ensure(browser_id, Some(url.into()), sink)
+        .ensure(browser_id, &server_id, Some(url.into()), sink)
         .unwrap();
     browser_id.clone()
 }

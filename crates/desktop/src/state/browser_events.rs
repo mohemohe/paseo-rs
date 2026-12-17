@@ -136,8 +136,9 @@ impl State {
             WebviewEvent::NewWindowRequested(url) => {
                 if let Some(url) = validated_url(&url) {
                     let workspace = browser.workspace_id.clone();
+                    let server_id = browser.server_id.clone();
                     let profile = browser.profile.clone();
-                    self.insert_browser_tab_with_profile(workspace, Some(url), &profile);
+                    self.insert_browser_tab_with_profile(workspace, server_id, Some(url), &profile);
                 }
             }
         }
@@ -145,16 +146,32 @@ impl State {
     }
 
     pub(super) fn insert_browser_tab(&mut self, workspace: String, url: Option<String>) -> String {
-        self.insert_browser_tab_with_profile(workspace, url, crate::browser::DEFAULT_PROFILE)
+        let host = self.workspace_host(&workspace);
+        self.insert_browser_tab_on_host(workspace, host, url)
+    }
+
+    pub(super) fn insert_browser_tab_on_host(
+        &mut self,
+        workspace: String,
+        server_id: String,
+        url: Option<String>,
+    ) -> String {
+        self.insert_browser_tab_with_profile(
+            workspace,
+            server_id,
+            url,
+            crate::browser::DEFAULT_PROFILE,
+        )
     }
 
     fn insert_browser_tab_with_profile(
         &mut self,
         workspace: String,
+        server_id: String,
         url: Option<String>,
         profile: &str,
     ) -> String {
-        let id = self.new_browser_tab(&workspace, url);
+        let id = self.new_browser_tab(&workspace, &server_id, url);
         self.set_browser_profile(&id, profile);
         let tab = WorkspaceTab::Browser {
             browser_id: id.clone(),
@@ -197,7 +214,7 @@ mod tests {
         {
             let mut tabs = state.browser_tabs.borrow_mut();
             tabs.set_factory(Some(fake.factory()));
-            tabs.ensure(&id, None, std::sync::Arc::new(|_| {}))?;
+            tabs.ensure(&id, "", None, std::sync::Arc::new(|_| {}))?;
         }
         fake.take_calls();
         state.browsers.get_mut(&id).unwrap().address = TextEdit::new("https://example.org/");
@@ -283,7 +300,8 @@ mod tests {
         {
             let mut tabs = state.browser_tabs.borrow_mut();
             tabs.set_factory(Some(fake.factory()));
-            tabs.ensure(&id, None, std::sync::Arc::new(|_| {})).unwrap();
+            tabs.ensure(&id, "", None, std::sync::Arc::new(|_| {}))
+                .unwrap();
         }
         let ws = state.selected_workspace.clone();
         state.row_actions.undo = true;
@@ -341,6 +359,7 @@ mod tests {
         assert_eq!(state.browsers[browser_id].profile, "work");
         state.browser_tabs.borrow_mut().ensure(
             browser_id,
+            "",
             Some(url.into()),
             std::sync::Arc::new(|_| {}),
         )?;

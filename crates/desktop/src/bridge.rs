@@ -4024,6 +4024,8 @@ pub struct RemoteAgentPage {
     pub supports_rewind_conversation: Option<bool>,
     pub supports_rewind_files: Option<bool>,
     pub supports_rewind_both: Option<bool>,
+    /// The host daemon's advertised features (`server_info`), used to route its browser tabs.
+    pub host_features: Option<BTreeSet<String>>,
 }
 
 /// A live update for the displayed remote agent, using the same UI-ready types as the local
@@ -13431,6 +13433,7 @@ async fn remote_agent_page_on(
     before: Option<AgentTimelineCursor>,
     directory: &mut DirectoryState,
 ) -> Result<RemoteAgentPage, String> {
+    let host_features = Some(server_info_view(client).features);
     let mut snapshot = None;
     if before.is_none() {
         let request_id = new_request_id();
@@ -13542,6 +13545,7 @@ async fn remote_agent_page_on(
         supports_rewind_conversation,
         supports_rewind_files,
         supports_rewind_both,
+        host_features,
     })
 }
 
