@@ -1949,6 +1949,19 @@ export default function contribute(server) {
             const observation = remote.hosts.observe();
             const snapshot = await observation.ready;
             results.remoteObservationServerId = snapshot.self ? snapshot.self.serverId : null;
+            const remoteAgent = remote.agents.ref("remote-only-agent");
+            results.remoteAgentId = remoteAgent.id;
+            for (const [name, call] of [
+                ["remoteAgentSend", () => remoteAgent.send("hello")],
+                ["remoteAgentRefetch", () => remoteAgent.timeline.refetch({})],
+            ]) {
+                try {
+                    await call();
+                    results[name] = "resolved";
+                } catch (error) {
+                    results[name] = error instanceof Error ? error.message : String(error);
+                }
+            }
             await remote.dispose();
             try {
                 await remote.hosts.list();
@@ -2096,6 +2109,15 @@ async fn hosts_client_routes_requests_subscriptions_and_local_scopes() {
     assert_eq!(reply["remoteSelf"], remote_server_id, "{reply}");
     assert_eq!(
         reply["remoteObservationServerId"], remote_server_id,
+        "{reply}"
+    );
+    assert_eq!(reply["remoteAgentId"], "remote-only-agent", "{reply}");
+    assert_eq!(
+        reply["remoteAgentSend"], "agent handles of a remote host client are not supported yet",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["remoteAgentRefetch"], "agent handles of a remote host client are not supported yet",
         "{reply}"
     );
     let remote_workspaces = reply["remoteWorkspaces"].as_array().unwrap();

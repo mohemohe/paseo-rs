@@ -118,6 +118,11 @@ const hostSlowOpenResult = defineRpc({
   input: z.object({}),
   output: z.unknown(),
 });
+const hostAgentHandle = defineRpc({
+  name: "host_agent_handle",
+  input: z.object({ serverId: z.string() }),
+  output: z.unknown(),
+});
 export default function contribute(server) {
   const pluginGlobal = { handles: "plugin-owned", sentinel: true };
   globalThis.__paseoApiSharedState = pluginGlobal;
@@ -347,6 +352,44 @@ export default function contribute(server) {
     return { started: true };
   });
   server.handle(hostSlowOpenResult, () => slowOpen);
+  server.handle(hostAgentHandle, async ({ serverId }, { paseo }) => {
+    try {
+      const remote = await paseo.hosts.client(serverId);
+      const ref = remote.agents.ref("remote-agent");
+      const created = await remote.agents.create({
+        cwd: "/tmp",
+        config: { provider: "claude/claude-sonnet-4-5" },
+      });
+      const results = { refId: ref.id, createdId: created.id };
+      for (const [name, call] of [
+        ["refSend", () => ref.send("hello")],
+        ["refRefetch", () => ref.timeline.refetch({})],
+        ["refAppend", () => ref.timeline.append({})],
+        [
+          "refPermission",
+          () =>
+            ref.respondToPermission({
+              requestId: "req",
+              response: { behavior: "allow" },
+            }),
+        ],
+        ["createdSend", () => created.send("hello")],
+      ]) {
+        try {
+          await call();
+          results[name] = "resolved";
+        } catch (error) {
+          results[name] = error instanceof Error ? error.message : String(error);
+        }
+      }
+      await remote.dispose();
+      return results;
+    } catch (error) {
+      return {
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
   return () => {};
 }
 "#;
@@ -1163,5 +1206,86 @@ fn hosts_client_dispose_during_open_closes_the_opened_host() {
         .expect("host_slow_open_result invocation")
         .expect("host_slow_open_result output");
     assert_eq!(result["error"], "Paseo API is disposed", "{result}");
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn hosts_client_remote_agent_handles_reject_without_reaching_the_local_daemon() {
+    let (runtime, rx) = start_runtime();
+    let (done_tx, done_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "host_agent_handle".into(),
+            Some(json!({ "serverId": "remote-id" })),
+            move |result| {
+                let _ = done_tx.send(result);
+            },
+        )
+        .expect("host_agent_handle invocation");
+
+    let (id, method, _) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.list");
+    runtime
+        .paseo_call_result(
+            id,
+            Ok(json!({
+                "directory": {"self": {"serverId": "local-id"}, "hosts": []}
+            })),
+        )
+        .expect("answer local hosts.list");
+    let (open_id, method, _) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.open");
+    runtime
+        .paseo_call_result(open_id, Ok(json!({"hostId": "host-1"})))
+        .expect("answer hosts.client.open");
+
+    let (create_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "agents.create");
+    assert_eq!(payload["$paseoHost"], "host-1", "{payload}");
+    runtime
+        .paseo_call_result(create_id, Ok(json!({"agent": {"id": "remote-created"}})))
+        .expect("answer remote agents.create");
+
+    let (close_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.close");
+    assert_eq!(payload, json!({"hostId": "host-1"}));
+    runtime
+        .paseo_call_result(close_id, Ok(json!({})))
+        .expect("answer hosts.client.close");
+
+    let result = json_result(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host_agent_handle result"),
+    );
+    assert_eq!(result["refId"], "remote-agent", "{result}");
+    assert_eq!(result["createdId"], "remote-created", "{result}");
+    for key in [
+        "refSend",
+        "refRefetch",
+        "refAppend",
+        "refPermission",
+        "createdSend",
+    ] {
+        assert_eq!(
+            result[key], "agent handles of a remote host client are not supported yet",
+            "{key}: {result}"
+        );
+    }
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            PluginHostEvent::AgentSend { .. }
+            | PluginHostEvent::TimelineAppend { .. }
+            | PluginHostEvent::TimelineRefetch { .. }
+            | PluginHostEvent::RespondToPermission { .. } => {
+                panic!("remote agent handle operation reached the local daemon")
+            }
+            PluginHostEvent::PaseoCall { method, .. }
+            | PluginHostEvent::PaseoSubscribe { method, .. } => {
+                panic!("unexpected Paseo API call: {method}")
+            }
+            _ => {}
+        }
+    }
     runtime.shutdown().expect("shutdown runtime");
 }

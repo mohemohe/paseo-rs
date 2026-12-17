@@ -90,13 +90,29 @@
     return original;
   }
 
+  const REMOTE_AGENT_HANDLE_UNSUPPORTED =
+    "agent handles of a remote host client are not supported yet";
+
+  function unsupportedRemoteAgentHandle(agent) {
+    const id = agent && typeof agent === "object" ? agent.id : agent;
+    if (typeof id !== "string") throw new Error("Expected an agent id");
+    const fail = () =>
+      Promise.reject(new Error(REMOTE_AGENT_HANDLE_UNSUPPORTED));
+    return {
+      id,
+      timeline: { append: fail, refetch: fail },
+      send: fail,
+      respondToPermission: fail,
+    };
+  }
+
   function hostScopedNative(native, hostId) {
     const withHost = (payload) =>
       payload && typeof payload === "object" && !Array.isArray(payload)
         ? { ...payload, $paseoHost: hostId }
         : { $paseoHost: hostId };
     return {
-      agentsRef: native.agentsRef,
+      agentsRef: (agent) => unsupportedRemoteAgentHandle(agent),
       request: (method, payload) => native.request(method, withHost(payload)),
       subscribePaseo: (method, payload, emit, closed) =>
         native.subscribePaseo(method, withHost(payload), emit, closed),
