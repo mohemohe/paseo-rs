@@ -6972,7 +6972,7 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::RetryTimeline { agent_id }) => {
-                            if can_retry_timeline(&viewed, &directory, &live, &agent_id) {
+                            if can_retry_timeline(viewed, &directory, &live, &agent_id) {
                                 live.requested.remove(&agent_id);
                                 live.confirmed.remove(&agent_id);
                                 request_agent_fetch(&control_commands, &mut directory, &agent_id, &mut live, events, waker);

@@ -3083,13 +3083,15 @@ mod tests {
             }))
             .unwrap(),
         );
-        let mut entry = TimelineEntry::default();
-        entry.sender = Some(
-            serde_json::from_value(serde_json::json!({
-                "id": "agent-review", "title": "Remote name"
-            }))
-            .unwrap(),
-        );
+        let entry = TimelineEntry {
+            sender: Some(
+                serde_json::from_value(serde_json::json!({
+                    "id": "agent-review", "title": "Remote name"
+                }))
+                .unwrap(),
+            ),
+            ..TimelineEntry::default()
+        };
         // The local timeline still resolves the same-host sender to the local agent.
         let local = peer_sender(&state, &entry, None).unwrap();
         assert_eq!(local.label, "Local name から送信");
