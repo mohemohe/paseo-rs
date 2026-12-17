@@ -271,13 +271,24 @@ pub(crate) fn file_link_path(target: &str) -> Option<String> {
     file_location(target).map(|(path, _)| path)
 }
 
+fn has_scheme(target: &str) -> bool {
+    target.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
+    })
+}
+
 fn file_location(target: &str) -> Option<(String, &str)> {
     if let Some(raw) = target.strip_prefix(RAW_PATH_SCHEME) {
         let (path, suffix) = split_line_suffix(raw.trim());
         return (!path.is_empty()).then(|| (path.to_owned(), suffix));
     }
     let target = target.trim();
-    let target = if target.starts_with("file:") {
+    let explicit_file = target.starts_with("file:");
+    let target = if explicit_file {
         target.split_once('?').map_or(target, |(path, _)| path)
     } else {
         target
@@ -292,15 +303,11 @@ fn file_location(target: &str) -> Option<(String, &str)> {
         None => target.strip_prefix("file:").unwrap_or(target),
     };
     let (target, fragment) = target.split_once('#').unwrap_or((target, ""));
+    if !explicit_file && has_scheme(target) {
+        return None;
+    }
     let (path, suffix) = split_line_suffix(target);
-    let scheme = path.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.as_bytes()[0].is_ascii_alphabetic()
-            && scheme
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
-    });
-    if scheme || path.contains("://") {
+    if (explicit_file && has_scheme(path)) || path.contains("://") {
         return None;
     }
     (!path.is_empty()).then(|| {
@@ -378,6 +385,15 @@ pub(crate) fn file_link_help(workspace: Option<&str>, target: &str) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t8_numeric_scheme_target_is_not_a_file() {
+        assert_eq!(file_link_path("tel:123456789"), None);
+        assert_eq!(file_link_path(r"C:\foo").as_deref(), Some(r"C:\foo"));
+        assert_eq!(file_link_path("C:/foo:12").as_deref(), Some("C:/foo"));
+        assert_eq!(file_link_path("file:foo:12").as_deref(), Some("foo"));
+        assert_eq!(file_link_path("file:///foo:12").as_deref(), Some("/foo"));
+    }
 
     #[test]
     fn file_link_tooltips() {
