@@ -34,7 +34,9 @@ impl Home {
     fn run(&self, args: &[&str]) -> Output {
         let mut command = Command::new(binary::paseo_rs());
         if self.0.path().join("ps").exists() {
-            command.env("PATH", self.0.path());
+            command.env("PASEO_TEST_PS_COMMAND", self.0.path().join("ps"));
+        } else if self.0.path().join("native-only").exists() {
+            command.env("PASEO_TEST_PS_COMMAND", "");
         }
         let mut child = command
             .env("PASEO_HOME", self.0.path())
@@ -268,6 +270,7 @@ enum RestartScenario {
     Normal,
     ReplaceAt(u32),
     ReusedPid,
+    StablePid,
     Endpoint(bool),
 }
 
@@ -281,9 +284,15 @@ async fn mock_restart(kill: bool, scenario: RestartScenario) -> Output {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listen = listener.local_addr().unwrap().to_string();
     acquire_pid_lock(&path, Some(&listen), None).unwrap();
-    let reused = scenario == RestartScenario::ReusedPid;
+    let renew = matches!(
+        scenario,
+        RestartScenario::ReusedPid | RestartScenario::StablePid
+    );
+    if scenario == RestartScenario::StablePid {
+        fs::write(path.join("native-only"), "").unwrap();
+    }
     #[cfg(unix)]
-    if reused {
+    if scenario == RestartScenario::ReusedPid {
         use std::os::unix::fs::PermissionsExt;
         let ps = path.join("ps");
         fs::write(
@@ -316,9 +325,9 @@ if [ -f "$PASEO_HOME/replaced" ]; then echo later; else echo earlier; fi
             assert_eq!(read(ws.next().await.unwrap().unwrap())["type"], "hello");
             ws.send(frame(json!({"type":"status","payload":{"status":"server_info","serverId":"fake","hostname":"fake","version":"0.20.3"}}))).await.unwrap();
             let status = read(ws.next().await.unwrap().unwrap());
-            if scenario == RestartScenario::ReplaceAt(pid) || (reused && pid == 102) {
+            if scenario == RestartScenario::ReplaceAt(pid) || (renew && pid == 102) {
                 let original = get_pid_lock_info(&path).unwrap().unwrap();
-                if reused {
+                if scenario == RestartScenario::ReusedPid {
                     fs::write(path.join("replaced"), "").unwrap();
                 }
                 release_pid_lock(&path, None, None);
@@ -332,13 +341,16 @@ if [ -f "$PASEO_HOME/replaced" ]; then echo later; else echo earlier; fi
             let mut payload = json!({
                 "requestId":status["message"]["requestId"],"serverId":"fake","pid":pid,"nodePath":"node","listen":listen,"providers":[]
             });
-            if reused {
+            if renew {
                 let lock = get_pid_lock_info(&path).unwrap().unwrap();
                 payload["pid"] = json!(lock.pid);
                 payload["startedAt"] = json!(lock.started_at);
             }
             if pid == 102 && scenario == RestartScenario::Endpoint(true) {
-                payload["terminalCleanupUnconfirmed"] = json!([{"terminalId":"t1"}]);
+                payload["terminalCleanupUnconfirmed"] = json!([
+                    {"pid":43,"role":"shell","reason":"timeout","detail":"waiting"},
+                    {"pid":44,"role":"worker","reason":"unknown","detail":"unavailable"}
+                ]);
             }
             ws.send(frame(
                 json!({"type":"daemon.get_status.response","payload":payload}),
@@ -415,4 +427,27 @@ async fn restart_rejects_reused_supervisor_pid() {
     assert!(!output.status.success());
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["code"], "RESTART_NOT_CONFIRMED", "{error}");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn native_process_start_is_present_and_stable() {
+    // Renewing the test process's lock requires two matching, nonempty identities.
+    let output = mock_restart(false, RestartScenario::StablePid).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn restart_reports_each_unconfirmed_process() {
+    let output = mock_restart(true, RestartScenario::Endpoint(true)).await;
+    let response: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = &response["error"];
+    assert_eq!(error["code"], "TERMINAL_CLEANUP_NOT_CONFIRMED");
+    let lines = "  pid 43 (shell): timeout (waiting)\n  pid 44 (worker): unknown (unavailable)";
+    assert_eq!(error["details"], lines);
+    assert!(error["message"].as_str().unwrap().contains(lines));
 }

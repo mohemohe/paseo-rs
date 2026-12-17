@@ -72,14 +72,26 @@ pub(crate) async fn resolve<'a>(
                 return Err(format!("Import cwd does not match workspace: {id}"));
             }
             let recovered = if let Some(stamp) = workspace.archived_at.as_option() {
-                // Registration can clear the only exact match before recovery runs.
-                let allow_fallback = !workspace.metadata.contains_key(ARCHIVE_MARKER)
-                    && !inner
-                        .agents
-                        .list_by_workspace(id)
-                        .map_err(|e| e.to_string())?
-                        .iter()
-                        .any(|agent| agent.archived_at.as_option() == Some(stamp));
+                // Registration and restoration may already have cleared every exact match.
+                let retry = inner
+                    .import_retries
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .filter(|(previous, _)| previous == stamp)
+                    .map(|(_, legacy)| *legacy);
+                let allow_fallback = match retry {
+                    Some(legacy) => legacy,
+                    None => {
+                        !workspace.metadata.contains_key(ARCHIVE_MARKER)
+                            && !inner
+                                .agents
+                                .list_by_workspace(id)
+                                .map_err(|e| e.to_string())?
+                                .iter()
+                                .any(|agent| agent.archived_at.as_option() == Some(stamp))
+                    }
+                };
                 Some((stamp.clone(), allow_fallback))
             } else {
                 None
@@ -132,6 +144,17 @@ pub(crate) async fn resolve<'a>(
 }
 
 impl Target<'_> {
+    pub(crate) fn remember_recovery(&self) {
+        if let Some((_, stamp, legacy)) = &self.recovery {
+            self.publisher
+                .inner
+                .import_retries
+                .lock()
+                .unwrap()
+                .insert(self.workspace_id.clone(), (stamp.clone(), *legacy));
+        }
+    }
+
     async fn recover(
         &self,
         agents: &AgentService,
@@ -156,6 +179,12 @@ impl Target<'_> {
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Workspace not found: {workspace_id}"))?;
+        self.publisher
+            .inner
+            .import_retries
+            .lock()
+            .unwrap()
+            .remove(workspace_id);
         self.publisher.publish_upsert(workspace_id).await;
         agents.publish_active_workspace_agents(workspace_id).await
     }

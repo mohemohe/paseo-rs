@@ -838,6 +838,19 @@ async fn reload_reports_reordered_extras_and_keeps_their_bindings() {
 }
 
 #[tokio::test]
+async fn unrelated_set_preserves_pending_empty_provider_override() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    set_persisted_config_value(home.path(), "agents.providers", json!({"claude": {}})).unwrap();
+    let config = set(&mut client, json!({"appendSystemPrompt":"new"})).await;
+    assert_eq!(config["providers"]["claude"], json!({}));
+    reload(&mut client, &["agents.providers"], &[], &[]).await;
+    reload(&mut client, &[], &[], &[]).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn reload_reports_empty_provider_override_addition_and_removal() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;

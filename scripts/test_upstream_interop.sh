@@ -49,9 +49,11 @@ stop() {
     fi
     echo "Daemon teardown warnings (PID $pid):" >&2
     local status=0
-    if grep -E 'exited unexpectedly|Failed to observe' "$root/logs/daemon.log" >&2; then
+    # composer_interop::upstream_refresh_rejects_an_unknown_agent expects this RPC error.
+    if grep -E 'exited unexpectedly|Failed to observe|^\{"level":(50|60),|"msg":"WS inbound message validation failed"' "$root/logs/daemon.log" |
+        grep -Ev '^\{"level":50,.*"message":"Agent not found: [^"]+".*"msg":"Failed to refresh agent [^"]+"' >&2; then
         status=1
-    elif [[ $? == 1 ]]; then
+    elif [[ ${PIPESTATUS[0]} -le 1 && ${PIPESTATUS[1]} == 1 ]]; then
         echo "None" >&2
     else
         echo "Could not read daemon log; retained $root" >&2
@@ -104,7 +106,6 @@ providers = {name: {"enabled": False} for name in ("codex", "copilot", "opencode
 providers["claude"] = {"command": [fake], "env": {
     "HOME": root + "/home", "CLAUDE_CONFIG_DIR": root + "/claude-config",
     "PASEO_FAKE_CLAUDE_SCRIPT": "interrupt" if profile in ("interrupt", "live") else "stream",
-    "PASEO_FAKE_CLAUDE_ALLOW_BYPASS_LAUNCH_FLAG": "1",
     "PASEO_FAKE_CLAUDE_RECORD_DIR": root + "/records",
     "PASEO_FAKE_CLAUDE_MYTHOS": "1",
     "PASEO_FAKE_CLAUDE_REPLY": reply,

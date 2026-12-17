@@ -834,3 +834,46 @@ async fn http_status_accepts_password_or_local_credential() {
     assert_eq!(http_status(addr, Some(&local), 200).await, status);
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test]
+async fn http_status_allows_preflight_before_bearer_auth() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let home = protected_home();
+    let handle = start_test_daemon(&home).await;
+    let addr = handle.local_addr();
+    for (method, extra, code) in [
+        (
+            "OPTIONS",
+            "Access-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: Authorization",
+            204,
+        ),
+        ("GET", &format!("Authorization: Bearer {PASSWORD}"), 200),
+    ] {
+        let mut stream = bounded(tokio::net::TcpStream::connect(addr)).await.unwrap();
+        let request = format!(
+            "{method} /api/status HTTP/1.1\r\nHost: {addr}\r\nOrigin: paseo://app\r\n{extra}\r\n\r\n"
+        );
+        bounded(stream.write_all(request.as_bytes())).await.unwrap();
+        let mut response = String::new();
+        bounded(stream.read_to_string(&mut response)).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{headers}"
+        );
+        for expected in [
+            "Access-Control-Allow-Origin: paseo://app",
+            "Vary: Origin",
+            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers: Content-Type, Authorization",
+            "Access-Control-Allow-Credentials: true",
+        ] {
+            assert!(headers.lines().any(|line| line == expected), "{headers}");
+        }
+        if method == "OPTIONS" {
+            assert!(body.is_empty());
+        }
+    }
+    shutdown_cleanly(handle).await;
+}

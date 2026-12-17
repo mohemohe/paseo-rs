@@ -175,6 +175,8 @@ struct WorkspaceServiceInner {
     /// so a concurrent create is either fully inside the bootstrap entries or
     /// fully after them, matching upstream's bootstrap coalescing outcome.
     operation_lock: Arc<AsyncMutex<()>>,
+    // Workspace id -> (archive timestamp, allow legacy agent restoration).
+    import_retries: Mutex<HashMap<String, (String, bool)>>,
     /// Serializes the publication of a workspace another service already registered against
     /// fetch subscribe+bootstrap. It is never held across provisioning, so such a publication
     /// does not wait behind another creation's git work (upstream awaits it during
@@ -285,6 +287,7 @@ impl WorkspaceService {
                 directory: Arc::new(DirectorySync::new()),
                 paseo_home,
                 operation_lock: Arc::default(),
+                import_retries: Mutex::default(),
                 publication_lock: AsyncMutex::new(()),
                 subscribers: Mutex::new(HashMap::new()),
                 git,
