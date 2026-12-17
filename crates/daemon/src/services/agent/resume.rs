@@ -594,7 +594,7 @@ pub(super) async fn refresh_provider(
     agent_id: &str,
     session: &mut ClaudeAgentSession,
 ) -> Result<bool, String> {
-    let _ = interrupt_active_turn(session).await?;
+    let _ = interrupt_active_turn(&inner, agent_id, session).await?;
     if let Err(error) = settle_and_relaunch(inner.clone(), agent_id, session).await {
         // Launch preparation can fail before relaunch closes the retiring process.
         if provider_session_live(session) {

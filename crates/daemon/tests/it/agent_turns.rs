@@ -1,6 +1,7 @@
 use crate::fake_claude;
 use crate::paseo_tools::Fixture;
 use std::fmt::Write as _;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -4329,6 +4330,295 @@ async fn stop_interrupts_running_turn_while_withdrawing_queued_prompt() {
     );
     wait_for_agent_status(&mut client, &id, "idle").await;
     shutdown_cleanly(handle).await;
+}
+
+async fn fixture_mcp_call(f: &mut Fixture, name: &str, args: Value) -> Value {
+    let caller = f.id.clone();
+    let result = f.call_tool(&caller, name, args).await;
+    assert_eq!(result["isError"], false, "{name}: {result}");
+    result["structuredContent"].clone()
+}
+
+async fn create_recorded_target(f: &mut Fixture, script: &str, record: &std::path::Path) -> String {
+    let created = f
+        .client
+        .request(
+            json!({
+                "type":"agent.create.request",
+                "config":{"provider":"claude","cwd":f.cwd.path(),"title":"Worker"},
+                "env":{
+                    "PASEO_FAKE_CLAUDE_SCRIPT":script,
+                    "PASEO_FAKE_CLAUDE_RECORD_DIR":record,
+                }
+            }),
+            "agent.create.response",
+        )
+        .await;
+    assert!(created["error"].is_null(), "{created}");
+    created["agent"]["id"]
+        .as_str()
+        .expect("created target agent id")
+        .to_owned()
+}
+
+async fn wait_for_agent_active_turn(f: &mut Fixture, id: &str, turn_id: &str) {
+    bounded(async {
+        loop {
+            let fetched = f
+                .client
+                .request(
+                    json!({
+                        "type":"fetch_agent_request","requestId":"fetch-active-turn",
+                        "agentId":id
+                    }),
+                    "fetch_agent_response",
+                )
+                .await;
+            if fetched
+                .pointer("/agent/activeTurn/turnId")
+                .and_then(Value::as_str)
+                == Some(turn_id)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn wait_for_canceled_reports(f: &mut Fixture, count: usize) -> Vec<Value> {
+    let caller = f.id.clone();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let page = f
+                .client
+                .request(
+                    json!({
+                        "type":"fetch_agent_timeline_request","agentId":caller.as_str(),
+                        "direction":"tail","projection":"projected"
+                    }),
+                    "fetch_agent_timeline_response",
+                )
+                .await;
+            let items: Vec<_> = page["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| entry["item"].clone())
+                .filter(|item| item["name"] == "agent_errored")
+                .collect();
+            if items.len() >= count {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("cancellation report should reach the caller")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_returns_after_interrupt_timeout_and_reports_withdrawn_turn() {
+    let Some(_) =
+        require_fake_claude("stop_returns_after_interrupt_timeout_and_reports_withdrawn_turn")
+    else {
+        return;
+    };
+    let mut f = Fixture::new(None).await;
+    f.daemon
+        .set_interrupt_session_timeout_for_tests(Duration::from_millis(300));
+    let record = f.cwd.path().join("no-response-record");
+    let id = create_recorded_target(&mut f, "interrupt-no-response", &record).await;
+
+    // The first prompt holds the turn open; the steer stays queued behind it and carries
+    // the finish watch bound to the withdrawn turn.
+    let first = fixture_mcp_call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"first prompt"}),
+    )
+    .await;
+    assert!(first["messageId"].is_string(), "{first}");
+    wait_for_recorded_user_frames(&record, 1).await;
+    let second = fixture_mcp_call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"steer prompt","activeTurnBehavior":"steer"}),
+    )
+    .await;
+    assert!(second["messageId"].is_string(), "{second}");
+    wait_for_recorded_user_frames(&record, 2).await;
+    let first_uuid = recorded_user_frames(&record)[0]["uuid"]
+        .as_str()
+        .expect("first prompt uuid")
+        .to_owned();
+
+    let cancel = timeout(
+        Duration::from_secs(5),
+        f.client.request(
+            json!({
+                "type":"cancel_agent_request","requestId":"stop-no-response","agentId":id.as_str()
+            }),
+            "cancel_agent_response",
+        ),
+    )
+    .await
+    .expect("Stop must return after the interrupt timeout");
+    assert!(
+        cancel["error"].as_str().is_some_and(|error| {
+            error.contains("Timed out interrupting session during cancel")
+        }),
+        "{cancel}"
+    );
+    let frames = recorded_frames(&record);
+    assert!(
+        frames.iter().any(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str)
+                    == Some("cancel_async_message")
+                && frame
+                    .pointer("/request/message_uuid")
+                    .and_then(Value::as_str)
+                    == Some(first_uuid.as_str())
+        }),
+        "Stop must withdraw the unstarted prompt: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str) == Some("interrupt")
+        }),
+        "Stop must send the interrupt that timed out: {frames:?}"
+    );
+    let notices = wait_for_canceled_reports(&mut f, 1).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("was canceled.")),
+        "{notices:?}"
+    );
+    assert!(finish_subscriptions(f.home.path()).is_empty());
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_interrupts_before_persisting_withdrawn_turn_cancel_report() {
+    let Some(_) =
+        require_fake_claude("stop_interrupts_before_persisting_withdrawn_turn_cancel_report")
+    else {
+        return;
+    };
+    let mut f = Fixture::new(None).await;
+    let record = f.cwd.path().join("cancel-report-order-record");
+    let id = create_recorded_target(&mut f, "interrupt-late-queued-starts", &record).await;
+
+    let first = fixture_mcp_call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"first prompt"}),
+    )
+    .await;
+    assert!(first["messageId"].is_string(), "{first}");
+    wait_for_recorded_user_frames(&record, 1).await;
+    let first_uuid = recorded_user_frames(&record)[0]["uuid"]
+        .as_str()
+        .expect("first prompt uuid")
+        .to_owned();
+    wait_for_agent_active_turn(&mut f, &id, &first_uuid).await;
+
+    // The interrupting send leaves the second prompt queued unstarted in Claude.
+    fixture_mcp_call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"pending prompt","activeTurnBehavior":"interrupt"}),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 2).await;
+    let pending_uuid = recorded_user_frames(&record)[1]["uuid"]
+        .as_str()
+        .expect("pending prompt uuid")
+        .to_owned();
+
+    // A steer binds a finish watch to the unstarted prompt without joining the in-flight
+    // queue batch, so Stop reports that watch canceled instead of handing it back.
+    fixture_mcp_call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"steer prompt","activeTurnBehavior":"steer"}),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 3).await;
+
+    let (reached, mut paused) = tokio::sync::mpsc::unbounded_channel();
+    f.daemon.gate_cancel_withdrawn_turns_for_tests(reached);
+    f.client
+        .send_session(json!({
+            "type":"cancel_agent_request","requestId":"stop-cancel-report-order","agentId":id.as_str()
+        }))
+        .await;
+    let release = timeout(Duration::from_secs(5), paused.recv())
+        .await
+        .expect("Stop must reach the withdrawn-turn cancellation report")
+        .expect("gate channel stays open");
+    let frames = recorded_frames(&record);
+    let withdrawn_at = frames
+        .iter()
+        .position(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str)
+                    == Some("cancel_async_message")
+                && frame
+                    .pointer("/request/message_uuid")
+                    .and_then(Value::as_str)
+                    == Some(pending_uuid.as_str())
+        })
+        .expect("Stop must withdraw the unstarted prompt");
+    assert!(
+        frames.iter().skip(withdrawn_at + 1).any(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str) == Some("interrupt")
+        }),
+        "Stop must interrupt before persisting the withdrawn turn's cancellation report: {frames:?}"
+    );
+    release.send(()).expect("Stop still waits on the gate");
+    let cancel = timeout(Duration::from_secs(10), async {
+        loop {
+            let message = f.client.next_unbounded().await;
+            if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("stop-cancel-report-order")
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("cancel response");
+    assert!(
+        cancel.pointer("/payload/error").is_some_and(Value::is_null),
+        "{cancel}"
+    );
+    let notices = wait_for_canceled_reports(&mut f, 1).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("was canceled.")),
+        "{notices:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        wait_for_canceled_reports(&mut f, 1).await.len(),
+        1,
+        "the watch must be reported canceled exactly once"
+    );
+    assert!(finish_subscriptions(f.home.path()).is_empty());
+    f.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

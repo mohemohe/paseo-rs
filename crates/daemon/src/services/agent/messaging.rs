@@ -896,6 +896,14 @@ pub(super) async fn cancel_withdrawn_turns(
     if taken.is_empty() {
         return;
     }
+    let hook = inner
+        .before_cancel_withdrawn_turns
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook().await;
+    }
     for (turn, watches) in taken {
         let settlement = Settlement {
             ids: HashSet::from([turn.clone()]),
