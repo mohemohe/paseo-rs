@@ -11233,8 +11233,9 @@ fn permission_preview(
 
 fn append_edit_lines(lines: &mut Vec<String>, old: Option<&str>, new: Option<&str>) {
     for (prefix, value) in [('-', old), ('+', new)] {
-        if let Some(value) = value {
-            lines.extend(value.lines().map(|line| format!("{prefix}{line}")));
+        if let Some(value) = value.filter(|text| !text.is_empty()) {
+            let normalized = value.replace("\r\n", "\n");
+            lines.extend(normalized.split('\n').map(|line| format!("{prefix}{line}")));
         }
     }
 }
@@ -11922,6 +11923,30 @@ mod permission_projection_tests {
                 json!({}),
                 ToolKind::Edit,
                 "-one\n+two",
+            ),
+            (
+                "Edit",
+                json!({"type":"edit","filePath":"file","oldString":"abc","newString":"abc\n"}),
+                json!({}),
+                ToolKind::Edit,
+                "-abc\n+abc\n+",
+            ),
+            (
+                "Edit",
+                json!({"type":"edit","filePath":"file","oldString":"abc\n","newString":"abc"}),
+                json!({}),
+                ToolKind::Edit,
+                "-abc\n-\n+abc",
+            ),
+            (
+                "MultiEdit",
+                json!({"type":"edit","filePath":"file"}),
+                json!({"edits":[
+                    {"old_string":"","new_string":"a\r\nb\r\n"},
+                    {"old_string":"c\rd\r\n","new_string":""}
+                ]}),
+                ToolKind::Edit,
+                "+a\n+b\n+\n-c\rd\n-",
             ),
             (
                 "Edit",
