@@ -809,3 +809,75 @@ async fn stamped_restore_publishes_agent_once_after_workspace() {
     assert_eq!(updates, ["workspace_update", "agent_update"]);
     f.daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn activation_retry_keeps_exact_archive_matching() {
+    let mut f = Fixture::new().await;
+    let dir = claude_project_dir(&f.home.path().join("claude"), &f.cwd);
+    let separate = "bb7fe0ac-e4f1-4134-b346-a55767090013";
+    let contents = fs::read_to_string(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    fs::write(
+        dir.join(format!("{separate}.jsonl")),
+        contents.replace(SESSION, separate),
+    )
+    .unwrap();
+    let other = f
+        .client
+        .request(
+            json!({"type":"import_agent_request","providerId":"claude",
+                "providerHandleId":separate,"cwd":f.cwd}),
+            "status",
+        )
+        .await;
+    let independent = f
+        .client
+        .request(
+            json!({"type":"archive_agent_request","agentId":other["agentId"]}),
+            "agent_archived",
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let first = archive_import(&mut f).await;
+    assert_eq!(first["agent"]["workspaceId"], other["agent"]["workspaceId"]);
+    drop(f.client);
+    f.daemon.shutdown().await.unwrap();
+
+    // Simulate upstream's shared timestamp without the Rust metadata marker.
+    let path = paseo_core::registry::RegistryPaths::new(f.home.path()).workspaces_file;
+    let mut rows: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let workspace = &mut rows[0];
+    assert_ne!(workspace["archivedAt"], independent["archivedAt"]);
+    workspace["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("paseo.workspaceArchiveStamp")
+        .unwrap();
+    fs::write(&path, rows.to_string()).unwrap();
+    f.daemon = start(f.home.path()).await;
+    f.client = Client::connect(&f.daemon, None).await;
+
+    let original = fs::read(&path).unwrap();
+    let mut changed = original.clone();
+    changed.push(b' ');
+    fs::write(&path, changed).unwrap();
+    let failed = f.import().await;
+    assert!(
+        failed.to_string().contains("refusing to replace registry"),
+        "{failed}"
+    );
+    fs::write(path, original).unwrap();
+    let retry = f.import().await;
+    assert_eq!(retry["agentId"], first["agentId"], "{retry}");
+    let history = f
+        .client
+        .request(
+            json!({"type":"fetch_agent_history_request","filter":{"archivedOnly":true}}),
+            "fetch_agent_history_response",
+        )
+        .await;
+    assert_eq!(
+        history["entries"][0]["agent"]["id"], other["agentId"],
+        "{history}"
+    );
+    f.daemon.shutdown().await.unwrap();
+}
