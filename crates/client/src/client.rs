@@ -7,6 +7,8 @@ use std::time::Duration;
 
 mod file_bytes;
 pub use file_bytes::FileBytes;
+mod shared;
+pub use shared::SharedDaemonConnection;
 mod transport;
 use crate::transport::DaemonWebSocket;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -916,6 +918,7 @@ pub struct DaemonClient {
     request_timeout: Duration,
     unrecognized_frames: u64,
     route: Option<Box<Route>>,
+    shared: Option<shared::SharedHandle>,
 }
 
 /// An accepted `agent.timeline.set_subscription.request` or
@@ -1132,6 +1135,7 @@ impl DaemonClient {
                                 plugin_sequence: 0,
                                 unrecognized_frames: 0,
                                 route: None,
+                                shared: None,
                             });
                         }
                         WSOutboundMessage::HelloRejected {
@@ -2317,6 +2321,9 @@ impl DaemonClient {
     /// Whether the transport failed or the daemon closed the connection: every later request
     /// on this client fails, and only a new connection can reach the daemon again.
     pub fn is_closed(&self) -> bool {
+        if let Some(shared) = &self.shared {
+            return shared.is_closed();
+        }
         self.writer.is_none()
     }
 
@@ -2417,6 +2424,9 @@ impl DaemonClient {
 
     async fn fail_frames(&mut self, reason: &'static str) -> ClientError {
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        if self.shared.is_some() {
+            return ClientError::protocol(reason);
+        }
         self.reader.take();
         if let Some(mut writer) = self.writer.take() {
             let close = CloseFrame {
@@ -2429,6 +2439,9 @@ impl DaemonClient {
     }
 
     async fn write_logical(&mut self, message: LogicalMessage) -> Result<(), ClientError> {
+        if let Some(shared) = &mut self.shared {
+            return shared.write_logical(message).await;
+        }
         if let Some(route) = &self.route {
             let Ok(messages) = route.wrap(message) else {
                 return Err(self.fail_frames("Transport send failed").await);
@@ -2462,6 +2475,9 @@ impl DaemonClient {
     }
 
     async fn read_logical(&mut self) -> Result<Message, ClientError> {
+        if let Some(shared) = &mut self.shared {
+            return shared.read_logical().await;
+        }
         loop {
             let reader = self
                 .reader
@@ -3097,12 +3113,19 @@ impl DaemonClient {
     }
 
     pub async fn close(mut self) {
+        if self.shared.is_some() {
+            return;
+        }
         if let Some(writer) = self.writer.take() {
             transport::close(writer, self.route.take()).await;
         }
     }
 
     fn disconnect(&mut self) {
+        if let Some(shared) = &mut self.shared {
+            shared.disconnect();
+            return;
+        }
         self.reader.take();
         if let Some(writer) = self.writer.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()

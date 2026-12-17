@@ -2257,7 +2257,11 @@ impl TimelineLink {
             {
                 return Some((base.to_owned(), relative));
             }
-            let absolute = resolved.to_string_lossy().replace('\\', "/");
+            let resolved_text = resolved.to_string_lossy();
+            // UNC paths keep their `\\server\share` root, in the same canonical shape file tabs
+            // read them with.
+            let absolute = crate::state::file_tab::collapsed_unc(&resolved_text)
+                .unwrap_or_else(|| resolved_text.replace('\\', "/"));
             return filesystem_root(&absolute).map(|root| (root, absolute));
         }
         let root = self
@@ -3557,6 +3561,40 @@ mod timeline_link_tests {
         poll(&mut state);
         assert!(!state.explorer_open);
         assert!(state.file_tab("docs/api.v2").is_none());
+    }
+
+    #[test]
+    fn unc_cwd_relative_links_probe_from_the_share_root() {
+        let (mut state, commands, _events) = live_link_state();
+        state.row_actions.local = false;
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "manager".into(),
+            ..Default::default()
+        });
+        open_timeline_link_at(
+            &mut state,
+            Some("peer"),
+            "../shared/dir",
+            Some(std::path::Path::new(r"\\server\share\repo")),
+        );
+        let (server_id, workspace, cwd, path, _generation) = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::RemoteExplorerList {
+                    server_id,
+                    workspace,
+                    cwd,
+                    path,
+                    generation,
+                } => Some((server_id, workspace, cwd, path, generation)),
+                _ => None,
+            })
+            .expect("remote list directory probe");
+        assert_eq!(server_id, "peer");
+        assert_eq!(workspace, state.selected_workspace);
+        assert_eq!(cwd, r"\\server\share");
+        assert_eq!(path, r"\\server\share\shared\dir");
+        assert!(state.pending_timeline_link.is_some());
     }
 
     #[test]
