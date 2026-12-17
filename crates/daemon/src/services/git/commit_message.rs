@@ -188,7 +188,7 @@ fn cli_args(
         ]
         .map(String::from),
     );
-    Ok(merge_command_settings(&args, cwd, &options.settings))
+    merge_command_settings(&args, cwd, &options.settings).map_err(|error| Error(error.to_string()))
 }
 
 const PR_CONTRACT: &str = "Write a pull request title and body for the changes below.";
@@ -820,10 +820,24 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let counter = dir.path().join("calls");
+        let models_log = dir.path().join("models.log");
+        let claude_config = dir.path().join("claude-config");
+        std::fs::create_dir(&claude_config).unwrap();
         let script = dir.path().join("fake-claude.sh");
         std::fs::write(
             &script,
             r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' '2.1.999 (Claude Code)'
+  exit 0
+fi
+model=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--model" ]; then model="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' "$model" >> "$FAKE_MODELS"
 n=0
 if [ -f "$FAKE_COUNTER" ]; then n=$(cat "$FAKE_COUNTER"); fi
 n=$((n + 1))
@@ -842,7 +856,11 @@ fi
                 "providers": {
                     "claude": {
                         "command": [script.to_string_lossy()],
-                        "env": {"FAKE_COUNTER": counter.to_string_lossy()}
+                        "env": {
+                            "FAKE_COUNTER": counter.to_string_lossy(),
+                            "FAKE_MODELS": models_log.to_string_lossy(),
+                            "CLAUDE_CONFIG_DIR": claude_config.to_string_lossy()
+                        }
                     }
                 },
                 "metadataGeneration": {
@@ -869,6 +887,13 @@ fi
             Some(("Second title".into(), "Second body".into()))
         );
         assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
+        assert_eq!(
+            std::fs::read_to_string(&models_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["claude-opus-5-5", "claude-sonnet-5-5"]
+        );
     }
 
     #[test]
@@ -882,7 +907,8 @@ fi
             &script,
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
-  exit 1
+  printf '%s\n' '2.1.999 (Claude Code)'
+  exit 0
 fi
 model=""
 prev=""

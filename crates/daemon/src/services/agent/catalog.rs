@@ -367,6 +367,9 @@ pub(super) async fn generation_models(
 pub(crate) fn standalone_generation_models(
     provider: &ProviderOverride,
 ) -> Vec<ClaudeModelDefinition> {
+    if provider.enabled == Some(false) {
+        return Vec::new();
+    }
     let args = provider
         .command
         .as_deref()
@@ -960,6 +963,36 @@ mod tests {
         let second = ids(&standalone_generation_models(&provider));
         assert_eq!(second, first);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "probe\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_generation_models_skip_probe_when_claude_is_disabled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("fake-claude-disabled");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\n\
+             printf 'called\\n' >> \"$FAKE_VERSION_LOG\"\n\
+             echo '2.1.999 (Claude Code)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = temp.path().join("probes.log");
+        let provider = ProviderOverride {
+            enabled: Some(false),
+            command: Some(vec![executable.to_string_lossy().into_owned()]),
+            env: Some(std::collections::BTreeMap::from([(
+                "FAKE_VERSION_LOG".to_string(),
+                log.to_string_lossy().into_owned(),
+            )])),
+            ..ProviderOverride::default()
+        };
+
+        assert!(standalone_generation_models(&provider).is_empty());
+        assert!(!log.exists(), "disabled Claude CLI must not be launched");
     }
 
     #[test]

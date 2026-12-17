@@ -252,7 +252,7 @@ impl ClaudeSessionOptions {
             .collect()
     }
 
-    fn read_cli_settings(&self, value: &str) -> Result<JsonMap, ClaudeError> {
+    fn read_cli_settings(&self, value: &str) -> Result<ParsedSettings, ClaudeError> {
         read_settings_object(value, &self.cwd)
     }
 
@@ -261,10 +261,9 @@ impl ClaudeSessionOptions {
         args: &mut Vec<String>,
         command_settings: CommandSettings,
     ) -> Result<(), ClaudeError> {
-        let unreadable_command_settings = matches!(command_settings, CommandSettings::Unreadable);
-        let mut settings = match command_settings {
-            CommandSettings::Merged(map) => map,
-            CommandSettings::Absent | CommandSettings::Unreadable => JsonMap::new(),
+        let (mut settings, mut from_file) = match command_settings {
+            CommandSettings::Merged { map, from_file } => (map, from_file),
+            CommandSettings::Absent | CommandSettings::Unreadable => (JsonMap::new(), false),
         };
         let mut explicit_settings = false;
         if let Some(extra) = self
@@ -276,7 +275,9 @@ impl ClaudeSessionOptions {
                 Self::validate_extra_arg(key)?;
                 if key == "settings" {
                     if let Some(raw) = value.as_str() {
-                        settings.extend(self.read_cli_settings(raw)?);
+                        let parsed = self.read_cli_settings(raw)?;
+                        settings.extend(parsed.map);
+                        from_file |= parsed.from_file;
                         explicit_settings = true;
                     }
                 } else if let Some(value) = value.as_str() {
@@ -315,11 +316,36 @@ impl ClaudeSessionOptions {
                 .entry("failIfUnavailable")
                 .or_insert(Value::Bool(true));
         }
-        if (explicit_settings || !settings.is_empty()) && !unreadable_command_settings {
-            push_extra_arg(args, "--settings", &Value::Object(settings).to_string());
+        if explicit_settings || !settings.is_empty() {
+            emit_settings(args, settings, from_file)?;
         }
         Ok(())
     }
+}
+
+/// Emit the merged settings. File-derived settings may hold credentials that
+/// were only referenced by path, so they are written to an owner-only file
+/// instead of being exposed in argv. Everything else stays inline JSON.
+fn emit_settings(
+    args: &mut Vec<String>,
+    settings: JsonMap,
+    from_file: bool,
+) -> Result<(), ClaudeError> {
+    let json = Value::Object(settings).to_string();
+    if from_file {
+        let path = write_settings_file(&json)?;
+        push_extra_arg(args, "--settings", &path.to_string_lossy());
+    } else {
+        push_extra_arg(args, "--settings", &json);
+    }
+    Ok(())
+}
+
+/// One `--settings` value as read from argv or provider options.
+struct ParsedSettings {
+    map: JsonMap,
+    /// The value referenced a settings file rather than inline JSON.
+    from_file: bool,
 }
 
 /// How the `--settings` values already present in configured command
@@ -328,33 +354,113 @@ enum CommandSettings {
     /// The command arguments carry no `--settings`.
     Absent,
     /// Every existing `--settings` value parsed and merged in order.
-    Merged(JsonMap),
+    Merged { map: JsonMap, from_file: bool },
     /// One existing `--settings` value could not be read; keep it untouched.
     Unreadable,
 }
 
 /// Claude CLI accepts either a JSON object or a path to a JSON settings file
 /// (expanded relative to the process cwd, `~/` relative to home).
-fn read_settings_object(value: &str, cwd: &Path) -> Result<JsonMap, ClaudeError> {
+fn read_settings_object(value: &str, cwd: &Path) -> Result<ParsedSettings, ClaudeError> {
     let value = value.trim();
-    let file;
-    let contents = if value.starts_with('{') {
-        value
+    let (contents, from_file) = if value.starts_with('{') {
+        (value.to_owned(), false)
     } else {
         let path = value
             .strip_prefix("~/")
             .and_then(|relative| std::env::home_dir().map(|home| home.join(relative)))
             .unwrap_or_else(|| cwd.join(value));
-        file = std::fs::read_to_string(&path).map_err(|err| ClaudeError::InvalidState {
+        let contents = std::fs::read_to_string(&path).map_err(|err| ClaudeError::InvalidState {
             expected: "readable Claude settings file",
             actual: format!("{}: {err}", path.display()),
         })?;
-        &file
+        (contents, true)
     };
-    serde_json::from_str(contents).map_err(|err| ClaudeError::InvalidState {
+    let map = serde_json::from_str(&contents).map_err(|err| ClaudeError::InvalidState {
         expected: "JSON object in Claude settings",
         actual: err.to_string(),
-    })
+    })?;
+    Ok(ParsedSettings { map, from_file })
+}
+
+/// Write merged settings to an owner-only file under a dedicated temp
+/// directory and return its path. Names derive from the content hash so
+/// repeated launches with the same settings reuse one file.
+fn write_settings_file(contents: &str) -> Result<PathBuf, ClaudeError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = std::env::temp_dir().join("paseo-claude-settings");
+    create_settings_dir(&dir).map_err(|err| ClaudeError::InvalidState {
+        expected: "writable Claude settings directory",
+        actual: format!("{}: {err}", dir.display()),
+    })?;
+    let name = settings_hash(contents);
+    let path = dir.join(&name);
+    let temp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut file = create_private_file(&temp)?;
+        file.write_all(contents.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&temp, &path)
+    };
+    if let Err(err) = write() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(ClaudeError::InvalidState {
+            expected: "writable Claude settings file",
+            actual: format!("{}: {err}", path.display()),
+        });
+    }
+    Ok(path)
+}
+
+fn settings_hash(contents: &str) -> String {
+    // Two FNV-1a 64-bit passes give a stable 128-bit content name without
+    // adding a dependency.
+    let mut first: u64 = 0xcbf29ce484222325;
+    let mut second: u64 = 0x84222325cbf29ce4;
+    for byte in contents.bytes() {
+        first ^= u64::from(byte);
+        first = first.wrapping_mul(0x100000001b3);
+        second = second.wrapping_mul(0x100000001b3);
+        second ^= u64::from(byte);
+    }
+    format!("{first:016x}{second:016x}.json")
+}
+
+fn create_settings_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let file = options.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
 }
 
 /// Remove every `--settings <value>` / `--settings=<value>` from configured
@@ -362,6 +468,7 @@ fn read_settings_object(value: &str, cwd: &Path) -> Result<JsonMap, ClaudeError>
 /// `args` when any value cannot be read as a JSON object or settings file.
 fn take_command_settings(args: &mut Vec<String>, cwd: &Path) -> CommandSettings {
     let mut merged = JsonMap::new();
+    let mut from_file = false;
     let mut indices = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -373,7 +480,8 @@ fn take_command_settings(args: &mut Vec<String>, cwd: &Path) -> CommandSettings 
             let Ok(parsed) = read_settings_object(value, cwd) else {
                 return CommandSettings::Unreadable;
             };
-            merged.extend(parsed);
+            merged.extend(parsed.map);
+            from_file |= parsed.from_file;
             indices.extend([index, index + 1]);
             index += 2;
             continue;
@@ -382,7 +490,8 @@ fn take_command_settings(args: &mut Vec<String>, cwd: &Path) -> CommandSettings 
             let Ok(parsed) = read_settings_object(value, cwd) else {
                 return CommandSettings::Unreadable;
             };
-            merged.extend(parsed);
+            merged.extend(parsed.map);
+            from_file |= parsed.from_file;
             indices.push(index);
         }
         index += 1;
@@ -393,42 +502,43 @@ fn take_command_settings(args: &mut Vec<String>, cwd: &Path) -> CommandSettings 
     for index in indices.into_iter().rev() {
         args.remove(index);
     }
-    CommandSettings::Merged(merged)
+    CommandSettings::Merged {
+        map: merged,
+        from_file,
+    }
 }
 
 /// Merge `generated` settings over an existing `--settings` in `command_args`
-/// (later keys win) and emit `--settings` once. When the existing value cannot
-/// be read, keep the user's arguments untouched and omit the generated
-/// settings so their configuration is not lost.
+/// (later keys win) and emit `--settings` once. File-derived existing settings
+/// are written to an owner-only file instead of being exposed in argv. When an
+/// existing value cannot be read, keep the user's arguments untouched and
+/// append the generated settings after them so CLI precedence keeps the
+/// required values.
 pub fn merge_command_settings(
     command_args: &[String],
     cwd: &Path,
     generated: &ClaudeFlagSettings,
-) -> Vec<String> {
+) -> Result<Vec<String>, ClaudeError> {
     let generated = generated.to_json_map();
     if generated.is_empty() {
-        return command_args.to_vec();
+        return Ok(command_args.to_vec());
     }
     let mut args = command_args.to_vec();
     match take_command_settings(&mut args, cwd) {
-        CommandSettings::Absent => {
+        CommandSettings::Absent => emit_settings(&mut args, generated, false)?,
+        CommandSettings::Merged { mut map, from_file } => {
+            map.extend(generated);
+            emit_settings(&mut args, map, from_file)?;
+        }
+        CommandSettings::Unreadable => {
             push_extra_arg(
                 &mut args,
                 "--settings",
                 &Value::Object(generated).to_string(),
             );
         }
-        CommandSettings::Merged(mut existing) => {
-            existing.extend(generated);
-            push_extra_arg(
-                &mut args,
-                "--settings",
-                &Value::Object(existing).to_string(),
-            );
-        }
-        CommandSettings::Unreadable => return command_args.to_vec(),
     }
-    args
+    Ok(args)
 }
 
 // SDK sandbox settings merge recursively. Deny lists accumulate, while
@@ -828,13 +938,70 @@ mod tests {
         assert_eq!(merged, serde_json::json!({"a":1,"fastMode":false}));
 
         options.command_args = vec!["--settings".into(), "missing-settings.json".into()];
+        options.internal = true;
+        let args = spec(&options);
+        assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 2);
+        let user = args
+            .windows(2)
+            .position(|pair| pair == ["--settings", "missing-settings.json"])
+            .expect("user settings kept");
+        assert_eq!(args[args.len() - 2], "--settings");
+        assert!(args.len() - 2 > user);
+        let generated: Value = serde_json::from_str(args.last().unwrap()).unwrap();
+        assert_eq!(
+            generated,
+            serde_json::json!({"fastMode":false,"disableAllHooks":true})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_form_command_settings_are_written_to_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let user_settings = temp.path().join("user-settings.json");
+        std::fs::write(
+            &user_settings,
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"secret"},"a":1}"#,
+        )
+        .unwrap();
+        let options = ClaudeSessionOptions {
+            cwd: temp.path().to_path_buf(),
+            command_args: vec![
+                "--settings".into(),
+                user_settings.to_string_lossy().into_owned(),
+            ],
+            settings: ClaudeFlagSettings {
+                effort_level: None,
+                fast_mode: Some(false),
+                ultracode: None,
+            },
+            ..Default::default()
+        };
         let args = spec(&options);
         assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--settings", "missing-settings.json"])
+        assert_eq!(args[args.len() - 2], "--settings");
+        assert!(!args.iter().any(|arg| arg.contains("secret")));
+        let path = PathBuf::from(args.last().unwrap());
+        assert!(path.is_file(), "{}", path.display());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let merged: Value = serde_json::from_str(&contents).unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "env":{"ANTHROPIC_AUTH_TOKEN":"secret"},"a":1,"fastMode":false
+            })
         );
-        assert!(!args.iter().any(|arg| arg.contains("fastMode")));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir = path.parent().unwrap();
+        assert_eq!(dir.file_name().unwrap(), "paseo-claude-settings");
+        let dir_mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        // The same merged content reuses the same file.
+        assert_eq!(spec(&options).last().unwrap(), args.last().unwrap());
     }
 
     #[test]
@@ -876,8 +1043,13 @@ mod tests {
         std::fs::write(&file, "[]").unwrap();
         assert!(launcher.build_spec(&options).is_err());
         std::fs::write(file, r#"{"sandbox":{"failIfUnavailable":false}}"#).unwrap();
+        let args = spec(&options);
+        assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
+        assert_eq!(args[args.len() - 2], "--settings");
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(args.last().unwrap()).unwrap()).unwrap();
         assert_eq!(
-            settings(&options),
+            merged,
             serde_json::json!({"sandbox":{"enabled":true,"failIfUnavailable":false}})
         );
     }
