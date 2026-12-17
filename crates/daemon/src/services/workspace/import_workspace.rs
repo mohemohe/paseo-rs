@@ -1,8 +1,9 @@
 //! Placement and rollback for an imported provider session.
 use super::{
-    SessionContext, WorkspaceInheritance, WorkspaceServiceInner, WorkspaceUpdatePublisher,
-    generate_workspace_id, iso8601_utc_now, project_add::find_workspace_for_directory,
-    provision_directory_workspace, resolve_directory_path,
+    AgentService, SessionContext, WorkspaceInheritance, WorkspaceServiceInner,
+    WorkspaceUpdatePublisher, generate_workspace_id, iso8601_utc_now,
+    project_add::find_workspace_for_directory, provision_directory_workspace,
+    resolve_directory_path,
 };
 use paseo_core::{paths::normalize_path_for_identity, registry::ProjectRecord};
 use std::{io, path::Path};
@@ -14,6 +15,7 @@ use tokio::{
 pub(crate) struct Target<'a> {
     pub(crate) workspace_id: String,
     pub(crate) cwd: String,
+    pub(crate) recovered: bool,
     publisher: &'a WorkspaceUpdatePublisher,
     _creation: watch::Sender<()>,
     // Keep tentative allocations out of fetch+subscribe until registration or rollback.
@@ -28,6 +30,7 @@ struct Allocation {
 
 pub(crate) async fn resolve<'a>(
     publisher: &'a WorkspaceUpdatePublisher,
+    agents: &AgentService,
     cwd: &str,
     workspace_id: Option<&str>,
     new_workspace: bool,
@@ -67,16 +70,7 @@ pub(crate) async fn resolve<'a>(
             if normalize_path_for_identity(&workspace.cwd) != normalize_path_for_identity(&cwd) {
                 return Err(format!("Import cwd does not match workspace: {id}"));
             }
-            let recovered = workspace.archived_at.as_option().is_some();
-            if recovered {
-                inner
-                    .workspaces
-                    .update_with(id, |w| {
-                        w.archived_at = None.into();
-                        w.updated_at = iso8601_utc_now();
-                    })
-                    .map_err(|e| e.to_string())?;
-            }
+            let recovered = workspace.archived_at.as_option().cloned();
             return Ok((workspace.workspace_id, cwd, creation, None, recovered));
         }
         if !Path::new(&cwd).is_dir() {
@@ -107,14 +101,34 @@ pub(crate) async fn resolve<'a>(
                 .find(|p| p.project_id == workspace.project_id),
             project_id: workspace.project_id,
         };
-        Ok((id, cwd, creation, Some(allocation), false))
+        Ok((id, cwd, creation, Some(allocation), None))
     })
     .await
     .map_err(|e| e.to_string())??;
-    if recovered {
+    if let Some(stamp) = &recovered {
+        // Keep the archive stamp available for retries until all agents are restored.
+        agents
+            .restore_workspace_agents(&workspace_id, stamp, true)
+            .await?;
+        let registry = publisher.inner.workspaces.clone();
+        let id = workspace_id.clone();
+        spawn_blocking(move || {
+            registry.update_with(&id, |w| {
+                w.archived_at = None.into();
+                w.updated_at = iso8601_utc_now();
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Workspace not found: {workspace_id}"))?;
         publisher.publish_upsert(&workspace_id).await;
+        agents
+            .publish_active_workspace_agents(&workspace_id)
+            .await?;
     }
     Ok(Target {
+        recovered: recovered.is_some(),
         workspace_id,
         cwd,
         publisher,
