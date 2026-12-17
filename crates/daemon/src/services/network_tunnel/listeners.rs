@@ -17,15 +17,48 @@ use tokio::{
 pub(crate) type Accepted = (Incoming, watch::Receiver<()>);
 
 fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
     if ip.is_unspecified() || ip.is_loopback() {
         return true;
     }
-    // Binding an ephemeral socket succeeds only for addresses assigned to this
-    // host, which is the interface list without an extra dependency.
-    std::net::TcpListener::bind(SocketAddr::new(ip, 0)).is_ok()
+    // A UDP connect to a local address routes via loopback and picks that
+    // address as the source; a non-local address does not. UDP connect does
+    // not send packets, and unlike bind it is not fooled by ip_nonlocal_bind.
+    let unspecified: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let Ok(socket) = UdpSocket::bind(SocketAddr::new(unspecified, 0)) else {
+        return false;
+    };
+    if socket.connect(SocketAddr::new(ip, 9)).is_err() {
+        return false;
+    }
+    socket.local_addr().is_ok_and(|local| local.ip() == ip)
+}
+
+fn ipv6_wildcard_is_dual_stack() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // The daemon binds via tokio without setting IPV6_V6ONLY, so the
+        // socket follows the kernel default.
+        match std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only") {
+            Ok(value) => value.trim() != "1",
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS defaults to v6only=0, and Node/libuv binds `::` dual-stack.
+        true
+    }
 }
 
 fn owns_address(listener: SocketAddr, dest: SocketAddr) -> bool {
+    owns_address_with(listener, dest, ipv6_wildcard_is_dual_stack())
+}
+
+fn owns_address_with(listener: SocketAddr, dest: SocketAddr, dual_stack: bool) -> bool {
     use std::net::IpAddr;
     if listener.port() != dest.port() {
         return false;
@@ -37,7 +70,7 @@ fn owns_address(listener: SocketAddr, dest: SocketAddr) -> bool {
         // wildcard may also be dual-stack and accept IPv4-mapped destinations.
         let family = match bind {
             IpAddr::V4(_) => dest.is_ipv4(),
-            IpAddr::V6(_) => true,
+            IpAddr::V6(_) => dest.is_ipv6() || dual_stack,
         };
         family && is_local_ip(dest)
     } else {
@@ -222,6 +255,49 @@ mod tests {
         assert!(manager.owns_destination(&[addr("127.0.0.1", 8080)]));
         assert!(manager.owns_destination(&[addr("0.0.0.0", 8080)]));
         assert!(!manager.owns_destination(&[addr("192.0.2.1", 8080)]));
+    }
+
+    #[test]
+    fn ipv6_wildcard_matches_v4_only_when_dual_stack() {
+        let listener = addr("::", 8080);
+        assert!(!owns_address_with(listener, addr("127.0.0.1", 8080), false));
+        assert!(!owns_address_with(
+            listener,
+            addr("::ffff:127.0.0.1", 8080),
+            false
+        ));
+        assert!(owns_address_with(listener, addr("::1", 8080), false));
+        assert!(owns_address_with(listener, addr("127.0.0.1", 8080), true));
+        assert!(owns_address_with(
+            listener,
+            addr("::ffff:127.0.0.1", 8080),
+            true
+        ));
+        assert!(owns_address_with(listener, addr("::1", 8080), true));
+        assert!(!owns_address_with(listener, addr("192.0.2.1", 8080), true));
+    }
+
+    #[test]
+    fn is_local_ip_distinguishes_local_and_test_net() {
+        use std::net::UdpSocket;
+        assert!(is_local_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_local_ip("::1".parse().unwrap()));
+        assert!(!is_local_ip("192.0.2.1".parse().unwrap()));
+        assert!(!is_local_ip("198.51.100.1".parse().unwrap()));
+        let Ok(probe) = UdpSocket::bind("0.0.0.0:0") else {
+            return;
+        };
+        if probe.connect("8.8.8.8:80").is_err() {
+            return;
+        }
+        let Ok(local) = probe.local_addr() else {
+            return;
+        };
+        let ip = local.ip();
+        if ip.is_unspecified() || ip.is_loopback() {
+            return;
+        }
+        assert!(is_local_ip(ip), "expected {ip} to be local");
     }
 
     #[test]
