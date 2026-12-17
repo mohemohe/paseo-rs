@@ -1665,7 +1665,8 @@ impl AgentService {
                 other => other.to_string(),
             })?;
         let spec = launcher
-            .build_spec(&launch_options)
+            .build_spec_blocking(&launch_options)
+            .await
             .map_err(|error| format!("Failed to build Claude launch command: {error}"))?;
         // The initial prompt's uploaded images are read before anything starts.
         let (mut initial_prompt, receipt) = match workspace_prompt {

@@ -835,7 +835,8 @@ pub(super) async fn claude_launch_for_record(
         .apply_to_launch(&mut options)
         .map_err(|error| (Reason::InvalidConfiguration, error.to_string()))?;
     let spec = ClaudeCliLauncher::new(executable)
-        .build_spec(&options)
+        .build_spec_blocking(&options)
+        .await
         .map_err(|error| {
             (
                 Reason::ClaudeLaunchFailed,

@@ -36,13 +36,15 @@ pub async fn discover_claude_models(
         .ok_or_else(|| {
             ClaudeError::io("resolve home", std::io::Error::other("no home directory"))
         })?;
-    let spec = launcher.build_spec(&ClaudeSessionOptions {
-        cwd,
-        command_args: command_args.to_vec(),
-        env: env.clone(),
-        internal: true, // disableAllHooks
-        ..Default::default()
-    })?;
+    let spec = launcher
+        .build_spec_blocking(&ClaudeSessionOptions {
+            cwd,
+            command_args: command_args.to_vec(),
+            env: env.clone(),
+            internal: true, // disableAllHooks
+            ..Default::default()
+        })
+        .await?;
     let models = discover(spec, "discover-models", "models", "user").await?;
     Ok(models
         .iter()
@@ -62,13 +64,15 @@ pub async fn discover_claude_commands(
     env: &BTreeMap<String, String>,
     cwd: &Path,
 ) -> Result<Vec<AgentSlashCommand>, ClaudeError> {
-    let spec = launcher.build_spec(&ClaudeSessionOptions {
-        cwd: cwd.to_owned(),
-        command_args: command_args.to_vec(),
-        env: env.clone(),
-        internal: true,
-        ..Default::default()
-    })?;
+    let spec = launcher
+        .build_spec_blocking(&ClaudeSessionOptions {
+            cwd: cwd.to_owned(),
+            command_args: command_args.to_vec(),
+            env: env.clone(),
+            internal: true,
+            ..Default::default()
+        })
+        .await?;
     let commands = discover(spec, "discover-commands", "commands", "user,project,local").await?;
     Ok(slash_commands(&commands))
 }
