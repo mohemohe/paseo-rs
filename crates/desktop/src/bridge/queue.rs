@@ -266,7 +266,8 @@ mod tests {
 
     #[test]
     fn edit_action_reply_emits_queue_edit_for_the_edited_item() {
-        let mut queue = QueueRequests::for_host(LangHandle::new(crate::i18n::Lang::En), "peer".into());
+        let mut queue =
+            QueueRequests::for_host(LangHandle::new(crate::i18n::Lang::En), "peer".into());
         let (request_id, message) = queue.action_with_id(BridgeCommand::WithdrawQueued {
             server_id: Some("peer".into()),
             agent_id: "agent".into(),

@@ -6,8 +6,7 @@ use crate::{
     i18n::{Lang, tr, trf},
     sidebar_model::iso_millis,
     state::{
-        Page, custom_host_label, displayed_host_id, host_display_label, host_id,
-        send_host_command,
+        Page, custom_host_label, displayed_host_id, host_display_label, host_id, send_host_command,
     },
 };
 use paseo_protocol::{
@@ -1730,10 +1729,7 @@ mod tests {
             Request::Metadata(generation),
             Ok(Reply::Metadata(Box::new(ScheduleMetadata {
                 paths: vec!["/manager-project".into()],
-                projects: BTreeMap::from([(
-                    "/manager-project".into(),
-                    "Manager project".into(),
-                )]),
+                projects: BTreeMap::from([("/manager-project".into(), "Manager project".into())]),
                 ..Default::default()
             }))),
         );

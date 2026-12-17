@@ -4338,7 +4338,9 @@ impl State {
                     if entry_retired(&view.retirements, &entry) {
                         return;
                     }
-                    let trimmed = view.retention.apply_live_row(&mut view.session.timeline, entry);
+                    let trimmed = view
+                        .retention
+                        .apply_live_row(&mut view.session.timeline, entry);
                     if let Some(cursor) = trimmed {
                         view.start_cursor = Some(cursor);
                         view.has_older = true;
@@ -4397,10 +4399,7 @@ impl State {
         if replaced {
             // A live replacement supersedes any page read still in flight, so a late reply for
             // the old epoch cannot roll the shown timeline back (#578).
-            let current = self
-                .remote_agent
-                .as_ref()
-                .map_or(0, |view| view.request_id);
+            let current = self.remote_agent.as_ref().map_or(0, |view| view.request_id);
             let mut request_id = self.next_remote_request.wrapping_add(1);
             if request_id == current {
                 request_id = request_id.wrapping_add(1);
@@ -7125,7 +7124,9 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
     // one; a new window's initial project target must survive until its directory arrives.
     let keep_initial_project = display_changed && previous_displayed.is_none() && !routed;
     if display_changed {
-        let initial_project = keep_initial_project.then(|| state.initial_project.take()).flatten();
+        let initial_project = keep_initial_project
+            .then(|| state.initial_project.take())
+            .flatten();
         reset_displayed_host(state);
         if let Some(target) = initial_project {
             state.initial_project = Some(target);

@@ -128,9 +128,7 @@ impl RemoteAgentLive {
             _ => return false,
         };
         let active = self.watch.as_ref().is_some_and(|watch| {
-            !watch.task.is_finished()
-                && watch.server_id == server_id
-                && watch.agent_id == agent_id
+            !watch.task.is_finished() && watch.server_id == server_id && watch.agent_id == agent_id
         });
         if !active {
             return false;

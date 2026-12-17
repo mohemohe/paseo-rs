@@ -13763,9 +13763,7 @@ async fn remote_agent_page_on(
         let payload = client
             .request(message, &request_id)
             .await
-            .map_err(|error| {
-                classified_page_error(connected_host_error(lang, error))
-            })?;
+            .map_err(|error| classified_page_error(connected_host_error(lang, error)))?;
         let SessionOutboundMessage::FetchAgentResponse { payload } = payload else {
             return Err(RemoteAgentPageError::Retry(
                 tr(lang, "エージェントの操作に失敗しました").into(),

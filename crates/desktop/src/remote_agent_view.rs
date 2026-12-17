@@ -1453,13 +1453,7 @@ mod tests {
         );
         assert_eq!(
             remote_ids(&state),
-            [
-                "old-97",
-                "old-98",
-                "old-99",
-                "latest-100",
-                "latest-101"
-            ]
+            ["old-97", "old-98", "old-99", "latest-100", "latest-101"]
         );
         assert!(state.remote_agent.as_ref().unwrap().loaded_older);
 
@@ -1467,12 +1461,7 @@ mod tests {
             state.apply_remote_agent_live(
                 "remote",
                 "agent-review",
-                RemoteAgentLiveEvent::Entry(remote_entry(
-                    &format!("live-{seq}"),
-                    "e",
-                    seq,
-                    "Live",
-                )),
+                RemoteAgentLiveEvent::Entry(remote_entry(&format!("live-{seq}"), "e", seq, "Live")),
             );
         }
         let view = state.remote_agent.as_ref().unwrap();

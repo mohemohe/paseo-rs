@@ -357,13 +357,27 @@ mod tests {
             state.apply_remote_rewind_finished("remote", "agent-review", first, Ok(()), tx);
         });
         let key = ComposerDraftKey::remote("remote", "agent-review");
-        assert!(rt.state.remote_agent.as_ref().unwrap().pending_rewind.is_some());
+        assert!(
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_rewind
+                .is_some()
+        );
         assert!(rt.state.composer_text(&key).is_empty());
 
         rt.update(|state, tx| {
             state.apply_remote_rewind_finished("remote", "agent-review", second, Ok(()), tx);
         });
-        assert!(rt.state.remote_agent.as_ref().unwrap().pending_rewind.is_none());
+        assert!(
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_rewind
+                .is_none()
+        );
         assert_eq!(rt.state.composer_text(&key), "Rewind me");
     }
 }

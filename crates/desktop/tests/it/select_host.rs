@@ -455,7 +455,9 @@ fn routed_host_explorer_download_uses_the_routed_session() {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             Ok(BridgeEvent::Explorer {
-                generation: 1, result, ..
+                generation: 1,
+                result,
+                ..
             }) => break result,
             Ok(BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })) => {
                 panic!("{reason}")
@@ -576,10 +578,9 @@ fn selecting_an_unknown_host_reports_a_failed_result_for_the_request() {
                     .expect("request the missing host");
                 requested = true;
             }
-            Ok(BridgeEvent::SelectHostFinished {
-                request_id,
-                result,
-            }) => finished = Some((request_id, result)),
+            Ok(BridgeEvent::SelectHostFinished { request_id, result }) => {
+                finished = Some((request_id, result))
+            }
             Ok(_) => {}
             Err(_) => {}
         }

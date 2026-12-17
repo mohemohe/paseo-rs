@@ -6904,10 +6904,7 @@ fn remote_send_failure_keeps_the_new_draft_with_the_queued_text() {
         request_id,
         Err("offline".into()),
     );
-    assert_eq!(
-        state.composer_text(&key),
-        "queued for remote\n\nnew draft"
-    );
+    assert_eq!(state.composer_text(&key), "queued for remote\n\nnew draft");
 }
 
 #[test]
@@ -6965,7 +6962,10 @@ fn remote_send_success_drops_sent_attachment_thumbnails() {
             })
             .unwrap_or_else(|| panic!("expected one remote send, got {commands:?}"));
         state.apply_remote_message_sent("remote".into(), "agent-review".into(), request_id, Ok(()));
-        assert!(!state.compose.attachments.contains_key(&key), "queued={queued}");
+        assert!(
+            !state.compose.attachments.contains_key(&key),
+            "queued={queued}"
+        );
         assert!(
             !state.compose.thumbnails.contains_key(&id),
             "queued={queued}"
