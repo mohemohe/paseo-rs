@@ -858,6 +858,7 @@ pub struct ChangeRequestCheckoutTarget {
 pub struct CheckoutRef {
     pub remote_name: Option<String>,
     pub remote_ref: String,
+    pub expected_sha: Option<String>,
 }
 
 impl ChangeRequestCheckoutTarget {
@@ -1634,7 +1635,15 @@ fn fetch_change_request<'a, R: ProcessRunner>(
             )
             .is_ok_and(|status| status.success())
         {
-            return Ok(remote);
+            let verified = source.expected_sha.as_deref().is_none_or(|expected| {
+                git.commit_tip_optional(cwd, destination)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|fetched| fetched.eq_ignore_ascii_case(expected))
+            });
+            if verified {
+                return Ok(remote);
+            }
         }
         attempted.push(format!("{remote} {}", source.remote_ref));
     }
@@ -2894,6 +2903,96 @@ mod tests {
             Ordering::Less
         );
         assert_eq!(fixed_locale_compare("ab", "AB"), Ordering::Less);
+    }
+
+    #[test]
+    fn fetch_change_request_verifies_expected_sha() -> std::io::Result<()> {
+        use super::{CheckoutRef, GitClient, ProcessRunner};
+        use std::collections::VecDeque;
+        use std::os::unix::process::ExitStatusExt;
+        use std::path::Path;
+        use std::process::{ExitStatus, Output};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        struct FetchRunner {
+            fetched: Mutex<VecDeque<Option<String>>>,
+            fetches: Mutex<Vec<String>>,
+        }
+
+        impl ProcessRunner for FetchRunner {
+            fn run(&self, program: &str, args: &[&str], _cwd: &Path) -> std::io::Result<Output> {
+                assert_eq!(program, "git");
+                assert_eq!(args.first().copied(), Some("rev-parse"), "{args:?}");
+                let sha = self.fetched.lock().unwrap().pop_front().flatten();
+                Ok(Output {
+                    status: ExitStatus::from_raw(if sha.is_some() { 0 } else { 1 }),
+                    stdout: sha.unwrap_or_default().into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            fn run_bounded(
+                &self,
+                program: &str,
+                args: &[&str],
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> std::io::Result<ExitStatus> {
+                assert_eq!(program, "git");
+                self.fetches.lock().unwrap().push(args.join(" "));
+                Ok(ExitStatus::from_raw(0))
+            }
+        }
+
+        let sources = vec![
+            CheckoutRef {
+                remote_name: Some("upstream".into()),
+                remote_ref: "refs/pull/42/head".into(),
+                expected_sha: Some("aaaa".into()),
+            },
+            CheckoutRef {
+                remote_name: Some("origin".into()),
+                remote_ref: "refs/pull/42/head".into(),
+                expected_sha: Some("cccc".into()),
+            },
+        ];
+        let git = GitClient {
+            runner: FetchRunner {
+                fetched: Mutex::new(VecDeque::from([Some("bbbb".into()), Some("CCCC".into())])),
+                fetches: Mutex::new(Vec::new()),
+            },
+        };
+        let remote = super::fetch_change_request(
+            &git,
+            Path::new("/repo"),
+            &sources,
+            "refs/paseo/change-requests/42",
+        )?;
+        assert_eq!(remote, "origin");
+        assert_eq!(git.runner.fetches.lock().unwrap().len(), 2);
+
+        let git = GitClient {
+            runner: FetchRunner {
+                fetched: Mutex::new(VecDeque::from([Some("aaaa".into())])),
+                fetches: Mutex::new(Vec::new()),
+            },
+        };
+        let prefix_only = [CheckoutRef {
+            remote_name: Some("upstream".into()),
+            remote_ref: "refs/pull/42/head".into(),
+            expected_sha: Some("aaaa1111".into()),
+        }];
+        assert!(
+            super::fetch_change_request(
+                &git,
+                Path::new("/repo"),
+                &prefix_only,
+                "refs/paseo/change-requests/42",
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
