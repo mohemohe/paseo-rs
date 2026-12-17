@@ -298,6 +298,32 @@ async fn source_key_and_validation() {
     a.shutdown().await.unwrap();
 }
 
+#[cfg(not(windows))]
+#[tokio::test]
+async fn pipe_targets_are_rejected_on_add_outside_windows() {
+    let home = tempfile::tempdir().unwrap();
+    let a = start(home.path()).await;
+    let mut client = Client::connect(&a, None).await;
+    for connection in ["pipe://paseo", r"\\.\pipe\paseo"] {
+        let rejected = client
+            .request(
+                json!({"type":"hosts.add.request","input":{"connection":connection}}),
+                "rpc_error",
+            )
+            .await;
+        assert_eq!(rejected["code"], "invalid_connection", "{connection}");
+        assert_eq!(
+            rejected["error"], "Windows named pipe targets are not supported by paseo-rs.",
+            "{connection}"
+        );
+    }
+    let listed = client
+        .request(json!({"type":"hosts.list.request"}), "hosts.list.response")
+        .await;
+    assert!(listed["directory"]["hosts"].as_array().unwrap().is_empty());
+    a.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn tcp_password_and_authentication_close() {
     use futures_util::StreamExt;

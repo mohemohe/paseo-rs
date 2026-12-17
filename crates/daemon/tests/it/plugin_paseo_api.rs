@@ -3,23 +3,126 @@ use crate::{
     fake_claude,
     workspace_rpc::{Client, start},
 };
+use paseo_core::{
+    agent_storage::{AgentStorage, StoredAgentRecord},
+    database::open_paseo_database,
+    timeline::{
+        TIMELINE_SCHEMA, TimelineEntry, TimelineScope, TimelineSeed, create_sqlite_timeline_backend,
+    },
+};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::sleep;
 
-async fn create_agent(client: &mut Client, dir: &std::path::Path) -> Value {
+const PLUGIN_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const send = defineRpc({
+    name: "send",
+    input: z.object({ id: z.string(), text: z.string(), messageId: z.string().optional() }),
+    output: z.unknown(),
+});
+const refetch = defineRpc({
+    name: "refetch",
+    input: z.object({
+        id: z.string(),
+        limit: z.number().optional(),
+        timeout: z.number().optional(),
+    }),
+    output: z.unknown(),
+});
+const permission = defineRpc({
+    name: "permission",
+    input: z.object({ id: z.string(), requestId: z.string() }),
+    output: z.unknown(),
+});
+export default function contribute(server) {
+    server.handle(send, async ({ id, text, messageId }, { paseo }) => {
+        const options = messageId === undefined ? undefined : { messageId };
+        const result = await paseo.agents.ref(id).send(text, options);
+        return { result: result === undefined ? "undefined" : typeof result };
+    });
+    server.handle(refetch, async ({ id, limit, timeout }, { paseo }) => {
+        const options = {
+            direction: "tail",
+            limit: limit === undefined ? 1 : limit,
+            wholeTurns: limit === undefined,
+        };
+        if (timeout !== undefined) options.timeout = timeout;
+        return paseo.agents.ref(id).timeline.refetch(options).then(page => ({
+            agentId: page.agentId,
+            direction: page.direction,
+            count: page.entries.length,
+            types: page.entries.map(entry => entry.item.type),
+            entries: page.entries.map(entry => ({
+                type: entry.item.type,
+                text: entry.item.text === undefined ? null : entry.item.text,
+                messageId: entry.item.messageId === undefined ? null : entry.item.messageId,
+                collapsed: entry.collapsed,
+            })),
+        }), error => ({
+            error: error instanceof Error ? error.message : String(error),
+            fallback: true,
+        }));
+    });
+    server.handle(permission, async ({ id, requestId }, { paseo }) => {
+        return paseo.agents.ref(id).respondToPermission({
+            requestId,
+            response: { behavior: "allow" },
+        }).then(result => ({
+            result: result === undefined ? "undefined" : typeof result,
+        }), error => ({
+            error: error instanceof Error ? error.message : String(error),
+        }));
+    });
+    return () => {};
+}"#;
+
+fn write_plugin(home: &Path, source: &Path) {
+    let fake = fake_claude::find().expect("required fake Claude");
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "version":1, "pluginsEnabled":true,
+            "agents":{"providers":{"claude":{"command":[fake]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("paseo-plugin.json"),
+        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("index.server.ts"), PLUGIN_SOURCE).unwrap();
+}
+
+async fn install_plugin(client: &mut Client, source: &Path) {
+    client
+        .request(
+            json!({"type":"plugin.directory.install.request","path":source}),
+            "plugin.directory.install.response",
+        )
+        .await;
+}
+
+async fn create_agent_with_script(client: &mut Client, dir: &Path, script: &str) -> Value {
     let created = client
         .request(
             json!({
                 "type":"agent.create.request",
                 "config":{"provider":"claude","cwd":dir,"model":"claude-sonnet-4-5"},
-                "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"permission-allow"}
+                "env":{"PASEO_FAKE_CLAUDE_SCRIPT":script}
             }),
             "agent.create.response",
         )
         .await;
     assert!(created["agent"]["id"].is_string(), "{created}");
     created["agent"].clone()
+}
+
+async fn create_agent(client: &mut Client, dir: &Path) -> Value {
+    create_agent_with_script(client, dir, "permission-allow").await
 }
 
 async fn invoke(client: &mut Client, method: &str, input: Value) -> Value {
@@ -37,6 +140,26 @@ async fn invoke(client: &mut Client, method: &str, input: Value) -> Value {
     reply["output"].clone()
 }
 
+async fn invoke_frame(client: &mut Client, method: &str, input: Value) -> Value {
+    let id = uuid::Uuid::new_v4().to_string();
+    client
+        .send_session(json!({
+            "type":"plugin.rpc.invoke.request",
+            "requestId":id,
+            "pluginId":"paseo-api",
+            "method":method,
+            "input":input
+        }))
+        .await;
+    loop {
+        let next = client.next().await;
+        if next["payload"]["requestId"] == id {
+            return next;
+        }
+        client.events.push(next);
+    }
+}
+
 async fn permission_request(client: &mut Client) -> Value {
     loop {
         let event = client.event("agent_permission_request").await;
@@ -51,84 +174,15 @@ async fn supervised_handler_refetches_sends_and_responds_to_permission() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
-    let fake = fake_claude::find().expect("required fake Claude");
-    std::fs::write(
-        home.path().join("config.json"),
-        json!({
-            "version":1, "pluginsEnabled":true,
-            "agents":{"providers":{"claude":{"command":[fake]}}}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        source.path().join("paseo-plugin.json"),
-        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        source.path().join("index.server.ts"),
-        r#"import { defineRpc } from "@getpaseo/plugin";
-        import { z } from "zod";
-        const send = defineRpc({
-            name: "send",
-            input: z.object({ id: z.string(), text: z.string() }),
-            output: z.unknown(),
-        });
-        const refetch = defineRpc({
-            name: "refetch",
-            input: z.object({ id: z.string() }),
-            output: z.unknown(),
-        });
-        const permission = defineRpc({
-            name: "permission",
-            input: z.object({ id: z.string(), requestId: z.string() }),
-            output: z.unknown(),
-        });
-        export default function contribute(server) {
-            server.handle(send, async ({ id, text }, { paseo }) => {
-                const result = await paseo.agents.ref(id).send(text);
-                return { result: result === undefined ? "undefined" : typeof result };
-            });
-            server.handle(refetch, async ({ id }, { paseo }) => {
-                const page = await paseo.agents.ref(id).timeline.refetch({
-                    direction: "tail", limit: 1, wholeTurns: true
-                });
-                return {
-                    agentId: page.agentId,
-                    direction: page.direction,
-                    count: page.entries.length,
-                    types: page.entries.map(entry => entry.item.type),
-                };
-            });
-            server.handle(permission, async ({ id, requestId }, { paseo }) => {
-                const result = await paseo.agents.ref(id).respondToPermission({
-                    requestId,
-                    response: { behavior: "allow" },
-                });
-                return { result: result === undefined ? "undefined" : typeof result };
-            });
-            return () => {};
-        }"#,
-    )
-    .unwrap();
+    write_plugin(home.path(), source.path());
     let daemon = start(home.path()).await;
     let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
     let agent = create_agent(&mut client, dir.path()).await;
     let id = agent["id"].as_str().unwrap();
-    client
-        .request(
-            json!({"type":"plugin.directory.install.request","path":source.path()}),
-            "plugin.directory.install.response",
-        )
-        .await;
+    install_plugin(&mut client, source.path()).await;
 
-    let sent = invoke(
-        &mut client,
-        "send",
-        json!({"id":id,"text":"run a tool that needs permission"}),
-    )
-    .await;
+    let sent_text = "run a tool that needs permission";
+    let sent = invoke(&mut client, "send", json!({"id":id,"text":sent_text})).await;
     assert_eq!(sent, json!({"result":"undefined"}), "{sent}");
     let permission = permission_request(&mut client).await;
     assert_eq!(permission["agentId"], id);
@@ -156,13 +210,582 @@ async fn supervised_handler_refetches_sends_and_responds_to_permission() {
     assert_eq!(page["agentId"], id, "{page}");
     assert_eq!(page["direction"], "tail", "{page}");
     assert!(page["count"].as_u64().unwrap() > 0, "{page}");
+    let entries = page["entries"].as_array().unwrap();
+    let user_texts: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry["type"] == "user_message")
+        .filter_map(|entry| entry["text"].as_str())
+        .collect();
+    assert_eq!(user_texts, vec![sent_text], "{page}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refetch_timeout_rejects_with_upstream_error_and_handler_continues() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let agent = create_agent_with_script(&mut client, dir.path(), "stream").await;
+    let id = agent["id"].as_str().unwrap();
+    install_plugin(&mut client, source.path()).await;
+
+    let timed_out = invoke(
+        &mut client,
+        "refetch",
+        json!({"id":id,"limit":1,"timeout":0.000001}),
+    )
+    .await;
+    assert_eq!(
+        timed_out["error"], "No response to fetch_agent_timeline_request after 0.000001ms",
+        "{timed_out}"
+    );
+    assert_eq!(timed_out["fallback"], true, "{timed_out}");
+
+    let page = invoke(&mut client, "refetch", json!({"id":id,"limit":1})).await;
+    assert_eq!(page["agentId"], id, "{page}");
+    daemon.shutdown().await.unwrap();
+}
+
+fn seed_reasoning_history(home: &Path) {
+    AgentStorage::new(home.join("agents"))
+        .upsert(StoredAgentRecord::minimal(
+            "reasoning-agent",
+            "claude",
+            "/repo",
+            "2026-01-01T00:00:00.000Z",
+        ))
+        .unwrap();
+    let database = open_paseo_database(home, &[TIMELINE_SCHEMA]).unwrap();
+    create_sqlite_timeline_backend(&database)
+        .create(
+            &TimelineScope::root("reasoning-agent"),
+            &TimelineSeed {
+                entries: vec![
+                    TimelineEntry::new(json!({"type":"user_message","text":"think"})),
+                    TimelineEntry::new(json!({"type":"reasoning","text":"first "})),
+                    TimelineEntry::new(json!({"type":"reasoning","text":"second"})),
+                ],
+                epoch: Some("epoch".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refetch_keeps_reasoning_merge_for_plugin_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    seed_reasoning_history(home.path());
+    write_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let page = invoke(
+        &mut client,
+        "refetch",
+        json!({"id":"reasoning-agent","limit":10}),
+    )
+    .await;
+    let entries = page["entries"].as_array().unwrap();
+    let reasoning = entries
+        .iter()
+        .find(|entry| entry["type"] == "reasoning")
+        .unwrap_or_else(|| panic!("missing reasoning entry: {page}"));
+    assert_eq!(reasoning["text"], "first second", "{page}");
     assert!(
-        page["types"]
+        reasoning["collapsed"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|kind| kind == "user_message"),
+            .any(|kind| kind == "reasoning_merge"),
         "{page}"
     );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_treats_empty_message_id_as_a_fresh_message() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let agent = create_agent_with_script(&mut client, dir.path(), "stream").await;
+    let id = agent["id"].as_str().unwrap();
+    install_plugin(&mut client, source.path()).await;
+
+    let first = invoke(
+        &mut client,
+        "send",
+        json!({"id":id,"text":"first payload","messageId":""}),
+    )
+    .await;
+    assert_eq!(first, json!({"result":"undefined"}), "{first}");
+    for _ in 0..200 {
+        let page = invoke(&mut client, "refetch", json!({"id":id,"limit":20})).await;
+        if page["types"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "assistant_message"))
+        {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    let second = invoke(
+        &mut client,
+        "send",
+        json!({"id":id,"text":"second payload","messageId":""}),
+    )
+    .await;
+    assert_eq!(second, json!({"result":"undefined"}), "{second}");
+
+    let mut page = Value::Null;
+    for _ in 0..200 {
+        page = invoke(&mut client, "refetch", json!({"id":id,"limit":20})).await;
+        let texts: Vec<&str> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["type"] == "user_message")
+            .filter_map(|entry| entry["text"].as_str())
+            .collect();
+        if texts.contains(&"first payload") && texts.contains(&"second payload") {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let users: Vec<&Value> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["type"] == "user_message")
+        .collect();
+    let texts: Vec<&str> = users
+        .iter()
+        .filter_map(|entry| entry["text"].as_str())
+        .collect();
+    assert!(
+        texts.contains(&"first payload") && texts.contains(&"second payload"),
+        "{page}"
+    );
+    let ids: Vec<&str> = users
+        .iter()
+        .filter_map(|entry| entry["messageId"].as_str())
+        .collect();
+    assert_eq!(ids.len(), 2, "{page}");
+    assert!(ids.iter().all(|id| !id.is_empty()), "{page}");
+    assert_ne!(ids[0], ids[1], "{page}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn respond_to_permission_rejects_an_unknown_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(
+        &mut client,
+        "permission",
+        json!({"id":"missing","requestId":"req-missing"}),
+    )
+    .await;
+    assert_eq!(reply, json!({"error":"Unknown agent 'missing'"}), "{reply}");
+    daemon.shutdown().await.unwrap();
+}
+
+const REST_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const lists = defineRpc({
+    name: "lists",
+    input: z.object({}),
+    output: z.unknown(),
+});
+const create = defineRpc({
+    name: "create",
+    input: z.object({ path: z.string() }),
+    output: z.unknown(),
+});
+const patch = defineRpc({
+    name: "patch",
+    input: z.object({}),
+    output: z.unknown(),
+});
+const disable = defineRpc({
+    name: "disable",
+    input: z.object({}),
+    output: z.unknown(),
+});
+const unsupported = defineRpc({
+    name: "unsupported",
+    input: z.object({}),
+    output: z.unknown(),
+});
+const hostsCrud = defineRpc({
+    name: "hosts_crud",
+    input: z.object({ connection: z.string() }),
+    output: z.unknown(),
+});
+export default function contribute(server) {
+    server.handle(lists, async (_input, { paseo }) => {
+        const agents = await paseo.agents.list({});
+        const workspaces = await paseo.workspaces.list({});
+        const projects = await paseo.projects.list();
+        const providers = await paseo.providers.listAvailable();
+        const config = await paseo.config.get("cfg-1");
+        const hosts = await paseo.hosts.list();
+        return {
+            agents: {
+                requestId: agents.requestId,
+                ids: agents.entries.map(entry => entry.agent.id),
+                hasMore: agents.pageInfo.hasMore,
+            },
+            workspaces: {
+                requestId: workspaces.requestId,
+                ids: workspaces.entries.map(entry => entry.id),
+                hasMore: workspaces.pageInfo.hasMore,
+            },
+            projects: {
+                requestId: projects.requestId,
+                projectIds: projects.projects.map(project => project.projectId),
+            },
+            providers: {
+                requestId: providers.requestId,
+                error: providers.error === undefined ? null : providers.error,
+                providers: providers.providers,
+            },
+            config: {
+                requestId: config.requestId,
+                pluginsEnabled: config.config.pluginsEnabled,
+            },
+            hosts: {
+                self: hosts.self,
+                count: hosts.hosts.length,
+            },
+        };
+    });
+    server.handle(create, async ({ path }, { paseo }) => {
+        const handle = await paseo.workspaces.create({
+            source: { kind: "directory", path },
+        });
+        const snapshot = handle.current();
+        const created = {
+            id: handle.id,
+            directory: handle.directory,
+            name: handle.name,
+            status: handle.status,
+            projectId: handle.projectId,
+            currentId: snapshot === null ? null : snapshot.id,
+        };
+        const refreshed = await handle.refresh();
+        const other = paseo.workspaces.ref(handle.id);
+        const found = await other.refresh();
+        return {
+            created,
+            refreshedId: refreshed === null ? null : refreshed.id,
+            foundId: found === null ? null : found.id,
+            refDirectory: other.directory,
+            refCurrentId: other.current() === null ? null : other.current().id,
+        };
+    });
+    server.handle(patch, async (_input, { paseo }) => {
+        const result = await paseo.config.patch(
+            { autoArchiveAfterMerge: true },
+            "cfg-patch",
+        );
+        return {
+            requestId: result.requestId,
+            autoArchiveAfterMerge: result.config.autoArchiveAfterMerge,
+        };
+    });
+    server.handle(disable, async (_input, { paseo }) => {
+        paseo.config.patch({ pluginsEnabled: false }, "disable-plugin").catch(() => {});
+        return { started: true };
+    });
+    server.handle(unsupported, async (_input, { paseo }) => {
+        const errors = {};
+        for (const [name, call] of [
+            ["listUsage", () => paseo.providers.listUsage()],
+            ["hostsClient", () => paseo.hosts.client("server")],
+        ]) {
+            try {
+                await call();
+                errors[name] = null;
+            } catch (error) {
+                errors[name] = error instanceof Error ? error.message : String(error);
+            }
+        }
+        return errors;
+    });
+    server.handle(hostsCrud, async ({ connection }, { paseo }) => {
+        const added = await paseo.hosts.add({ connection, label: "plugin-host" });
+        const updated = await paseo.hosts.update(added.registrationId, {
+            label: "plugin-host-updated",
+            enabled: false,
+        });
+        await paseo.hosts.remove(added.registrationId);
+        const directory = await paseo.hosts.list();
+        return {
+            added: {
+                id: added.registrationId,
+                label: added.label,
+                source: added.source.id,
+                status: added.status,
+            },
+            updated: {
+                id: updated.registrationId,
+                label: updated.label,
+                enabled: updated.enabled,
+                status: updated.status,
+            },
+            remaining: directory.hosts.length,
+        };
+    });
+    return () => {};
+}"#;
+
+fn write_rest_plugin(home: &Path, source: &Path) {
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "agents": {"providers": {"claude": {"command": ["/bin/sh"]}}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("paseo-plugin.json"),
+        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("index.server.ts"), REST_SOURCE).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_apis_return_upstream_shaped_results() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let created = client
+        .request(
+            json!({
+                "type": "workspace.create.request",
+                "source": {"kind": "directory", "path": dir.path()},
+            }),
+            "workspace.create.response",
+        )
+        .await;
+    let workspace_id = created["workspace"]["id"].as_str().unwrap().to_owned();
+    let project_id = created["workspace"]["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(&mut client, "lists", json!({})).await;
+    assert!(reply["agents"]["requestId"].is_string(), "{reply}");
+    assert!(reply["agents"]["ids"].is_array(), "{reply}");
+    assert!(reply["agents"]["hasMore"].is_boolean(), "{reply}");
+    assert!(reply["workspaces"]["requestId"].is_string(), "{reply}");
+    let workspace_ids: Vec<&str> = reply["workspaces"]["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(workspace_ids.contains(&workspace_id.as_str()), "{reply}");
+    assert!(reply["workspaces"]["hasMore"].is_boolean(), "{reply}");
+    assert!(reply["projects"]["requestId"].is_string(), "{reply}");
+    let project_ids: Vec<&str> = reply["projects"]["projectIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(project_ids.contains(&project_id.as_str()), "{reply}");
+    assert!(reply["providers"]["requestId"].is_string(), "{reply}");
+    assert!(reply["providers"]["error"].is_null(), "{reply}");
+    assert_eq!(
+        reply["providers"]["providers"][0]["provider"], "claude",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["providers"]["providers"][0]["available"], true,
+        "{reply}"
+    );
+    assert_eq!(reply["config"]["requestId"], "cfg-1", "{reply}");
+    assert_eq!(reply["config"]["pluginsEnabled"], true, "{reply}");
+    assert!(reply["hosts"]["self"]["serverId"].is_string(), "{reply}");
+    assert_eq!(reply["hosts"]["count"], 0, "{reply}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_create_and_ref_read_methods_return_workspace_shape() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(
+        &mut client,
+        "create",
+        json!({"path": dir.path().to_string_lossy()}),
+    )
+    .await;
+    let id = reply["created"]["id"].as_str().expect("workspace id");
+    assert!(id.starts_with("wks_"), "{reply}");
+    assert!(reply["created"]["projectId"].is_string(), "{reply}");
+    assert!(
+        reply["created"]["directory"].as_str().is_some_and(
+            |directory| directory.ends_with(dir.path().file_name().unwrap().to_str().unwrap())
+        ),
+        "{reply}"
+    );
+    assert!(reply["created"]["name"].is_string(), "{reply}");
+    assert!(reply["created"]["status"].is_string(), "{reply}");
+    assert_eq!(reply["created"]["currentId"], id, "{reply}");
+    assert_eq!(reply["refreshedId"], id, "{reply}");
+    assert_eq!(reply["foundId"], id, "{reply}");
+    assert_eq!(
+        reply["refDirectory"], reply["created"]["directory"],
+        "{reply}"
+    );
+    assert_eq!(reply["refCurrentId"], id, "{reply}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_patch_and_unsupported_methods_match_upstream_contracts() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let patched = invoke(&mut client, "patch", json!({})).await;
+    assert_eq!(patched["requestId"], "cfg-patch", "{patched}");
+    assert_eq!(patched["autoArchiveAfterMerge"], true, "{patched}");
+
+    let errors = invoke(&mut client, "unsupported", json!({})).await;
+    for key in ["listUsage", "hostsClient"] {
+        let message = errors[key].as_str().unwrap_or_default();
+        assert!(message.contains("not supported"), "{key}: {errors}");
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_add_update_remove_round_trip_through_plugin_api() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let target = tempfile::tempdir().unwrap();
+    let remote = start(target.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(
+        &mut client,
+        "hosts_crud",
+        json!({"connection": remote.local_addr().to_string()}),
+    )
+    .await;
+    assert!(
+        reply["added"]["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("hst_")),
+        "{reply}"
+    );
+    assert_eq!(reply["added"]["label"], "plugin-host", "{reply}");
+    assert!(reply["added"]["source"].is_string(), "{reply}");
+    assert_eq!(reply["updated"]["id"], reply["added"]["id"], "{reply}");
+    assert_eq!(reply["updated"]["label"], "plugin-host-updated", "{reply}");
+    assert_eq!(reply["updated"]["enabled"], false, "{reply}");
+    assert_eq!(reply["updated"]["status"], "disabled", "{reply}");
+    assert_eq!(reply["remaining"], 0, "{reply}");
+    daemon.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_config_patch_disable_completes_when_caller_stops() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    // The plugin disables plugins without awaiting the result; stopping the
+    // caller must not abort the accepted config patch.
+    let _ = invoke_frame(&mut client, "disable", json!({})).await;
+
+    let mut disabled = false;
+    for _ in 0..200 {
+        let config = client
+            .request(
+                json!({"type": "get_daemon_config_request"}),
+                "get_daemon_config_response",
+            )
+            .await;
+        if config["config"]["pluginsEnabled"] == false {
+            disabled = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        disabled,
+        "plugin config.patch did not persist pluginsEnabled=false"
+    );
+
+    let enabled = client
+        .request(
+            json!({
+                "type": "set_daemon_config_request",
+                "config": {"pluginsEnabled": true}
+            }),
+            "set_daemon_config_response",
+        )
+        .await;
+    assert_eq!(enabled["config"]["pluginsEnabled"], true, "{enabled}");
+
+    let mut reply = Value::Null;
+    let mut ready = false;
+    for _ in 0..200 {
+        let frame = invoke_frame(&mut client, "lists", json!({})).await;
+        if frame["type"] == "plugin.rpc.invoke.response" {
+            reply = frame["payload"]["output"].clone();
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "plugin was not restarted after pluginsEnabled was restored"
+    );
+    assert_eq!(reply["config"]["pluginsEnabled"], true, "{reply}");
     daemon.shutdown().await.unwrap();
 }

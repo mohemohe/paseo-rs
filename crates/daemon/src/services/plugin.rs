@@ -43,6 +43,7 @@ pub(crate) use agent_tools::{
     AgentOpenRequest, AgentToolDescriptor, AgentToolResult, PluginAgentTools, PluginHookAgent,
 };
 mod notifications;
+mod paseo;
 mod runtime_controller;
 mod subscriptions;
 mod supervisor;
@@ -136,6 +137,10 @@ impl PluginService {
             runtime,
             shutting_down: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn attach_services(&self, services: std::sync::Weak<super::DaemonServices>) {
+        self.runtime.attach_services(services);
     }
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: PluginRequest) {

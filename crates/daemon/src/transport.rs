@@ -722,6 +722,7 @@ async fn start_daemon_internal(
     services
         .agent
         .configure_attention(acquisition.server_id.clone(), services.push.clone());
+    services.plugin.attach_services(Arc::downgrade(&services));
     // Claim every restored queue before advertising readiness. No provider is launched
     // until we know the pid lock update succeeded.
     let recovery = match services.agent.prepare_queue_recovery().await {
