@@ -18,6 +18,7 @@ path = "src/main.rs"
 base64 = "0.23.1"
 clap = { workspace = true }
 futures-util = { workspace = true }
+jsonschema = { workspace = true }
 paseo-client = { version = "0.1.0", path = "../client" }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-daemon = { version = "0.1.0", path = "../daemon" }

@@ -10,6 +10,8 @@ pub(super) struct Allocator<'a> {
     pub policy: Option<&'a ServicePortAllocation>,
     pub cwd: &'a str,
     pub workspace_id: &'a str,
+    #[cfg(test)]
+    pub available_port: Option<u16>,
     pub branch: &'a str,
 }
 
@@ -64,10 +66,16 @@ impl Allocator<'_> {
             let pivot =
                 start + (uuid::Uuid::new_v4().as_u128() % u128::from(end - start + 1)) as u16;
             for port in (pivot..=end).chain(start..pivot) {
-                if !reserved.contains(&port)
-                    && tokio::net::TcpListener::bind(("127.0.0.1", port))
-                        .await
-                        .is_ok()
+                if reserved.contains(&port) {
+                    continue;
+                }
+                #[cfg(test)]
+                if self.available_port == Some(port) {
+                    return Ok(port);
+                }
+                if tokio::net::TcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .is_ok()
                 {
                     return Ok(port);
                 }
@@ -113,6 +121,7 @@ mod tests {
         let a = Allocator {
             policy: Some(&policy),
             cwd: ".",
+            available_port: None,
             workspace_id: "id",
             branch: "",
         };

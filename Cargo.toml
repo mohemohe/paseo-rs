@@ -45,6 +45,9 @@ tracing = "0.1"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp"] }
 notify = { version = "9", features = ["serde"] }
 regex = "1"
+# JSON Schema validation for `--output-schema` (upstream uses Ajv, draft-07).
+# No HTTP/file `$ref` retrieval: schemas are validated offline.
+jsonschema = { version = "0.66.1", default-features = false }
 time = { version = "0.3", features = ["formatting", "parsing", "std", "macros", "serde"] }
 url = { version = "2.5", features = ["serde"] }
 semver = { version = "1.0", features = ["serde"] }

@@ -4607,11 +4607,153 @@ fn output_text(output: Option<&Value>) -> Option<String> {
     }
 }
 
+fn search_detail(
+    tool: paseo_protocol::SearchToolName,
+    input: &BTreeMap<String, Value>,
+    output: Option<&Value>,
+) -> Option<ToolCallDetail> {
+    use paseo_protocol::{SearchToolCallDetail, SearchToolName, SearchWebResult};
+
+    let query = ["query", "q", "pattern"]
+        .iter()
+        .find_map(|key| input.get(*key)?.as_str())
+        .filter(|query| !query.is_empty())
+        .or_else(|| output.is_none().then_some(""))?;
+    let mut detail = SearchToolCallDetail {
+        query: query.to_owned(),
+        tool_name: Some(tool),
+        content: None,
+        file_paths: None,
+        web_results: None,
+        annotations: None,
+        num_files: None,
+        num_matches: None,
+        duration_ms: None,
+        duration_seconds: None,
+        truncated: None,
+        mode: None,
+    };
+    let Some(out) = output else {
+        return Some(ToolCallDetail::Search(Box::new(detail)));
+    };
+    match tool {
+        SearchToolName::Grep | SearchToolName::Glob => {
+            let files = out["filenames"].as_array().and_then(|paths| {
+                paths
+                    .iter()
+                    .map(|p| p.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            });
+            match (files, out["numFiles"].as_u64()) {
+                (Some(paths), Some(count)) => {
+                    detail.file_paths = (!paths.is_empty()).then_some(paths);
+                    detail.num_files = Some(count as f64);
+                }
+                _ if tool == SearchToolName::Grep => {
+                    // Claude also returns Grep results as a single output string.
+                    detail.content =
+                        Some(out["output"].as_str()?.to_owned()).filter(|s| !s.is_empty());
+                    detail.num_files = Some(0.0);
+                    return Some(ToolCallDetail::Search(Box::new(detail)));
+                }
+                _ => return None,
+            }
+            if tool == SearchToolName::Glob {
+                detail.duration_ms = Some(out["durationMs"].as_f64()?);
+                detail.truncated = Some(out["truncated"].as_bool()?);
+            } else {
+                if let Some(content) = out.get("content") {
+                    detail.content = Some(content.as_str()?.to_owned()).filter(|s| !s.is_empty());
+                }
+                if let Some(mode) = out.get("mode") {
+                    detail.mode = Some(serde_json::from_value(mode.clone()).ok()?);
+                }
+                if let Some(count) = out.get("numMatches") {
+                    detail.num_matches = Some(count.as_u64()? as f64);
+                }
+            }
+        }
+        SearchToolName::WebSearch => {
+            out["query"].as_str()?;
+            let mut hits = Vec::new();
+            let mut annotations = Vec::new();
+            for entry in out["results"].as_array()? {
+                if let Some(text) = entry.as_str() {
+                    annotations.push(text.to_owned());
+                } else {
+                    entry["tool_use_id"].as_str()?;
+                    for hit in entry["content"].as_array()? {
+                        hits.push(SearchWebResult {
+                            title: hit["title"].as_str()?.to_owned(),
+                            url: hit["url"].as_str()?.to_owned(),
+                        });
+                    }
+                }
+            }
+            detail.web_results = (!hits.is_empty()).then_some(hits);
+            detail.annotations = (!annotations.is_empty()).then_some(annotations);
+            detail.duration_seconds = Some(out["durationSeconds"].as_f64()?);
+        }
+        SearchToolName::Search => {}
+    }
+    Some(ToolCallDetail::Search(Box::new(detail)))
+}
+
+fn fetch_detail(input: &BTreeMap<String, Value>, output: Option<&Value>) -> Option<ToolCallDetail> {
+    let prompt = input.get("prompt");
+    let url = input
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty() && prompt.is_none_or(Value::is_string));
+    // Claude may emit a tool before its arguments have streamed in.
+    let url = match (url, output) {
+        (Some(url), _) => url,
+        (None, None) => "",
+        (None, Some(out)) if input.is_empty() => {
+            out["url"].as_str().filter(|url| !url.is_empty())?
+        }
+        _ => return None,
+    };
+    let mut detail = paseo_protocol::FetchToolCallDetail {
+        url: url.to_owned(),
+        prompt: prompt
+            .and_then(Value::as_str)
+            .filter(|text| !url.is_empty() && !text.is_empty())
+            .map(ToOwned::to_owned),
+        result: None,
+        code: None,
+        code_text: None,
+        bytes: None,
+        duration_ms: None,
+    };
+    if let Some(out) = output {
+        out["url"].as_str()?;
+        detail.result = Some(out["result"].as_str()?.to_owned()).filter(|s| !s.is_empty());
+        detail.code = Some(out["code"].as_i64()? as f64);
+        detail.code_text = Some(out["codeText"].as_str()?.to_owned()).filter(|s| !s.is_empty());
+        detail.bytes = Some(out["bytes"].as_u64()? as f64);
+        detail.duration_ms = Some(out["durationMs"].as_f64()?);
+    }
+    Some(ToolCallDetail::Fetch(Box::new(detail)))
+}
+
 fn tool_detail(
     name: &str,
     input: &BTreeMap<String, Value>,
     output: Option<Value>,
 ) -> ToolCallDetail {
+    use paseo_protocol::SearchToolName;
+    let result = output.as_ref().filter(|value| !value.is_null());
+    let detail = match name {
+        "Grep" => search_detail(SearchToolName::Grep, input, result),
+        "Glob" => search_detail(SearchToolName::Glob, input, result),
+        "WebSearch" => search_detail(SearchToolName::WebSearch, input, result),
+        "WebFetch" => fetch_detail(input, result),
+        _ => None,
+    };
+    if let Some(detail) = detail {
+        return detail;
+    }
     let output_text = output_text(output.as_ref());
     match name {
         "Bash" | "PowerShell" => {
@@ -5049,6 +5191,82 @@ mod tests {
     ) -> Vec<AgentStreamEvent> {
         let frame = crate::ClaudeWireCodec::decode_line(&frame.to_string()).expect("stream-json");
         translator.translate_frame(&frame)
+    }
+
+    #[test]
+    fn claude_search_and_fetch_details() {
+        fn detail(events: Vec<AgentStreamEvent>) -> Value {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { detail, .. } => Some(json!(detail)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call")
+        }
+        for (name, input, mut expected, output, extra) in [
+            (
+                "Grep",
+                json!({"pattern":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+                json!({"filenames":["a"],"numFiles":1,"mode":"content","numMatches":2,"content":"foo foo"}),
+                json!({"filePaths":["a"],"numFiles":1.0,"mode":"content","numMatches":2.0,"content":"foo foo"}),
+            ),
+            (
+                "Grep",
+                json!({"q":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+                json!({"output":"a:foo"}),
+                json!({"content":"a:foo","numFiles":0.0}),
+            ),
+            (
+                "Glob",
+                json!({"pattern":"*.rs"}),
+                json!({"type":"search","toolName":"glob","query":"*.rs"}),
+                json!({"filenames":[],"numFiles":0,"durationMs":5,"truncated":false}),
+                json!({"numFiles":0.0,"durationMs":5.0,"truncated":false}),
+            ),
+            (
+                "WebSearch",
+                json!({"query":"rust"}),
+                json!({"type":"search","toolName":"web_search","query":"rust"}),
+                json!({"query":"rust","results":["note",{"tool_use_id":"id","content":[{"title":"Rust","url":"https://rust-lang.org"}]}],"durationSeconds":1.5}),
+                json!({"annotations":["note"],"webResults":[{"title":"Rust","url":"https://rust-lang.org"}],"durationSeconds":1.5}),
+            ),
+            (
+                "WebFetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+                json!({"url":"https://example.org/","result":"ok","bytes":2,"code":200,"codeText":"OK","durationMs":4}),
+                json!({"result":"ok","bytes":2.0,"code":200.0,"codeText":"OK","durationMs":4.0}),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            let started = translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":name,"input":input}
+                    ]}
+                }),
+            );
+            assert_eq!(detail(started), expected, "{name}");
+            let finished = translate_json(
+                &mut translator,
+                json!({
+                    "type":"user","uuid":"u","session_id":"s","tool_use_result":output,
+                    "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":"done"}]}
+                }),
+            );
+            expected
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(detail(finished), expected, "{name}");
+        }
     }
 
     #[test]

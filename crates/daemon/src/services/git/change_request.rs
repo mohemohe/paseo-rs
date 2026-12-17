@@ -193,7 +193,7 @@ impl GithubChangeRequests {
             .clone();
         let host = host.to_owned();
         let program = self.program.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::services::change_requests::spawn_poll_blocking(move || {
             let mut cached = probe.lock().expect("GitHub watch probe");
             if let Some((when, result)) = *cached
                 && (result.is_ok() || when.elapsed() < super::resolver::RETRY)
@@ -361,7 +361,7 @@ impl GithubChangeRequests {
             let program = self.program.clone();
             let failure = format!("Could not read {url}.");
             let fallback = failure.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::services::change_requests::spawn_poll_blocking(move || {
                 let gh = GhCli {
                     program: &program,
                     cwd: Path::new("."),

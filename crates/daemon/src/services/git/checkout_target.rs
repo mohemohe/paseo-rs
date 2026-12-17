@@ -68,7 +68,20 @@ impl super::GitRuntimeService {
         }
         let forge = resolved.or(forge).unwrap_or("github");
         if matches!(forge, "gitea" | "forgejo" | "codeberg") {
-            return super::gitea::checkout_target(&inner.tea_program, cwd, forge, number, supplied);
+            let location = parse_git_remote_location(&url).ok_or("Invalid Gitea origin")?;
+            let host = match &target {
+                ForgeTarget::Gitea { web_host, .. } => web_host,
+                _ => &location.host,
+            };
+            return super::gitea::checkout_target(
+                &inner.tea_program,
+                cwd,
+                forge,
+                host,
+                &url,
+                number,
+                supplied,
+            );
         }
         if forge == "gitlab" {
             let location = parse_git_remote_location(&url)

@@ -26,6 +26,9 @@ const AUTO_MERGE: &str = "Direct merge is not available because auto-merge is al
 const NO_NUMBER: &str = "Unable to determine current change request number for merge";
 
 impl GitRuntimeService {
+    // Both Gitea and Forgejo use tea for create and direct merge.
+    pub(crate) const PR_WRITE_UNSUPPORTED_FORGES: &[&str] = &[];
+
     pub(crate) async fn handle_pr_create(
         &self,
         ctx: &SessionContext,

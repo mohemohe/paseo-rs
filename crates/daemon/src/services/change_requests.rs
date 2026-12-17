@@ -193,11 +193,32 @@ struct Registration {
     reply: Reply,
 }
 
+tokio::task_local! {
+    static POLL_SLOT: Arc<tokio::sync::OwnedSemaphorePermit>;
+}
+
+// Dropping a watch cancels its async read, but a running CLI cannot be
+// cancelled. Keep its slot alive until the blocking closure returns.
+pub(super) fn spawn_poll_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> JoinHandle<T> {
+    let slot = POLL_SLOT.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        work()
+    })
+}
+
 impl State {
-    fn slots_for(&mut self, url: &str) -> Arc<Semaphore> {
-        let host = paseo_core::http_url::parse_http_url(url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
+    fn slots_for(&mut self, cr: &ResolvedChangeRequest) -> Arc<Semaphore> {
+        let host = paseo_core::http_url::parse_http_url(&cr.url)
+            .map(|url| match cr.forge.as_str() {
+                "gitea" | "forgejo" | "codeberg" => url.origin().ascii_serialization(),
+                _ => match url.port() {
+                    Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+                    None => url.host_str().unwrap_or_default().to_owned(),
+                },
+            })
             .unwrap_or_default();
         if let Some(slots) = self.poll_slots.get(&host).and_then(Weak::upgrade) {
             return slots;
@@ -453,7 +474,7 @@ impl ChangeRequestWatches {
         state: &'a mut State,
         cr: ResolvedChangeRequest,
     ) -> &'a mut Worker {
-        let slots = state.slots_for(&cr.url);
+        let slots = state.slots_for(&cr);
         state.workers.entry(cr.url.clone()).or_insert_with(|| {
             let (wake, changes) = watch::channel(());
             let task = tokio::spawn(Self::observe(Arc::downgrade(self), cr, slots, changes));
@@ -485,7 +506,7 @@ impl ChangeRequestWatches {
             let group = state.groups.get(&cr.url);
             let registering = !state.workers[&cr.url].registrations.is_empty();
             let active = group.filter(|g| !g.watchers.is_empty());
-            let seen = active.map(|g| g.seen_activity.iter().cloned().collect());
+            let seen = active.map(|g| Arc::new(g.seen_activity.iter().cloned().collect()));
             let delay = if initial || registering {
                 this.timing.initial_delay
             } else if cr.forge == "github" {
@@ -508,13 +529,33 @@ impl ChangeRequestWatches {
                 }
                 sleep(delay).await;
                 loop {
-                    let permit = slots.acquire().await.expect("poll semaphore stays open");
-                    if !registering && let Some(until) = fetcher.paused_until(&cr) {
+                    let permit = slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("poll semaphore stays open");
+                    if !registering
+                        && let Some(until) = fetcher
+                            .paused_until(&cr)
+                            .or_else(|| cr.gitea_paused_until())
+                    {
                         drop(permit);
                         sleep_until(until).await;
                         continue;
                     }
-                    return fetcher.fetch_known(&cr, seen.map(Arc::new)).await;
+                    let result = POLL_SLOT
+                        .scope(Arc::new(permit), async {
+                            fetcher.fetch_known(&cr, seen.clone()).await
+                        })
+                        .await;
+                    // Admission can race another poll receiving a 429.
+                    if !registering
+                        && let Err(error) = &result
+                        && cr.gitea_deferred(error)
+                    {
+                        continue;
+                    }
+                    return result;
                 }
             };
             tokio::pin!(read);
@@ -705,17 +746,158 @@ impl ChangeRequestWatches {
 }
 
 #[cfg(test)]
-#[test]
-fn poll_slots_limit_each_host_independently() {
-    let mut state = State::default();
-    let first = state.slots_for("https://a.example/o/r/pulls/1");
-    let second = state.slots_for("https://a.example/o/r/pulls/2");
-    let third = state.slots_for("https://a.example/o/other/pulls/3");
-    let other = state.slots_for("https://b.example/o/r/pulls/1");
-    let one = first.try_acquire().unwrap();
-    let _two = second.try_acquire().unwrap();
-    assert!(third.try_acquire().is_err());
-    let _independent = other.try_acquire().unwrap();
-    drop(one);
-    let _next = third.try_acquire().unwrap();
+mod poll_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    fn request(port: u16, id: u32) -> ResolvedChangeRequest {
+        ResolvedChangeRequest {
+            forge: "gitea".into(),
+            url: format!("https://forge.example:{port}/o/r/pulls/{id}"),
+        }
+    }
+
+    #[test]
+    fn poll_slots_distinguish_ports_and_share_an_instance() {
+        let mut state = State::default();
+        for forge in ["gitea", "gitlab"] {
+            let cr = |port, id| ResolvedChangeRequest {
+                forge: forge.into(),
+                ..request(port, id)
+            };
+            let first = state.slots_for(&cr(8443, 1));
+            assert!(Arc::ptr_eq(&first, &state.slots_for(&cr(8443, 2))));
+            assert!(!Arc::ptr_eq(&first, &state.slots_for(&cr(9443, 1))));
+        }
+    }
+
+    type Started = (String, oneshot::Sender<()>);
+    struct Fixture(mpsc::UnboundedSender<Started>);
+
+    impl ChangeRequestFetcher for Fixture {
+        fn resolve(&self, _: &str) -> BoxFuture<'_, Result<ResolvedChangeRequest, String>> {
+            unreachable!()
+        }
+
+        fn fetch(
+            &self,
+            cr: &ResolvedChangeRequest,
+        ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
+            let url = cr.url.clone();
+            let started = self.0.clone();
+            Box::pin(async move {
+                spawn_poll_blocking(move || {
+                    let (release, wait) = oneshot::channel();
+                    if started.send((url, release)).is_ok() {
+                        let _ = wait.blocking_recv();
+                    }
+                })
+                .await
+                .unwrap();
+                Err("finished".into())
+            })
+        }
+    }
+
+    impl ChangeRequestSink for Fixture {
+        fn withdraw_pending<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            unreachable!()
+        }
+
+        fn deliver(&self, _: &str, _: &str, _: &str, _: &str) -> BoxFuture<'_, Result<(), String>> {
+            unreachable!()
+        }
+    }
+
+    fn setup() -> (Arc<ChangeRequestWatches>, mpsc::UnboundedReceiver<Started>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let fixture = Arc::new(Fixture(tx));
+        let service = ChangeRequestWatches::new(
+            PathBuf::new(),
+            fixture.clone(),
+            fixture,
+            WatchTiming {
+                initial_delay: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        (service, rx)
+    }
+
+    async fn start(service: &Arc<ChangeRequestWatches>, cr: ResolvedChangeRequest) {
+        let mut state = service.state.lock().await;
+        service
+            .start_worker(&mut state, cr)
+            .registrations
+            .push(Registration {
+                agent_id: "agent".into(),
+                is_active: Box::new(|_| true),
+                reply: oneshot::channel().0,
+            });
+    }
+
+    async fn next(
+        rx: &mut mpsc::UnboundedReceiver<Started>,
+        cr: &ResolvedChangeRequest,
+    ) -> oneshot::Sender<()> {
+        let (url, release) = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(url, cr.url);
+        release
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_holds_slot_until_blocking_fetch_finishes() {
+        let (service, mut rx) = setup();
+        let cr = request(8443, 1);
+        start(&service, cr.clone()).await;
+        let release = next(&mut rx, &cr).await;
+        let mut state = service.state.lock().await;
+        let slots = state.slots_for(&cr);
+        let worker = state.workers.remove(&cr.url).unwrap();
+        drop(state);
+        drop(worker.wake);
+        worker.task.await.unwrap();
+        assert_eq!(slots.available_permits(), 1);
+        release.send(()).unwrap();
+        let _both = timeout(Duration::from_secs(5), slots.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn poll_slots_limit_each_host_independently() {
+        let (service, mut rx) = setup();
+        let first = request(8443, 1);
+        let second = request(8443, 2);
+        let third = request(8443, 3);
+        let other = request(9443, 1);
+        start(&service, first.clone()).await;
+        let release = next(&mut rx, &first).await;
+        start(&service, second.clone()).await;
+        let _second = next(&mut rx, &second).await;
+        assert_eq!(
+            service
+                .state
+                .lock()
+                .await
+                .slots_for(&first)
+                .available_permits(),
+            0
+        );
+        start(&service, third.clone()).await;
+        start(&service, other.clone()).await;
+        let _other = next(&mut rx, &other).await;
+        assert!(rx.try_recv().is_err());
+        release.send(()).unwrap();
+        let _third = next(&mut rx, &third).await;
+    }
 }

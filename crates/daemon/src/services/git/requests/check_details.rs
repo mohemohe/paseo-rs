@@ -162,6 +162,7 @@ const DETAILS_TTL: Duration = Duration::from_secs(30);
 
 #[derive(PartialEq)]
 struct DetailsKey {
+    host: String,
     cwd: String,
     owner: String,
     name: String,
@@ -170,7 +171,7 @@ struct DetailsKey {
 }
 
 type DetailsSlot = Arc<Mutex<Option<(Instant, CheckDetails)>>>;
-type LogKey = (u64, String);
+type LogKey = (String, u64, String);
 type LogTail = (String, bool);
 
 #[derive(Default)]
@@ -267,13 +268,14 @@ fn github_details(
     cache: &CheckCache,
     request: &CheckoutForgeGetCheckDetailsRequest,
 ) -> Result<CheckDetails, String> {
-    cached_details(cache, request, |path| {
+    cached_details(cache, gh.host, request, |path| {
         gh.run(&["api", path]).map_err(|e| e.message())
     })
 }
 
 fn cached_details(
     cache: &CheckCache,
+    host: &str,
     request: &CheckoutForgeGetCheckDetailsRequest,
     api: impl Fn(&str) -> Result<String, String>,
 ) -> Result<CheckDetails, String> {
@@ -285,6 +287,7 @@ fn cached_details(
         .ok_or("GitHub getCheckDetails requires checkRunId")?;
     cache.details(
         DetailsKey {
+            host: host.to_owned(),
             cwd: expand_tilde(&request.cwd),
             owner: owner.clone(),
             name: name.clone(),
@@ -330,11 +333,14 @@ fn cached_details(
                         url: job.html_url,
                         ..Default::default()
                     };
-                    if let Some((tail, capped)) = cache
-                        .log((job.id, job.completed_at.unwrap_or_default()), || {
-                            api(&format!("{repo}/actions/jobs/{}/logs", job.id))
-                        })
-                    {
+                    if let Some((tail, capped)) = cache.log(
+                        (
+                            host.to_owned(),
+                            job.id,
+                            job.completed_at.unwrap_or_default(),
+                        ),
+                        || api(&format!("{repo}/actions/jobs/{}/logs", job.id)),
+                    ) {
                         failed.log_tail = Some(tail);
                         failed.log_truncated = Some(capped);
                         truncated |= capped;
@@ -373,7 +379,7 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn repeated_details_reuse_fetch_and_logs_survive_invalidation() {
+    fn details_and_logs_are_host_scoped_and_logs_survive_invalidation() {
         let cache = CheckCache::default();
         let mut request = CheckoutForgeGetCheckDetailsRequest {
             cwd: "/checkout".into(),
@@ -398,14 +404,34 @@ mod tests {
             }
             .to_owned())
         };
-        let first = cached_details(&cache, &request, api).unwrap();
+        let first = cached_details(&cache, "github.com", &request, api).unwrap();
         assert_eq!(first.failed_jobs[0].log_tail.as_deref(), Some("failed"));
         assert_eq!(calls.get(), 4);
         request.request_id = "second".into();
-        assert_eq!(cached_details(&cache, &request, api).unwrap(), first);
+        assert_eq!(
+            cached_details(&cache, "github.com", &request, api).unwrap(),
+            first
+        );
         assert_eq!(calls.get(), 4);
+        let enterprise = cached_details(&cache, "git.example.org", &request, |path| {
+            let value = api(path)?;
+            Ok(if path.ends_with("/logs") {
+                "enterprise".into()
+            } else {
+                value
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            enterprise.failed_jobs[0].log_tail.as_deref(),
+            Some("enterprise")
+        );
+        assert_eq!(calls.get(), 8);
         cache.invalidate(&request.cwd);
-        assert_eq!(cached_details(&cache, &request, api).unwrap(), first);
-        assert_eq!(calls.get(), 7);
+        assert_eq!(
+            cached_details(&cache, "github.com", &request, api).unwrap(),
+            first
+        );
+        assert_eq!(calls.get(), 11);
     }
 }

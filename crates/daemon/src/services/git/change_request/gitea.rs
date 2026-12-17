@@ -1,5 +1,5 @@
 //! Gitea-family change requests use the login for the exact installation URL.
-use super::super::gitea::{Tea, check_sources, encode, probe_brand, repo_path};
+use super::super::gitea::{StatusPoll, Tea, check_sources, encode, probe_brand, repo_path};
 use super::{
     Activity, ActivityKind, ChangeRequestSnapshotData, ChangeRequestStatus, Check, CheckState,
     RequestState, parse_http_url,
@@ -13,6 +13,24 @@ use std::{
 };
 
 const INVALID: &str = "Enter a Gitea, Forgejo, or Codeberg pull request URL.";
+
+impl super::ResolvedChangeRequest {
+    pub(crate) fn gitea_paused_until(&self) -> Option<tokio::time::Instant> {
+        match self.forge.as_str() {
+            "gitea" | "forgejo" | "codeberg" => {
+                StatusPoll::deferred_until(&Pull::parse(&self.url).ok()?.base).map(Into::into)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn gitea_deferred(&self, error: &str) -> bool {
+        matches!(self.forge.as_str(), "gitea" | "forgejo" | "codeberg")
+            && (error.starts_with("Gitea rate limit reached for ")
+                || error == "Gitea API returned HTTP 429"
+                || self.gitea_paused_until().is_some())
+    }
+}
 
 struct Pull {
     base: String,
@@ -86,12 +104,7 @@ impl Pull {
             .iter()
             .find_map(|login| {
                 let name = login["name"].as_str().filter(|s| !s.is_empty())?;
-                let url = parse_http_url(login["url"].as_str()?).ok()?;
-                let base = format!(
-                    "{}{}",
-                    url.origin().ascii_serialization(),
-                    url.path().trim_end_matches('/')
-                );
+                let base = super::super::gitea::installation_base(login["url"].as_str()?)?;
                 (base == self.base).then(|| name.to_owned())
             })
             .ok_or_else(|| format!("No tea login for {}", self.base))
@@ -146,12 +159,14 @@ pub(super) async fn fetch(
     let pull = Pull::parse(url)?;
     let program = program.to_owned();
     let mut reviews = std::mem::take(cache);
-    let (snapshot, updated) = tokio::task::spawn_blocking(move || {
+    let (snapshot, updated) = crate::services::change_requests::spawn_poll_blocking(move || {
         let tea = Tea {
             program: &program,
             cwd: Path::new("."),
         };
+        let poll = StatusPoll::begin(&pull.base)?;
         let login = pull.login(&tea)?;
+        let tea = tea.status_read(&poll);
         let repo = repo_path(&pull.owner, &pull.repo);
         let api = |path: &str| tea.api::<Value>(&login, &format!("{repo}/{path}"));
         let number = pull.number;
@@ -238,6 +253,7 @@ pub(super) async fn fetch(
             },
             activity,
         };
+        poll.success();
         Ok::<_, String>((data, reviews))
     })
     .await

@@ -100,80 +100,91 @@ impl SearchFs {
         path: &Path,
         operation: impl FnOnce(&Path, &AtomicBool) -> Option<T> + Send + 'static,
     ) -> Option<T> {
-        tokio::time::timeout(self.timeout, async {
-            let mut permit = None;
-            loop {
-                if self.cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                // Each filesystem operation has a distinct result type.
-                let kind = TypeId::of::<T>();
-                let flight = {
-                    let mut paths = IN_FLIGHT.lock().unwrap();
-                    if let Some(active) = paths.get(path) {
-                        // No remaining waiters means this path already stalled.
-                        let live = active.waiters.upgrade()?;
-                        Some((
-                            active.result.subscribe(),
-                            (active.kind == kind).then_some(live),
-                            None,
-                        ))
-                    } else if let Some(slot) = permit.take() {
-                        // Stalled calls retain their worker after releasing their slot.
-                        if paths.len() >= MAX_WORKERS {
-                            return None;
-                        }
-                        let waiters = Arc::new(Waiters {
-                            cancelled: Arc::default(),
-                            _permit: slot,
-                        });
-                        let (result, rx) = tokio::sync::watch::channel(None);
-                        paths.insert(
-                            path.to_owned(),
-                            Flight {
-                                kind,
-                                result: result.clone(),
-                                waiters: Arc::downgrade(&waiters),
-                            },
-                        );
-                        Some((
-                            rx,
-                            Some(waiters),
-                            Some((Reservation(path.to_owned()), result)),
-                        ))
-                    } else {
-                        None
-                    }
-                };
-                let Some((mut rx, waiters, start)) = flight else {
-                    // Recheck the path after queuing in case another caller started it.
-                    permit = Some(SLOTS.acquire().await.ok()?);
-                    continue;
-                };
-                drop(permit.take());
-                let Some(waiters) = waiters else {
-                    // A different operation holds the path. Retry within our original budget.
-                    let _ = rx.changed().await;
-                    continue;
-                };
-                if let Some((slot, result)) = start {
-                    let cancelled = waiters.cancelled.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let value = if cancelled.load(Ordering::Relaxed) {
-                            None
-                        } else {
-                            operation(&slot.0, &cancelled).map(|v| Arc::new(v) as Arc<_>)
-                        };
-                        drop(slot);
-                        let _ = result.send(value);
-                    });
-                }
-                rx.changed().await.ok()?;
-                return rx.borrow().as_ref()?.downcast_ref::<T>().cloned();
+        self.call_with_slots(&SLOTS, path, operation).await
+    }
+
+    async fn call_with_slots<T: Clone + Send + Sync + 'static>(
+        &self,
+        slots: &'static tokio::sync::Semaphore,
+        path: &Path,
+        operation: impl FnOnce(&Path, &AtomicBool) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        let mut permit = None;
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return None;
             }
-        })
-        .await
-        .ok()?
+            // Each filesystem operation has a distinct result type.
+            let kind = TypeId::of::<T>();
+            let flight = {
+                let mut paths = IN_FLIGHT.lock().unwrap();
+                if let Some(active) = paths.get(path) {
+                    // No remaining waiters means this path already stalled.
+                    let live = active.waiters.upgrade()?;
+                    Some((
+                        active.result.subscribe(),
+                        (active.kind == kind).then_some(live),
+                        None,
+                    ))
+                } else if let Some(slot) = permit.take() {
+                    // Stalled calls retain their worker after releasing their slot.
+                    if paths.len() >= MAX_WORKERS {
+                        return None;
+                    }
+                    let waiters = Arc::new(Waiters {
+                        cancelled: Arc::default(),
+                        _permit: slot,
+                    });
+                    let (result, rx) = tokio::sync::watch::channel(None);
+                    paths.insert(
+                        path.to_owned(),
+                        Flight {
+                            kind,
+                            result: result.clone(),
+                            waiters: Arc::downgrade(&waiters),
+                        },
+                    );
+                    Some((
+                        rx,
+                        Some(waiters),
+                        Some((Reservation(path.to_owned()), result)),
+                    ))
+                } else {
+                    None
+                }
+            };
+            let Some((mut rx, waiters, start)) = flight else {
+                // Recheck the path after queuing in case another caller started it.
+                permit = Some(slots.acquire().await.ok()?);
+                continue;
+            };
+            drop(permit.take());
+            let Some(waiters) = waiters else {
+                // The worker can keep its sender alive after its own waiters expire.
+                let _ = tokio::time::timeout(self.timeout, rx.changed())
+                    .await
+                    .ok()?;
+                continue;
+            };
+            let deadline = tokio::time::Instant::now() + self.timeout;
+            if let Some((slot, result)) = start {
+                let cancelled = waiters.cancelled.clone();
+                tokio::task::spawn_blocking(move || {
+                    let value = if cancelled.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        operation(&slot.0, &cancelled).map(|v| Arc::new(v) as Arc<_>)
+                    };
+                    drop(slot);
+                    let _ = result.send(value);
+                });
+            }
+            tokio::time::timeout_at(deadline, rx.changed())
+                .await
+                .ok()?
+                .ok()?;
+            return rx.borrow().as_ref()?.downcast_ref::<T>().cloned();
+        }
     }
 
     async fn resolve(&self, path: &Path) -> Option<PathBuf> {
@@ -1136,6 +1147,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_call_gets_full_timeout_after_slot_release() {
+        static TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CALLS);
+        let root = tempdir().unwrap();
+        let holders = SearchFs {
+            timeout: Duration::from_secs(10),
+            ..SearchFs::default()
+        };
+        let mut blocked = Vec::new();
+        for i in 0..2 {
+            let path = root.path().join(i.to_string());
+            let fs = holders.clone();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let task = tokio::spawn(async move {
+                fs.call_with_slots(&TEST_SLOTS, &path, move |_, _| {
+                    started.send(()).unwrap();
+                    wait.recv().ok()
+                })
+                .await
+            });
+            tokio::time::timeout(holders.timeout, ready)
+                .await
+                .unwrap()
+                .unwrap();
+            blocked.push((release, task));
+        }
+
+        let fs = SearchFs {
+            timeout: Duration::from_secs(1),
+            ..SearchFs::default()
+        };
+        let path = root.path().join("queued");
+        let mut third = Box::pin(fs.call_with_slots(&TEST_SLOTS, &path, |_, _| Some(42)));
+        // Keep polling past the operation budget while both slots are occupied.
+        assert!(
+            tokio::time::timeout(fs.timeout * 2, &mut third)
+                .await
+                .is_err()
+        );
+
+        let (release, first) = blocked.pop().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(holders.timeout, third).await.unwrap(),
+            Some(42)
+        );
+        assert_eq!(first.await.unwrap(), Some(()));
+        let (release, second) = blocked.pop().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(second.await.unwrap(), Some(()));
+    }
+
+    #[tokio::test]
     async fn stalled_calls_leave_room_for_healthy_search() {
         let state = tempdir().unwrap();
         let root = tempdir().unwrap();
@@ -1199,6 +1263,49 @@ mod tests {
         assert!(fs.resolve(root.path()).await.is_none());
         assert!(fs.metadata(root.path()).await.is_none());
         assert!(fs.call(root.path(), fs.read).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_other_operation_skips_to_healthy_sibling() {
+        static TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        for name in ["a-stalled", "b-healthy"] {
+            let folder = root.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("needle.txt"), "").unwrap();
+        }
+        let path = root.path().canonicalize().unwrap().join("a-stalled");
+        let owner = SearchFs::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut call = Box::pin(owner.call_with_slots(&TEST_SLOTS, &path, move |_, _| {
+            started.send(()).unwrap();
+            wait.recv().ok()
+        }));
+        tokio::select! {
+            result = &mut call => panic!("unexpected completion: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+
+        let filesystem = SearchFs {
+            timeout: Duration::from_millis(100),
+            ..SearchFs::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with_fs(
+                state.path().to_owned(),
+                request(root.path(), "needle"),
+                filesystem,
+            ),
+        )
+        .await
+        .unwrap();
+        drop(call);
+        drop(release);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "b-healthy/needle.txt");
     }
 
     #[tokio::test]
