@@ -1530,6 +1530,19 @@ impl ComposerStore {
         }
     }
 
+    fn record_attachments(&mut self, message_id: String, mut attachments: Vec<ComposerAttachment>) {
+        self.drop_thumbnails(&attachments);
+        // Timeline images have their own thumbnails. Keep local chip metadata,
+        // including the plugin source id that never went over the wire.
+        attachments.retain(|attachment| {
+            !matches!(attachment.kind, AttachmentKind::Image(_))
+                && attachment.restored_image_path().is_none()
+        });
+        if !attachments.is_empty() {
+            self.recorded_attachments.insert(message_id, attachments);
+        }
+    }
+
     pub(crate) fn drop_attachments(&mut self, key: &ComposerDraftKey) {
         if let Some(removed) = self.attachments.remove(key) {
             for attachment in removed {
@@ -4127,8 +4140,11 @@ fn finish_creation(
     let tab_closed = creation
         .as_ref()
         .is_some_and(|creation| creation.tab_closed);
-    if let Some(creation) = &creation {
-        state.compose.drop_thumbnails(&creation.attachments);
+    if let Some(creation) = creation {
+        state.compose.record_attachments(
+            crate::bridge_composer::initial_message_id(agent_id),
+            creation.attachments,
+        );
     }
     let draft_tab = key
         .draft_tab_id()
@@ -4336,20 +4352,10 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
         .map(|(send_id, _)| *send_id)
         .collect();
     for send_id in recorded {
-        if let Some(mut pending) = state.compose.pending_sends.remove(&send_id) {
-            state.compose.drop_thumbnails(&pending.attachments);
-            // Timeline images have their own thumbnails. Keep local chip metadata,
-            // including the plugin source id that never went over the wire.
-            pending.attachments.retain(|attachment| {
-                !matches!(attachment.kind, AttachmentKind::Image(_))
-                    && attachment.restored_image_path().is_none()
-            });
-            if !pending.attachments.is_empty() {
-                state
-                    .compose
-                    .recorded_attachments
-                    .insert(pending.sent_id, pending.attachments);
-            }
+        if let Some(pending) = state.compose.pending_sends.remove(&send_id) {
+            state
+                .compose
+                .record_attachments(pending.sent_id, pending.attachments);
         }
     }
 }

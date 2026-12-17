@@ -5897,3 +5897,31 @@ fn t6_plugin_chip_survives_recorded_send() {
     let chip = format!("timeline-entry-recorded-attachment-{}", attachment.id);
     assert!(rt.find(&chip).is_some());
 }
+
+#[test]
+fn t6_plugin_chip_survives_draft_creation() {
+    let (mut state, received) = live_state();
+    open_new_agent_tab(&mut state);
+    drain(&received);
+    pick_plugin_task(&mut state, &received, "tasks", "Tasks");
+    let key = state.selected_composer_key().unwrap();
+    let attachment = state.compose.attachments[&key][0].clone();
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::CreateAgent(request)] = commands.as_slice() else {
+        panic!("unexpected submission {commands:?}");
+    };
+    let agent_id = request.agent_id.clone();
+    let id = crate::bridge_composer::initial_message_id(&agent_id);
+    rt.update(move |state, _| agent_created(state, &key.workspace_id, &key.agent_id, &agent_id));
+    assert_eq!(
+        rt.state
+            .compose
+            .recorded_attachments
+            .get(&id)
+            .map(Vec::as_slice),
+        Some(std::slice::from_ref(&attachment))
+    );
+}
