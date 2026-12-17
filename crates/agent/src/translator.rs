@@ -4192,6 +4192,40 @@ impl BlockState {
             reasoning_released: false,
         }
     }
+
+    // The un-emitted suffix holds a possible opening tag or unfinished envelope.
+    fn emit_assistant(&mut self, id: &str, finished: bool, output: &mut Vec<AgentStreamEvent>) {
+        use crate::subagents::{NOTIFICATION_CLOSE as CLOSE, NOTIFICATION_OPEN as OPEN};
+
+        let mut cursor = self.emitted;
+        while let Some(offset) = self.text[cursor..].find(OPEN) {
+            cursor += offset;
+            let Some(end) = self.text[cursor..].find(CLOSE) else {
+                break;
+            };
+            self.text.drain(cursor..cursor + end + CLOSE.len());
+        }
+        let tail = &self.text[cursor..];
+        let end = if finished {
+            self.text.len()
+        } else if tail.starts_with(OPEN) {
+            cursor
+        } else {
+            tail.rfind('<')
+                .filter(|&i| OPEN.starts_with(&tail[i..]))
+                .map_or(self.text.len(), |i| cursor + i)
+        };
+        if end > self.emitted {
+            output.push(timeline(
+                AgentTimelineItem::AssistantMessage {
+                    text: self.text[self.emitted..end].to_string(),
+                    message_id: Some(id.to_string()),
+                },
+                None,
+            ));
+            self.emitted = end;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -4268,15 +4302,8 @@ impl TimelineAssembler {
                         let block = state
                             .slot(index)
                             .insert(BlockState::new(kind, text.to_owned()));
-                        if kind == FragmentKind::Assistant && !text.is_empty() {
-                            output.push(timeline(
-                                AgentTimelineItem::AssistantMessage {
-                                    text: text.to_string(),
-                                    message_id: Some(message_id.clone()),
-                                },
-                                None,
-                            ));
-                            block.emitted = text.len();
+                        if kind == FragmentKind::Assistant {
+                            block.emit_assistant(&message_id, false, &mut output);
                         }
                     }
                 }
@@ -4310,14 +4337,23 @@ impl TimelineAssembler {
                     block.kind = kind;
                     block.text.push_str(text);
                     if kind == FragmentKind::Assistant {
-                        output.push(timeline(
-                            AgentTimelineItem::AssistantMessage {
-                                text: text.to_string(),
-                                message_id: Some(message_id.clone()),
-                            },
-                            None,
-                        ));
-                        block.emitted += text.len();
+                        block.emit_assistant(&message_id, false, &mut output);
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(block) = self
+                    .messages
+                    .get_mut(&message_id)
+                    .and_then(|state| state.blocks.get_mut(index))
+                    .and_then(Option::as_mut)
+                    && block.kind == FragmentKind::Assistant
+                {
+                    block.emit_assistant(&message_id, true, &mut output);
+                    // Notification-only blocks are removed from the snapshot.
+                    if block.text.is_empty() {
+                        block.snapshot_applied = true;
                     }
                 }
             }
@@ -4364,8 +4400,14 @@ impl TimelineAssembler {
                 .get_or_insert_with(|| BlockState::new(kind, String::new()));
             // An empty signed block must not erase buffered thinking deltas.
             if block.text != text && !(kind == FragmentKind::Reasoning && text.is_empty()) {
+                // A snapshot can complete a buffered envelope before block_stop.
+                if kind != FragmentKind::Assistant
+                    || block.emitted == block.text.len()
+                    || !text.starts_with(&block.text[..block.emitted])
+                {
+                    block.emitted = 0;
+                }
                 block.text = text;
-                block.emitted = 0;
                 block.reasoning_released = false;
             }
             block.snapshot_applied = true;

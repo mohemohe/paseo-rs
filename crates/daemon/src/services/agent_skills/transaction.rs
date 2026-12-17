@@ -19,7 +19,7 @@ enum Phase {
 struct Journal {
     owner: String,
     version: u8,
-    config_home: PathBuf,
+    config_home: Option<PathBuf>,
     phase: Phase,
     previous_selection: Selection,
     next_selection: Selection,
@@ -104,6 +104,48 @@ fn backup_name(index: usize, name: &str) -> PathBuf {
     Path::new("backup").join(index.to_string()).join(name)
 }
 
+// Anchor the name at its parent so creating the root doesn't change its lock.
+fn root_lock_key(root: &Path) -> io::Result<String> {
+    use std::fmt::Write;
+
+    let root = match root.canonicalize() {
+        Ok(real) => real,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => std::path::absolute(root)?,
+        Err(err) => return Err(err),
+    };
+    for parent in root.ancestors().skip(1) {
+        let anchor = match parent.canonicalize() {
+            Ok(real) => real,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let relative = root.strip_prefix(parent).unwrap();
+        #[cfg(unix)]
+        let mut key = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = anchor.metadata()?;
+            format!("{:x}-{:x}-", meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let mut key = {
+            let mut prefix = String::new();
+            for byte in anchor.as_os_str().as_encoded_bytes() {
+                write!(prefix, "{byte:02x}").unwrap();
+            }
+            prefix.push('-');
+            prefix
+        };
+        for byte in relative.as_os_str().as_encoded_bytes() {
+            write!(key, "{byte:02x}").unwrap();
+        }
+        return Ok(key);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "missing skills root parent",
+    ))
+}
+
 impl Targets {
     // Keep the pre-Gemini journal index for Codex.
     pub(super) fn roots(&self) -> [&Path; 4] {
@@ -129,19 +171,51 @@ impl Targets {
         // Serialize creation of missing roots without creating skill directories
         // during status/import. Existing roots may be shared via symlinks.
         let mut locks = vec![lock(home.join(".paseo-skills-home.lock"))?];
-        let mut roots = std::collections::BTreeSet::new();
+        let dir = home.join(".paseo-skills-locks");
+        fs::create_dir_all(&dir)?;
+        let mut keys = std::collections::BTreeSet::new();
         for root in self.roots() {
-            if root.is_dir() {
-                roots.insert(root.canonicalize()?);
-            }
+            match root_lock_key(root) {
+                Ok(key) => keys.insert(key),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+                // Unusable roots should only fail when written to.
+                Err(_) => continue,
+            };
         }
-        for root in roots {
-            locks.push(lock(root.join(".paseo-skills.lock"))?);
+        for key in keys {
+            locks.push(lock(dir.join(format!("{key}.lock")))?);
         }
         Ok(locks)
     }
 
     pub(super) fn recover(&self, committed: &Selection) -> io::Result<()> {
+        self.visit_transactions(|tx| {
+            let j = &tx.journal;
+            if j.version == 1 {
+                return tx.recover_v1();
+            }
+            if !tx.belongs_to(self)? {
+                return Ok(());
+            }
+            if matches!(j.phase, Phase::Converging)
+                && (j.explicit_commit || committed != &j.next_selection)
+            {
+                if committed != &j.previous_selection {
+                    return Err(io::Error::other(format!(
+                        "cannot safely recover {}",
+                        tx.dir.display()
+                    )));
+                }
+                tx.restore(self)?;
+            }
+            tx.discard()
+        })
+    }
+
+    fn visit_transactions(
+        &self,
+        mut visit: impl FnMut(Transaction) -> io::Result<()>,
+    ) -> io::Result<()> {
         for root in self.roots() {
             let parent = root.parent().unwrap();
             if !parent.is_dir() {
@@ -163,22 +237,9 @@ impl Targets {
                     continue;
                 };
                 let tx = Transaction { dir, journal };
-                if !tx.valid(self)? {
-                    continue;
+                if tx.valid(self) {
+                    visit(tx)?;
                 }
-                let j = &tx.journal;
-                if matches!(j.phase, Phase::Converging)
-                    && (j.explicit_commit || committed != &j.next_selection)
-                {
-                    if committed != &j.previous_selection {
-                        return Err(io::Error::other(format!(
-                            "cannot safely recover {}",
-                            tx.dir.display()
-                        )));
-                    }
-                    tx.restore(self)?;
-                }
-                tx.discard()?;
             }
         }
         Ok(())
@@ -194,6 +255,28 @@ impl Targets {
         let plan = &frozen.status;
         if plan.ops.is_empty() && frozen.revision == self.revision()? {
             return finish();
+        }
+        if !plan.ops.is_empty() {
+            self.visit_transactions(|tx| {
+                let journal = &tx.journal;
+                if journal.version == 2
+                    && matches!(journal.phase, Phase::Converging)
+                    && !tx.belongs_to(self)?
+                    && journal.entries.iter().any(|entry| {
+                        plan.ops.iter().any(|op| {
+                            self.roots()
+                                .iter()
+                                .any(|root| root.join(&op.name) == entry.live_path)
+                        })
+                    })
+                {
+                    return Err(io::Error::other(format!(
+                        "another Paseo daemon has an unfinished skills change in {}",
+                        tx.dir.display()
+                    )));
+                }
+                Ok(())
+            })?;
         }
         let mut tx = Transaction::capture(self, previous, plan)?;
         let result = (|| {
@@ -257,12 +340,39 @@ impl Transaction {
         fs::rename(tmp, self.dir.join(JOURNAL))
     }
 
-    fn valid(&self, targets: &Targets) -> io::Result<bool> {
+    fn belongs_to(&self, targets: &Targets) -> io::Result<bool> {
+        match &self.journal.config_home {
+            Some(home) => Ok(normalize_config_home(home)? == targets.config_home),
+            None => Ok(false),
+        }
+    }
+
+    fn recover_v1(&self) -> io::Result<()> {
+        // No owner is recorded. Only undo staged deletions into vacant paths.
+        for entry in &self.journal.entries {
+            if entry.kind == Kind::Delete
+                && let Some(stage) = &entry.backup_path
+                && stage.is_absolute()
+                && metadata(&entry.live_path)?.is_none()
+                && metadata(stage)?.is_some()
+            {
+                fs::rename(stage, &entry.live_path)?;
+            }
+        }
+        fs::rename(
+            self.dir.join(JOURNAL),
+            self.dir.join("transaction.v1-recovered.json"),
+        )
+    }
+
+    fn valid(&self, targets: &Targets) -> bool {
         if self.journal.owner != OWNER
-            || self.journal.version != 2
-            || self.journal.config_home != targets.config_home
+            || !matches!(
+                (self.journal.version, &self.journal.config_home),
+                (1, None) | (2, Some(_))
+            )
         {
-            return Ok(false);
+            return false;
         }
         let names = catalog();
         for entry in &self.journal.entries {
@@ -272,30 +382,30 @@ impl Transaction {
                 .iter()
                 .position(|root| live.parent() == Some(*root))
             else {
-                return Ok(false);
+                return false;
             };
             let Some(name) = live.file_name().and_then(|s| s.to_str()) else {
-                return Ok(false);
+                return false;
             };
             if !names.contains_key(name) {
-                return Ok(false);
+                return false;
             }
             if let Some(backup) = &entry.backup_path {
                 let root = targets.roots()[index];
                 let stage = root.join(self.dir.file_name().unwrap());
                 if entry.kind == Kind::Delete && *backup == stage.join(name) {
                     if stage.is_symlink() {
-                        return Ok(false);
+                        return false;
                     }
                 } else if *backup != backup_name(index, name)
                     || self.dir.join("backup").is_symlink()
                     || self.dir.join(backup).parent().unwrap().is_symlink()
                 {
-                    return Ok(false);
+                    return false;
                 }
             }
         }
-        Ok(true)
+        true
     }
 
     fn capture(targets: &Targets, previous: &Selection, plan: &Status) -> io::Result<Self> {
@@ -308,7 +418,7 @@ impl Transaction {
             journal: Journal {
                 owner: OWNER.into(),
                 version: 2,
-                config_home: targets.config_home.clone(),
+                config_home: Some(targets.config_home.clone()),
                 phase: Phase::Capturing,
                 previous_selection: previous.clone(),
                 next_selection: plan.selection.clone(),
@@ -405,7 +515,24 @@ impl Transaction {
                 if live.parent() == Some(&targets.legacy) || names[name].is_none() {
                     continue;
                 }
-                link.verified()?
+                match link.verified() {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if let Some(path) = &entry.backup_path {
+                            let backup = self.dir.join(path);
+                            if metadata(&backup)?.is_some() {
+                                let saved = self.quarantine(entry, &backup)?;
+                                tracing::warn!(
+                                    %error,
+                                    path = %live.display(),
+                                    backup = %saved.display(),
+                                    "cannot verify skill link target during rollback"
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
             } else {
                 live.as_path()
             };
@@ -473,17 +600,22 @@ impl Transaction {
                     !same_entry(&path, live)?
                 };
                 if conflict {
-                    let mut dest = self.quarantine_path(entry);
-                    while metadata(&dest)?.is_some() {
-                        dest = dest.with_extension(Uuid::new_v4().to_string());
-                    }
-                    fs::rename(path, dest)?;
+                    self.quarantine(entry, &path)?;
                 }
             } else if directory && !live.is_symlink() && fs::read_dir(live)?.next().is_none() {
                 fs::remove_dir(live)?;
             }
         }
         Ok(())
+    }
+
+    fn quarantine(&self, entry: &Entry, path: &Path) -> io::Result<PathBuf> {
+        let mut dest = self.quarantine_path(entry);
+        while metadata(&dest)?.is_some() {
+            dest = dest.with_extension(Uuid::new_v4().to_string());
+        }
+        fs::rename(path, &dest)?;
+        Ok(dest)
     }
 
     fn quarantine_path(&self, entry: &Entry) -> PathBuf {
@@ -579,6 +711,101 @@ mod tests {
         fs::write(dir.join(SKILL), contents).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn missing_link_target_preserves_backup_and_restores_other_root() {
+        let (home, targets, next) = fixture();
+        let original = home.path().join("original");
+        seed(&original, "old");
+        fs::create_dir_all(&targets.active[0]).unwrap();
+        std::os::unix::fs::symlink(&original, targets.active[0].join("paseo")).unwrap();
+        let removed = targets.active[1].join("paseo-help");
+        seed(&removed, "help");
+        let plan = targets.scan(String::new(), next).unwrap();
+        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+        tx.write(Phase::Converging).unwrap();
+        tx.stage_deletes().unwrap();
+        assert!(!removed.exists());
+        let linked = tx
+            .journal
+            .entries
+            .iter()
+            .find(|e| e.link.is_some())
+            .unwrap();
+        let saved = tx.quarantine_path(linked);
+        fs::remove_dir_all(&original).unwrap();
+
+        targets.recover(&Selection::All).unwrap();
+        assert!(!tx.dir.exists());
+        assert_eq!(fs::read(saved.join(SKILL)).unwrap(), b"old");
+        assert_eq!(fs::read(removed.join(SKILL)).unwrap(), b"help");
+        targets.recover(&Selection::All).unwrap();
+    }
+
+    #[test]
+    fn v1_recovery_only_restores_vacant_staged_deletes_once() {
+        let (_home, targets, next) = fixture();
+        let id = format!("{PREFIX}{}", Uuid::new_v4());
+        let dir = targets.active[0].parent().unwrap().join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut entries = vec![];
+        for root in &targets.active[..2] {
+            let stage = root.join(&id).join("paseo-help");
+            seed(&stage, "old");
+            entries.push(serde_json::json!({
+                "kind": Kind::Delete, "livePath": root.join("paseo-help"), "backupPath": stage
+            }));
+        }
+        let live = targets.active[0].join("paseo-help");
+        let occupied = targets.active[1].join("paseo-help");
+        seed(&occupied, "new");
+        let journal = serde_json::json!({
+            "owner": OWNER, "version": 1, "phase": "converging",
+            "previousSelection": Selection::All, "nextSelection": next, "entries": entries
+        });
+        fs::write(dir.join(JOURNAL), journal.to_string()).unwrap();
+        targets.recover(&next).unwrap();
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+        assert_eq!(fs::read(occupied.join(SKILL)).unwrap(), b"new");
+        assert!(dir.join("transaction.v1-recovered.json").is_file());
+        fs::remove_dir_all(&occupied).unwrap();
+        targets.recover(&next).unwrap();
+        assert!(!occupied.exists());
+        let staged = targets.active[1].join(id).join("paseo-help");
+        assert_eq!(fs::read(staged.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[test]
+    fn foreign_staged_delete_blocks_overlapping_save_only() {
+        let (home, targets, _) = fixture();
+        let other = Targets::new(home.path(), &home.path().join("other")).unwrap();
+        let live = targets.active[0].join("paseo");
+        seed(&live, "old");
+        let empty = Selection::Custom { skills: vec![] };
+        let plan = targets.scan(String::new(), empty.clone()).unwrap();
+        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+        tx.write(Phase::Converging).unwrap();
+        tx.stage_deletes().unwrap();
+        assert!(!live.exists());
+
+        other.recover(&empty).unwrap();
+        let idle = other.plan(String::new(), empty.clone()).unwrap();
+        assert!(idle.status.ops.is_empty());
+        other.save(empty.clone(), idle, &[], |_| Ok(())).unwrap();
+        // A newly installed copy makes the same deletion appear in the plan.
+        let second = other.active[1].join("paseo");
+        seed(&second, "new");
+        let delete = other.plan(String::new(), empty).unwrap();
+        let err = other
+            .save(Selection::All, delete, &["paseo".into()], |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(fs::read(second.join(SKILL)).unwrap(), b"new");
+        assert!(err.to_string().contains("another Paseo daemon"));
+        assert!(!live.exists());
+        targets.recover(&Selection::All).unwrap();
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+    }
+
     #[test]
     fn persistence_failure_restores_updates_deletes_and_preserves_external_edits() {
         let (_home, targets, next) = fixture();
@@ -641,6 +868,76 @@ mod tests {
         }
     }
 
+    fn probe_lock(home: &Path, root: &Path) -> fs::File {
+        let key = root_lock_key(root).unwrap();
+        fs::File::open(home.join(".paseo-skills-locks").join(format!("{key}.lock"))).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_root_needs_no_local_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (home, targets, _) = fixture();
+        let root = &targets.active[0];
+        fs::create_dir_all(root).unwrap();
+        let original = root.metadata().unwrap().permissions();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+        let locks = targets.lock_roots(home.path());
+        fs::set_permissions(root, original).unwrap();
+        let _locks = locks.unwrap();
+        assert!(fs::read_dir(root).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_roots_lock_once() {
+        let (home, targets, _) = fixture();
+        let shared = home.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        for root in &targets.active[..2] {
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&shared, root).unwrap();
+        }
+        let locks = targets.lock_roots(home.path()).unwrap();
+        assert_eq!(locks.len(), 4); // Home and three distinct roots.
+    }
+
+    #[test]
+    fn missing_root_keeps_lock_after_creation() {
+        let (home, targets, _) = fixture();
+        let root = &targets.active[0];
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let _locks = targets.lock_roots(home.path()).unwrap();
+        assert!(!root.exists());
+        fs::create_dir(root).unwrap();
+        let probe = probe_lock(home.path(), root);
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_aliases_accept_each_others_journals() {
+        let (home, _, next) = fixture();
+        let config = home.path().join("config");
+        let alias = home.path().join("alias");
+        fs::create_dir(&config).unwrap();
+        std::os::unix::fs::symlink(&config, &alias).unwrap();
+        let real = Targets::new(home.path(), &config).unwrap();
+        let linked = Targets::new(home.path(), &alias).unwrap();
+        assert_eq!(linked.config_home, real.config_home);
+        for (writer, reader) in [(&real, &linked), (&linked, &real)] {
+            let plan = writer.scan(String::new(), next.clone()).unwrap();
+            let mut tx = Transaction::capture(writer, &Selection::All, &plan).unwrap();
+            assert!(tx.valid(reader) && tx.belongs_to(reader).unwrap());
+            tx.journal.config_home = Some(alias.clone()); // Older journal.
+            assert!(tx.valid(reader) && tx.belongs_to(reader).unwrap());
+        }
+    }
+
     #[test]
     fn shared_roots_serialize_and_ignore_another_configs_journal() {
         let (home, targets, next) = fixture();
@@ -648,7 +945,7 @@ mod tests {
         let live = targets.active[0].join("paseo");
         seed(&live, "old");
         let locks = targets.lock_roots(home.path()).unwrap();
-        let probe = fs::File::open(other.active[0].join(".paseo-skills.lock")).unwrap();
+        let probe = probe_lock(home.path(), &other.active[0]);
         assert!(matches!(
             probe.try_lock(),
             Err(fs::TryLockError::WouldBlock)
@@ -730,6 +1027,19 @@ mod tests {
         assert_eq!(confirmation.unwrap().removals, ["paseo-help"]);
         assert_eq!(fs::read(new.join(SKILL)).unwrap(), b"other writer");
         assert!(!targets.active[0].join("paseo").exists());
+    }
+
+    #[test]
+    fn blocked_gemini_parent_allows_locking_and_status() {
+        let (home, targets, _) = fixture();
+        fs::create_dir(home.path().join(".gemini")).unwrap();
+        fs::write(home.path().join(".gemini/config"), "blocked").unwrap();
+
+        let locks = targets.lock_roots(home.path()).unwrap();
+        assert_eq!(locks.len(), 4); // Home and the three remaining roots.
+        targets.recover(&Selection::All).unwrap();
+        let status = targets.scan(String::new(), Selection::All).unwrap();
+        assert!(matches!(status.state, super::super::State::NotInstalled));
     }
 
     #[test]
