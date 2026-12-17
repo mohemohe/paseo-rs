@@ -2267,6 +2267,7 @@ impl State {
         let compact = crate::view::is_compact(width);
         if self.plugin_compact.get() != compact
             && self.is_connected()
+            && (matches!(self.page, Page::PluginScreen(_)) || !self.plugin_surfaces.is_empty())
             && let Some(commands) = &self.bridge_commands
             && commands.send(BridgeCommand::PluginCompact(compact)).is_ok()
         {

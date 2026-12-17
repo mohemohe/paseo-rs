@@ -1840,6 +1840,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connected_without_plugins_skips_compact_layout() {
+        let mut desktop = crate::state::State::default();
+        let (commands, inputs) = channel();
+        desktop.bridge_commands = Some(commands);
+        assert!(desktop.is_connected());
+        desktop.sync_plugin_layout(599.0);
+        assert!(inputs.try_recv().is_err());
+    }
+
+    #[test]
     fn app_requirement_errors_stay_recognizable_in_both_languages() {
         let requirements = PluginRequirements {
             app: Some(">=99.0.0".into()),
@@ -2165,6 +2175,9 @@ mod tests {
         let mut desktop = crate::state::State::default();
         let (commands, inputs) = channel();
         desktop.bridge_commands = Some(commands);
+        desktop.sync_plugin_layout(599.0);
+        assert!(inputs.try_recv().is_err());
+        desktop.plugin_surfaces.push(row.clone());
         for (width, expected) in [(599.0, true), (600.0, false)] {
             desktop.sync_plugin_layout(width);
             desktop.sync_plugin_layout(if expected { 420.0 } else { 900.0 });
