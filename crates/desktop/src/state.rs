@@ -16,7 +16,10 @@ use paseo_plugin_ui::{
 };
 use rune::{PointerPress, TextEdit};
 
-use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate, ViewedAgents};
+use crate::bridge::{
+    BridgeCommand, BridgeEvent, PluginGalleryUpdate, RemoteAgentLiveEvent, RemoteAgentPage,
+    ViewedAgents,
+};
 pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
 use crate::i18n::{Lang, tr, trf};
@@ -822,6 +825,10 @@ pub(crate) struct RemoteAgentView {
     pub retirements: BTreeMap<(String, u64), u64>,
     /// The oldest prompt of the active rewind segment, when the host reports it.
     pub active_segment_start_seq: Option<u64>,
+    /// Whether the bridge's live subscription to this remote agent is established.
+    pub live: bool,
+    /// Pending permission requests reported by the live stream for a later feature.
+    pub pending_permissions: PendingPermissions,
     /// The message being composed for this remote agent.
     pub draft: TextEdit,
     pub sending: bool,
@@ -1444,6 +1451,74 @@ fn entry_retired(retirements: &BTreeMap<(String, u64), u64>, entry: &TimelineEnt
             .iter()
             .any(|((epoch, seq), from)| at.retired_by(epoch, *seq, *from))
     })
+}
+
+/// Applies a live tail or replacement page to the remote view, keeping loaded older pages on
+/// an ordinary tail read and replacing the timeline on an epoch change or reset (#545).
+fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPage) {
+    let epoch_changed = match (&view.epoch, page.epoch.as_deref()) {
+        (Some(previous), Some(epoch)) => previous != epoch,
+        _ => false,
+    };
+    if epoch_changed {
+        view.retirements.clear();
+        view.loaded_older = false;
+    }
+    if let Some(epoch) = page.epoch.as_deref() {
+        view.epoch = Some(epoch.to_owned());
+        for cut in &page.retirements {
+            view.retirements
+                .entry((epoch.to_owned(), cut.seq))
+                .or_insert(cut.retire_from_seq);
+        }
+    }
+    if epoch_changed || page.reset {
+        view.active_segment_start_seq = page.active_segment_start_seq;
+    } else {
+        view.active_segment_start_seq = view
+            .active_segment_start_seq
+            .max(page.active_segment_start_seq);
+    }
+    let mut entries = page.entries;
+    {
+        let retirements = &view.retirements;
+        entries.retain(|entry| !entry_retired(retirements, entry));
+        view.session
+            .timeline
+            .retain(|entry| !entry_retired(retirements, entry));
+    }
+    if epoch_changed || page.reset {
+        view.session.timeline = entries;
+        view.loaded_older = false;
+        view.start_cursor = page.start_cursor;
+        view.has_older = page.has_older && view.start_cursor.is_some();
+    } else {
+        timeline::Retention::default().merge_history(&mut view.session.timeline, entries, false);
+        if !view.loaded_older {
+            view.start_cursor = page.start_cursor;
+            view.has_older = page.has_older && view.start_cursor.is_some();
+        }
+    }
+    view.error = None;
+    if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
+        view.session.title = title;
+    }
+    if let Some(provider) = page.provider.filter(|provider| !provider.trim().is_empty()) {
+        view.session.provider = provider;
+    }
+    if let Some(status) = page.status {
+        view.session.status = status;
+    }
+    if let Some(cwd) = page.cwd {
+        view.session.config.cwd = cwd;
+    }
+    if let Some(requires_attention) = page.requires_attention {
+        view.session.requires_attention = requires_attention;
+        view.session.attention_reason = page.attention_reason;
+    }
+    if let Some(pending) = page.pending_permissions {
+        view.pending_permissions = pending.into_iter().collect();
+    }
 }
 
 #[derive(Default)]
@@ -2313,6 +2388,7 @@ impl State {
         // A disconnect keeps a queued remote refresh so it can run once the host is back (#547).
         self.fail_remote_agent_read(message.clone(), true);
         self.fail_remote_message_send(message);
+        self.remote_agent_disconnected();
         self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
@@ -3354,20 +3430,57 @@ impl State {
             epoch: None,
             retirements: BTreeMap::new(),
             active_segment_start_seq: None,
+            live: false,
+            pending_permissions: PendingPermissions::default(),
             draft: TextEdit::new(restored_draft),
             sending: false,
             send_request_id: 0,
             send_error: None,
         });
         self.remote_agent_refresh_pending = false;
+        self.send_watch_remote_agent(server_id, agent_id);
         self.request_remote_agent(None);
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
         if let Some(view) = self.remote_agent.take() {
             self.store_remote_draft(&view.server_id, &view.agent_id, &view.draft);
+            self.send_unwatch_remote_agent();
         }
         self.remote_agent_refresh_pending = false;
+    }
+
+    fn send_watch_remote_agent(&self, server_id: &str, agent_id: &str) {
+        if let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(BridgeCommand::WatchRemoteAgent {
+                server_id: server_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+            });
+        }
+    }
+
+    fn send_unwatch_remote_agent(&self) {
+        if let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(BridgeCommand::UnwatchRemoteAgent);
+        }
+    }
+
+    /// Re-requests the live subscription for the displayed remote agent after reconnecting.
+    pub(crate) fn resume_remote_agent_live(&mut self) {
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
+        if self.live_mode && self.is_connected() {
+            self.send_watch_remote_agent(&server_id, &agent_id);
+        }
+    }
+
+    /// The bridge connection dropped, ending any live subscription it held.
+    pub(crate) fn remote_agent_disconnected(&mut self) {
+        if let Some(view) = self.remote_agent.as_mut() {
+            view.live = false;
+        }
     }
 
     /// The remote view's message input, for its text area's edit handler.
@@ -3592,6 +3705,11 @@ impl State {
         let Some(view) = self.remote_agent.as_ref() else {
             return;
         };
+        if view.live {
+            // The live subscription already delivers changes; a page read is the fallback
+            // for a host without live subscriptions or while the stream is reconnecting (#533).
+            return;
+        }
         if view.loading {
             // The in-flight read may predate an attention change made while hidden, so
             // re-read once it ends (#528).
@@ -3649,6 +3767,7 @@ impl State {
         // A different host is no longer the view's host, so its queued refresh is dropped (#547).
         self.fail_remote_agent_read(message.clone(), false);
         self.fail_remote_message_send(message);
+        self.remote_agent_disconnected();
     }
 
     /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
@@ -3744,6 +3863,16 @@ impl State {
                         entries,
                         true,
                     );
+                } else if view.live {
+                    // The live stream may already have delivered rows newer than this page;
+                    // merge them instead of dropping them (#546).
+                    timeline::Retention::default().merge_history(
+                        &mut view.session.timeline,
+                        entries,
+                        false,
+                    );
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
                 } else {
                     view.session.timeline = entries;
                     view.loaded_older = false;
@@ -3768,6 +3897,9 @@ impl State {
                     view.session.requires_attention = requires_attention;
                     view.session.attention_reason = page.attention_reason;
                 }
+                if let Some(pending) = page.pending_permissions {
+                    view.pending_permissions = pending.into_iter().collect();
+                }
                 true
             }
             Err(message) => {
@@ -3784,6 +3916,95 @@ impl State {
             self.remote_agent_refresh_pending = false;
             self.request_remote_agent(None);
         }
+    }
+
+    /// Applies one live event for the displayed remote agent; events for another view are
+    /// dropped. Rows, resets and rewinds use the same timeline rules as the local agent.
+    pub(crate) fn apply_remote_agent_live(
+        &mut self,
+        server_id: &str,
+        agent_id: &str,
+        event: RemoteAgentLiveEvent,
+    ) {
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if view.server_id != server_id || view.agent_id != agent_id {
+            return;
+        }
+        view.live = true;
+        match event {
+            RemoteAgentLiveEvent::Page(page) => apply_remote_agent_live_page(view, page),
+            RemoteAgentLiveEvent::Entry(entry) => {
+                if entry_retired(&view.retirements, &entry) {
+                    return;
+                }
+                timeline::apply_live_row(&mut view.session.timeline, entry);
+            }
+            RemoteAgentLiveEvent::Rewind {
+                epoch,
+                seq,
+                retire_from_seq,
+            } => {
+                if view
+                    .epoch
+                    .as_deref()
+                    .is_some_and(|current| current != epoch)
+                {
+                    return;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    view.retirements.entry((epoch.clone(), seq))
+                {
+                    slot.insert(retire_from_seq);
+                    timeline::apply_rewind(
+                        &mut view.session.timeline,
+                        &epoch,
+                        seq,
+                        retire_from_seq,
+                    );
+                }
+            }
+            RemoteAgentLiveEvent::PermissionRequested(request) => {
+                view.pending_permissions.push(request);
+                view.session.status = AgentStatus::WaitingForPermission;
+            }
+            RemoteAgentLiveEvent::PermissionResolved(permission_id) => {
+                view.pending_permissions
+                    .0
+                    .retain(|request| request.id != permission_id);
+            }
+            RemoteAgentLiveEvent::Status { status, turn_open } => {
+                view.session.status = status;
+                if let Some(turn_open) = turn_open {
+                    view.session.turn_open = turn_open;
+                }
+                timeline::finalize_active_thought(&mut view.session.timeline);
+            }
+            RemoteAgentLiveEvent::Attention {
+                requires_attention,
+                attention_reason,
+            } => {
+                view.session.requires_attention = requires_attention;
+                view.session.attention_reason = attention_reason;
+            }
+        }
+    }
+
+    /// The live subscription ended; periodic page reads take over until it reconnects.
+    pub(crate) fn apply_remote_agent_live_ended(
+        &mut self,
+        server_id: &str,
+        agent_id: &str,
+        _error: String,
+    ) {
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if view.server_id != server_id || view.agent_id != agent_id {
+            return;
+        }
+        view.live = false;
     }
 
     pub(crate) fn request_archived_timeline(

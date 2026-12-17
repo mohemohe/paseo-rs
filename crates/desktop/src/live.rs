@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::{QuitCleanup, Tx, Waker};
 
-use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
+use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions, RemoteAgentLiveEvent};
 use crate::i18n::{tr, trf};
 use crate::preferences::PreferenceStore;
 use crate::state::{
@@ -701,6 +701,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.connection = status;
                 if !connected {
                     state.remote_settings = Default::default();
+                    state.remote_agent_disconnected();
                     crate::import_session::disconnected(state);
                     state.attention.disconnected();
                     state.support.disconnected();
@@ -736,6 +737,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     *state.plugin_navigation.get_mut() = (true, None);
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
+                    state.resume_remote_agent_live();
                     state.resume_remote_agent_refresh();
                 } else if let Some(reason) = disconnected_reason {
                     state.fail_pending_fork();
@@ -856,6 +858,39 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 request_id,
                 result,
             } => state.apply_remote_message_sent(server_id, agent_id, request_id, result),
+            BridgeEvent::RemoteAgentLive {
+                server_id,
+                agent_id,
+                event,
+            } => {
+                let applies = state
+                    .remote_agent
+                    .as_ref()
+                    .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id);
+                if applies {
+                    match &event {
+                        RemoteAgentLiveEvent::Page(page) => composer::load_message_thumbnails(
+                            state,
+                            Some(&server_id),
+                            &page.entries,
+                        ),
+                        RemoteAgentLiveEvent::Entry(entry) => {
+                            composer::load_message_thumbnails(
+                                state,
+                                Some(&server_id),
+                                std::slice::from_ref(entry),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                state.apply_remote_agent_live(&server_id, &agent_id, event);
+            }
+            BridgeEvent::RemoteAgentLiveEnded {
+                server_id,
+                agent_id,
+                error,
+            } => state.apply_remote_agent_live_ended(&server_id, &agent_id, error),
             BridgeEvent::History {
                 request_id,
                 entries,

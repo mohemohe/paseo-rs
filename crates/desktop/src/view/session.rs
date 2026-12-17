@@ -3394,6 +3394,8 @@ mod tests {
             epoch: None,
             retirements: Default::default(),
             active_segment_start_seq: None,
+            live: false,
+            pending_permissions: Default::default(),
             draft: rune::TextEdit::new(""),
             sending: false,
             send_request_id: 0,

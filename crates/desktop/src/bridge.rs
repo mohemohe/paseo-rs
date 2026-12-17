@@ -86,6 +86,7 @@ pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
 mod host_settings;
+mod remote_agent_live;
 mod remote_heartbeat;
 mod schedule_host;
 #[cfg(test)]
@@ -861,6 +862,13 @@ pub enum BridgeCommand {
         request_id: u64,
         before: Option<AgentTimelineCursor>,
     },
+    /// Keep a live timeline and session-event subscription open for the displayed remote agent.
+    WatchRemoteAgent {
+        server_id: String,
+        agent_id: String,
+    },
+    /// Stop the live subscription for the displayed remote agent.
+    UnwatchRemoteAgent,
     /// Send a message to the displayed agent on another host.
     SendRemoteMessage {
         server_id: String,
@@ -1138,6 +1146,15 @@ impl std::fmt::Debug for BridgeCommand {
             Self::PatchHostProviders { .. } => formatter.write_str("PatchHostProviders"),
             Self::FetchPeer { .. } => formatter.write_str("FetchPeer"),
             Self::FetchRemoteAgent { .. } => formatter.write_str("FetchRemoteAgent"),
+            Self::WatchRemoteAgent {
+                server_id,
+                agent_id,
+            } => formatter
+                .debug_struct("WatchRemoteAgent")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .finish(),
+            Self::UnwatchRemoteAgent => formatter.write_str("UnwatchRemoteAgent"),
             Self::SendRemoteMessage {
                 server_id,
                 agent_id,
@@ -2593,6 +2610,18 @@ pub enum BridgeEvent {
         request_id: u64,
         result: Result<(), String>,
     },
+    /// A live timeline, permission or status change from the watched remote agent.
+    RemoteAgentLive {
+        server_id: String,
+        agent_id: String,
+        event: RemoteAgentLiveEvent,
+    },
+    /// The live subscription to the watched remote agent ended; the view falls back to polling.
+    RemoteAgentLiveEnded {
+        server_id: String,
+        agent_id: String,
+        error: String,
+    },
     RemoteAttentionCleared {
         server_id: String,
         agent_id: String,
@@ -3739,6 +3768,8 @@ pub struct RemoteAgentPage {
     /// Set on the read that included the agent snapshot.
     pub requires_attention: Option<bool>,
     pub attention_reason: Option<String>,
+    /// Pending permissions on the snapshot, when the read included it.
+    pub pending_permissions: Option<Vec<PendingPermission>>,
     pub reset: bool,
     /// The wire epoch of the page; a page read in another epoch replaces the shown rows.
     pub epoch: Option<String>,
@@ -3749,6 +3780,36 @@ pub struct RemoteAgentPage {
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
+}
+
+/// A live update for the displayed remote agent, using the same UI-ready types as the local
+/// timeline, permission and status events.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteAgentLiveEvent {
+    /// A tail or replacement page read on (re)subscribe.
+    Page(RemoteAgentPage),
+    /// One live timeline row.
+    Entry(TimelineEntry),
+    /// Rows in `retire_from_seq..seq` of `epoch` were rewound away.
+    Rewind {
+        epoch: String,
+        seq: u64,
+        retire_from_seq: u64,
+    },
+    /// A pending permission request from the host.
+    PermissionRequested(PendingPermission),
+    /// A permission was resolved on the host.
+    PermissionResolved(String),
+    /// The agent's lifecycle status changed.
+    Status {
+        status: crate::state::AgentStatus,
+        turn_open: Option<bool>,
+    },
+    /// An attention notification for the watched agent.
+    Attention {
+        requires_attention: bool,
+        attention_reason: Option<String>,
+    },
 }
 
 /// The tail of an agent's timeline and the wire epoch it was read in. An empty page still
@@ -5302,6 +5363,8 @@ fn drain_disconnected_commands(
             }
             Ok(BridgeCommand::Heartbeat(_))
             | Ok(BridgeCommand::RemoteHeartbeat { .. })
+            | Ok(BridgeCommand::WatchRemoteAgent { .. })
+            | Ok(BridgeCommand::UnwatchRemoteAgent)
             | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
             | Ok(BridgeCommand::SyncQueue { .. })
             | Ok(BridgeCommand::WithdrawQueued { .. })
@@ -6068,6 +6131,11 @@ async fn run_connected(
 
     directory.provider_icon_hash = cache.provider_icon_hashes.remove(&directory.server_id);
     let mut remote_heartbeats = remote_heartbeat::RemoteHeartbeats::new(
+        checkout_connector.clone(),
+        events.clone(),
+        waker.clone(),
+    );
+    let mut remote_agent_live = remote_agent_live::RemoteAgentLive::new(
         checkout_connector.clone(),
         events.clone(),
         waker.clone(),
@@ -7655,6 +7723,12 @@ async fn run_connected(
                                     },
                                 );
                             });
+                        }
+                        Ok(BridgeCommand::WatchRemoteAgent { server_id, agent_id }) => {
+                            remote_agent_live.watch(server_id, agent_id);
+                        }
+                        Ok(BridgeCommand::UnwatchRemoteAgent) => {
+                            remote_agent_live.unwatch();
                         }
                         Ok(BridgeCommand::ClearRemoteAgentAttention { server_id, agent_id }) => {
                             let connector = checkout_connector.clone();
@@ -12141,6 +12215,19 @@ async fn remote_agent_page(
     if client.server_info().server_id.as_str() != server_id {
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
+    let mut directory = remote_projection_directory(lang);
+    remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory).await
+}
+
+/// Reads one page on an existing client and projects it through `directory`, which keeps the
+/// agent snapshot for path stripping on subsequent live rows.
+async fn remote_agent_page_on(
+    client: &mut DaemonClient,
+    lang: Lang,
+    agent_id: &str,
+    before: Option<AgentTimelineCursor>,
+    directory: &mut DirectoryState,
+) -> Result<RemoteAgentPage, String> {
     let mut snapshot = None;
     if before.is_none() {
         let request_id = new_request_id();
@@ -12175,7 +12262,7 @@ async fn remote_agent_page(
     } else {
         AgentTimelineDirection::Tail
     };
-    let mut page = fetch_timeline_page(&mut client, agent_id, direction, before)
+    let mut page = fetch_timeline_page(client, agent_id, direction, before)
         .await?
         .ok_or_else(|| tr(lang, "このデーモンはタイムライン取得に対応していません").to_owned())?;
     if snapshot.is_none() {
@@ -12183,7 +12270,6 @@ async fn remote_agent_page(
             .into_option();
     }
     let history = timeline_page_history(page, TimelineHistory::default());
-    let mut directory = remote_projection_directory(lang);
     if let Some(agent) = &snapshot {
         directory.agents.insert(
             agent.id.clone(),
@@ -12196,7 +12282,7 @@ async fn remote_agent_page(
     let entries = history
         .rows
         .into_iter()
-        .map(|row| projected_timeline_entry(&mut directory, agent_id, row))
+        .map(|row| projected_timeline_entry(directory, agent_id, row))
         .collect();
     let requires_attention = snapshot
         .as_ref()
@@ -12211,6 +12297,14 @@ async fn remote_agent_page(
             .to_owned()
         })
     });
+    let pending_permissions = snapshot.as_ref().map(|agent| {
+        let workspace_id = agent.workspace_id.as_deref().unwrap_or_default();
+        agent
+            .pending_permissions
+            .iter()
+            .map(|request| localized_permission(lang, &agent.id, workspace_id, request))
+            .collect()
+    });
     Ok(RemoteAgentPage {
         title: snapshot
             .as_ref()
@@ -12222,6 +12316,7 @@ async fn remote_agent_page(
         cwd: snapshot.as_ref().map(|agent| agent.cwd.clone()),
         requires_attention,
         attention_reason,
+        pending_permissions,
         reset: history.reset,
         epoch: history.epoch,
         retirements: history.retirements,

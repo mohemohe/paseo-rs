@@ -325,6 +325,8 @@ mod tests {
             epoch: None,
             retirements: Default::default(),
             active_segment_start_seq: None,
+            live: false,
+            pending_permissions: Default::default(),
             draft: rune::TextEdit::new(""),
             sending: false,
             send_request_id: 0,
@@ -869,5 +871,140 @@ mod tests {
         assert_eq!(view.active_segment_start_seq, Some(1));
         assert_eq!(view.start_cursor, Some(remote_cursor("new", 1)));
         assert!(!view.has_older);
+    }
+
+    #[test]
+    fn remote_agent_live_entries_apply_only_to_the_displayed_agent() {
+        use crate::bridge::RemoteAgentLiveEvent;
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Entry(remote_entry("live-1", "e", 1, "Live row")),
+        );
+        assert_eq!(remote_ids(&state), ["live-1"]);
+        assert!(state.remote_agent.as_ref().unwrap().live);
+        // A live event for another agent on the same host is dropped.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-other",
+            RemoteAgentLiveEvent::Entry(remote_entry("other-1", "e", 2, "Other")),
+        );
+        // A live event for the same agent id on another host is dropped too.
+        state.apply_remote_agent_live(
+            "other",
+            "agent-review",
+            RemoteAgentLiveEvent::Entry(remote_entry("other-2", "e", 3, "Other host")),
+        );
+        assert_eq!(remote_ids(&state), ["live-1"]);
+    }
+
+    #[test]
+    fn remote_agent_live_rewind_retires_rows_and_ignores_other_epochs() {
+        use crate::bridge::{RemoteAgentLiveEvent, RemoteAgentPage};
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Page(RemoteAgentPage {
+                reset: true,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("a", "e", 1, "A"),
+                    remote_entry("b", "e", 2, "B"),
+                    remote_entry("c", "e", 3, "C"),
+                ],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["a", "b", "c"]);
+        // A rewind in another epoch is not applied to the shown rows.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Rewind {
+                epoch: "other".into(),
+                seq: 3,
+                retire_from_seq: 1,
+            },
+        );
+        assert_eq!(remote_ids(&state), ["a", "b", "c"]);
+        // Retiring seq 2 removes row b; row c at seq 3 stays.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Rewind {
+                epoch: "e".into(),
+                seq: 3,
+                retire_from_seq: 2,
+            },
+        );
+        assert_eq!(remote_ids(&state), ["a", "c"]);
+        // A late live row inside the retired range is dropped too.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Entry(remote_entry("late", "e", 2, "Late")),
+        );
+        assert_eq!(remote_ids(&state), ["a", "c"]);
+    }
+
+    #[test]
+    fn remote_agent_live_permissions_are_stored_and_resolved() {
+        use crate::bridge::RemoteAgentLiveEvent;
+        let (mut state, _received, _events) = remote_state(false);
+        let permission = crate::state::PendingPermission {
+            kind: paseo_protocol::PermissionRequestKind::Tool,
+            actions: Vec::new(),
+            input: Default::default(),
+            plan: None,
+            preview: None,
+            id: "perm-1".into(),
+            workspace_id: "remote-workspace".into(),
+            agent_id: "agent-review".into(),
+            tool_name: "Bash".into(),
+            summary: "Run a command".into(),
+            detail: "ls".into(),
+        };
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::PermissionRequested(permission),
+        );
+        let view = state.remote_agent.as_ref().unwrap();
+        assert_eq!(view.pending_permissions.len(), 1);
+        assert_eq!(view.pending_permissions[0].id, "perm-1");
+        assert_eq!(
+            view.session.status,
+            crate::state::AgentStatus::WaitingForPermission
+        );
+        // An event for another agent leaves the displayed view untouched.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-other",
+            RemoteAgentLiveEvent::PermissionResolved("perm-1".into()),
+        );
+        assert_eq!(
+            state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_permissions
+                .len(),
+            1
+        );
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::PermissionResolved("perm-1".into()),
+        );
+        assert!(
+            state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_permissions
+                .is_empty()
+        );
     }
 }

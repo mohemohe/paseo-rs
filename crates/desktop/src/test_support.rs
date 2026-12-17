@@ -217,6 +217,32 @@ pub fn set_host_daemon_config(state: &mut State, patch: serde_json::Value) {
     state.set_host_daemon_config(patch)
 }
 
+/// A snapshot of the open remote agent view for integration tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteAgentTestView {
+    pub server_id: String,
+    pub agent_id: String,
+    pub live: bool,
+    pub timeline: Vec<crate::state::TimelineEntry>,
+    pub pending_permissions: usize,
+}
+
+/// Open an agent on another host in the remote view.
+pub fn open_remote_agent(state: &mut State, server_id: &str, agent_id: &str) {
+    state.open_remote_agent(server_id, agent_id);
+}
+
+/// Read the open remote agent view, if any.
+pub fn remote_agent(state: &State) -> Option<RemoteAgentTestView> {
+    state.remote_agent.as_ref().map(|view| RemoteAgentTestView {
+        server_id: view.server_id.clone(),
+        agent_id: view.agent_id.clone(),
+        live: view.live,
+        timeline: view.session.timeline.clone(),
+        pending_permissions: view.pending_permissions.len(),
+    })
+}
+
 /// Open a browser with a test sink standing in for the native window's event queue.
 pub fn open_fake_browser(
     state: &mut State,
