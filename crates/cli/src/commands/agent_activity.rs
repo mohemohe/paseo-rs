@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
+use paseo_core::Utf16Text;
 use paseo_protocol::{
     AgentMessageEvent, AgentTimelineItem as Item, CompactionStatus, ToolCallDetail, ToolCallStatus,
 };
@@ -116,12 +117,14 @@ fn normalize(text: &str) -> String {
         .join(" ")
 }
 
-fn truncate(text: &str, limit: usize, keep: usize) -> String {
+fn truncate(text: &str, limit: usize, keep: usize) -> Utf16Text {
     let units: Vec<_> = text.encode_utf16().take(limit + 1).collect();
     if units.len() > limit {
-        format!("{}...", String::from_utf16_lossy(&units[..keep]))
+        let mut kept = units[..keep].to_vec();
+        kept.extend("...".encode_utf16());
+        Utf16Text::from_units(kept)
     } else {
-        text.to_owned()
+        Utf16Text::from(text)
     }
 }
 
@@ -325,12 +328,18 @@ fn short_context(value: &str) -> String {
     )
 }
 
-fn summary_line(display: &str, summary: &str) -> String {
+fn bracket_line(display: &str, body: &Utf16Text) -> Utf16Text {
+    let mut units: Vec<u16> = format!("[{display}] ").encode_utf16().collect();
+    units.extend_from_slice(body.units());
+    Utf16Text::from_units(units)
+}
+
+fn summary_line(display: &str, summary: &str) -> Utf16Text {
     let summary = normalize(summary);
     if summary.is_empty() {
-        format!("[{display}]")
+        Utf16Text::from(format!("[{display}]"))
     } else {
-        format!("[{display}] {}", truncate(&summary, 200, 197))
+        bracket_line(display, &truncate(&summary, 200, 197))
     }
 }
 
@@ -338,7 +347,7 @@ fn render_tool(
     name: &str,
     detail: &ToolCallDetail,
     metadata: Option<&BTreeMap<String, Value>>,
-) -> String {
+) -> Utf16Text {
     use ToolCallDetail::*;
     let lower = name.trim_matches(whitespace).to_lowercase();
     let fallback;
@@ -392,7 +401,7 @@ fn render_tool(
                 None => (humanize(name), String::new()),
             };
             if external(&lower) {
-                return format!("[{display}] {}", truncate(&input.to_string(), 400, 400));
+                return bracket_line(&display, &truncate(&input.to_string(), 400, 400));
             }
             return summary_line(&display, &summary);
         }
@@ -407,33 +416,40 @@ fn render_tool(
     )
 }
 
-fn append_body(lines: &mut Vec<String>, text: &str) {
+fn append_body(lines: &mut Vec<Utf16Text>, text: &str) {
     let body = text.trim_matches(whitespace);
     if !body.is_empty() {
-        lines.push(body.into());
+        lines.push(Utf16Text::from(body));
     }
 }
 
-pub(super) fn preview(items: Vec<Item>) -> String {
+pub(super) fn preview_utf16(items: Vec<Item>) -> Utf16Text {
     let rows = project(items);
-    format_activity(&rows[rows.len().saturating_sub(5)..])
-        .unwrap_or_else(|| "No activity to display.".into())
+    format_activity_utf16(&rows[rows.len().saturating_sub(5)..])
+        .unwrap_or_else(|| Utf16Text::from("No activity to display."))
 }
 
 pub(super) fn format_activity<'a>(items: impl IntoIterator<Item = &'a Item>) -> Option<String> {
+    format_activity_utf16(items).map(|text| text.lossy().to_owned())
+}
+
+pub(super) fn format_activity_utf16<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+) -> Option<Utf16Text> {
     use Item::*;
     let mut lines = Vec::new();
     for item in items {
         match item {
-            UserMessage { text, .. } => {
-                lines.push(format!("[User] {}", text.trim_matches(whitespace)))
-            }
+            UserMessage { text, .. } => lines.push(Utf16Text::from(format!(
+                "[User] {}",
+                text.trim_matches(whitespace)
+            ))),
             AssistantMessage { text, .. } if !text.trim_matches(whitespace).is_empty() => {
-                lines.push(text.trim_matches(whitespace).into())
+                lines.push(Utf16Text::from(text.trim_matches(whitespace)))
             }
-            Reasoning { text } if !text.trim_matches(whitespace).is_empty() => {
-                lines.push(format!("[Thought] {}", text.trim_matches(whitespace)))
-            }
+            Reasoning { text } if !text.trim_matches(whitespace).is_empty() => lines.push(
+                Utf16Text::from(format!("[Thought] {}", text.trim_matches(whitespace))),
+            ),
             ToolCall {
                 agent_message: Some(msg),
                 ..
@@ -451,7 +467,7 @@ pub(super) fn format_activity<'a>(items: impl IntoIterator<Item = &'a Item>) -> 
                     AgentMessageEvent::Closed => Some("Agent closed"),
                 };
                 lines.push(match label {
-                    None => format!("[Message received] {sender}"),
+                    None => Utf16Text::from(format!("[Message received] {sender}")),
                     Some(label) => summary_line(label, sender),
                 });
                 append_body(&mut lines, &msg.text);
@@ -479,28 +495,38 @@ pub(super) fn format_activity<'a>(items: impl IntoIterator<Item = &'a Item>) -> 
                 }
             }
             Todo { items } => {
-                lines.push("[Tasks]".into());
+                lines.push(Utf16Text::from("[Tasks]"));
                 for item in items {
                     let check = if item.completed { "x" } else { " " };
-                    lines.push(format!("- [{check}] {}", item.text));
+                    lines.push(Utf16Text::from(format!("- [{check}] {}", item.text)));
                 }
             }
-            Error { message } => lines.push(format!("[Error] {message}")),
+            Error { message } => lines.push(Utf16Text::from(format!("[Error] {message}"))),
             Compaction {
                 status: CompactionStatus::Completed,
                 ..
-            } => lines.push("[Compacted]".into()),
+            } => lines.push(Utf16Text::from("[Compacted]")),
             ProviderSwitch {
                 from_provider,
                 to_provider,
                 ..
-            } => lines.push(format!(
+            } => lines.push(Utf16Text::from(format!(
                 "[Switched provider: {from_provider} -> {to_provider}]"
-            )),
+            ))),
             _ => {}
         }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    if lines.is_empty() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            units.extend("\n".encode_utf16());
+        }
+        units.extend_from_slice(line.units());
+    }
+    Some(Utf16Text::from_units(units))
 }
 
 #[cfg(test)]
@@ -508,7 +534,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn tool_line(name: &str, detail: &ToolCallDetail) -> String {
+    fn tool_line(name: &str, detail: &ToolCallDetail) -> Utf16Text {
         render_tool(name, detail, None)
     }
 
@@ -556,10 +582,41 @@ mod tests {
         for (limit, keep) in [(400, 400), (200, 197)] {
             let prefix = "x".repeat(keep - 1);
             assert_eq!(
-                truncate(&format!("{prefix}😀tail"), limit, keep),
+                truncate(&format!("{prefix}😀tail"), limit, keep).lossy(),
                 format!("{prefix}\u{fffd}...")
             );
         }
+    }
+
+    #[test]
+    fn wait_json_message_escapes_surrogate_split_at_tool_input_limit() {
+        let input = json!({"x": format!("{}😀tail", "a".repeat(393))});
+        let item = Item::ToolCall {
+            name: "docs.search".into(),
+            call_id: "call-1".into(),
+            detail: ToolCallDetail::Unknown {
+                input,
+                output: Value::Null,
+            },
+            status: ToolCallStatus::Completed,
+            error: Value::Null,
+            agent_message: None,
+            metadata: None,
+        };
+        let transcript = preview_utf16(vec![item]);
+        let message =
+            crate::commands::agent_support::append_activity("Agent is idle.", Some(&transcript));
+        assert!(message.lossy().contains('\u{fffd}'));
+        let rendered =
+            crate::commands::agent_support::render_status_json("abc", "idle", &message, None);
+        assert!(rendered.contains("\\ud83d..."), "{rendered}");
+        assert!(!rendered.contains('\u{fffd}'), "{rendered}");
+        assert!(
+            rendered.starts_with(
+                "{\n  \"agentId\": \"abc\",\n  \"status\": \"idle\",\n  \"message\": \"Agent is idle.\\nLast 5 activity items:\\n[docs.search] "
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -679,10 +736,13 @@ mod tests {
             text: s.into(),
             message_id: None,
         };
-        assert_eq!(preview(vec![assistant("Hel"), assistant("lo")]), "Hello");
+        assert_eq!(
+            preview_utf16(vec![assistant("Hel"), assistant("lo")]),
+            "Hello"
+        );
         let thought = |s: &str| Item::Reasoning { text: s.into() };
         assert_eq!(
-            preview(vec![
+            preview_utf16(vec![
                 update(),
                 thought("a"),
                 thought("b"),
@@ -704,7 +764,7 @@ mod tests {
             message: "oops".into(),
         };
         assert_eq!(
-            preview(vec![
+            preview_utf16(vec![
                 update(),
                 error.clone(),
                 hidden.clone(),
@@ -714,7 +774,7 @@ mod tests {
             ]),
             "[Error] oops\n[Error] oops\n[Tasks]\n- [x] one\n- [ ] two"
         );
-        assert_eq!(preview(vec![]), "No activity to display.");
+        assert_eq!(preview_utf16(vec![]), "No activity to display.");
     }
 
     #[test]
