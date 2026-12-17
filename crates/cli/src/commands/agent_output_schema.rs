@@ -174,15 +174,25 @@ fn property_names_site(error: &jsonschema::ValidationError<'_>) -> String {
     let segments: Vec<_> = path.split('/').collect();
     let mut site = path;
     let mut start = 0;
-    for (index, segment) in segments.iter().enumerate().skip(1) {
+    let mut skip_name = false;
+    for segment in segments.iter().skip(1) {
         start += segment.len() + 1;
-        let previous = segments[index - 1];
-        if *segment == "propertyNames"
-            && !matches!(
-                previous,
-                "properties" | "patternProperties" | "$defs" | "definitions"
-            )
-        {
+        if skip_name {
+            skip_name = false;
+            continue;
+        }
+        if matches!(
+            *segment,
+            "properties"
+                | "patternProperties"
+                | "$defs"
+                | "definitions"
+                | "dependentSchemas"
+                | "dependencies"
+        ) {
+            // The next segment is a user-defined name, not a keyword.
+            skip_name = true;
+        } else if *segment == "propertyNames" {
             site = &path[..start];
         }
     }
@@ -460,6 +470,46 @@ mod agent_output_schema {
         assert_eq!(wrapper.len(), 1, "{errors:?}");
         assert_eq!(
             wrapper[0], "/obj: property name must be valid",
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn property_names_wrapper_is_deduplicated_for_property_named_properties() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "properties": {
+                    "type": "object",
+                    "propertyNames": {"minLength": 3, "pattern": "^[a-z]+$"}
+                }
+            }
+        });
+        let errors = validate_output(&schema, &json!({"properties": {"AA": 1}}));
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("is shorter than 3 characters"))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains(r#"does not match "^[a-z]+$""#))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        let wrapper: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("property name must be valid"))
+            .collect();
+        assert_eq!(wrapper.len(), 1, "{errors:?}");
+        assert_eq!(
+            wrapper[0], "/properties: property name must be valid",
             "{errors:?}"
         );
     }
