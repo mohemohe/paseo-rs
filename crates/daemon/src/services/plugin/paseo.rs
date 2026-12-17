@@ -926,17 +926,11 @@ async fn workspaces_list(
     .await
 }
 
-async fn workspaces_create(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
-    let mut options = object(&payload)?;
-    if options.get("onEvent").is_some_and(|value| !value.is_null()) {
-        return Err(
-            "workspaces.create onEvent is not supported by the paseo-rs plugin runtime".into(),
-        );
-    }
+fn workspaces_create_message(
+    payload: &Value,
+    subscribe: bool,
+) -> Result<Map<String, Value>, String> {
+    let mut options = object(payload)?;
     options.remove("onEvent");
     let request_id = take_request_id(&mut options)?;
     if !options.get("idempotencyKey").is_some_and(Value::is_string) {
@@ -964,9 +958,21 @@ async fn workspaces_create(
             "source",
         ],
     );
+    if subscribe {
+        message.insert("subscribe".into(), json!(true));
+    }
     if !message.contains_key("source") {
         return Err("workspaces.create requires a source".into());
     }
+    Ok(message)
+}
+
+async fn workspaces_create(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    let message = workspaces_create_message(&payload, false)?;
     perform(
         services,
         plugin_id,
@@ -1258,6 +1264,10 @@ fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription,
         "agents.create" => {
             let message = agents_create_message(&payload, true)?;
             subscription_request(message, "agent.create.response")
+        }
+        "workspaces.create" => {
+            let message = workspaces_create_message(&payload, true)?;
+            subscription_request(message, "workspace.create.response")
         }
         "agents.list" => {
             let mut options = object(&payload)?;

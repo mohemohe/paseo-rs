@@ -574,6 +574,11 @@ const agentCreateEvents = defineRpc({
     input: z.object({ cwd: z.string() }),
     output: z.unknown(),
 });
+const workspaceCreateEvents = defineRpc({
+    name: "workspace_create_events",
+    input: z.object({ path: z.string() }),
+    output: z.unknown(),
+});
 const workspaceAgentCreate = defineRpc({
     name: "workspace_agent_create",
     input: z.object({ path: z.string() }),
@@ -665,6 +670,21 @@ export default function contribute(server) {
                 revision: snapshot.revision,
                 phase: snapshot.phase,
                 agentId: snapshot.agentId === undefined ? null : snapshot.agentId,
+                error: snapshot.error === undefined ? null : snapshot.error,
+            }),
+        });
+        return { id: handle.id, events };
+    });
+    server.handle(workspaceCreateEvents, async ({ path }, { paseo }) => {
+        const events = [];
+        const handle = await paseo.workspaces.create({
+            source: { kind: "directory", path },
+            onEvent: (snapshot) => events.push({
+                kind: snapshot.kind,
+                revision: snapshot.revision,
+                phase: snapshot.phase,
+                workspaceId: snapshot.workspaceId === undefined ? null : snapshot.workspaceId,
+                hasWorkspace: !!snapshot.workspace,
                 error: snapshot.error === undefined ? null : snapshot.error,
             }),
         });
@@ -1488,6 +1508,51 @@ async fn agents_create_on_event_receives_creation_progress() {
         "{reply}"
     );
     assert_eq!(events.last().unwrap()["agentId"], id, "{reply}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_create_on_event_receives_creation_progress() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_api_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(
+        &mut client,
+        "workspace_create_events",
+        json!({"path": dir.path().to_string_lossy()}),
+    )
+    .await;
+    let id = reply["id"].as_str().expect("created workspace id");
+    assert!(id.starts_with("wks_"), "{reply}");
+    let events = reply["events"].as_array().expect("creation events");
+    assert!(!events.is_empty(), "{reply}");
+    let phases: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["phase"].as_str())
+        .collect();
+    assert!(phases.contains(&"accepted"), "{reply}");
+    assert!(phases.contains(&"workspace_ready"), "{reply}");
+    assert_eq!(phases.last().copied(), Some("completed"), "{reply}");
+    assert!(
+        events.iter().all(|event| event["kind"] == "workspace"),
+        "{reply}"
+    );
+    let revisions: Vec<u64> = events
+        .iter()
+        .filter_map(|event| event["revision"].as_u64())
+        .collect();
+    assert_eq!(revisions.len(), events.len(), "{reply}");
+    assert!(
+        revisions.windows(2).all(|pair| pair[0] < pair[1]),
+        "{reply}"
+    );
+    assert_eq!(events.last().unwrap()["workspaceId"], id, "{reply}");
+    assert_eq!(events.last().unwrap()["hasWorkspace"], true, "{reply}");
     daemon.shutdown().await.unwrap();
 }
 

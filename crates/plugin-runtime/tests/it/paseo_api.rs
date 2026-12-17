@@ -53,11 +53,41 @@ const disposeNow = defineRpc({
   input: z.object({}),
   output: z.unknown(),
 });
+const openEarly = defineRpc({
+  name: "open_early",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const openResubscribeFailure = defineRpc({
+  name: "open_resubscribe_failure",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const triggerResubscribe = defineRpc({
+  name: "trigger_resubscribe",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const resubscribeFailureState = defineRpc({
+  name: "resubscribe_failure_state",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const disposeThenCreate = defineRpc({
+  name: "dispose_then_create",
+  input: z.object({}),
+  output: z.unknown(),
+});
 export default function contribute(server) {
   let observation = null;
   let first = [];
   let second = [];
   let waited = null;
+  let earlyOrder = [];
+  let failureObservation = null;
+  let failureCapture = null;
+  let failureRemoved = false;
+  let failureErrors = [];
   server.handle(list, ({ timeout }, { paseo }) =>
     paseo.agents.list({ timeout }).then(
       (value) => ({ value }),
@@ -109,6 +139,83 @@ export default function contribute(server) {
   server.handle(disposeNow, async (_, { paseo }) => {
     await paseo.dispose();
     return { disposed: true };
+  });
+  server.handle(openEarly, async (_, { paseo }) => {
+    const observation = paseo.observeEvents(["project.update"]);
+    const snapshot = await observation.ready;
+    observation.subscribe({
+      snapshot: (value) => earlyOrder.push("snapshot:" + value.label),
+      update: (message) => earlyOrder.push("update:" + message.payload.label),
+    });
+    return {
+      subscriptionId: observation.subscriptionId,
+      label: snapshot.label,
+      order: earlyOrder,
+    };
+  });
+  server.handle(openResubscribeFailure, async (_, { paseo }) => {
+    const signal = {
+      aborted: false,
+      addEventListener(type, callback) {
+        if (type === "abort") failureCapture = callback;
+      },
+      removeEventListener(type, callback) {
+        if (type === "abort" && failureCapture === callback) {
+          failureCapture = null;
+          failureRemoved = true;
+        }
+      },
+    };
+    failureObservation = paseo.observeEvents(["project.update"], { signal });
+    const snapshot = await failureObservation.ready;
+    return {
+      subscriptionId: failureObservation.subscriptionId,
+      label: snapshot.label,
+      attached: typeof failureCapture === "function",
+      handles: globalThis.__paseoApiSharedState
+        ? globalThis.__paseoApiSharedState.handles.size
+        : -1,
+    };
+  });
+  server.handle(triggerResubscribe, () => {
+    failureObservation.subscribe({
+      update: () => {},
+      error: (error) =>
+        failureErrors.push(error instanceof Error ? error.message : String(error)),
+    });
+    return { triggered: true };
+  });
+  server.handle(resubscribeFailureState, () => ({
+    errors: failureErrors,
+    captured: typeof failureCapture === "function",
+    removed: failureRemoved,
+    handles: globalThis.__paseoApiSharedState
+      ? globalThis.__paseoApiSharedState.handles.size
+      : -1,
+  }));
+  server.handle(disposeThenCreate, async (_, { paseo }) => {
+    await paseo.dispose();
+    const results = {};
+    try {
+      await paseo.agents.create({
+        cwd: "/tmp",
+        config: { provider: "claude/claude-sonnet-4-5" },
+        onEvent: () => {},
+      });
+      results.agent = "created";
+    } catch (error) {
+      results.agent = error instanceof Error ? error.message : String(error);
+    }
+    try {
+      await paseo.workspaces.create({
+        source: { kind: "directory", path: "/tmp" },
+        onEvent: () => {},
+      });
+      results.workspace = "created";
+    } catch (error) {
+      results.workspace = error instanceof Error ? error.message : String(error);
+    }
+    return results;
   });
   return () => {};
 }
@@ -348,6 +455,132 @@ fn late_observers_replay_buffered_updates_and_overflow_resubscribes() {
     );
     assert_eq!(refreshed["subscriptionId"], "sub-2", "{refreshed}");
     assert_eq!(refreshed["label"], "fresh", "{refreshed}");
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn updates_before_subscription_response_replay_after_snapshot() {
+    let (runtime, rx) = start_runtime();
+
+    let (open_tx, open_rx) = channel();
+    runtime
+        .enqueue_invocation("open_early".into(), Some(json!({})), move |result| {
+            let _ = open_tx.send(result);
+        })
+        .expect("open early observation");
+    let (subscription_id, method, _) = next_paseo_subscribe(&rx, Duration::from_secs(2));
+    assert_eq!(method, "events.observe");
+
+    for label in ["early-a", "early-b"] {
+        runtime
+            .paseo_event(
+                subscription_id,
+                json!({"type": "project.update", "payload": {"label": label}}),
+            )
+            .expect("emit early update");
+    }
+    runtime
+        .paseo_subscribe_result(
+            subscription_id,
+            Ok(json!({"subscriptionId": "sub-early", "label": "initial"})),
+        )
+        .expect("answer early observation");
+    let opened = json_result(
+        open_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("early observation result"),
+    );
+    assert_eq!(opened["subscriptionId"], "sub-early", "{opened}");
+    assert_eq!(opened["label"], "initial", "{opened}");
+    assert_eq!(
+        opened["order"],
+        json!(["snapshot:initial", "update:early-a", "update:early-b"]),
+        "{opened}"
+    );
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn failed_resubscribe_after_overflow_cleans_up_handle_and_signal() {
+    let (runtime, rx) = start_runtime();
+
+    let (open_tx, open_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "open_resubscribe_failure".into(),
+            Some(json!({})),
+            move |result| {
+                let _ = open_tx.send(result);
+            },
+        )
+        .expect("open observation with signal");
+    let (subscription_id, method, _) = next_paseo_subscribe(&rx, Duration::from_secs(2));
+    assert_eq!(method, "events.observe");
+    runtime
+        .paseo_subscribe_result(
+            subscription_id,
+            Ok(json!({"subscriptionId": "sub-fail-1", "label": "first"})),
+        )
+        .expect("answer observation");
+    let opened = json_result(
+        open_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("observation result"),
+    );
+    assert_eq!(opened["subscriptionId"], "sub-fail-1", "{opened}");
+    assert_eq!(opened["attached"], true, "{opened}");
+    assert_eq!(opened["handles"], 1, "{opened}");
+
+    for index in 0..130 {
+        runtime
+            .paseo_event(
+                subscription_id,
+                json!({"type": "project.update", "payload": {"label": format!("overflow-{index}")}}),
+            )
+            .expect("emit overflow update");
+    }
+    let triggered = runtime
+        .invoke("trigger_resubscribe", json!({}))
+        .expect("trigger invocation")
+        .expect("trigger output");
+    assert_eq!(triggered["triggered"], true, "{triggered}");
+    let (resubscribed, method, _) = next_paseo_subscribe(&rx, Duration::from_secs(2));
+    assert_ne!(resubscribed, subscription_id);
+    assert_eq!(method, "events.observe");
+    runtime
+        .paseo_subscribe_result(resubscribed, Err("resubscribe failed".into()))
+        .expect("fail resubscription");
+
+    let state = runtime
+        .invoke("resubscribe_failure_state", json!({}))
+        .expect("state invocation")
+        .expect("state output");
+    assert_eq!(state["errors"], json!(["resubscribe failed"]), "{state}");
+    assert_eq!(state["captured"], false, "{state}");
+    assert_eq!(state["removed"], true, "{state}");
+    assert_eq!(state["handles"], 0, "{state}");
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn create_with_on_event_after_dispose_rejects_without_subscribing() {
+    let (runtime, rx) = start_runtime();
+
+    let result = runtime
+        .invoke("dispose_then_create", json!({}))
+        .expect("dispose_then_create invocation")
+        .expect("dispose_then_create output");
+    assert_eq!(result["agent"], "Paseo API is disposed", "{result}");
+    assert_eq!(result["workspace"], "Paseo API is disposed", "{result}");
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            PluginHostEvent::PaseoCall { method, .. }
+            | PluginHostEvent::PaseoSubscribe { method, .. } => {
+                panic!("create after dispose should not reach the daemon: {method}")
+            }
+            _ => {}
+        }
+    }
     runtime.shutdown().expect("shutdown runtime");
 }
 

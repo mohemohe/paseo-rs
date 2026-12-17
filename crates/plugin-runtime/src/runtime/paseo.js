@@ -315,16 +315,10 @@
       generation++;
       const reason = error instanceof Error ? error : new Error(String(error));
       rejectReady(reason);
-      for (const observer of observers) deliverError(observer, reason);
-      const previous = nativeId;
-      nativeId = null;
-      if (previous !== null) {
-        try {
-          releasePaseo(previous);
-        } catch (failure) {
-          console.error("Event subscription cleanup failed", String(failure));
-        }
-      }
+      for (const observer of [...observers]) deliverError(observer, reason);
+      // Reuse the normal release teardown so a failed resubscription still
+      // drops the shared handle and detaches its AbortSignal listener.
+      handle.release();
     };
 
     const startNative = () => {
@@ -354,8 +348,13 @@
             }
             hostSubscriptionId = value.subscriptionId;
             snapshot = transformSnapshot ? transformSnapshot(value) : value;
-            buffered.length = 0;
             overflow = false;
+            // Updates delivered before the response stay buffered so observers
+            // subscribed after `ready` can replay them after the snapshot.
+            for (let index = buffered.length - 1; index >= 0; index--) {
+              if (buffered[index] && buffered[index].payload === snapshot)
+                buffered.splice(index, 1);
+            }
             resolveReady(snapshot);
             for (const observer of observers) deliverSnapshot(observer);
           },
@@ -443,8 +442,14 @@
     };
   }
 
-  function observeCreation(payload, onEvent) {
+  function observeCreation(method, payload, onEvent, kind, updateTypes) {
     return new Promise((resolve, reject) => {
+      try {
+        assertActive();
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       let settled = false;
       let released = false;
       let lastRevision = null;
@@ -473,7 +478,7 @@
       };
       const deliver = (snapshot) => {
         if (!snapshot || typeof snapshot !== "object") return;
-        if (snapshot.kind !== undefined && snapshot.kind !== "agent") return;
+        if (snapshot.kind !== undefined && snapshot.kind !== kind) return;
         const revision =
           typeof snapshot.revision === "number" ? snapshot.revision : null;
         if (
@@ -491,7 +496,7 @@
       };
       const emit = (message) => {
         if (settled) return;
-        if (message && message.type === "agent.create.update")
+        if (message && updateTypes.includes(message.type))
           deliver(message.payload);
       };
       const closed = (error) => {
@@ -510,7 +515,7 @@
       };
       let started;
       try {
-        started = subscribePaseo("agents.create", payload || {}, emit, closed);
+        started = subscribePaseo(method, payload || {}, emit, closed);
       } catch (error) {
         settled = true;
         reject(error instanceof Error ? error : new Error(String(error)));
@@ -557,7 +562,9 @@
     );
     const result =
       onEvent !== undefined && onEvent !== null
-        ? await observeCreation(payload, onEvent)
+        ? await observeCreation("agents.create", payload, onEvent, "agent", [
+            "agent.create.update",
+          ])
         : await request("agents.create", payload);
     if (!result || result.error || !result.agent)
       throw new Error((result && result.error) || "Agent creation failed");
@@ -829,13 +836,21 @@
     },
     async create(options) {
       const opts = optionsObject(options);
-      if (opts.onEvent !== undefined && opts.onEvent !== null)
-        throw new Error("workspaces.create onEvent" + UNSUPPORTED);
-      const payload = wireOptions(opts);
+      const { onEvent, ...rest } = opts;
+      const payload = wireOptions(rest);
       if (opts.agent) {
         payload.agent = await toDaemonAgentCreateOptions(opts.agent, opts.source);
       }
-      const result = await request("workspaces.create", payload);
+      const result =
+        onEvent !== undefined && onEvent !== null
+          ? await observeCreation(
+              "workspaces.create",
+              payload,
+              onEvent,
+              "workspace",
+              ["workspace.create.update", "agent.create.update"],
+            )
+          : await request("workspaces.create", payload);
       if (!result || result.error || !result.workspace)
         throw new Error(
           (result && result.error) || "The daemon did not create a workspace",
