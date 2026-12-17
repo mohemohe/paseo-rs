@@ -298,6 +298,7 @@ impl SharedSession {
 
 enum ActorInput {
     Frame(ClaudeInboundFrame),
+    WorkflowOutputRead(ClaudeInboundFrame, Option<String>),
     LocalEvent(AgentStreamEvent),
     PlanApproved {
         id: String,
@@ -613,6 +614,7 @@ impl ClaudeAgentSession {
             )),
             tokio::spawn(run_actor(
                 actor_receiver,
+                actor_input.downgrade(),
                 shared.clone(),
                 control.clone(),
                 event_sender,
@@ -1443,6 +1445,7 @@ impl Drop for InterruptBoundaryCleanup {
 
 async fn run_actor(
     mut input: UnboundedReceiver<ActorInput>,
+    sender: tokio::sync::mpsc::WeakUnboundedSender<ActorInput>,
     shared: Arc<SharedSession>,
     control: ClaudeControlClient,
     events: UnboundedSender<AgentStreamEvent>,
@@ -1459,8 +1462,13 @@ async fn run_actor(
     let mut failed = false;
     let mut second_notification_deadline: Option<tokio::time::Instant> = None;
 
+    let mut queued = VecDeque::new();
+    let mut reading = false;
     loop {
-        let message = if let Some(deadline) = second_notification_deadline {
+        let replaying = !reading && !queued.is_empty();
+        let message = if replaying {
+            queued.pop_front()
+        } else if let Some(deadline) = second_notification_deadline {
             match tokio::time::timeout_at(deadline, input.recv()).await {
                 Ok(message) => message,
                 Err(_) => {
@@ -1488,7 +1496,63 @@ async fn run_actor(
             break;
         };
 
+        // Notify once on receipt, before queuing or starting a workflow read.
+        if !replaying
+            && !failed
+            && let ActorInput::Frame(ClaudeInboundFrame::Task(
+                crate::wire::ClaudeTaskEvent::TaskNotification {
+                    task_id,
+                    status: Some(status),
+                    ..
+                },
+            )) = &message
+        {
+            lock_control(&shared.control).notify_stop(task_id, status);
+        }
+
+        // Control replies must not wait behind ordered stdout events.
+        if reading
+            && match &message {
+                ActorInput::Frame(frame) => {
+                    !matches!(frame, ClaudeInboundFrame::ControlResponse(_))
+                }
+                ActorInput::ProtocolError(_) | ActorInput::StdoutEof => true,
+                _ => false,
+            }
+        {
+            if matches!(message, ActorInput::StdoutEof) {
+                second_notification_deadline = None;
+            }
+            queued.push_back(message);
+            continue;
+        }
+        let mut output = None;
+        let message = match message {
+            ActorInput::WorkflowOutputRead(frame, result) => {
+                reading = false;
+                output = result;
+                ActorInput::Frame(frame)
+            }
+            ActorInput::Frame(frame) if !failed => {
+                if let ClaudeInboundFrame::Task(task) = &frame
+                    && let Some(path) = translator.workflow_path(task)
+                    && let Some(sender) = sender.upgrade()
+                {
+                    reading = true;
+                    let path = path.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let output = crate::subagents::workflow_result(&path);
+                        let _ = sender.send(ActorInput::WorkflowOutputRead(frame, output));
+                    });
+                    continue;
+                }
+                ActorInput::Frame(frame)
+            }
+            other => other,
+        };
+
         match message {
+            ActorInput::WorkflowOutputRead(..) => unreachable!(),
             ActorInput::Frame(ClaudeInboundFrame::RateLimitEvent(info)) => {
                 if !failed && !usage_observations.is_closed() {
                     let windows = rate_limit_usage(&info);
@@ -1586,34 +1650,11 @@ async fn run_actor(
                         translator.set_current_mode(state.current_mode.clone());
                         state.observe_mode(mode);
                     }
-                    if let ClaudeInboundFrame::Task(
-                        crate::wire::ClaudeTaskEvent::TaskNotification {
-                            task_id,
-                            status: Some(status),
-                            ..
-                        },
-                    ) = &frame
-                    {
-                        lock_control(&shared.control).notify_stop(task_id, status);
-                    }
-                    // Keep workflow file I/O off the runtime worker while preserving frame order.
-                    let translated = if matches!(
-                        &frame,
-                        ClaudeInboundFrame::Task(crate::wire::ClaudeTaskEvent::TaskNotification {
-                            output_file: Some(_),
-                            ..
-                        })
-                    ) {
-                        let (next, translated) = tokio::task::spawn_blocking(move || {
-                            let translated = translator.translate_frame(&frame);
-                            (translator, translated)
-                        })
-                        .await
-                        .expect("task notification translation failed");
-                        translator = next;
-                        translated
-                    } else {
-                        translator.translate_frame(&frame)
+                    let translated = match &frame {
+                        ClaudeInboundFrame::Task(task) => {
+                            translator.translate_task_with_output(task, output)
+                        }
+                        _ => translator.translate_frame(&frame),
                     };
                     let result_cleanup_tool_ids = translator.take_result_cleanup_tool_ids();
                     resolve_permissions_for_tool_use_ids(
@@ -1737,7 +1778,8 @@ async fn run_actor(
             }
             break;
         }
-        if second_notification_deadline.is_none()
+        if !matches!(queued.back(), Some(ActorInput::StdoutEof))
+            && second_notification_deadline.is_none()
             && (stdout_eof || exit_status.is_some() || wait_failed)
         {
             second_notification_deadline =
@@ -2826,6 +2868,7 @@ mod tests {
         let (process_command, _process_receiver) = unbounded_channel();
         let actor = tokio::spawn(run_actor(
             receiver,
+            input.downgrade(),
             shared,
             control,
             events,
@@ -2833,6 +2876,88 @@ mod tests {
             process_command,
         ));
         (input, actor, event_receiver)
+    }
+
+    #[test]
+    fn interrupt_and_stop_complete_during_workflow_read() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Occupy the only blocking worker until both control waits finish.
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || { let _ = gate.recv(); });
+            let shared = test_shared();
+            let control = test_control(&shared);
+            let (input, actor, _events) = spawn_test_actor_with_events(shared);
+            let stop = control.stop_task("job");
+            let queued_stop = control.stop_task("next");
+            let interrupt = tokio::spawn(async move { control.interrupt(false).await });
+            tokio::task::yield_now().await;
+            let send = |value: serde_json::Value| {
+                let frame = crate::ClaudeWireCodec::decode_line(&value.to_string()).unwrap();
+                input.send(ActorInput::Frame(frame)).unwrap();
+            };
+            let ack = |id: &str| send(serde_json::json!({
+                "type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}
+            }));
+            send(serde_json::json!({"type":"system","subtype":"task_started","task_type":"local_workflow","task_id":"job","tool_use_id":"call"}));
+            ack("req-stop-task-0001");
+            ack("req-stop-task-0002");
+            for id in ["job", "next"] {
+                send(serde_json::json!({"type":"system","subtype":"task_notification","task_id":id,"status":"stopped","output_file":"unused"}));
+            }
+            ack("req-int-0001");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                interrupt.await.unwrap().unwrap();
+                stop.await.unwrap();
+                queued_stop.await.unwrap();
+            }).await.unwrap();
+            drop(release);
+            blocker.await.unwrap();
+            drop(input);
+            actor.await.unwrap();
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn workflow_output_precedes_queued_stdout_frames() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), r#"{"result":"done"}"#).unwrap();
+        let (input, actor, mut events) = spawn_test_actor_with_events(test_shared());
+        for value in [
+            serde_json::json!({"type":"system","subtype":"task_started","task_type":"local_workflow","task_id":"job","tool_use_id":"call"}),
+            serde_json::json!({"type":"system","subtype":"task_notification","task_id":"job","status":"completed","output_file":file.path()}),
+            serde_json::json!({"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"next","tool_use_id":"later"}),
+        ] {
+            let frame = crate::ClaudeWireCodec::decode_line(&value.to_string()).unwrap();
+            input.send(ActorInput::Frame(frame)).unwrap();
+        }
+        let mut order = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    AgentStreamEvent::ProviderSubagentTimeline {
+                        item: paseo_protocol::AgentTimelineItem::AssistantMessage { text, .. },
+                        ..
+                    } => order.push(text),
+                    AgentStreamEvent::ProviderSubagentUpserted { subagent, .. } => {
+                        order.push(subagent.id);
+                        if order.last().unwrap() == "later" {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(input);
+        actor.await.unwrap();
+        assert_eq!(order, ["call", "done", "call", "later"]);
     }
 
     fn spawn_test_actor(
@@ -3388,6 +3513,7 @@ mod tests {
         let (process_command, mut command_receiver) = unbounded_channel();
         let actor = tokio::spawn(run_actor(
             receiver,
+            input.downgrade(),
             shared.clone(),
             control,
             events,
@@ -3430,6 +3556,7 @@ mod tests {
         let (process_command, mut command_receiver) = unbounded_channel();
         let actor = tokio::spawn(run_actor(
             receiver,
+            input.downgrade(),
             shared.clone(),
             control,
             events,
