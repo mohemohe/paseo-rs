@@ -4,6 +4,8 @@
 //! replaces the session's workspace directory with the peer's; selecting the manager returns.
 
 use crate::offline_daemon;
+#[cfg(debug_assertions)]
+use crate::test_paths;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -993,5 +995,311 @@ fn routed_host_config_change_is_not_attributed_to_the_manager() {
             .await
             .expect("remote shutdown timed out")
             .expect("remote daemon should shut down");
+    });
+}
+
+#[cfg(debug_assertions)]
+const PLUGIN_OFFLINE_CONFIG: &str = r#"{"version":1,"pluginsEnabled":true,"daemon":{"listen":"0"},"agents":{"providers":{"claude":{"enabled":false}}}}"#;
+
+fn connect_test_cli(
+    tokio: &tokio::runtime::Runtime,
+    address: &str,
+    home: &Path,
+    name: &str,
+) -> DaemonClient {
+    tokio
+        .block_on(DaemonClient::connect(
+            address,
+            home,
+            Duration::from_secs(2),
+            &ClientIdentity::new(paseo_protocol::ClientType::Cli, name, "0", name),
+        ))
+        .expect("test client should connect")
+}
+
+/// The current UTC time as the ISO-8601 string a heartbeat carries.
+#[cfg(debug_assertions)]
+fn iso8601_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let millis = now.subsec_millis();
+    let seconds = now.as_secs();
+    let days = seconds / 86_400;
+    let time = seconds % 86_400;
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        time / 3_600,
+        time % 3_600 / 60,
+        time % 60
+    )
+}
+
+#[cfg(debug_assertions)]
+fn copy_plugin_directory(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).expect("create copied plugin directory");
+    for entry in std::fs::read_dir(source).expect("read plugin source directory") {
+        let entry = entry.expect("read plugin source entry");
+        let target = destination.join(entry.file_name());
+        let file_type = entry.file_type().expect("read plugin source file type");
+        if file_type.is_dir() {
+            copy_plugin_directory(&entry.path(), &target);
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), target).expect("copy plugin source file");
+        } else {
+            panic!("plugin fixtures must not contain special files");
+        }
+    }
+}
+
+async fn shutdown_test_host(handle: DaemonHandle) {
+    tokio::time::timeout(WAIT, handle.shutdown())
+        .await
+        .expect("daemon shutdown timed out")
+        .expect("daemon should shut down");
+}
+
+#[test]
+fn routed_session_receives_manager_config_changes() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let manager = tokio.block_on(start_host(manager_home.path()));
+    let manager_address = manager.local_addr().to_string();
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+    let handle = spawn_test_bridge(manager_home.path());
+    let (manager_id, _) = select_routed_peer(&handle, &remote_address);
+
+    let mut admin = connect_test_cli(
+        &tokio,
+        &manager_address,
+        manager_home.path(),
+        "routed-manager-config-test",
+    );
+    let deadline = Instant::now() + WAIT;
+    let mut toggle = false;
+    let mut delivered = false;
+    while Instant::now() < deadline && !delivered {
+        toggle = !toggle;
+        let patch = serde_json::json!({
+            "autoArchiveAfterMerge": toggle,
+            "agentProfiles": [{"id": "manager-profile", "name": "Manager", "provider": "claude"}],
+        });
+        let patch: paseo_protocol::MutableDaemonConfigPatch =
+            serde_json::from_value(patch).expect("daemon config patch");
+        tokio
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), admin.set_daemon_config(patch)).await
+            })
+            .expect("daemon config change timed out")
+            .expect("daemon config change should apply");
+        let wait_until = Instant::now() + Duration::from_millis(300);
+        loop {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match handle.events.recv_timeout(remaining) {
+                Ok(BridgeEvent::ManagerConfigChanged { server_id, config })
+                    if server_id == manager_id =>
+                {
+                    if config["agentProfiles"].as_array().is_some_and(|profiles| {
+                        profiles
+                            .iter()
+                            .any(|profile| profile["id"] == "manager-profile")
+                    }) {
+                        delivered = true;
+                        break;
+                    }
+                }
+                Ok(BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })) => {
+                    panic!("{reason}")
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(
+        delivered,
+        "the manager's daemon config change was not observed while routed"
+    );
+    tokio.block_on(admin.close());
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        shutdown_test_host(remote).await;
+        shutdown_test_host(manager).await;
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn routed_session_receives_manager_plugin_notifications() {
+    use paseo_protocol::{
+        ClientDeviceType, NonEmptyString, OptionalNullable, PluginDirectoryInstallRequestPayload,
+        PluginStatus,
+    };
+
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(
+        manager_home.path().join("config.json"),
+        PLUGIN_OFFLINE_CONFIG,
+    )
+    .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let root = tempfile::tempdir().expect("plugin root");
+    let directory = root.path().join("local-example");
+    copy_plugin_directory(
+        &test_paths::manifest_dir()
+            .join("../../tests/fixtures/upstream/plugin-examples/local-plugin"),
+        &directory,
+    );
+    std::fs::write(
+        directory.join("index.server.ts"),
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+            const notify = defineRpc({name: "notify", input: z.unknown(), output: z.unknown()});
+            server.handle(notify, input => server.notifications.send(input));
+            return () => {};
+        }"#,
+    )
+    .expect("write plugin server");
+    let plugin_path = directory.to_string_lossy().into_owned();
+    let manager = tokio.block_on(start_host(manager_home.path()));
+    let manager_address = manager.local_addr().to_string();
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+    let handle = spawn_test_bridge(manager_home.path());
+    let _ = select_routed_peer(&handle, &remote_address);
+
+    let mut admin = connect_test_cli(
+        &tokio,
+        &manager_address,
+        manager_home.path(),
+        "routed-manager-plugin-test",
+    );
+    let request_id = new_request_id();
+    let response = tokio
+        .block_on(async {
+            tokio::time::timeout(
+                WAIT,
+                admin.request(
+                    SessionInboundMessage::PluginDirectoryInstall(Box::new(
+                        PluginDirectoryInstallRequestPayload {
+                            request_id: request_id.clone(),
+                            path: NonEmptyString::new(plugin_path)
+                                .expect("copied plugin path is non-empty"),
+                            id: None,
+                        },
+                    )),
+                    &request_id,
+                ),
+            )
+            .await
+        })
+        .expect("plugin install timed out")
+        .expect("plugin install should be answered");
+    let SessionOutboundMessage::PluginDirectoryInstallResponse { payload } = response else {
+        panic!("unexpected plugin install response: {response:?}");
+    };
+    assert_eq!(payload.plugin.id.as_str(), "local-example");
+    assert_eq!(payload.plugin.status, PluginStatus::Running);
+
+    // A heartbeat on the manager's connection lets the daemon pick it for plugin alerts.
+    handle
+        .commands
+        .send(BridgeCommand::Heartbeat(
+            paseo_protocol::ClientHeartbeatPayload {
+                device_type: ClientDeviceType::Web,
+                focused_agent_id: None.into(),
+                focused_terminal_id: OptionalNullable::Null,
+                last_activity_at: iso8601_now(),
+                app_visible: true,
+                app_visibility_changed_at: None,
+            },
+        ))
+        .expect("send heartbeat");
+    std::thread::sleep(Duration::from_millis(150));
+
+    let deadline = Instant::now() + WAIT;
+    let mut delivered = false;
+    while Instant::now() < deadline && !delivered {
+        tokio
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    admin.invoke_plugin_rpc_output(
+                        "local-example",
+                        "notify",
+                        Some(serde_json::json!({"title": "Build", "body": "完了"})),
+                    ),
+                )
+                .await
+            })
+            .expect("plugin notify timed out")
+            .expect("plugin notify should run");
+        let wait_until = Instant::now() + Duration::from_millis(500);
+        loop {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match handle.events.recv_timeout(remaining) {
+                Ok(BridgeEvent::PluginNotification(payload))
+                    if payload.plugin_id == "local-example" =>
+                {
+                    assert_eq!(payload.title, "Build");
+                    // A notification sent before the manager connection's heartbeat lands is
+                    // delivered without should_notify; sending again catches the live recipient.
+                    if payload.should_notify {
+                        delivered = true;
+                        break;
+                    }
+                }
+                Ok(BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })) => {
+                    panic!("{reason}")
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(
+        delivered,
+        "the manager's plugin notification was not observed while routed"
+    );
+    tokio.block_on(admin.close());
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        shutdown_test_host(remote).await;
+        shutdown_test_host(manager).await;
     });
 }
