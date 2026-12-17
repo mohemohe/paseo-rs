@@ -3,7 +3,7 @@ use super::{
     GitClient, SystemProcessRunner, WorkspaceUpdatePublisher, derive_initial_agent_title,
     iso8601_utc_now, worktree,
 };
-use crate::services::structured_generation::GenerationCandidate;
+use crate::services::structured_generation::{GenerationCandidate, GenerationSelection};
 use paseo_agent::{
     StructuredGenerationRequest, StructuredGenerationSpec, generate_structured,
     render_prompt_attachment_as_text,
@@ -30,6 +30,7 @@ type Env = BTreeMap<String, String>;
 pub(in crate::services) type ResolveLaunch = dyn Fn(
         PathBuf,
         Option<Env>,
+        Option<GenerationSelection>,
     ) -> Pin<
         Box<
             dyn Future<
@@ -207,6 +208,7 @@ impl WorkspaceUpdatePublisher {
         id: &str,
         seed: Option<Seed>,
         worktree: bool,
+        selection: Option<GenerationSelection>,
     ) {
         let Some(seed) = seed else { return };
         let registry = self.inner.workspaces.clone();
@@ -239,7 +241,13 @@ impl WorkspaceUpdatePublisher {
         let publisher = self.clone();
         tokio::spawn(async move {
             if let Err(error) = publisher
-                .generate_name(workspace.workspace_id, workspace.cwd, seed, target)
+                .generate_name(
+                    workspace.workspace_id,
+                    workspace.cwd,
+                    seed,
+                    target,
+                    selection,
+                )
                 .await
             {
                 eprintln!("Failed to auto-name workspace: {error}");
@@ -253,6 +261,7 @@ impl WorkspaceUpdatePublisher {
         cwd: String,
         seed: Seed,
         target: Option<(PathBuf, String)>,
+        selection: Option<GenerationSelection>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let path = PathBuf::from(&cwd);
         let (spec, host, candidates) = {
@@ -261,7 +270,7 @@ impl WorkspaceUpdatePublisher {
                 .naming_launch
                 .get()
                 .ok_or("No agent launch resolver")?;
-            resolve(path, seed.env.clone()).await?
+            resolve(path, seed.env.clone(), selection).await?
         };
         let prompt = {
             let spec_cwd = spec.cwd.clone();

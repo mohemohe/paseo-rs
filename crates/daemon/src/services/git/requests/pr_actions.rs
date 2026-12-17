@@ -33,6 +33,7 @@ impl GitRuntimeService {
         &self,
         ctx: &SessionContext,
         request: Box<CheckoutPrCreateRequestPayload>,
+        selection: Option<crate::integrations::GenerationSelection>,
     ) {
         let cwd = request.cwd.clone();
         let request_id = request.request_id.clone();
@@ -69,6 +70,7 @@ impl GitRuntimeService {
                 Some(reference),
                 service.generator.as_ref(),
                 service.paseo_home(),
+                selection.as_ref(),
             );
             run_git(git.cwd(), &["push", "-u", "origin", &head])?;
             match target {

@@ -367,7 +367,8 @@ impl WorkspaceUpdatePublisher {
                 self.publish_upsert(&workspace.id).await;
             }
             drop(publication);
-            self.schedule_naming(&workspace.id, seed, worktree).await;
+            self.schedule_naming(&workspace.id, seed, worktree, None)
+                .await;
             if worktree {
                 self.schedule_worktree_setup(&workspace.id).await;
             }
