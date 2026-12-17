@@ -482,6 +482,7 @@ pub enum ShellMenu {
     /// The header's git actions chevron menu.
     Git,
     GitBase,
+    GitBranch,
     /// The footer's usage details popover.
     Usage,
     Hosts,
@@ -504,9 +505,29 @@ pub enum ShellMenu {
     BackgroundWork,
 }
 
-/// A git action the header's split button runs on the selected workspace's checkout.
+/// Stages of the header branch switcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchStep {
+    Suggestions,
+    Switch,
+    Save,
+    Retry,
+    Restore(u32),
+    Pop,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BranchSwitch {
+    pub workspace_id: String,
+    pub cwd: String,
+    pub source: String,
+    pub target: String,
+    pub prompt: Option<BranchStep>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitAction {
+    Branch(BranchStep),
     CreatePr,
     ViewPr,
     MergePr(PrMethod),
@@ -524,6 +545,10 @@ pub enum GitAction {
 /// Fully specified operation, captured before handing control to the bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitRequest {
+    Branches(crate::bridge::BranchReply<Vec<String>>),
+    SwitchBranch { branch: String, retry: bool },
+    StashSave(String),
+    StashPop(u32),
     CreatePr,
     MergePr(PrMethod),
     Commit,
@@ -539,6 +564,14 @@ pub enum GitRequest {
 impl GitRequest {
     pub fn action(&self) -> GitAction {
         match self {
+            Self::Branches(_) => GitAction::Branch(BranchStep::Suggestions),
+            Self::SwitchBranch { retry, .. } => GitAction::Branch(if *retry {
+                BranchStep::Retry
+            } else {
+                BranchStep::Switch
+            }),
+            Self::StashSave(_) => GitAction::Branch(BranchStep::Save),
+            Self::StashPop(_) => GitAction::Branch(BranchStep::Pop),
             Self::CreatePr => GitAction::CreatePr,
             Self::MergePr(method) => GitAction::MergePr(*method),
             Self::Commit => GitAction::Commit,
@@ -556,6 +589,7 @@ impl GitRequest {
 impl GitAction {
     pub fn key(self) -> &'static str {
         match self {
+            Self::Branch(_) => "switch-branch",
             Self::CreatePr => "create-pr",
             Self::ViewPr => "view-pr",
             Self::MergePr(PrMethod::Squash) => "merge-pr-squash",
@@ -575,6 +609,7 @@ impl GitAction {
     /// Upstream ja `workspace.git.actions.*.label`.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Branch(_) => "ブランチを切り替え",
             Self::CreatePr => "PRを作成",
             Self::ViewPr => "PRを表示",
             Self::MergePr(PrMethod::Squash) => "PRをマージ（スカッシュ）",
@@ -592,6 +627,7 @@ impl GitAction {
 
     pub fn pending_label(self) -> &'static str {
         match self {
+            Self::Branch(_) => "更新中...",
             Self::CreatePr => "PRを作成中...",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRをマージ中...",
@@ -607,6 +643,7 @@ impl GitAction {
 
     pub fn success_label(self) -> &'static str {
         match self {
+            Self::Branch(_) => "更新しました",
             Self::CreatePr => "PRが作成されました",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRがマージされました",
@@ -622,6 +659,8 @@ impl GitAction {
 
     pub fn failure_title(self) -> &'static str {
         match self {
+            Self::Branch(BranchStep::Save) => "変更のスタッシュに失敗しました",
+            Self::Branch(_) => "ブランチの切り替えに失敗しました",
             Self::CreatePr => "PRの作成に失敗しました",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRのマージに失敗しました",
@@ -1601,6 +1640,7 @@ pub struct State {
     pub usage_reports: Vec<UsageReportView>,
     /// Why the latest usage read failed, when it did.
     pub usage_error: Option<String>,
+    pub(crate) branch_switch: Option<BranchSwitch>,
     pub(crate) base_search: TextEdit,
     pub(crate) base_due: Option<std::time::Instant>,
     pub(crate) base_refs: crate::bridge::BranchReply<Vec<String>>,
@@ -2028,6 +2068,7 @@ impl Default for State {
             open_created_workspace: None,
             usage_reports: mock_usage_reports(),
             usage_error: None,
+            branch_switch: None,
             base_search: Default::default(),
             base_due: None,
             base_refs: Default::default(),

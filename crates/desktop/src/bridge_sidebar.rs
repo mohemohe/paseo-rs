@@ -6,6 +6,7 @@
 //! Also the UI projections of descriptor git/GitHub data, agent history entries and usage
 //! reports.
 
+use crate::state::BranchStep;
 use std::collections::{BTreeMap, BTreeSet};
 
 use paseo_client::{
@@ -101,6 +102,14 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
 /// What a request sent by [`SidebarRequests`] was for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pending {
+    Branches {
+        workspace_id: String,
+        reply: crate::bridge::BranchReply<Vec<String>>,
+    },
+    Stashes {
+        workspace_id: String,
+        target: String,
+    },
     Action(WorkspaceAction),
     Pin {
         workspace_id: String,
@@ -663,6 +672,31 @@ impl SidebarRequests {
         let request_id = new_request_id();
         let action = request.action();
         let message = match request {
+            GitRequest::Branches(reply) => {
+                self.track(
+                    request_id.clone(),
+                    Pending::Branches {
+                        workspace_id,
+                        reply,
+                    },
+                );
+                return paseo_client::branch_suggestions_request(
+                    &request_id,
+                    &cwd,
+                    None,
+                    Some(paseo_protocol::PageLimit::new(200).unwrap()),
+                    None,
+                );
+            }
+            GitRequest::SwitchBranch { branch, .. } => {
+                paseo_client::checkout_switch_branch_request(&request_id, &cwd, &branch)
+            }
+            GitRequest::StashSave(source) => {
+                paseo_client::stash_save_request(&request_id, &cwd, Some(source))
+            }
+            GitRequest::StashPop(index) => {
+                paseo_client::stash_pop_request(&request_id, &cwd, index)
+            }
             GitRequest::CreatePr => SessionInboundMessage::CheckoutPrCreate(Box::new(
                 paseo_protocol::checkout::CheckoutPrCreateRequestPayload {
                     cwd: cwd.clone(),
@@ -837,6 +871,83 @@ impl SidebarRequests {
                     observed.events.push(self.usage_event());
                 }
             }
+            SessionOutboundMessage::BranchSuggestionsResponse { payload } => {
+                let Pending::Branches {
+                    workspace_id,
+                    reply,
+                } = self.pending.remove(&payload.request_id)?
+                else {
+                    return None;
+                };
+                let _ = reply.set(match payload.error.as_option() {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(payload.branches.clone()),
+                });
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action: GitAction::Branch(BranchStep::Suggestions),
+                    error: None,
+                });
+            }
+            SessionOutboundMessage::CheckoutSwitchBranchResponse { payload } => {
+                let Pending::Git {
+                    workspace_id,
+                    action,
+                    cwd,
+                    ..
+                } = self.pending.remove(&payload.request_id)?
+                else {
+                    return None;
+                };
+                if payload.success {
+                    self.refresh_checkout = Some(cwd.clone());
+                    if action == GitAction::Branch(BranchStep::Switch) {
+                        let id = new_request_id();
+                        observed.follow_up =
+                            Some(paseo_client::stash_list_request(&id, &cwd, Some(true)));
+                        self.track(
+                            id,
+                            Pending::Stashes {
+                                workspace_id,
+                                target: payload.branch.clone(),
+                            },
+                        );
+                        return Some(observed);
+                    }
+                }
+                let error = (!payload.success).then(|| {
+                    payload
+                        .error
+                        .as_option()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_else(|| tr(self.lang.get(), action.failure_title()).to_owned())
+                });
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action,
+                    error,
+                });
+            }
+            SessionOutboundMessage::StashListResponse { payload } => {
+                let Pending::Stashes {
+                    workspace_id,
+                    target,
+                } = self.pending.remove(&payload.request_id)?
+                else {
+                    return None;
+                };
+                // The daemon parses paseo-auto-stash: <branch> and preserves the Git stash index.
+                let step = payload
+                    .entries
+                    .iter()
+                    .find(|entry| entry.is_paseo && entry.branch.as_option() == Some(&target))
+                    .map_or(BranchStep::Switch, |entry| BranchStep::Restore(entry.index));
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action: GitAction::Branch(step),
+                    error: None,
+                });
+            }
             SessionOutboundMessage::WorkspaceBaseBranchSetResponse { payload } => {
                 let Pending::Git {
                     workspace_id,
@@ -880,7 +991,9 @@ impl SidebarRequests {
                     error: payload.error.as_option().map(|e| e.message.clone()),
                 });
             }
-            SessionOutboundMessage::CheckoutPrMergeResponse { payload }
+            SessionOutboundMessage::StashSaveResponse { payload }
+            | SessionOutboundMessage::StashPopResponse { payload }
+            | SessionOutboundMessage::CheckoutPrMergeResponse { payload }
             | SessionOutboundMessage::CheckoutRefreshResponse { payload }
             | SessionOutboundMessage::CheckoutMergeResponse { payload }
             | SessionOutboundMessage::CheckoutMergeFromBaseResponse { payload }
@@ -955,6 +1068,23 @@ impl SidebarRequests {
             return Some(event);
         }
         Some(match self.pending.remove(request_id)? {
+            Pending::Branches {
+                workspace_id,
+                reply,
+            } => {
+                let _ = reply.set(Err(message));
+                BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action: GitAction::Branch(BranchStep::Suggestions),
+                    error: None,
+                }
+            }
+            // A failed lookup does not undo a successful switch.
+            Pending::Stashes { workspace_id, .. } => BridgeEvent::GitActionFinished {
+                workspace_id,
+                action: GitAction::Branch(BranchStep::Switch),
+                error: None,
+            },
             Pending::Action(action) => {
                 if matches!(action, WorkspaceAction::Label { .. })
                     && let Some(labels) = &mut self.labels
@@ -2835,5 +2965,170 @@ mod tests {
                 r#"["srv_1","p3"]"#
             ]
         );
+    }
+
+    mod branch_switcher {
+        use super::*;
+        use crate::bridge::BridgeCommand;
+        use crate::sidebar_actions::{
+            confirm_branch, finish_git_action, open_branches, switch_branch,
+        };
+
+        struct Harness {
+            state: crate::State,
+            sidebar: SidebarRequests,
+            commands: std::sync::mpsc::Receiver<BridgeCommand>,
+        }
+
+        impl Harness {
+            fn new() -> Self {
+                let (tx, commands) = std::sync::mpsc::channel();
+                let mut state = crate::State::default();
+                state.live_mode = true;
+                state.bridge_commands = Some(tx);
+                Self {
+                    state,
+                    sidebar: SidebarRequests::default(),
+                    commands,
+                }
+            }
+
+            fn request(&mut self) -> SessionInboundMessage {
+                let BridgeCommand::GitAction {
+                    workspace_id,
+                    cwd,
+                    request,
+                } = self.commands.try_recv().unwrap()
+                else {
+                    panic!("expected git command")
+                };
+                assert_eq!(cwd, self.state.selected_workspace().unwrap().path);
+                self.sidebar.git_request(workspace_id, cwd, request)
+            }
+
+            fn reply(&mut self, message: SessionOutboundMessage) -> Option<SessionInboundMessage> {
+                let observed = self.sidebar.observe(&message).unwrap();
+                for event in observed.events {
+                    let BridgeEvent::GitActionFinished {
+                        workspace_id,
+                        action,
+                        error,
+                    } = event
+                    else {
+                        panic!("expected completion")
+                    };
+                    finish_git_action(&mut self.state, &workspace_id, action, error);
+                }
+                observed.follow_up
+            }
+
+            fn refresh(&mut self) {
+                let (cwd, id) = self.sidebar.checkout_request().unwrap();
+                assert_eq!(cwd, self.state.selected_workspace().unwrap().path);
+                self.sidebar.checkout_rejected(&id);
+            }
+
+            fn clean_switch(&mut self, entries: Value) {
+                switch_branch(&mut self.state, "topic");
+                let SessionInboundMessage::CheckoutSwitchBranch(request) = self.request() else {
+                    panic!()
+                };
+                assert_eq!(request.branch, "topic");
+                let follow = self.reply(fixture_for(
+                    "checkout_switch_branch_response.json",
+                    &request.request_id,
+                ));
+                self.refresh();
+                let Some(SessionInboundMessage::StashList(list)) = follow else {
+                    panic!()
+                };
+                assert_eq!(list.paseo_only, Some(true));
+                assert_eq!(list.cwd, request.cwd);
+                self.reply(session(json!({"type":"stash_list_response","payload":{
+                    "requestId":list.request_id,"cwd":list.cwd,"entries":entries,"error":null
+                }})));
+            }
+        }
+
+        #[test]
+        fn clean_switch_filters_out_other_branches_and_manual_stashes() {
+            let mut h = Harness::new();
+            open_branches(&mut h.state);
+            let SessionInboundMessage::BranchSuggestions(query) = h.request() else {
+                panic!()
+            };
+            h.reply(fixture_for(
+                "branch_suggestions_response.json",
+                &query.request_id,
+            ));
+            assert_eq!(
+                h.state.base_refs.get().unwrap().as_ref().unwrap(),
+                &["main"]
+            );
+            switch_branch(&mut h.state, "main");
+            assert!(h.commands.try_recv().is_err());
+            h.clean_switch(json!([
+                {"index":0,"message":"WIP","branch":"topic","isPaseo":false},
+                {"index":1,"message":"paseo-auto-stash: main","branch":"main","isPaseo":true}
+            ]));
+            assert!(h.state.branch_switch.is_none());
+        }
+
+        #[test]
+        fn matching_stash_requires_confirmation_and_pops_git_index() {
+            let mut h = Harness::new();
+            h.clean_switch(json!([{"index":4,"message":"paseo-auto-stash: topic","branch":"topic","isPaseo":true}]));
+            assert_eq!(
+                h.state.branch_switch.as_ref().unwrap().prompt,
+                Some(BranchStep::Restore(4))
+            );
+            assert!(h.commands.try_recv().is_err());
+            confirm_branch(&mut h.state);
+            let SessionInboundMessage::StashPop(pop) = h.request() else {
+                panic!()
+            };
+            assert_eq!(pop.stash_index, 4);
+            h.reply(fixture_for("stash_pop_response.json", &pop.request_id));
+            h.refresh();
+            assert!(h.state.branch_switch.is_none());
+        }
+
+        #[test]
+        fn dirty_switch_saves_source_then_retries_without_restore() {
+            let mut h = Harness::new();
+            switch_branch(&mut h.state, "topic");
+            let SessionInboundMessage::CheckoutSwitchBranch(request) = h.request() else {
+                panic!()
+            };
+            h.reply(session(json!({"type":"checkout_switch_branch_response","payload":{
+                "requestId":request.request_id,"cwd":request.cwd,"success":false,"branch":"topic",
+                "error":{"code":"UNKNOWN","message":"Working directory has uncommitted changes."}
+            }})));
+            assert_eq!(
+                h.state.branch_switch.as_ref().unwrap().prompt,
+                Some(BranchStep::Save)
+            );
+            assert!(h.commands.try_recv().is_err());
+            confirm_branch(&mut h.state);
+            let SessionInboundMessage::StashSave(save) = h.request() else {
+                panic!()
+            };
+            assert_eq!(save.branch.as_deref(), Some("main"));
+            h.reply(fixture_for("stash_save_response.json", &save.request_id));
+            h.refresh();
+            let SessionInboundMessage::CheckoutSwitchBranch(retry) = h.request() else {
+                panic!()
+            };
+            assert_eq!(retry.branch, "topic");
+            assert!(
+                h.reply(fixture_for(
+                    "checkout_switch_branch_response.json",
+                    &retry.request_id
+                ))
+                .is_none()
+            );
+            h.refresh();
+            assert!(h.state.branch_switch.is_none());
+        }
     }
 }
