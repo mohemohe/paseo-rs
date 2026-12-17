@@ -25,9 +25,14 @@ case "$1 $2" in
  "auth status") exit 0;;
  "api projects/acme%2Fwidgets") echo '{"default_branch":"feature/one","forked_from_project":{"path_with_namespace":"org/core/widgets"}}';;
  "mr list")
+   case "STATE" in
+     empty) echo "No merge requests match your search" >&2; exit 1;;
+     private) echo "404 Project Not Found" >&2; exit 1;;
+   esac
    [ "$*" = "mr list --all --source-branch feature/one --order updated_at --sort desc --per-page 100 -F json" ] || exit 1
    echo '[{"iid":99,"state":"opened","source_branch":"other"},{"iid":1,"state":"closed","source_branch":"feature/one"},{"iid":2,"state":"merged","source_branch":"feature/one","sha":"HEAD_SHA"},OPEN_MR]';;
  "mr view")
+   if [ "STATE" = vanished ]; then echo "NO OPEN MERGE REQUEST" >&2; exit 1; fi
    [ "$*" = "mr view IID -F json" ] || exit 1
    echo '{"iid":IID,"references":{"full":"org/core/widgets!IID"},"title":"Widgets","state":"STATE","web_url":"https://gitlab.com/org/core/widgets/-/merge_requests/IID","source_branch":"feature/one","target_branch":"main","sha":"HEAD_SHA","detailed_merge_status":"mergeable","blocking_discussions_resolved":false,"head_pipeline":{"id":7,"status":"success"}}';;
  "api projects/org%2Fcore%2Fwidgets/merge_requests/IID/approvals") echo '{"approvals_required":3,"approvals_left":1}';;
@@ -193,6 +198,27 @@ async fn merged_mr_uses_tracked_head_on_self_managed_host() {
             .lines()
             .filter(|line| line.starts_with("api "))
             .all(|line| line.ends_with("--hostname lab.test"))
+    );
+}
+
+#[tokio::test]
+async fn no_merge_request_diagnostic_is_an_empty_status() {
+    for mode in ["empty", "vanished"] {
+        let (status, entry, calls) = checkout("gitlab.com", mode).await;
+        assert!(calls.contains("mr list "), "{calls}");
+        assert_eq!(calls.contains("mr view "), mode == "vanished", "{calls}");
+        assert_eq!(status["error"], Value::Null, "{status}");
+        assert!(status["status"].is_null(), "{status}");
+        assert!(entry["githubRuntime"]["pullRequest"].is_null(), "{entry}");
+    }
+}
+
+#[tokio::test]
+async fn project_not_found_remains_a_forge_error() {
+    let (status, _, _) = checkout("gitlab.com", "private").await;
+    assert_eq!(
+        status["error"]["message"], "glab mr list failed",
+        "{status}"
     );
 }
 

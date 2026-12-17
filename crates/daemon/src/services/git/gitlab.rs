@@ -129,10 +129,11 @@ impl Glab<'_> {
         if self.host != "gitlab.com" {
             args.extend(["--hostname", self.host]);
         }
-        self.json(&args)
+        self.json(&args)?
+            .ok_or_else(|| format!("glab api {endpoint} failed"))
     }
 
-    fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
+    fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<Option<T>, String> {
         let output = run_bounded(
             self.program,
             args,
@@ -143,9 +144,17 @@ impl Glab<'_> {
         )
         .map_err(|e| format!("glab {} failed: {e}", args[0]))?;
         if !output.success {
+            if matches!(args, ["mr", "list" | "view", ..]) {
+                // The singular prefixes also match glab's plural diagnostics.
+                let stderr = output.stderr.to_ascii_lowercase();
+                if stderr.contains("no merge request") || stderr.contains("no open merge request") {
+                    return Ok(None);
+                }
+            }
             return Err(format!("glab {} {} failed", args[0], args[1]));
         }
         serde_json::from_str(&output.stdout)
+            .map(Some)
             .map_err(|e| format!("Invalid GitLab response for {}: {e}", args[1]))
     }
 
@@ -193,7 +202,7 @@ impl Glab<'_> {
             return Ok(None);
         };
         let head = &target.head_ref;
-        let mut candidates: Vec<Candidate> = self.json(&[
+        let Some(mut candidates) = self.json::<Vec<Candidate>>(&[
             "mr",
             "list",
             "--all",
@@ -207,7 +216,10 @@ impl Glab<'_> {
             "100",
             "-F",
             "json",
-        ])?;
+        ])?
+        else {
+            return Ok(None);
+        };
         candidates.retain(|mr| mr.source_branch == *head);
         let Some(selected) = candidates
             .iter()
@@ -221,8 +233,11 @@ impl Glab<'_> {
         else {
             return Ok(None);
         };
-        let mr: MergeRequest =
-            self.json(&["mr", "view", &selected.iid.to_string(), "-F", "json"])?;
+        let Some(mr) =
+            self.json::<MergeRequest>(&["mr", "view", &selected.iid.to_string(), "-F", "json"])?
+        else {
+            return Ok(None);
+        };
         if mr.iid != selected.iid || mr.source_branch != *head {
             return Err("GitLab merge request changed during poll".into());
         }
