@@ -4567,9 +4567,9 @@ fn reply_links_open_urls_and_files_in_mock_mode() {
 }
 
 /// A file link outside the workspace opens the file tab (upstream `resolveFilePreviewReadTarget`);
-/// a link on another host or with no workspace keeps the editor fallback; a directory link
-/// reveals the folder in the explorer instead (upstream `openOutsideDirectory` and
-/// `openInlineDirectory`).
+/// a link on another host without a known workspace stays local without opening anything; a
+/// directory link reveals the folder in the explorer instead (upstream `openOutsideDirectory`
+/// and `openInlineDirectory`).
 #[test]
 fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
     let mut state = State::default();
@@ -4599,16 +4599,7 @@ fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
     crate::sidebar_actions::open_timeline_link(&mut state, Some("peer"), "src/remote.rs");
     assert_eq!(state.outgoing_actions.len(), actions_before);
     assert!(state.file_tab("src/remote.rs").is_none());
-    assert_eq!(
-        state
-            .visible_error
-            .as_ref()
-            .map(|error| error.message.as_str()),
-        Some(crate::i18n::tr(
-            state.settings.lang(),
-            "別のホストのファイルはここでは開けません"
-        ))
-    );
+    assert!(state.visible_error.is_none());
 
     state.workspaces.clear();
     state.selected_workspace.clear();
@@ -6261,7 +6252,11 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
         ServerInfoRole::Manager,
     );
     select_host(&mut state, "peer");
-    state.pending_host_workspace = Some(("peer".into(), "ws-peer".into()));
+    state.pending_host_workspace = Some(crate::state::PendingHostWorkspace {
+        server_id: "peer".into(),
+        workspace_id: "ws-peer".into(),
+        file: None,
+    });
 
     // A late handshake from another routed host must not be mistaken for the manager.
     apply_server_info(
@@ -6279,7 +6274,11 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
     assert_eq!(displayed_host_id(&state), "peer");
     assert_eq!(
         state.pending_host_workspace,
-        Some(("peer".into(), "ws-peer".into()))
+        Some(crate::state::PendingHostWorkspace {
+            server_id: "peer".into(),
+            workspace_id: "ws-peer".into(),
+            file: None,
+        })
     );
     assert_eq!(
         state
@@ -6314,7 +6313,11 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
     assert!(state.manager_supports("connectedHosts"));
     assert_eq!(
         state.pending_host_workspace,
-        Some(("peer".into(), "ws-peer".into()))
+        Some(crate::state::PendingHostWorkspace {
+            server_id: "peer".into(),
+            workspace_id: "ws-peer".into(),
+            file: None,
+        })
     );
 }
 
@@ -6417,7 +6420,11 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
     );
     assert_eq!(
         rt.state.pending_host_workspace,
-        Some(("remote".into(), "ws-remote".into()))
+        Some(crate::state::PendingHostWorkspace {
+            server_id: "remote".into(),
+            workspace_id: "ws-remote".into(),
+            file: None,
+        })
     );
     assert_eq!(rt.state.selected_workspace, "");
 
@@ -6552,6 +6559,7 @@ fn failed_queued_remote_send_after_leaving_the_view_restores_its_draft_and_attac
     state.remote_agent = Some(RemoteAgentView {
         server_id: "remote".into(),
         agent_id: "agent-review".into(),
+        workspace_id: None,
         host_label: "Build".into(),
         request_id: 1,
         loading: false,

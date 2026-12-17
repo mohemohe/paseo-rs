@@ -262,6 +262,7 @@ mod tests {
         state.remote_agent = Some(RemoteAgentView {
             server_id: "remote".into(),
             agent_id: "agent-review".into(),
+            workspace_id: None,
             host_label: "Build".into(),
             request_id: 1,
             loading,
@@ -646,6 +647,39 @@ mod tests {
             .iter()
             .map(|entry| entry.id.clone())
             .collect()
+    }
+
+    #[test]
+    fn remote_agent_page_keeps_the_agents_workspace_id() {
+        use crate::bridge::RemoteAgentPage;
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                workspace_id: Some("ws-remote".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().workspace_id.as_deref(),
+            Some("ws-remote")
+        );
+        // A later page read without a snapshot keeps the workspace id.
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().workspace_id.as_deref(),
+            Some("ws-remote")
+        );
     }
 
     #[test]

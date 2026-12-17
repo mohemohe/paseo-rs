@@ -247,7 +247,7 @@ async fn serve_once(
     emit: &Emit,
 ) -> Outcome {
     let lang = connector.lang.get();
-    let mut client = match host_client(connector, server_id).await {
+    let mut client = match host_dedicated_client(connector, server_id).await {
         Ok(client) => client,
         Err(error) => return Outcome::Disconnected(error),
     };

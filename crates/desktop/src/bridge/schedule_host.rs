@@ -13,9 +13,13 @@ pub(super) async fn dispatch(
     request: ScheduleRequest,
 ) -> BridgeEvent {
     let result = match host_client(&connector, &server_id).await {
-        Ok(mut client) => execute_schedule(&mut client, &request)
-            .await
-            .map_err(|error| client_error_parts(connector.lang.get(), error).1),
+        Ok(mut client) => {
+            let result = execute_schedule(&mut client, &request)
+                .await
+                .map_err(|error| client_error_parts(connector.lang.get(), error).1);
+            client.completed();
+            result
+        }
         Err(message) => Err(message),
     };
     BridgeEvent::Schedule(server_id, request, result)
