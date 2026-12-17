@@ -30,15 +30,19 @@ pub(crate) fn send_workspace_action(state: &State, action: WorkspaceAction) -> b
     state.is_connected() && send(state, BridgeCommand::WorkspaceAction(action))
 }
 
-fn bridge_unavailable(state: &mut State, title: &'static str) {
+fn bridge_error_message(state: &State) -> String {
     let lang = state.settings.lang();
+    if state.is_connected() {
+        tr(lang, "デーモンブリッジを利用できません").to_owned()
+    } else {
+        tr(lang, "デスクトップアプリがデーモンに接続されていません").to_owned()
+    }
+}
+
+fn bridge_unavailable(state: &mut State, title: &'static str) {
     state.visible_error = Some(VisibleError {
-        title: tr(lang, title).to_owned(),
-        message: if state.is_connected() {
-            tr(lang, "デーモンブリッジを利用できません").to_owned()
-        } else {
-            tr(lang, "デスクトップアプリがデーモンに接続されていません").to_owned()
-        },
+        title: tr(state.settings.lang(), title).to_owned(),
+        message: bridge_error_message(state),
     });
 }
 
@@ -1305,7 +1309,12 @@ pub(crate) fn dispatch_git(
                 },
             )
         {
-            bridge_unavailable(state, action.failure_title());
+            if action == GitAction::Commit {
+                let message = bridge_error_message(state);
+                finish_git_action(state, &workspace_id, action, Some(message));
+            } else {
+                bridge_unavailable(state, action.failure_title());
+            }
             return;
         }
         state.git_actions.insert(
@@ -1338,6 +1347,16 @@ pub(crate) fn finish_git_action(
     action: GitAction,
     error: Option<String>,
 ) {
+    if action == GitAction::Commit {
+        let lang = state.settings.lang();
+        if let Some(message) = error {
+            state.git_actions.remove(workspace_id);
+            let title = tr(lang, action.failure_title());
+            crate::sidebar_archive::toast(state, format!("{title} — {message}"));
+            return;
+        }
+        crate::sidebar_archive::toast(state, tr(lang, action.success_label()));
+    }
     match error {
         Some(message) => {
             state.git_actions.remove(workspace_id);

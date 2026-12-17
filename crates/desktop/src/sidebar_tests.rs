@@ -2970,3 +2970,150 @@ fn hosts_button_add_opens_form() {
     assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
     assert!(rt.find("connected-host-connection").is_some());
 }
+
+#[test]
+fn t3_provider_push_cannot_finish_save() {
+    use crate::bridge::BridgeEvent;
+    let (mut state, commands) = live_state();
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    let (events, incoming) = std::sync::mpsc::channel();
+    state.bridge_events = Some(incoming);
+    state.provider_settings.busy = true;
+    state.provider_settings.config = Some(serde_json::json!({"draft":true}));
+    let mut rt = runtime(state);
+    let mut deliver = |event| {
+        events.send(event).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        (
+            rt.state.provider_settings.busy,
+            rt.state.provider_settings.config.clone(),
+        )
+    };
+    deliver(BridgeEvent::ProvidersUpdated {
+        server_id: "here".into(),
+        payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
+            subscription_id: None,
+            cwd: None,
+            entries: vec![],
+            compact_snapshot: None,
+            snapshot_hash: Some("changed".into()),
+            fetched_at: None,
+            generated_at: "now".into(),
+        }),
+    });
+    assert!(commands.try_iter().any(|command| matches!(command,
+        BridgeCommand::FetchHostProviders { server_id } if server_id == "here")));
+    assert_eq!(
+        deliver(BridgeEvent::HostProviders {
+            server_id: "here".into(),
+            entries: Ok(vec![]),
+            config: Ok(serde_json::json!({})),
+        }),
+        (true, Some(serde_json::json!({"draft":true})))
+    );
+    assert_eq!(
+        deliver(BridgeEvent::HostProviderChange {
+            server_id: "here".into(),
+            result: Ok(Some(serde_json::json!({"saved":true}))),
+            removed: false,
+        }),
+        (false, Some(serde_json::json!({"saved":true})))
+    );
+}
+
+#[test]
+fn t3_commit_retry_replaces_global_toast() {
+    let mut rt = runtime(State::default());
+    for error in [Some("commit failed"), None] {
+        rt.update(|state, _| {
+            sidebar_actions::finish_git_action(
+                state,
+                "other-workspace",
+                GitAction::Commit,
+                error.map(String::from),
+            );
+        });
+        rt.frame(if error.is_some() { 0.1 } else { 0.5 });
+        let tree = rt.accessibility_tree();
+        let label = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("sidebar-toast"))
+            .and_then(|(_, node)| node.label())
+            .unwrap();
+        assert!(
+            label.contains(error.unwrap_or("コミットしました")),
+            "{error:?}: {label:?}"
+        );
+        assert_eq!(label.contains("commit failed"), error.is_some());
+        assert!(rt.state.visible_error.is_none());
+    }
+}
+
+#[test]
+fn t3_peer_links_resolve_host_and_archive() {
+    use crate::state::{TimelineEntry, TimelineKind};
+    let mut state = State::default();
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    state.history = HistoryState::Loaded(vec![history_fixture("old")]);
+    state.connected_hosts.push(
+        serde_json::from_value(serde_json::json!({
+            "registrationId":"r", "serverId":"remote", "label":"Build",
+            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+            "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+            "nextRetryAt":null, "error":null
+        }))
+        .unwrap(),
+    );
+    state
+        .schedules
+        .hosts
+        .entry("remote".into())
+        .or_default()
+        .agents = Some(std::collections::BTreeMap::from([(
+        "agent-review".into(),
+        ("Remote title".into(), "claude".into()),
+    )]));
+    state.agent_by_id_mut("agent-claude").unwrap().timeline =
+        [("remote", "agent-review"), ("here", "old")]
+            .into_iter()
+            .map(|(server, id)| TimelineEntry {
+                id: id.into(),
+                kind: TimelineKind::User,
+                body: "Hello".into(),
+                sender: Some(
+                    serde_json::from_value(serde_json::json!({"id":id,"serverId":server})).unwrap(),
+                ),
+                ..Default::default()
+            })
+            .collect();
+    let mut rt = runtime(state);
+    let tree = rt.accessibility_tree();
+    let key = |label: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.author_id())
+            .unwrap()
+            .to_owned()
+    };
+    let remote = key("Remote title から送信");
+    let archived = key("old から送信");
+    rt.click(&remote);
+    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(action,
+        MockOutgoingAction::ExternalUrlRequested { url } if url == "paseo://h/remote/agent/agent-review")));
+    let (commands, received) = std::sync::mpsc::channel();
+    rt.state.live_mode = true;
+    rt.state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    rt.state.bridge_commands = Some(commands);
+    rt.click(&archived);
+    assert!(
+        received
+            .try_iter()
+            .any(|cmd| matches!(cmd, BridgeCommand::RefreshHistoryAgent { .. }))
+    );
+}
