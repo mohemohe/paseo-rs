@@ -486,10 +486,12 @@ fn stream_file(
         revision: revision(&meta),
         file_name: None,
     };
-    // Wait for queue capacity before reading another block on this worker.
+    // Wait for each frame's socket write before reading another block on this
+    // worker (upstream `await emitBinary`), so a slow but reading client never
+    // overflows the connection's outbound queue.
     let runtime = tokio::runtime::Handle::current();
     let send = |frame: Result<Vec<u8>, paseo_protocol::FileTransferEncodeError>| {
-        if runtime.block_on(outbound.send_binary(frame.map_err(io::Error::other)?)) {
+        if runtime.block_on(outbound.send_binary_and_wait(frame.map_err(io::Error::other)?)) {
             Ok(())
         } else {
             Err(io::Error::other("File transfer interrupted"))

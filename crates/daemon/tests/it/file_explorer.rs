@@ -269,6 +269,62 @@ async fn list_immediate_children_in_modified_order() {
     daemon.shutdown().await.unwrap();
 }
 
+/// A slow client that keeps reading must receive a file much larger than the
+/// outbound queue limit: each chunk waits for its socket write instead of
+/// filling the queue and failing the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_reading_client_receives_file_larger_than_outbound_queue_limit() {
+    use crate::workspace_rpc::{Client, start};
+    use paseo_protocol::{FileTransferFrame, decode_file_transfer_frame};
+    const OUTBOUND_LIMIT_BYTES: usize = 512 * 1024;
+    const FILE_BYTES: usize = 16 * 1024 * 1024;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path();
+    let data: Vec<u8> = (0..FILE_BYTES).map(|index| (index % 251) as u8).collect();
+    let path = "large.png";
+    fs::write(cwd.join(path), &data).unwrap();
+    let daemon = start(home.path()).await;
+    daemon.set_outbound_queue_limit_for_tests(OUTBOUND_LIMIT_BYTES);
+    let mut client = Client::connect(&daemon, None).await;
+    client
+        .send_session(json!({
+            "type": "file_explorer_request",
+            "cwd": cwd,
+            "mode": "file",
+            "path": path,
+            "requestId": path,
+            "acceptBinary": true,
+            "maxBytes": data.len(),
+        }))
+        .await;
+    let received = tokio::time::timeout(Duration::from_secs(30), async {
+        let FileTransferFrame::Begin { metadata, .. } =
+            decode_file_transfer_frame(&client.binary().await).unwrap()
+        else {
+            panic!("expected begin")
+        };
+        assert_eq!(metadata.size, data.len() as u64);
+        let mut bytes = Vec::with_capacity(data.len());
+        loop {
+            // Slow reader: keep socket buffers near capacity while the daemon streams.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            match decode_file_transfer_frame(&client.binary().await).unwrap() {
+                FileTransferFrame::Chunk { payload, .. } => bytes.extend(payload),
+                FileTransferFrame::End { .. } => break,
+                _ => panic!("unexpected file transfer frame"),
+            }
+        }
+        bytes
+    })
+    .await
+    .expect("file transfer timed out");
+    assert_eq!(received.len(), data.len());
+    assert!(received == data, "received bytes differ");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn negotiated_file_streams() {
     use crate::workspace_rpc::{Client, start};

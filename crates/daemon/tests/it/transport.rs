@@ -1336,3 +1336,99 @@ async fn hub_execute_allows_recovery_inspection_but_denies_worktree_archive() {
     }
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_reading_client_is_closed_when_outbound_queue_exceeds_byte_limit() {
+    const OUTBOUND_LIMIT_BYTES: usize = 64 * 1024;
+    const PING_PADDING_BYTES: usize = 16 * 1024;
+    // 1024 * 16 KiB of pongs exceeds loopback socket buffers plus the queue limit.
+    const PING_COUNT: usize = 1024;
+
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let handle = start_test_daemon(&home).await;
+    handle.set_outbound_queue_limit_for_tests(OUTBOUND_LIMIT_BYTES);
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let _server_info = receive_outbound(&mut client).await;
+
+    // The client stops reading after hello. It only sends pings; once the
+    // socket buffer fills, the writer blocks and pongs accumulate in the
+    // connection's outbound queue until its byte limit fails the connection.
+    let (mut sink, mut stream) = client.split();
+    let mut sender = tokio::spawn(async move {
+        let padding = "x".repeat(PING_PADDING_BYTES);
+        for index in 0..PING_COUNT {
+            let request = json!({
+                "type": "session",
+                "message": {
+                    "type": "ping",
+                    "requestId": format!("{index}-{padding}"),
+                    "clientSentAt": index,
+                },
+            });
+            if sink.send(Message::text(request.to_string())).await.is_err() {
+                break;
+            }
+        }
+    });
+    if timeout(Duration::from_secs(10), &mut sender).await.is_err() {
+        sender.abort();
+        let _ = sender.await;
+    }
+
+    let closed = timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Text(_))) => continue,
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return true,
+                Some(Ok(other)) => panic!("unexpected frame before close: {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        closed,
+        Ok(true),
+        "connection should close after the outbound queue exceeds its byte limit"
+    );
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reading_client_is_not_closed_when_total_outbound_bytes_exceed_queue_limit() {
+    const OUTBOUND_LIMIT_BYTES: usize = 64 * 1024;
+    const PING_PADDING_BYTES: usize = 16 * 1024;
+    // 8 * 16 KiB passes the limit in total, but each response is consumed
+    // before the next request so queued bytes return to zero in between.
+    const PING_COUNT: usize = 8;
+
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let handle = start_test_daemon(&home).await;
+    handle.set_outbound_queue_limit_for_tests(OUTBOUND_LIMIT_BYTES);
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let _server_info = receive_outbound(&mut client).await;
+
+    let padding = "x".repeat(PING_PADDING_BYTES);
+    for index in 0..PING_COUNT {
+        let request_id = format!("{index}-{padding}");
+        send_json(
+            &mut client,
+            json!({
+                "type": "session",
+                "message": {
+                    "type": "ping",
+                    "requestId": request_id,
+                    "clientSentAt": index,
+                },
+            }),
+        )
+        .await;
+        match receive_outbound(&mut client).await {
+            WSOutboundMessage::Session {
+                message: SessionOutboundMessage::Pong { payload },
+            } => assert_eq!(payload.request_id, request_id),
+            other => panic!("expected pong, received {other:?}"),
+        }
+    }
+
+    shutdown_cleanly(handle).await;
+}
