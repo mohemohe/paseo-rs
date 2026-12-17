@@ -27,7 +27,7 @@ pub(crate) struct Tea<'a> {
     pub(crate) cwd: &'a Path,
 }
 
-static STATUS_PAUSES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+static STATUS_PAUSES: LazyLock<Mutex<HashMap<String, HostPause>>> = LazyLock::new(Mutex::default);
 
 struct HttpError {
     status: Option<u16>,
@@ -51,6 +51,21 @@ fn http_status(output: &CommandOutput) -> Option<u16> {
         .next_back()
 }
 
+fn retry_delay(value: &str, now: u64) -> Option<u64> {
+    use paseo_core::home::time::{PrimitiveDateTime, format_description};
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let format = format_description::parse_borrowed::<2>(
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT",
+    );
+
+    let date = PrimitiveDateTime::parse(value, &format.ok()?)
+        .ok()?
+        .assume_utc();
+    Some((date.unix_timestamp().max(0) as u64).saturating_sub(now))
+}
+
 fn http_error(output: &CommandOutput) -> Option<HttpError> {
     let status = http_status(output);
     let rate_limited = status == Some(429)
@@ -69,16 +84,22 @@ fn http_error(output: &CommandOutput) -> Option<HttpError> {
             .chain(output.stdout.lines())
             .find_map(|line| {
                 let (key, value) = line.split_once(':')?;
-                key.trim()
-                    .eq_ignore_ascii_case(name)
-                    .then(|| value.trim().parse::<u64>().ok())?
+                key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
             })
     };
-    let retry_after = header("retry-after").or_else(|| {
-        let reset = header("ratelimit-reset").or_else(|| header("x-ratelimit-reset"))?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        (reset > 0).then(|| reset.saturating_sub(now))
-    });
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let retry_after = header("retry-after")
+        .and_then(|v| retry_delay(v, now))
+        .or_else(|| {
+            let reset = header("ratelimit-reset")
+                .or_else(|| header("x-ratelimit-reset"))?
+                .parse::<u64>()
+                .ok()?;
+            (reset > 0).then(|| reset.saturating_sub(now))
+        });
     Some(HttpError {
         status,
         rate_limited,
@@ -86,15 +107,65 @@ fn http_error(output: &CommandOutput) -> Option<HttpError> {
     })
 }
 
+struct HostPause {
+    until: Instant,
+    probing: bool,
+}
+
+// Reserve a whole poll, including all of its individual tea requests.
+pub(super) struct StatusPoll<'a> {
+    host: &'a str,
+    probe: bool,
+    succeeded: bool,
+}
+
+impl<'a> StatusPoll<'a> {
+    pub(super) fn begin(host: &'a str) -> Result<Self, String> {
+        let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
+        let probe = if let Some(pause) = pauses.get_mut(host) {
+            if pause.until > Instant::now() || pause.probing {
+                return Err(format!("Gitea rate limit reached for {host}."));
+            }
+            pause.probing = true;
+            true
+        } else {
+            false
+        };
+        Ok(Self {
+            host,
+            probe,
+            succeeded: false,
+        })
+    }
+
+    pub(super) fn success(mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl Drop for StatusPoll<'_> {
+    fn drop(&mut self) {
+        if !self.probe {
+            return;
+        }
+        let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
+        if let Some(pause) = pauses.get_mut(self.host) {
+            pause.probing = false;
+            if self.succeeded && pause.until <= Instant::now() {
+                pauses.remove(self.host);
+            }
+        }
+    }
+}
+
 fn assert_status_host_available(host: &str) -> Result<(), String> {
-    let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
+    let pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
     if pauses
         .get(host)
-        .is_some_and(|until| *until > Instant::now())
+        .is_some_and(|pause| pause.until > Instant::now())
     {
         return Err(format!("Gitea rate limit reached for {host}."));
     }
-    pauses.remove(host);
     Ok(())
 }
 
@@ -104,12 +175,15 @@ fn pause_status_host(host: &str, retry_after: Option<u64>) {
         .lock()
         .expect("Gitea status pauses")
         .entry(host.to_owned())
-        .and_modify(|current| *current = (*current).max(until))
-        .or_insert(until);
+        .and_modify(|current| current.until = current.until.max(until))
+        .or_insert(HostPause {
+            until,
+            probing: false,
+        });
 }
 
 // Only background status reads share pauses. Explicit CLI operations stay independent.
-struct TeaRead<'a> {
+pub(super) struct TeaRead<'a> {
     tea: &'a Tea<'a>,
     status_host: Option<&'a str>,
 }
@@ -180,12 +254,11 @@ impl Tea<'_> {
         .json(args)
     }
 
-    pub(crate) fn api<T: DeserializeOwned>(&self, login: &str, path: &str) -> Result<T, String> {
+    pub(super) fn status_read<'b>(&'b self, poll: &'b StatusPoll<'_>) -> TeaRead<'b> {
         TeaRead {
             tea: self,
-            status_host: None,
+            status_host: Some(poll.host),
         }
-        .api(login, path)
     }
 }
 
@@ -851,18 +924,18 @@ pub(super) fn poll_status(
     let tea = Tea { program, cwd };
     let mut snapshot = ForgeSnapshot::new(ForgeAuthState::Authenticated, Some(brand.into()));
     let host = normalized(host);
-    if let Err(error) = assert_status_host_available(&host) {
-        snapshot.error = Some(error);
-        return (snapshot, None);
-    }
+    let poll = match StatusPoll::begin(&host) {
+        Ok(poll) => poll,
+        Err(error) => {
+            snapshot.error = Some(error);
+            return (snapshot, None);
+        }
+    };
     let login = match tea.login(&host) {
         Ok(name) => name,
         Err(auth) => return (ForgeSnapshot::new(auth, Some(brand.into())), None),
     };
-    let tea = TeaRead {
-        tea: &tea,
-        status_host: Some(&host),
-    };
+    let tea = tea.status_read(&poll);
     let project = facts
         .remote_url
         .as_deref()
@@ -882,6 +955,9 @@ pub(super) fn poll_status(
         snapshot.error = Some(error);
         snapshot.pull_request = None;
         return (snapshot, None);
+    }
+    if snapshot.error.is_none() {
+        poll.success();
     }
     (
         snapshot,
@@ -969,6 +1045,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_after_accepts_http_date_and_seconds() {
+        let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+        assert_eq!(retry_delay(date, 1_445_412_420), Some(60));
+        assert_eq!(retry_delay(date, 1_445_412_481), Some(0));
+        assert_eq!(retry_delay("123", 1_445_412_420), Some(123));
+        assert_eq!(retry_delay("invalid", 0), None);
+    }
+
+    #[test]
+    fn recovery_allows_one_poll_until_success() {
+        let host = "recovery-411.example";
+        let expire = || STATUS_PAUSES.lock().unwrap().get_mut(host).unwrap().until = Instant::now();
+        pause_status_host(host, Some(60));
+        assert!(StatusPoll::begin(host).is_err());
+        expire();
+        let probe = StatusPoll::begin(host).unwrap();
+        assert!(StatusPoll::begin(host).is_err());
+        assert!(assert_status_host_available(host).is_ok());
+        pause_status_host(host, Some(60));
+        drop(probe);
+        assert!(StatusPoll::begin(host).is_err());
+        expire();
+        let probe = StatusPoll::begin(host).unwrap();
+        assert!(StatusPoll::begin(host).is_err());
+        probe.success();
+        let _first = StatusPoll::begin(host).unwrap();
+        let _second = StatusPoll::begin(host).unwrap();
+    }
+
+    #[test]
     #[cfg(unix)]
     fn paused_status_read_skips_tea_and_honors_retry_after() {
         use std::{fs, os::unix::fs::PermissionsExt};
@@ -991,7 +1097,7 @@ mod tests {
                 .unwrap_err()
                 .contains("429")
         );
-        let until = STATUS_PAUSES.lock().unwrap()[host];
+        let until = STATUS_PAUSES.lock().unwrap()[host].until;
         assert!(until >= start + Duration::from_secs(123));
         assert!(until <= Instant::now() + Duration::from_secs(123));
         assert!(
