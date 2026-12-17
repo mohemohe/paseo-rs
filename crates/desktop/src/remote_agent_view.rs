@@ -322,6 +322,9 @@ mod tests {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
+            epoch: None,
+            retirements: Default::default(),
+            active_segment_start_seq: None,
             draft: rune::TextEdit::new(""),
             sending: false,
             send_request_id: 0,
@@ -707,5 +710,164 @@ mod tests {
         assert_eq!(view.send_error.as_deref(), Some("offline"));
         assert!(rt.find("remote-agent-send-error").is_some());
         assert!(remote_sends(&received).is_empty());
+    }
+
+    fn remote_entry(id: &str, epoch: &str, seq: u64, body: &str) -> crate::state::TimelineEntry {
+        crate::state::TimelineEntry {
+            id: id.into(),
+            kind: crate::state::TimelineKind::User,
+            body: body.into(),
+            position: Some(Box::new(crate::state::TimelinePosition {
+                epoch: epoch.into(),
+                seq,
+                seq_end: seq,
+                covers: vec![],
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn remote_cursor(epoch: &str, seq: u64) -> paseo_protocol::AgentTimelineCursor {
+        paseo_protocol::AgentTimelineCursor {
+            epoch: epoch.into(),
+            seq,
+        }
+    }
+
+    fn remote_ids(state: &State) -> Vec<String> {
+        state
+            .remote_agent
+            .as_ref()
+            .unwrap()
+            .session
+            .timeline
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn remote_agent_same_epoch_retirements_remove_retired_loaded_rows() {
+        use crate::bridge::RemoteAgentPage;
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                active_segment_start_seq: Some(2),
+                entries: vec![remote_entry("new", "e", 3, "Latest")],
+                start_cursor: Some(remote_cursor("e", 3)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        state.remote_agent.as_mut().unwrap().pending_before = Some(remote_cursor("e", 3));
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("old-retired", "e", 1, "Retired prompt"),
+                    remote_entry("old-kept", "e", 2, "Kept prompt"),
+                ],
+                start_cursor: Some(remote_cursor("e", 1)),
+                has_older: false,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["old-retired", "old-kept", "new"]);
+        assert!(state.remote_agent.as_ref().unwrap().loaded_older);
+
+        // A same-epoch tail read after the rewind retires seq 1 and drops that loaded row.
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                retirements: vec![paseo_protocol::AgentTimelineRetirement {
+                    seq: 2,
+                    retire_from_seq: 1,
+                }],
+                active_segment_start_seq: Some(4),
+                entries: vec![
+                    remote_entry("new", "e", 3, "Latest updated"),
+                    remote_entry("newer", "e", 4, "Newest"),
+                ],
+                start_cursor: Some(remote_cursor("e", 2)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["old-kept", "new", "newer"]);
+        let view = state.remote_agent.as_ref().unwrap();
+        assert!(view.loaded_older);
+        assert_eq!(view.active_segment_start_seq, Some(4));
+    }
+
+    #[test]
+    fn remote_agent_epoch_change_replaces_loaded_older_rows_without_reset() {
+        use crate::bridge::RemoteAgentPage;
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("old".into()),
+                active_segment_start_seq: Some(5),
+                entries: vec![remote_entry("new", "old", 2, "Old epoch latest")],
+                start_cursor: Some(remote_cursor("old", 2)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        state.remote_agent.as_mut().unwrap().pending_before = Some(remote_cursor("old", 2));
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("old".into()),
+                entries: vec![remote_entry("old", "old", 1, "Old epoch older")],
+                start_cursor: Some(remote_cursor("old", 1)),
+                has_older: false,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["old", "new"]);
+        assert!(state.remote_agent.as_ref().unwrap().loaded_older);
+
+        // A tail read in another epoch replaces the loaded older rows even with reset false.
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("new".into()),
+                active_segment_start_seq: Some(1),
+                entries: vec![remote_entry("fresh", "new", 1, "New epoch")],
+                start_cursor: Some(remote_cursor("new", 1)),
+                has_older: false,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["fresh"]);
+        let view = state.remote_agent.as_ref().unwrap();
+        assert!(!view.loaded_older);
+        assert_eq!(view.epoch.as_deref(), Some("new"));
+        assert_eq!(view.active_segment_start_seq, Some(1));
+        assert_eq!(view.start_cursor, Some(remote_cursor("new", 1)));
+        assert!(!view.has_older);
     }
 }

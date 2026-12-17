@@ -816,6 +816,12 @@ pub(crate) struct RemoteAgentView {
     /// Older history beyond the latest page is part of `session.timeline`, so a periodic
     /// tail re-read must not replace it.
     pub loaded_older: bool,
+    /// The wire epoch of the shown timeline; a page read in another epoch replaces it.
+    pub epoch: Option<String>,
+    /// Rewinds observed in `epoch`, keyed like `TimelinePage`'s `retirements`.
+    pub retirements: BTreeMap<(String, u64), u64>,
+    /// The oldest prompt of the active rewind segment, when the host reports it.
+    pub active_segment_start_seq: Option<u64>,
     /// The message being composed for this remote agent.
     pub draft: TextEdit,
     pub sending: bool,
@@ -1431,6 +1437,15 @@ impl TimelineViewport {
     }
 }
 
+/// Whether a recorded rewind retired `entry` in its epoch (`retire_from_seq..seq`).
+fn entry_retired(retirements: &BTreeMap<(String, u64), u64>, entry: &TimelineEntry) -> bool {
+    entry.position.as_ref().is_some_and(|at| {
+        retirements
+            .iter()
+            .any(|((epoch, seq), from)| at.retired_by(epoch, *seq, *from))
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct TimelinePage {
     pub(crate) active_segment_start_seq: Option<u64>,
@@ -1470,11 +1485,7 @@ impl TimelinePage {
     }
 
     fn retired(&self, entry: &TimelineEntry) -> bool {
-        entry.position.as_ref().is_some_and(|at| {
-            self.retirements
-                .iter()
-                .any(|((epoch, seq), from)| at.retired_by(epoch, *seq, *from))
-        })
+        entry_retired(&self.retirements, entry)
     }
 
     fn trimmed(&mut self, cursor: Option<AgentTimelineCursor>) {
@@ -3340,6 +3351,9 @@ impl State {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
+            epoch: None,
+            retirements: BTreeMap::new(),
+            active_segment_start_seq: None,
             draft: TextEdit::new(restored_draft),
             sending: false,
             send_request_id: 0,
@@ -3675,25 +3689,63 @@ impl State {
         let read_ok = match result {
             Ok(page) => {
                 let older = view.pending_before.take().is_some();
-                if older && !page.reset {
+                let epoch_changed = match (&view.epoch, page.epoch.as_deref()) {
+                    (Some(previous), Some(epoch)) => previous != epoch,
+                    _ => false,
+                };
+                if epoch_changed {
+                    // Rows of the previous epoch, including loaded older pages, are stale; the
+                    // new epoch's page replaces them even when it does not reset (#545).
+                    view.retirements.clear();
+                    view.loaded_older = false;
+                }
+                if let Some(epoch) = page.epoch.as_deref() {
+                    view.epoch = Some(epoch.to_owned());
+                    for cut in &page.retirements {
+                        view.retirements
+                            .entry((epoch.to_owned(), cut.seq))
+                            .or_insert(cut.retire_from_seq);
+                    }
+                }
+                if epoch_changed || page.reset {
+                    view.active_segment_start_seq = page.active_segment_start_seq;
+                } else {
+                    view.active_segment_start_seq = view
+                        .active_segment_start_seq
+                        .max(page.active_segment_start_seq);
+                }
+                let mut entries = page.entries;
+                {
+                    let retirements = &view.retirements;
+                    entries.retain(|entry| !entry_retired(retirements, entry));
+                    view.session
+                        .timeline
+                        .retain(|entry| !entry_retired(retirements, entry));
+                }
+                if epoch_changed || page.reset {
+                    view.session.timeline = entries;
+                    view.loaded_older = false;
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
+                } else if older {
                     timeline::Retention::default().merge_history(
                         &mut view.session.timeline,
-                        page.entries,
+                        entries,
                         true,
                     );
                     view.loaded_older = true;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
-                } else if view.loaded_older && !page.reset {
+                } else if view.loaded_older {
                     // The timeline holds older pages that a tail read cannot reproduce, so
                     // merge the latest page into them instead of replacing them (#523).
                     timeline::Retention::default().merge_history(
                         &mut view.session.timeline,
-                        page.entries,
+                        entries,
                         true,
                     );
                 } else {
-                    view.session.timeline = page.entries;
+                    view.session.timeline = entries;
                     view.loaded_older = false;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();

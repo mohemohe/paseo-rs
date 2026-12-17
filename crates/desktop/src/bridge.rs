@@ -3740,6 +3740,12 @@ pub struct RemoteAgentPage {
     pub requires_attention: Option<bool>,
     pub attention_reason: Option<String>,
     pub reset: bool,
+    /// The wire epoch of the page; a page read in another epoch replaces the shown rows.
+    pub epoch: Option<String>,
+    /// Rewinds in `epoch`: rows anchored in `retire_from_seq..seq` are gone.
+    pub retirements: Vec<AgentTimelineRetirement>,
+    /// The oldest prompt of the active rewind segment, when the host reports it.
+    pub active_segment_start_seq: Option<u64>,
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
@@ -12217,6 +12223,9 @@ async fn remote_agent_page(
         requires_attention,
         attention_reason,
         reset: history.reset,
+        epoch: history.epoch,
+        retirements: history.retirements,
+        active_segment_start_seq: history.active_segment_start_seq,
         entries,
         start_cursor: history.start_cursor,
         has_older: history.has_older,
