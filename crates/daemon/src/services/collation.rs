@@ -18,8 +18,10 @@ fn read_host_locale() -> Locale {
         .unwrap_or(Locale::UNKNOWN)
 }
 
+// Matches upstream `String(left).localeCompare(String(right))`: no case folding,
+// so ICU's default tertiary strength orders lowercase before uppercase.
 pub fn compare_names(a: &str, b: &str) -> Ordering {
-    compare_strings(&a.to_lowercase(), &b.to_lowercase())
+    compare_strings(a, b)
 }
 
 pub fn compare_strings(a: &str, b: &str) -> Ordering {
@@ -36,11 +38,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_ignore_case_and_group_accents() {
+    fn names_group_accents_and_order_case_tertiary() {
         assert_eq!(compare_names("a", "B"), Ordering::Less);
         assert_eq!(compare_names("B", "c"), Ordering::Less);
-        assert_eq!(compare_names("B", "b"), Ordering::Equal);
+        assert_eq!(compare_names("b", "B"), Ordering::Less);
+        assert_eq!(compare_names("B", "b"), Ordering::Greater);
+        assert_eq!(compare_names("B", "B"), Ordering::Equal);
         assert_eq!(compare_names("e", "é"), Ordering::Less);
         assert_eq!(compare_names("é", "f"), Ordering::Less);
+    }
+
+    #[test]
+    fn mixed_case_names_sort_like_locale_compare() {
+        let mut names = ["B", "a", "b", "A", "c", "C"];
+        names.sort_by(|a, b| compare_names(a, b));
+        assert_eq!(names, ["a", "A", "b", "B", "c", "C"]);
     }
 }
