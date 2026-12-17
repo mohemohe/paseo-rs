@@ -433,6 +433,7 @@ fn run() -> Result<(), String> {
         None
     };
     let mut interrupted_once = false;
+    let mut interrupted_twice = false;
     let mut user_turn_sequence = 0_u64;
     let mut current_user_uuid: Option<String> = None;
     let mut first_user_uuid: Option<String> = None;
@@ -604,6 +605,22 @@ fn run() -> Result<(), String> {
                     "interrupt-rate-limit-queue-started-preinit" => {
                         if active_preinit_user_uuid.as_deref() == Some(user_uuid) {
                             emit_system_init(user_uuid, true)?;
+                        }
+                    }
+                    "interrupt-late-queued-starts" => {
+                        if !interrupted_once {
+                            emit_system_init(user_uuid, true)?;
+                        } else if interrupted_twice {
+                            if let Some(queued) = queued_user_uuid.take() {
+                                let queued_sequence = user_turn_sequences
+                                    .get(&queued)
+                                    .copied()
+                                    .unwrap_or(turn_sequence);
+                                emit_stream_reply(&queued, true, queued_sequence)?;
+                                emit_result(&queued, true, false)?;
+                            }
+                            emit_stream_reply(user_uuid, true, turn_sequence)?;
+                            emit_result(user_uuid, true, false)?;
                         }
                     }
                     "interrupt-cancel-queued-dynamic" | "interrupt-late-active-result"
@@ -985,6 +1002,7 @@ fn run() -> Result<(), String> {
                         state.pending = None;
                     }
                     let first_interrupt = !interrupted_once;
+                    interrupted_twice = interrupted_once;
                     interrupted_once = true;
                     if script == "interrupt-second-error" && !first_interrupt {
                         emit(
@@ -1019,7 +1037,22 @@ fn run() -> Result<(), String> {
                         }
                         .unwrap_or("user-unknown")
                         .to_string();
-                        if script == "interrupt-delayed-receipt"
+                        if script == "interrupt-late-queued-starts" {
+                            if first_interrupt {
+                                emit(
+                                    json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":[],"cancelled":[]}}}),
+                                    false,
+                                )?;
+                            } else {
+                                emit_result(&active_user_uuid, true, false)?;
+                                let still_queued =
+                                    queued_user_uuid.iter().cloned().collect::<Vec<_>>();
+                                emit(
+                                    json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":still_queued,"cancelled":[]}}}),
+                                    false,
+                                )?;
+                            }
+                        } else if script == "interrupt-delayed-receipt"
                             || script == "interrupt-delayed-receipt-queued"
                         {
                             emit_result(&active_user_uuid, true, false)?;

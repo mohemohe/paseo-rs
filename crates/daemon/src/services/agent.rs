@@ -46,8 +46,8 @@ use std::sync::{Arc, PoisonError, Weak};
 use futures_util::future::BoxFuture;
 use paseo_agent::{
     ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
-    ClaudePermissionMode, ClaudeProcessState, ClaudeSessionOptions, ClaudeSessionSelection,
-    supports_independent_claude_ultracode,
+    ClaudeInterruptReceipt, ClaudePermissionMode, ClaudeProcessState, ClaudeSessionOptions,
+    ClaudeSessionSelection, supports_independent_claude_ultracode,
 };
 use paseo_core::agent_message_queue::{
     AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
@@ -6816,9 +6816,18 @@ async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<S
 /// Records the prompts an interrupting send replaces before submitting the replacement.
 /// Their start waits fail before starting: the provider will not run them, and the
 /// replacement must not have to wait for their start timeout.
-async fn note_interrupting_send(inner: &AgentServiceInner, agent_id: &str) {
+async fn note_interrupting_send(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    receipt: Option<&ClaudeInterruptReceipt>,
+) {
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-        let replaced = live.pending_turn_ids.iter().cloned().collect::<Vec<_>>();
+        let replaced = live
+            .pending_turn_ids
+            .iter()
+            .filter(|turn_id| interrupting_send_replaced(turn_id, receipt))
+            .cloned()
+            .collect::<Vec<_>>();
         live.interrupted_pending_turns
             .extend(replaced.iter().cloned());
         for turn_id in replaced {
@@ -6827,6 +6836,27 @@ async fn note_interrupting_send(inner: &AgentServiceInner, agent_id: &str) {
                 format!("Agent {agent_id} run finished before starting"),
             );
         }
+    }
+}
+
+/// Whether an interrupting send replaced a pending prompt. Claude can leave an unstarted
+/// queued prompt in `still_queued` and start it later; only prompts the provider actually
+/// dropped or cancelled are replaced. Older CLIs return no receipt fields, so keep the
+/// conservative all-pending behavior there.
+fn interrupting_send_replaced(turn_id: &str, receipt: Option<&ClaudeInterruptReceipt>) -> bool {
+    let contains = |ids: &Option<Vec<String>>| {
+        ids.as_ref()
+            .is_some_and(|ids| ids.iter().any(|listed| listed == turn_id))
+    };
+    let Some(receipt) = receipt else {
+        return true;
+    };
+    if let Some(still_queued) = &receipt.still_queued {
+        !still_queued.iter().any(|listed| listed == turn_id) || contains(&receipt.cancelled)
+    } else if receipt.cancelled.is_some() {
+        contains(&receipt.cancelled)
+    } else {
+        true
     }
 }
 
@@ -6901,16 +6931,18 @@ async fn dispatch_direct_prompt(
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Interrupt => {
-            if in_turn {
-                session
+            let receipt = if in_turn {
+                let receipt = session
                     .interrupt(false)
                     .await
                     .map_err(|error| error.to_string())?;
                 relaunch_after_interrupt(inner.clone(), agent_id, session).await?;
+                Some(receipt)
             } else {
                 relaunch_session(&inner, agent_id, session, None).await?;
-            }
-            note_interrupting_send(&inner, agent_id).await;
+                None
+            };
+            note_interrupting_send(&inner, agent_id, receipt.as_ref()).await;
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
@@ -9479,7 +9511,7 @@ mod tests {
             live.pending_turn_ids.push_back("prompt-a".to_owned());
             live.run_start_waiters.register("prompt-a".to_owned())
         };
-        note_interrupting_send(&inner, agent_id).await;
+        note_interrupting_send(&inner, agent_id, None).await;
         let replacement = {
             let mut state = inner.state.lock().await;
             let live = state.live.entry(agent_id.to_owned()).or_default();
