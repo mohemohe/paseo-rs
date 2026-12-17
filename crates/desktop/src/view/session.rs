@@ -2869,6 +2869,78 @@ mod tests {
     }
 
     #[test]
+    fn unfocused_fullscreen_pane_keeps_its_fullscreen_editor() {
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
+        let right_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+        state.set_composer_text(&left_owner, "left draft".to_owned());
+        state.set_composer_text(&right_owner, "right draft".to_owned());
+        // Pane A (left) goes fullscreen, then pane B (right) takes focus.
+        assert!(state.focus_pane(0));
+        state.compose.fullscreen = true;
+        assert!(state.focus_pane(1));
+        assert!(!state.compose.fullscreen);
+        assert!(state.compose.fullscreen_owners.contains(&left_owner));
+        assert_eq!(state.composer.text, "right draft");
+
+        let text_of = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .and_then(|element| element.text)
+        };
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        // Pane A shows its fullscreen panel with its own draft; pane B owns the live editor.
+        assert!(rt.find("pane-0-composer-collapse").is_some());
+        assert!(rt.find("pane-0-composer-toolbar").is_none());
+        assert_eq!(
+            text_of(&rt, "pane-0-composer-draft").as_deref(),
+            Some("left draft")
+        );
+        let inputs: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
+            .collect();
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].path.split('/').any(|segment| segment == "pane-1"));
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert_eq!(rt.state.composer.text, "right draft");
+
+        // Exiting fullscreen from the unfocused pane drops its state without focusing it.
+        rt.click("pane-0-composer-collapse");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert!(!rt.state.compose.fullscreen);
+        assert!(!rt.state.compose.fullscreen_owners.contains(&left_owner));
+        assert!(rt.find("pane-0-composer-toolbar").is_some());
+
+        // Pressing pane A's fullscreen body focuses it and restores fullscreen.
+        rt.update(|state, _| {
+            assert!(state.focus_pane(0));
+            state.compose.fullscreen = true;
+            assert!(state.focus_pane(1));
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.click("pane-0-composer-text");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert!(rt.state.compose.fullscreen);
+        assert_eq!(rt.state.composer.text, "left draft");
+        assert!(rt.find("composer-collapse").is_some());
+    }
+
+    #[test]
     fn footer_action_in_unfocused_pane_targets_its_agent() {
         use crate::bridge::BridgeCommand;
         use crate::state::PaneDirection::{Left, Right};
