@@ -2306,6 +2306,25 @@ fn finish_timeline_file(state: &mut State, link: TimelineLink) {
         None
     };
     if let Some((base, query)) = lookup {
+        let bare = !query.contains('/');
+        // The daemon's exact-path check covers rooted and slashed queries only, so a bare name
+        // would otherwise miss a gitignored file directly under the cwd.
+        if bare
+            && local_probe
+            && link.resolved.as_deref().is_some_and(|path| {
+                std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+            })
+        {
+            open_timeline_link_file(state, &link, None);
+            return;
+        }
+        // A remote host has no local probe; root the bare query so the daemon checks for the
+        // exact cwd file before scanning suffixes.
+        let query = if bare && !local_probe {
+            format!("./{query}")
+        } else {
+            query
+        };
         let request_id = paseo_client::new_request_id();
         let request = paseo_protocol::DirectorySuggestionsRequest {
             request_id: request_id.clone(),
@@ -2429,6 +2448,14 @@ fn join_workspace_path(root: &str, child: &str) -> String {
 }
 
 fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path: Option<&str>) {
+    if link.outside_file_tab && !link.same_host {
+        let lang = state.settings.lang();
+        state.visible_error = Some(VisibleError {
+            title: tr(lang, "ファイルを開けませんでした").to_owned(),
+            message: tr(lang, "別のホストのファイルはここでは開けません").to_owned(),
+        });
+        return;
+    }
     if let Some(path) = resolved_path {
         let resolved = file_links::resolve_path(link.base.as_deref(), path);
         let relative = link.same_host.then(|| {
@@ -3332,5 +3359,68 @@ mod timeline_link_tests {
         poll(&mut state);
         assert!(!state.explorer_open);
         assert!(state.file_tab("docs/api.v2").is_none());
+    }
+
+    #[test]
+    fn another_hosts_file_links_do_not_open_in_the_local_editor() {
+        let mut state = State::default();
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "manager".into(),
+            ..Default::default()
+        });
+        open_timeline_link_at(
+            &mut state,
+            Some("peer"),
+            "~/notes.md:3",
+            Some(std::path::Path::new("/remote/ws")),
+        );
+        assert!(state.outgoing_actions.is_empty());
+        assert_eq!(state.active_tab, ActiveTab::Agent);
+        let error = state.visible_error.as_ref().expect("another host notice");
+        assert_eq!(
+            error.message,
+            tr(
+                state.settings.lang(),
+                "別のホストのファイルはここでは開けません"
+            )
+        );
+    }
+
+    #[test]
+    fn bare_inline_code_file_name_prefers_an_exact_file_at_the_agent_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("examples")).unwrap();
+        std::fs::write(dir.path().join("examples/Cargo.toml"), "[package]\n").unwrap();
+        let (mut state, commands, _events) = live_link_state();
+        state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
+        let target = file_links::inline_code_target("Cargo.toml:120").expect("inline code path");
+        open_timeline_link(&mut state, None, &target);
+        assert!(
+            commands
+                .try_iter()
+                .all(|command| !matches!(command, BridgeCommand::DirectorySuggestions(_)))
+        );
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "Cargo.toml".into(),
+            })
+        );
+        assert!(state.file_tab("examples/Cargo.toml").is_none());
+
+        // A remote host has no local probe, so the rooted query asks the daemon for the exact
+        // cwd file before its suffix scan.
+        let (mut state, commands, _events) = live_link_state();
+        state.row_actions.local = false;
+        open_timeline_link(&mut state, None, &target);
+        let request = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::DirectorySuggestions(request) => Some(request),
+                _ => None,
+            })
+            .expect("suffix lookup");
+        assert_eq!(request.query, "./Cargo.toml");
     }
 }
