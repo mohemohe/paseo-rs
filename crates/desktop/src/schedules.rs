@@ -527,6 +527,8 @@ impl State {
         self.row_menu = None;
         self.open_menu = None;
         self.page = Page::Schedules;
+        // The workspace view is hidden, so its remote subscription must stop too (#584).
+        self.close_remote_agent();
         self.sync_explorer_page();
         self.schedules.open_row_menu = None;
         self.schedules.pending_delete = None;

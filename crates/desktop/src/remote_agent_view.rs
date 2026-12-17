@@ -269,6 +269,7 @@ mod tests {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
+            retention: Default::default(),
             epoch: None,
             retirements: Default::default(),
             active_segment_start_seq: None,
@@ -1342,6 +1343,208 @@ mod tests {
                 .model
                 .as_deref(),
             Some("claude-fable-5-2")
+        );
+    }
+
+    #[test]
+    fn remote_agent_live_replacement_ignores_a_late_old_epoch_page() {
+        use crate::bridge::{RemoteAgentLiveEvent, RemoteAgentPage};
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("old".into()),
+                entries: vec![remote_entry("old", "old", 1, "Old")],
+                start_cursor: Some(remote_cursor("old", 1)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        // An older-page read in the old epoch is still in flight.
+        let view = state.remote_agent.as_mut().unwrap();
+        view.loading = true;
+        view.pending_before = Some(remote_cursor("old", 1));
+
+        // The live subscription replaces the timeline in a new epoch.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Page(RemoteAgentPage {
+                reset: true,
+                epoch: Some("new".into()),
+                retirements: vec![paseo_protocol::AgentTimelineRetirement {
+                    seq: 3,
+                    retire_from_seq: 1,
+                }],
+                entries: vec![
+                    remote_entry("fresh-3", "new", 3, "Fresh"),
+                    remote_entry("fresh-4", "new", 4, "Fresh 2"),
+                ],
+                start_cursor: Some(remote_cursor("new", 4)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        // A late reply for the old-epoch read must not roll the replacement back.
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("old".into()),
+                entries: vec![remote_entry("stale", "old", 1, "Stale")],
+                start_cursor: Some(remote_cursor("old", 1)),
+                has_older: false,
+                ..Default::default()
+            }),
+        );
+        let view = state.remote_agent.as_ref().unwrap();
+        assert_eq!(remote_ids(&state), ["fresh-3", "fresh-4"]);
+        assert_eq!(view.epoch.as_deref(), Some("new"));
+        assert!(view.retirements.contains_key(&("new".to_owned(), 3)));
+        assert!(!view.loading);
+        assert!(view.pending_before.is_none());
+    }
+
+    #[test]
+    fn remote_agent_live_rows_keep_loaded_older_pages_past_the_row_cap() {
+        use crate::bridge::{RemoteAgentLiveEvent, RemoteAgentPage};
+        use crate::timeline::MAX_LIVE_TIMELINE_ENTRIES;
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("latest-100", "e", 100, "Latest"),
+                    remote_entry("latest-101", "e", 101, "Latest 2"),
+                ],
+                start_cursor: Some(remote_cursor("e", 100)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        // Load the older page, which pins all shown rows against the live row cap.
+        state.remote_agent.as_mut().unwrap().request_id = 2;
+        state.remote_agent.as_mut().unwrap().pending_before = Some(remote_cursor("e", 100));
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            2,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("old-97", "e", 97, "Old"),
+                    remote_entry("old-98", "e", 98, "Old 2"),
+                    remote_entry("old-99", "e", 99, "Old 3"),
+                ],
+                start_cursor: Some(remote_cursor("e", 97)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            remote_ids(&state),
+            [
+                "old-97",
+                "old-98",
+                "old-99",
+                "latest-100",
+                "latest-101"
+            ]
+        );
+        assert!(state.remote_agent.as_ref().unwrap().loaded_older);
+
+        for seq in 102..102 + MAX_LIVE_TIMELINE_ENTRIES as u64 + 3 {
+            state.apply_remote_agent_live(
+                "remote",
+                "agent-review",
+                RemoteAgentLiveEvent::Entry(remote_entry(
+                    &format!("live-{seq}"),
+                    "e",
+                    seq,
+                    "Live",
+                )),
+            );
+        }
+        let view = state.remote_agent.as_ref().unwrap();
+        assert_eq!(view.session.timeline.len(), 5 + MAX_LIVE_TIMELINE_ENTRIES);
+        let ids = remote_ids(&state);
+        assert_eq!(ids[0], "old-97");
+        assert_eq!(ids[2], "old-99");
+        assert_eq!(ids[3], "latest-100");
+        assert_eq!(ids[4], "latest-101");
+        assert!(view.has_older);
+    }
+
+    #[test]
+    fn remote_agent_subscription_stops_when_the_workspace_is_hidden() {
+        let (mut state, received, _events) = remote_state(false);
+        let _ = received.try_iter().count();
+        crate::state::open_settings(&mut state);
+        assert_eq!(state.page, crate::state::Page::Settings);
+        assert!(state.remote_agent.is_none());
+        assert!(
+            received
+                .try_iter()
+                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent))
+        );
+
+        state.open_remote_agent("remote", "agent-review");
+        let _ = received.try_iter().count();
+        crate::sidebar_actions::open_history(&mut state);
+        assert_eq!(state.page, crate::state::Page::History);
+        assert!(state.remote_agent.is_none());
+        assert!(
+            received
+                .try_iter()
+                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent))
+        );
+
+        state.open_remote_agent("remote", "agent-review");
+        let _ = received.try_iter().count();
+        state.open_schedules();
+        assert_eq!(state.page, crate::state::Page::Schedules);
+        assert!(state.remote_agent.is_none());
+        assert!(
+            received
+                .try_iter()
+                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent))
+        );
+    }
+
+    #[test]
+    fn remote_agent_reopening_the_same_target_keeps_its_live_view() {
+        use crate::bridge::RemoteAgentLiveEvent;
+        let (mut state, received, _events) = remote_state(false);
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Entry(remote_entry("live-1", "e", 1, "Live row")),
+        );
+        let before_request_id = state.remote_agent.as_ref().unwrap().request_id;
+        let _ = received.try_iter().count();
+
+        state.open_remote_agent("remote", "agent-review");
+        let view = state.remote_agent.as_ref().unwrap();
+        assert!(view.live);
+        assert_eq!(view.request_id, before_request_id);
+        assert_eq!(remote_ids(&state), ["live-1"]);
+        let commands: Vec<_> = received.try_iter().collect();
+        assert!(
+            !commands.iter().any(|command| matches!(
+                command,
+                BridgeCommand::WatchRemoteAgent { .. } | BridgeCommand::FetchRemoteAgent { .. }
+            )),
+            "{commands:?}"
         );
     }
 }

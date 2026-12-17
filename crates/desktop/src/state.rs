@@ -840,6 +840,8 @@ pub(crate) struct RemoteAgentView {
     /// Older history beyond the latest page is part of `session.timeline`, so a periodic
     /// tail re-read must not replace it.
     pub loaded_older: bool,
+    /// Manual history reads pin older rows against the live row cap (#588).
+    pub retention: timeline::Retention,
     /// The wire epoch of the shown timeline; a page read in another epoch replaces it.
     pub epoch: Option<String>,
     /// Rewinds observed in `epoch`, keyed like `TimelinePage`'s `retirements`.
@@ -1581,14 +1583,20 @@ fn remote_tail_continues(rows: &[TimelineEntry], entries: &[TimelineEntry]) -> b
 
 /// Applies a live tail or replacement page to the remote view, keeping loaded older pages on
 /// an ordinary tail read and replacing the timeline on an epoch change or reset (#545).
-fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPage) {
+/// Returns true when the page replaced or first established the shown timeline (#578).
+fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPage) -> bool {
     let epoch_changed = match (&view.epoch, page.epoch.as_deref()) {
         (Some(previous), Some(epoch)) => previous != epoch,
         _ => false,
     };
+    let first_epoch = view.epoch.is_none() && page.epoch.is_some();
+    let replaced = epoch_changed || page.reset || first_epoch;
     if epoch_changed {
         view.retirements.clear();
         view.loaded_older = false;
+    }
+    if replaced {
+        view.retention = Default::default();
     }
     if let Some(epoch) = page.epoch.as_deref() {
         view.epoch = Some(epoch.to_owned());
@@ -1619,7 +1627,8 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         view.start_cursor = page.start_cursor;
         view.has_older = page.has_older && view.start_cursor.is_some();
     } else if remote_tail_continues(&view.session.timeline, &entries) {
-        timeline::Retention::default().merge_history(&mut view.session.timeline, entries, false);
+        view.retention
+            .merge_history(&mut view.session.timeline, entries, false);
         if !view.loaded_older {
             view.start_cursor = page.start_cursor;
             view.has_older = page.has_older && view.start_cursor.is_some();
@@ -1631,6 +1640,7 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         view.loaded_older = false;
         view.start_cursor = page.start_cursor;
         view.has_older = page.has_older && view.start_cursor.is_some();
+        view.retention = Default::default();
     }
     view.error = None;
     if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
@@ -1663,6 +1673,7 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         page.supports_rewind_files,
         page.supports_rewind_both,
     );
+    replaced
 }
 
 fn apply_remote_page_capabilities(
@@ -2802,6 +2813,7 @@ impl State {
         if !matches!(self.page, Page::PluginScreen(_)) {
             self.plugin_back_stack.clear();
         }
+        self.close_remote_agent();
         self.plugin_back_stack
             .push(std::mem::replace(&mut self.page, Page::PluginScreen(route)));
         self.sync_settings_screen();
@@ -3587,6 +3599,16 @@ impl State {
     /// timeline caches untouched. The composer draft of the view being replaced is kept for its
     /// own `(server_id, agent_id)` and the target's draft is restored (#526).
     pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        // Reopening the same agent keeps its shown view, loaded rows and live subscription
+        // instead of rebuilding it as `live: false` while the watch task is reused (#584).
+        if self
+            .remote_agent
+            .as_ref()
+            .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id)
+        {
+            self.sync_composer_owner();
+            return;
+        }
         let host_label = self
             .connected_hosts
             .iter()
@@ -3628,6 +3650,7 @@ impl State {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
+            retention: Default::default(),
             epoch: None,
             retirements: BTreeMap::new(),
             active_segment_start_seq: None,
@@ -4180,12 +4203,10 @@ impl State {
                     view.loaded_older = false;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
+                    view.retention = Default::default();
                 } else if older {
-                    timeline::Retention::default().merge_history(
-                        &mut view.session.timeline,
-                        entries,
-                        true,
-                    );
+                    view.retention
+                        .merge_history(&mut view.session.timeline, entries, true);
                     view.loaded_older = true;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
@@ -4193,28 +4214,24 @@ impl State {
                     // The timeline holds older pages that a tail read cannot reproduce, so
                     // merge the latest page into them instead of replacing them (#523).
                     if remote_tail_continues(&view.session.timeline, &entries) {
-                        timeline::Retention::default().merge_history(
-                            &mut view.session.timeline,
-                            entries,
-                            true,
-                        );
+                        view.retention
+                            .merge_history(&mut view.session.timeline, entries, true);
                     } else {
                         view.session.timeline = entries;
                         view.loaded_older = false;
                         view.start_cursor = page.start_cursor;
                         view.has_older = page.has_older && view.start_cursor.is_some();
+                        view.retention = Default::default();
                     }
                 } else if view.live {
                     // The live stream may already have delivered rows newer than this page;
                     // merge them instead of dropping them (#546).
                     if remote_tail_continues(&view.session.timeline, &entries) {
-                        timeline::Retention::default().merge_history(
-                            &mut view.session.timeline,
-                            entries,
-                            false,
-                        );
+                        view.retention
+                            .merge_history(&mut view.session.timeline, entries, false);
                     } else {
                         view.session.timeline = entries;
+                        view.retention = Default::default();
                     }
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
@@ -4223,6 +4240,7 @@ impl State {
                     view.loaded_older = false;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
+                    view.retention = Default::default();
                 }
                 view.error = None;
                 if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
@@ -4305,6 +4323,7 @@ impl State {
             self.remote_host_features
                 .insert(server_id.to_owned(), features.clone());
         }
+        let mut replaced = false;
         {
             let Some(view) = self.remote_agent.as_mut() else {
                 return;
@@ -4312,15 +4331,14 @@ impl State {
             view.live = true;
             match event {
                 RemoteAgentLiveEvent::Page(page) => {
-                    apply_remote_agent_live_page(view, page);
+                    replaced = apply_remote_agent_live_page(view, page);
                     prune_permissions = true;
                 }
                 RemoteAgentLiveEvent::Entry(entry) => {
                     if entry_retired(&view.retirements, &entry) {
                         return;
                     }
-                    let trimmed = timeline::Retention::default()
-                        .apply_live_row(&mut view.session.timeline, entry);
+                    let trimmed = view.retention.apply_live_row(&mut view.session.timeline, entry);
                     if let Some(cursor) = trimmed {
                         view.start_cursor = Some(cursor);
                         view.has_older = true;
@@ -4374,6 +4392,24 @@ impl State {
                     view.session.requires_attention = requires_attention;
                     view.session.attention_reason = attention_reason;
                 }
+            }
+        }
+        if replaced {
+            // A live replacement supersedes any page read still in flight, so a late reply for
+            // the old epoch cannot roll the shown timeline back (#578).
+            let current = self
+                .remote_agent
+                .as_ref()
+                .map_or(0, |view| view.request_id);
+            let mut request_id = self.next_remote_request.wrapping_add(1);
+            if request_id == current {
+                request_id = request_id.wrapping_add(1);
+            }
+            self.next_remote_request = request_id;
+            if let Some(view) = self.remote_agent.as_mut() {
+                view.request_id = request_id;
+                view.loading = false;
+                view.pending_before = None;
             }
         }
         if prune_permissions {
@@ -7327,6 +7363,8 @@ pub(crate) fn open_settings(state: &mut State) {
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
     state.page = Page::Settings;
+    // The workspace view is hidden, so its remote subscription must stop too (#584).
+    state.close_remote_agent();
     state.sync_settings_screen();
 }
 
