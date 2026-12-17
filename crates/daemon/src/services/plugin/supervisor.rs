@@ -991,13 +991,14 @@ impl Supervisor {
                         Some(PluginHostEvent::PaseoCall { request_id, method, payload })
                             if initialized && stopping.is_none() => {
                             let services = Arc::clone(&self.services);
+                            let plugin_id = self.bundle.plugin_id.clone();
                             host_calls.spawn(async move {
                                 // Detach accepted daemon work from this plugin's
                                 // lifetime: a call such as config.patch may stop
                                 // the caller, cancelling only this relay.
                                 let (sender, receiver) = oneshot::channel();
                                 tokio::spawn(async move {
-                                    let result = super::paseo::call(services, method, payload).await;
+                                    let result = super::paseo::call(services, &plugin_id, method, payload).await;
                                     let _ = sender.send(result);
                                 });
                                 let result = receiver.await.unwrap_or_else(|_| {

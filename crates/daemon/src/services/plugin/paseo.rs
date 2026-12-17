@@ -15,6 +15,7 @@ pub(super) type ServicesCell = Arc<OnceLock<Weak<DaemonServices>>>;
 
 pub(super) async fn call(
     services: ServicesCell,
+    plugin_id: &str,
     method: String,
     payload: Value,
 ) -> Result<Value, String> {
@@ -23,14 +24,15 @@ pub(super) async fn call(
         .and_then(Weak::upgrade)
         .ok_or_else(|| "Plugin has no daemon connection".to_owned())?;
     match method.as_str() {
-        "agents.list" => agents_list(services, payload).await,
-        "workspaces.list" => workspaces_list(services, payload).await,
-        "workspaces.create" => workspaces_create(services, payload).await,
-        "workspaces.find" => workspaces_find(services, payload).await,
-        "projects.list" => projects_list(services, payload).await,
+        "agents.list" => agents_list(services, plugin_id, payload).await,
+        "workspaces.list" => workspaces_list(services, plugin_id, payload).await,
+        "workspaces.create" => workspaces_create(services, plugin_id, payload).await,
+        "workspaces.find" => workspaces_find(services, plugin_id, payload).await,
+        "projects.list" => projects_list(services, plugin_id, payload).await,
         "providers.listModels" => {
             provider_message(
                 services,
+                plugin_id,
                 payload,
                 "list_provider_models_request",
                 &["provider", "cwd"],
@@ -41,6 +43,7 @@ pub(super) async fn call(
         "providers.listModes" => {
             provider_message(
                 services,
+                plugin_id,
                 payload,
                 "list_provider_modes_request",
                 &["provider", "cwd"],
@@ -51,6 +54,7 @@ pub(super) async fn call(
         "providers.listControls" => {
             provider_draft_message(
                 services,
+                plugin_id,
                 payload,
                 "provider.controls.list.request",
                 "provider.controls.list.response",
@@ -60,6 +64,7 @@ pub(super) async fn call(
         "providers.listFeatures" => {
             provider_draft_message(
                 services,
+                plugin_id,
                 payload,
                 "list_provider_features_request",
                 "list_provider_features_response",
@@ -71,6 +76,7 @@ pub(super) async fn call(
             let request_id = take_request_id(&mut options)?;
             perform(
                 services,
+                plugin_id,
                 json!({
                     "type": "list_available_providers_request",
                     "requestId": request_id,
@@ -82,6 +88,7 @@ pub(super) async fn call(
         "providers.snapshot" => {
             provider_message(
                 services,
+                plugin_id,
                 payload,
                 "get_providers_snapshot_request",
                 &["cwd", "ifNoneMatch"],
@@ -92,6 +99,7 @@ pub(super) async fn call(
         "providers.refresh" => {
             provider_message(
                 services,
+                plugin_id,
                 payload,
                 "refresh_providers_snapshot_request",
                 &["cwd", "providers"],
@@ -102,6 +110,7 @@ pub(super) async fn call(
         "providers.diagnostic" => {
             provider_message(
                 services,
+                plugin_id,
                 payload,
                 "provider_diagnostic_request",
                 &["provider"],
@@ -112,13 +121,14 @@ pub(super) async fn call(
         "providers.listUsage" => {
             Err("providers.listUsage is not supported by the paseo-rs plugin runtime".into())
         }
-        "config.get" => config_get(services, payload).await,
-        "config.patch" => config_patch(services, payload).await,
+        "config.get" => config_get(services, plugin_id, payload).await,
+        "config.patch" => config_patch(services, plugin_id, payload).await,
         "hosts.list" => {
             let mut options = object(&payload)?;
             let request_id = take_request_id(&mut options)?;
             perform(
                 services,
+                plugin_id,
                 json!({"type": "hosts.list.request", "requestId": request_id}),
                 "hosts.list.response",
             )
@@ -133,6 +143,7 @@ pub(super) async fn call(
                 .ok_or_else(|| "hosts.add requires an input object".to_owned())?;
             perform(
                 services,
+                plugin_id,
                 json!({
                     "type": "hosts.add.request",
                     "requestId": request_id,
@@ -156,6 +167,7 @@ pub(super) async fn call(
                 .ok_or_else(|| "hosts.update requires a patch object".to_owned())?;
             perform(
                 services,
+                plugin_id,
                 json!({
                     "type": "hosts.update.request",
                     "requestId": request_id,
@@ -176,6 +188,7 @@ pub(super) async fn call(
                 .to_owned();
             perform(
                 services,
+                plugin_id,
                 json!({
                     "type": "hosts.remove.request",
                     "requestId": request_id,
@@ -218,7 +231,11 @@ fn copy_fields(target: &mut Map<String, Value>, source: &Map<String, Value>, fie
     }
 }
 
-async fn agents_list(services: Arc<DaemonServices>, payload: Value) -> Result<Value, String> {
+async fn agents_list(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let mut options = object(&payload)?;
     options.remove("timeout");
     options.remove("signal");
@@ -248,10 +265,20 @@ async fn agents_list(services: Arc<DaemonServices>, payload: Value) -> Result<Va
             "includeBackground",
         ],
     );
-    perform(services, Value::Object(message), "fetch_agents_response").await
+    perform(
+        services,
+        plugin_id,
+        Value::Object(message),
+        "fetch_agents_response",
+    )
+    .await
 }
 
-async fn workspaces_list(services: Arc<DaemonServices>, payload: Value) -> Result<Value, String> {
+async fn workspaces_list(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let mut options = object(&payload)?;
     options.remove("timeout");
     options.remove("signal");
@@ -275,13 +302,18 @@ async fn workspaces_list(services: Arc<DaemonServices>, payload: Value) -> Resul
     );
     perform(
         services,
+        plugin_id,
         Value::Object(message),
         "fetch_workspaces_response",
     )
     .await
 }
 
-async fn workspaces_create(services: Arc<DaemonServices>, payload: Value) -> Result<Value, String> {
+async fn workspaces_create(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let mut options = object(&payload)?;
     if options.get("onEvent").is_some_and(|value| !value.is_null()) {
         return Err(
@@ -289,22 +321,28 @@ async fn workspaces_create(services: Arc<DaemonServices>, payload: Value) -> Res
         );
     }
     options.remove("onEvent");
-    if options
-        .get("workspaceId")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err("Update the host to use caller-selected creation IDs.".into());
-    }
-    options.remove("workspaceId");
-    if options
-        .get("agent")
-        .and_then(Value::as_object)
-        .and_then(|agent| agent.get("agentId"))
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err("Update the host to use caller-selected creation IDs.".into());
+    if let Some(agent) = options.get_mut("agent").and_then(Value::as_object_mut) {
+        // The embedded workspace-agent creation path rejects callerAgentId,
+        // so keep the parent relationship as the label upstream records.
+        if let Some(caller) = agent.remove("callerAgentId")
+            && let Some(caller) = caller.as_str().filter(|id| !id.is_empty())
+            && let Some(labels) = agent
+                .entry("labels")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
+            labels
+                .entry("paseo.parent-agent-id")
+                .or_insert_with(|| json!(caller));
+        }
     }
     let request_id = take_request_id(&mut options)?;
+    if !options.get("idempotencyKey").is_some_and(Value::is_string) {
+        options.insert(
+            "idempotencyKey".into(),
+            json!(uuid::Uuid::new_v4().to_string()),
+        );
+    }
     let mut message = Map::new();
     message.insert("type".into(), json!("workspace.create.request"));
     message.insert("requestId".into(), json!(request_id));
@@ -312,6 +350,7 @@ async fn workspaces_create(services: Arc<DaemonServices>, payload: Value) -> Res
         &mut message,
         &options,
         &[
+            "workspaceId",
             "agent",
             "idempotencyKey",
             "title",
@@ -328,13 +367,18 @@ async fn workspaces_create(services: Arc<DaemonServices>, payload: Value) -> Res
     }
     perform(
         services,
+        plugin_id,
         Value::Object(message),
         "workspace.create.response",
     )
     .await
 }
 
-async fn workspaces_find(services: Arc<DaemonServices>, payload: Value) -> Result<Value, String> {
+async fn workspaces_find(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -359,6 +403,7 @@ async fn workspaces_find(services: Arc<DaemonServices>, payload: Value) -> Resul
         message.insert("page".into(), Value::Object(page));
         let result = perform(
             Arc::clone(&services),
+            plugin_id,
             Value::Object(message),
             "fetch_workspaces_response",
         )
@@ -390,18 +435,29 @@ async fn workspaces_find(services: Arc<DaemonServices>, payload: Value) -> Resul
     }
 }
 
-async fn projects_list(services: Arc<DaemonServices>, payload: Value) -> Result<Value, String> {
+async fn projects_list(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     let mut message = Map::new();
     message.insert("type".into(), json!("project.list.request"));
     message.insert("requestId".into(), json!(request_id));
     copy_fields(&mut message, &options, &["sync"]);
-    perform(services, Value::Object(message), "project.list.response").await
+    perform(
+        services,
+        plugin_id,
+        Value::Object(message),
+        "project.list.response",
+    )
+    .await
 }
 
 async fn provider_message(
     services: Arc<DaemonServices>,
+    plugin_id: &str,
     payload: Value,
     kind: &str,
     fields: &[&str],
@@ -413,11 +469,12 @@ async fn provider_message(
     message.insert("type".into(), json!(kind));
     message.insert("requestId".into(), json!(request_id));
     copy_fields(&mut message, &options, fields);
-    perform(services, Value::Object(message), response_type).await
+    perform(services, plugin_id, Value::Object(message), response_type).await
 }
 
 async fn provider_draft_message(
     services: Arc<DaemonServices>,
+    plugin_id: &str,
     payload: Value,
     kind: &str,
     response_type: &str,
@@ -433,21 +490,30 @@ async fn provider_draft_message(
         "requestId": request_id,
         "draftConfig": draft_config,
     });
-    perform(services, message, response_type).await
+    perform(services, plugin_id, message, response_type).await
 }
 
-async fn config_get(services: Arc<DaemonServices>, payload: Value) -> Result<Value, String> {
+async fn config_get(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     perform(
         services,
+        plugin_id,
         json!({"type": "get_daemon_config_request", "requestId": request_id}),
         "get_daemon_config_response",
     )
     .await
 }
 
-async fn config_patch(services: Arc<DaemonServices>, payload: Value) -> Result<Value, String> {
+async fn config_patch(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     let config = options
@@ -456,6 +522,7 @@ async fn config_patch(services: Arc<DaemonServices>, payload: Value) -> Result<V
         .ok_or_else(|| "config.patch requires a config object".to_owned())?;
     perform(
         services,
+        plugin_id,
         json!({
             "type": "set_daemon_config_request",
             "requestId": request_id,
@@ -468,6 +535,7 @@ async fn config_patch(services: Arc<DaemonServices>, payload: Value) -> Result<V
 
 async fn perform(
     services: Arc<DaemonServices>,
+    plugin_id: &str,
     message: Value,
     response_type: &str,
 ) -> Result<Value, String> {
@@ -482,7 +550,8 @@ async fn perform(
     let (outbound, mut frames) = outbound_channel(256, disconnect.clone());
     let ctx = SessionContext::new(0, outbound, disconnect);
     ctx.set_auth_method(crate::services::password::AuthMethod::Plugin);
-    ctx.set_client_id("paseo-plugin".to_owned());
+    let plugin_identity = format!("plugin:{plugin_id}");
+    ctx.set_client_id(plugin_identity.clone());
     ctx.set_owned_subscriptions(true);
     ctx.set_effective_permissions(vec![
         DaemonPermission::DaemonRead,
@@ -505,7 +574,9 @@ async fn perform(
         reasoning_merge_enum: true,
         ..Default::default()
     });
-    ctx.hosts.hello(services.server_info(), Some(false), None);
+    let mut server_info = services.server_info().clone();
+    server_info.source_id = Some(plugin_identity);
+    ctx.hosts.hello(&server_info, Some(false), None);
     crate::router::dispatch(services, ctx, inbound).await;
     let mut response = None;
     while let Ok(frame) = frames.try_recv() {

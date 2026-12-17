@@ -78,7 +78,7 @@ export default function contribute(server) {
     return () => {};
 }"#;
 
-fn write_plugin(home: &Path, source: &Path) {
+fn write_plugin_source(home: &Path, source: &Path, plugin_id: &str, text: &str) {
     let fake = fake_claude::find().expect("required fake Claude");
     std::fs::write(
         home.join("config.json"),
@@ -91,10 +91,14 @@ fn write_plugin(home: &Path, source: &Path) {
     .unwrap();
     std::fs::write(
         source.join("paseo-plugin.json"),
-        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
+        json!({"id": plugin_id, "requirements": {"paseo": ">=0.8.0"}}).to_string(),
     )
     .unwrap();
-    std::fs::write(source.join("index.server.ts"), PLUGIN_SOURCE).unwrap();
+    std::fs::write(source.join("index.server.ts"), text).unwrap();
+}
+
+fn write_plugin(home: &Path, source: &Path) {
+    write_plugin_source(home, source, "paseo-api", PLUGIN_SOURCE);
 }
 
 async fn install_plugin(client: &mut Client, source: &Path) {
@@ -125,12 +129,12 @@ async fn create_agent(client: &mut Client, dir: &Path) -> Value {
     create_agent_with_script(client, dir, "permission-allow").await
 }
 
-async fn invoke(client: &mut Client, method: &str, input: Value) -> Value {
+async fn invoke_plugin(client: &mut Client, plugin_id: &str, method: &str, input: Value) -> Value {
     let reply = client
         .request(
             json!({
                 "type":"plugin.rpc.invoke.request",
-                "pluginId":"paseo-api",
+                "pluginId":plugin_id,
                 "method":method,
                 "input":input
             }),
@@ -138,6 +142,10 @@ async fn invoke(client: &mut Client, method: &str, input: Value) -> Value {
         )
         .await;
     reply["output"].clone()
+}
+
+async fn invoke(client: &mut Client, method: &str, input: Value) -> Value {
+    invoke_plugin(client, "paseo-api", method, input).await
 }
 
 async fn invoke_frame(client: &mut Client, method: &str, input: Value) -> Value {
@@ -788,4 +796,225 @@ async fn plugin_config_patch_disable_completes_when_caller_stops() {
     );
     assert_eq!(reply["config"]["pluginsEnabled"], true, "{reply}");
     daemon.shutdown().await.unwrap();
+}
+
+const EXTENDED_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const createWorkspace = defineRpc({
+    name: "create_workspace",
+    input: z.object({
+        source: z.unknown(),
+        workspaceId: z.string().optional(),
+        agent: z.unknown().optional(),
+    }),
+    output: z.unknown(),
+});
+const createWithRequest = defineRpc({
+    name: "create_with_request",
+    input: z.object({ path: z.string(), requestId: z.string() }),
+    output: z.unknown(),
+});
+const hostsAdd = defineRpc({
+    name: "hosts_add",
+    input: z.object({
+        connection: z.string(),
+        sourceKey: z.string(),
+        label: z.string().optional(),
+    }),
+    output: z.unknown(),
+});
+export default function contribute(server) {
+    server.handle(createWorkspace, async (input, { paseo }) => {
+        try {
+            const handle = await paseo.workspaces.create(input);
+            return { id: handle.id, error: null };
+        } catch (error) {
+            return {
+                id: null,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    });
+    server.handle(createWithRequest, async ({ path, requestId }, { paseo }) => {
+        try {
+            const handle = await paseo.workspaces.create({
+                source: { kind: "directory", path },
+                requestId,
+            });
+            return { id: handle.id, error: null };
+        } catch (error) {
+            return {
+                id: null,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    });
+    server.handle(hostsAdd, async ({ connection, sourceKey, label }, { paseo }) => {
+        try {
+            const input = label === undefined
+                ? { connection, sourceKey }
+                : { connection, sourceKey, label };
+            const added = await paseo.hosts.add(input);
+            return {
+                id: added.registrationId,
+                source: added.source.id,
+                error: null,
+            };
+        } catch (error) {
+            return {
+                id: null,
+                source: null,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    });
+    return () => {};
+}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_create_initial_agent_uses_cwd_parent_and_selected_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    crate::worktree_sessions::init_git_repo(repo.path());
+    let source = tempfile::tempdir().unwrap();
+    write_plugin_source(home.path(), source.path(), "paseo-api", EXTENDED_SOURCE);
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let registered = client
+        .request(
+            json!({
+                "type": "workspace.create.request",
+                "source": {"kind": "directory", "path": repo.path()},
+            }),
+            "workspace.create.response",
+        )
+        .await;
+    let project_id = registered["workspace"]["projectId"]
+        .as_str()
+        .expect("project id")
+        .to_owned();
+    let parent = create_agent(&mut client, repo.path()).await;
+    let parent_id = parent["id"].as_str().unwrap();
+    install_plugin(&mut client, source.path()).await;
+
+    let workspace_id = "wks_0123456789abcdef";
+    let agent_id = uuid::Uuid::new_v4().to_string();
+    let reply = invoke(
+        &mut client,
+        "create_workspace",
+        json!({
+            "source": {
+                "kind": "worktree",
+                "projectId": project_id,
+                "worktreeSlug": "plugin-initial-agent",
+            },
+            "workspaceId": workspace_id,
+            "agent": {
+                "agentId": agent_id,
+                "cwd": repo.path().to_string_lossy(),
+                "config": {"provider": "claude/claude-sonnet-4-5"},
+                "parent": parent_id,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(reply["id"], workspace_id, "{reply}");
+
+    let fetched = client
+        .request(
+            json!({"type": "fetch_agent_request", "agentId": agent_id}),
+            "fetch_agent_response",
+        )
+        .await;
+    let agent = &fetched["agent"];
+    assert_eq!(agent["id"], agent_id, "{fetched}");
+    assert_eq!(agent["provider"], "claude", "{fetched}");
+    assert_eq!(
+        agent["labels"]["paseo.parent-agent-id"], parent_id,
+        "{fetched}"
+    );
+    assert_ne!(
+        agent["cwd"],
+        json!(repo.path().to_string_lossy()),
+        "initial agent should run in the new worktree: {fetched}"
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_create_generates_idempotency_key_independently_of_request_id() {
+    let home = tempfile::tempdir().unwrap();
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_plugin_source(home.path(), source.path(), "paseo-api", EXTENDED_SOURCE);
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let first = invoke(
+        &mut client,
+        "create_with_request",
+        json!({
+            "path": first_dir.path().to_string_lossy(),
+            "requestId": "shared-request",
+        }),
+    )
+    .await;
+    assert_eq!(first["error"], Value::Null, "{first}");
+    let second = invoke(
+        &mut client,
+        "create_with_request",
+        json!({
+            "path": second_dir.path().to_string_lossy(),
+            "requestId": "shared-request",
+        }),
+    )
+    .await;
+    assert_eq!(second["error"], Value::Null, "{second}");
+    assert!(first["id"].is_string(), "{first}");
+    assert!(second["id"].is_string(), "{second}");
+    assert_ne!(first["id"], second["id"], "{first} {second}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_add_uses_plugin_scoped_source_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let source_a = tempfile::tempdir().unwrap();
+    let source_b = tempfile::tempdir().unwrap();
+    write_plugin_source(home.path(), source_a.path(), "plugin-a", EXTENDED_SOURCE);
+    write_plugin_source(home.path(), source_b.path(), "plugin-b", EXTENDED_SOURCE);
+    let daemon = start(home.path()).await;
+    let target = tempfile::tempdir().unwrap();
+    let remote = start(target.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source_a.path()).await;
+    install_plugin(&mut client, source_b.path()).await;
+    let connection = remote.local_addr().to_string();
+
+    let first = invoke_plugin(
+        &mut client,
+        "plugin-a",
+        "hosts_add",
+        json!({"connection": connection, "sourceKey": "shared-key", "label": "a"}),
+    )
+    .await;
+    assert_eq!(first["error"], Value::Null, "{first}");
+    assert_eq!(first["source"], "plugin:plugin-a", "{first}");
+    let second = invoke_plugin(
+        &mut client,
+        "plugin-b",
+        "hosts_add",
+        json!({"connection": connection, "sourceKey": "shared-key", "label": "b"}),
+    )
+    .await;
+    assert_eq!(second["error"], Value::Null, "{second}");
+    assert_eq!(second["source"], "plugin:plugin-b", "{second}");
+    assert!(first["id"].is_string(), "{first}");
+    assert!(second["id"].is_string(), "{second}");
+    assert_ne!(first["id"], second["id"], "{first} {second}");
+    daemon.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
 }

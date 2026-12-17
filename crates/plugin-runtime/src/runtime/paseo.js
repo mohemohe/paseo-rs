@@ -45,8 +45,46 @@
       model: selection.slice(separator + 1),
     };
   }
-  function toDaemonAgentCreateOptions(agent, source) {
-    const { config, prompt, title, ...requestOptions } = agent;
+  const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+  const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
+  function parentAddressLabels(parent) {
+    return {
+      [PARENT_AGENT_ID_LABEL]: parent.agentId,
+      [PARENT_SERVER_ID_LABEL]: parent.serverId,
+    };
+  }
+  function encodeParent(parent, serverId) {
+    if (typeof parent === "string") return { callerAgentId: parent };
+    const address = "address" in parent ? parent.address : parent;
+    if (!serverId) throw new Error("Connect to a host before creating a child");
+    return address.serverId === serverId
+      ? { callerAgentId: address.agentId, labels: parentAddressLabels(address) }
+      : { labels: parentAddressLabels(address) };
+  }
+  let serverIdPromise = null;
+  function currentServerId() {
+    if (!serverIdPromise) {
+      serverIdPromise = request("hosts.list", {}).then((result) => {
+        const serverId = result?.directory?.self?.serverId;
+        return typeof serverId === "string" ? serverId : null;
+      });
+      serverIdPromise.catch(() => {
+        serverIdPromise = null;
+      });
+    }
+    return serverIdPromise;
+  }
+  async function resolveParentAddress(parent) {
+    if (typeof parent === "string") return parent;
+    if (parent && typeof parent === "object") {
+      if ("address" in parent) return parent;
+      if (typeof parent.id === "string")
+        return { serverId: await currentServerId(), agentId: parent.id };
+    }
+    return parent;
+  }
+  async function toDaemonAgentCreateOptions(agent, source) {
+    const { config, cwd, parent, prompt, title, ...requestOptions } = agent;
     const {
       provider: providerModel,
       options: ownOptions,
@@ -57,10 +95,24 @@
     const providerOptions = featureValues
       ? { ...featureValues, ...(ownOptions || {}) }
       : ownOptions;
-    let cwd = runtimeConfig.cwd;
-    if (cwd === undefined || cwd === null) {
-      if (source && source.kind === "directory") cwd = source.path;
-      else if (source && source.kind === "worktree" && source.cwd) cwd = source.cwd;
+    let resolvedCwd = cwd;
+    if (resolvedCwd === undefined || resolvedCwd === null)
+      resolvedCwd = runtimeConfig.cwd;
+    if (resolvedCwd === undefined || resolvedCwd === null) {
+      if (source && source.kind === "directory") resolvedCwd = source.path;
+      else if (source && source.kind === "worktree" && source.cwd)
+        resolvedCwd = source.cwd;
+    }
+    let relationship = {};
+    if (parent) {
+      const resolvedParent = await resolveParentAddress(parent);
+      const serverId =
+        typeof resolvedParent === "string"
+          ? undefined
+          : resolvedParent && typeof resolvedParent === "object"
+            ? await currentServerId()
+            : undefined;
+      relationship = encodeParent(resolvedParent, serverId);
     }
     return {
       ...requestOptions,
@@ -68,22 +120,61 @@
         ...runtimeConfig,
         provider: parsed.provider,
         model: parsed.model,
-        ...(cwd !== undefined && cwd !== null ? { cwd } : {}),
+        ...(resolvedCwd !== undefined && resolvedCwd !== null
+          ? { cwd: resolvedCwd }
+          : {}),
         ...(title !== undefined ? { title } : {}),
         ...(providerOptions !== undefined ? { providerOptions } : {}),
       },
+      ...(parent
+        ? {
+            ...relationship,
+            labels: { ...requestOptions.labels, ...relationship.labels },
+          }
+        : {}),
       ...(prompt !== undefined ? { initialPrompt: prompt } : {}),
     };
+  }
+  function withRequestTimeout(promise, timeout, requestType) {
+    const limit = timeout === undefined || timeout === null ? 60000 : timeout;
+    if (typeof limit !== "number" || !Number.isFinite(limit)) return promise;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`No response to ${requestType} after ${limit}ms`));
+      }, Math.max(0, limit));
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   const agents = {
     ref: (agent) => agentsRef(agent),
     async list(options) {
-      const opts = wireOptions(options);
+      const raw = optionsObject(options);
+      const opts = wireOptions(raw);
       if (hasSubscription(opts))
         throw new Error("agents.list subscriptions" + UNSUPPORTED);
       delete opts.subscribe;
-      return request("agents.list", opts);
+      return withRequestTimeout(
+        request("agents.list", opts),
+        raw.timeout,
+        "fetch_agents_request",
+      );
     },
     create: rejected("agents.create"),
     subscribe: unsupported("agents.subscribe"),
@@ -165,17 +256,9 @@
       const opts = optionsObject(options);
       if (opts.onEvent !== undefined && opts.onEvent !== null)
         throw new Error("workspaces.create onEvent" + UNSUPPORTED);
-      if (opts.workspaceId !== undefined && opts.workspaceId !== null)
-        throw new Error("Update the host to use caller-selected creation IDs.");
-      if (
-        opts.agent &&
-        opts.agent.agentId !== undefined &&
-        opts.agent.agentId !== null
-      )
-        throw new Error("Update the host to use caller-selected creation IDs.");
       const payload = wireOptions(opts);
       if (opts.agent) {
-        payload.agent = toDaemonAgentCreateOptions(opts.agent, opts.source);
+        payload.agent = await toDaemonAgentCreateOptions(opts.agent, opts.source);
       }
       const result = await request("workspaces.create", payload);
       if (!result || result.error || !result.workspace)
@@ -252,24 +335,52 @@
       const opts = optionsObject(options);
       const { timeoutMs = 60000, ...snapshotOptions } = opts;
       const started = Date.now();
+      let latestEntries = [];
+      const timeoutError = () => {
+        const loading = latestEntries.filter(
+          (entry) => entry && entry.status === "loading",
+        );
+        const names = loading.map((entry) => entry.provider).join(", ");
+        return new Error(
+          names
+            ? `Timed out waiting for providers: ${names}`
+            : "Timed out waiting for provider discovery",
+        );
+      };
       for (;;) {
-        const snapshot = await providers.snapshot(snapshotOptions);
+        const remaining = timeoutMs - (Date.now() - started);
+        if (remaining <= 0) throw timeoutError();
+        let timer;
+        let timedOut = false;
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(timeoutError());
+          }, remaining);
+        });
+        let snapshot;
+        try {
+          snapshot = await Promise.race([
+            providers.snapshot(snapshotOptions),
+            deadline,
+          ]);
+        } catch (error) {
+          throw timedOut ? timeoutError() : error;
+        } finally {
+          clearTimeout(timer);
+        }
+        if (Date.now() - started >= timeoutMs) throw timeoutError();
         const entries = Array.isArray(snapshot.entries) ? snapshot.entries : [];
+        latestEntries = entries;
         const loading = entries.filter(
           (entry) => entry && entry.status === "loading",
         );
         if (!loading.length) return snapshot;
-        const elapsed = Date.now() - started;
-        if (elapsed >= timeoutMs) {
-          const names = loading.map((entry) => entry.provider).join(", ");
-          throw new Error(
-            names
-              ? `Timed out waiting for providers: ${names}`
-              : "Timed out waiting for provider discovery",
-          );
-        }
         await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(50, Math.max(0, timeoutMs - elapsed))),
+          setTimeout(
+            resolve,
+            Math.min(50, Math.max(0, timeoutMs - (Date.now() - started))),
+          ),
         );
       }
     },
