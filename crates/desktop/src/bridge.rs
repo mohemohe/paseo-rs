@@ -855,6 +855,13 @@ pub enum BridgeCommand {
         request_id: u64,
         before: Option<AgentTimelineCursor>,
     },
+    /// Send a message to the displayed agent on another host.
+    SendRemoteMessage {
+        server_id: String,
+        agent_id: String,
+        text: String,
+        request_id: u64,
+    },
     /// Read the agent history, archived agents included.
     FetchHistory,
     SearchFiles {
@@ -1124,6 +1131,17 @@ impl std::fmt::Debug for BridgeCommand {
             Self::PatchHostProviders { .. } => formatter.write_str("PatchHostProviders"),
             Self::FetchPeer { .. } => formatter.write_str("FetchPeer"),
             Self::FetchRemoteAgent { .. } => formatter.write_str("FetchRemoteAgent"),
+            Self::SendRemoteMessage {
+                server_id,
+                agent_id,
+                request_id,
+                ..
+            } => formatter
+                .debug_struct("SendRemoteMessage")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .field("request_id", request_id)
+                .finish_non_exhaustive(),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
@@ -2554,6 +2572,12 @@ pub enum BridgeEvent {
         agent_id: String,
         request_id: u64,
         result: Result<RemoteAgentPage, String>,
+    },
+    RemoteMessageSent {
+        server_id: String,
+        agent_id: String,
+        request_id: u64,
+        result: Result<(), String>,
     },
     RemoteAttentionCleared {
         server_id: String,
@@ -4983,6 +5007,23 @@ fn drain_disconnected_commands(
                     events,
                     waker,
                     BridgeEvent::RemoteAgent {
+                        server_id,
+                        agent_id,
+                        request_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::SendRemoteMessage {
+                server_id,
+                agent_id,
+                request_id,
+                ..
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemoteMessageSent {
                         server_id,
                         agent_id,
                         request_id,
@@ -7551,6 +7592,32 @@ async fn run_connected(
                                     &events,
                                     &waker,
                                     BridgeEvent::RemoteAgent {
+                                        server_id,
+                                        agent_id,
+                                        request_id,
+                                        result,
+                                    },
+                                );
+                            });
+                        }
+                        Ok(BridgeCommand::SendRemoteMessage {
+                            server_id,
+                            agent_id,
+                            text,
+                            request_id,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result = remote_send_message(
+                                    &connector, &server_id, &agent_id, &text,
+                                )
+                                .await;
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::RemoteMessageSent {
                                         server_id,
                                         agent_id,
                                         request_id,
@@ -12135,6 +12202,70 @@ async fn remote_agent_page(
     })
 }
 
+/// The wire request for the remote view's plain-text message (`send_agent_message_request`,
+/// upstream 0.20.3): no images, attachments or active-turn override.
+fn remote_message_request(agent_id: &str, text: &str, request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::SendAgentMessage(Box::new(
+        paseo_protocol::SendAgentMessageRequestPayload {
+            request_id: request_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            text: text.to_owned(),
+            source_agent_id: None,
+            source_agent_server_id: None,
+            session_mode: None,
+            message_id: Some(crate::composer::client_message_id()),
+            active_turn_behavior: None,
+            images: None,
+            attachments: None,
+        },
+    ))
+}
+
+async fn remote_send_message(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    let request_id = new_request_id();
+    let message = remote_message_request(agent_id, text, &request_id);
+    let response = client
+        .request_with_timeout(
+            message,
+            &request_id,
+            bridge_composer::COMPOSER_REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(|error| connected_host_error(lang, error))?;
+    match response {
+        SessionOutboundMessage::SendAgentMessageResponse { payload } => {
+            let payload = *payload;
+            let error = payload.error.into_option();
+            if payload.accepted && error.is_none() {
+                Ok(())
+            } else {
+                Err(trf(
+                    lang,
+                    "デーモンがプロンプトを受け付けませんでした: {0}",
+                    &[error
+                        .as_deref()
+                        .unwrap_or_else(|| tr(lang, "リクエストが拒否されました"))],
+                ))
+            }
+        }
+        _ => Err(tr(
+            lang,
+            "プロンプトに対してデーモンから予期しない応答がありました",
+        )
+        .into()),
+    }
+}
+
 async fn remote_agent_attention_clear(
     connector: &ComposerConnector,
     server_id: &str,
@@ -15271,6 +15402,74 @@ mod disconnected_command_tests {
             answered
                 .iter()
                 .any(|event| matches!(event, BridgeEvent::DraftControlsFailed { .. }))
+        );
+    }
+}
+
+#[cfg(test)]
+mod remote_agent_tests {
+    use super::*;
+
+    #[test]
+    fn remote_message_request_is_a_plain_send_agent_message() {
+        let message = remote_message_request("agent-review", "hello remote", "request-1");
+        let value = serde_json::to_value(message).unwrap();
+        assert_eq!(value["type"], "send_agent_message_request");
+        assert_eq!(value["requestId"], "request-1");
+        assert_eq!(value["agentId"], "agent-review");
+        assert_eq!(value["text"], "hello remote");
+        assert!(
+            value["messageId"].as_str().is_some_and(|id| !id.is_empty()),
+            "{value}"
+        );
+        for field in [
+            "sourceAgentId",
+            "sourceAgentServerId",
+            "sessionMode",
+            "activeTurnBehavior",
+            "images",
+            "attachments",
+        ] {
+            assert!(
+                value.get(field).is_none(),
+                "{field} should be omitted: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn disconnected_remote_send_is_answered_with_a_failure() {
+        let (commands, receiver) = std::sync::mpsc::channel();
+        let (events, received) = std::sync::mpsc::channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        commands
+            .send(BridgeCommand::SendRemoteMessage {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+                text: "hello".into(),
+                request_id: 7,
+            })
+            .unwrap();
+        assert!(!drain_disconnected_commands(
+            Lang::Ja,
+            &receiver,
+            &mut ViewedAgents::default(),
+            &mut Default::default(),
+            &events,
+            &waker
+        ));
+        let answered: Vec<BridgeEvent> = received.try_iter().collect();
+        assert!(
+            answered.iter().any(|event| matches!(
+                event,
+                BridgeEvent::RemoteMessageSent {
+                    server_id,
+                    agent_id,
+                    request_id: 7,
+                    result: Err(_),
+                } if server_id == "remote" && agent_id == "agent-review"
+            )),
+            "{answered:?}"
         );
     }
 }

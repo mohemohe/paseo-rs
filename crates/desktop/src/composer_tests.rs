@@ -2400,6 +2400,11 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
         session,
         start_cursor: None,
         has_older: false,
+        loaded_older: false,
+        draft: rune::TextEdit::new(""),
+        sending: false,
+        send_request_id: 0,
+        send_error: None,
     });
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -2446,6 +2451,11 @@ fn remote_markdown_image_resolves_against_the_displayed_server() {
         session,
         start_cursor: None,
         has_older: false,
+        loaded_older: false,
+        draft: rune::TextEdit::new(""),
+        sending: false,
+        send_request_id: 0,
+        send_error: None,
     });
     let mut rt = runtime(state);
     rt.frame(0.0);

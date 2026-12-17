@@ -185,6 +185,11 @@ pub(crate) fn session_content(
             stick_bottom: state.live_mode || !page.is_some_and(|page| page.away),
         })
         .child(entries);
+    if remote {
+        // A refreshed remote page replaces the timeline rows in place. Rune keeps the first
+        // visible row while the user is scrolled up and follows the bottom while at the end.
+        scroll = scroll.scroll_anchor();
+    }
     if !prompts.is_empty() {
         scroll = scroll.on_layout_tx(move |_: &mut State, _, tx| {
             tx.live_only();
@@ -3385,6 +3390,11 @@ mod tests {
             },
             start_cursor: None,
             has_older: false,
+            loaded_older: false,
+            draft: rune::TextEdit::new(""),
+            sending: false,
+            send_request_id: 0,
+            send_error: None,
         });
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);

@@ -813,6 +813,14 @@ pub(crate) struct RemoteAgentView {
     pub session: AgentSession,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
+    /// Older history beyond the latest page is part of `session.timeline`, so a periodic
+    /// tail re-read must not replace it.
+    pub loaded_older: bool,
+    /// The message being composed for this remote agent.
+    pub draft: TextEdit,
+    pub sending: bool,
+    pub send_request_id: u64,
+    pub send_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -2258,9 +2266,9 @@ impl State {
 
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
-        self.fail_remote_agent_read(
-            tr(self.settings.lang(), "ホストとの接続が切れました").to_owned(),
-        );
+        let message = tr(self.settings.lang(), "ホストとの接続が切れました").to_owned();
+        self.fail_remote_agent_read(message.clone());
+        self.fail_remote_message_send(message);
         self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
@@ -3280,12 +3288,117 @@ impl State {
             session,
             start_cursor: None,
             has_older: false,
+            loaded_older: false,
+            draft: TextEdit::new(""),
+            sending: false,
+            send_request_id: 0,
+            send_error: None,
         });
         self.request_remote_agent(None);
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
         self.remote_agent = None;
+    }
+
+    /// The remote view's message input, for its text area's edit handler.
+    pub(crate) fn remote_draft_mut(&mut self) -> &mut TextEdit {
+        &mut self
+            .remote_agent
+            .as_mut()
+            .expect("the remote agent view is mounted")
+            .draft
+    }
+
+    /// Sends the remote view's input to the displayed agent on its host. The input stays in
+    /// place until the host accepts it; a failure keeps it for a retry and shows the error.
+    pub(crate) fn send_remote_message(&mut self) {
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        if view.sending {
+            return;
+        }
+        let text = view.draft.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let server_id = view.server_id.clone();
+        let agent_id = view.agent_id.clone();
+        let disconnected = tr(self.settings.lang(), "ホストが接続されていません").to_owned();
+        if !self.is_connected() {
+            if let Some(view) = self.remote_agent.as_mut() {
+                view.send_error = Some(disconnected);
+            }
+            return;
+        }
+        self.next_remote_request = self.next_remote_request.wrapping_add(1);
+        let request_id = self.next_remote_request;
+        let sent = self.bridge_commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(crate::bridge::BridgeCommand::SendRemoteMessage {
+                    server_id,
+                    agent_id,
+                    text,
+                    request_id,
+                })
+                .is_ok()
+        });
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if sent {
+            view.send_request_id = request_id;
+            view.sending = true;
+            view.send_error = None;
+        } else {
+            view.send_error = Some(disconnected);
+        }
+    }
+
+    /// Applies a remote message send, ignoring replies for a superseded send or another view.
+    pub(crate) fn apply_remote_message_sent(
+        &mut self,
+        server_id: String,
+        agent_id: String,
+        request_id: u64,
+        result: Result<(), String>,
+    ) {
+        let accepted = {
+            let Some(view) = self.remote_agent.as_mut() else {
+                return;
+            };
+            if view.send_request_id != request_id
+                || view.server_id != server_id
+                || view.agent_id != agent_id
+            {
+                return;
+            }
+            view.sending = false;
+            match result {
+                Ok(()) => {
+                    view.draft.clear();
+                    view.send_error = None;
+                    true
+                }
+                Err(message) => {
+                    view.send_error = Some(message);
+                    false
+                }
+            }
+        };
+        if accepted {
+            self.refresh_remote_agent();
+        }
+    }
+
+    fn fail_remote_message_send(&mut self, message: String) {
+        if let Some(view) = self.remote_agent.as_mut()
+            && view.sending
+        {
+            view.sending = false;
+            view.send_error = Some(message);
+        }
     }
 
     fn request_remote_agent(&mut self, before: Option<AgentTimelineCursor>) {
@@ -3359,9 +3472,9 @@ impl State {
     /// A host change aborts the bridge's host tasks without a `RemoteAgent` reply, so a
     /// pending read would stay loading forever. Supersede it and show a retryable error.
     pub(crate) fn fail_remote_agent_request(&mut self) {
-        self.fail_remote_agent_read(
-            tr(self.settings.lang(), "接続先のホストが変更されました").to_owned(),
-        );
+        let message = tr(self.settings.lang(), "接続先のホストが変更されました").to_owned();
+        self.fail_remote_agent_read(message.clone());
+        self.fail_remote_message_send(message);
     }
 
     /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
@@ -3404,8 +3517,10 @@ impl State {
                         page.entries,
                         true,
                     );
+                    view.loaded_older = true;
                 } else {
                     view.session.timeline = page.entries;
+                    view.loaded_older = false;
                 }
                 view.start_cursor = page.start_cursor;
                 view.has_older = page.has_older && view.start_cursor.is_some();
