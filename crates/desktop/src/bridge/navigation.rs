@@ -24,8 +24,8 @@ pub(super) async fn search(
 
 pub(super) fn unsupported_request(error: &ClientError) -> bool {
     matches!(error, ClientError::Rpc { code, message, .. }
-        if matches!(code.as_deref(), Some("unknown_schema" | "unknown_request" | "unsupported_request"))
-            || (code.is_none() && message.starts_with("Unknown request")))
+        if message.starts_with("Unknown request")
+            || matches!(code.as_deref(), Some("unknown_schema" | "unknown_request" | "unsupported_request")))
 }
 
 pub(super) async fn prompts(
@@ -146,5 +146,16 @@ mod tests {
             None,
             "History changed; search again"
         )));
+    }
+
+    #[test]
+    fn unknown_request_message_is_unsupported_even_with_a_code() {
+        let rpc = ClientError::Rpc {
+            request_id: "1".into(),
+            request_type: Some("agent.timeline.search.request".into()),
+            code: Some("request_error".into()),
+            message: "Unknown request, try upgrading the daemon".into(),
+        };
+        assert!(unsupported_request(&rpc));
     }
 }
