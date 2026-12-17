@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use super::npm::{is_npm_package_name, is_url};
 use super::{
-    InstallInput, PluginUpdateTarget, ProcessFailure, redact_remote_credentials, run_process,
+    InstallInput, PluginUpdateTarget, ProcessFailure, redact_remote_credentials,
+    run_process_with_stdin,
 };
 
 pub(crate) const DEFAULT_PLUGIN_REGISTRY_URL: &str = "https://plugins.paseo.sh";
@@ -191,14 +192,9 @@ struct HttpResponse {
     body: String,
 }
 
-async fn fetch_registry(
-    url: &str,
-    authorization: Option<&str>,
-    install_intent: bool,
-) -> Result<HttpResponse, ()> {
-    if authorization.is_some_and(|value| value.contains(['\r', '\n'])) {
-        return Err(());
-    }
+/// curl arguments for a registry request. The Authorization header is read from stdin
+/// (`--header @-`) so the credential never appears in process arguments.
+fn registry_curl_args(url: &str, has_authorization: bool, install_intent: bool) -> Vec<String> {
     let mut args = vec![
         "--silent".to_owned(),
         "--show-error".to_owned(),
@@ -213,9 +209,9 @@ async fn fetch_registry(
         "--header".to_owned(),
         "Accept: application/json".to_owned(),
     ];
-    if let Some(authorization) = authorization {
+    if has_authorization {
         args.push("--header".to_owned());
-        args.push(format!("Authorization: {authorization}"));
+        args.push("@-".to_owned());
     }
     if install_intent {
         args.push("--header".to_owned());
@@ -225,9 +221,33 @@ async fn fetch_registry(
     args.push(url.to_owned());
     args.push("--write-out".to_owned());
     args.push(format!("{STATUS_MARKER}%{{http_code}}"));
-    let output = run_process(Path::new("curl"), &args, None, &[], REGISTRY_TIMEOUT)
-        .await
-        .map_err(|_: ProcessFailure| ())?;
+    args
+}
+
+fn registry_curl_stdin(authorization: Option<&str>) -> Option<String> {
+    authorization.map(|value| format!("Authorization: {value}\n"))
+}
+
+async fn fetch_registry(
+    url: &str,
+    authorization: Option<&str>,
+    install_intent: bool,
+) -> Result<HttpResponse, ()> {
+    if authorization.is_some_and(|value| value.contains(['\r', '\n'])) {
+        return Err(());
+    }
+    let args = registry_curl_args(url, authorization.is_some(), install_intent);
+    let stdin = registry_curl_stdin(authorization);
+    let output = run_process_with_stdin(
+        Path::new("curl"),
+        &args,
+        None,
+        &[],
+        stdin.as_deref().map(str::as_bytes),
+        REGISTRY_TIMEOUT,
+    )
+    .await
+    .map_err(|_: ProcessFailure| ())?;
     if output.exit_code != Some(0) {
         return Err(());
     }
@@ -612,5 +632,97 @@ fn registry_artifact_valid(artifact: &serde_json::Map<String, Value>) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_curl_keeps_authorization_out_of_arguments() {
+        let secret = "Bearer super-secret-token";
+        let args = registry_curl_args(
+            "https://registry.example/plugins/acme/example.json",
+            true,
+            true,
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--header" && pair[1] == "@-")
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|argument| argument.contains("super-secret-token"))
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|argument| argument.starts_with("Authorization:"))
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--header" && pair[1] == "X-Paseo-Install: 1")
+        );
+        assert_eq!(
+            registry_curl_stdin(Some(secret)).as_deref(),
+            Some("Authorization: Bearer super-secret-token\n")
+        );
+        let args = registry_curl_args("https://registry.example/index.json", false, false);
+        assert!(!args.iter().any(|argument| argument == "@-"));
+        assert!(registry_curl_stdin(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_registry_delivers_authorization_header_from_stdin() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        buffer.extend_from_slice(&chunk[..count]);
+                        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&buffer).into_owned();
+            let body = r#"{"id":"acme/example"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            request
+        });
+        let url = format!("http://{address}/plugins/acme/example.json");
+        let response = fetch_registry(&url, Some("Bearer stdin-secret"), false)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, r#"{"id":"acme/example"}"#);
+        let request = handle.join().unwrap();
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer stdin-secret\r\n"),
+            "request did not carry Authorization header: {request:?}"
+        );
+        assert!(request.starts_with("GET /plugins/acme/example.json HTTP/"));
     }
 }

@@ -1521,10 +1521,25 @@ pub(super) async fn run_process(
     envs: &[(String, String)],
     timeout: Duration,
 ) -> Result<ProcessOutput, ProcessFailure> {
+    run_process_with_stdin(program, args, cwd, envs, None, timeout).await
+}
+
+pub(super) async fn run_process_with_stdin(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    envs: &[(String, String)],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<ProcessOutput, ProcessFailure> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1537,10 +1552,21 @@ pub(super) async fn run_process(
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         );
     }
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|error| ProcessFailure::Spawn(error.to_string()))?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let writer = match (stdin, child.stdin.take()) {
+        (Some(input), Some(mut pipe)) => {
+            let input = input.to_vec();
+            Some(tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = pipe.write_all(&input).await;
+                drop(pipe);
+            }))
+        }
+        _ => None,
+    };
+    let result = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => Ok(ProcessOutput {
             exit_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1548,7 +1574,11 @@ pub(super) async fn run_process(
         }),
         Ok(Err(error)) => Err(ProcessFailure::Spawn(error.to_string())),
         Err(_) => Err(ProcessFailure::TimedOut),
+    };
+    if let Some(writer) = writer {
+        writer.abort();
     }
+    result
 }
 
 struct GitOutput {
