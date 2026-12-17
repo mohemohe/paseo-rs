@@ -1437,6 +1437,86 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_trailing_flattens_fragments_and_discards_invalid_content() {
+        use paseo_plugin_runtime::{RuntimeCompiledModule, RuntimeModuleGraph};
+        use paseo_plugin_ui::{
+            AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
+            PanelRenderInput, PluginClientHost, PluginUiRuntime, RpcInvocation,
+        };
+
+        struct Host;
+        impl PluginClientHost for Host {
+            fn invoke_rpc(
+                &self,
+                _: RpcInvocation,
+                _: HostCompletion<Result<Value, HostCallError>>,
+            ) {
+                unreachable!()
+            }
+
+            fn list_agents(
+                &self,
+                _: AgentListInvocation,
+                _: AgentEventSink,
+                _: HostCompletion<Result<(), HostCallError>>,
+            ) {
+                unreachable!()
+            }
+        }
+
+        let source = r#"
+            import {createElement as h, Fragment} from "react/jsx-runtime";
+            import {SidebarRow} from "@getpaseo/plugin/client/ui";
+            export default client => {
+                const control = label => h("Pressable", {onPress() {}}, label);
+                const row = (id, trailing) => client.addSidebarHeaderItem({
+                    id, title: id, Component: () => h(SidebarRow, {trailing, onPress() {}})
+                });
+                const cleanups = [
+                    row("valid", h(Fragment, null, control("A"), [null, false, control("B")])),
+                    row("invalid", ["partial", h("Unsupported", {})])
+                ];
+                return () => cleanups.forEach(remove => remove());
+            }"#;
+        let module = RuntimeCompiledModule {
+            source: source.into(),
+            resolved_imports: BTreeMap::new(),
+            hash: "test".into(),
+        };
+        let bundle = ClientPluginBundle {
+            plugin_id: "test".into(),
+            client: RuntimeModuleGraph {
+                entry: "index.client.tsx".into(),
+                modules: BTreeMap::from([("index.client.tsx".into(), module)]),
+            },
+        };
+        let runtime = PluginUiRuntime::start_bundle(bundle, Host).unwrap();
+        for (id, labels) in [("valid", vec!["A", "B"]), ("invalid", vec![])] {
+            let tree = runtime
+                .render_sidebar_header_item(id, PanelRenderInput::new("workspace", "Test"))
+                .unwrap();
+            let NeutralNode::Element {
+                component: HostComponentKind::SidebarRow,
+                children,
+                events,
+                props,
+                ..
+            } = tree.root
+            else {
+                panic!("missing sidebar row");
+            };
+            assert_eq!(props["label"], id);
+            assert!(events.contains_key("onPress"));
+            assert_eq!(children.len(), labels.len());
+            for (child, label) in children.iter().zip(labels) {
+                assert!(matches!(child, NeutralNode::Element {
+                    component: HostComponentKind::Pressable, children, events, ..
+                } if children == &[literal(label)] && events.contains_key("onPress")));
+            }
+        }
+    }
+
+    #[test]
     fn sidebar_trailing_press_is_right_aligned_and_independent() {
         let (commands, received) = std::sync::mpsc::channel();
         let mut state = State::default();
