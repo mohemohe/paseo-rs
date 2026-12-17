@@ -326,6 +326,7 @@ impl Notification {
                 agent_message: None,
                 call_id: format!("task_notification_{id}"),
                 name: "task_notification".into(),
+                mcp: None,
                 detail: ToolCallDetail::PlainText {
                     label: self.summary.clone(),
                     text: self.raw.or(self.summary),

@@ -93,6 +93,7 @@ struct WakeupRoster {
 struct SharedSession {
     wakeups: Mutex<WakeupRoster>,
     sdk_mcp: Option<Arc<dyn SdkMcpHandler>>,
+    mcp_server_names: Vec<String>,
     control: Arc<Mutex<ControlState>>,
     process_state: Mutex<ClaudeProcessState>,
     stdin: SharedStdin,
@@ -573,9 +574,24 @@ impl ClaudeAgentSession {
         }
         let stdin_writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin> = Box::new(stdin);
         let stdin: SharedStdin = Arc::new(StdinState::new(stdin_writer));
+        let mut mcp_server_names = spec.mcp_server_names.clone();
+        if let Some(handler) = &sdk_mcp {
+            let name = handler.server_name().to_owned();
+            if !mcp_server_names.contains(&name) {
+                mcp_server_names.push(name);
+            }
+        }
+        if let Some(Value::Object(servers)) = &http_mcp {
+            for name in servers.keys() {
+                if !mcp_server_names.contains(name) {
+                    mcp_server_names.push(name.clone());
+                }
+            }
+        }
         let shared = Arc::new(SharedSession {
             wakeups: Mutex::default(),
             sdk_mcp,
+            mcp_server_names,
             control: control_state.clone(),
             process_state: Mutex::new(ClaudeProcessState::Starting),
             stdin: stdin.clone(),
@@ -1456,6 +1472,7 @@ async fn run_actor(
         shared: shared.clone(),
     };
     let mut translator = ClaudeEventTranslator::new();
+    translator.set_mcp_server_names(shared.mcp_server_names.clone());
     let mut stdout_eof = false;
     let mut exit_status: Option<(Option<i32>, Option<i32>)> = None;
     let mut wait_failed = false;
@@ -2692,6 +2709,7 @@ mod tests {
             args: vec!["-c".into(), script.into()],
             cwd: std::env::current_dir().unwrap(),
             env: Default::default(),
+            mcp_server_names: Vec::new(),
         };
         let servers = serde_json::json!({
             "paseo": {"type":"http", "headers":{"Authorization":"Bearer test-only"}}
@@ -2725,6 +2743,7 @@ mod tests {
         Arc::new(SharedSession {
             wakeups: Mutex::default(),
             sdk_mcp: None,
+            mcp_server_names: Vec::new(),
             control: Arc::new(Mutex::new(ControlState::default())),
             process_state: Mutex::new(ClaudeProcessState::Starting),
             stdin,

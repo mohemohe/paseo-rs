@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use paseo_core::Utf16Text;
 use paseo_protocol::{
-    AgentMessageEvent, AgentTimelineItem as Item, CompactionStatus, ToolCallDetail, ToolCallStatus,
+    AgentMessageEvent, AgentTimelineItem as Item, CompactionStatus, McpToolIdentity,
+    ToolCallDetail, ToolCallStatus,
 };
 use serde_json::Value;
 
@@ -12,6 +13,7 @@ fn merge_tool(previous: &mut Item, incoming: &mut Item) {
             detail: old,
             metadata: prior,
             agent_message: message,
+            mcp: prior_mcp,
             ..
         },
         Item::ToolCall {
@@ -20,6 +22,7 @@ fn merge_tool(previous: &mut Item, incoming: &mut Item) {
             status,
             error,
             agent_message,
+            mcp,
             ..
         },
     ) = (previous, incoming)
@@ -35,6 +38,9 @@ fn merge_tool(previous: &mut Item, incoming: &mut Item) {
         }
         if agent_message.is_none() {
             *agent_message = message.take();
+        }
+        if mcp.is_none() {
+            *mcp = prior_mcp.take();
         }
         if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Canceled) {
             *error = Value::Null;
@@ -179,8 +185,15 @@ fn external(name: &str) -> bool {
             .is_some_and(|s| s.contains('_') || parts.next().is_some())
 }
 
-fn paseo_leaf(name: &str) -> Option<String> {
+fn paseo_leaf(name: &str, mcp: Option<&McpToolIdentity>) -> Option<String> {
     let server = |s: &str| s == "paseo" || s.starts_with("paseo_");
+    if let Some(mcp) = mcp {
+        let tool = mcp.tool.trim().to_lowercase();
+        if speak(&tool) {
+            return None;
+        }
+        return server(mcp.server.trim().to_lowercase().as_str()).then_some(tool);
+    }
     if !speak(name) {
         if name.contains("__") {
             let parts: Vec<_> = name.split("__").filter(|s| !s.is_empty()).collect();
@@ -196,6 +209,15 @@ fn paseo_leaf(name: &str) -> Option<String> {
     name.strip_prefix("paseo_")
         .filter(|s| !s.starts_with('_'))
         .map(str::to_owned)
+}
+
+fn tool_name(name: &str, mcp: Option<&McpToolIdentity>) -> String {
+    if let Some(mcp) = mcp
+        && !speak(&mcp.tool.to_lowercase())
+    {
+        return format!("{}.{}", mcp.server, mcp.tool);
+    }
+    humanize(name)
 }
 
 // v0.20.3 paseo-tool-presentation/catalog.ts, in context field priority order.
@@ -347,6 +369,7 @@ fn render_tool(
     name: &str,
     detail: &ToolCallDetail,
     metadata: Option<&BTreeMap<String, Value>>,
+    mcp: Option<&McpToolIdentity>,
 ) -> Utf16Text {
     use ToolCallDetail::*;
     let lower = name.trim_matches(whitespace).to_lowercase();
@@ -371,7 +394,7 @@ fn render_tool(
             description.as_deref().unwrap_or_default(),
         ),
         PlainText { label, .. } => {
-            fallback = humanize(name);
+            fallback = tool_name(name, mcp);
             (&fallback, label.as_deref().unwrap_or_default())
         }
         Plan { .. } => ("Plan", ""),
@@ -388,7 +411,7 @@ fn render_tool(
             )
         }
         Unknown { input, .. } => {
-            let (display, summary) = match paseo_leaf(&lower).filter(|s| !s.is_empty()) {
+            let (display, summary) = match paseo_leaf(&lower, mcp).filter(|s| !s.is_empty()) {
                 Some(leaf) => catalog(&leaf, input),
                 None if lower == "task" => (
                     "Task".into(),
@@ -398,9 +421,9 @@ fn render_tool(
                         .unwrap_or_default()
                         .into(),
                 ),
-                None => (humanize(name), String::new()),
+                None => (tool_name(name, mcp), String::new()),
             };
-            if external(&lower) {
+            if mcp.is_some() || external(&lower) {
                 return bracket_line(&display, &truncate(&input.to_string(), 400, 400));
             }
             return summary_line(&display, &summary);
@@ -476,9 +499,10 @@ pub(super) fn format_activity_utf16<'a>(
                 name,
                 detail,
                 metadata,
+                mcp,
                 ..
             } => {
-                lines.push(render_tool(name, detail, metadata.as_ref()));
+                lines.push(render_tool(name, detail, metadata.as_ref(), mcp.as_ref()));
                 if matches!(
                     name.as_str(),
                     "heartbeat"
@@ -535,7 +559,7 @@ mod tests {
     use serde_json::json;
 
     fn tool_line(name: &str, detail: &ToolCallDetail) -> Utf16Text {
-        render_tool(name, detail, None)
+        render_tool(name, detail, None, None)
     }
 
     #[test]
@@ -577,6 +601,47 @@ mod tests {
     }
 
     #[test]
+    fn claude_mcp_identity_uses_protocol_mcp_field() {
+        let input = json!({"q":"test"});
+        for (name, server, tool, expected) in [
+            (
+                "mcp__team__wiki__read",
+                "team__wiki",
+                "read",
+                r#"[team__wiki.read] {"q":"test"}"#,
+            ),
+            (
+                "mcp__my_docs__read",
+                "my.docs",
+                "read",
+                r#"[my.docs.read] {"q":"test"}"#,
+            ),
+        ] {
+            let item = Item::ToolCall {
+                name: name.into(),
+                call_id: "call".into(),
+                mcp: Some(McpToolIdentity {
+                    server: server.into(),
+                    tool: tool.into(),
+                }),
+                detail: ToolCallDetail::Unknown {
+                    input: input.clone(),
+                    output: Value::Null,
+                },
+                status: ToolCallStatus::Completed,
+                error: Value::Null,
+                agent_message: None,
+                metadata: None,
+            };
+            assert_eq!(
+                format_activity([&item]).as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn split_surrogate_in_text_output() {
         // Node's UTF-8 stdout encoding replaces a lone surrogate with one U+FFFD.
         for (limit, keep) in [(400, 400), (200, 197)] {
@@ -594,6 +659,7 @@ mod tests {
         let item = Item::ToolCall {
             name: "docs.search".into(),
             call_id: "call-1".into(),
+            mcp: None,
             detail: ToolCallDetail::Unknown {
                 input,
                 output: Value::Null,
@@ -685,6 +751,7 @@ mod tests {
         Item::ToolCall {
             name: "run_check".into(),
             call_id: "call".into(),
+            mcp: None,
             detail,
             status,
             error: json!("old"),

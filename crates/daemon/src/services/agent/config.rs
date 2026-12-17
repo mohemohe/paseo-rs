@@ -352,6 +352,10 @@ pub(super) fn launch_defaults(
             .cloned()
             .collect(),
         system_prompt: (!prompt.is_empty()).then_some(prompt),
+        mcp_server_names: config
+            .and_then(|config| config.mcp_servers.as_option())
+            .map(|servers| servers.keys().cloned().collect())
+            .unwrap_or_default(),
         preapproved_tools: config
             .and_then(|c| c.tool_policy.as_option())
             .into_iter()

@@ -1504,6 +1504,14 @@ impl<'de> Deserialize<'de> for AgentMessage {
     }
 }
 
+/// Upstream `McpToolIdentitySchema`: the configured server and tool behind an MCP call.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolIdentity {
+    pub server: String,
+    pub tool: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentTimelineItem {
     UserMessage {
@@ -1523,6 +1531,7 @@ pub enum AgentTimelineItem {
         agent_message: Option<Box<AgentMessage>>,
         call_id: String,
         name: String,
+        mcp: Option<McpToolIdentity>,
         detail: ToolCallDetail,
         metadata: Option<BTreeMap<String, Value>>,
         status: ToolCallStatus,
@@ -1632,6 +1641,12 @@ enum AgentTimelineItemWire {
         agent_message: Option<Box<AgentMessage>>,
         call_id: String,
         name: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        mcp: Option<McpToolIdentity>,
         detail: ToolCallDetail,
         #[serde(
             default,
@@ -1716,6 +1731,7 @@ impl From<AgentTimelineItem> for AgentTimelineItemWire {
                 agent_message,
                 call_id,
                 name,
+                mcp,
                 detail,
                 metadata,
                 status,
@@ -1724,6 +1740,7 @@ impl From<AgentTimelineItem> for AgentTimelineItemWire {
                 agent_message,
                 call_id,
                 name,
+                mcp,
                 detail,
                 metadata,
                 status,
@@ -1811,6 +1828,7 @@ impl<'de> Deserialize<'de> for AgentTimelineItem {
                 agent_message,
                 call_id,
                 name,
+                mcp,
                 detail,
                 metadata,
                 status,
@@ -1821,6 +1839,7 @@ impl<'de> Deserialize<'de> for AgentTimelineItem {
                     agent_message,
                     call_id,
                     name,
+                    mcp,
                     detail,
                     metadata,
                     status,
@@ -3250,6 +3269,40 @@ mod tool_policy_tests {
         ] {
             assert!(serde_json::from_value::<ToolPolicy>(wire).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod timeline_mcp_tests {
+    use super::AgentTimelineItem;
+    use serde_json::json;
+
+    #[test]
+    fn timeline_tool_call_round_trips_mcp_identity() {
+        let wire = json!({
+            "type":"tool_call","callId":"c","name":"mcp__team__wiki__read",
+            "mcp":{"server":"team__wiki","tool":"read"},
+            "detail":{"type":"unknown","input":null,"output":null},
+            "status":"completed","error":null
+        });
+        let item: AgentTimelineItem = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&item).unwrap(), wire);
+
+        let mut omitted = wire;
+        omitted.as_object_mut().unwrap().remove("mcp");
+        let item: AgentTimelineItem = serde_json::from_value(omitted.clone()).unwrap();
+        assert!(matches!(
+            item,
+            AgentTimelineItem::ToolCall { mcp: None, .. }
+        ));
+        assert_eq!(serde_json::to_value(&item).unwrap(), omitted);
+
+        let null = json!({
+            "type":"tool_call","callId":"c","name":"x","mcp":null,
+            "detail":{"type":"unknown","input":null,"output":null},
+            "status":"completed","error":null
+        });
+        assert!(serde_json::from_value::<AgentTimelineItem>(null).is_err());
     }
 }
 

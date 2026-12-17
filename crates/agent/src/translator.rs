@@ -6,8 +6,8 @@ use crate::wire::{
 use paseo_protocol::OptionalNullable;
 use paseo_protocol::{
     AgentMode, AgentPermissionRequest, AgentStreamEvent, AgentTimelineItem, AgentUsage,
-    CompactionStatus, CompactionTrigger, NotificationLevel, PermissionRequestKind, ToolCallDetail,
-    ToolCallStatus,
+    CompactionStatus, CompactionTrigger, McpToolIdentity, NotificationLevel, PermissionRequestKind,
+    ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -76,6 +76,47 @@ pub(crate) fn rate_limit_usage(info: &Value) -> Vec<ObservedUsageWindow> {
     windows
 }
 
+/// Upstream `readClaudeMcpTool`: reads a configured server name or splits at the first `__`.
+fn read_claude_mcp_tool(tool_name: &str, server_names: &[String]) -> Option<McpToolIdentity> {
+    let qualified = tool_name.strip_prefix("mcp__")?;
+    let mut configured: Option<(&str, usize)> = None;
+    for server in server_names {
+        let prefix = claude_mcp_server_prefix(server);
+        if qualified.starts_with(&prefix)
+            && configured.is_none_or(|(_, length)| prefix.len() > length)
+        {
+            configured = Some((server, prefix.len()));
+        }
+    }
+    if let Some((server, length)) = configured {
+        let tool = &qualified[length..];
+        return (!tool.is_empty()).then(|| McpToolIdentity {
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+        });
+    }
+    let separator = qualified.find("__")?;
+    let tool = &qualified[separator + 2..];
+    (separator > 0 && !tool.is_empty()).then(|| McpToolIdentity {
+        server: qualified[..separator].to_owned(),
+        tool: tool.to_owned(),
+    })
+}
+
+fn claude_mcp_server_prefix(server: &str) -> String {
+    let mut prefix = String::new();
+    for unit in server.encode_utf16() {
+        let character = char::from_u32(u32::from(unit)).unwrap_or('_');
+        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+            prefix.push(character);
+        } else {
+            prefix.push('_');
+        }
+    }
+    prefix.push_str("__");
+    prefix
+}
+
 fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEvent {
     AgentStreamEvent::Timeline {
         provider: PROVIDER.to_string(),
@@ -88,6 +129,7 @@ fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEven
 /// Parent and child streams each have independent timeline, tool and usage state.
 pub struct ClaudeEventTranslator {
     pub(crate) image_store: Option<crate::ProviderImageStore>,
+    mcp_server_names: Vec<String>,
     subagents: crate::subagents::Tracker,
     session_id: Option<String>,
     configured_model: Option<String>,
@@ -590,6 +632,7 @@ impl ClaudeEventTranslator {
     pub fn new() -> Self {
         Self {
             image_store: None,
+            mcp_server_names: Vec::new(),
             subagents: Default::default(),
             session_id: None,
             configured_model: None,
@@ -634,6 +677,16 @@ impl ClaudeEventTranslator {
             image_store,
             ..Self::new()
         }
+    }
+
+    /// Configured MCP server names used to split Claude's `mcp__<server>__<tool>` names.
+    pub fn set_mcp_server_names(&mut self, names: Vec<String>) {
+        self.subagents.set_mcp_server_names(names.clone());
+        self.mcp_server_names = names;
+    }
+
+    fn tool_mcp(&self, name: &str) -> Option<McpToolIdentity> {
+        read_claude_mcp_tool(name.trim(), &self.mcp_server_names)
     }
 
     pub fn has_open_turn(&self) -> bool {
@@ -3887,11 +3940,13 @@ impl ClaudeEventTranslator {
         for id in ids {
             if let Some(tool) = self.settle_tool(&id) {
                 self.note_canceled_tool_evidence(id.clone(), tool.generation);
+                let mcp = read_claude_mcp_tool(tool.name.trim(), &self.mcp_server_names);
                 events.push(timeline(
                     AgentTimelineItem::ToolCall {
                         agent_message: None,
                         call_id: id,
                         name: tool.name.clone(),
+                        mcp,
                         detail: tool_detail(&tool.name, &tool.input, None),
                         metadata: None,
                         status: ToolCallStatus::Canceled,
@@ -3982,11 +4037,13 @@ impl ClaudeEventTranslator {
                         && parsed != tool.input
                     {
                         tool.input = parsed;
+                        let mcp = read_claude_mcp_tool(tool.name.trim(), &self.mcp_server_names);
                         let event = timeline(
                             AgentTimelineItem::ToolCall {
                                 agent_message: None,
                                 call_id: id.clone(),
                                 name: tool.name.clone(),
+                                mcp,
                                 detail: tool_detail(&tool.name, &tool.input, None),
                                 metadata: None,
                                 status: ToolCallStatus::Running,
@@ -4048,11 +4105,13 @@ impl ClaudeEventTranslator {
         if !input.is_empty() {
             entry.input = input;
         }
+        let mcp = read_claude_mcp_tool(entry.name.trim(), &self.mcp_server_names);
         Some(timeline(
             AgentTimelineItem::ToolCall {
                 agent_message: None,
                 call_id: id,
                 name: entry.name.clone(),
+                mcp,
                 detail: tool_detail(&entry.name, &entry.input, output),
                 metadata: None,
                 status: ToolCallStatus::Running,
@@ -4089,6 +4148,7 @@ impl ClaudeEventTranslator {
                 } else {
                     "ExitPlanMode".into()
                 },
+                mcp: None,
                 detail: tool_detail("ExitPlanMode", &input, Some(output)),
                 metadata: has_plan.then(|| BTreeMap::from([("approved".into(), json!(true))])),
                 status: ToolCallStatus::Completed,
@@ -4151,11 +4211,13 @@ impl ClaudeEventTranslator {
         };
         // Upstream drops tool output on errors, so failures keep their typed detail from the input.
         let detail_output = if failed { None } else { output };
+        let mcp = self.tool_mcp(&entry.name);
         let mut events = vec![timeline(
             AgentTimelineItem::ToolCall {
                 agent_message: None,
                 call_id: id.to_owned(),
                 name: entry.name.clone(),
+                mcp,
                 detail: tool_detail(&entry.name, &entry.input, detail_output),
                 metadata: None,
                 status: if failed {
@@ -5258,6 +5320,76 @@ mod tests {
     ) -> Vec<AgentStreamEvent> {
         let frame = crate::ClaudeWireCodec::decode_line(&frame.to_string()).expect("stream-json");
         translator.translate_frame(&frame)
+    }
+
+    #[test]
+    fn claude_mcp_identity_uses_configured_server_names() {
+        let mut translator = ClaudeEventTranslator::new();
+        translator.set_mcp_server_names(vec![
+            "test_mcp".to_string(),
+            "my.docs".to_string(),
+            "team__wiki".to_string(),
+        ]);
+        fn tool_call(events: &[AgentStreamEvent]) -> (Option<McpToolIdentity>, &AgentTimelineItem) {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { mcp, .. } => {
+                            Some((mcp.clone(), item.as_ref()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call")
+        }
+        for (index, (name, expected)) in [
+            ("mcp__team__wiki__read", Some(("team__wiki", "read"))),
+            ("mcp__my_docs__read", Some(("my.docs", "read"))),
+            ("mcp__test_mcp__echo", Some(("test_mcp", "echo"))),
+            ("mcp__other__call", Some(("other", "call"))),
+            ("Bash", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_id = format!("call-{index}");
+            let started = translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":call_id,"name":name,"input":{}}
+                    ]}
+                }),
+            );
+            let (started_mcp, started_item) = tool_call(&started);
+            let started_names = started_mcp
+                .as_ref()
+                .map(|mcp| (mcp.server.as_str(), mcp.tool.as_str()));
+            assert_eq!(started_names, expected, "{name}");
+            if let Some((server, tool)) = expected {
+                let wire = serde_json::to_value(started_item).expect("serialize");
+                assert_eq!(
+                    wire["mcp"],
+                    json!({"server": server, "tool": tool}),
+                    "{name}"
+                );
+            }
+            let finished = translate_json(
+                &mut translator,
+                json!({
+                    "type":"user","uuid":"u","session_id":"s","message":{"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":call_id,"content":"ok","is_error":false}
+                    ]}
+                }),
+            );
+            let (finished_mcp, _) = tool_call(&finished);
+            let finished_names = finished_mcp
+                .as_ref()
+                .map(|mcp| (mcp.server.as_str(), mcp.tool.as_str()));
+            assert_eq!(finished_names, expected, "{name}");
+        }
     }
 
     #[test]

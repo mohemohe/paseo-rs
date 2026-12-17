@@ -12841,6 +12841,7 @@ mod directory_subscription_tests {
             })),
             call_id: "call".into(),
             name: "agent_message".into(),
+            mcp: None,
             detail: serde_json::from_value(
                 serde_json::json!({"type":"unknown","input":null,"output":null}),
             )

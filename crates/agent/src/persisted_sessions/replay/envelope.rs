@@ -72,6 +72,7 @@ pub fn agent_delivery(
     Item::ToolCall {
         call_id: format!("paseo-agent-message:{id}"),
         name: name.into(),
+        mcp: None,
         status: ToolCallStatus::Completed,
         error: serde_json::Value::Null,
         metadata: None,
@@ -99,6 +100,7 @@ pub fn change_request_delivery(id: &str, url: String, text: String) -> Item {
     Item::ToolCall {
         call_id: format!("paseo-change-request:{id}"),
         name: "change_request_update".into(),
+        mcp: None,
         status: ToolCallStatus::Completed,
         error: serde_json::Value::Null,
         metadata: None,

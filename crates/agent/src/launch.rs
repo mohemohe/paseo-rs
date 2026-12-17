@@ -159,6 +159,8 @@ pub struct ClaudeSessionOptions {
     pub preapproved_tools: Vec<String>,
     pub internal: bool,
     pub system_prompt: Option<String>,
+    /// Configured MCP server names, used to read Claude's `mcp__<server>__<tool>` names.
+    pub mcp_server_names: Vec<String>,
     /// Provider command arguments between the executable and the SDK flags.
     pub command_args: Vec<String>,
     pub include_partial_messages: bool,
@@ -180,6 +182,7 @@ impl Default for ClaudeSessionOptions {
             preapproved_tools: Vec::new(),
             internal: false,
             system_prompt: None,
+            mcp_server_names: Vec::new(),
             command_args: Vec::new(),
             include_partial_messages: false,
             session: ClaudeSessionSelection::New,
@@ -386,6 +389,8 @@ pub struct ClaudeCommandSpec {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// Configured MCP server names, used to read Claude's `mcp__<server>__<tool>` names.
+    pub mcp_server_names: Vec<String>,
 }
 
 impl ClaudeCommandSpec {
@@ -543,6 +548,7 @@ impl ClaudeCliLauncher {
             args,
             cwd: options.cwd.clone(),
             env,
+            mcp_server_names: options.mcp_server_names.clone(),
         })
     }
 }

@@ -21,6 +21,7 @@ pub(crate) struct Tracker {
     pending_async: HashMap<String, Option<String>>,
     inventory: Vec<ClaudeBackgroundTask>,
     published: Option<Vec<ProviderBackgroundTask>>,
+    mcp_server_names: Vec<String>,
 }
 
 struct Child {
@@ -544,6 +545,7 @@ impl Tracker {
             agent_message: None,
             call_id: format!("task_notification_{}", uuid.unwrap_or(task_id)),
             name: "task_notification".into(),
+            mcp: None,
             detail: paseo_protocol::ToolCallDetail::PlainText {
                 label: clean(summary).or_else(|| {
                     Some(format!(
@@ -850,12 +852,17 @@ impl Tracker {
         events
     }
 
+    pub(crate) fn set_mcp_server_names(&mut self, names: Vec<String>) {
+        self.mcp_server_names = names;
+    }
+
     pub fn sidechain(
         &mut self,
         parent: &str,
         frame: &ClaudeInboundFrame,
         image_store: Option<&crate::ProviderImageStore>,
     ) -> Vec<Event> {
+        let mcp_server_names = self.mcp_server_names.clone();
         let mut events = vec![];
         let id = match self.resolve(parent) {
             Some(id) => id,
@@ -906,9 +913,9 @@ impl Tracker {
             events.extend(child.refresh_subtitle());
         }
         let mut stream = child.stream.take().unwrap_or_else(|| {
-            Box::new(ClaudeEventTranslator::with_image_store(
-                image_store.cloned(),
-            ))
+            let mut translator = ClaudeEventTranslator::with_image_store(image_store.cloned());
+            translator.set_mcp_server_names(mcp_server_names);
+            Box::new(translator)
         });
         let filtered = self.extract_notifications(frame);
         let frame = filtered.as_ref().map_or(frame, |(frame, _)| frame);
