@@ -1475,6 +1475,67 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_cap_trim_keeps_the_oldest_cursor_for_loading_older_history() {
+        use crate::bridge::{RemoteAgentLiveEvent, RemoteAgentPage};
+        use crate::timeline::MAX_LIVE_TIMELINE_ENTRIES;
+        let (mut state, received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("latest-100", "e", 100, "Latest"),
+                    remote_entry("latest-101", "e", 101, "Latest 2"),
+                ],
+                start_cursor: Some(remote_cursor("e", 100)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        let view = state.remote_agent.as_mut().unwrap();
+        view.request_id = 2;
+        view.pending_before = Some(remote_cursor("e", 100));
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            2,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![remote_entry("old-99", "e", 99, "Old")],
+                start_cursor: Some(remote_cursor("e", 99)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["old-99", "latest-100", "latest-101"]);
+
+        for seq in 102..102 + MAX_LIVE_TIMELINE_ENTRIES as u64 + 3 {
+            state.apply_remote_agent_live(
+                "remote",
+                "agent-review",
+                RemoteAgentLiveEvent::Entry(remote_entry(&format!("live-{seq}"), "e", seq, "Live")),
+            );
+        }
+        let view = state.remote_agent.as_ref().unwrap();
+        assert_eq!(view.session.timeline.len(), 3 + MAX_LIVE_TIMELINE_ENTRIES);
+        assert_eq!(remote_ids(&state)[0], "old-99");
+        assert_eq!(view.start_cursor, Some(remote_cursor("e", 99)));
+        assert!(view.has_older);
+
+        while received.try_recv().is_ok() {}
+        state.load_older_remote_agent();
+        let before = received.try_iter().find_map(|command| match command {
+            BridgeCommand::FetchRemoteAgent { before, .. } => Some(before),
+            _ => None,
+        });
+        assert_eq!(before, Some(Some(remote_cursor("e", 99))));
+    }
+
+    #[test]
     fn remote_agent_subscription_stops_when_the_workspace_is_hidden() {
         let (mut state, received, _events) = remote_state(false);
         let _ = received.try_iter().count();

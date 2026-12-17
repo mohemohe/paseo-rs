@@ -3990,27 +3990,15 @@ impl State {
     }
 
     fn fail_remote_message_send(&mut self, message: String) {
-        let (server_id, agent_id, request_id) = {
-            let Some(view) = self.remote_agent.as_mut() else {
-                return;
-            };
-            if !view.sending {
-                return;
-            }
+        if let Some(view) = self.remote_agent.as_mut()
+            && view.sending
+        {
             view.sending = false;
             view.send_error = Some(message);
-            (
-                view.server_id.clone(),
-                view.agent_id.clone(),
-                view.send_request_id,
-            )
-        };
-        let key = (server_id.clone(), agent_id.clone());
-        let matches = self
-            .remote_sends
-            .get(&key)
-            .is_some_and(|pending| pending.request_id == request_id);
-        if matches && let Some(pending) = self.remote_sends.remove(&key) {
+        }
+        // Pending sends are tracked apart from the view, so a queued message still comes back
+        // as its agent's draft after the view was closed (#654).
+        for ((server_id, agent_id), pending) in std::mem::take(&mut self.remote_sends) {
             self.rollback_remote_queued_send(&server_id, &agent_id, &pending);
         }
     }
@@ -4347,7 +4335,11 @@ impl State {
                     let trimmed = view
                         .retention
                         .apply_live_row(&mut view.session.timeline, entry);
-                    if let Some(cursor) = trimmed {
+                    // Trimming after pinned older pages drops rows in the middle, so the
+                    // oldest shown row's cursor still points "load older" before the head (#657).
+                    if let Some(cursor) = trimmed
+                        && view.retention.protected_through.is_none()
+                    {
                         view.start_cursor = Some(cursor);
                         view.has_older = true;
                     }
@@ -6977,8 +6969,8 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         state.manager_server_info = state.server_info.clone();
     }
     // Keep the host being left in the sidebar until its directory is fetched again.
-    let saved_directory = state.directory_loaded && displayed_host(state).is_some();
-    if saved_directory && let Some(previous) = displayed_host(state).map(str::to_owned) {
+    let saving_directory = state.directory_loaded && displayed_host(state).is_some();
+    if saving_directory && let Some(previous) = displayed_host(state).map(str::to_owned) {
         state.host_directories.insert(
             previous,
             HostWorkspaceDirectory {
@@ -6988,6 +6980,13 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
             },
         );
     }
+    // A switch made while another is still awaiting its directory inherits the snapshot
+    // saved for the last confirmed host (#651).
+    let previous_saved_directory = state
+        .pending_host_switch
+        .as_ref()
+        .is_some_and(|pending| pending.saved_directory);
+    let saved_directory = saving_directory || previous_saved_directory;
     let previous_active_host = state
         .pending_host_switch
         .as_ref()

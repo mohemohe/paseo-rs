@@ -5874,6 +5874,109 @@ fn failed_host_switch_reverts_selection_directory_and_pending_link() {
 }
 
 #[test]
+fn failed_host_switch_after_another_pending_switch_restores_the_last_confirmed_host() {
+    use crate::state::{ConnectionStatus, ServerInfoView, select_host};
+    let (commands, received) = std::sync::mpsc::channel();
+    let (events, event_rx) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(event_rx);
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        features: ["connectedHosts".into()].into(),
+        ..Default::default()
+    });
+    state.replace_live_workspaces(vec![Workspace {
+        id: "ws-local".into(),
+        name: "local".into(),
+        project_id: "local-project".into(),
+        project_name: "Local".into(),
+        server_id: "manager".into(),
+        ..Default::default()
+    }]);
+    state.selected_workspace = "ws-local".into();
+
+    // A -> B: A's directory is saved while the slow host B is still being connected.
+    select_host(&mut state, "slow-b");
+    let _: Vec<_> = received.try_iter().collect();
+    assert_eq!(state.active_host.as_deref(), Some("slow-b"));
+    assert!(!state.directory_loaded);
+    assert!(
+        state
+            .pending_host_switch
+            .as_ref()
+            .is_some_and(|pending| pending.saved_directory)
+    );
+    assert!(state.host_directories.contains_key("manager"));
+
+    // B's directory is still awaited; choosing offline C must keep A's snapshot.
+    select_host(&mut state, "offline-c");
+    let request_id = received
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SelectHost {
+                request_id,
+                server_id,
+            } if server_id == "offline-c" => Some(request_id),
+            _ => None,
+        })
+        .expect("select command for C");
+    assert_eq!(state.active_host.as_deref(), Some("offline-c"));
+    assert!(
+        state
+            .pending_host_switch
+            .as_ref()
+            .is_some_and(|pending| pending.saved_directory)
+    );
+    let saved = state
+        .host_directories
+        .get("manager")
+        .expect("A's saved directory survives the second switch");
+    assert_eq!(
+        saved
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-local"]
+    );
+    assert!(
+        !state.host_directories.contains_key("slow-b"),
+        "the unconfirmed host has no directory to save"
+    );
+
+    events
+        .send(BridgeEvent::SelectHostFinished {
+            request_id,
+            result: Err("offline".into()),
+        })
+        .unwrap();
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+
+    assert_eq!(rt.state.active_host, None);
+    assert_eq!(crate::state::displayed_host_id(&rt.state), "manager");
+    assert!(rt.state.directory_loaded);
+    assert_eq!(
+        rt.state
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-local"]
+    );
+    assert_eq!(rt.state.selected_workspace, "ws-local");
+    assert!(rt.state.pending_host_switch.is_none());
+    assert!(!rt.state.host_directories.contains_key("manager"));
+}
+
+#[test]
 fn stale_directory_from_previous_host_is_ignored_after_switch_starts() {
     use crate::state::{ServerInfoRole, ServerInfoView, select_host};
     let dir = tempfile::tempdir().unwrap();
@@ -6196,4 +6299,107 @@ fn remote_agent_link_opens_its_workspace_and_falls_back_when_missing() {
     let view = state.remote_agent.as_ref().expect("remote agent view");
     assert_eq!(view.server_id, "remote");
     assert_eq!(view.agent_id, "agent-review");
+}
+
+#[test]
+fn failed_queued_remote_send_after_leaving_the_view_restores_its_draft_and_attachments() {
+    use crate::composer::{AttachmentKind, ComposerAttachment, WorkspaceFileSelection};
+    use crate::state::{AgentSession, ComposerDraftKey, ConnectionStatus, RemoteAgentView};
+    let (commands, received) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.bridge_commands = Some(commands);
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.queue_supported = true;
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    state.remote_host_features.insert(
+        "remote".into(),
+        ["agentMessageQueue".to_owned()].into_iter().collect(),
+    );
+    let mut session = AgentSession {
+        id: "agent-review".into(),
+        title: "agent-review".into(),
+        ..Default::default()
+    };
+    session.status = AgentStatus::Streaming;
+    state.remote_agent = Some(RemoteAgentView {
+        server_id: "remote".into(),
+        agent_id: "agent-review".into(),
+        host_label: "Build".into(),
+        request_id: 1,
+        loading: false,
+        pending_before: None,
+        error: None,
+        session,
+        start_cursor: None,
+        has_older: false,
+        loaded_older: false,
+        retention: Default::default(),
+        epoch: None,
+        retirements: Default::default(),
+        active_segment_start_seq: None,
+        live: false,
+        pending_permissions: Default::default(),
+        supports_rewind: false,
+        rewind_applies_live: false,
+        pending_rewind: None,
+        sending: false,
+        send_request_id: 0,
+        send_error: None,
+        controls_provider: None,
+        controls_model: None,
+        controls_loaded: None,
+    });
+    state.sync_composer_owner();
+    let key = ComposerDraftKey::remote("remote", "agent-review");
+    state.set_composer_text(&key, "queued for remote".into());
+    state.compose.attachments.insert(
+        key.clone(),
+        vec![ComposerAttachment {
+            id: 7,
+            name: "queued.txt".into(),
+            size: 4,
+            mime_type: "text/plain".into(),
+            kind: AttachmentKind::WorkspaceFile {
+                path: "queued.txt".into(),
+                selection: WorkspaceFileSelection::WholeFile,
+            },
+        }],
+    );
+    state.send_remote_message();
+    let commands: Vec<_> = received.try_iter().collect();
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            BridgeCommand::SendRemoteMessage {
+                server_id,
+                agent_id,
+                behavior: crate::composer::SendBehavior::Queue,
+                ..
+            } if server_id == "remote" && agent_id == "agent-review"
+        )),
+        "{commands:?}"
+    );
+    assert!(state.composer_text(&key).is_empty());
+    assert!(!state.compose.attachments.contains_key(&key));
+    assert_eq!(state.queued_items_for(&key).len(), 1);
+
+    // Moving to Settings closes the remote view while the queued send is still in flight.
+    crate::state::open_settings(&mut state);
+    assert!(state.remote_agent.is_none());
+
+    // The connection drops before the host answers the send.
+    state.fail_in_flight_sidebar_requests("offline");
+
+    assert_eq!(state.composer_text(&key), "queued for remote");
+    let attachments = state
+        .compose
+        .attachments
+        .get(&key)
+        .expect("the queued attachment is restored");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].name, "queued.txt");
+    assert!(state.queued_items_for(&key).is_empty());
 }
