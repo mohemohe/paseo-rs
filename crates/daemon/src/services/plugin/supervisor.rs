@@ -992,7 +992,17 @@ impl Supervisor {
                             if initialized && stopping.is_none() => {
                             let services = Arc::clone(&self.services);
                             host_calls.spawn(async move {
-                                let result = super::paseo::call(services, method, payload).await;
+                                // Detach accepted daemon work from this plugin's
+                                // lifetime: a call such as config.patch may stop
+                                // the caller, cancelling only this relay.
+                                let (sender, receiver) = oneshot::channel();
+                                tokio::spawn(async move {
+                                    let result = super::paseo::call(services, method, payload).await;
+                                    let _ = sender.send(result);
+                                });
+                                let result = receiver.await.unwrap_or_else(|_| {
+                                    Err("Plugin Paseo API task stopped before producing a result".to_string())
+                                });
                                 PluginHostCommand::PaseoCallResult { request_id, result }
                             });
                         }

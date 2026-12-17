@@ -140,6 +140,26 @@ async fn invoke(client: &mut Client, method: &str, input: Value) -> Value {
     reply["output"].clone()
 }
 
+async fn invoke_frame(client: &mut Client, method: &str, input: Value) -> Value {
+    let id = uuid::Uuid::new_v4().to_string();
+    client
+        .send_session(json!({
+            "type":"plugin.rpc.invoke.request",
+            "requestId":id,
+            "pluginId":"paseo-api",
+            "method":method,
+            "input":input
+        }))
+        .await;
+    loop {
+        let next = client.next().await;
+        if next["payload"]["requestId"] == id {
+            return next;
+        }
+        client.events.push(next);
+    }
+}
+
 async fn permission_request(client: &mut Client) -> Value {
     loop {
         let event = client.event("agent_permission_request").await;
@@ -401,6 +421,11 @@ const patch = defineRpc({
     input: z.object({}),
     output: z.unknown(),
 });
+const disable = defineRpc({
+    name: "disable",
+    input: z.object({}),
+    output: z.unknown(),
+});
 const unsupported = defineRpc({
     name: "unsupported",
     input: z.object({}),
@@ -482,6 +507,10 @@ export default function contribute(server) {
             requestId: result.requestId,
             autoArchiveAfterMerge: result.config.autoArchiveAfterMerge,
         };
+    });
+    server.handle(disable, async (_input, { paseo }) => {
+        paseo.config.patch({ pluginsEnabled: false }, "disable-plugin").catch(() => {});
+        return { started: true };
     });
     server.handle(unsupported, async (_input, { paseo }) => {
         const errors = {};
@@ -697,4 +726,66 @@ async fn hosts_add_update_remove_round_trip_through_plugin_api() {
     assert_eq!(reply["remaining"], 0, "{reply}");
     daemon.shutdown().await.unwrap();
     remote.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_config_patch_disable_completes_when_caller_stops() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    // The plugin disables plugins without awaiting the result; stopping the
+    // caller must not abort the accepted config patch.
+    let _ = invoke_frame(&mut client, "disable", json!({})).await;
+
+    let mut disabled = false;
+    for _ in 0..200 {
+        let config = client
+            .request(
+                json!({"type": "get_daemon_config_request"}),
+                "get_daemon_config_response",
+            )
+            .await;
+        if config["config"]["pluginsEnabled"] == false {
+            disabled = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        disabled,
+        "plugin config.patch did not persist pluginsEnabled=false"
+    );
+
+    let enabled = client
+        .request(
+            json!({
+                "type": "set_daemon_config_request",
+                "config": {"pluginsEnabled": true}
+            }),
+            "set_daemon_config_response",
+        )
+        .await;
+    assert_eq!(enabled["config"]["pluginsEnabled"], true, "{enabled}");
+
+    let mut reply = Value::Null;
+    let mut ready = false;
+    for _ in 0..200 {
+        let frame = invoke_frame(&mut client, "lists", json!({})).await;
+        if frame["type"] == "plugin.rpc.invoke.response" {
+            reply = frame["payload"]["output"].clone();
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "plugin was not restarted after pluginsEnabled was restored"
+    );
+    assert_eq!(reply["config"]["pluginsEnabled"], true, "{reply}");
+    daemon.shutdown().await.unwrap();
 }
