@@ -367,6 +367,11 @@ impl Model {
             }
             Ok(FileReply::Image(file)) => {
                 self.unreadable = false;
+                if self.dirty() && !self.reloading {
+                    self.conflict = Some(Conflict::Changed(None));
+                    self.reloading = false;
+                    return;
+                }
                 self.base = None;
                 self.edit = TextEdit::default();
                 self.conflict = None;
@@ -1388,6 +1393,49 @@ mod tests {
         assert!(rt.find("file-image").is_some());
         assert!(rt.find("file-editor").is_none());
         assert!(rt.find("file-save").is_none());
+    }
+
+    #[test]
+    fn image_reply_keeps_a_dirty_draft_as_a_conflict() {
+        let (mut s, rx, _) = fixture();
+        edit(&mut s, "draft");
+        let key = (s.selected_workspace.clone(), PATH.to_owned());
+        let image = || {
+            let png = rune::FramePixels {
+                width: 1,
+                height: 1,
+                scale: 1.0,
+                rgba: vec![255; 4].into(),
+            }
+            .to_png()
+            .unwrap();
+            FileReply::Image(crate::bridge::ImageFile {
+                bytes: png.clone(),
+                mime_type: "image/svg+xml".into(),
+                size: png.len() as u64,
+                modified_at: "2".into(),
+                revision: Some("r2".into()),
+            })
+        };
+        let generation = s.files.get(&key).unwrap().generation;
+        let subscription = s.files.get(&key).unwrap().subscription_id.clone();
+        s.apply_file(&subscription, generation, Ok(image()));
+        let file = s.file_tab(PATH).unwrap();
+        assert_eq!(file.edit.text, "draft");
+        assert!(file.dirty());
+        assert!(file.loaded());
+        assert!(matches!(file.conflict, Some(Conflict::Changed(None))));
+        assert!(file.image.is_none());
+
+        // An explicit reload replaces the draft with the image.
+        s.reload_file();
+        let reload = request(&rx);
+        s.apply_file(&reload.subscription_id, reload.generation, Ok(image()));
+        let file = s.file_tab(PATH).unwrap();
+        assert!(file.image.is_some());
+        assert!(file.conflict.is_none());
+        assert!(!file.dirty());
+        assert_eq!(file.edit.text, "");
     }
 
     #[test]
