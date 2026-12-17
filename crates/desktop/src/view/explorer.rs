@@ -127,7 +127,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
                     ),
             );
         }
-        body = body.child(tree(s, model, t, kit, layer));
+        body = body.child(tree(s, model, t, kit, layer, overlay));
         if let Some(path) = &model.pending_delete
             && let Some(entry) = model.entry(path)
         {
@@ -185,7 +185,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
                     icon_button("explorer-refresh", &icons::ROTATE_CW, tr(lang, "変更を更新"), 28., 16., t.foreground_muted, t)
                         .on_press(State::explorer_refresh),
                 ),
-        ).child(changes(s, t, kit, layer));
+        ).child(changes(s, t, kit, layer, overlay));
     }
     for p in s.explorer_plugin_panels() {
         tabs.push_child(tab(
@@ -273,7 +273,14 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         .child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
 }
 
-fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+// Compact desktop tabs share the pane underneath the Explorer.
+fn dismiss_overlay(s: &mut State, overlay: bool) {
+    if overlay && s.explorer_open {
+        s.toggle_explorer();
+    }
+}
+
+fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
     let lang = s.settings.lang();
     let mut list = col()
         .key("explorer-changes")
@@ -292,7 +299,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         Some(Ok(files)) if files.is_empty() && !too_large => tr(lang, "表示する変更はありません"),
         Some(Ok(files)) => {
             for file in files {
-                list.push_child(change_row(lang, file, t));
+                list.push_child(change_row(lang, file, t, overlay));
             }
             let target = s.explorer_model().and_then(|m| m.menu.as_ref())
                 .filter(|(path, _)| files.iter().any(|file| !file.is_deleted && file.path == *path));
@@ -304,6 +311,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                     .on_select_tx(move |s: &mut State, _| {
                         s.explorer_model_mut().menu = None;
                         s.open_file_tab(&path);
+                        dismiss_overlay(s, overlay);
                     }));
             }
             return menu.on_close(|s: &mut State| s.explorer_model_mut().menu = None)
@@ -313,7 +321,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     list.child(text(message.to_owned()).px(8.).font(type_scale::base()).color(t.foreground_muted).wrap())
 }
 
-fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El {
+fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme, overlay: bool) -> El {
     let path = file.path.clone();
     let (folder, name) = path.rsplit_once('/').unwrap_or((ROOT, &path));
     let title = match &file.old_path {
@@ -354,6 +362,7 @@ fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &T
     item.role("button").hover_fill(t.surface_hover)
         .on_press_tx(move |s: &mut State, tx| {
             s.open_working_diff(&path);
+            dismiss_overlay(s, overlay);
             tx.scroll_center(format!("working-diff-header-{path}"));
         })
 }
@@ -451,7 +460,7 @@ fn search_field(m: &Model, t: &Theme, kit: &Kit) -> El {
     field
 }
 
-fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
     let lang = s.settings.lang();
     let mut list = col()
         .key("explorer-tree")
@@ -499,7 +508,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
     for item in rows {
-        list.push_child(tree_row(lang, item, m, t, kit));
+        list.push_child(tree_row(lang, item, m, t, kit, overlay));
     }
     if s.explorer_can_edit() {
         list.push_child(el().w_full().grow(1.).min_h(24.).on_secondary_press(
@@ -548,7 +557,10 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                         match action {
                             Action::File => s.explorer_begin_create(&path, Kind::File),
                             Action::Folder => s.explorer_begin_create(&path, Kind::Directory),
-                            Action::Open => s.explorer_press_row(&path),
+                            Action::Open => {
+                                s.explorer_press_row(&path);
+                                dismiss_overlay(s, overlay && !directory);
+                            }
                             Action::DefaultApp => s.explorer_open_default_app(&path),
                             Action::External => s.explorer_open_external(&path, directory),
                             Action::Download => s.explorer_download(&path),
@@ -568,7 +580,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit, layer)
 }
 
-fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
+fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: bool) -> El {
     if item.error {
         let path = item.path;
         return col()
@@ -688,6 +700,7 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
     }
     line.on_press_tx(move |s: &mut State, tx| {
             s.explorer_press_row(&path);
+            dismiss_overlay(s, overlay && !dir);
             if filtering && dir {
                 tx.focus_when_shown(format!("explorer-row-{path}"), true);
             }
