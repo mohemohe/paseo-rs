@@ -94,6 +94,9 @@ const WS_CLOSE_MESSAGE_TOO_LARGE: u16 = 1009;
 
 /// Matches upstream `MAX_WEBSOCKET_MESSAGE_BYTES` (`100 * 1024 * 1024`).
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
+/// Matches upstream `MAX_PHYSICAL_SOCKET_BUFFERED_BYTES`
+/// (`64 * 1024 * 1024`): OOM backstop for a socket whose client stopped draining.
+const MAX_PHYSICAL_SOCKET_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaemonConfig {
@@ -1725,8 +1728,42 @@ async fn handle_binary_message(
     }
 }
 
+/// Matches upstream `physicalSocketHasCapacity`: a physical frame fits when the
+/// buffered bytes plus its size stay at or below the high-water mark.
+fn physical_socket_has_capacity(buffered_bytes: usize, frame_bytes: usize, limit: usize) -> bool {
+    buffered_bytes
+        .checked_add(frame_bytes)
+        .is_some_and(|total| total <= limit)
+}
+
+async fn send_physical_frame(
+    writer: &mut (impl Sink<Message> + Unpin),
+    buffered_bytes: &mut usize,
+    message: Message,
+) -> bool {
+    let frame_bytes = message.len();
+    if !physical_socket_has_capacity(
+        *buffered_bytes,
+        frame_bytes,
+        MAX_PHYSICAL_SOCKET_BUFFERED_BYTES,
+    ) {
+        tracing::warn!(
+            buffered_amount = *buffered_bytes,
+            frame_bytes,
+            max_buffered_bytes = MAX_PHYSICAL_SOCKET_BUFFERED_BYTES,
+            "Closing physical WebSocket at outbound high-water mark"
+        );
+        return false;
+    }
+    *buffered_bytes = buffered_bytes.saturating_add(frame_bytes);
+    let sent = writer.send(message).await.is_ok();
+    *buffered_bytes = buffered_bytes.saturating_sub(frame_bytes);
+    sent
+}
+
 async fn write_message(
     writer: &mut (impl Sink<Message> + Unpin),
+    buffered_bytes: &mut usize,
     encoder: &FrameEncoder,
     message: LogicalMessage,
 ) -> bool {
@@ -1738,7 +1775,7 @@ async fn write_message(
             WireFrame::Text(text) => Message::text(text),
             WireFrame::Binary(bytes) => Message::binary(bytes),
         };
-        if writer.send(message).await.is_err() {
+        if !send_physical_frame(writer, buffered_bytes, message).await {
             return false;
         }
     }
@@ -1754,6 +1791,7 @@ async fn outbound_writer(
 ) {
     let mut encoder = FrameEncoder::new(FrameTransportConfig::plain());
     let mut abort = frames.abort_watch();
+    let mut buffered_bytes = 0usize;
     loop {
         let frame = tokio::select! {
             biased;
@@ -1770,6 +1808,7 @@ async fn outbound_writer(
             _ = abort.wait_for(|aborted| *aborted) => false,
             keep_going = write_outbound_frame(
                 &mut writer,
+                &mut buffered_bytes,
                 &mut encoder,
                 frame,
                 &restart,
@@ -1790,6 +1829,7 @@ async fn outbound_writer(
 
 async fn write_outbound_frame(
     writer: &mut (impl Sink<Message> + Unpin),
+    buffered_bytes: &mut usize,
     encoder: &mut FrameEncoder,
     frame: OutboundFrame,
     restart: &watch::Sender<Option<RestartRequest>>,
@@ -1799,7 +1839,7 @@ async fn write_outbound_frame(
     match frame {
         // One queue item makes the plain hello response and encoder switch atomic.
         OutboundFrame::ServerInfo(text, config) => {
-            if writer.send(Message::text(text)).await.is_err() {
+            if !send_physical_frame(writer, buffered_bytes, Message::text(text)).await {
                 return false;
             }
             *encoder = FrameEncoder::new(config);
@@ -1807,12 +1847,24 @@ async fn write_outbound_frame(
         OutboundFrame::Host { message, written } => {
             let sent = match message {
                 Message::Text(text) => {
-                    write_message(writer, encoder, LogicalMessage::Text(text.to_string())).await
+                    write_message(
+                        writer,
+                        buffered_bytes,
+                        encoder,
+                        LogicalMessage::Text(text.to_string()),
+                    )
+                    .await
                 }
                 Message::Binary(bytes) => {
-                    write_message(writer, encoder, LogicalMessage::Binary(bytes.to_vec())).await
+                    write_message(
+                        writer,
+                        buffered_bytes,
+                        encoder,
+                        LogicalMessage::Binary(bytes.to_vec()),
+                    )
+                    .await
                 }
-                control => writer.send(control).await.is_ok(),
+                control => send_physical_frame(writer, buffered_bytes, control).await,
             };
             if !sent {
                 return false;
@@ -1820,56 +1872,55 @@ async fn write_outbound_frame(
             let _ = written.send(());
         }
         OutboundFrame::Binary(bytes) => {
-            if !write_message(writer, encoder, LogicalMessage::Binary(bytes)).await {
+            if !write_message(
+                writer,
+                buffered_bytes,
+                encoder,
+                LogicalMessage::Binary(bytes),
+            )
+            .await
+            {
                 return false;
             }
         }
         OutboundFrame::BinaryWritten { bytes, written } => {
-            if !write_message(writer, encoder, LogicalMessage::Binary(bytes)).await {
+            if !write_message(
+                writer,
+                buffered_bytes,
+                encoder,
+                LogicalMessage::Binary(bytes),
+            )
+            .await
+            {
                 return false;
             }
             // Signalled by the writer loop after the frame's bytes are released.
             *completion = Some(written);
         }
         OutboundFrame::Text(text) => {
-            if !write_message(writer, encoder, LogicalMessage::Text(text)).await {
+            if !write_message(writer, buffered_bytes, encoder, LogicalMessage::Text(text)).await {
                 return false;
             }
         }
-        OutboundFrame::ShutdownAck(ack) => {
-            let message = WSOutboundMessage::Session {
-                message: SessionOutboundMessage::OtherStatus {
-                    payload: Box::new(ack.into()),
-                },
-            };
-            let text = encode_ws_outbound(&message).expect("shutdown acknowledgement serializes");
-            if !write_message(writer, encoder, LogicalMessage::Text(text)).await {
+        OutboundFrame::ShutdownAck(text) => {
+            if !write_message(writer, buffered_bytes, encoder, LogicalMessage::Text(text)).await {
                 return false;
             }
             shutdown_request.send_replace(true);
         }
-        OutboundFrame::RestartAck(ack) => {
-            let request = RestartRequest {
-                reason: ack.reason.clone(),
-            };
-            let message = WSOutboundMessage::Session {
-                message: SessionOutboundMessage::OtherStatus {
-                    payload: Box::new(ack.into()),
-                },
-            };
-            let text = encode_ws_outbound(&message).expect("restart acknowledgement serializes");
-            if !write_message(writer, encoder, LogicalMessage::Text(text)).await {
+        OutboundFrame::RestartAck { text, reason } => {
+            if !write_message(writer, buffered_bytes, encoder, LogicalMessage::Text(text)).await {
                 return false;
             }
             // An owner can tear down every connection immediately upon notification.
-            restart.send_replace(Some(request));
+            restart.send_replace(Some(RestartRequest { reason }));
         }
         OutboundFrame::Close { code, reason } => {
             let frame = CloseFrame {
                 code: CloseCode::from(code),
                 reason: reason.into(),
             };
-            let _ = writer.send(Message::Close(Some(frame))).await;
+            let _ = send_physical_frame(writer, buffered_bytes, Message::Close(Some(frame))).await;
             return false;
         }
     }
@@ -2748,6 +2799,19 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn physical_socket_high_water_allows_limit_and_rejects_next_byte() {
+        let limit = 64;
+        assert!(physical_socket_has_capacity(0, limit, limit));
+        assert!(physical_socket_has_capacity(limit, 0, limit));
+        assert!(physical_socket_has_capacity(limit - 1, 1, limit));
+        assert!(!physical_socket_has_capacity(limit, 1, limit));
+        assert!(!physical_socket_has_capacity(1, limit, limit));
+        assert!(!physical_socket_has_capacity(0, limit + 1, limit));
+        assert!(!physical_socket_has_capacity(usize::MAX, 1, limit));
+        assert_eq!(MAX_PHYSICAL_SOCKET_BUFFERED_BYTES, 64 * 1024 * 1024);
     }
 
     #[tokio::test]
