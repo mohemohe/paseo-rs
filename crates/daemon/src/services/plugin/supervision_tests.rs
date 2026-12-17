@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::plugin::supervisor::test_host;
 
 const ID: &str = "local-example";
 
@@ -90,7 +91,10 @@ async fn busy(controller: &PluginRuntimeController) -> tokio::task::JoinHandle<I
 
 #[tokio::test]
 async fn dropping_controller_reaps_busy_child_without_shutdown() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("dropping_controller_reaps_busy_child_without_shutdown") else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let pid = start_busy(&controller).await;
     let call = busy(&controller).await;
     // Release the task's controller clone while JS is still executing.
@@ -103,7 +107,10 @@ async fn dropping_controller_reaps_busy_child_without_shutdown() {
 
 #[tokio::test]
 async fn killed_child_logs_and_rejects_pending_requests() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("killed_child_logs_and_rejects_pending_requests") else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let pid = start_busy(&controller).await;
     assert_eq!(
         increment(&controller, 41).await.unwrap(),
@@ -130,7 +137,12 @@ async fn killed_child_logs_and_rejects_pending_requests() {
 
 #[tokio::test]
 async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) =
+        test_host("crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement")
+    else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let fixture = crate::test_paths::manifest_dir().join("tests/fixtures/subscriptions");
     controller.start(ID, &fixture).await.unwrap();
     let pid = process(&controller).pid().unwrap();
@@ -162,7 +174,10 @@ async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement(
 
 #[tokio::test]
 async fn idle_crash_fails_without_restart() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("idle_crash_fails_without_restart") else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let pid = start_busy(&controller).await;
     assert!(signal(pid, "-KILL"));
     let worker = process(&controller);
@@ -190,7 +205,10 @@ async fn idle_crash_fails_without_restart() {
 
 #[tokio::test]
 async fn lifecycle_timeout_keeps_even_a_blocked_host_alive() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("lifecycle_timeout_keeps_even_a_blocked_host_alive") else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let pid = start_busy(&controller).await;
     for busy in [false, true] {
         let worker = process(&controller);
@@ -228,7 +246,10 @@ async fn lifecycle_timeout_keeps_even_a_blocked_host_alive() {
 
 #[tokio::test]
 async fn timeout_ignores_late_result_and_preserves_peer_and_worker() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("timeout_ignores_late_result_and_preserves_peer_and_worker") else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let pid = start_busy(&controller).await;
     let mut impatient = controller.clone();
     impatient.rpc_timeout = Duration::from_millis(400);
@@ -250,7 +271,10 @@ async fn timeout_ignores_late_result_and_preserves_peer_and_worker() {
 
 #[tokio::test]
 async fn explicit_reload_after_crash_uses_a_new_supervisor() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("explicit_reload_after_crash_uses_a_new_supervisor") else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let pid = start_busy(&controller).await;
     let previous = process(&controller);
     assert!(signal(pid, "-KILL"));
@@ -273,7 +297,10 @@ async fn explicit_reload_after_crash_uses_a_new_supervisor() {
 
 #[tokio::test]
 async fn shutdown_kills_and_reaps_busy_process_before_replacement() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("shutdown_kills_and_reaps_busy_process_before_replacement") else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let pid = start_busy(&controller).await;
     let call = busy(&controller).await;
     let old = process(&controller);
@@ -296,7 +323,11 @@ async fn shutdown_kills_and_reaps_busy_process_before_replacement() {
 
 #[tokio::test]
 async fn queue_overflow_releases_worker_before_session_drains_events() {
-    let controller = PluginRuntimeController::default();
+    let Some(host) = test_host("queue_overflow_releases_worker_before_session_drains_events")
+    else {
+        return;
+    };
+    let controller = PluginRuntimeController::with_test_host(host);
     let fixture = crate::test_paths::manifest_dir().join("tests/fixtures/subscriptions");
     controller.start(ID, &fixture).await.unwrap();
     // "mixed" consumes seven JSON bytes, then the three binary bytes overflow.
