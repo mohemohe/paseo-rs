@@ -423,8 +423,14 @@ async fn output_schema_retries_twice() {
     .await;
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("OUTPUT_SCHEMA_FAILED"), "{stderr}");
-    assert!(stderr.contains("/answer: must be string"), "{stderr}");
-    assert!(stderr.contains("/rows/0: must be integer"), "{stderr}");
+    assert!(
+        stderr.contains(r#"/answer: 42 is not of type \"string\""#),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(r#"/rows/0: false is not of type \"integer\""#),
+        "{stderr}"
+    );
     let log = fs::read_to_string(h.join("records/stdin.jsonl")).unwrap();
     assert_eq!(log.matches("answer me").count(), 3);
     assert_eq!(
