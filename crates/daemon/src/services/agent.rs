@@ -549,10 +549,6 @@ struct LiveAgentState {
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
     pending_turn_ids: VecDeque<String>,
-    // Prompts in `pending_turn_ids` that an interrupting send replaced. They stay pending
-    // so a late cancellation still settles them instead of the replacement, but they no
-    // longer own the next run or absorb a steer.
-    interrupted_pending_turns: HashSet<String>,
     // Waiters for the run a direct prompt opens (upstream `waitForAgentRunStart`).
     run_start_waiters: run_start::RunStartWaiters,
     // Claude can name a steer as the primary ID of a merged result.
@@ -592,9 +588,6 @@ impl LiveAgentState {
             .position(|pending| pending == primary)
         {
             for pending in self.pending_turn_ids.iter().take(position + 1) {
-                if pending != primary && self.interrupted_pending_turns.contains(pending) {
-                    continue;
-                }
                 push_unique(&mut turns, pending);
             }
         }
@@ -624,7 +617,6 @@ impl Clone for LiveAgentState {
             active_turn: self.active_turn.clone(),
             first_turn_canceled: self.first_turn_canceled,
             pending_turn_ids: self.pending_turn_ids.clone(),
-            interrupted_pending_turns: self.interrupted_pending_turns.clone(),
             // Snapshots never carry live waiters.
             run_start_waiters: run_start::RunStartWaiters::default(),
             steer_origins: self.steer_origins.clone(),
@@ -4683,7 +4675,6 @@ async fn invalidate_missing_resumed_conversation(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
-            live.interrupted_pending_turns.clear();
             live.run_start_waiters
                 .fail(turn_id.as_deref(), waiter_error);
             live.steer_origins.clear();
@@ -6683,19 +6674,32 @@ async fn handle_session_command(
             if running {
                 hold_agent_queue(inner.clone(), agent_id).await;
             }
+            let withdrawn = withdraw_unstarted_prompts(&inner, agent_id, session).await;
+            if !withdrawn.is_empty() {
+                let mut state = inner.state.lock().await;
+                if let Some(live) = state.live.get_mut(agent_id) {
+                    drop_withdrawn_turns(live, &withdrawn);
+                    live.run_start_waiters.cancel_turns(&withdrawn);
+                }
+            }
             let result = interrupt_active_turn(session).await;
-            if let Ok(Some(receipt)) = &result {
-                // Stop interrupts with cancel_queued=false, so a receipt that lists turns
-                // only cancels the turns it explicitly cancelled; others started and settle
-                // by event (#639/#673). The interrupting send keeps treating a still_queued-
-                // only receipt as withdrawing prompts missing from still_queued.
-                if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-                    if interrupt_receipt_lists_turns(receipt) {
-                        let cancelled = receipt.cancelled.clone().unwrap_or_default();
-                        live.run_start_waiters.cancel_turns(&cancelled);
-                    } else {
-                        live.run_start_waiters.cancel_all();
-                    }
+            if matches!(result, Ok(None))
+                && !withdrawn.is_empty()
+                && matches!(session.process_state(), ClaudeProcessState::Ready { .. })
+            {
+                let idle = inner
+                    .state
+                    .lock()
+                    .await
+                    .live
+                    .get(agent_id)
+                    .is_none_or(|live| {
+                        live.active_turn.is_none()
+                            && live.pending_turn_ids.is_empty()
+                            && live.queued_successor_turns.is_empty()
+                    });
+                if idle {
+                    resume::publish_idle_session(inner.clone(), agent_id).await;
                 }
             }
             let _ = respond.send(result.map(|_| running));
@@ -6782,66 +6786,67 @@ async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<S
     let state = inner.state.lock().await;
     let live = state.live.get(agent_id)?;
     live.pending_turn_ids
-        .iter()
-        .find(|turn| !live.interrupted_pending_turns.contains(*turn))
+        .front()
         .cloned()
-        .or_else(|| {
-            live.active_turn
-                .as_ref()
-                .filter(|turn| !live.interrupted_pending_turns.contains(&turn.turn_id))
-                .map(|turn| turn.turn_id.clone())
-        })
+        .or_else(|| live.active_turn.as_ref().map(|turn| turn.turn_id.clone()))
+}
+
+/// Withdraws the prompts Claude has not started yet before an interrupt. Only a prompt the
+/// provider confirms with `cancel_async_message` (`true`) counts as withdrawn; `false` or an
+/// error leaves it to settle by its own start or terminal event (upstream
+/// `withdrawUnstartedMessages`). Withdrawing every pending prompt returns the session to
+/// Ready, so a following `interrupt_active_turn` sends no interrupt.
+async fn withdraw_unstarted_prompts(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+) -> Vec<String> {
+    let candidates = {
+        let state = inner.state.lock().await;
+        state
+            .live
+            .get(agent_id)
+            .map(|live| live.pending_turn_ids.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let mut withdrawn = Vec::new();
+    for turn_id in candidates {
+        match session.cancel_message(turn_id.clone()).await {
+            Ok(true) => withdrawn.push(turn_id),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "withdrawing unstarted prompt failed: agent_id={agent_id} turn_id={turn_id} error={error}"
+            ),
+        }
+    }
+    withdrawn
+}
+
+/// Removes prompts the provider confirmed withdrawn from the live run queues. A withdrawn
+/// prompt never starts and has no terminal event of its own, so it must not keep owning a
+/// pending run or keep the agent running as a queued successor.
+fn drop_withdrawn_turns(live: &mut LiveAgentState, withdrawn: &[String]) {
+    live.pending_turn_ids.retain(|id| !withdrawn.contains(id));
+    live.queued_successor_turns
+        .retain(|id| !withdrawn.contains(id));
 }
 
 /// Records the prompts an interrupting send replaces before submitting the replacement.
 /// Their start waits fail before starting: the provider will not run them, and the
 /// replacement must not have to wait for their start timeout.
-async fn note_interrupting_send(
-    inner: &AgentServiceInner,
-    agent_id: &str,
-    receipt: Option<&ClaudeInterruptReceipt>,
-) {
+async fn note_interrupting_send(inner: &AgentServiceInner, agent_id: &str, withdrawn: Vec<String>) {
+    if withdrawn.is_empty() {
+        return;
+    }
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-        let replaced = live
-            .pending_turn_ids
-            .iter()
-            .filter(|turn_id| interrupt_withdrew(turn_id, receipt))
-            .cloned()
-            .collect::<Vec<_>>();
-        live.interrupted_pending_turns
-            .extend(replaced.iter().cloned());
-        for turn_id in replaced {
+        drop_withdrawn_turns(live, &withdrawn);
+        for turn_id in withdrawn {
             live.run_start_waiters.rejected(
                 &turn_id,
                 format!("Agent {agent_id} run finished before starting"),
             );
         }
     }
-}
-
-/// Whether a Claude interrupt receipt lists turns (`still_queued` or `cancelled`). Older
-/// CLIs return neither field, so Stop keeps cancelling every pending start there.
-fn interrupt_receipt_lists_turns(receipt: &ClaudeInterruptReceipt) -> bool {
-    receipt.still_queued.is_some() || receipt.cancelled.is_some()
-}
-
-/// Whether an interrupt or interrupting send withdrew the pending prompt. A receipt that
-/// reports `cancelled` withdrew only the turns it explicitly lists: a prompt Claude kept
-/// queued or started before answering appears in neither list. Receipts from CLIs that omit
-/// `cancelled` keep treating a prompt missing from `still_queued` as withdrawn, and a
-/// receipt without either field keeps the conservative all-pending behavior. Stop and the
-/// interrupting send share this judgement.
-fn interrupt_withdrew(turn_id: &str, receipt: Option<&ClaudeInterruptReceipt>) -> bool {
-    let Some(receipt) = receipt else {
-        return true;
-    };
-    if let Some(cancelled) = &receipt.cancelled {
-        return cancelled.iter().any(|listed| listed == turn_id);
-    }
-    if let Some(still_queued) = &receipt.still_queued {
-        return !still_queued.iter().any(|listed| listed == turn_id);
-    }
-    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6915,18 +6920,14 @@ async fn dispatch_direct_prompt(
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Interrupt => {
-            let receipt = if in_turn {
-                let receipt = session
-                    .interrupt(false)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let withdrawn = withdraw_unstarted_prompts(&inner, agent_id, session).await;
+            note_interrupting_send(&inner, agent_id, withdrawn).await;
+            if in_turn {
+                let _ = interrupt_active_turn(session).await?;
                 relaunch_after_interrupt(inner.clone(), agent_id, session).await?;
-                Some(receipt)
             } else {
                 relaunch_session(&inner, agent_id, session, None).await?;
-                None
-            };
-            note_interrupting_send(&inner, agent_id, receipt.as_ref()).await;
+            }
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
@@ -7411,9 +7412,6 @@ async fn update_live_agent_state(
             let started_turns = live.run_start_turns(&id);
             live.pending_turn_ids
                 .retain(|pending| !started_turns.contains(pending));
-            let pending = &live.pending_turn_ids;
-            live.interrupted_pending_turns
-                .retain(|turn| pending.contains(turn));
             live.active_turn = Some(AgentActiveTurn {
                 turn_id: id,
                 started_at: RequiredNullable::value(timestamp.to_owned()),
@@ -8147,18 +8145,16 @@ async fn flush_agent_queue(
                 if let Some(done) = ack.take() {
                     let _ = done.send(QueueFlushOutcome::Owned);
                 }
-                match session.interrupt(false).await {
-                    Ok(receipt) => {
-                        let relaunch =
-                            relaunch_after_interrupt(inner.clone(), agent_id, session).await;
-                        // A still_queued-only receipt would reject queued rows whose start
-                        // event is still unprocessed and hand them back for double delivery;
-                        // leave those waits to settle by their own events.
-                        if relaunch.is_ok() && receipt.cancelled.is_some() {
-                            note_interrupting_send(&inner, agent_id, Some(&receipt)).await;
-                        }
-                        relaunch
-                    }
+                let withdrawn = withdraw_unstarted_prompts(&inner, agent_id, session).await;
+                note_interrupting_send(&inner, agent_id, withdrawn).await;
+                let interrupted =
+                    if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
+                        session.interrupt(false).await.map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                match interrupted {
+                    Ok(()) => relaunch_after_interrupt(inner.clone(), agent_id, session).await,
                     Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
                         // Cancellation is a stop checkpoint, not a failed dispatch.
                         if let Err(error) =
@@ -9298,43 +9294,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn interrupt_withdrew_requires_an_explicit_cancellation_when_the_receipt_lists_turns() {
-        let receipt = ClaudeInterruptReceipt {
-            still_queued: Some(vec!["still-queued".to_owned()]),
-            cancelled: Some(vec!["cancelled".to_owned()]),
-        };
-        assert!(
-            !interrupt_withdrew("started-before-receipt", Some(&receipt)),
-            "a turn in neither list started before the receipt and was not withdrawn"
-        );
-        assert!(interrupt_withdrew("cancelled", Some(&receipt)));
-        assert!(!interrupt_withdrew("still-queued", Some(&receipt)));
-
-        let still_queued_only = ClaudeInterruptReceipt {
-            still_queued: Some(vec!["still-queued".to_owned()]),
-            cancelled: None,
-        };
-        assert!(
-            interrupt_withdrew("withdrawn", Some(&still_queued_only)),
-            "a receipt without `cancelled` keeps treating a prompt missing from still_queued as withdrawn"
-        );
-        assert!(!interrupt_withdrew(
-            "still-queued",
-            Some(&still_queued_only)
-        ));
-
-        let legacy = ClaudeInterruptReceipt {
-            still_queued: None,
-            cancelled: None,
-        };
-        assert!(
-            interrupt_withdrew("pending", Some(&legacy)),
-            "a receipt without fields keeps the conservative all-pending behavior"
-        );
-        assert!(interrupt_withdrew("pending", None));
-    }
-
     fn test_fake_claude_binary() -> Option<PathBuf> {
         let name = format!("paseo-agent-fake-claude{}", std::env::consts::EXE_SUFFIX);
         let profile = std::env::current_exe().ok().and_then(|path| {
@@ -9533,7 +9492,15 @@ mod tests {
             live.pending_turn_ids.push_back("prompt-a".to_owned());
             live.run_start_waiters.register("prompt-a".to_owned())
         };
-        note_interrupting_send(&inner, agent_id, None).await;
+        note_interrupting_send(&inner, agent_id, vec!["prompt-a".to_owned()]).await;
+        {
+            let state = inner.state.lock().await;
+            let live = state.live.get(agent_id).expect("live agent");
+            assert!(
+                live.pending_turn_ids.is_empty(),
+                "the withdrawn prompt must leave the pending queue"
+            );
+        }
         let replacement = {
             let mut state = inner.state.lock().await;
             let live = state.live.entry(agent_id.to_owned()).or_default();
@@ -9562,14 +9529,14 @@ mod tests {
                 .insert("steer-b".to_owned(), "prompt-c".to_owned());
         }
 
-        // The replaced prompt's unnamed cancellation arrives after the steer was routed:
-        // it settles that prompt and must leave the replacement pending and its waiter open.
+        // A late cancellation naming the withdrawn prompt must leave the replacement pending
+        // and its waiter open.
         handle_session_event(
             inner.clone(),
             agent_id,
             AgentStreamEvent::TurnCanceled {
                 provider: "claude".to_owned(),
-                turn_id: None,
+                turn_id: Some("prompt-a".to_owned()),
                 reason: "Turn interrupted".to_owned(),
             },
             false,
@@ -9579,7 +9546,6 @@ mod tests {
             let state = inner.state.lock().await;
             let live = state.live.get(agent_id).expect("live agent");
             assert_eq!(live.pending_turn_ids, ["prompt-c"]);
-            assert!(live.interrupted_pending_turns.is_empty());
         }
 
         let mut event = AgentStreamEvent::TurnStarted {

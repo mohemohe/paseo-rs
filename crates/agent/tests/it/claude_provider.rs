@@ -1790,10 +1790,11 @@ async fn interrupt_cancels_pending_permission_and_late_response_is_rejected() {
 async fn cancel_async_message_returns_wire_cancelled_boolean() {
     let (_temp, mut session) = start_fake("stream").await;
     assert!(
-        session
+        !session
             .cancel_message("message-to-cancel")
             .await
-            .expect("cancel message")
+            .expect("cancel message"),
+        "an unknown message uuid is not queued in the CLI"
     );
     session.close().await.expect("close");
 

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -55,6 +56,42 @@ fn with_session_config<T>(apply: impl FnOnce(&mut SessionConfig) -> T) -> T {
 
 fn session_model() -> String {
     with_session_config(|config| config.model.clone())
+}
+
+thread_local! {
+    // User messages read from stdin that the fake has not started yet, in arrival order.
+    static UNSTARTED_USER_MESSAGES: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn queue_user_message(user_uuid: &str) {
+    UNSTARTED_USER_MESSAGES.with(|queue| {
+        queue.borrow_mut().push_back(user_uuid.to_string());
+    });
+}
+
+fn start_user_message(user_uuid: &str) {
+    UNSTARTED_USER_MESSAGES.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        if let Some(position) = queue.iter().position(|queued| queued == user_uuid) {
+            queue.remove(position);
+        }
+    });
+}
+
+fn user_message_is_queued(user_uuid: &str) -> bool {
+    UNSTARTED_USER_MESSAGES.with(|queue| queue.borrow().iter().any(|queued| queued == user_uuid))
+}
+
+fn withdraw_user_message(user_uuid: &str) -> bool {
+    UNSTARTED_USER_MESSAGES.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        if let Some(position) = queue.iter().position(|queued| queued == user_uuid) {
+            queue.remove(position);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn main() {
@@ -525,6 +562,7 @@ fn run() -> Result<(), String> {
                     continue;
                 }
                 let turn_sequence = user_turn_sequence;
+                queue_user_message(user_uuid);
                 current_user_uuid = Some(user_uuid.to_string());
                 if first_user_uuid.is_none() {
                     first_user_uuid = Some(user_uuid.to_string());
@@ -611,7 +649,9 @@ fn run() -> Result<(), String> {
                         if !interrupted_once {
                             emit_system_init(user_uuid, true)?;
                         } else if interrupted_twice {
-                            if let Some(queued) = queued_user_uuid.take() {
+                            if let Some(queued) = queued_user_uuid.take()
+                                && user_message_is_queued(&queued)
+                            {
                                 let queued_sequence = user_turn_sequences
                                     .get(&queued)
                                     .copied()
@@ -619,6 +659,15 @@ fn run() -> Result<(), String> {
                                 emit_stream_reply(&queued, true, queued_sequence)?;
                                 emit_result(&queued, true, false)?;
                             }
+                            emit_stream_reply(user_uuid, true, turn_sequence)?;
+                            emit_result(user_uuid, true, false)?;
+                        } else if queued_user_uuid
+                            .as_deref()
+                            .is_some_and(|uuid| !user_message_is_queued(uuid))
+                        {
+                            // The unstarted prompt was withdrawn before an interrupt could
+                            // run it; the new prompt starts on its own.
+                            queued_user_uuid = None;
                             emit_stream_reply(user_uuid, true, turn_sequence)?;
                             emit_result(user_uuid, true, false)?;
                         }
@@ -819,8 +868,10 @@ fn run() -> Result<(), String> {
                         // Hold the first turn before its start; the gated config request
                         // announces it started while the daemon actor is busy.
                     }
-                    "interrupt-replace-merge-steer" if !interrupted_once => {
-                        // Hold the first prompt before its start until an interrupt replaces it.
+                    "interrupt-replace-merge-steer"
+                        if first_user_uuid.as_deref() == Some(user_uuid) =>
+                    {
+                        // Hold the first prompt before its start until it is replaced.
                     }
                     "interrupt-replace-merge-steer"
                         if frame.get("priority").and_then(Value::as_str) == Some("next")
@@ -1045,8 +1096,11 @@ fn run() -> Result<(), String> {
                                 )?;
                             } else {
                                 emit_result(&active_user_uuid, true, false)?;
-                                let still_queued =
-                                    queued_user_uuid.iter().cloned().collect::<Vec<_>>();
+                                let still_queued = queued_user_uuid
+                                    .iter()
+                                    .filter(|uuid| user_message_is_queued(uuid))
+                                    .cloned()
+                                    .collect::<Vec<_>>();
                                 emit(
                                     json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"still_queued":still_queued,"cancelled":[]}}}),
                                     false,
@@ -1066,9 +1120,13 @@ fn run() -> Result<(), String> {
                         } else if script == "interrupt-rate-limit-queue-started" || preinit_script {
                             emit_rate_limit_result(&active_user_uuid)?;
                             let started_user_uuid = if preinit_script {
-                                queued_preinit_user_uuids.pop_front()
+                                queued_preinit_user_uuids
+                                    .pop_front()
+                                    .filter(|uuid| user_message_is_queued(uuid))
                             } else {
-                                queued_user_uuid.clone()
+                                queued_user_uuid
+                                    .clone()
+                                    .filter(|uuid| user_message_is_queued(uuid))
                             };
                             if preinit_script
                                 && let Some(started_user_uuid) = started_user_uuid.as_deref()
@@ -1208,7 +1266,16 @@ fn run() -> Result<(), String> {
                         "cancel-false" => json!({"cancelled":false}),
                         "cancel-missing" => json!({}),
                         "cancel-nonbool" => json!({"cancelled":"yes"}),
-                        _ => json!({"cancelled":true}),
+                        "cancel-queued-message" => json!({"cancelled":true}),
+                        // This script models a prompt Claude already took for its next turn.
+                        "interrupt-late-queue-started" => json!({"cancelled":false}),
+                        _ => {
+                            let message_uuid = frame
+                                .pointer("/request/message_uuid")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            json!({"cancelled": withdraw_user_message(message_uuid)})
+                        }
                     };
                     emit(
                         json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":cancel_response}}),
@@ -2110,6 +2177,14 @@ fn emit_many_one_write(frames: &[Value]) -> Result<(), String> {
     let mut encoded = Vec::new();
     let partial_messages = with_session_config(|config| config.partial_messages);
     for frame in frames {
+        if let Some(user_uuid) = frame.get("user_message_uuid").and_then(Value::as_str) {
+            start_user_message(user_uuid);
+        }
+        if let Some(user_uuids) = frame.get("user_message_uuids").and_then(Value::as_array) {
+            for user_uuid in user_uuids.iter().filter_map(Value::as_str) {
+                start_user_message(user_uuid);
+            }
+        }
         if !partial_messages && frame["type"] == "stream_event" {
             continue;
         }

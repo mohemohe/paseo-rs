@@ -112,6 +112,7 @@ impl RunStartWaiters {
     }
 
     /// A Stop cancels the run before the provider admits it, settling every pending start.
+    #[cfg(test)]
     pub(super) fn cancel_all(&mut self) {
         for waiter in self.waiters.drain(..) {
             let _ = waiter.sender.send(RunStartOutcome::Canceled);

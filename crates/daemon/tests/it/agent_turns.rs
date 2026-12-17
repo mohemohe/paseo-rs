@@ -3751,8 +3751,8 @@ async fn steer_after_interrupt_joins_replacement_not_canceled_prompt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn late_interrupt_keeps_still_queued_prompt_delivered() {
-    let Some(_) = require_fake_claude("late_interrupt_keeps_still_queued_prompt_delivered") else {
+async fn late_interrupt_withdraws_unstarted_prompt() {
+    let Some(_) = require_fake_claude("late_interrupt_withdraws_unstarted_prompt") else {
         return;
     };
     let (_home, workdir, handle) = start_fake_daemon().await;
@@ -3781,8 +3781,9 @@ async fn late_interrupt_keeps_still_queued_prompt_delivered() {
     assert_eq!(x_response["payload"]["accepted"], true, "{x_response}");
     wait_for_recorded_user_frames(&record, 1).await;
 
-    // A is submitted while X runs but stays unstarted; C interrupts and Claude reports A as
-    // still queued. A must keep its start wait and run later instead of being reported failed.
+    // A is submitted while X runs but stays unstarted. C's interrupting send withdraws A
+    // with cancel_async_message before interrupting, so A's start wait fails and it never
+    // starts; the replacement C must still run.
     send_prompt_with_message_id_and_behavior(
         &mut client,
         "send-a",
@@ -3793,6 +3794,10 @@ async fn late_interrupt_keeps_still_queued_prompt_delivered() {
     )
     .await;
     wait_for_recorded_user_frames(&record, 2).await;
+    let a_uuid = recorded_user_frames(&record)[1]["uuid"]
+        .as_str()
+        .expect("prompt a uuid")
+        .to_owned();
     send_prompt_with_message_id_and_behavior(
         &mut client,
         "send-c",
@@ -3805,6 +3810,7 @@ async fn late_interrupt_keeps_still_queued_prompt_delivered() {
     wait_for_recorded_user_frames(&record, 3).await;
 
     let mut responses = std::collections::HashMap::new();
+    let mut started_turns = std::collections::HashSet::new();
     while !(responses.contains_key("send-a") && responses.contains_key("send-c")) {
         let message = bounded(receive_session_message(&mut client)).await;
         if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
@@ -3814,20 +3820,30 @@ async fn late_interrupt_keeps_still_queued_prompt_delivered() {
         {
             responses.insert(request_id.to_owned(), message.clone());
         }
+        if is_stream_event(&message, "turn_started")
+            && let Some(turn_id) = message
+                .pointer("/payload/event/turnId")
+                .and_then(Value::as_str)
+        {
+            started_turns.insert(turn_id.to_owned());
+        }
     }
     let a_response = &responses["send-a"];
     assert_eq!(
         a_response
             .pointer("/payload/accepted")
             .and_then(Value::as_bool),
-        Some(true),
-        "the still queued prompt started later and must succeed: {a_response}"
+        Some(false),
+        "the withdrawn prompt must be reported as replaced: {a_response}"
+    );
+    assert_eq!(
+        a_response.pointer("/payload/error").and_then(Value::as_str),
+        Some(format!("Agent {id} run finished before starting").as_str()),
+        "{a_response}"
     );
     assert!(
-        a_response
-            .pointer("/payload/error")
-            .is_some_and(Value::is_null),
-        "{a_response}"
+        !started_turns.contains(&a_uuid),
+        "the withdrawn prompt must never start: {started_turns:?}"
     );
     let c_response = &responses["send-c"];
     assert_eq!(
@@ -3845,6 +3861,23 @@ async fn late_interrupt_keeps_still_queued_prompt_delivered() {
     );
     assert_eq!(recorded_user_prompts(&record, "prompt a"), 1);
     assert_eq!(recorded_user_prompts(&record, "prompt c"), 1);
+    let cancelled = recorded_frames(&record)
+        .into_iter()
+        .filter(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str)
+                    == Some("cancel_async_message")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        cancelled.iter().any(|frame| {
+            frame
+                .pointer("/request/message_uuid")
+                .and_then(Value::as_str)
+                == Some(a_uuid.as_str())
+        }),
+        "the unstarted prompt must be withdrawn with cancel_async_message: {cancelled:?}"
+    );
     wait_for_agent_status(&mut client, &id, "idle").await;
     shutdown_cleanly(handle).await;
 }
@@ -3930,5 +3963,373 @@ async fn late_interrupt_keeps_started_prompt_send_successful() {
         "{b_response}"
     );
     assert_eq!(recorded_user_prompts(&record, "prompt b"), 1);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_withdraws_queued_prompt_before_starting_it() {
+    let Some(_) = require_fake_claude("stop_withdraws_queued_prompt_before_starting_it") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record = workdir.path().join("fake-claude-record");
+    let mut create = create_agent_message(
+        "create-stop-withdraw",
+        &cwd,
+        "interrupt-late-queued-starts",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "create-stop-withdraw", create).await;
+
+    send_prompt(&mut client, "send-first", &id, "first prompt").await;
+    let first_response = receive_send_response(&mut client, "send-first").await;
+    assert_eq!(
+        first_response["payload"]["accepted"], true,
+        "{first_response}"
+    );
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut client, &id, "running").await;
+
+    // The interrupting send interrupts the first turn (the fake keeps it active) and the
+    // second prompt stays queued in Claude without starting.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-second",
+        &id,
+        "second prompt",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 2).await;
+    let second_uuid = recorded_user_frames(&record)[1]["uuid"]
+        .as_str()
+        .expect("second prompt uuid")
+        .to_owned();
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"cancel_agent_request","requestId":"stop-queued","agentId":id.as_str()
+        }),
+    )
+    .await;
+    let mut second_response = None;
+    let cancel = bounded(async {
+        loop {
+            let message = receive_session_message(&mut client).await;
+            if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("stop-queued")
+            {
+                return message;
+            }
+            if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("send-second")
+            {
+                second_response = Some(message);
+            }
+        }
+    })
+    .await;
+    assert!(
+        cancel.pointer("/payload/error").is_some_and(Value::is_null),
+        "{cancel}"
+    );
+    let second_response = match second_response {
+        Some(response) => response,
+        None => receive_send_response(&mut client, "send-second").await,
+    };
+    assert_eq!(
+        second_response
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(false),
+        "the queued prompt withdrawn by Stop must fail its start wait: {second_response}"
+    );
+    assert_eq!(
+        second_response
+            .pointer("/payload/error")
+            .and_then(Value::as_str),
+        Some(format!("Agent {id} run was canceled before starting").as_str()),
+        "{second_response}"
+    );
+    let cancelled = recorded_frames(&record)
+        .into_iter()
+        .filter(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str)
+                    == Some("cancel_async_message")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        cancelled.iter().any(|frame| {
+            frame
+                .pointer("/request/message_uuid")
+                .and_then(Value::as_str)
+                == Some(second_uuid.as_str())
+        }),
+        "Stop must withdraw the queued prompt with cancel_async_message: {cancelled:?}"
+    );
+
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    send_prompt(&mut client, "send-third", &id, "third prompt").await;
+    let mut third_response = None;
+    let mut started_turns = Vec::new();
+    let mut completed_turns = Vec::new();
+    bounded(async {
+        for attempt in 0..200 {
+            let request_id = format!("fetch-third-{attempt}");
+            send_session_message(
+                &mut client,
+                json!({
+                    "type":"fetch_agent_request",
+                    "requestId":request_id.as_str(),
+                    "agentId":id.as_str()
+                }),
+            )
+            .await;
+            loop {
+                let message = receive_session_message(&mut client).await;
+                if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
+                    && message
+                        .pointer("/payload/requestId")
+                        .and_then(Value::as_str)
+                        == Some(request_id.as_str())
+                {
+                    let status = message
+                        .pointer("/payload/agent/status")
+                        .and_then(Value::as_str);
+                    if status == Some("idle") && third_response.is_some() {
+                        return;
+                    }
+                    break;
+                }
+                if message.get("type").and_then(Value::as_str)
+                    == Some("send_agent_message_response")
+                    && message
+                        .pointer("/payload/requestId")
+                        .and_then(Value::as_str)
+                        == Some("send-third")
+                {
+                    third_response = Some(message.clone());
+                }
+                if is_stream_event(&message, "turn_started")
+                    && let Some(turn_id) = message
+                        .pointer("/payload/event/turnId")
+                        .and_then(Value::as_str)
+                {
+                    started_turns.push(turn_id.to_owned());
+                }
+                if is_stream_event(&message, "turn_completed")
+                    && let Some(turn_id) = message
+                        .pointer("/payload/event/turnId")
+                        .and_then(Value::as_str)
+                {
+                    completed_turns.push(turn_id.to_owned());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("third prompt did not finish: {third_response:?}");
+    })
+    .await;
+    let third_response = third_response.expect("third prompt response");
+    assert_eq!(
+        third_response["payload"]["accepted"], true,
+        "{third_response}"
+    );
+    assert!(
+        !started_turns.contains(&second_uuid),
+        "the withdrawn prompt must never start: {started_turns:?}"
+    );
+    assert!(
+        !completed_turns.contains(&second_uuid),
+        "the withdrawn prompt must never complete: {completed_turns:?}"
+    );
+    assert_eq!(
+        completed_turns.len(),
+        1,
+        "only the third prompt may complete: {completed_turns:?}"
+    );
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupting_send_withdraws_queued_successor_and_returns_to_idle() {
+    let Some(_) =
+        require_fake_claude("interrupting_send_withdraws_queued_successor_and_returns_to_idle")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record = workdir.path().join("fake-claude-record");
+    let mut create = create_agent_message(
+        "create-interrupt-withdraw-queued",
+        &cwd,
+        "interrupt-late-queued-starts",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id =
+        create_agent_with_message(&mut client, "create-interrupt-withdraw-queued", create).await;
+    let mut watch = QueueWatch::connect(&handle, &workdir, &id).await;
+
+    send_prompt(&mut client, "send-first", &id, "first prompt").await;
+    let first_response = receive_send_response(&mut client, "send-first").await;
+    assert_eq!(
+        first_response["payload"]["accepted"], true,
+        "{first_response}"
+    );
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut client, &id, "running").await;
+
+    // Queue the second prompt durably and dispatch it with an interrupt while the first turn
+    // runs. The fake keeps the first turn active across this interrupt and leaves the second
+    // queued unstarted.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "queue-second",
+        &id,
+        "second prompt",
+        Some("second-row"),
+        Some("queue"),
+    )
+    .await;
+    let queued = receive_send_response(&mut client, "queue-second").await;
+    assert_eq!(queued["payload"]["accepted"], true, "{queued}");
+    assert_eq!(queued["payload"]["deliveryStatus"], "queued", "{queued}");
+    let promoted = watch
+        .client
+        .agent_queue_promote(&id, "second-row", ActiveTurnBehavior::Interrupt)
+        .await
+        .unwrap();
+    assert!(
+        promoted.promoted && promoted.error.is_null(),
+        "{promoted:?}"
+    );
+    wait_for_recorded_user_frames(&record, 2).await;
+    let second_uuid = recorded_user_frames(&record)[1]["uuid"]
+        .as_str()
+        .expect("second prompt uuid")
+        .to_owned();
+
+    // Collect events from the moment the interrupting replacement is sent.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-third",
+        &id,
+        "third prompt",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    let mut third_response = None;
+    let mut started_turns = Vec::new();
+    let mut completed_turns = Vec::new();
+    bounded(async {
+        for attempt in 0..200 {
+            let request_id = format!("fetch-idle-{attempt}");
+            send_session_message(
+                &mut client,
+                json!({
+                    "type":"fetch_agent_request",
+                    "requestId":request_id.as_str(),
+                    "agentId":id.as_str()
+                }),
+            )
+            .await;
+            loop {
+                let message = receive_session_message(&mut client).await;
+                if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
+                    && message
+                        .pointer("/payload/requestId")
+                        .and_then(Value::as_str)
+                        == Some(request_id.as_str())
+                {
+                    let status = message
+                        .pointer("/payload/agent/status")
+                        .and_then(Value::as_str);
+                    if status == Some("idle") && third_response.is_some() {
+                        return;
+                    }
+                    break;
+                }
+                if message.get("type").and_then(Value::as_str)
+                    == Some("send_agent_message_response")
+                    && message
+                        .pointer("/payload/requestId")
+                        .and_then(Value::as_str)
+                        == Some("send-third")
+                {
+                    third_response = Some(message.clone());
+                }
+                if is_stream_event(&message, "turn_started")
+                    && let Some(turn_id) = message
+                        .pointer("/payload/event/turnId")
+                        .and_then(Value::as_str)
+                {
+                    started_turns.push(turn_id.to_owned());
+                }
+                if is_stream_event(&message, "turn_completed")
+                    && let Some(turn_id) = message
+                        .pointer("/payload/event/turnId")
+                        .and_then(Value::as_str)
+                {
+                    completed_turns.push(turn_id.to_owned());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "agent did not return to idle after the replacement: response={third_response:?} started={started_turns:?} completed={completed_turns:?}"
+        );
+    })
+    .await;
+    let third_response = third_response.expect("third prompt response");
+    assert_eq!(
+        third_response["payload"]["accepted"], true,
+        "{third_response}"
+    );
+    assert!(
+        !started_turns.contains(&second_uuid),
+        "the withdrawn queued prompt must never start: {started_turns:?}"
+    );
+    assert!(
+        !completed_turns.contains(&second_uuid),
+        "the withdrawn queued prompt must never complete: {completed_turns:?}"
+    );
+    assert_eq!(
+        completed_turns.len(),
+        1,
+        "only the third prompt may complete: {completed_turns:?}"
+    );
+    let cancelled = recorded_frames(&record)
+        .into_iter()
+        .filter(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str)
+                    == Some("cancel_async_message")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        cancelled.iter().any(|frame| {
+            frame
+                .pointer("/request/message_uuid")
+                .and_then(Value::as_str)
+                == Some(second_uuid.as_str())
+        }),
+        "the interrupting send must withdraw the queued prompt: {cancelled:?}"
+    );
     shutdown_cleanly(handle).await;
 }

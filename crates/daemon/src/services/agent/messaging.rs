@@ -49,8 +49,6 @@ impl LiveAgentState {
             .unwrap_or(primary);
         self.reply_turns.retain(|id| !ids.contains(id));
         self.pending_turn_ids.retain(|id| !ids.contains(id));
-        self.interrupted_pending_turns
-            .retain(|id| !ids.contains(id));
         self.queued_successor_turns.retain(|id| !ids.contains(id));
         self.steer_origins.retain(|id, _| !ids.contains(id));
         Settlement { ids, reply }
