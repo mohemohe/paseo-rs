@@ -1877,3 +1877,131 @@ async fn remove_with_corrupt_managed_sources_leaves_config_for_retry() {
 
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_update_preview_runs_plugins_concurrently_and_keeps_order() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let local_root = tempfile::tempdir().expect("temp local plugin root");
+    let local_path = local_root.path().join("local-plugin");
+    fs::create_dir_all(&local_path).expect("create local plugin directory");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock git remote listener");
+    let address = listener.local_addr().expect("mock git remote address");
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::channel(4);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            if accepted_tx.send(stream).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut plugins = serde_json::Map::new();
+    plugins.insert(
+        "a-local".to_owned(),
+        json!({
+            "source": "directory",
+            "path": local_path,
+            "enabled": true,
+        }),
+    );
+    let mut records = serde_json::Map::new();
+    for (id, name) in [
+        ("b-slow", "slow-b"),
+        ("c-slow", "slow-c"),
+        ("d-slow", "slow-d"),
+    ] {
+        let checkout = home
+            .path()
+            .join("plugins")
+            .join(id)
+            .join("11111111-1111-1111-1111-111111111111")
+            .join("checkout");
+        fs::create_dir_all(&checkout).expect("create installed checkout");
+        run_git_in(&checkout, &["init", "-q", "-b", "main"]);
+        run_git_in(
+            &checkout,
+            &["commit", "-q", "--allow-empty", "-m", "installed"],
+        );
+        plugins.insert(
+            id.to_owned(),
+            json!({
+                "source": "directory",
+                "path": checkout,
+                "enabled": true,
+            }),
+        );
+        records.insert(
+            id.to_owned(),
+            json!({"kind": "git", "remote": format!("git://{address}/{name}")}),
+        );
+    }
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginsEnabled": false,
+            "plugins": Value::Object(plugins),
+        }),
+    );
+    fs::write(
+        home.path().join("plugins/sources.json"),
+        serde_json::to_string_pretty(&Value::Object(records)).expect("serialize records"),
+    )
+    .expect("write managed source records");
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+
+    send_session_message(
+        &mut client,
+        plugin_request("plugin.source.update.preview.request", "preview-parallel"),
+    )
+    .await;
+    let mut connections = Vec::new();
+    for index in 0..3 {
+        let connection = timeout(Duration::from_secs(10), accepted_rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "slow remote {index} preview did not start while the other previews were pending"
+                )
+            })
+            .expect("mock git remote channel should stay open");
+        connections.push(connection);
+    }
+    assert!(
+        accepted_rx.try_recv().is_err(),
+        "unexpected extra git remote connection"
+    );
+    drop(connections);
+    accept_task.abort();
+
+    let payload = match receive_session_message_within(&mut client, Duration::from_secs(10)).await {
+        SessionOutboundMessage::PluginUpdatePreviewResponse { payload } => payload,
+        other => panic!("expected update preview response, received {other:?}"),
+    };
+    assert_eq!(payload.request_id, "preview-parallel");
+    let ids: Vec<&str> = payload
+        .plugins
+        .iter()
+        .map(|preview| preview.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["a-local", "b-slow", "c-slow", "d-slow"]);
+    assert_eq!(
+        payload.plugins[0].outcome,
+        PluginUpdatePreviewOutcome::Local
+    );
+    for preview in &payload.plugins[1..] {
+        assert_eq!(
+            preview.outcome,
+            PluginUpdatePreviewOutcome::Error,
+            "closed slow remote should surface a preview error: {preview:?}"
+        );
+        assert!(preview.error.is_some());
+    }
+
+    shutdown_cleanly(handle).await;
+}

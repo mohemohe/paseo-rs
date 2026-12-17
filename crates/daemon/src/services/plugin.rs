@@ -1007,7 +1007,7 @@ impl PluginService {
                 .map(|plugins| plugins.keys().cloned().collect())
                 .unwrap_or_default(),
         };
-        let mut previews = Vec::with_capacity(ids.len());
+        let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
             let wire_id = match &payload.plugin_id {
                 Some(id) => id.clone(),
@@ -1015,28 +1015,37 @@ impl PluginService {
                     OperationError::upstream(format!("invalid plugin id {id:?}: {error}"))
                 })?,
             };
-            let result = async {
-                let source = require_source(&config, &id).map_err(|error| error.message)?;
-                sources.preview(&id, &source.path, target.as_ref()).await
-            }
-            .await;
-            let preview = match result {
-                Ok(preview) => protocol_update_preview(preview),
-                Err(message) => Err(message),
-            };
-            previews.push(match preview {
-                Ok(preview) => preview,
-                Err(error) => PluginUpdatePreview {
-                    id: wire_id,
-                    outcome: paseo_protocol::PluginUpdatePreviewOutcome::Error,
-                    links: Value::Array(Vec::new()),
-                    current: None,
-                    target: None,
-                    proposal: None,
-                    error: Some(error),
-                },
-            });
+            entries.push((id, wire_id));
         }
+        let config = &config;
+        let sources = &sources;
+        let previews = futures_util::future::join_all(entries.into_iter().map(|(id, wire_id)| {
+            let target = target.as_ref();
+            async move {
+                let result = async {
+                    let source = require_source(config, &id).map_err(|error| error.message)?;
+                    sources.preview(&id, &source.path, target).await
+                }
+                .await;
+                let preview = match result {
+                    Ok(preview) => protocol_update_preview(preview),
+                    Err(message) => Err(message),
+                };
+                match preview {
+                    Ok(preview) => preview,
+                    Err(error) => PluginUpdatePreview {
+                        id: wire_id,
+                        outcome: paseo_protocol::PluginUpdatePreviewOutcome::Error,
+                        links: Value::Array(Vec::new()),
+                        current: None,
+                        target: None,
+                        proposal: None,
+                        error: Some(error),
+                    },
+                }
+            }
+        }))
+        .await;
         Ok(previews)
     }
 
