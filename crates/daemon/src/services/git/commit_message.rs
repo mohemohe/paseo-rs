@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::{diff, snapshot::GitCli};
 use crate::integrations::{
     ClaudeCliCommitMessageGenerator, CommitMessageError as Error, CommitMessageGenerator,
-    CommitMessageRequest,
+    CommitMessageRequest, GenerationSelection,
 };
 use crate::services::process::run_bounded;
 use crate::services::structured_generation::resolve_generation_candidates;
@@ -50,7 +50,11 @@ impl CommitMessageGenerator for ClaudeCliCommitMessageGenerator {
             .cloned()
             .unwrap_or_default();
         let models = crate::services::agent::catalog::standalone_generation_models(&provider);
-        let candidates = resolve_generation_candidates(&agents, &models, None);
+        let selection = request
+            .selection
+            .as_ref()
+            .and_then(GenerationSelection::candidate);
+        let candidates = resolve_generation_candidates(&agents, &models, selection.as_ref());
         if candidates.is_empty() {
             return Err(Error(
                 "No structured generation candidates available".into(),
@@ -196,6 +200,7 @@ pub(super) fn resolve_pr_text(
     base_ref: Option<&str>,
     generator: &dyn CommitMessageGenerator,
     home: &Path,
+    selection: Option<&GenerationSelection>,
 ) -> (String, String) {
     let title = title.map(str::trim).filter(|s| !s.is_empty());
     let body = body.map(str::trim).filter(|s| !s.is_empty());
@@ -210,6 +215,7 @@ pub(super) fn resolve_pr_text(
                         CommitMessageRequest {
                             cwd: git.cwd().to_owned(),
                             prompt,
+                            selection: selection.cloned(),
                         },
                         home,
                     )
@@ -391,6 +397,7 @@ pub(super) fn resolve_commit_message(
     paths: Option<&[String]>,
     generator: &dyn CommitMessageGenerator,
     home: &Path,
+    selection: Option<GenerationSelection>,
 ) -> String {
     if let Some(text) = message.map(str::trim).filter(|s| !s.is_empty()) {
         return text.to_owned();
@@ -401,6 +408,7 @@ pub(super) fn resolve_commit_message(
                 CommitMessageRequest {
                     cwd: git.cwd().to_owned(),
                     prompt,
+                    selection: selection.clone(),
                 },
                 home,
             )
@@ -602,7 +610,8 @@ mod tests {
                 Some(" "),
                 None,
                 &Generate,
-                dir.path()
+                dir.path(),
+                None
             ),
             ("Title".into(), "Generated description".into())
         );
@@ -614,6 +623,7 @@ mod tests {
                 None,
                 &crate::integrations::OfflineCommitMessageGenerator,
                 dir.path(),
+                None,
             ),
             ("Update changes".into(), "Body".into())
         );
@@ -849,6 +859,7 @@ fi
                 CommitMessageRequest {
                     cwd: dir.path().to_owned(),
                     prompt: format!("{PR_CONTRACT}\n\nReturn JSON only"),
+                    selection: None,
                 },
                 dir.path(),
             )
@@ -858,6 +869,73 @@ fi
             Some(("Second title".into(), "Second body".into()))
         );
         assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
+    }
+
+    #[test]
+    fn automatic_generation_falls_back_to_the_focused_selection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("models.log");
+        let script = dir.path().join("fake-claude.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  exit 1
+fi
+model=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--model" ]; then model="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' "$model" >> "$FAKE_MODELS"
+if [ "$model" = "claude-haiku-5-5" ]; then
+  exit 1
+fi
+printf '%s' '{"result":"{\"message\":\"Use focused model\"}"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude_config = dir.path().join("claude-config");
+        std::fs::create_dir(&claude_config).unwrap();
+        let config = serde_json::json!({
+            "agents": {
+                "providers": {
+                    "claude": {
+                        "command": [script.to_string_lossy()],
+                        "env": {
+                            "FAKE_MODELS": log.to_string_lossy(),
+                            "CLAUDE_CONFIG_DIR": claude_config.to_string_lossy()
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+
+        let result = ClaudeCliCommitMessageGenerator
+            .generate_in_daemon(
+                CommitMessageRequest {
+                    cwd: dir.path().to_owned(),
+                    prompt: "Write a concise git commit message".into(),
+                    selection: Some(GenerationSelection {
+                        provider: "claude".into(),
+                        model: Some("claude-opus-5-5".into()),
+                        thinking_option_id: Some("high".into()),
+                    }),
+                },
+                dir.path(),
+            )
+            .unwrap();
+        assert_eq!(result, "Use focused model");
+        let models = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            models.lines().collect::<Vec<_>>(),
+            ["claude-haiku-5-5", "claude-opus-5-5"]
+        );
     }
 
     #[test]

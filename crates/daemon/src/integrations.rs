@@ -33,9 +33,14 @@ const CLAUDE_OAUTH_BETA: &str = "oauth-2025-04-20";
 const CLAUDE_OAUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_GIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+pub use crate::services::structured_generation::GenerationSelection;
+
 pub struct CommitMessageRequest {
     pub cwd: PathBuf,
     pub prompt: String,
+    /// Automatic-generation fallback from the connection's focused agent when
+    /// its cwd matches the request's cwd (upstream `currentSelection`).
+    pub selection: Option<GenerationSelection>,
 }
 
 #[derive(Debug)]

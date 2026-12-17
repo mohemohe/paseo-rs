@@ -694,7 +694,7 @@ impl AgentService {
         service
             .inner
             .workspace_updates
-            .set_naming_launch(Box::new(move |cwd, env| {
+            .set_naming_launch(Box::new(move |cwd, env, selection| {
                 let weak = weak.clone();
                 Box::pin(async move {
                     let inner = weak.upgrade().ok_or("Agent service closed")?;
@@ -731,8 +731,13 @@ impl AgentService {
                     .await
                     .map_err(|error| error.to_string())??;
                     let models = catalog::generation_models(&inner, &provider).await;
+                    let selection = selection
+                        .as_ref()
+                        .and_then(super::structured_generation::GenerationSelection::candidate);
                     let candidates = super::structured_generation::resolve_generation_candidates(
-                        &config, &models, None,
+                        &config,
+                        &models,
+                        selection.as_ref(),
                     );
                     Ok((spec, host, candidates))
                 })
@@ -757,6 +762,28 @@ impl AgentService {
     /// `agentManager.getAgent(id) !== null`).
     pub(crate) async fn has_live_agent(&self, agent_id: &str) -> bool {
         self.inner.sessions.lock().await.contains_key(agent_id)
+    }
+
+    /// Upstream `getFocusedAgentSelectionForCwd`: the agent's provider, model
+    /// and thinking option, only when the agent exists and its cwd equals
+    /// `cwd`. Runtime values take precedence over the configured ones.
+    pub(crate) async fn generation_selection_for_agent(
+        &self,
+        agent_id: &str,
+        cwd: &str,
+    ) -> Option<super::structured_generation::GenerationSelection> {
+        let record = lookup_agent_record(&self.inner, agent_id).await.ok()??;
+        focused_agent_selection(Some(&record), cwd)
+    }
+
+    /// Selection for this connection's latest client heartbeat.
+    pub(crate) async fn focused_generation_selection(
+        &self,
+        ctx: &SessionContext,
+        cwd: &str,
+    ) -> Option<super::structured_generation::GenerationSelection> {
+        let agent_id = ctx.heartbeat()?.focused_agent_id.into_option()?;
+        self.generation_selection_for_agent(&agent_id, cwd).await
     }
 
     pub(crate) async fn list_commands(
@@ -1452,7 +1479,7 @@ impl AgentService {
         } else {
             self.inner
                 .workspace_updates
-                .schedule_naming(&provisioned.workspace.workspace_id, seed, true)
+                .schedule_naming(&provisioned.workspace.workspace_id, seed, true, None)
                 .await;
             self.inner
                 .workspace_updates
@@ -5380,6 +5407,29 @@ fn check_visible_agent(
     Ok(())
 }
 
+/// Upstream `getFocusedAgentSelectionForCwd` (session.ts): only an agent that
+/// exists and runs in `cwd` (exact string match) yields a selection.
+fn focused_agent_selection(
+    record: Option<&StoredAgentRecord>,
+    cwd: &str,
+) -> Option<super::structured_generation::GenerationSelection> {
+    let record = record?;
+    if record.cwd != cwd {
+        return None;
+    }
+    let runtime = record.runtime_info.as_ref();
+    let config = record.config.as_option();
+    Some(super::structured_generation::GenerationSelection {
+        provider: record.provider.clone(),
+        model: runtime
+            .and_then(|runtime| runtime.model.as_option().cloned())
+            .or_else(|| config.and_then(|config| config.model.as_option().cloned())),
+        thinking_option_id: runtime
+            .and_then(|runtime| runtime.thinking_option_id.as_option().cloned())
+            .or_else(|| config.and_then(|config| config.thinking_option_id.as_option().cloned())),
+    })
+}
+
 async fn lookup_agent_record(
     inner: &AgentServiceInner,
     agent_id: &str,
@@ -8245,6 +8295,40 @@ mod tests {
             );
         }
         record
+    }
+
+    #[test]
+    fn focused_agent_selection_requires_matching_cwd_and_prefers_runtime() {
+        let mut record = StoredAgentRecord::minimal(
+            "agent-selection-test".to_owned(),
+            "claude",
+            "/tmp/repo".to_owned(),
+            "2026-01-01T00:00:00.000Z".to_owned(),
+        );
+        record.config = StoredOptionalNullable::Value(SerializableAgentConfig {
+            model: StoredOptionalNullable::Value("claude-sonnet-5-5".into()),
+            thinking_option_id: StoredOptionalNullable::Value("low".into()),
+            ..Default::default()
+        });
+        record.runtime_info = Some(paseo_core::agent_storage::AgentRuntimeInfo {
+            provider: "claude".into(),
+            session_id: StoredRequiredNullable::value("session-1".into()),
+            model: StoredOptionalNullable::Value("claude-opus-5-5".into()),
+            thinking_option_id: StoredOptionalNullable::Missing,
+            mode_id: StoredOptionalNullable::Missing,
+            extra: None,
+        });
+
+        assert_eq!(
+            focused_agent_selection(Some(&record), "/tmp/repo"),
+            Some(super::super::structured_generation::GenerationSelection {
+                provider: "claude".into(),
+                model: Some("claude-opus-5-5".into()),
+                thinking_option_id: Some("low".into()),
+            })
+        );
+        assert!(focused_agent_selection(Some(&record), "/tmp/other").is_none());
+        assert!(focused_agent_selection(None, "/tmp/repo").is_none());
     }
 
     #[tokio::test]

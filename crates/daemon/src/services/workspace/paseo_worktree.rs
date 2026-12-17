@@ -222,8 +222,21 @@ impl WorkspaceService {
         if let Some(descriptor) = workspace {
             broadcast_created(&self.inner, ctx, &descriptor).await;
             drop(publication);
+            let selection = match &self.agents {
+                Some(agents) => {
+                    agents
+                        .focused_generation_selection(ctx, &descriptor.workspace_directory)
+                        .await
+                }
+                None => None,
+            };
             self.update_publisher()
-                .schedule_naming(&descriptor.id, super::naming::Seed::context(&context), true)
+                .schedule_naming(
+                    &descriptor.id,
+                    super::naming::Seed::context(&context),
+                    true,
+                    selection,
+                )
                 .await;
             self.update_publisher()
                 .schedule_worktree_setup(&descriptor.id)
