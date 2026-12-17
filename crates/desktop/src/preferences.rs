@@ -6,6 +6,24 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+const CHANGES_KEY: &str = "@paseo:changes-preferences";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DiffLayout {
+    #[default]
+    Unified,
+    Split,
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct ChangesPreferences {
+    #[serde(default)]
+    layout: DiffLayout,
+    #[serde(flatten)]
+    other: Map<String, Value>,
+}
+
 const SHORTCUTS_KEY: &str = "@paseo:keyboard-shortcut-overrides";
 const DRAFTS_KEY: &str = "paseo-drafts";
 pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences";
@@ -40,6 +58,25 @@ pub struct PreferenceStore {
 }
 
 impl PreferenceStore {
+    fn changes_preferences(&self) -> ChangesPreferences {
+        self.get(CHANGES_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn diff_layout(&self) -> DiffLayout {
+        self.changes_preferences().layout
+    }
+
+    pub(crate) fn toggle_diff_layout(&mut self) {
+        let mut changes = self.changes_preferences();
+        changes.layout = match changes.layout {
+            DiffLayout::Unified => DiffLayout::Split,
+            DiffLayout::Split => DiffLayout::Unified,
+        };
+        self.set(CHANGES_KEY, json!(changes));
+    }
+
     pub fn default_path(home: &Path) -> PathBuf {
         home.join("desktop/storage.json")
     }
@@ -949,6 +986,28 @@ mod tests {
     use crate::state::{
         State, ThemePreference, apply_preference_store, set_theme_preference, update_settings,
     };
+
+    #[test]
+    fn diff_layout_defaults_to_unified_and_survives_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.json");
+        let mut prefs = PreferenceStore::load(path.clone());
+        assert_eq!(prefs.diff_layout(), DiffLayout::Unified);
+        prefs.set(CHANGES_KEY, json!({"wrapLines": true}));
+        assert_eq!(prefs.diff_layout(), DiffLayout::Unified);
+        prefs.toggle_diff_layout();
+        let mut prefs = PreferenceStore::load(path.clone());
+        assert_eq!(prefs.diff_layout(), DiffLayout::Split);
+        assert_eq!(
+            prefs.get(CHANGES_KEY),
+            Some(&json!({"wrapLines": true, "layout": "split"}))
+        );
+        prefs.toggle_diff_layout();
+        assert_eq!(
+            PreferenceStore::load(path).diff_layout(),
+            DiffLayout::Unified
+        );
+    }
 
     #[test]
     fn settings_font_family_validation() {

@@ -663,6 +663,83 @@ fn timeline_paging_uses_the_oldest_cursor_and_rejects_obsolete_replies() {
 }
 
 #[test]
+fn timeline_passive_pane_pages_its_own_history() {
+    use crate::state::PaneDirection::{Left, Right};
+    use crate::state::TimelineViewport;
+    let mut state = live_agent_state();
+    assert!(state.split_pane(Right));
+    assert!(state.focus_adjacent_pane(Left));
+    assert!(state.move_active_tab_to_adjacent_pane(Right));
+    state.live_mode = true;
+    let focused = "agent-claude";
+    let passive = "agent-review";
+    assert_eq!(state.selected_agent, focused);
+    assert!(!state.clear_live_agent_timeline(passive, None, None));
+    let cursor = |seq| paseo_protocol::AgentTimelineCursor {
+        epoch: "b".into(),
+        seq,
+    };
+    for (id, seq) in [(focused, 81), (passive, 3)] {
+        state
+            .timeline_pages
+            .get_mut(id)
+            .unwrap()
+            .finish(None, Some(cursor(seq)), true);
+    }
+    state.merge_live_agent_history(passive, daemon_rows("b", 3..=4), false);
+    let (commands, sent) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut pos = rune::ScrollPos::default();
+    pos.viewport[1] = 500.0;
+    state.timeline_pages[passive]
+        .viewport
+        .set(TimelineViewport::measured(pos));
+    assert!(state.poll_timeline_viewport());
+    assert!(!state.load_older_timeline_for(passive));
+    let BridgeCommand::FetchOlderTimeline {
+        agent_id,
+        cursor: before,
+        request_id,
+    } = sent.try_recv().unwrap()
+    else {
+        panic!("expected passive history request");
+    };
+    assert_eq!(agent_id, passive);
+    assert_eq!(before, cursor(3));
+    assert!(sent.try_recv().is_err());
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    events
+        .send(BridgeEvent::AgentTimelineHistory {
+            agent_id,
+            epoch: Some("b".into()),
+            retirements: vec![],
+            active_segment_start_seq: None,
+            start_cursor: Some(cursor(1)),
+            has_older: false,
+            older_request: Some(request_id),
+            entries: daemon_rows("b", 1..=2),
+        })
+        .unwrap();
+    let mut rt = runtime(state);
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+        assert_eq!(state.selected_agent, focused);
+        assert_eq!(state.timeline_pages[focused].start_cursor, Some(cursor(81)));
+        assert!(state.timeline_pages[focused].older_request.is_none());
+        assert!(agent_timeline_seqs(state).is_empty());
+        assert_eq!(state.timeline_pages[passive].start_cursor, Some(cursor(1)));
+        assert!(!state.load_older_timeline_for(passive));
+        let rows = &state.agent_by_id_mut(passive).unwrap().timeline;
+        let seqs: Vec<_> = rows
+            .iter()
+            .map(|r| r.position.as_ref().unwrap().seq)
+            .collect();
+        assert_eq!(seqs, [1, 2, 3, 4]);
+    });
+}
+
+#[test]
 fn timeline_underfill_waits_for_layout_and_failed_older_page_retries_the_same_cursor() {
     use crate::state::{TimelineLoad, TimelineViewport};
     let mut state = live_agent_state();

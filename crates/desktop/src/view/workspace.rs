@@ -277,7 +277,7 @@ impl WorkspaceView<'_> {
         };
         match other {
             WorkspaceTab::ArchivedAgent { agent_id } => {
-                let agent = &state.history_controls.archived_tabs[agent_id];
+                let agent = &state.history_controls.archived_tabs[agent_id].session;
                 // Use the passive pane to suppress the composer, permissions and turn actions.
                 session::session_content(state, agent, t, chrome, layer, false, id).child(
                     text(tr(lang, "このエージェントはアーカイブされています"))
@@ -2025,7 +2025,7 @@ fn other_tab(
             (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
         WorkspaceTab::ArchivedAgent { agent_id } => {
-            let agent = &state.history_controls.archived_tabs[agent_id];
+            let agent = &state.history_controls.archived_tabs[agent_id].session;
             (
                 agent.title.clone(),
                 TabGlyph::Static(provider_icon(&agent.provider)),

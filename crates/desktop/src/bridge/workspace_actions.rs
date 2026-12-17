@@ -4,18 +4,34 @@
 use paseo_client::{
     DaemonClient, archive_workspace_request, checkout_status_request,
     workspace_archive_undo_request, workspace_clear_attention_request,
-    workspace_label_assignment_set_request, workspace_mark_unread_request,
+    workspace_label_assignment_set_request, workspace_label_delete_inspect_request,
+    workspace_label_delete_request, workspace_label_update_request, workspace_mark_unread_request,
     workspace_title_set_request,
 };
 use paseo_protocol::{
-    SessionInboundMessage, SessionOutboundMessage, WorkspaceIds, WorkspaceLabelDefinition,
+    SessionInboundMessage, SessionOutboundMessage, WorkspaceIds, WorkspaceLabelColor,
+    WorkspaceLabelDefinition,
 };
 
 use super::BridgeEvent;
 use crate::i18n::{Lang, tr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LabelOperation {
+    Update {
+        new_name: Option<String>,
+        color: Option<WorkspaceLabelColor>,
+    },
+    Inspect,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceAction {
+    ManageLabel {
+        name: String,
+        operation: LabelOperation,
+    },
     Rename {
         workspace_id: String,
         title: String,
@@ -44,6 +60,16 @@ pub enum WorkspaceAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogEvent {
+    Snapshot(Vec<WorkspaceLabelDefinition>),
+    Managed {
+        name: String,
+        operation: LabelOperation,
+        result: Result<u64, String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceActionEvent {
     Toast(String),
     Features {
@@ -53,7 +79,7 @@ pub enum WorkspaceActionEvent {
         undo: bool,
         local: bool,
     },
-    Catalog(Vec<WorkspaceLabelDefinition>),
+    Catalog(CatalogEvent),
     Renamed {
         workspace_id: String,
         error: Option<String>,
@@ -107,7 +133,7 @@ pub(super) fn features(client: &DaemonClient, local: bool) -> BridgeEvent {
 impl WorkspaceAction {
     pub(super) fn supported(&self, client: &DaemonClient) -> bool {
         match self {
-            Self::Label { .. } => client.supports_workspace_labels(),
+            Self::Label { .. } | Self::ManageLabel { .. } => client.supports_workspace_labels(),
             Self::Read { unread: true, .. } => client.supports_workspace_mark_unread(),
             Self::Undo { .. } => client.supports_workspace_archive_undo(),
             _ => true,
@@ -133,6 +159,13 @@ impl WorkspaceAction {
                 label,
                 assigned,
             } => workspace_label_assignment_set_request(id, workspace_id, label.clone(), *assigned),
+            Self::ManageLabel { name, operation } => match operation {
+                LabelOperation::Update { new_name, color } => {
+                    workspace_label_update_request(id, name, new_name.clone(), *color)
+                }
+                LabelOperation::Inspect => workspace_label_delete_inspect_request(id, name),
+                LabelOperation::Delete => workspace_label_delete_request(id, name),
+            },
             // 0.20.3 has no refresh flag. Issue a direct RPC for every check.
             Self::Preflight { cwd, .. } => checkout_status_request(id, cwd),
             Self::Archive {
@@ -150,6 +183,9 @@ impl WorkspaceAction {
             M::WorkspaceMarkUnreadResponse { payload } => &payload.request_id,
             M::WorkspaceClearAttentionResponse { payload } => &payload.request_id,
             M::WorkspaceLabelAssignmentSetResponse { payload } => &payload.request_id,
+            M::WorkspaceLabelUpdateResponse { payload } => &payload.request_id,
+            M::WorkspaceLabelDeleteInspectResponse { payload } => &payload.request_id,
+            M::WorkspaceLabelDeleteResponse { payload } => &payload.request_id,
             M::CheckoutStatusResponse { payload } => &payload.request_id,
             M::ArchiveWorkspaceResponse { payload } => &payload.request_id,
             M::WorkspaceArchiveUndoResponse { payload } => &payload.request_id,
@@ -179,6 +215,27 @@ impl WorkspaceAction {
             }
         };
         BridgeEvent::WorkspaceAction(match self {
+            Self::ManageLabel { name, operation } => {
+                let result = response.and_then(|msg| match (&operation, msg) {
+                    (
+                        LabelOperation::Update { .. },
+                        M::WorkspaceLabelUpdateResponse { payload },
+                    ) => Ok(payload.affected_workspace_count),
+                    (
+                        LabelOperation::Inspect,
+                        M::WorkspaceLabelDeleteInspectResponse { payload },
+                    ) => Ok(payload.affected_workspace_count),
+                    (LabelOperation::Delete, M::WorkspaceLabelDeleteResponse { payload }) => {
+                        Ok(payload.affected_workspace_count)
+                    }
+                    _ => Err(mismatch()),
+                });
+                E::Catalog(CatalogEvent::Managed {
+                    name,
+                    operation,
+                    result,
+                })
+            }
             Self::Rename { workspace_id, .. } => {
                 let error = response
                     .and_then(|msg| match msg {

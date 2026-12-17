@@ -1453,7 +1453,6 @@ pub(crate) fn finish_git_action(
     }
     if matches!(action, GitAction::CreatePr | GitAction::MergePr(_)) {
         let lang = state.settings.lang();
-        state.merge_toast = None;
         if let Some(message) = error {
             state.git_actions.remove(workspace_id);
             let fallback = if action == GitAction::CreatePr {
@@ -1806,20 +1805,33 @@ pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
 pub(crate) fn open_timeline_file(state: &mut State, path: String) {
+    open_timeline_file_at(state, path, None);
+}
+
+pub(crate) fn open_timeline_file_at(
+    state: &mut State,
+    path: String,
+    cwd: Option<&std::path::Path>,
+) {
     let editor_id = preferred_editor(state).map(|editor| editor.id.clone());
-    if !state.live_mode {
-        state
-            .outgoing_actions
-            .push(MockOutgoingAction::OpenFileRequested { editor_id, path });
-        return;
-    }
-    let workspace = state.selected_workspace().map(|w| w.path.as_str());
+    let workspace = cwd
+        .and_then(std::path::Path::to_str)
+        .or_else(|| state.selected_workspace().map(|w| w.path.as_str()));
     let expanded = file_links::expand_path(workspace, &path);
     // Leave existence checks and resolution errors to the editor.
     let target = expanded
         .as_deref()
         .and_then(|p| p.to_str())
         .unwrap_or(&path);
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::OpenFileRequested {
+                editor_id,
+                path: target.to_owned(),
+            });
+        return;
+    }
     if let Err(message) = editors::open_file(
         state.settings.lang(),
         editor_id.as_deref(),

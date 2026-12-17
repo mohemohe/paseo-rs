@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use paseo_client::new_request_id;
 use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
 use paseo_desktop::bridge::{
-    BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions, WorkspaceAction as Action,
-    WorkspaceActionEvent as Event, spawn,
+    BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions, CatalogEvent, LabelOperation,
+    WorkspaceAction as Action, WorkspaceActionEvent as Event, spawn,
 };
 use paseo_desktop::composer::NewAgentRequest;
 use paseo_desktop::sidebar_model::{StatusBucket, effective_status};
@@ -419,7 +419,7 @@ async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory
     let (mut catalog, mut assigned, mut projected) = (false, false, false);
     wait_for(&bridge, |event| {
         match event {
-            BridgeEvent::WorkspaceAction(Event::Catalog(labels)) => {
+            BridgeEvent::WorkspaceAction(Event::Catalog(CatalogEvent::Snapshot(labels))) => {
                 catalog = labels.contains(&label)
             }
             BridgeEvent::WorkspaceAction(reply) => {
@@ -761,6 +761,107 @@ async fn history_recovers_an_agentless_worktree_without_undo() {
     assert!(path.join(".git").is_file());
     handle.commands.send(BridgeCommand::Shutdown).unwrap();
     handle.done.recv_timeout(Duration::from_secs(5)).unwrap();
+    time::timeout(TIMEOUT, daemon.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn label_manager_updates_inspects_and_deletes_on_the_host() {
+    let (_home, daemon, bridge, path) = fixture(false).await;
+    bridge
+        .commands
+        .send(BridgeCommand::CreateWorkspace {
+            project_id: None,
+            path,
+        })
+        .unwrap();
+    let id = wait_for(&bridge, |event| match event {
+        BridgeEvent::WorkspaceCreated { workspace_id } => Some(workspace_id),
+        _ => None,
+    });
+    apply(
+        &bridge,
+        Action::Label {
+            workspace_id: id.clone(),
+            label: WorkspaceLabelDefinition {
+                name: "Release".into(),
+                color: WorkspaceLabelColor::Violet,
+            },
+            assigned: true,
+        },
+        Event::Labelled {
+            workspace_id: id.clone(),
+            name: "Release".into(),
+            result: Ok(vec!["Release".into()]),
+        },
+        |rows| rows.iter().any(|w| w.id == id && w.labels == ["Release"]),
+    );
+
+    for (name, operation) in [
+        (
+            "Release",
+            LabelOperation::Update {
+                new_name: Some("Review".into()),
+                color: Some(WorkspaceLabelColor::Teal),
+            },
+        ),
+        ("Review", LabelOperation::Inspect),
+        ("Review", LabelOperation::Delete),
+    ] {
+        bridge
+            .commands
+            .send(BridgeCommand::WorkspaceAction(Action::ManageLabel {
+                name: name.into(),
+                operation: operation.clone(),
+            }))
+            .unwrap();
+        let mut replied = false;
+        let mut catalog = operation == LabelOperation::Inspect;
+        let mut projected = catalog;
+        let deleting = operation == LabelOperation::Delete;
+        wait_for(&bridge, |event| {
+            match event {
+                BridgeEvent::WorkspaceAction(Event::Catalog(CatalogEvent::Managed {
+                    name: target,
+                    operation: completed,
+                    result,
+                })) => {
+                    assert_eq!(target, name);
+                    assert_eq!(completed, operation);
+                    assert_eq!(result, Ok(1));
+                    replied = true;
+                }
+                BridgeEvent::WorkspaceAction(Event::Catalog(CatalogEvent::Snapshot(labels)))
+                    if !catalog =>
+                {
+                    catalog = if deleting {
+                        labels.is_empty()
+                    } else {
+                        labels
+                            == [WorkspaceLabelDefinition {
+                                name: "Review".into(),
+                                color: WorkspaceLabelColor::Teal,
+                            }]
+                    };
+                }
+                BridgeEvent::Directory { workspaces } if !projected => {
+                    projected = workspaces.iter().any(|w| {
+                        w.id == id
+                            && if deleting {
+                                w.labels.is_empty()
+                            } else {
+                                w.labels == ["Review"]
+                            }
+                    });
+                }
+                _ => {}
+            }
+            (replied && catalog && projected).then_some(())
+        });
+    }
+    assert!(bridge.shutdown(Duration::from_secs(4)));
     time::timeout(TIMEOUT, daemon.shutdown())
         .await
         .unwrap()

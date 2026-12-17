@@ -28,7 +28,7 @@ pub(super) struct LabelReplica {
 impl LabelReplica {
     pub(super) fn catalog(&self) -> BridgeEvent {
         BridgeEvent::WorkspaceAction(WorkspaceActionEvent::Catalog(
-            self.labels.values().cloned().collect(),
+            super::CatalogEvent::Snapshot(self.labels.values().cloned().collect()),
         ))
     }
 

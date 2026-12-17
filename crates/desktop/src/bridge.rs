@@ -112,7 +112,7 @@ pub use tracks::{TrackCommand, TrackEvent};
 mod recovery;
 mod workspace_actions;
 mod workspace_labels;
-pub use workspace_actions::{WorkspaceAction, WorkspaceActionEvent};
+pub use workspace_actions::{CatalogEvent, LabelOperation, WorkspaceAction, WorkspaceActionEvent};
 use workspace_labels::LabelReplica;
 pub(crate) use workspace_labels::LabelSubscription;
 
@@ -566,7 +566,8 @@ pub enum BridgeCommand {
     Branch(BranchQuery),
     FetchArchivedTimeline {
         agent_id: String,
-        reply: ProjectReply<Result<Vec<TimelineEntry>, String>>,
+        before: Option<AgentTimelineCursor>,
+        reply: ProjectReply<Result<ArchivedTimelinePage, String>>,
     },
     ListArchivedWorkspaces {
         query: Option<String>,
@@ -3647,6 +3648,13 @@ enum HistoryReplacement {
     Rollback(u64),
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ArchivedTimelinePage {
+    pub entries: Vec<TimelineEntry>,
+    pub start_cursor: Option<AgentTimelineCursor>,
+    pub has_older: bool,
+}
+
 /// The tail of an agent's timeline and the wire epoch it was read in. An empty page still
 /// carries its epoch, so a timeline whose rows were all retired is noticed.
 #[derive(Default)]
@@ -3912,7 +3920,7 @@ enum ControlEvent {
     Fetched(Box<ControlFetch>),
     ArchivedTimeline(
         String,
-        ProjectReply<Result<Vec<TimelineEntry>, String>>,
+        ProjectReply<Result<ArchivedTimelinePage, String>>,
         Result<TimelineHistory, String>,
     ),
     Older(OlderRequest, Result<TimelineHistory, String>),
@@ -4036,7 +4044,11 @@ pub(crate) enum ControlCommand {
         events: RpcEventSink,
         cancel: tokio::sync::oneshot::Receiver<()>,
     },
-    FetchArchivedTimeline(String, ProjectReply<Result<Vec<TimelineEntry>, String>>),
+    FetchArchivedTimeline(
+        String,
+        Option<AgentTimelineCursor>,
+        ProjectReply<Result<ArchivedTimelinePage, String>>,
+    ),
     FetchOlder(OlderRequest),
     FetchWindow(OlderRequest),
     SearchTimeline {
@@ -6368,9 +6380,13 @@ async fn run_connected(
                     }
                     Some(ControlEvent::ArchivedTimeline(agent_id, reply, result)) => {
                         // Project the snapshot without recording live subscription cursors.
-                        reply.send(result.map(|history| history.rows.into_iter()
-                            .map(|row| projected_timeline_entry(&mut directory, &agent_id, row))
-                            .collect()));
+                        reply.send(result.map(|history| ArchivedTimelinePage {
+                            entries: history.rows.into_iter()
+                                .map(|row| projected_timeline_entry(&mut directory, &agent_id, row))
+                                .collect(),
+                            start_cursor: history.start_cursor,
+                            has_older: history.has_older,
+                        }));
                         waker();
                     }
                     Some(ControlEvent::Window(request, result)) => {
@@ -7326,9 +7342,9 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
-                        Ok(BridgeCommand::FetchArchivedTimeline { agent_id, reply }) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::FetchArchivedTimeline(agent_id, reply))
-                                && let ControlCommand::FetchArchivedTimeline(_, reply) = error.into_inner() {
+                        Ok(BridgeCommand::FetchArchivedTimeline { agent_id, before, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::FetchArchivedTimeline(agent_id, before, reply))
+                                && let ControlCommand::FetchArchivedTimeline(_, _, reply) = error.into_inner() {
                                 reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
                                 waker();
                             }
@@ -8613,12 +8629,23 @@ async fn control_loop(
                     },
                 ))]
             }
-            ControlCommand::FetchArchivedTimeline(agent_id, reply) => {
-                let result = fetch_timeline_history(&mut client, &home, &agent_id, None).await;
+            ControlCommand::FetchArchivedTimeline(agent_id, before, reply) => {
+                let result = match before {
+                    Some(cursor) => {
+                        fetch_older_history(&mut client, &home, &agent_id, cursor).await
+                    }
+                    None => fetch_timeline_history(&mut client, &home, &agent_id, None).await,
+                };
                 vec![ControlEvent::ArchivedTimeline(agent_id, reply, result)]
             }
             ControlCommand::FetchOlder(request) => {
-                let result = fetch_older_history(&mut client, &home, &request).await;
+                let result = fetch_older_history(
+                    &mut client,
+                    &home,
+                    &request.agent_id,
+                    request.cursor.clone(),
+                )
+                .await;
                 vec![ControlEvent::Older(request, result)]
             }
             ControlCommand::FetchAgent {
@@ -10255,12 +10282,13 @@ async fn respond_permission_control_events(
 async fn fetch_older_history(
     client: &mut DaemonClient,
     home: &Path,
-    request: &OlderRequest,
+    agent_id: &str,
+    cursor: AgentTimelineCursor,
 ) -> Result<TimelineHistory, String> {
-    let cursor = Some(request.cursor.clone());
+    let cursor = Some(cursor);
     match fetch_timeline_page(
         client,
-        &request.agent_id,
+        agent_id,
         AgentTimelineDirection::Before,
         cursor.clone(),
     )
@@ -10270,7 +10298,7 @@ async fn fetch_older_history(
         None => {
             fetch_agent_history(
                 home.to_path_buf(),
-                request.agent_id.clone(),
+                agent_id.to_owned(),
                 cursor,
                 client.supports_whole_turn_timeline(),
             )
