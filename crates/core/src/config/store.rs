@@ -246,10 +246,10 @@ fn parse_config_value(parsed: &Value) -> Result<ParsedPersistedConfig, Vec<Strin
 
 /// Keep the JSON representation for path edits, including loose fields and key order.
 pub(super) fn normalize_path_config(
-    input: &Value,
+    mut config: Value,
 ) -> Result<(Value, PersistedConfig), ConfigError> {
-    let (mut config, warnings) = normalize_config_value(input);
-    let parsed = validate_normalized_config(config.clone(), warnings)
+    // Validate the normalized model, but keep legacy credentials in the editable JSON.
+    let parsed = parse_config_value(&config)
         .map_err(|issues| ConfigError::InvalidConfig {
             path: PathBuf::from("<config-json>"),
             issues,

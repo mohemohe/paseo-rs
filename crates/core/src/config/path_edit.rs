@@ -127,7 +127,7 @@ fn read(home: &Path, defaults: bool) -> Result<Value, ConfigPathError> {
     };
     let input =
         parse_config_json(Path::new("<config-json>"), &raw).map_err(ConfigPathError::new)?;
-    let (config, _) = normalize_path_config(&input).map_err(ConfigPathError::new)?;
+    let (config, _) = normalize_path_config(input).map_err(ConfigPathError::new)?;
     Ok(config)
 }
 
@@ -189,7 +189,7 @@ fn edit(home: &Path, path: &str, value: Option<Value>) -> Result<(), ConfigPathE
         object.shift_remove(leaf);
     }
     // A replacement object can itself introduce legacy keys.
-    let (config, persisted) = normalize_path_config(&config).map_err(ConfigPathError::new)?;
+    let (config, persisted) = normalize_path_config(config).map_err(ConfigPathError::new)?;
     let data = serde_json::to_string_pretty(&config).map_err(ConfigPathError::new)? + "\n";
     if let Some(listen) = persisted.daemon.and_then(|daemon| daemon.listen) {
         super::listen::validate_listen_syntax(&listen)
@@ -204,6 +204,23 @@ fn edit(home: &Path, path: &str, value: Option<Value>) -> Result<(), ConfigPathE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_edits_preserve_legacy_openai_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file = home.join("config.json");
+        let openai = json!({"apiKey": "legacy-test-key"});
+        let config = json!({"providers": {"openai": openai}});
+        fs::write(&file, config.to_string()).unwrap();
+
+        set_persisted_config_value(home, "pluginsEnabled", json!(false)).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["providers"]["openai"], openai);
+        unset_persisted_config_value(home, "pluginsEnabled").unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved, config);
+    }
 
     #[test]
     fn canonical_hosts_win_and_migrate_on_unrelated_edit() {
