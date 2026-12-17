@@ -359,6 +359,8 @@ impl State {
         );
         open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
         self.ensure_file_tabs();
+        // The external editor opens files on this machine; a remote host's path must stay in the tab.
+        let local = self.row_actions.local;
         let mut external = false;
         if let Some(file) = self
             .files
@@ -376,7 +378,7 @@ impl State {
             }
             if timeline_link && !file.loaded() && file.unreadable && file.notice.is_some() {
                 file.from_timeline_link = false;
-                external = true;
+                external = local;
             }
         }
         if external {
@@ -601,6 +603,8 @@ impl State {
         result: Result<FileReply, String>,
     ) {
         let read_only = matches!(&result, Ok(FileReply::ReadOnly(_)));
+        // The external editor opens files on this machine; a remote host's path must stay in the tab.
+        let local = self.row_actions.local;
         let mut external = None;
         if let Some(((workspace, _), file)) = self
             .files
@@ -614,7 +618,7 @@ impl State {
                 file.read(self.bridge_commands.as_ref(), false);
             }
             let link_open = std::mem::take(&mut file.from_timeline_link);
-            if read_only && link_open && workspace == self.selected_workspace {
+            if read_only && link_open && workspace == self.selected_workspace && local {
                 external = Some(file.path.clone());
             }
         }
@@ -1132,6 +1136,41 @@ mod tests {
                 editor_id: Some("vscode".to_owned()),
                 path: "large.txt".to_owned(),
             }]
+        );
+    }
+
+    #[test]
+    fn remote_timeline_link_read_only_reply_shows_the_message_in_the_tab() {
+        let message = "バイナリプレビューが利用できません";
+        let mut state = State::default();
+        state.row_actions.local = false;
+        state.open_file_tab_from_link("logo.png", None);
+        let key = (state.selected_workspace.clone(), "logo.png".to_owned());
+        {
+            let file = state.files.get_mut(&key).unwrap();
+            file.subscription_id = "sub".into();
+            file.generation = 0;
+        }
+        state.apply_file("sub", 0, Ok(FileReply::ReadOnly(message)));
+        assert!(state.outgoing_actions.is_empty());
+        let file = state.file_tab("logo.png").unwrap();
+        assert_eq!(file.notice.as_deref(), Some(message));
+        assert!(!file.loaded());
+        assert!(file.unreadable);
+
+        // Reopening the same timeline link keeps it in the tab instead of handing the remote
+        // path to a local editor.
+        state.open_file_tab_from_link("logo.png", None);
+        assert!(state.outgoing_actions.is_empty());
+
+        let spec = crate::spec();
+        let mut rt = rune::Runtime::new(state, spec.view, spec.size, rune::Env::new(true, 1.0));
+        rt.frame(0.);
+        assert!(rt.find("file-panel").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| { element.text.as_deref() == Some(message) })
         );
     }
 
