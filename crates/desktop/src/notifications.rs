@@ -1296,10 +1296,11 @@ mod tests {
         rt.update(|state, _| state.load_older_remote_agent());
         let older_id = fetches(&rx)
             .into_iter()
-            .find_map(|(request_id, before)| {
+            .map(|(request_id, before)| {
                 assert_eq!(before.as_ref(), Some(&cursor(2)));
-                Some(request_id)
+                request_id
             })
+            .next()
             .expect("loads the older page");
         // Refocus while the older page is in flight: the read is not repeated now, but one
         // refresh is queued behind it.
