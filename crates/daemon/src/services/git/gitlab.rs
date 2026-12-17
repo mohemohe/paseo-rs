@@ -5,6 +5,7 @@ use std::{io, path::Path, time::Duration};
 
 use super::snapshot::GitFacts;
 use crate::services::workspace::remote::parse_git_remote_location;
+use paseo_core::workspace_provisioning::{ChangeRequestCheckoutTarget, CheckoutRef};
 use paseo_protocol::{
     PullRequestCheck, PullRequestCheckStatus as Check, PullRequestChecksStatus as Aggregate,
     PullRequestMergeable as Mergeable, PullRequestState, WorkspacePullRequest,
@@ -34,6 +35,76 @@ pub(super) fn auth_state(program: &Path, cwd: &Path, host: &str) -> ForgeAuthSta
         }
         _ => ForgeAuthState::Unauthenticated,
     }
+}
+
+pub(super) fn checkout_target(
+    program: &Path,
+    cwd: &Path,
+    host: &str,
+    number: u64,
+    supplied: Option<&str>,
+) -> Result<ChangeRequestCheckoutTarget, String> {
+    #[derive(Deserialize)]
+    struct CheckoutMr {
+        iid: u64,
+        source_branch: String,
+        target_branch: String,
+        source_project_id: Option<u64>,
+        target_project_id: Option<u64>,
+    }
+
+    let output = run_bounded(
+        program,
+        &["mr", "view", &number.to_string(), "-F", "json"],
+        cwd,
+        &[("GLAB_CHECK_UPDATE", "false")],
+        None,
+        Duration::from_secs(30),
+    )
+    .map_err(|e| format!("glab mr view failed: {e}"))?;
+    if !output.success {
+        return Err(match auth_state(program, cwd, host) {
+            ForgeAuthState::Unauthenticated => "GitLab CLI authentication failed",
+            ForgeAuthState::CliMissing => "GitLab CLI (glab) is not installed or not in PATH",
+            _ => "glab mr view failed",
+        }
+        .into());
+    }
+    let mr: CheckoutMr = serde_json::from_str(&output.stdout)
+        .map_err(|e| format!("Invalid GitLab merge request: {e}"))?;
+    if mr.iid != number || mr.source_branch.trim().is_empty() {
+        return Err("Invalid GitLab merge request".into());
+    }
+    let cross = mr
+        .source_project_id
+        .zip(mr.target_project_id)
+        .is_some_and(|(source, target)| source != target);
+    let head = supplied
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mr.source_branch.trim());
+    Ok(ChangeRequestCheckoutTarget {
+        forge: "gitlab".into(),
+        number,
+        base_ref: mr.target_branch.trim().into(),
+        head_ref: head.into(),
+        local_branch_name: head.into(),
+        head_repository_owner: None,
+        head_repository: cross.then(|| "unknown repository".into()),
+        is_cross_repository: cross,
+        checkout_refs: [
+            format!("refs/merge-requests/{number}/head"),
+            format!("refs/heads/{}", mr.source_branch),
+        ]
+        .into_iter()
+        .map(|remote_ref| CheckoutRef {
+            remote_name: Some("origin".into()),
+            remote_ref,
+        })
+        .collect(),
+        push_remote_url: None,
+        track_origin_head: !cross,
+    })
 }
 
 struct Glab<'a> {
