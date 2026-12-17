@@ -4,7 +4,12 @@ use std::sync::OnceLock;
 use icu_collator::{Collator, CollatorBorrowed};
 use icu_locale_core::Locale;
 
-fn host_locale() -> Locale {
+pub(super) fn host_locale() -> &'static Locale {
+    static LOCALE: OnceLock<Locale> = OnceLock::new();
+    LOCALE.get_or_init(read_host_locale)
+}
+
+fn read_host_locale() -> Locale {
     ["LC_ALL", "LC_COLLATE", "LANG"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
@@ -20,7 +25,7 @@ pub fn compare_names(a: &str, b: &str) -> Ordering {
 pub fn compare_strings(a: &str, b: &str) -> Ordering {
     static COLLATOR: OnceLock<CollatorBorrowed<'static>> = OnceLock::new();
     let collator = COLLATOR.get_or_init(|| {
-        Collator::try_new(host_locale().into(), Default::default())
+        Collator::try_new(host_locale().clone().into(), Default::default())
             .expect("compiled ICU collation data")
     });
     collator.compare(a, b)
