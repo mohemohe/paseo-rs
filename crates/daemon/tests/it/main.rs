@@ -79,6 +79,7 @@ mod plugin_catalog;
 mod plugin_management;
 mod plugin_rpc_timeout;
 mod plugin_runtime;
+mod pr_actions;
 #[cfg(unix)]
 mod pr_checkout;
 mod project_add;

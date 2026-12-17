@@ -1140,6 +1140,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceScriptStart(_)
         | SessionInboundMessage::WorkspaceScriptStop(_)
         | SessionInboundMessage::StartWorkspaceScript(_)
+        | SessionInboundMessage::CheckoutPrCreate(_)
+        | SessionInboundMessage::CheckoutPrMerge(_)
         | SessionInboundMessage::CheckoutCommit(_)
         | SessionInboundMessage::CheckoutSwitchBranch(_)
         | SessionInboundMessage::StashSave(_)
@@ -1331,6 +1333,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         }
         SessionInboundMessage::ForgeSearch(_) => "forge.search.request",
         SessionInboundMessage::GithubSearch(_) => "github_search_request",
+        SessionInboundMessage::CheckoutPrCreate(_) => "checkout_pr_create_request",
+        SessionInboundMessage::CheckoutPrMerge(_) => "checkout_pr_merge_request",
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
         SessionInboundMessage::CheckoutRefresh { .. } => "checkout.refresh.request",
         SessionInboundMessage::CheckoutSwitchBranch(_) => "checkout_switch_branch_request",
@@ -1527,6 +1531,8 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::CheckoutPull { request_id, .. }
         | SessionInboundMessage::CheckoutPush { request_id, .. } => Some(request_id.as_str()),
         SessionInboundMessage::UsageListReports(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::CheckoutPrCreate(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::CheckoutPrMerge(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::CheckoutCommit(payload) => Some(payload.request_id.as_str()),
         other => paseo_protocol::request_id(other),
     }
@@ -2478,6 +2484,20 @@ fn request_handler(
             services
                 .workspace
                 .handle_base_branch_set(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::CheckoutPrCreate(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_pr_create(&ctx, payload)
+                .await;
+        }
+        SessionInboundMessage::CheckoutPrMerge(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_pr_merge(&ctx, payload)
                 .await;
         }
         SessionInboundMessage::CheckoutCommit(payload) => {

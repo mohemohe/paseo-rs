@@ -742,3 +742,28 @@ esac
         );
     }
 }
+
+pub(super) fn mr_write(
+    program: &Path,
+    cwd: &Path,
+    host: &str,
+    args: &[&str],
+) -> Result<String, String> {
+    let output = run_bounded(
+        program,
+        args,
+        cwd,
+        &[("GLAB_CHECK_UPDATE", "false"), ("GITLAB_HOST", host)],
+        None,
+        Duration::from_secs(120),
+    )
+    .map_err(|e| format!("glab mr {} failed: {e}", args[1]))?;
+    if !output.success {
+        return Err(format!(
+            "glab mr {} failed: {}",
+            args[1],
+            output.stderr.trim()
+        ));
+    }
+    Ok(output.stdout)
+}

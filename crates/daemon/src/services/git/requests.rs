@@ -2,6 +2,7 @@
 //! `session/checkout/checkout-session.ts`).
 
 mod check_details;
+mod pr_actions;
 
 use std::sync::Arc;
 
