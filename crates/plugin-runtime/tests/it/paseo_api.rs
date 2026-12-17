@@ -93,6 +93,31 @@ const sharedGlobalState = defineRpc({
   input: z.object({}),
   output: z.unknown(),
 });
+const hostScope = defineRpc({
+  name: "host_scope",
+  input: z.object({ serverId: z.string() }),
+  output: z.unknown(),
+});
+const hostLocalScope = defineRpc({
+  name: "host_local_scope",
+  input: z.object({ serverId: z.string() }),
+  output: z.unknown(),
+});
+const hostOpenFailure = defineRpc({
+  name: "host_open_failure",
+  input: z.object({ serverId: z.string() }),
+  output: z.unknown(),
+});
+const hostSlowOpen = defineRpc({
+  name: "host_slow_open",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const hostSlowOpenResult = defineRpc({
+  name: "host_slow_open_result",
+  input: z.object({}),
+  output: z.unknown(),
+});
 export default function contribute(server) {
   const pluginGlobal = { handles: "plugin-owned", sentinel: true };
   globalThis.__paseoApiSharedState = pluginGlobal;
@@ -106,6 +131,7 @@ export default function contribute(server) {
   let failureCapture = null;
   let failureRemoved = false;
   let failureErrors = [];
+  let slowOpen = null;
   server.handle(identitySave, (_, { paseo }) => {
     savedPaseo = paseo;
     return { saved: true };
@@ -244,6 +270,83 @@ export default function contribute(server) {
     }
     return results;
   });
+  server.handle(hostScope, async ({ serverId }, { paseo }) => {
+    try {
+      const remote = await paseo.hosts.client(serverId);
+      const listed = await remote.workspaces.list({ marker: "remote" });
+      const observation = remote.hosts.observe();
+      const snapshot = await observation.ready;
+      await remote.dispose();
+      let after = null;
+      try {
+        await remote.hosts.list();
+        after = "resolved";
+      } catch (error) {
+        after = error instanceof Error ? error.message : String(error);
+      }
+      const parent = await paseo.workspaces.list({ marker: "parent" });
+      return {
+        listed: listed.requestId,
+        subscriptionId: snapshot.subscriptionId,
+        after,
+        parent: parent.requestId,
+      };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  server.handle(hostLocalScope, async ({ serverId }, { paseo }) => {
+    try {
+      const local = await paseo.hosts.client(serverId);
+      const listed = await local.workspaces.list({ marker: "local" });
+      const observation = local.hosts.observe();
+      const snapshot = await observation.ready;
+      await local.dispose();
+      let after = null;
+      try {
+        await local.workspaces.list({});
+        after = "resolved";
+      } catch (error) {
+        after = error instanceof Error ? error.message : String(error);
+      }
+      const parent = await paseo.workspaces.list({ marker: "parent" });
+      return {
+        listed: listed.requestId,
+        subscriptionId: snapshot.subscriptionId,
+        after,
+        parent: parent.requestId,
+      };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  server.handle(hostOpenFailure, async ({ serverId }, { paseo }) => {
+    try {
+      await paseo.hosts.client(serverId);
+      return {
+        message: "resolved",
+        code: null,
+        serverId: null,
+      };
+    } catch (error) {
+      return {
+        message: error instanceof Error ? error.message : String(error),
+        code: error && typeof error === "object" ? error.code ?? null : null,
+        serverId:
+          error && typeof error === "object" ? error.serverId ?? null : null,
+      };
+    }
+  });
+  server.handle(hostSlowOpen, (_input, { paseo }) => {
+    slowOpen = paseo.hosts.client("slow-remote").then(
+      () => ({ opened: true }),
+      (error) => ({
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return { started: true };
+  });
+  server.handle(hostSlowOpenResult, () => slowOpen);
   return () => {};
 }
 "#;
@@ -295,6 +398,27 @@ fn next_paseo_subscribe_collecting_releases(
             .expect("expected a Paseo API subscription");
         match event {
             PluginHostEvent::PaseoSubscribe {
+                request_id,
+                method,
+                payload,
+            } => return (request_id, method, payload),
+            PluginHostEvent::PaseoRelease { subscription_id } => {
+                releases.push(subscription_id);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn next_paseo_call_collecting_releases(
+    rx: &std::sync::mpsc::Receiver<PluginHostEvent>,
+    timeout: Duration,
+    releases: &mut Vec<u64>,
+) -> (u64, String, Value) {
+    loop {
+        let event = rx.recv_timeout(timeout).expect("expected a Paseo API call");
+        match event {
+            PluginHostEvent::PaseoCall {
                 request_id,
                 method,
                 payload,
@@ -756,5 +880,288 @@ fn dispose_interrupts_wait_for_ready() {
             );
         }
     }
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn hosts_client_routes_requests_and_subscriptions_to_the_opened_host() {
+    let (runtime, rx) = start_runtime();
+    let (done_tx, done_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "host_scope".into(),
+            Some(json!({ "serverId": "remote-id" })),
+            move |result| {
+                let _ = done_tx.send(result);
+            },
+        )
+        .expect("host_scope invocation");
+
+    let (id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.list");
+    assert_eq!(payload, json!({}));
+    runtime
+        .paseo_call_result(
+            id,
+            Ok(json!({
+                "directory": {"self": {"serverId": "local-id"}, "hosts": []}
+            })),
+        )
+        .expect("answer local hosts.list");
+
+    let (open_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.open");
+    assert_eq!(payload, json!({"serverId": "remote-id"}));
+    runtime
+        .paseo_call_result(open_id, Ok(json!({"hostId": "host-1"})))
+        .expect("answer hosts.client.open");
+
+    let (list_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "workspaces.list");
+    assert_eq!(payload, json!({"marker": "remote", "$paseoHost": "host-1"}));
+    runtime
+        .paseo_call_result(list_id, Ok(json!({"requestId": "remote-list"})))
+        .expect("answer remote workspaces.list");
+
+    let (sub_id, method, payload) = next_paseo_subscribe(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.observe");
+    assert_eq!(payload, json!({"$paseoHost": "host-1"}));
+    runtime
+        .paseo_subscribe_result(
+            sub_id,
+            Ok(json!({
+                "subscriptionId": "sub-remote",
+                "self": {"serverId": "remote-id"},
+                "hosts": []
+            })),
+        )
+        .expect("answer remote hosts.observe");
+
+    let mut releases = Vec::new();
+    let (close_id, method, payload) =
+        next_paseo_call_collecting_releases(&rx, Duration::from_secs(2), &mut releases);
+    assert_eq!(method, "hosts.client.close");
+    assert_eq!(payload, json!({"hostId": "host-1"}));
+    assert_eq!(releases, vec![sub_id], "scope dispose releases its handles");
+    runtime
+        .paseo_call_result(close_id, Ok(json!({})))
+        .expect("answer hosts.client.close");
+
+    let (parent_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "workspaces.list");
+    assert_eq!(payload, json!({"marker": "parent"}));
+    runtime
+        .paseo_call_result(parent_id, Ok(json!({"requestId": "parent-list"})))
+        .expect("answer parent workspaces.list");
+
+    let result = json_result(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host_scope result"),
+    );
+    assert_eq!(result["listed"], "remote-list", "{result}");
+    assert_eq!(result["subscriptionId"], "sub-remote", "{result}");
+    assert_eq!(result["after"], "Paseo API is disposed", "{result}");
+    assert_eq!(result["parent"], "parent-list", "{result}");
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            PluginHostEvent::PaseoCall { method, .. }
+            | PluginHostEvent::PaseoSubscribe { method, .. } => {
+                panic!("unexpected Paseo API call after scope dispose: {method}")
+            }
+            _ => {}
+        }
+    }
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn hosts_client_with_local_server_id_uses_a_scope_without_a_route() {
+    let (runtime, rx) = start_runtime();
+    let (done_tx, done_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "host_local_scope".into(),
+            Some(json!({ "serverId": "local-id" })),
+            move |result| {
+                let _ = done_tx.send(result);
+            },
+        )
+        .expect("host_local_scope invocation");
+
+    let (id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.list");
+    assert_eq!(payload, json!({}));
+    runtime
+        .paseo_call_result(
+            id,
+            Ok(json!({
+                "directory": {"self": {"serverId": "local-id"}, "hosts": []}
+            })),
+        )
+        .expect("answer local hosts.list");
+
+    let (list_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "workspaces.list");
+    assert_eq!(payload, json!({"marker": "local"}));
+    runtime
+        .paseo_call_result(list_id, Ok(json!({"requestId": "local-list"})))
+        .expect("answer local scope workspaces.list");
+
+    let (sub_id, method, payload) = next_paseo_subscribe(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.observe");
+    assert_eq!(payload, json!({}));
+    runtime
+        .paseo_subscribe_result(
+            sub_id,
+            Ok(json!({
+                "subscriptionId": "sub-local",
+                "self": {"serverId": "local-id"},
+                "hosts": []
+            })),
+        )
+        .expect("answer local scope hosts.observe");
+
+    let mut releases = Vec::new();
+    let (parent_id, method, payload) =
+        next_paseo_call_collecting_releases(&rx, Duration::from_secs(2), &mut releases);
+    assert_eq!(method, "workspaces.list");
+    assert_eq!(payload, json!({"marker": "parent"}));
+    assert_eq!(
+        releases,
+        vec![sub_id],
+        "local scope dispose releases its handles"
+    );
+    runtime
+        .paseo_call_result(parent_id, Ok(json!({"requestId": "parent-list"})))
+        .expect("answer parent workspaces.list");
+
+    let result = json_result(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host_local_scope result"),
+    );
+    assert_eq!(result["listed"], "local-list", "{result}");
+    assert_eq!(result["subscriptionId"], "sub-local", "{result}");
+    assert_eq!(result["after"], "Paseo API is disposed", "{result}");
+    assert_eq!(result["parent"], "parent-list", "{result}");
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn hosts_client_open_failure_attaches_code_and_server_id() {
+    let (runtime, rx) = start_runtime();
+
+    let (first_tx, first_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "host_open_failure".into(),
+            Some(json!({ "serverId": "json-remote" })),
+            move |result| {
+                let _ = first_tx.send(result);
+            },
+        )
+        .expect("host_open_failure invocation");
+    let (id, method, _) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.list");
+    runtime
+        .paseo_call_result(
+            id,
+            Ok(json!({
+                "directory": {"self": {"serverId": "local-id"}, "hosts": []}
+            })),
+        )
+        .expect("answer local hosts.list");
+    let (open_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.open");
+    assert_eq!(payload, json!({"serverId": "json-remote"}));
+    let failure = json!({
+        "message": "Unknown host json-remote",
+        "code": "host_unknown",
+        "serverId": "json-remote"
+    })
+    .to_string();
+    runtime
+        .paseo_call_result(open_id, Err(failure))
+        .expect("fail hosts.client.open with json");
+    let result = json_result(
+        first_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("json failure result"),
+    );
+    assert_eq!(result["message"], "Unknown host json-remote", "{result}");
+    assert_eq!(result["code"], "host_unknown", "{result}");
+    assert_eq!(result["serverId"], "json-remote", "{result}");
+
+    let (second_tx, second_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "host_open_failure".into(),
+            Some(json!({ "serverId": "plain-remote" })),
+            move |result| {
+                let _ = second_tx.send(result);
+            },
+        )
+        .expect("second host_open_failure invocation");
+    let (open_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.open");
+    assert_eq!(payload, json!({"serverId": "plain-remote"}));
+    runtime
+        .paseo_call_result(open_id, Err("host route is unavailable".into()))
+        .expect("fail hosts.client.open with plain error");
+    let result = json_result(
+        second_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("plain failure result"),
+    );
+    assert_eq!(result["message"], "host route is unavailable", "{result}");
+    assert_eq!(result["code"], "host_offline", "{result}");
+    assert_eq!(result["serverId"], "plain-remote", "{result}");
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn hosts_client_dispose_during_open_closes_the_opened_host() {
+    let (runtime, rx) = start_runtime();
+
+    let started = runtime
+        .invoke("host_slow_open", json!({}))
+        .expect("host_slow_open invocation")
+        .expect("host_slow_open output");
+    assert_eq!(started["started"], true, "{started}");
+    let (id, method, _) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.list");
+    runtime
+        .paseo_call_result(
+            id,
+            Ok(json!({
+                "directory": {"self": {"serverId": "local-id"}, "hosts": []}
+            })),
+        )
+        .expect("answer local hosts.list");
+    let (open_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.open");
+    assert_eq!(payload, json!({"serverId": "slow-remote"}));
+
+    let disposed = runtime
+        .invoke("dispose_now", json!({}))
+        .expect("dispose invocation")
+        .expect("dispose output");
+    assert_eq!(disposed["disposed"], true, "{disposed}");
+    runtime
+        .paseo_call_result(open_id, Ok(json!({"hostId": "host-slow"})))
+        .expect("answer late hosts.client.open");
+    let (close_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.close");
+    assert_eq!(payload, json!({"hostId": "host-slow"}));
+    runtime
+        .paseo_call_result(close_id, Ok(json!({})))
+        .expect("answer hosts.client.close");
+
+    let result = runtime
+        .invoke("host_slow_open_result", json!({}))
+        .expect("host_slow_open_result invocation")
+        .expect("host_slow_open_result output");
+    assert_eq!(result["error"], "Paseo API is disposed", "{result}");
     runtime.shutdown().expect("shutdown runtime");
 }

@@ -62,18 +62,75 @@
     return new Error("Paseo API is disposed");
   }
 
-  function createLifetime() {
+  function hostClientOpenError(error, serverId) {
+    const original = error instanceof Error ? error : new Error(String(error));
+    let parsed = null;
+    try {
+      const value = JSON.parse(original.message);
+      if (value && typeof value === "object" && !Array.isArray(value))
+        parsed = value;
+    } catch {
+      parsed = null;
+    }
+    if (parsed) {
+      const message =
+        typeof parsed.message === "string" && parsed.message
+          ? parsed.message
+          : original.message;
+      const failure = new Error(message);
+      failure.code =
+        typeof parsed.code === "string" && parsed.code
+          ? parsed.code
+          : "host_offline";
+      failure.serverId = serverId;
+      return failure;
+    }
+    original.code = "host_offline";
+    original.serverId = serverId;
+    return original;
+  }
+
+  function hostScopedNative(native, hostId) {
+    const withHost = (payload) =>
+      payload && typeof payload === "object" && !Array.isArray(payload)
+        ? { ...payload, $paseoHost: hostId }
+        : { $paseoHost: hostId };
+    return {
+      agentsRef: native.agentsRef,
+      request: (method, payload) => native.request(method, withHost(payload)),
+      subscribePaseo: (method, payload, emit, closed) =>
+        native.subscribePaseo(method, withHost(payload), emit, closed),
+      releasePaseo: native.releasePaseo,
+    };
+  }
+
+  function createLifetime(parent) {
     const disposalWaiters = [];
     let aborted = false;
-    return {
+    let detachParent = null;
+
+    function dispose() {
+      if (aborted) return;
+      aborted = true;
+      const waiters = disposalWaiters.splice(0);
+      for (const notify of waiters) {
+        try {
+          notify();
+        } catch (error) {
+          console.error("Paseo API dispose listener failed", String(error));
+        }
+      }
+    }
+
+    const lifetime = {
       get aborted() {
-        return aborted;
+        return aborted || (parent ? parent.aborted : false);
       },
       assertActive() {
-        if (aborted) throw disposedError();
+        if (lifetime.aborted) throw disposedError();
       },
       addDisposeWaiter(notify) {
-        if (aborted) throw disposedError();
+        if (lifetime.aborted) throw disposedError();
         disposalWaiters.push(notify);
       },
       removeDisposeWaiter(notify) {
@@ -81,23 +138,39 @@
         if (index !== -1) disposalWaiters.splice(index, 1);
       },
       abort() {
-        if (aborted) return;
-        aborted = true;
-        const waiters = disposalWaiters.splice(0);
-        for (const notify of waiters) {
-          try {
-            notify();
-          } catch (error) {
-            console.error("Paseo API dispose listener failed", String(error));
-          }
+        if (detachParent) {
+          const detach = detachParent;
+          detachParent = null;
+          parent.removeDisposeWaiter(detach);
         }
+        dispose();
       },
     };
+    if (parent) {
+      const notifyParent = () => {
+        detachParent = null;
+        dispose();
+      };
+      detachParent = notifyParent;
+      try {
+        parent.addDisposeWaiter(notifyParent);
+      } catch {
+        detachParent = null;
+        aborted = true;
+      }
+    }
+    return lifetime;
   }
 
-  function buildApi(native, lifetime) {
+  function buildApi(native, lifetime, options) {
     const { agentsRef, request, subscribePaseo, releasePaseo } = native;
-    let serverIdPromise = null;
+    const settings = options || {};
+    const serverIdOverride =
+      typeof settings.serverId === "string" ? settings.serverId : null;
+    const finalize =
+      typeof settings.finalize === "function" ? settings.finalize : null;
+    let serverIdPromise =
+      serverIdOverride !== null ? Promise.resolve(serverIdOverride) : null;
   function currentServerId() {
     if (!serverIdPromise) {
       serverIdPromise = request("hosts.list", {}).then((result) => {
@@ -1091,6 +1164,72 @@
     },
   };
 
+  function buildScopedApi(scopeNative, scopeOptions) {
+    const scopeLifetime = createLifetime(lifetime);
+    const guardedNative = {
+      agentsRef: scopeNative.agentsRef,
+      request: (method, payload) => {
+        scopeLifetime.assertActive();
+        return scopeNative.request(method, payload);
+      },
+      subscribePaseo: (method, payload, emit, closed) => {
+        scopeLifetime.assertActive();
+        return scopeNative.subscribePaseo(method, payload, emit, closed);
+      },
+      releasePaseo: scopeNative.releasePaseo,
+    };
+    const scopeApi = buildApi(guardedNative, scopeLifetime, scopeOptions);
+    const disposeScope = scopeApi.dispose;
+    const handle = own({ release: () => disposeScope() });
+    scopeApi.dispose = () => handle.release();
+    return scopeApi;
+  }
+
+  async function openHostClient(serverId) {
+    assertActive();
+    const localServerId = await currentServerId();
+    assertActive();
+    if (typeof serverId === "string" && localServerId === serverId) {
+      return buildScopedApi(native, { serverId });
+    }
+    let opened;
+    try {
+      opened = await request("hosts.client.open", { serverId });
+    } catch (error) {
+      throw hostClientOpenError(error, serverId);
+    }
+    const hostId =
+      opened && typeof opened.hostId === "string" && opened.hostId
+        ? opened.hostId
+        : null;
+    if (hostId === null) {
+      throw hostClientOpenError(
+        new Error("The daemon did not open a host client"),
+        serverId,
+      );
+    }
+    const closeHost = async () => {
+      try {
+        await request("hosts.client.close", { hostId });
+      } catch (error) {
+        console.error("Paseo host client cleanup failed", String(error));
+      }
+    };
+    if (lifetime.aborted) {
+      await closeHost();
+      throw disposedError();
+    }
+    try {
+      return buildScopedApi(hostScopedNative(native, hostId), {
+        serverId,
+        finalize: closeHost,
+      });
+    } catch (error) {
+      await closeHost();
+      throw error;
+    }
+  }
+
   const hosts = {
     async list() {
       const result = await request("hosts.list", {});
@@ -1118,8 +1257,8 @@
     async remove(registrationId) {
       await request("hosts.remove", { registrationId });
     },
-    async client() {
-      throw new Error("hosts.client" + UNSUPPORTED);
+    client(serverId) {
+      return openHostClient(serverId);
     },
   };
 
@@ -1151,7 +1290,16 @@
             console.error("API subscription cleanup failed", String(error)),
           ),
       ),
-    ).then(() => undefined);
+    )
+      .then(async () => {
+        if (!finalize) return;
+        try {
+          await finalize();
+        } catch (error) {
+          console.error("API cleanup failed", String(error));
+        }
+      })
+      .then(() => undefined);
     return disposal;
   }
 
@@ -1170,5 +1318,6 @@
   return buildApi(
     { agentsRef, request, subscribePaseo, releasePaseo },
     createLifetime(),
+    {},
   );
 })

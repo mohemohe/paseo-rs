@@ -531,6 +531,10 @@ export default function contribute(server) {
                 errors[name] = null;
             } catch (error) {
                 errors[name] = error instanceof Error ? error.message : String(error);
+                if (name === "hostsClient") {
+                    errors.code = error && error.code ? error.code : null;
+                    errors.serverId = error && error.serverId ? error.serverId : null;
+                }
             }
         }
         return errors;
@@ -1054,8 +1058,9 @@ async fn config_patch_and_unsupported_methods_match_upstream_contracts() {
     assert_eq!(patched["autoArchiveAfterMerge"], true, "{patched}");
 
     let errors = invoke(&mut client, "unsupported", json!({})).await;
-    let message = errors["hostsClient"].as_str().unwrap_or_default();
-    assert!(message.contains("not supported"), "hostsClient: {errors}");
+    assert_eq!(errors["hostsClient"], "Unknown host server", "{errors}");
+    assert_eq!(errors["code"], "host_unknown", "{errors}");
+    assert_eq!(errors["serverId"], "server", "{errors}");
     daemon.shutdown().await.unwrap();
 }
 
@@ -1921,6 +1926,215 @@ async fn hosts_add_uses_plugin_scoped_source_ids() {
     assert!(first["id"].is_string(), "{first}");
     assert!(second["id"].is_string(), "{second}");
     assert_ne!(first["id"], second["id"], "{first} {second}");
+    daemon.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+const HOST_CLIENT_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const roundTrip = defineRpc({
+    name: "host_client_round_trip",
+    input: z.object({ localServerId: z.string(), remoteServerId: z.string() }),
+    output: z.unknown(),
+});
+export default function contribute(server) {
+    server.handle(roundTrip, async ({ localServerId, remoteServerId }, { paseo }) => {
+        const results = {};
+        try {
+            const remote = await paseo.hosts.client(remoteServerId);
+            const directory = await remote.hosts.list();
+            results.remoteSelf = directory.self.serverId;
+            const workspaces = await remote.workspaces.list({});
+            results.remoteWorkspaces = workspaces.entries.map((entry) => entry.id);
+            const observation = remote.hosts.observe();
+            const snapshot = await observation.ready;
+            results.remoteObservationServerId = snapshot.self ? snapshot.self.serverId : null;
+            await remote.dispose();
+            try {
+                await remote.hosts.list();
+                results.afterDispose = null;
+            } catch (error) {
+                results.afterDispose = error instanceof Error ? error.message : String(error);
+            }
+            const parentDirectory = await paseo.hosts.list();
+            results.parentSelf = parentDirectory.self.serverId;
+            const parentWorkspaces = await paseo.workspaces.list({});
+            results.parentWorkspaces = parentWorkspaces.entries.map((entry) => entry.id);
+            const local = await paseo.hosts.client(localServerId);
+            const localDirectory = await local.hosts.list();
+            results.localSelf = localDirectory.self.serverId;
+            const localWorkspaces = await local.workspaces.list({});
+            results.localWorkspaces = localWorkspaces.entries.map((entry) => entry.id);
+            await local.dispose();
+            const parentAfterLocal = await paseo.hosts.list();
+            results.parentAfterLocal = parentAfterLocal.self.serverId;
+        } catch (error) {
+            results.error = error instanceof Error ? error.message : String(error);
+        }
+        return results;
+    });
+    return () => {};
+}"#;
+
+fn write_host_client_plugin(home: &Path, source: &Path) {
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "agents": {"providers": {"claude": {"command": ["/bin/sh"]}}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("paseo-plugin.json"),
+        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("index.server.ts"), HOST_CLIENT_SOURCE).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_client_routes_requests_subscriptions_and_local_scopes() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_host_client_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, info) = Client::connect_with_options(&daemon, None, false).await;
+    let local_server_id = info["serverId"]
+        .as_str()
+        .expect("local server id")
+        .to_owned();
+    let origin_dir = tempfile::tempdir().unwrap();
+    let origin_created = client
+        .request(
+            json!({
+                "type":"workspace.create.request",
+                "source":{"kind":"directory","path": origin_dir.path()},
+            }),
+            "workspace.create.response",
+        )
+        .await;
+    let origin_workspace_id = origin_created["workspace"]["id"]
+        .as_str()
+        .expect("origin workspace id")
+        .to_owned();
+
+    let target = tempfile::tempdir().unwrap();
+    let remote = start(target.path()).await;
+    let (mut remote_client, remote_info) = Client::connect_with_options(&remote, None, false).await;
+    let remote_server_id = remote_info["serverId"]
+        .as_str()
+        .expect("remote server id")
+        .to_owned();
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote_created = remote_client
+        .request(
+            json!({
+                "type":"workspace.create.request",
+                "source":{"kind":"directory","path": remote_dir.path()},
+            }),
+            "workspace.create.response",
+        )
+        .await;
+    let remote_workspace_id = remote_created["workspace"]["id"]
+        .as_str()
+        .expect("remote workspace id")
+        .to_owned();
+
+    let mut admin = Client::connect(&daemon, None).await;
+    let observed = admin
+        .request(
+            json!({"type":"hosts.list.request","observe":true}),
+            "hosts.list.response",
+        )
+        .await;
+    let subscription_id = observed["subscriptionId"]
+        .as_str()
+        .expect("hosts observation id")
+        .to_owned();
+    let added = admin
+        .request(
+            json!({
+                "type":"hosts.add.request",
+                "input":{"connection": remote.local_addr().to_string()},
+            }),
+            "hosts.add.response",
+        )
+        .await;
+    let registration_id = added["host"]["registrationId"].clone();
+    let online = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let change = admin.event("hosts.changed").await;
+            assert_eq!(change["subscriptionId"], subscription_id);
+            if let Some(host) = change["directory"]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["registrationId"] == registration_id && row["status"] == "online")
+            {
+                return host.clone();
+            }
+        }
+    })
+    .await
+    .expect("remote host online");
+    assert_eq!(online["serverId"], remote_server_id, "{online}");
+
+    install_plugin(&mut client, source.path()).await;
+    let reply = invoke(
+        &mut client,
+        "host_client_round_trip",
+        json!({
+            "localServerId": local_server_id,
+            "remoteServerId": remote_server_id,
+        }),
+    )
+    .await;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["remoteSelf"], remote_server_id, "{reply}");
+    assert_eq!(
+        reply["remoteObservationServerId"], remote_server_id,
+        "{reply}"
+    );
+    let remote_workspaces = reply["remoteWorkspaces"].as_array().unwrap();
+    assert!(
+        remote_workspaces
+            .iter()
+            .any(|id| id == remote_workspace_id.as_str()),
+        "{reply}"
+    );
+    assert!(
+        !remote_workspaces
+            .iter()
+            .any(|id| id == origin_workspace_id.as_str()),
+        "{reply}"
+    );
+    assert_eq!(reply["afterDispose"], "Paseo API is disposed", "{reply}");
+    assert_eq!(reply["parentSelf"], local_server_id, "{reply}");
+    let parent_workspaces = reply["parentWorkspaces"].as_array().unwrap();
+    assert!(
+        parent_workspaces
+            .iter()
+            .any(|id| id == origin_workspace_id.as_str()),
+        "{reply}"
+    );
+    assert!(
+        !parent_workspaces
+            .iter()
+            .any(|id| id == remote_workspace_id.as_str()),
+        "{reply}"
+    );
+    assert_eq!(reply["localSelf"], local_server_id, "{reply}");
+    let local_workspaces = reply["localWorkspaces"].as_array().unwrap();
+    assert!(
+        local_workspaces
+            .iter()
+            .any(|id| id == origin_workspace_id.as_str()),
+        "{reply}"
+    );
+    assert_eq!(reply["parentAfterLocal"], local_server_id, "{reply}");
     daemon.shutdown().await.unwrap();
     remote.shutdown().await.unwrap();
 }
