@@ -549,6 +549,10 @@ struct LiveAgentState {
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
     pending_turn_ids: VecDeque<String>,
+    // Prompts in `pending_turn_ids` that an interrupting send replaced. They stay pending
+    // so a late cancellation still settles them instead of the replacement, but they no
+    // longer own the next run or absorb a steer.
+    interrupted_pending_turns: HashSet<String>,
     // Waiters for the run a direct prompt opens (upstream `waitForAgentRunStart`).
     run_start_waiters: run_start::RunStartWaiters,
     // Claude can name a steer as the primary ID of a merged result.
@@ -588,6 +592,9 @@ impl LiveAgentState {
             .position(|pending| pending == primary)
         {
             for pending in self.pending_turn_ids.iter().take(position + 1) {
+                if pending != primary && self.interrupted_pending_turns.contains(pending) {
+                    continue;
+                }
                 push_unique(&mut turns, pending);
             }
         }
@@ -617,6 +624,7 @@ impl Clone for LiveAgentState {
             active_turn: self.active_turn.clone(),
             first_turn_canceled: self.first_turn_canceled,
             pending_turn_ids: self.pending_turn_ids.clone(),
+            interrupted_pending_turns: self.interrupted_pending_turns.clone(),
             // Snapshots never carry live waiters.
             run_start_waiters: run_start::RunStartWaiters::default(),
             steer_origins: self.steer_origins.clone(),
@@ -4675,6 +4683,7 @@ async fn invalidate_missing_resumed_conversation(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
+            live.interrupted_pending_turns.clear();
             live.run_start_waiters
                 .fail(turn_id.as_deref(), waiter_error);
             live.steer_origins.clear();
@@ -6276,6 +6285,57 @@ fn tool_policy_response(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionEventOutcome {
+    Continue,
+    Exit,
+}
+
+/// Applies one provider event exactly as the session actor does. Received events are drained
+/// through this before a command that decides from run state, so a start or terminal event
+/// already delivered by the provider is reflected first.
+async fn process_session_event(
+    inner: &Weak<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    event: AgentStreamEvent,
+    policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
+    commands: &mut mpsc::Receiver<SessionCommand>,
+) -> SessionEventOutcome {
+    let terminal = is_terminal_turn_event(&event);
+    let Some(inner) = inner.upgrade() else {
+        return SessionEventOutcome::Exit;
+    };
+    if invalidate_missing_resumed_conversation(inner.clone(), agent_id, &event).await {
+        // Make retries wait for teardown before publishing the failure. The
+        // monitor wrapper removes this generation and wakes waiting senders.
+        commands.close();
+        handle_session_event(inner, agent_id, event, false).await;
+        let _ = session.close().await;
+        // Ignore shutdown diagnostics so they cannot replace Claude's error.
+        return SessionEventOutcome::Exit;
+    }
+    if let AgentStreamEvent::PermissionRequested { request, .. } = &event
+        && let Some(response) = policy.and_then(|p| tool_policy_response(p, &request.name))
+    {
+        if let Err(error) = session.respond_permission(&request.id, response).await {
+            eprintln!("Claude automatic permission response failed: {error}");
+        } else {
+            return SessionEventOutcome::Continue;
+        }
+    }
+    if terminal {
+        // Dispatch can activate a new watch and keep the agent running.
+        let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+        messaging::settle_turn(&inner, agent_id, &event, in_turn).await;
+        flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
+    }
+    let terminal_provider_in_turn =
+        terminal && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    publish_session_event(inner, agent_id, event, terminal_provider_in_turn).await;
+    SessionEventOutcome::Continue
+}
+
 async fn monitor_session(
     inner: Weak<AgentServiceInner>,
     agent_id: String,
@@ -6309,6 +6369,28 @@ async fn monitor_session(
         idle.store(false, Ordering::Release);
         let flush_queue = match io {
             SessionIo::Command(Some(command)) => {
+                if matches!(
+                    command,
+                    SessionCommand::Interrupt { .. } | SessionCommand::SendPrompt { .. }
+                ) {
+                    // Events already received (like a run start or an interrupt's cancellation)
+                    // decide the command, so apply them before handling it.
+                    while let Some(event) = session.try_next_event() {
+                        if process_session_event(
+                            &inner,
+                            &agent_id,
+                            &mut session,
+                            event,
+                            policy.as_ref(),
+                            &mut commands,
+                        )
+                        .await
+                            == SessionEventOutcome::Exit
+                        {
+                            return;
+                        }
+                    }
+                }
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
@@ -6327,40 +6409,19 @@ async fn monitor_session(
             }
             SessionIo::Command(None) => break,
             SessionIo::Event(Some(event)) => {
-                let terminal = is_terminal_turn_event(&event);
-                let Some(inner) = inner.upgrade() else {
-                    return;
-                };
-                if invalidate_missing_resumed_conversation(inner.clone(), &agent_id, &event).await {
-                    // Make retries wait for teardown before publishing the failure. The
-                    // monitor wrapper removes this generation and wakes waiting senders.
-                    commands.close();
-                    handle_session_event(inner, &agent_id, event, false).await;
-                    let _ = session.close().await;
-                    // Ignore shutdown diagnostics so they cannot replace Claude's error.
-                    return;
-                }
-                if let AgentStreamEvent::PermissionRequested { request, .. } = &event
-                    && let Some(response) = policy
-                        .as_ref()
-                        .and_then(|p| tool_policy_response(p, &request.name))
+                if process_session_event(
+                    &inner,
+                    &agent_id,
+                    &mut session,
+                    event,
+                    policy.as_ref(),
+                    &mut commands,
+                )
+                .await
+                    == SessionEventOutcome::Exit
                 {
-                    if let Err(error) = session.respond_permission(&request.id, response).await {
-                        eprintln!("Claude automatic permission response failed: {error}");
-                    } else {
-                        continue;
-                    }
+                    return;
                 }
-                if terminal {
-                    // Dispatch can activate a new watch and keep the agent running.
-                    let in_turn =
-                        matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-                    messaging::settle_turn(&inner, &agent_id, &event, in_turn).await;
-                    flush_agent_queue(inner.clone(), &agent_id, &mut session, &mut None).await;
-                }
-                let terminal_provider_in_turn = terminal
-                    && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-                publish_session_event(inner, &agent_id, event, terminal_provider_in_turn).await;
                 None
             }
             SessionIo::Event(None) => break,
@@ -6580,12 +6641,14 @@ async fn handle_session_command(
             if running {
                 hold_agent_queue(inner.clone(), agent_id).await;
             }
-            // A Stop cancels a run the provider has not admitted yet. Settle its start wait
-            // now so the queued rows leave Dispatching and no late timeout re-holds them.
-            if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-                live.run_start_waiters.cancel_all();
-            }
             let result = interrupt_active_turn(session).await;
+            if result.is_ok() {
+                // A Stop cancels a run the provider has not admitted yet. Settle its start wait
+                // now so the queued rows leave Dispatching and no late timeout re-holds them.
+                if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+                    live.run_start_waiters.cancel_all();
+                }
+            }
             let _ = respond.send(result.map(|()| running));
             None
         }
@@ -6670,9 +6733,32 @@ async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<S
     let state = inner.state.lock().await;
     let live = state.live.get(agent_id)?;
     live.pending_turn_ids
-        .front()
+        .iter()
+        .find(|turn| !live.interrupted_pending_turns.contains(*turn))
         .cloned()
-        .or_else(|| live.active_turn.as_ref().map(|turn| turn.turn_id.clone()))
+        .or_else(|| {
+            live.active_turn
+                .as_ref()
+                .filter(|turn| !live.interrupted_pending_turns.contains(&turn.turn_id))
+                .map(|turn| turn.turn_id.clone())
+        })
+}
+
+/// Records the prompts an interrupting send replaces before submitting the replacement.
+/// Their start waits fail before starting: the provider will not run them, and the
+/// replacement must not have to wait for their start timeout.
+async fn note_interrupting_send(inner: &AgentServiceInner, agent_id: &str) {
+    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        let replaced = live.pending_turn_ids.iter().cloned().collect::<Vec<_>>();
+        live.interrupted_pending_turns
+            .extend(replaced.iter().cloned());
+        for turn_id in replaced {
+            live.run_start_waiters.rejected(
+                &turn_id,
+                format!("Agent {agent_id} run finished before starting"),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6755,6 +6841,7 @@ async fn dispatch_direct_prompt(
             } else {
                 relaunch_session(&inner, agent_id, session, None).await?;
             }
+            note_interrupting_send(&inner, agent_id).await;
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
@@ -7222,6 +7309,9 @@ async fn update_live_agent_state(
             let started_turns = live.run_start_turns(&id);
             live.pending_turn_ids
                 .retain(|pending| !started_turns.contains(pending));
+            let pending = &live.pending_turn_ids;
+            live.interrupted_pending_turns
+                .retain(|turn| pending.contains(turn));
             live.active_turn = Some(AgentActiveTurn {
                 turn_id: id,
                 started_at: RequiredNullable::value(timestamp.to_owned()),
@@ -8946,6 +9036,89 @@ mod tests {
         assert_eq!(
             run_start::wait_for_run_start(
                 waiter,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_pending_prompt_does_not_take_steer_or_start_replacement_run() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let agent_id = LIFECYCLE_AGENT;
+        let replaced = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.push_back("prompt-a".to_owned());
+            live.run_start_waiters.register("prompt-a".to_owned())
+        };
+        note_interrupting_send(&inner, agent_id).await;
+        let replacement = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.push_back("prompt-c".to_owned());
+            live.run_start_waiters.register("prompt-c".to_owned())
+        };
+        assert_eq!(
+            run_start::wait_for_run_start(
+                replaced,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Err(format!("Agent {agent_id} run finished before starting"))
+        );
+        assert_eq!(
+            steered_run_turn(&inner, agent_id).await.as_deref(),
+            Some("prompt-c"),
+            "a steer must join the interrupting replacement, not the prompt it replaced"
+        );
+        {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.steer_origins
+                .insert("steer-b".to_owned(), "prompt-c".to_owned());
+        }
+
+        // The replaced prompt's unnamed cancellation arrives after the steer was routed:
+        // it settles that prompt and must leave the replacement pending and its waiter open.
+        handle_session_event(
+            inner.clone(),
+            agent_id,
+            AgentStreamEvent::TurnCanceled {
+                provider: "claude".to_owned(),
+                turn_id: None,
+                reason: "Turn interrupted".to_owned(),
+            },
+            false,
+        )
+        .await;
+        {
+            let state = inner.state.lock().await;
+            let live = state.live.get(agent_id).expect("live agent");
+            assert_eq!(live.pending_turn_ids, ["prompt-c"]);
+            assert!(live.interrupted_pending_turns.is_empty());
+        }
+
+        let mut event = AgentStreamEvent::TurnStarted {
+            provider: "claude".to_owned(),
+            turn_id: Some("steer-b".to_owned()),
+        };
+        update_live_agent_state(
+            inner.clone(),
+            agent_id,
+            &mut event,
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                replacement,
                 "claude",
                 agent_id,
                 std::time::Duration::from_secs(1)

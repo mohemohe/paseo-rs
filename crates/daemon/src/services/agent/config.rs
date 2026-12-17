@@ -945,6 +945,7 @@ pub(super) async fn relaunch(
         // will ever name them, so they must not keep the agent running.
         live.queued_successor_turns.clear();
         live.pending_turn_ids.clear();
+        live.interrupted_pending_turns.clear();
     }
     eprintln!("relaunched Claude session: agent_id={agent_id}");
     Ok(())

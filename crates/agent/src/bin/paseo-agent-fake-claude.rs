@@ -437,6 +437,7 @@ fn run() -> Result<(), String> {
     let mut current_user_uuid: Option<String> = None;
     let mut first_user_uuid: Option<String> = None;
     let mut queued_user_uuid: Option<String> = None;
+    let mut replacement_user_uuid: Option<String> = None;
     let mut deferred_first_user_uuid: Option<String> = None;
     let mut user_turn_sequences: BTreeMap<String, u64> = BTreeMap::new();
     let mut active_preinit_user_uuid: Option<String> = None;
@@ -769,6 +770,31 @@ fn run() -> Result<(), String> {
                             emit_result(user_uuid, true, false)?;
                         }
                     }
+                    "queued-start-before-stop" if !interrupted_once => {
+                        // Hold the first turn before its start; the gated config request
+                        // announces it started while the daemon actor is busy.
+                    }
+                    "interrupt-replace-merge-steer" if !interrupted_once => {
+                        // Hold the first prompt before its start until an interrupt replaces it.
+                    }
+                    "interrupt-replace-merge-steer"
+                        if frame.get("priority").and_then(Value::as_str) == Some("next")
+                            && replacement_user_uuid.is_some() =>
+                    {
+                        // Claude merges the replacement and the steer into one run tagged
+                        // with the steer's UUID and reports both as consumed.
+                        let replacement = replacement_user_uuid.take().unwrap_or_default();
+                        emit_system_init(user_uuid, true)?;
+                        emit_stream_reply(user_uuid, true, turn_sequence)?;
+                        emit_merged_result(&replacement, user_uuid)?;
+                    }
+                    "interrupt-replace-merge-steer"
+                        if replacement_user_uuid.is_none()
+                            && first_user_uuid.as_deref() != Some(user_uuid) =>
+                    {
+                        // Hold the interrupting replacement until the steer arrives.
+                        replacement_user_uuid = Some(user_uuid.to_string());
+                    }
                     "metrics" => {
                         emit_stream_reply(user_uuid, true, turn_sequence)?;
                         emit(
@@ -851,7 +877,25 @@ fn run() -> Result<(), String> {
                     .get("request_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if matches!(
+                if subtype == "set_permission_mode" && script == "queued-start-before-stop" {
+                    // Announce the held turn's start while the daemon waits on this control
+                    // response, then hold the response until the test releases it.
+                    let active = first_user_uuid
+                        .as_deref()
+                        .unwrap_or("user-unknown")
+                        .to_string();
+                    emit_system_init(&active, true)?;
+                    if let Some(directory) = record_dir.as_deref() {
+                        wait_for_file_marker(&directory.join("release-config"));
+                    }
+                    handle_session_config_request(
+                        &script,
+                        record_dir.as_deref(),
+                        subtype,
+                        request_id,
+                        frame.get("request").unwrap_or(&Value::Null),
+                    )?;
+                } else if matches!(
                     subtype,
                     "set_model" | "set_permission_mode" | "apply_flag_settings"
                 ) {
@@ -1969,6 +2013,15 @@ fn emit_untagged_result() -> Result<(), String> {
     emit(
         json!({
             "type":"result","subtype":"success","is_error":false,"result":"done","duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2},"uuid":"result-untagged","session_id":SESSION_ID
+        }),
+        false,
+    )
+}
+
+fn emit_merged_result(consumed: &str, primary: &str) -> Result<(), String> {
+    emit(
+        json!({
+            "type":"result","subtype":"success","is_error":false,"result":"done","duration_ms":1,"duration_api_ms":1,"ttft_ms":1,"num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2,"cache_read_input_tokens":1,"cache_creation_input_tokens":0},"uuid":"result-merged","session_id":SESSION_ID,"user_message_uuid":primary,"user_message_uuids":[consumed, primary]
         }),
         false,
     )

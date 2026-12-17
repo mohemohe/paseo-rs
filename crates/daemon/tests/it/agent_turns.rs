@@ -3450,3 +3450,169 @@ async fn stop_before_queued_start_hands_the_row_back_held_without_waiting_for_th
     .await;
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_after_received_run_start_keeps_queued_delivery() {
+    let Some(_) = require_fake_claude("stop_after_received_run_start_keeps_queued_delivery") else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let (mut client, id, record) =
+        create_queue_recipient(&handle, &workdir, "queued-start-before-stop").await;
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "queued-start",
+        &id,
+        "queued before start",
+        Some("queued-start"),
+        Some("queue"),
+    )
+    .await;
+    let response = receive_send_response(&mut client, "queued-start").await;
+    assert_eq!(response["payload"]["accepted"], true, "{response}");
+    assert_eq!(
+        response["payload"]["deliveryStatus"], "queued",
+        "{response}"
+    );
+    wait_for_recorded_user_frames(&record, 1).await;
+
+    // Hold the actor inside a config change. The fake announces the queued turn's start
+    // and then waits for the test before answering the control request.
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"set_agent_mode_request","requestId":"hold-config",
+            "agentId":id.as_str(),"modeId":"plan"
+        }),
+    )
+    .await;
+    wait_for_recorded_control_request(&record, "set_permission_mode").await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"cancel_agent_request","requestId":"stop-after-start","agentId":id.as_str()
+        }),
+    )
+    .await;
+    std::fs::write(record.join("release-config"), "release").unwrap();
+
+    let cancel = loop {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("stop-after-start")
+        {
+            break message;
+        }
+    };
+    assert!(
+        cancel.pointer("/payload/error").is_some_and(Value::is_null),
+        "{cancel}"
+    );
+
+    let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+    let queue = create_sqlite_agent_message_queue_store(&database);
+    bounded(async {
+        loop {
+            if queue.list_by_recipient(&id).unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(recorded_user_prompts(&record, "queued before start"), 1);
+    wait_for_agent_status(&mut client, &id, "idle").await;
+
+    // Reopening the queue must not dispatch the already-delivered prompt again.
+    send_prompt(&mut client, "reopen", &id, "reopen queue").await;
+    wait_for_recorded_user_prompt(&record, "reopen queue").await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    assert_eq!(recorded_user_prompts(&record, "queued before start"), 1);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_after_interrupt_joins_replacement_not_canceled_prompt() {
+    let Some(_) =
+        require_fake_claude("steer_after_interrupt_joins_replacement_not_canceled_prompt")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record = workdir.path().join("fake-claude-record");
+    let mut create = create_agent_message(
+        "create-merge-steer",
+        &cwd,
+        "interrupt-replace-merge-steer",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "create-merge-steer", create).await;
+
+    send_prompt(&mut client, "send-a", &id, "prompt a").await;
+    wait_for_recorded_user_frames(&record, 1).await;
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-c",
+        &id,
+        "prompt c",
+        Some("prompt-c"),
+        Some("interrupt"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 2).await;
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-b",
+        &id,
+        "prompt b",
+        Some("prompt-b"),
+        Some("steer"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 3).await;
+    let frames = recorded_user_frames(&record);
+    assert_eq!(frames[2]["priority"], "next", "{frames:?}");
+
+    let mut responses = std::collections::HashMap::new();
+    let mut saw_completion = false;
+    while !(responses.contains_key("send-a")
+        && responses.contains_key("send-c")
+        && responses.contains_key("send-b")
+        && saw_completion)
+    {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && let Some(request_id) = message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+        {
+            responses.insert(request_id.to_owned(), message.clone());
+        }
+        saw_completion |= is_stream_event(&message, "turn_completed");
+    }
+
+    let replaced = &responses["send-a"];
+    assert_eq!(replaced["payload"]["accepted"], false, "{replaced}");
+    assert!(
+        !replaced["payload"]["error"].is_null(),
+        "the replaced prompt's start wait must fail: {replaced}"
+    );
+    let replacement = &responses["send-c"];
+    assert_eq!(replacement["payload"]["accepted"], true, "{replacement}");
+    assert!(replacement["payload"]["error"].is_null(), "{replacement}");
+    let steer = &responses["send-b"];
+    assert_eq!(steer["payload"]["accepted"], true, "{steer}");
+    assert!(steer["payload"]["error"].is_null(), "{steer}");
+    assert!(
+        saw_completion,
+        "merged replacement and steer run did not complete"
+    );
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    shutdown_cleanly(handle).await;
+}
