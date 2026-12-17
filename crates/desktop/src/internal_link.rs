@@ -80,6 +80,10 @@ pub(crate) fn resolve(state: &mut State) {
             crate::sidebar_actions::open_peer_link(state, &server_id, &agent_id);
             return;
         }
+        // A cold launch can deliver ServerInfo before the first host directory.
+        if !state.connected_hosts_loaded && state.host_supports("connectedHosts") {
+            return;
+        }
         state.pending_agent_link = None;
         let message = crate::i18n::tr(state.settings.lang(), "ホストが接続されていません");
         crate::sidebar_archive::toast(state, message);
@@ -279,6 +283,89 @@ mod tests {
         assert_eq!(server_id, "remote");
         assert_eq!(agent_id, "agent-review");
         assert!(before.is_none());
+    }
+
+    #[test]
+    fn remote_host_agent_link_waits_for_connected_hosts() {
+        let linked_state = |commands: std::sync::mpsc::Sender<BridgeCommand>| {
+            let mut state = State::default();
+            state.live_mode = true;
+            state.bridge_commands = Some(commands);
+            state.connection = crate::state::ConnectionStatus::Connected {
+                endpoint: "test".into(),
+            };
+            state.server_info = Some(crate::state::ServerInfoView {
+                server_id: "here".into(),
+                features: ["connectedHosts".into()].into(),
+                ..Default::default()
+            });
+            state.page = Page::History;
+            state.pending_agent_link = Some(AgentLink {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+            });
+            state
+        };
+
+        let (commands, received) = std::sync::mpsc::channel();
+        let mut state = linked_state(commands);
+        resolve(&mut state);
+        assert_eq!(state.page, Page::History);
+        assert_eq!(
+            state.pending_agent_link,
+            Some(AgentLink {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+            })
+        );
+        assert!(state.remote_agent.is_none());
+
+        let host = serde_json::from_value(serde_json::json!({
+            "registrationId":"r", "serverId":"remote", "label":"Build",
+            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+            "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+            "nextRetryAt":null, "error":null
+        }))
+        .unwrap();
+        crate::state::apply_connected_hosts(
+            &mut state,
+            "here".into(),
+            Ok(paseo_protocol::HostDirectory {
+                self_host: paseo_protocol::HostDirectorySelf {
+                    server_id: "here".into(),
+                    label: "Manager".into(),
+                },
+                hosts: vec![host],
+            }),
+        );
+        resolve(&mut state);
+
+        assert_eq!(state.page, Page::Workspace);
+        assert!(state.pending_agent_link.is_none());
+        let view = state.remote_agent.as_ref().expect("remote agent view");
+        assert_eq!(view.server_id, "remote");
+        assert_eq!(view.agent_id, "agent-review");
+        let BridgeCommand::FetchRemoteAgent {
+            server_id,
+            agent_id,
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected remote agent fetch");
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(agent_id, "agent-review");
+
+        // A failed first directory also ends the wait and drops the link.
+        let (failed_commands, _failed_received) = std::sync::mpsc::channel();
+        let mut failed = linked_state(failed_commands);
+        resolve(&mut failed);
+        assert!(failed.pending_agent_link.is_some());
+        crate::state::apply_connected_hosts(&mut failed, "here".into(), Err("offline".into()));
+        resolve(&mut failed);
+        assert_eq!(failed.page, Page::History);
+        assert!(failed.pending_agent_link.is_none());
+        assert!(failed.remote_agent.is_none());
     }
 
     #[test]

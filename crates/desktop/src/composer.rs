@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
 
 pub use paseo_protocol::AgentActiveTurnBehavior as SendBehavior;
 use paseo_protocol::{
@@ -54,6 +55,8 @@ pub(crate) const THUMBNAIL_POINTS: f32 = 48.0;
 const THUMBNAIL_SCALE: f32 = 2.0;
 /// How many prompt thumbnails stay decoded before those no timeline shows are dropped.
 const MAX_MESSAGE_THUMBNAILS: usize = 64;
+/// How long a failed message thumbnail is left alone before it is requested again.
+const FAILED_THUMBNAIL_RETRY: Duration = Duration::from_secs(60);
 
 /// The controls a live agent reports in its snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1071,6 +1074,11 @@ impl ConfigOverlay {
 pub(crate) struct Thumbnail {
     image: Option<Image>,
     failure_reported: bool,
+    /// The thumbnail was filled from a failed fetch's fallback, whose decode may still be
+    /// running: a later successful read replaces it.
+    fallback: bool,
+    /// When the thumbnail failed, so retries wait out [`FAILED_THUMBNAIL_RETRY`].
+    failed_at: Option<Instant>,
     pub(crate) pixels: Pixels,
 }
 
@@ -1084,6 +1092,7 @@ pub(crate) fn poll_thumbnail_errors(store: &mut ComposerStore) -> bool {
     {
         if !tile.failure_reported && tile.failed() {
             tile.failure_reported = true;
+            tile.failed_at.get_or_insert_with(Instant::now);
             changed = true;
         }
     }
@@ -1095,6 +1104,33 @@ impl Thumbnail {
         self.image
             .as_ref()
             .is_some_and(|image| image.error().is_some() || image.is_not_found())
+    }
+
+    /// Whether a successful read should replace this thumbnail: it already failed, or it is a
+    /// fallback whose decode has not finished (and may still fail).
+    fn replaceable_by_read(&self) -> bool {
+        self.failed() || (self.fallback && !self.image.as_ref().is_some_and(Image::is_ready))
+    }
+
+    /// Whether a failed thumbnail has waited long enough to be requested again.
+    fn retry_due(&self, now: Instant) -> bool {
+        self.failed()
+            && self
+                .failed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= FAILED_THUMBNAIL_RETRY)
+    }
+}
+
+/// Whether the message thumbnail for `key` should be requested: missing, or failed long enough
+/// ago that a retry is due.
+fn message_thumbnail_needs_fetch(
+    thumbnails: &HashMap<MessageImageKey, Thumbnail>,
+    key: &MessageImageKey,
+    now: Instant,
+) -> bool {
+    match thumbnails.get(key) {
+        None => true,
+        Some(thumbnail) => thumbnail.retry_due(now),
     }
 }
 
@@ -3193,6 +3229,8 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
                 Thumbnail {
                     pixels: image.pixels().clone(),
                     failure_reported: false,
+                    fallback: false,
+                    failed_at: None,
                     image: Some(image),
                 },
             );
@@ -3372,6 +3410,8 @@ pub(crate) fn add_image_bytes(state: &mut State, bytes: Arc<[u8]>) {
         Thumbnail {
             pixels: image.pixels().clone(),
             failure_reported: false,
+            fallback: false,
+            failed_at: None,
             image: Some(image),
         },
     );
@@ -3405,6 +3445,8 @@ pub(crate) fn add_image_with_pixels(
         Thumbnail {
             image: None,
             failure_reported: false,
+            fallback: false,
+            failed_at: None,
             pixels,
         },
     );
@@ -4617,6 +4659,7 @@ fn cache_message_image(
     path: String,
     bytes: Option<Vec<u8>>,
 ) {
+    let fallback = bytes.is_none();
     let bytes = bytes.map(Arc::<[u8]>::from);
     let key = message_image_key(server_id, &path);
     // A failed read from a peer must never fall back to the desktop's own filesystem.
@@ -4636,12 +4679,13 @@ fn cache_message_image(
         });
         open_image(state, &source);
     }
-    // A cached failure is replaced by a successful read, such as the lightbox's fetch.
+    // A cached failure (or a fallback still decoding) is replaced by a successful read, such as
+    // the lightbox's fetch.
     if state
         .compose
         .message_thumbnails
         .get(&key)
-        .is_some_and(|thumbnail| !thumbnail.failed())
+        .is_some_and(|thumbnail| !thumbnail.replaceable_by_read())
     {
         return;
     }
@@ -4658,6 +4702,8 @@ fn cache_message_image(
         Thumbnail {
             pixels: image.pixels().clone(),
             failure_reported: false,
+            fallback,
+            failed_at: fallback.then(Instant::now),
             image: Some(image),
         },
     );
@@ -4668,6 +4714,15 @@ pub(crate) fn load_message_thumbnails(
     server_id: Option<&str>,
     entries: &[crate::state::TimelineEntry],
 ) {
+    load_message_thumbnails_at(state, server_id, entries, Instant::now());
+}
+
+fn load_message_thumbnails_at(
+    state: &mut State,
+    server_id: Option<&str>,
+    entries: &[crate::state::TimelineEntry],
+    now: Instant,
+) {
     for image in entries
         .iter()
         .filter(|entry| entry.kind == TimelineKind::User)
@@ -4675,11 +4730,7 @@ pub(crate) fn load_message_thumbnails(
     {
         let key = message_image_key(server_id, &image.path);
         if image.path.is_empty()
-            || state
-                .compose
-                .message_thumbnails
-                .get(&key)
-                .is_some_and(|thumbnail| !thumbnail.failed())
+            || !message_thumbnail_needs_fetch(&state.compose.message_thumbnails, &key, now)
         {
             continue;
         }

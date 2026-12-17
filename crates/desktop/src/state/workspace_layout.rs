@@ -12,6 +12,8 @@ pub(super) struct Layout {
     pub(super) explicit: bool,
     pub(super) dirty: bool,
     pub(super) maximized_pane: Option<(String, u64)>,
+    /// Each unfocused pane's last toolbar density, keyed by workspace and pane id.
+    pane_toolbar_density: BTreeMap<(String, u64), composer::Density>,
     focus: Option<bool>,
     pending_path: Option<PathBuf>,
     store: Option<Store>,
@@ -199,6 +201,29 @@ impl Document {
 }
 
 impl State {
+    /// The last toolbar density measured for an unfocused pane of a workspace.
+    pub(crate) fn pane_toolbar_density(
+        &self,
+        workspace_id: &str,
+        pane: u64,
+    ) -> Option<composer::Density> {
+        self.layout
+            .pane_toolbar_density
+            .get(&(workspace_id.to_owned(), pane))
+            .copied()
+    }
+
+    pub(crate) fn set_pane_toolbar_density(
+        &mut self,
+        workspace_id: &str,
+        pane: u64,
+        density: composer::Density,
+    ) {
+        self.layout
+            .pane_toolbar_density
+            .insert((workspace_id.to_owned(), pane), density);
+    }
+
     pub(crate) fn set_layout_store_path(&mut self, path: impl Into<PathBuf>) {
         self.layout.focus = None;
         self.layout.pending_path = Some(path.into());

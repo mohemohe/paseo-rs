@@ -295,6 +295,7 @@ impl State {
         };
         let key = ComposerDraftKey::new(&workspace.id, agent_id);
         let server_id = crate::state::host_id(self).map(str::to_owned);
+        let now = Instant::now();
         let attachments = item
             .attachments
             .unwrap_or_default()
@@ -304,10 +305,11 @@ impl State {
                     ComposerAttachment::from_wire(self.compose.next_attachment_id(), value, None);
                 if let Some(path) = attachment.restored_image_path()
                     && !path.is_empty()
-                    && !self
-                        .compose
-                        .message_thumbnails
-                        .contains_key(&message_image_key(server_id.as_deref(), path))
+                    && message_thumbnail_needs_fetch(
+                        &self.compose.message_thumbnails,
+                        &message_image_key(server_id.as_deref(), path),
+                        now,
+                    )
                 {
                     request_message_image(self, server_id.as_deref(), path.to_owned());
                 }

@@ -329,6 +329,7 @@ pub(crate) fn apply_connected_hosts(
     if host_id(state) != Some(&server_id) || !state.host_supports("connectedHosts") {
         return;
     }
+    state.connected_hosts_loaded = true;
     match result {
         Ok(directory) => {
             let was_online = state.settings_online();
