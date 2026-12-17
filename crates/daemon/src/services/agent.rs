@@ -1380,6 +1380,7 @@ impl AgentService {
             creations.closed = true;
             std::mem::take(&mut creations.tasks)
         };
+        self.inner.snapshots.stop_refresh_worker().await;
         let finished =
             tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
         if finished.is_err() {
