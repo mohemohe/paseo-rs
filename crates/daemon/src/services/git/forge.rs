@@ -420,12 +420,17 @@ pub(crate) fn load_github_pull_request(
         head_sha: facts.head_sha.clone(),
     };
     match current_pull_request(gh, &lookup, now_ms) {
-        Ok(pull_request) => ForgeSnapshot {
-            auth_state: ForgeAuthState::Authenticated,
-            forge,
-            pull_request,
-            error: None,
-        },
+        Ok(mut pull_request) => {
+            if let Some(pr) = &mut pull_request {
+                load_merge_facts(gh, pr);
+            }
+            ForgeSnapshot {
+                auth_state: ForgeAuthState::Authenticated,
+                forge,
+                pull_request,
+                error: None,
+            }
+        }
         Err(error) => ForgeSnapshot {
             auth_state: ForgeAuthState::Authenticated,
             forge,
@@ -433,6 +438,70 @@ pub(crate) fn load_github_pull_request(
             error: Some(error.message()),
         },
     }
+}
+
+pub(super) const POLICY_FIELDS: &str = "autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod";
+pub(super) const MERGE_FIELDS: &str = r#"
+  mergeStateStatus autoMergeRequest { enabledAt mergeMethod enabledBy { login } }
+  viewerCanEnableAutoMerge viewerCanDisableAutoMerge viewerCanMergeAsAdmin
+  viewerCanUpdateBranch isMergeQueueEnabled isInMergeQueue"#;
+
+/// The gh CLI PR view lacks the viewer permissions. A failed follow-up
+/// query must still leave the original PR available.
+fn load_merge_facts(gh: &GhCli<'_>, pr: &mut WorkspacePullRequest) {
+    let (Some(owner), Some(name), Some(number)) = (&pr.repo_owner, &pr.repo_name, pr.number) else {
+        return;
+    };
+    let query = format!(
+        "query PaseoPullRequestStatusFacts {{ repository(owner: {}, name: {}) {{
+            {POLICY_FIELDS}
+            pullRequest(number: {number}) {{ {MERGE_FIELDS} }}
+        }} }}",
+        serde_json::json!(owner),
+        serde_json::json!(name)
+    );
+    if let Some(response) = gh.graphql(&query) {
+        apply_merge_response(pr, &response);
+    }
+}
+
+fn apply_merge_response(pr: &mut WorkspacePullRequest, response: &Value) {
+    let repo = &response["data"]["repository"];
+    if repo["pullRequest"].is_object() {
+        attach_merge_facts(pr, repo, &repo["pullRequest"]);
+    }
+}
+
+fn attach_merge_facts(pr: &mut WorkspacePullRequest, repo: &Value, node: &Value) {
+    use paseo_protocol::{
+        CheckoutPrAutoMergeRequest, CheckoutPrGithubStatus, CheckoutPrRepositoryPolicy,
+    };
+
+    let request = &node["autoMergeRequest"];
+    let facts = CheckoutPrGithubStatus {
+        merge_state_status: string_field(node, "mergeStateStatus"),
+        auto_merge_request: request.is_object().then(|| CheckoutPrAutoMergeRequest {
+            enabled_at: string_field(request, "enabledAt"),
+            merge_method: string_field(request, "mergeMethod"),
+            enabled_by: string_field(&request["enabledBy"], "login"),
+        }),
+        viewer_can_enable_auto_merge: node["viewerCanEnableAutoMerge"] == true,
+        viewer_can_disable_auto_merge: node["viewerCanDisableAutoMerge"] == true,
+        viewer_can_merge_as_admin: node["viewerCanMergeAsAdmin"] == true,
+        viewer_can_update_branch: node["viewerCanUpdateBranch"] == true,
+        is_merge_queue_enabled: node["isMergeQueueEnabled"] == true,
+        is_in_merge_queue: node["isInMergeQueue"] == true,
+        repository: CheckoutPrRepositoryPolicy {
+            auto_merge_allowed: repo["autoMergeAllowed"] == true,
+            merge_commit_allowed: repo["mergeCommitAllowed"] == true,
+            squash_merge_allowed: repo["squashMergeAllowed"] == true,
+            rebase_merge_allowed: repo["rebaseMergeAllowed"] == true,
+            viewer_default_merge_method: string_field(repo, "viewerDefaultMergeMethod"),
+        },
+    };
+    let mut envelope = serde_json::json!(facts);
+    envelope["forge"] = Value::from("github");
+    pr.extra.insert("forgeSpecific".into(), envelope);
 }
 
 pub(super) fn origin_repo(url: &str) -> Option<String> {
@@ -782,6 +851,7 @@ fn read_repo_view(gh: &GhCli<'_>, repo: Option<&str>) -> Result<RepoView, GhErro
 
 /// Same branch, owner and SHA preference as the legacy lookup.
 pub(super) fn select_batch_pr(
+    repo: &Value,
     nodes: &[Value],
     head_ref: &str,
     head_sha: Option<&str>,
@@ -790,7 +860,11 @@ pub(super) fn select_batch_pr(
 ) -> Option<WorkspacePullRequest> {
     let candidates = nodes
         .iter()
-        .filter_map(|item| to_candidate(item, head_ref, now_ms))
+        .filter_map(|item| {
+            let mut candidate = to_candidate(item, head_ref, now_ms)?;
+            attach_merge_facts(&mut candidate.status, repo, item);
+            Some(candidate)
+        })
         .collect();
     pick_candidate(candidates, head_ref, head_sha, Some(owner)).map(|candidate| candidate.status)
 }
@@ -1238,5 +1312,51 @@ mod tests {
         assert_eq!(format_duration_seconds(0), "0s");
         assert_eq!(format_duration_seconds(3_723), "1h 2m 3s");
         assert_eq!(format_duration_seconds(120), "2m");
+    }
+
+    #[test]
+    fn github_merge_facts_match_workspace_and_checkout_wire_shapes() {
+        use serde_json::json;
+        let node = json!({
+            "number":7,"url":"https://github.com/org/repo/pull/7","title":"PR",
+            "state":"OPEN","headRefName":"topic","headRepositoryOwner":{"login":"org"},
+            "mergeStateStatus":"BLOCKED","viewerCanDisableAutoMerge":true,
+            "viewerCanMergeAsAdmin":true,"isMergeQueueEnabled":true,"isInMergeQueue":true,
+            "autoMergeRequest":{"mergeMethod":"SQUASH","enabledBy":{"login":"alice"}}
+        });
+        let repo = json!({"autoMergeAllowed":true,"squashMergeAllowed":true,
+            "viewerDefaultMergeMethod":"SQUASH","pullRequests":{"nodes":[node]}});
+        let batch = select_batch_pr(
+            &repo,
+            repo["pullRequests"]["nodes"].as_array().expect("nodes"),
+            "topic",
+            None,
+            "org",
+            0,
+        )
+        .expect("batch PR");
+        let mut single = to_pull_request_status(&node, "topic", 0).expect("single PR");
+        apply_merge_response(&mut single, &json!({"data":{"repository":{"pullRequest":null}}}));
+        assert!(!single.extra.contains_key("forgeSpecific"));
+        let mut single_repo = repo.clone();
+        single_repo["pullRequest"] = node;
+        apply_merge_response(&mut single, &json!({"data":{"repository":single_repo}}));
+        let expected = json!({
+            "mergeStateStatus":"BLOCKED",
+            "autoMergeRequest":{"enabledAt":null,"mergeMethod":"SQUASH","enabledBy":"alice"},
+            "viewerCanEnableAutoMerge":false,"viewerCanDisableAutoMerge":true,
+            "viewerCanMergeAsAdmin":true,"viewerCanUpdateBranch":false,
+            "isMergeQueueEnabled":true,"isInMergeQueue":true,
+            "repository":{"autoMergeAllowed":true,"mergeCommitAllowed":false,
+                "squashMergeAllowed":true,"rebaseMergeAllowed":false,"viewerDefaultMergeMethod":"SQUASH"}
+        });
+        let mut tagged = expected.clone();
+        tagged["forge"] = json!("github");
+        for pr in [batch, single] {
+            assert_eq!(json!(pr)["forgeSpecific"], tagged);
+            let checkout = json!(super::super::normalize_pr_status(&pr, None));
+            assert_eq!(checkout["forgeSpecific"], tagged);
+            assert_eq!(checkout["github"], expected);
+        }
     }
 }
