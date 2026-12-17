@@ -4230,6 +4230,7 @@ struct MessageState {
     // The pending suffix spans these text blocks in stream order.
     pending: Vec<usize>,
     in_envelope: bool,
+    discarded_envelope_from: Option<usize>,
 }
 
 impl MessageState {
@@ -4288,10 +4289,19 @@ impl MessageState {
     }
 
     fn flush_pending(&mut self, id: &str, interrupted: bool, output: &mut Vec<AgentStreamEvent>) {
-        if interrupted && self.in_envelope {
+        if self.in_envelope {
+            if interrupted {
+                return;
+            }
+            self.discarded_envelope_from = self.pending.first().copied();
+            for i in self.pending.drain(..) {
+                let block = self.blocks[i].as_mut().unwrap();
+                block.text.truncate(block.emitted);
+                block.snapshot_applied = true;
+            }
+            self.in_envelope = false;
             return;
         }
-        self.in_envelope = false;
         for i in self.pending.drain(..) {
             let block = self.blocks[i].as_mut().unwrap();
             block.emit_until(id, block.text.len(), output);
@@ -4467,6 +4477,14 @@ impl TimelineAssembler {
                         .is_some_and(|block| block.kind == kind && !block.snapshot_applied)
                 })
                 .unwrap_or(state.blocks.len());
+            // A late snapshot can replay the discarded suffix as new text blocks.
+            if kind == FragmentKind::Assistant
+                && state
+                    .discarded_envelope_from
+                    .is_some_and(|start| index >= start)
+            {
+                continue;
+            }
             let block = state
                 .slot(index)
                 .get_or_insert_with(|| BlockState::new(kind, String::new()));
@@ -5787,6 +5805,35 @@ mod tests {
             .position(|event| tool_events(std::slice::from_ref(event)) == [ToolCallStatus::Running])
             .unwrap();
         assert_eq!(assistant_texts(&events[..start]).concat(), "a <");
+    }
+
+    #[test]
+    fn message_stop_discards_unclosed_notification() {
+        let mut assembler = TimelineAssembler::default();
+        let text = "前文<task-notification>本体";
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, text),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert_eq!(assistant_texts(&events).concat(), "前文");
+        assert!(
+            assembler
+                .consume_snapshot("m", &[json!({"type":"text","text":text})])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn message_stop_flushes_opening_tag_candidate() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = assembler.consume_stream_event(&text_delta(0, "abc <task-no"));
+        events.extend(assembler.consume_stream_event(&json!({"type":"message_stop"})));
+        assert_eq!(assistant_texts(&events).concat(), "abc <task-no");
     }
 
     #[test]
