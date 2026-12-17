@@ -254,6 +254,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.restart_deadline = None;
                 }
                 state.fail_pending_fork();
+                state.pending_timeline_link = None;
                 state.fail_pending_rewinds();
                 state.fail_tab_archives(stopped);
                 state.fail_in_flight_sidebar_requests(stopped);
@@ -284,7 +285,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 path,
                 generation,
                 result,
-            } => state.apply_explorer(&workspace, &path, generation, result),
+            } => {
+                let listed = matches!(&result, Ok(crate::bridge::ExplorerReply::Listed(_)));
+                if !sidebar_actions::finish_link_directory_probe(
+                    state, &workspace, &path, generation, listed,
+                ) {
+                    state.apply_explorer(&workspace, &path, generation, result);
+                }
+            }
             BridgeEvent::Attention(payload) => crate::notifications::deliver(state, &payload),
             BridgeEvent::TerminalAttention(payload) => {
                 crate::notifications::deliver_terminal(state, &payload)
@@ -1367,7 +1375,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 request_id,
                 entries,
             } => {
-                crate::completion::files_loaded(state, &request_id, entries);
+                if !sidebar_actions::finish_link_suggestions(state, &request_id, &entries) {
+                    crate::completion::files_loaded(state, &request_id, entries);
+                }
             }
             BridgeEvent::ListCommands {
                 request_id,

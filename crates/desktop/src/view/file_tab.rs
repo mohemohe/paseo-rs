@@ -2,7 +2,7 @@
 use crate::i18n::{Lang, tr};
 use crate::{
     State, icons,
-    state::file_tab::{Conflict, Model},
+    state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key},
     theme::{Theme, type_scale},
     view::{action_button, pane_key},
 };
@@ -94,7 +94,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     let mut kit = kit.clone();
     kit.metrics.text_area = Some(TextAreaMetrics {
         style: type_scale::code(),
-        padding: 12.,
+        padding: EDITOR_PADDING,
     });
     let key = (state.selected_workspace.clone(), path.to_owned());
     let input = TextArea::new(&file.edit)
@@ -110,14 +110,29 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         })
         .build(&kit)
         .key(pane_key(id, "file-editor"));
+    let viewport = file.viewport.clone();
+    let layout_viewport = file.viewport.clone();
     body.child(
         col()
-            .key(format!("file-source-{}-{path}", state.selected_workspace))
+            .key(source_viewport_key(&state.selected_workspace, path))
             .grow(1.)
             .shrink()
             .min_h(0.)
             .w_full()
             .scroll(ScrollSpec::default())
+            .on_layout_tx(move |_: &mut State, rect: [f32; 4], tx| {
+                let mut current = layout_viewport.get().unwrap_or_default();
+                current.top = rect[1];
+                current.height = rect[3];
+                layout_viewport.set(Some(current));
+                tx.live_only();
+            })
+            .on_scroll_offset(move |pos| {
+                let mut current = viewport.get().unwrap_or_default();
+                current.offset = pos.offset[1];
+                current.height = pos.viewport[1];
+                viewport.set(Some(current));
+            })
             .child(input),
     )
 }

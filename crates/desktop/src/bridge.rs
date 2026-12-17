@@ -1607,7 +1607,7 @@ pub enum FileReply {
 
 pub(crate) const MAX_EDITABLE_BYTES: u64 = 1024 * 1024;
 // v0.20.3 desktop uses the web plain-text source budget.
-const MAX_DISPLAY_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_DISPLAY_BYTES: u64 = 50 * 1024 * 1024;
 const TOO_LARGE: &str = "このファイルは大きすぎて表示できません";
 const BINARY: &str = "バイナリプレビューが利用できません";
 

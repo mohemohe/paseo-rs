@@ -2067,6 +2067,9 @@ pub struct State {
     pub(crate) timeline_copy: crate::view::session::CopyFeedback,
     pub(crate) turn_overlay: turn_overlay::TurnOverlay,
     pub(crate) pending_fork: Option<PendingFork>,
+    /// A reply link waiting on a daemon directory probe or suffix lookup.
+    pub(crate) pending_timeline_link: Option<crate::sidebar_actions::PendingTimelineLink>,
+    pub(crate) next_timeline_link_generation: u64,
     pub(crate) supports_rewind: bool,
     pub(crate) pending_rewinds: BTreeMap<String, rewind::PendingRewind>,
     /// Completions that raced the first page or the agent directory.
@@ -2510,6 +2513,8 @@ impl Default for State {
             timeline_copy: Default::default(),
             turn_overlay: Default::default(),
             pending_fork: None,
+            pending_timeline_link: None,
+            next_timeline_link_generation: 1 << 40,
             supports_rewind: false,
             pending_rewinds: BTreeMap::new(),
             pending_metrics: Default::default(),
@@ -4816,6 +4821,7 @@ impl State {
         let prompt = entry.kind == TimelineKind::User;
         let trimmed = retention.apply_live_row(rows, entry);
         let page = self.timeline_pages.entry(agent_id.to_owned()).or_default();
+        page.retention = retention;
         page.trimmed(trimmed);
         if prompt {
             page.prompt_request = None;

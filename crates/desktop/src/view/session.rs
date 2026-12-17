@@ -23,7 +23,6 @@ use crate::composer::{self, Creation, PendingRow};
 use crate::file_links;
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
-use crate::sidebar_actions::open_timeline_link;
 use crate::sidebar_model::iso_millis;
 use crate::state::{
     AgentSession, ComposerDraftKey, State, TimelineEntry, TimelineKind, TimelineLoad,
@@ -1495,6 +1494,7 @@ fn assistant_message(
                 .collect();
             let workspace = workspace.map(str::to_owned);
             let link_host = server.map(str::to_owned);
+            let link_cwd = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
             let resolve = images.resolver(reply_id, server, cwd, state);
             let markdown = Markdown::new(entry.body.clone())
                 .images(resolve)
@@ -1504,7 +1504,12 @@ fn assistant_message(
                 .selectable(true)
                 .copy_source(true)
                 .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
-                    open_timeline_link(state, link_host.as_deref(), url);
+                    crate::sidebar_actions::open_timeline_link_at(
+                        state,
+                        link_host.as_deref(),
+                        url,
+                        link_cwd.as_deref(),
+                    );
                 })
                 .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
                 .code_link(t.accent_bright, file_links::inline_code_target)
