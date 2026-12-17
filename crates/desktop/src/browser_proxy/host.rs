@@ -23,6 +23,8 @@ struct TunnelShared {
     endpoint: String,
     client_home: PathBuf,
     identity: ClientIdentity,
+    /// Connected host reached through the local daemon's host route, if routed.
+    routed_server_id: Option<String>,
     tunnel: Mutex<Option<NetworkTunnel>>,
 }
 
@@ -33,12 +35,18 @@ pub struct TunnelConnector {
 }
 
 impl TunnelConnector {
-    pub fn new(endpoint: &str, client_home: &Path, identity: ClientIdentity) -> Self {
+    pub fn new(
+        endpoint: &str,
+        client_home: &Path,
+        identity: ClientIdentity,
+        routed_server_id: Option<String>,
+    ) -> Self {
         Self {
             shared: Arc::new(TunnelShared {
                 endpoint: endpoint.to_owned(),
                 client_home: client_home.to_path_buf(),
                 identity,
+                routed_server_id,
                 tunnel: Mutex::new(None),
             }),
         }
@@ -53,13 +61,27 @@ fn failure(reply: u8, message: impl Into<String>) -> ConnectFailure {
 }
 
 async fn acquire_ticket(shared: &TunnelShared) -> Result<String, ConnectFailure> {
-    let mut client = DaemonClient::connect(
-        &shared.endpoint,
-        &shared.client_home,
-        CONNECT_TIMEOUT,
-        &shared.identity,
-    )
-    .await
+    let mut client = match &shared.routed_server_id {
+        Some(server_id) => {
+            DaemonClient::connect_routed(
+                &shared.endpoint,
+                &shared.client_home,
+                CONNECT_TIMEOUT,
+                &shared.identity,
+                server_id,
+            )
+            .await
+        }
+        None => {
+            DaemonClient::connect(
+                &shared.endpoint,
+                &shared.client_home,
+                CONNECT_TIMEOUT,
+                &shared.identity,
+            )
+            .await
+        }
+    }
     .map_err(|error| {
         failure(
             REPLY_GENERAL_FAILURE,
@@ -93,14 +115,29 @@ async fn connect_loopback(
         let mut guard = shared.tunnel.lock().await;
         if guard.as_ref().is_none_or(NetworkTunnel::is_closed) {
             let ticket = acquire_ticket(&shared).await?;
-            let connected = NetworkTunnel::connect(
-                &shared.endpoint,
-                &shared.client_home,
-                CONNECT_TIMEOUT,
-                &shared.identity,
-                &ticket,
-            )
-            .await
+            let connected = match &shared.routed_server_id {
+                Some(server_id) => {
+                    NetworkTunnel::connect_routed(
+                        &shared.endpoint,
+                        &shared.client_home,
+                        CONNECT_TIMEOUT,
+                        &shared.identity,
+                        server_id,
+                        &ticket,
+                    )
+                    .await
+                }
+                None => {
+                    NetworkTunnel::connect(
+                        &shared.endpoint,
+                        &shared.client_home,
+                        CONNECT_TIMEOUT,
+                        &shared.identity,
+                        &ticket,
+                    )
+                    .await
+                }
+            }
             .map_err(|error| {
                 failure(
                     REPLY_GENERAL_FAILURE,
@@ -141,44 +178,62 @@ pub struct HostBrowserProxy {
     runtime: Option<tokio::runtime::Runtime>,
 }
 
-/// Proxies shared process-wide by their actual listen string and client home. Webviews that
-/// share a WebKit data store must also share its SOCKS5 port, so every window acquires the
-/// same instance; it stays alive until the last holder drops.
-type ProxyRegistry = StdMutex<HashMap<(String, PathBuf), Weak<HostBrowserProxy>>>;
+/// Proxies shared process-wide by their actual listen string, client home and routed host.
+/// Webviews that share a WebKit data store must also share its SOCKS5 port, so every window
+/// acquires the same instance; it stays alive until the last holder drops.
+type ProxyKey = (String, PathBuf, Option<String>);
+type ProxyRegistry = StdMutex<HashMap<ProxyKey, Weak<HostBrowserProxy>>>;
 
 static REGISTRY: LazyLock<ProxyRegistry> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 impl HostBrowserProxy {
-    /// Returns the live proxy for `(connect_listen, client_home)`, starting one if none is
-    /// alive. Dropping every returned `Arc` stops the proxy; a later acquire starts a new one.
+    /// Returns the live proxy for `(connect_listen, client_home, routed_server_id)`, starting
+    /// one if none is alive. Dropping every returned `Arc` stops the proxy; a later acquire
+    /// starts a new one.
     pub fn acquire(
         connect_listen: &str,
         client_home: &Path,
         identity: ClientIdentity,
+        routed_server_id: Option<String>,
     ) -> io::Result<Arc<Self>> {
         let mut registry = REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registry.retain(|_, weak| weak.strong_count() > 0);
-        let key = (connect_listen.to_owned(), client_home.to_path_buf());
+        let key = (
+            connect_listen.to_owned(),
+            client_home.to_path_buf(),
+            routed_server_id.clone(),
+        );
         if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
             return Ok(existing);
         }
-        let proxy = Arc::new(Self::start(connect_listen, client_home, identity)?);
+        let proxy = Arc::new(Self::start_with(
+            connect_listen,
+            client_home,
+            identity,
+            routed_server_id,
+            |handle, connector| BrowserProxyServer::start(handle, connector),
+        )?);
         registry.insert(key, Arc::downgrade(&proxy));
         Ok(proxy)
     }
 
     pub fn start(endpoint: &str, client_home: &Path, identity: ClientIdentity) -> io::Result<Self> {
-        Self::start_with(endpoint, client_home, identity, |handle, connector| {
-            BrowserProxyServer::start(handle, connector)
-        })
+        Self::start_with(
+            endpoint,
+            client_home,
+            identity,
+            None,
+            |handle, connector| BrowserProxyServer::start(handle, connector),
+        )
     }
 
     fn start_with(
         endpoint: &str,
         client_home: &Path,
         identity: ClientIdentity,
+        routed_server_id: Option<String>,
         start_server: impl FnOnce(
             &tokio::runtime::Handle,
             Arc<TunnelConnector>,
@@ -188,7 +243,12 @@ impl HostBrowserProxy {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let connector = Arc::new(TunnelConnector::new(endpoint, client_home, identity));
+        let connector = Arc::new(TunnelConnector::new(
+            endpoint,
+            client_home,
+            identity,
+            routed_server_id,
+        ));
         let server = match start_server(runtime.handle(), connector) {
             Ok(server) => server,
             Err(error) => {
@@ -241,6 +301,7 @@ mod tests {
             "http://127.0.0.1:6767",
             std::path::Path::new("/tmp"),
             crate::test_support::desktop_identity(),
+            None,
             |_handle, _connector| {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::AddrInUse,

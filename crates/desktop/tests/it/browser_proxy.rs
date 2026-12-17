@@ -78,7 +78,8 @@ async fn browser_proxy_tunnels_loopback_through_daemon_and_reuses_tunnel() {
     .unwrap();
     let endpoint = daemon.local_addr().to_string();
     let (echo_port, echo_task) = start_echo().await;
-    let proxy = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
+    let proxy =
+        HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity(), None).unwrap();
     assert_eq!(proxy.endpoint(), endpoint);
 
     socks5_echo(proxy.port(), echo_port, b"ping-one").await;
@@ -108,8 +109,10 @@ async fn browser_proxy_acquire_shares_instance_and_restarts_after_drop() {
     let endpoint = daemon.local_addr().to_string();
     let (echo_port, echo_task) = start_echo().await;
 
-    let first = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
-    let second = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
+    let first =
+        HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity(), None).unwrap();
+    let second =
+        HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity(), None).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(first.port(), second.port());
     socks5_echo(first.port(), echo_port, b"shared").await;
@@ -123,7 +126,8 @@ async fn browser_proxy_acquire_shares_instance_and_restarts_after_drop() {
         "proxy must stop after last owner drops"
     );
 
-    let restarted = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
+    let restarted =
+        HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity(), None).unwrap();
     assert!(
         weak.upgrade().is_none(),
         "acquire must start a fresh instance"

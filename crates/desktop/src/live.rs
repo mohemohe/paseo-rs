@@ -146,6 +146,7 @@ fn refresh_browser_proxy(state: &mut State) {
             connect_listen.as_str(),
             &home,
             bridge::desktop_identity(),
+            None,
         ) {
             Ok(proxy) => {
                 let port = proxy.port();
