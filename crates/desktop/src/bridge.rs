@@ -6972,7 +6972,7 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::RetryTimeline { agent_id }) => {
-                            if viewed.focused.as_ref() == Some(&agent_id) && directory.ready() && live.timeline_ready_for(&agent_id) {
+                            if can_retry_timeline(&viewed, &directory, &live, &agent_id) {
                                 live.requested.remove(&agent_id);
                                 live.confirmed.remove(&agent_id);
                                 request_agent_fetch(&control_commands, &mut directory, &agent_id, &mut live, events, waker);
@@ -7958,6 +7958,17 @@ fn refetch_replaced_timeline(
         );
     }
     true
+}
+
+/// Whether a timeline retry may fetch history for `agent_id`: the agent is shown in a pane
+/// (not necessarily focused), the directory is loaded, and its timeline subscription is ready.
+fn can_retry_timeline(
+    viewed: &ViewedAgents,
+    directory: &DirectoryState,
+    live: &LiveSubscriptions,
+    agent_id: &str,
+) -> bool {
+    viewed.visible.contains(agent_id) && directory.ready() && live.timeline_ready_for(agent_id)
 }
 
 impl LiveSubscriptions {
@@ -13783,6 +13794,43 @@ mod live_subscription_tests {
         assert!(live.routes_event(Some(&id("sub-events"))));
         assert!(!live.routes_event(Some(&id("sub-other"))));
         assert!(live.routes_event(None));
+    }
+
+    #[test]
+    fn retry_is_allowed_for_a_visible_but_unfocused_agent() {
+        let mut live = owned();
+        let (request, _) = live
+            .begin_timeline_request(["agent-a", "agent-b"])
+            .expect("timeline request");
+        live.observe(&timeline_response(&request, Some("sub")))
+            .expect("accepted");
+        let subscribe = SubscribeRequest {
+            subscription_id: None,
+        };
+        let mut directory = DirectoryState::new(
+            DirectorySubscription::requested(id("workspaces"), &subscribe),
+            DirectorySubscription::requested(id("agents"), &subscribe),
+        );
+        let mut viewed = ViewedAgents {
+            focused: Some(id("agent-b")),
+            visible: BTreeSet::from([id("agent-b")]),
+        };
+        assert!(!can_retry_timeline(&viewed, &directory, &live, "agent-a"));
+        viewed.visible.insert(id("agent-a"));
+        assert!(!can_retry_timeline(&viewed, &directory, &live, "agent-a"));
+        directory.workspaces_loaded = true;
+        directory.agents_loaded = true;
+        assert!(
+            can_retry_timeline(&viewed, &directory, &live, "agent-a"),
+            "a visible but unfocused agent's retry is accepted"
+        );
+        assert!(can_retry_timeline(&viewed, &directory, &live, "agent-b"));
+        assert!(!can_retry_timeline(
+            &viewed,
+            &directory,
+            &live,
+            "agent-hidden"
+        ));
     }
 }
 
