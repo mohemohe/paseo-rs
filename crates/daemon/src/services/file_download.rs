@@ -168,11 +168,11 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             key.eq_ignore_ascii_case(name).then_some(value.trim())
         })
     };
-    if let Some(policy) = policy {
-        if !header("Host").is_some_and(|h| policy.borrow().allows_host(h)) {
-            reject(&mut writer, "403 Forbidden", "Invalid Host header").await?;
-            return Ok(None);
-        }
+    if let Some(policy) = policy
+        && !header("Host").is_some_and(|h| policy.borrow().allows_host(h))
+    {
+        reject(&mut writer, "403 Forbidden", "Invalid Host header").await?;
+        return Ok(None);
     }
     if status {
         if let Some(hash) = services.password.hash() {
