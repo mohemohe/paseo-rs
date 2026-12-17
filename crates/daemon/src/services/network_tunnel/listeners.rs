@@ -16,6 +16,38 @@ use tokio::{
 
 pub(crate) type Accepted = (Incoming, watch::Receiver<()>);
 
+fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+    // Binding an ephemeral socket succeeds only for addresses assigned to this
+    // host, which is the interface list without an extra dependency.
+    std::net::TcpListener::bind(SocketAddr::new(ip, 0)).is_ok()
+}
+
+fn owns_address(listener: SocketAddr, dest: SocketAddr) -> bool {
+    use std::net::IpAddr;
+    if listener.port() != dest.port() {
+        return false;
+    }
+    let bind = listener.ip().to_canonical();
+    let dest = dest.ip().to_canonical();
+    if bind.is_unspecified() {
+        // A wildcard socket serves local addresses of its own family; an IPv6
+        // wildcard may also be dual-stack and accept IPv4-mapped destinations.
+        let family = match bind {
+            IpAddr::V4(_) => dest.is_ipv4(),
+            IpAddr::V6(_) => true,
+        };
+        family && is_local_ip(dest)
+    } else {
+        // Connecting to an unspecified address of the same family reaches the
+        // loopback socket on Linux and macOS.
+        bind == dest
+            || (bind.is_loopback() && dest.is_unspecified() && bind.is_ipv4() == dest.is_ipv4())
+    }
+}
+
 struct Active {
     extra: Arc<ExtraListener>,
     task: JoinHandle<()>,
@@ -70,16 +102,8 @@ impl Manager {
     }
 
     pub fn owns_destination(&self, addresses: &[SocketAddr]) -> bool {
-        self.bound_addresses().any(|listener| {
-            let ip = listener.ip().to_canonical();
-            addresses.iter().any(|addr| {
-                let dest = addr.ip().to_canonical();
-                listener.port() == addr.port()
-                    && (ip == dest
-                        || ip.is_unspecified()
-                        || (ip.is_loopback() && (dest.is_loopback() || dest.is_unspecified())))
-            })
-        })
+        self.bound_addresses()
+            .any(|listener| addresses.iter().any(|addr| owns_address(listener, *addr)))
     }
 
     pub fn removing_endpoint(&self, endpoint: SocketAddr, desired: &[String]) -> bool {
@@ -177,6 +201,45 @@ mod tests {
         }
     }
 
+    fn addr(ip: &str, port: u16) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), port)
+    }
+
+    #[test]
+    fn wildcard_bind_matches_only_local_destinations() {
+        let manager = Manager::new(Some(addr("0.0.0.0", 8080)));
+        assert!(manager.owns_destination(&[addr("127.0.0.1", 8080)]));
+        assert!(manager.owns_destination(&[addr("0.0.0.0", 8080)]));
+        assert!(manager.owns_destination(&[addr("::ffff:127.0.0.1", 8080)]));
+        assert!(!manager.owns_destination(&[addr("192.0.2.1", 8080)]));
+        assert!(!manager.owns_destination(&[addr("::1", 8080)]));
+        assert!(!manager.owns_destination(&[addr("127.0.0.1", 8081)]));
+    }
+
+    #[test]
+    fn v4_mapped_wildcard_bind_matches_local_destinations() {
+        let manager = Manager::new(Some(addr("::ffff:0.0.0.0", 8080)));
+        assert!(manager.owns_destination(&[addr("127.0.0.1", 8080)]));
+        assert!(manager.owns_destination(&[addr("0.0.0.0", 8080)]));
+        assert!(!manager.owns_destination(&[addr("192.0.2.1", 8080)]));
+    }
+
+    #[test]
+    fn specific_bind_matches_only_equivalent_addresses() {
+        let manager = Manager::new(Some(addr("127.0.0.1", 8080)));
+        assert!(manager.owns_destination(&[addr("127.0.0.1", 8080)]));
+        assert!(manager.owns_destination(&[addr("::ffff:127.0.0.1", 8080)]));
+        assert!(manager.owns_destination(&[addr("0.0.0.0", 8080)]));
+        assert!(!manager.owns_destination(&[addr("::1", 8080)]));
+        assert!(!manager.owns_destination(&[addr("127.0.0.2", 8080)]));
+        assert!(!manager.owns_destination(&[addr("::", 8080)]));
+
+        let manager = Manager::new(Some(addr("::1", 8080)));
+        assert!(manager.owns_destination(&[addr("::1", 8080)]));
+        assert!(manager.owns_destination(&[addr("::", 8080)]));
+        assert!(!manager.owns_destination(&[addr("0.0.0.0", 8080)]));
+    }
+
     #[tokio::test]
     async fn occupied_address_retries_then_stops() {
         let (address, occupied) = occupy().await;
@@ -194,8 +257,15 @@ mod tests {
         .await
         .unwrap();
         assert!(manager.owns_destination(&[address]));
-        let alias = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), address.port());
+        let alias = SocketAddr::new(
+            std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1).into(),
+            address.port(),
+        );
         assert!(manager.owns_destination(&[alias]));
+        assert!(!manager.owns_destination(&[SocketAddr::new(
+            std::net::Ipv6Addr::LOCALHOST.into(),
+            address.port()
+        )]));
         let task = manager.active.read().unwrap()[0].task.abort_handle();
         manager.remove(|_| true).await;
         assert!(task.is_finished());

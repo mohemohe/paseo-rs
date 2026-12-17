@@ -1641,7 +1641,7 @@ pub(crate) async fn run_session(
                                 .permissions
                                 .as_deref()
                                 .unwrap_or_default(),
-                            password_unset: !services.password.configured(),
+                            password: Arc::clone(&services.password),
                         },
                         &mut reader,
                         &outbound,
