@@ -450,6 +450,82 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_composer_drafts_survive_view_changes_and_clear_only_on_success() {
+        let (mut state, received, _events) = remote_state(false);
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("draft-review");
+
+        // Switching to another remote agent starts empty and keeps the old draft.
+        state.open_remote_agent("remote", "agent-other");
+        assert!(state.remote_agent.as_ref().unwrap().draft.text.is_empty());
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("draft-other");
+
+        // Reopening the same remote agent (e.g. from its notification) restores its draft.
+        state.open_remote_agent("remote", "agent-review");
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().draft.text,
+            "draft-review"
+        );
+        state.open_remote_agent("remote", "agent-other");
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().draft.text,
+            "draft-other"
+        );
+
+        // Leaving the remote view for a local agent keeps the draft too.
+        state.close_remote_agent();
+        state.open_remote_agent("remote", "agent-other");
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().draft.text,
+            "draft-other"
+        );
+
+        // A failed send keeps the draft, even after leaving and returning.
+        state.send_remote_message();
+        let sends = remote_sends(&received);
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        state.apply_remote_message_sent(
+            "remote".into(),
+            "agent-other".into(),
+            sends[0].3,
+            Err("offline".into()),
+        );
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().draft.text,
+            "draft-other"
+        );
+        state.open_remote_agent("remote", "agent-review");
+        state.open_remote_agent("remote", "agent-other");
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().draft.text,
+            "draft-other"
+        );
+
+        // A successful send clears only the sent agent's draft.
+        state.send_remote_message();
+        let sends = remote_sends(&received);
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        state.apply_remote_message_sent("remote".into(), "agent-other".into(), sends[0].3, Ok(()));
+        assert!(state.remote_agent.as_ref().unwrap().draft.text.is_empty());
+        state.open_remote_agent("remote", "agent-review");
+        assert_eq!(
+            state.remote_agent.as_ref().unwrap().draft.text,
+            "draft-review"
+        );
+        state.open_remote_agent("remote", "agent-other");
+        assert!(state.remote_agent.as_ref().unwrap().draft.text.is_empty());
+    }
+
+    #[test]
     fn remote_agent_composer_send_button_keeps_draft_and_shows_failure() {
         let (state, received, events) = remote_state(false);
         let mut rt = runtime(state);

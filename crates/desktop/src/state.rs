@@ -1718,6 +1718,8 @@ pub struct State {
     pub(crate) history_controls: HistoryControls,
     /// The remote agent view opened from a peer link, while shown.
     pub(crate) remote_agent: Option<RemoteAgentView>,
+    /// Composer text of remote agents kept across view changes, by `(server_id, agent_id)`.
+    remote_drafts: BTreeMap<(String, String), String>,
     next_remote_request: u64,
     /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
     remote_agent_refresh_pending: bool,
@@ -2120,9 +2122,9 @@ impl Default for State {
             support: Default::default(),
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
+            connected_hosts_loaded: false,
             managed_host: None,
             remote_settings: RemoteSettings::default(),
-            connected_hosts_loaded: false,
             host_management: HostManagement::default(),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
@@ -2146,6 +2148,7 @@ impl Default for State {
             find: Default::default(),
             history_controls: Default::default(),
             remote_agent: None,
+            remote_drafts: BTreeMap::new(),
             next_remote_request: 0,
             remote_agent_refresh_pending: false,
             sidebar_archived: Vec::new(),
@@ -2224,6 +2227,7 @@ impl State {
         self.composer.clear();
         self.composer_drafts.clear();
         self.composer_owner = None;
+        self.remote_drafts.clear();
         self.pending_permission = None;
         self.permission_responses.clear();
         self.permission_drafts.clear();
@@ -3251,9 +3255,27 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
+    fn store_remote_draft(&mut self, server_id: &str, agent_id: &str, draft: &TextEdit) {
+        let key = (server_id.to_owned(), agent_id.to_owned());
+        if draft.text.is_empty() {
+            self.remote_drafts.remove(&key);
+        } else {
+            self.remote_drafts.insert(key, draft.text.clone());
+        }
+    }
+
     /// Opens a read-only view of an agent on another host, keeping the local workspace
-    /// selection and timeline caches untouched.
+    /// selection and timeline caches untouched. The composer draft of the view being replaced
+    /// is kept for its own `(server_id, agent_id)` and the target's draft is restored (#526).
     pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        if let Some(previous) = self.remote_agent.take() {
+            self.store_remote_draft(&previous.server_id, &previous.agent_id, &previous.draft);
+        }
+        let restored_draft = self
+            .remote_drafts
+            .get(&(server_id.to_owned(), agent_id.to_owned()))
+            .cloned()
+            .unwrap_or_default();
         let host_label = self
             .connected_hosts
             .iter()
@@ -3295,7 +3317,7 @@ impl State {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
-            draft: TextEdit::new(""),
+            draft: TextEdit::new(restored_draft),
             sending: false,
             send_request_id: 0,
             send_error: None,
@@ -3305,7 +3327,9 @@ impl State {
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
-        self.remote_agent = None;
+        if let Some(view) = self.remote_agent.take() {
+            self.store_remote_draft(&view.server_id, &view.agent_id, &view.draft);
+        }
         self.remote_agent_refresh_pending = false;
     }
 
@@ -3372,7 +3396,7 @@ impl State {
         request_id: u64,
         result: Result<(), String>,
     ) {
-        let accepted = {
+        let failed_draft = {
             let Some(view) = self.remote_agent.as_mut() else {
                 return;
             };
@@ -3387,16 +3411,28 @@ impl State {
                 Ok(()) => {
                     view.draft.clear();
                     view.send_error = None;
-                    true
+                    None
                 }
                 Err(message) => {
                     view.send_error = Some(message);
-                    false
+                    Some(view.draft.text.clone())
                 }
             }
         };
-        if accepted {
-            self.refresh_remote_agent();
+        let key = (server_id, agent_id);
+        match failed_draft {
+            None => {
+                // Only an accepted send clears the stored draft (#526).
+                self.remote_drafts.remove(&key);
+                self.refresh_remote_agent();
+            }
+            Some(draft) => {
+                if draft.is_empty() {
+                    self.remote_drafts.remove(&key);
+                } else {
+                    self.remote_drafts.insert(key, draft);
+                }
+            }
         }
     }
 
@@ -5671,6 +5707,7 @@ pub(crate) fn rename_host(state: &mut State) {
 
 pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     let changed_host = host_id(state) != Some(info.server_id.as_str());
+    state.connected_hosts_loaded = false;
     if changed_host {
         state.fail_remote_agent_request();
     }
@@ -5707,7 +5744,6 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         crate::sidebar_labels::host_changed(state);
         state.reset_settings_name();
         state.host_providers = None;
-    state.connected_hosts_loaded = false;
         state.provider_settings = ProviderSettings::default();
     }
 }
