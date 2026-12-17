@@ -1976,7 +1976,14 @@ async fn source_update_preview_runs_plugins_concurrently_and_keeps_order() {
         accepted_rx.try_recv().is_err(),
         "unexpected extra git remote connection"
     );
-    drop(connections);
+    // Close remotes in reverse input order with pauses between them so previews finish
+    // out of order (d-slow first, b-slow last). The response must still keep input order.
+    while let Some(connection) = connections.pop() {
+        drop(connection);
+        if !connections.is_empty() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
     accept_task.abort();
 
     let payload = match receive_session_message_within(&mut client, Duration::from_secs(10)).await {
