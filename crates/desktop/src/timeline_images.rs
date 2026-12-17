@@ -8,6 +8,8 @@ use rune::{Image, ImageCache, ImageLimits};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
@@ -20,13 +22,16 @@ struct Cache {
     pending: HashMap<Source, Pending>,
     finished: VecDeque<(Source, Option<Image>)>,
     versions: HashMap<u64, u64>,
-    decoder: Option<Sender<DecodeJob>>,
+    decoder: Option<Sender<ImageJob>>,
+    downloader: Option<Sender<ImageJob>>,
+    failed_urls: HashSet<String>,
 }
 
 #[derive(Eq, PartialEq, Hash)]
 enum Source {
     // Keep a digest rather than a second copy of each embedded image.
     Data([u8; 32]),
+    Web(String),
     File {
         server_id: String,
         cwd: String,
@@ -87,19 +92,65 @@ fn data_payload(source: &str) -> Option<&str> {
         .then_some(data)
 }
 
-type DecodeJob = (String, ProjectReply<Option<Vec<u8>>>);
+const MAX_WEB_BYTES: u64 = 20 * 1024 * 1024;
 
-fn decoder(wake: Option<rune::Waker>) -> Sender<DecodeJob> {
-    let (tx, rx) = mpsc::channel::<DecodeJob>();
-    // One worker per window, started only for embedded images.
+fn read_web_image(input: impl Read) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input.take(MAX_WEB_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_WEB_BYTES).then_some(bytes)
+}
+
+fn download(url: &str) -> Option<Vec<u8>> {
+    if !file_links::is_web_link(url) {
+        return None;
+    }
+    // Ignore curlrc and disable URL globbing so one source yields one response.
+    let mut child = Command::new("curl")
+        .args([
+            "--disable",
+            "--globoff",
+            "--silent",
+            "--fail",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-time",
+            "20",
+            "--max-filesize",
+        ])
+        .arg(MAX_WEB_BYTES.to_string())
+        .args(["--output", "-", "--", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let bytes = child.stdout.take().and_then(read_web_image);
+    if bytes.is_none() {
+        let _ = child.kill();
+    }
+    child.wait().ok()?.success().then_some(())?;
+    bytes
+}
+
+fn decode_data(data: &str) -> Option<Vec<u8>> {
+    BASE64_STANDARD
+        .decode(data)
+        .ok()
+        .filter(|v| v.len() as u64 <= MAX_MESSAGE_IMAGE_BYTES)
+}
+
+type ImageJob = (String, ProjectReply<Option<Vec<u8>>>);
+
+// Separate queues keep slow downloads from blocking embedded images.
+fn worker(wake: Option<rune::Waker>, load: fn(&str) -> Option<Vec<u8>>) -> Sender<ImageJob> {
+    let (tx, rx) = mpsc::channel::<ImageJob>();
     std::thread::spawn(move || {
-        for (data, reply) in rx {
-            reply.send(
-                BASE64_STANDARD
-                    .decode(data)
-                    .ok()
-                    .filter(|v| v.len() as u64 <= MAX_MESSAGE_IMAGE_BYTES),
-            );
+        for (source, reply) in rx {
+            reply.send(load(&source));
             if let Some(wake) = &wake {
                 wake();
             }
@@ -161,11 +212,13 @@ impl Images {
             let data = data_payload(src);
             let key = if let Some(data) = data {
                 Source::Data(Sha256::digest(data.as_bytes()).into())
+            } else if file_links::is_web_link(src) {
+                if images.0.borrow().failed_urls.contains(src) {
+                    return None;
+                }
+                Source::Web(src.to_owned())
             } else {
-                if src.starts_with("data:")
-                    || src.starts_with("blob:")
-                    || file_links::is_web_link(src)
-                {
+                if src.starts_with("data:") || src.starts_with("blob:") {
                     return None;
                 }
                 let (cwd, path) = file_target(src, &cwd)?;
@@ -187,8 +240,13 @@ impl Images {
             match &key {
                 Source::Data(_) => cache
                     .decoder
-                    .get_or_insert_with(|| decoder(wake.clone()))
+                    .get_or_insert_with(|| worker(wake.clone(), decode_data))
                     .send((data?.into(), reply))
+                    .ok()?,
+                Source::Web(url) => cache
+                    .downloader
+                    .get_or_insert_with(|| worker(wake.clone(), download))
+                    .send((url.clone(), reply))
                     .ok()?,
                 Source::File {
                     server_id,
@@ -221,6 +279,7 @@ impl Images {
             pending,
             finished,
             versions,
+            failed_urls,
             ..
         } = &mut *images;
         let mut changed = false;
@@ -245,6 +304,13 @@ impl Images {
                 Load::Decoding(image) if image.error().is_none() => Some(image),
                 _ => None,
             };
+            // Failed URLs survive eviction from the decoded image cache.
+            if image.is_none()
+                && let Source::Web(url) = key
+            {
+                failed_urls.insert(url);
+                continue;
+            }
             finished.push_back((key, image));
             while finished.len() > 64
                 || finished
@@ -315,7 +381,7 @@ fn file_requests_deduplicate_within_one_daemon_and_directory() {
     let resolve = |reply, server, cwd| images.resolver(reply, Some(server), cwd, &state);
     let first = resolve(1, "a", "/one");
     for unsupported in [
-        "https://host/image",
+        "ftp://host/image",
         "blob:test",
         "data:text/plain;base64,eA==",
     ] {
@@ -344,4 +410,40 @@ fn file_requests_deduplicate_within_one_daemon_and_directory() {
     }
     assert!(first("x.png").is_none());
     assert!(rx.try_recv().is_err(), "a failed read stays a glyph");
+}
+
+#[test]
+fn web_images_use_bounded_downloads_and_cache_failures() {
+    assert!(download("file:///tmp/image.png").is_none());
+    assert!(read_web_image(std::io::repeat(0)).is_none());
+    let state = crate::State::default();
+    let images = &state.compose.markdown_images;
+    let (tx, rx) = mpsc::channel();
+    images.0.borrow_mut().downloader = Some(tx);
+    let resolve = images.resolver(1, None, "", &state);
+    let png = rune::FramePixels {
+        width: 1,
+        height: 1,
+        scale: 1.0,
+        rgba: vec![255; 4].into(),
+    }
+    .to_png()
+    .unwrap();
+    let cache = &state.compose.image_cache;
+    assert!(
+        load_preview(cache, read_web_image(&png[..]).unwrap())
+            .wait()
+            .is_ok()
+    );
+    for url in ["http://host/a.png", "HTTPS://host/b.png?q=1"] {
+        assert!(resolve(url).is_some());
+        assert!(resolve(url).is_some());
+        let (source, reply) = rx.try_recv().unwrap();
+        assert_eq!(source, url);
+        reply.send(None);
+        assert!(images.poll(cache));
+        assert!(resolve(url).is_none());
+        assert!(rx.try_recv().is_err());
+    }
+    assert_eq!(images.version(1), 2);
 }
