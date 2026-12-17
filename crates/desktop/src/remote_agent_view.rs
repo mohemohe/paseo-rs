@@ -963,6 +963,7 @@ mod tests {
             agent_id,
             message_id,
             mode,
+            ..
         } = command
         else {
             unreachable!()
