@@ -294,7 +294,7 @@ impl State {
             return;
         };
         let key = ComposerDraftKey::new(&workspace.id, agent_id);
-        let server_id = crate::state::host_id(self).map(str::to_owned);
+        let server_id = crate::state::displayed_host(self).map(str::to_owned);
         let now = Instant::now();
         let attachments = item
             .attachments

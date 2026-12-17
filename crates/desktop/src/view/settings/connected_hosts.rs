@@ -104,7 +104,7 @@ fn cancel(state: &mut State) {
 pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = state.settings.lang();
     let form = &state.host_management;
-    if !state.host_supports("connectedHosts") || (!form.adding && form.removing.is_none()) {
+    if !state.manager_supports("connectedHosts") || (!form.adding && form.removing.is_none()) {
         return;
     }
     let can_submit = state.is_connected() && !form.pending;

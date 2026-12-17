@@ -660,7 +660,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ConnectedHosts { server_id, result } => {
                 if let Ok(directory) = &result
                     && crate::state::host_id(state) == Some(server_id.as_str())
-                    && state.host_supports("connectedHosts")
+                    && state.manager_supports("connectedHosts")
                 {
                     state.peer_senders.get_mut().retain(|(server, _), lookup| {
                         if !matches!(lookup, crate::state::PeerLookup::Failed) {
@@ -1109,7 +1109,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if let Some(epoch) = epoch {
                     state.apply_timeline_retirements(&agent_id, &epoch, &retirements);
                 }
-                let server_id = crate::state::host_id(state).map(str::to_owned);
+                let server_id = crate::state::displayed_host(state).map(str::to_owned);
                 composer::load_message_thumbnails(state, server_id.as_deref(), &entries);
                 let prompts = entries.iter().any(|entry| entry.kind == TimelineKind::User);
                 state.merge_live_agent_history(&agent_id, entries, older_request.is_some());
@@ -1125,7 +1125,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_live_agent_timeline(&agent_id, keep_epoch.as_deref(), keep_after);
             }
             BridgeEvent::AgentTimeline { agent_id, entry } => {
-                let server_id = crate::state::host_id(state).map(str::to_owned);
+                let server_id = crate::state::displayed_host(state).map(str::to_owned);
                 composer::load_message_thumbnails(
                     state,
                     server_id.as_deref(),

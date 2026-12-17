@@ -1,4 +1,4 @@
-use crate::state::{HistoryState, Page, PeerLookup, State, host_id, select_agent};
+use crate::state::{HistoryState, Page, PeerLookup, State, displayed_host, select_agent};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct AgentLink {
@@ -63,7 +63,7 @@ pub fn parse_agent_link(url: &str) -> Option<AgentLink> {
 }
 
 pub(crate) fn resolve(state: &mut State) {
-    let Some((link, server)) = state.pending_agent_link.as_ref().zip(host_id(state)) else {
+    let Some((link, server)) = state.pending_agent_link.as_ref().zip(displayed_host(state)) else {
         return;
     };
     if link.server_id != server {
@@ -81,7 +81,7 @@ pub(crate) fn resolve(state: &mut State) {
             return;
         }
         // A cold launch can deliver ServerInfo before the first host directory.
-        if !state.connected_hosts_loaded && state.host_supports("connectedHosts") {
+        if !state.connected_hosts_loaded && state.manager_supports("connectedHosts") {
             return;
         }
         state.pending_agent_link = None;

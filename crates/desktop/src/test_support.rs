@@ -90,6 +90,21 @@ pub fn host_id(state: &State) -> Option<&str> {
     state::host_id(state)
 }
 
+/// Switch the displayed session to a connected host (empty or the manager id returns to the manager).
+pub fn select_host(state: &mut State, server_id: &str) {
+    state::select_host(state, server_id)
+}
+
+/// The host whose session the window displays.
+pub fn displayed_host_id(state: &State) -> String {
+    state::displayed_host_id(state)
+}
+
+/// Whether the displayed host's workspace directory has arrived.
+pub fn directory_loaded(state: &State) -> bool {
+    state.directory_loaded
+}
+
 /// Check a negotiated host feature.
 pub fn host_supports(state: &State, feature: &str) -> bool {
     state.host_supports(feature)

@@ -1693,7 +1693,7 @@ fn editor_scope(state: &State) -> Option<String> {
     if !state.live_mode {
         return None;
     }
-    let server = state.server_info.as_ref()?.server_id.trim();
+    let server = crate::state::displayed_host(state)?.trim();
     let project = state.selected_workspace()?.project_id.trim();
     (!server.is_empty() && !project.is_empty())
         .then(|| crate::preferences::preferred_editor_key(server, project))

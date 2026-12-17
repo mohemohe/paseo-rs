@@ -5637,3 +5637,77 @@ fn rewind_restores_only_empty_conversation_composers_after_retirement() {
         }
     }
 }
+
+#[test]
+fn select_host_switches_the_displayed_host_and_returns_to_the_manager() {
+    use crate::state::{
+        ServerInfoView, apply_server_info, displayed_host_id, displayed_host_label,
+        host_display_label, host_id, select_host,
+    };
+    let mut state = State::default();
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let next_host = |received: &std::sync::mpsc::Receiver<BridgeCommand>| {
+        received.try_iter().find_map(|command| match command {
+            BridgeCommand::SelectHost { server_id } => Some(server_id),
+            _ => None,
+        })
+    };
+    apply_server_info(
+        &mut state,
+        ServerInfoView {
+            server_id: "manager".into(),
+            hostname: Some("This Mac".into()),
+            features: ["connectedHosts".into()].into(),
+            ..Default::default()
+        },
+    );
+    let _ = next_host(&received);
+    assert_eq!(host_id(&state), Some("manager"));
+    assert_eq!(displayed_host_id(&state), "manager");
+
+    select_host(&mut state, "peer");
+    assert_eq!(state.active_host.as_deref(), Some("peer"));
+    assert_eq!(host_id(&state), Some("manager"));
+    assert_eq!(displayed_host_id(&state), "peer");
+    assert_eq!(next_host(&received).as_deref(), Some("peer"));
+
+    // The routed host's handshake replaces the session info but keeps the manager identity.
+    apply_server_info(
+        &mut state,
+        ServerInfoView {
+            server_id: "peer".into(),
+            hostname: Some("Peer Mac".into()),
+            features: ["fsEntryOps".into()].into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(state.active_host.as_deref(), Some("peer"));
+    assert_eq!(host_id(&state), Some("manager"));
+    assert_eq!(displayed_host_id(&state), "peer");
+    assert_eq!(host_display_label(&state), "This Mac");
+    assert_eq!(displayed_host_label(&state), "Peer Mac");
+    assert!(state.host_supports("fsEntryOps"));
+    assert!(state.manager_supports("connectedHosts"));
+    assert!(!state.manager_supports("fsEntryOps"));
+
+    select_host(&mut state, "manager");
+    assert_eq!(state.active_host, None);
+    assert_eq!(displayed_host_id(&state), "manager");
+    let _ = received.try_iter().count();
+    assert_eq!(next_host(&received), None);
+
+    // Selecting the manager again, or an empty id, is a no-op.
+    select_host(&mut state, "");
+    assert_eq!(state.active_host, None);
+    assert_eq!(next_host(&received), None);
+
+    // An empty id also returns from a remote host to the manager.
+    select_host(&mut state, "peer");
+    assert_eq!(state.active_host.as_deref(), Some("peer"));
+    assert_eq!(next_host(&received).as_deref(), Some("peer"));
+    select_host(&mut state, "");
+    assert_eq!(state.active_host, None);
+    assert_eq!(displayed_host_id(&state), "manager");
+    assert_eq!(next_host(&received).as_deref(), Some(""));
+}

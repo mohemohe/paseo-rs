@@ -2854,7 +2854,7 @@ fn selected_catalog(state: &State) -> CatalogKey {
         return CatalogKey::new(&remote.server_id, Some(remote.session.config.cwd.as_str()));
     }
     CatalogKey::new(
-        crate::state::host_id(state).unwrap_or_default(),
+        &crate::state::displayed_host_id(state),
         state
             .selected_workspace()
             .map(|workspace| workspace.path.as_str()),
@@ -5096,7 +5096,8 @@ fn cache_message_image(
     let bytes = bytes.map(Arc::<[u8]>::from);
     let key = message_image_key(server_id, &path);
     // A failed read from a peer must never fall back to the desktop's own filesystem.
-    let allow_local = server_id.is_none_or(|server| crate::state::host_id(state) == Some(server));
+    let allow_local =
+        server_id.is_none_or(|server| crate::state::displayed_host(state) == Some(server));
     let failed_bytes = Arc::<[u8]>::from(&[][..]);
     if matches!(
         &state.compose.lightbox,
@@ -5172,7 +5173,7 @@ fn load_message_thumbnails_at(
     // Past a few dozen, the thumbnails no timeline shows any more (one reset, or an agent
     // gone) are dropped.
     if state.compose.message_thumbnails.len() > MAX_MESSAGE_THUMBNAILS {
-        let local = crate::state::host_id(state).map(str::to_owned);
+        let local = crate::state::displayed_host(state).map(str::to_owned);
         let mut shown: HashSet<MessageImageKey> = state
             .workspaces
             .iter()

@@ -236,7 +236,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|info| info.features.contains(feature))
         } else {
-            self.host_supports(feature)
+            self.manager_supports(feature)
         }
     }
 
@@ -326,7 +326,7 @@ pub(crate) fn apply_connected_hosts(
     server_id: String,
     result: Result<HostDirectory, String>,
 ) {
-    if host_id(state) != Some(&server_id) || !state.host_supports("connectedHosts") {
+    if host_id(state) != Some(&server_id) || !state.manager_supports("connectedHosts") {
         return;
     }
     state.connected_hosts_loaded = true;
@@ -366,7 +366,7 @@ pub(crate) fn apply_connected_host_change(
     server_id: String,
     result: Result<(), String>,
 ) {
-    if host_id(state) != Some(&server_id) || !state.host_supports("connectedHosts") {
+    if host_id(state) != Some(&server_id) || !state.manager_supports("connectedHosts") {
         return;
     }
     let form = &mut state.host_management;
@@ -379,7 +379,7 @@ pub(crate) fn apply_connected_host_change(
 
 // Registry mutations always belong to the managing daemon, even with a remote selection.
 fn send_change(state: &mut State, command: impl FnOnce(String) -> BridgeCommand) {
-    if state.host_management.pending || !state.host_supports("connectedHosts") {
+    if state.host_management.pending || !state.manager_supports("connectedHosts") {
         return;
     }
     let Some(id) = host_id(state) else {

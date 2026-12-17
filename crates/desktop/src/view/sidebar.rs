@@ -2289,7 +2289,7 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .children(options),
         );
         for (key, label, action) in [
-            state.host_supports("connectedHosts").then_some((
+            state.manager_supports("connectedHosts").then_some((
                 "sidebar-host-add",
                 "ホストを追加",
                 sidebar_actions::add_host as fn(&mut State),
@@ -2333,7 +2333,7 @@ fn host_button(state: &State, t: &Theme) -> El {
     el().key("sidebar-hosts")
         .role("button")
         .label(tr(lang, "ホスト"))
-        .help(crate::state::host_display_label(state))
+        .help(crate::state::displayed_host_label(state))
         .focusable(true)
         .size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
         .center()

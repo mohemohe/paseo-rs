@@ -420,7 +420,7 @@ impl State {
             .active_segment_start_seq
             .max(window.active_segment_start_seq);
         self.apply_timeline_retirements(agent_id, &target.epoch, &window.retirements);
-        let server_id = crate::state::host_id(self).map(str::to_owned);
+        let server_id = crate::state::displayed_host(self).map(str::to_owned);
         composer::load_message_thumbnails(self, server_id.as_deref(), &window.entries);
         self.merge_live_agent_history(agent_id, window.entries, true);
         composer::forget_recorded_sends(self);

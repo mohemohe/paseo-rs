@@ -170,7 +170,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
                 .shrink()
                 .truncate()
         }));
-    if !state.host_supports("connectedHosts") {
+    if !state.manager_supports("connectedHosts") {
         return trigger;
     }
     let open = state.host_management.picker_open;

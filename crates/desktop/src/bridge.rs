@@ -659,6 +659,11 @@ pub enum BridgeCommand {
         server_id: String,
         proposals: Vec<serde_json::Value>,
     },
+    /// Switch the displayed session to a connected host (empty or the manager id returns
+    /// to the manager).
+    SelectHost {
+        server_id: String,
+    },
     FetchHostRemoteData {
         server_id: String,
     },
@@ -1403,6 +1408,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("FetchDraftControls")
                 .field(&query.draft_id)
                 .finish(),
+            Self::SelectHost { .. } => formatter.write_str("SelectHost"),
             Self::Shutdown => formatter.write_str("Shutdown"),
         }
     }
@@ -4660,6 +4666,8 @@ impl ManagerIdentity {
 struct ComposerConnector {
     lang: LangHandle,
     manager_id: String,
+    /// The connected host whose session is displayed (`None` shows the manager).
+    host: Option<String>,
     identity: ManagerIdentity,
     endpoint: String,
     home: PathBuf,
@@ -4668,11 +4676,12 @@ struct ComposerConnector {
 
 impl ComposerConnector {
     async fn connect_composer(&self) -> Result<DaemonClient, paseo_client::ClientError> {
-        let mut client = self.connect().await?;
+        let mut client = self.connect_displayed().await?;
         subscribe_command_activity(&mut client).await?;
         Ok(client)
     }
 
+    /// A connection to the manager, for manager-only requests (connected hosts, host settings).
     async fn connect(&self) -> Result<DaemonClient, paseo_client::ClientError> {
         DaemonClient::connect(
             &self.endpoint,
@@ -4681,6 +4690,23 @@ impl ComposerConnector {
             &self.identity.snapshot(),
         )
         .await
+    }
+
+    /// A connection to the host whose session is displayed.
+    async fn connect_displayed(&self) -> Result<DaemonClient, paseo_client::ClientError> {
+        match self.host.as_deref() {
+            Some(host) if host != self.manager_id => {
+                DaemonClient::connect_routed(
+                    &self.endpoint,
+                    &self.home,
+                    self.timeout,
+                    &self.identity.snapshot(),
+                    host,
+                )
+                .await
+            }
+            _ => self.connect().await,
+        }
     }
 }
 
@@ -4718,6 +4744,7 @@ enum LoopExit {
     Shutdown,
     Disconnected(String),
     RestartOwned,
+    SwitchHost,
 }
 
 enum ConnectFailureKind {
@@ -4896,6 +4923,10 @@ struct ReconnectState {
     role: crate::live::WindowRole,
     daemon: DaemonLifecycle,
     host_id: String,
+    /// The host `SelectHost` selected; `None` shows the manager.
+    active_host: Option<String>,
+    /// The managing daemon's id, learned from its own session handshake.
+    manager_id: Option<String>,
     host_tasks: JoinSet<()>,
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
@@ -4950,17 +4981,39 @@ async fn run_bridge(
             &commands,
             &mut viewed,
             &mut cache.browser_host,
+            &mut cache.active_host,
+            cache.manager_id.as_deref(),
             &events,
             &waker,
         ) {
             break;
         }
 
-        let established =
-            establish_session(&lang, &options, &mut cache.daemon, &events, &waker).await;
+        let established = establish_session(
+            &lang,
+            &options,
+            &mut cache.daemon,
+            cache.active_host.as_deref(),
+            cache.manager_id.as_deref(),
+            &events,
+            &waker,
+        )
+        .await;
         let session = match established {
             Ok(session) => session,
             Err(failure) => {
+                if cache.active_host.take().is_some() {
+                    // The selected host is unreachable: return to the manager and report it.
+                    let _ = emit(
+                        &events,
+                        &waker,
+                        BridgeEvent::Error {
+                            title: tr(lang.get(), "ホストに接続できません").to_owned(),
+                            message: failure.disconnected_reason(lang.get()),
+                        },
+                    );
+                    continue;
+                }
                 let disconnected = emit(
                     &events,
                     &waker,
@@ -4990,6 +5043,10 @@ async fn run_bridge(
         };
 
         backoff = options.reconnect_initial;
+        cache.active_host = session.host.clone();
+        if session.host.is_none() {
+            cache.manager_id = Some(session.composer_connector.manager_id.clone());
+        }
         let info = session.events_client.server_info();
         // Updates can outlive a socket. Never deliver their results to another host.
         if cache.host_id != info.server_id.as_str() {
@@ -5045,6 +5102,10 @@ async fn run_bridge(
                 cache.daemon.prepare_restart().await;
                 continue;
             }
+            LoopExit::SwitchHost => {
+                backoff = options.reconnect_initial;
+                continue;
+            }
             LoopExit::Disconnected(reason) => {
                 if !emit(
                     &events,
@@ -5081,6 +5142,8 @@ struct ConnectedSession {
     endpoint: String,
     connect_listen: ConnectListen,
     local_daemon: bool,
+    /// The connected host whose session this is (`None` is the manager).
+    host: Option<String>,
     home: PathBuf,
     usage_reports: bool,
     events_client: DaemonClient,
@@ -5222,17 +5285,31 @@ fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<Br
     }
 }
 
+fn host_selection_target(server_id: &str, manager_id: Option<&str>) -> Option<String> {
+    let server_id = server_id.trim();
+    if server_id.is_empty() || manager_id == Some(server_id) {
+        None
+    } else {
+        Some(server_id.to_owned())
+    }
+}
+
 fn drain_disconnected_commands(
     lang: Lang,
     commands: &Receiver<BridgeCommand>,
     viewed: &mut ViewedAgents,
     browser_host: &mut browser_host::BrowserHost,
+    active_host: &mut Option<String>,
+    manager_id: Option<&str>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> bool {
     loop {
         match commands.try_recv() {
             Ok(BridgeCommand::SetBrowserHost(enabled)) => browser_host.enabled = enabled,
+            Ok(BridgeCommand::SelectHost { server_id }) => {
+                *active_host = host_selection_target(&server_id, manager_id);
+            }
             Ok(
                 BridgeCommand::BrowserAutomationResponse(_)
                 | BridgeCommand::WatchFiles(_)
@@ -5786,8 +5863,21 @@ async fn wait_backoff(
             }
             _ = &mut deadline => return false,
             _ = command_tick.tick() => {
-                if drain_disconnected_commands(lang.get(), commands, viewed, &mut cache.browser_host, events, waker) {
+                let host = cache.active_host.clone();
+                if drain_disconnected_commands(
+                    lang.get(),
+                    commands,
+                    viewed,
+                    &mut cache.browser_host,
+                    &mut cache.active_host,
+                    cache.manager_id.as_deref(),
+                    events,
+                    waker,
+                ) {
                     return true;
+                }
+                if cache.active_host != host {
+                    return false;
                 }
             }
         }
@@ -5912,6 +6002,8 @@ async fn establish_session(
     lang: &LangHandle,
     options: &BridgeOptions,
     daemon: &mut DaemonLifecycle,
+    active_host: Option<&str>,
+    manager_id: Option<&str>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
@@ -5933,14 +6025,51 @@ async fn establish_session(
         desktop_identity,
     );
     let identity = manager_identity.snapshot();
-    let events_connection =
-        DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity);
-    let control_connection =
-        DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity);
-    let composer_connection =
-        DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity);
-    let (events_connection, control_connection, composer_connection) =
-        tokio::join!(events_connection, control_connection, composer_connection);
+    let mut resolved_manager_id = manager_id.map(str::to_owned);
+    let mut host = None;
+    if let Some(requested) = active_host.map(str::trim).filter(|host| !host.is_empty()) {
+        if resolved_manager_id.is_none() {
+            let probe =
+                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity)
+                    .await
+                    .map_err(ConnectFailure::client)?;
+            resolved_manager_id = Some(probe.server_info().server_id.as_str().to_owned());
+            drop(probe);
+        }
+        if resolved_manager_id.as_deref() != Some(requested) {
+            host = Some(requested.to_owned());
+        }
+    }
+    let (events_connection, control_connection, composer_connection) = match &host {
+        Some(host) => tokio::join!(
+            DaemonClient::connect_routed(
+                &endpoint,
+                &options.home,
+                options.connect_timeout,
+                &identity,
+                host,
+            ),
+            DaemonClient::connect_routed(
+                &endpoint,
+                &options.home,
+                options.connect_timeout,
+                &identity,
+                host,
+            ),
+            DaemonClient::connect_routed(
+                &endpoint,
+                &options.home,
+                options.connect_timeout,
+                &identity,
+                host,
+            ),
+        ),
+        None => tokio::join!(
+            DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
+            DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
+            DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
+        ),
+    };
     let mut events_client = events_connection.map_err(ConnectFailure::client)?;
     let mut control_client = control_connection.map_err(ConnectFailure::client)?;
     let mut composer_client = composer_connection.map_err(ConnectFailure::client)?;
@@ -5954,18 +6083,26 @@ async fn establish_session(
         .await
         .map_err(ConnectFailure::client)?;
 
+    let manager_id = match &host {
+        Some(_) => {
+            resolved_manager_id.expect("manager id resolved before opening a routed session")
+        }
+        None => events_client.server_info().server_id.as_str().to_owned(),
+    };
     directory.lang = lang.clone();
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
             lang: lang.clone(),
             identity: manager_identity,
-            manager_id: events_client.server_info().server_id.as_str().to_owned(),
+            manager_id,
+            host: host.clone(),
             endpoint: endpoint.clone(),
             home: options.home.clone(),
             timeout: options.connect_timeout,
         },
         connect_listen: ConnectListen::new(endpoint),
-        local_daemon,
+        local_daemon: local_daemon && host.is_none(),
+        host,
         endpoint: display_endpoint,
         home: options.home.clone(),
         usage_reports: options.usage_reports,
@@ -6285,6 +6422,88 @@ async fn host_providers(
         })
 }
 
+/// Keeps the manager's connected-host directory live in the UI while a routed session is shown.
+async fn run_manager_hosts_directory(
+    connector: ComposerConnector,
+    events: Sender<BridgeEvent>,
+    waker: BridgeWaker,
+    known_hosts: Arc<Mutex<Option<Vec<paseo_protocol::ConnectedHost>>>>,
+) {
+    let Ok(mut client) = manager_client(&connector, &connector.manager_id).await else {
+        return;
+    };
+    let request_id = new_request_id();
+    if client
+        .send(paseo_client::hosts_list_request(&request_id, true))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        match client.next_session_message().await {
+            Ok(SessionOutboundMessage::HostsListResponse { payload })
+                if payload.request_id == request_id =>
+            {
+                publish_connected_hosts(
+                    &connector.manager_id,
+                    payload.directory,
+                    &events,
+                    &waker,
+                    &known_hosts,
+                );
+            }
+            Ok(SessionOutboundMessage::HostsChanged { payload }) => {
+                publish_connected_hosts(
+                    &connector.manager_id,
+                    payload.directory,
+                    &events,
+                    &waker,
+                    &known_hosts,
+                );
+            }
+            Ok(_) => {}
+            Err(paseo_client::ClientError::Rpc {
+                request_id: id,
+                code,
+                message,
+                ..
+            }) if id == request_id => {
+                let _ = emit(
+                    &events,
+                    &waker,
+                    BridgeEvent::ConnectedHosts {
+                        server_id: connector.manager_id.clone(),
+                        result: Err(daemon_error_message(code, message)),
+                    },
+                );
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn publish_connected_hosts(
+    manager_id: &str,
+    directory: paseo_protocol::HostDirectory,
+    events: &Sender<BridgeEvent>,
+    waker: &BridgeWaker,
+    known_hosts: &Mutex<Option<Vec<paseo_protocol::ConnectedHost>>>,
+) {
+    *known_hosts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(directory.hosts.clone());
+    let _ = emit(
+        events,
+        waker,
+        BridgeEvent::ConnectedHosts {
+            server_id: manager_id.to_owned(),
+            result: Ok(directory),
+        },
+    );
+}
+
 async fn run_connected(
     session: ConnectedSession,
     commands: &Receiver<BridgeCommand>,
@@ -6298,6 +6517,7 @@ async fn run_connected(
         endpoint,
         connect_listen,
         local_daemon,
+        host,
         home,
         usage_reports,
         mut events_client,
@@ -6306,6 +6526,7 @@ async fn run_connected(
         composer_connector,
         mut directory,
     } = session;
+    let routed = host.is_some();
     let shown_timelines = &mut cache.shown_timelines;
     directory.shown = std::mem::take(shown_timelines);
     // Nothing of this connection was read yet: the shown rows still end where the last one did.
@@ -6313,7 +6534,7 @@ async fn run_connected(
     let (control_commands, control_command_receiver) = tokio_mpsc::channel(16);
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
-    let local = local_workspace_endpoint(&composer_connector.endpoint);
+    let local = !routed && local_workspace_endpoint(&composer_connector.endpoint);
     let checkout_connector = composer_connector.clone();
     let lang = &checkout_connector.lang;
     let mut import_listings = JoinSet::new();
@@ -6356,7 +6577,7 @@ async fn run_connected(
         events.clone(),
         waker.clone(),
         &home,
-        events_client.server_info().server_id.as_str(),
+        checkout_connector.manager_id.as_str(),
         cache.role,
         lang.clone(),
     ) {
@@ -6408,7 +6629,20 @@ async fn run_connected(
             == Some(true)
     };
     // Send on the events socket without request(), which could consume unrelated directory replies.
-    let hosts_request = supports("connectedHosts").then(new_request_id);
+    // Connected hosts belong to the manager, so a routed session reads them on its own manager connection.
+    let hosts_request = (!routed && supports("connectedHosts")).then(new_request_id);
+    let known_hosts = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<Vec<paseo_protocol::ConnectedHost>>,
+    ));
+    let manager_hosts_task = routed.then(|| {
+        let connector = checkout_connector.clone();
+        let events = events.clone();
+        let waker = waker.clone();
+        let known_hosts = known_hosts.clone();
+        tokio::spawn(async move {
+            run_manager_hosts_directory(connector, events, waker, known_hosts).await;
+        })
+    });
     let diagnostics_supported = supports("daemonDiagnostics");
     let agent_history_search = supports("agentHistorySearch");
     let archived_agents_filter = supports("archivedAgentsFilter");
@@ -6475,12 +6709,17 @@ async fn run_connected(
     let mut queue = queue::QueueRequests::new(lang.clone());
     let queue_supported = events_client.supports_agent_message_queue();
     let browser_host = &mut cache.browser_host;
+    let plugin_notifications = if routed {
+        None
+    } else {
+        live.plugin_notifications_request(&events_client)
+    };
     let initial_requests = [
         hosts_request
             .as_deref()
             .map(|id| paseo_client::hosts_list_request(id, true)),
         live.events_request(&events_client),
-        live.plugin_notifications_request(&events_client),
+        plugin_notifications,
         viewed
             .focused
             .as_deref()
@@ -6552,7 +6791,7 @@ async fn run_connected(
         if let Some((cwd, request_id)) = sidebar.checkout_request() {
             let connector = checkout_connector.clone();
             checkout_tasks.spawn(async move {
-                let Ok(mut client) = connector.connect().await else {
+                let Ok(mut client) = connector.connect_displayed().await else {
                     return Err(request_id);
                 };
                 let request = paseo_client::checkout_status_request(&request_id, &cwd);
@@ -6613,11 +6852,19 @@ async fn run_connected(
                     }
                     Ok(SessionOutboundMessage::HostsListResponse { payload })
                         if hosts_request.as_deref() == Some(&payload.request_id) => {
+                        *known_hosts
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(payload.directory.hosts.clone());
                         emit(events, waker, BridgeEvent::ConnectedHosts {
                             server_id: directory.server_id.clone(), result: Ok(payload.directory),
                         });
                     }
                     Ok(SessionOutboundMessage::HostsChanged { payload }) if hosts_request.is_some() => {
+                        *known_hosts
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(payload.directory.hosts.clone());
                         emit(events, waker, BridgeEvent::ConnectedHosts {
                             server_id: directory.server_id.clone(), result: Ok(payload.directory),
                         });
@@ -7361,15 +7608,59 @@ async fn run_connected(
                 loop {
                     match commands.try_recv() {
                         Ok(BridgeCommand::Schedule(server_id, request)) => {
-                            if server_id == checkout_connector.manager_id
+                            if !routed
+                                && server_id == checkout_connector.manager_id
                                 && !matches!(request, ScheduleRequest::RunNow(_) | ScheduleRequest::Metadata(_))
                             {
                                 schedule_directory_requested |= matches!(request, ScheduleRequest::List(_));
                                 queue_control_request(lang.get(), &control_commands, ControlCommand::Schedule(server_id, request), events, waker);
                             } else {
-                                // A routed request or long-running agent must not hold the control socket.
+                                // A routed request, or the manager while another host is shown,
+                                // must not hold the displayed session's control socket.
                                 schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
                             }
+                        }
+                        Ok(BridgeCommand::SelectHost { server_id }) => {
+                            let target = host_selection_target(
+                                &server_id,
+                                Some(checkout_connector.manager_id.as_str()),
+                            );
+                            if target == cache.active_host {
+                                continue;
+                            }
+                            if let Some(host) = &target {
+                                let known = known_hosts
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                let rejected = known.is_some_and(|hosts| {
+                                    !hosts.iter().any(|entry| {
+                                        entry.enabled
+                                            && entry.status == paseo_protocol::HostStatus::Online
+                                            && entry.server_id.as_option().is_some_and(|server| server == host)
+                                    })
+                                });
+                                if rejected {
+                                    let _ = emit(
+                                        events,
+                                        waker,
+                                        BridgeEvent::Error {
+                                            title: tr(lang.get(), "ホストに接続できません").to_owned(),
+                                            message: tr(
+                                                lang.get(),
+                                                "選択したホストに接続できません",
+                                            )
+                                            .to_owned(),
+                                        },
+                                    );
+                                    if cache.active_host.take().is_some() {
+                                        break 'connected LoopExit::SwitchHost;
+                                    }
+                                    continue;
+                                }
+                            }
+                            cache.active_host = target;
+                            break 'connected LoopExit::SwitchHost;
                         }
                         Ok(BridgeCommand::SetBrowserHost(enabled)) => {
                             if let Some(message) = browser_host.set_enabled(enabled)
@@ -7766,7 +8057,7 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::SetPluginApprovals { server_id, allowed }) => {
-                            if server_id == directory.server_id && let Some(supervisor) = &plugin_panels {
+                            if server_id == checkout_connector.manager_id && let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::SetPluginApprovals(allowed));
                             }
                         }
@@ -8000,7 +8291,7 @@ async fn run_connected(
                             let connector = checkout_connector.clone();
                             import_listings.spawn(async move {
                                 let result = async {
-                                    let mut client = connector.connect().await?;
+                                    let mut client = connector.connect_displayed().await?;
                                     client.fetch_recent_provider_sessions(options).await
                                 }.await.map_err(|error| error.to_string());
                                 BridgeEvent::ImportSessionsListed { generation, result }
@@ -8532,6 +8823,9 @@ async fn run_connected(
     }
     if let Some(mut supervisor) = plugin_panels.take() {
         supervisor.shutdown(Duration::from_secs(1));
+    }
+    if let Some(task) = manager_hosts_task {
+        task.abort();
     }
     control_task.abort();
     composer_task.abort();
@@ -9574,7 +9868,7 @@ fn spawn_entry_worker(
             if events.is_closed() {
                 break;
             }
-            let result = match connector.connect().await {
+            let result = match connector.connect_displayed().await {
                 Ok(mut client) => execute_explorer(&mut client, &command, &connector.lang).await,
                 Err(error) => Err(error.to_string()),
             };
@@ -9606,6 +9900,67 @@ fn provider_events(reply: BridgeEvent, generation: u64) -> Vec<ControlEvent> {
     }
 }
 
+/// The control connection plugin requests run on: the session's own when it shows the
+/// manager, or a manager connection opened on demand for a routed session.
+async fn plugin_control_client<'a>(
+    session: &'a mut DaemonClient,
+    connector: &ComposerConnector,
+    routed: bool,
+    manager: &'a mut Option<DaemonClient>,
+) -> Result<&'a mut DaemonClient, paseo_client::ClientError> {
+    if !routed {
+        return Ok(session);
+    }
+    if manager.is_none() {
+        *manager = Some(connector.connect().await?);
+    }
+    match manager {
+        Some(client) => Ok(client),
+        None => unreachable!("plugin manager connection was opened"),
+    }
+}
+
+async fn plugin_action_events(
+    client: Result<&mut DaemonClient, paseo_client::ClientError>,
+    lang: &LangHandle,
+    plugin_id: String,
+    action: PluginActionKind,
+) -> Vec<ControlEvent> {
+    match client {
+        Ok(client) => plugin_mutation_control_events(lang, client, plugin_id, action).await,
+        Err(error) => {
+            let (code, message) = client_error_parts(lang.get(), error);
+            vec![ControlEvent::PluginActionFinished {
+                plugin_id,
+                action,
+                outcome: PluginActionOutcome::Failed { code, message },
+            }]
+        }
+    }
+}
+
+fn fail_plugin_rpc_control(request: PluginRpcControlRequest, message: String) {
+    let PluginRpcControlRequest {
+        operation_id,
+        completion,
+        cancelled,
+        cancellations,
+        ..
+    } = request;
+    {
+        let mut cancellations = cancellations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cancellations.remove(&operation_id);
+    }
+    let result = if cancelled.load(Ordering::SeqCst) {
+        Err(HostCallError::new("plugin RPC was cancelled"))
+    } else {
+        Err(HostCallError::new(message))
+    };
+    completion.complete(result);
+}
+
 async fn control_loop(
     mut client: DaemonClient,
     connector: ComposerConnector,
@@ -9614,6 +9969,9 @@ async fn control_loop(
     events: tokio_mpsc::Sender<ControlEvent>,
 ) {
     let lang = &connector.lang;
+    // Plugins belong to the manager; a routed session runs them on a manager connection.
+    let routed = client.server_info().server_id.as_str() != connector.manager_id;
+    let mut plugin_manager: Option<DaemonClient> = None;
     // Local ids exist before the subscribe round trip so a tab can close while
     // opening. Only the ids returned by this socket's daemon go on the wire.
     let mut file_subscriptions = HashMap::<String, String>::new();
@@ -9647,10 +10005,20 @@ async fn control_loop(
         let produced: Vec<ControlEvent> = match command {
             ControlCommand::FetchPluginCatalog {
                 cached_client_bundles,
-            } => fetch_plugin_catalog_control_event(lang, &mut client, cached_client_bundles)
+            } => match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
                 .await
-                .into_iter()
-                .collect(),
+            {
+                Ok(plugin_client) => {
+                    fetch_plugin_catalog_control_event(lang, plugin_client, cached_client_bundles)
+                        .await
+                        .into_iter()
+                        .collect()
+                }
+                Err(error) => {
+                    let (code, message) = client_error_parts(lang.get(), error);
+                    vec![ControlEvent::PluginCatalogFailed { code, message }]
+                }
+            },
             ControlCommand::SubscribePluginRpc {
                 plugin_id,
                 invocation,
@@ -9673,7 +10041,15 @@ async fn control_loop(
                 Vec::new()
             }
             ControlCommand::InvokePluginRpc(request) => {
-                invoke_plugin_rpc_control(&mut client, request).await;
+                match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                    .await
+                {
+                    Ok(plugin_client) => invoke_plugin_rpc_control(plugin_client, request).await,
+                    Err(error) => {
+                        let (_, message) = client_error_parts(lang.get(), error);
+                        fail_plugin_rpc_control(request, message);
+                    }
+                }
                 Vec::new()
             }
             ControlCommand::FetchWindow(request) => {
@@ -9937,83 +10313,149 @@ async fn control_loop(
                 )
                 .await
             }
-            ControlCommand::ListPlugins => list_plugins_control_events(lang, &mut client).await,
-            ControlCommand::LoadPluginSettings => load_plugin_settings(lang, &mut client).await,
-            ControlCommand::SetPluginsEnabled { enabled } => {
-                let result = set_plugins_enabled(lang, &mut client, enabled)
+            ControlCommand::ListPlugins => {
+                match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
                     .await
-                    .map(PluginGalleryUpdate::Enabled);
-                finish_gallery_mutation(lang, &mut client, result).await
+                {
+                    Ok(plugin_client) => list_plugins_control_events(lang, plugin_client).await,
+                    Err(error) => {
+                        let (code, message) = client_error_parts(lang.get(), error);
+                        vec![ControlEvent::PluginListFailed { code, message }]
+                    }
+                }
+            }
+            ControlCommand::LoadPluginSettings => {
+                match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                    .await
+                {
+                    Ok(plugin_client) => load_plugin_settings(lang, plugin_client).await,
+                    Err(error) => vec![
+                        gallery_event(PluginGalleryUpdate::Config(None)),
+                        gallery_event(PluginGalleryUpdate::LoadFailed(plugin_error_message(
+                            lang, error,
+                        ))),
+                    ],
+                }
+            }
+            ControlCommand::SetPluginsEnabled { enabled } => {
+                match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                    .await
+                {
+                    Ok(plugin_client) => {
+                        let result = set_plugins_enabled(lang, &mut *plugin_client, enabled)
+                            .await
+                            .map(PluginGalleryUpdate::Enabled);
+                        finish_gallery_mutation(lang, &mut *plugin_client, result).await
+                    }
+                    Err(error) => {
+                        vec![gallery_event(PluginGalleryUpdate::Failed(
+                            plugin_error_message(lang, error),
+                        ))]
+                    }
+                }
             }
             ControlCommand::InstallPlugin {
                 source,
                 enable_first,
-            } => {
-                if enable_first {
-                    match set_plugins_enabled(lang, &mut client, true).await {
-                        Ok(true) => {
-                            if events
-                                .send(gallery_event(PluginGalleryUpdate::Config(Some(true))))
-                                .await
-                                .is_err()
-                            {
-                                return;
+            } => match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                .await
+            {
+                Ok(plugin_client) => {
+                    if enable_first {
+                        match set_plugins_enabled(lang, &mut *plugin_client, true).await {
+                            Ok(true) => {
+                                if events
+                                    .send(gallery_event(PluginGalleryUpdate::Config(Some(true))))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
-                        }
-                        result => {
-                            let message = result.err().unwrap_or_else(|| {
-                                tr(lang.get(), "プラグインが無効になっています").into()
-                            });
-                            if events
-                                .send(gallery_event(PluginGalleryUpdate::Failed(message)))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                            result => {
+                                let message = result.err().unwrap_or_else(|| {
+                                    tr(lang.get(), "プラグインが無効になっています").into()
+                                });
+                                if events
+                                    .send(gallery_event(PluginGalleryUpdate::Failed(message)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
+                    let result = install_plugin(lang, &mut *plugin_client, source).await;
+                    finish_gallery_mutation(lang, &mut *plugin_client, result).await
                 }
-                let result = install_plugin(lang, &mut client, source).await;
-                finish_gallery_mutation(lang, &mut client, result).await
-            }
+                Err(error) => vec![gallery_event(PluginGalleryUpdate::Failed(
+                    plugin_error_message(lang, error),
+                ))],
+            },
             ControlCommand::RemovePlugin { plugin_id } => {
-                let result = remove_plugin(lang, &mut client, plugin_id).await;
-                finish_gallery_mutation(lang, &mut client, result).await
+                match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                    .await
+                {
+                    Ok(plugin_client) => {
+                        let result = remove_plugin(lang, &mut *plugin_client, plugin_id).await;
+                        finish_gallery_mutation(lang, &mut *plugin_client, result).await
+                    }
+                    Err(error) => vec![gallery_event(PluginGalleryUpdate::Failed(
+                        plugin_error_message(lang, error),
+                    ))],
+                }
             }
             ControlCommand::EnablePlugin { plugin_id } => {
-                plugin_mutation_control_events(
+                plugin_action_events(
+                    plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                        .await,
                     lang,
-                    &mut client,
                     plugin_id,
                     PluginActionKind::Enable,
                 )
                 .await
             }
             ControlCommand::DisablePlugin { plugin_id } => {
-                plugin_mutation_control_events(
+                plugin_action_events(
+                    plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                        .await,
                     lang,
-                    &mut client,
                     plugin_id,
                     PluginActionKind::Disable,
                 )
                 .await
             }
             ControlCommand::ReloadPlugin { plugin_id } => {
-                plugin_mutation_control_events(
+                plugin_action_events(
+                    plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                        .await,
                     lang,
-                    &mut client,
                     plugin_id,
                     PluginActionKind::Reload,
                 )
                 .await
             }
             ControlCommand::FetchPluginLogs { plugin_id } => {
-                fetch_plugin_logs_control_event(lang, &mut client, plugin_id)
+                match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
                     .await
-                    .into_iter()
-                    .collect()
+                {
+                    Ok(plugin_client) => {
+                        fetch_plugin_logs_control_event(lang, plugin_client, plugin_id)
+                            .await
+                            .into_iter()
+                            .collect()
+                    }
+                    Err(error) => {
+                        let (code, message) = client_error_parts(lang.get(), error);
+                        vec![ControlEvent::PluginLogsFailed {
+                            plugin_id,
+                            code,
+                            message,
+                        }]
+                    }
+                }
             }
         };
         for event in produced {
@@ -16372,6 +16814,8 @@ mod disconnected_command_tests {
             &receiver,
             &mut ViewedAgents::default(),
             &mut Default::default(),
+            &mut None,
+            None,
             &events,
             &waker
         ));
@@ -16445,6 +16889,8 @@ mod disconnected_command_tests {
             &receiver,
             &mut viewed,
             &mut Default::default(),
+            &mut None,
+            None,
             &events,
             &waker
         ));
@@ -16546,6 +16992,8 @@ mod remote_agent_tests {
             &receiver,
             &mut ViewedAgents::default(),
             &mut Default::default(),
+            &mut None,
+            None,
             &events,
             &waker
         ));

@@ -1915,6 +1915,10 @@ pub struct State {
     pub editors: Vec<EditorTarget>,
     pub setup: SetupState,
     pub server_info: Option<ServerInfoView>,
+    /// The managing daemon's handshake while another host's session is displayed.
+    manager_server_info: Option<ServerInfoView>,
+    /// The connected host whose session the window displays; `None` shows the manager.
+    pub(crate) active_host: Option<String>,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
@@ -2365,6 +2369,8 @@ impl Default for State {
             editors: mock_editors(),
             setup: SetupState::default(),
             server_info: None,
+            manager_server_info: None,
+            active_host: None,
             support: Default::default(),
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
@@ -2847,7 +2853,7 @@ impl State {
         }
         let _ = commands.send(BridgeCommand::PluginWorkspaceInput {
             theme: self.plugin_theme.get(),
-            host_label: host_display_label(self),
+            host_label: displayed_host_label(self),
             workspace_id,
             workspace_name,
             open_panels,
@@ -4927,6 +4933,14 @@ impl State {
             .is_some_and(|server| server.features.contains(feature))
     }
 
+    /// Features of the managing daemon (connected hosts and host settings).
+    pub(crate) fn manager_supports(&self, feature: &str) -> bool {
+        self.manager_server_info
+            .as_ref()
+            .or(self.server_info.as_ref())
+            .is_some_and(|server| server.features.contains(feature))
+    }
+
     pub fn selected_workspace(&self) -> Option<&Workspace> {
         self.workspaces
             .iter()
@@ -6533,12 +6547,27 @@ pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
     state.open_menu = menu;
 }
 
-pub(crate) fn host_id(state: &State) -> Option<&str> {
+fn manager_info(state: &State) -> Option<&ServerInfoView> {
     state
-        .server_info
+        .manager_server_info
         .as_ref()
+        .or(state.server_info.as_ref())
+}
+
+/// The managing daemon's id, even while another host's session is displayed.
+pub(crate) fn host_id(state: &State) -> Option<&str> {
+    manager_info(state)
         .map(|info| info.server_id.as_str())
         .filter(|id| !id.trim().is_empty())
+}
+
+/// The host whose session the window displays: the selected host, or the manager.
+pub(crate) fn displayed_host(state: &State) -> Option<&str> {
+    state.active_host.as_deref().or_else(|| host_id(state))
+}
+
+pub(crate) fn displayed_host_id(state: &State) -> String {
+    displayed_host(state).unwrap_or_default().to_owned()
 }
 
 pub(crate) fn custom_host_label<'a>(state: &'a State, id: &str) -> Option<&'a str> {
@@ -6552,12 +6581,13 @@ pub(crate) fn custom_host_label<'a>(state: &'a State, id: &str) -> Option<&'a st
 }
 
 pub(crate) fn host_display_label(state: &State) -> String {
-    host_id(state)
+    let manager = manager_info(state);
+    manager
+        .map(|info| info.server_id.as_str())
+        .filter(|id| !id.trim().is_empty())
         .and_then(|id| custom_host_label(state, id))
         .or_else(|| {
-            state
-                .server_info
-                .as_ref()?
+            manager?
                 .hostname
                 .as_deref()
                 .map(str::trim)
@@ -6569,6 +6599,89 @@ pub(crate) fn host_display_label(state: &State) -> String {
             ConnectionStatus::Disconnected { .. } => tr(state.settings.lang(), "ホストオフライン"),
         })
         .to_owned()
+}
+
+/// The label of the host whose session is displayed, falling back to its id.
+pub(crate) fn displayed_host_label(state: &State) -> String {
+    if state.active_host.is_none() {
+        return host_display_label(state);
+    }
+    let id = displayed_host_id(state);
+    custom_host_label(state, &id)
+        .map(str::to_owned)
+        .or_else(|| {
+            state
+                .connected_hosts
+                .iter()
+                .find(|host| {
+                    host.server_id
+                        .as_option()
+                        .is_some_and(|server| server == &id)
+                })
+                .and_then(|host| host.label.as_option().map(|label| label.trim().to_owned()))
+                .filter(|label| !label.is_empty())
+        })
+        .or_else(|| {
+            state
+                .server_info
+                .as_ref()?
+                .hostname
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or(id)
+}
+
+/// Switches the window to the session of a connected host; the manager id or an empty id
+/// returns to the manager session.
+pub(crate) fn select_host(state: &mut State, server_id: &str) {
+    let server_id = server_id.trim();
+    let manager_id = host_id(state).map(str::to_owned);
+    let target = if server_id.is_empty() || manager_id.as_deref() == Some(server_id) {
+        None
+    } else {
+        Some(server_id.to_owned())
+    };
+    if target == state.active_host {
+        return;
+    }
+    // `server_info` is about to describe another host's session: keep the manager's.
+    if state.active_host.is_none() && state.manager_server_info.is_none() {
+        state.manager_server_info = state.server_info.clone();
+    }
+    let requested = target.clone().unwrap_or_default();
+    state.active_host = target;
+    state.close_remote_agent();
+    reset_displayed_host(state);
+    if let Some(commands) = &state.bridge_commands {
+        let _ = commands.send(BridgeCommand::SelectHost {
+            server_id: requested,
+        });
+    }
+}
+
+/// Drops the displayed host's directory and selection; the next host's directory replaces them.
+fn reset_displayed_host(state: &mut State) {
+    state.fail_remote_agent_request();
+    state.replace_live_workspaces(Vec::new());
+    state.directory_loaded = false;
+    state.projects.clear();
+    state.projects_loaded = false;
+    state.workspace_tabs.clear();
+    state.initial_project = None;
+    state.selected_project = None;
+    state.open_created_workspace = None;
+    state.creating_workspace = None;
+    state.pending_archives.clear();
+    state.closed_child_tabs.clear();
+    state.expanded_groups.clear();
+    state.sidebar_archived.clear();
+    state.sidebar_archive_request = None;
+    state.history = HistoryState::NotLoaded;
+    state.timeline_pages.clear();
+    crate::sidebar_labels::host_changed(state);
 }
 
 pub(crate) fn rename_host(state: &mut State) {
@@ -6602,17 +6715,30 @@ pub(crate) fn rename_host(state: &mut State) {
 }
 
 pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
-    let changed_host = host_id(state) != Some(info.server_id.as_str());
-    state.connected_hosts_loaded = false;
-    if changed_host {
-        state.fail_remote_agent_request();
-    }
+    let previous_displayed = displayed_host(state).map(str::to_owned);
+    let manager_before = host_id(state).map(str::to_owned);
+    // A handshake naming the selected host belongs to that session; any other handshake
+    // is the manager's (including the fallback when a host cannot be reached).
+    let remote_session = state.active_host.as_deref() == Some(info.server_id.as_str());
+    let changed_host =
+        !remote_session && manager_before.as_deref() != Some(info.server_id.as_str());
     // Only a handshake from the direct target can complete a local lifecycle action.
-    if state.managed_host.is_none() {
+    if state.managed_host.is_none() && !remote_session {
         apply_daemon_handshake(state, &info, changed_host);
     }
-    state.server_info = Some(info);
-    if changed_host || !crate::sidebar_actions::archives_supported(state) {
+    state.connected_hosts_loaded = false;
+    if remote_session {
+        state.server_info = Some(info);
+    } else {
+        state.active_host = None;
+        state.manager_server_info = Some(info.clone());
+        state.server_info = Some(info);
+    }
+    let display_changed = previous_displayed.as_deref() != displayed_host(state);
+    if display_changed {
+        reset_displayed_host(state);
+    }
+    if display_changed || !crate::sidebar_actions::archives_supported(state) {
         state.sidebar_archived.clear();
         state.sidebar_archive_request = None;
     }
@@ -6620,7 +6746,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     if changed_host {
         state.remote_settings = RemoteSettings::default();
     }
-    if changed_host || !state.host_supports("connectedHosts") {
+    if changed_host || !state.manager_supports("connectedHosts") {
         state.connected_hosts.clear();
         state.host_management = HostManagement::default();
         state.select_settings_host(None);

@@ -737,10 +737,10 @@ fn attachment_pill(
     };
     let body = match &attachment.kind {
         AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => {
-            sent_attachment(state, attachment, crate::state::host_id(state), t)
+            sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
         AttachmentKind::Restored { .. } => {
-            sent_attachment(state, attachment, crate::state::host_id(state), t)
+            sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
