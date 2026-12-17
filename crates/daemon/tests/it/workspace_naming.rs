@@ -36,6 +36,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(reply: Option<&str>) -> Option<Self> {
+        Self::new_with_metadata(reply, None).await
+    }
+
+    async fn new_with_metadata(
+        reply: Option<&str>,
+        metadata_generation: Option<Value>,
+    ) -> Option<Self> {
         let fake = fake_claude::find()
             .map_err(|error| eprintln!("skipping workspace_naming: {error}"))
             .ok()?;
@@ -60,7 +67,11 @@ impl Fixture {
         if let Some(reply) = reply {
             env["PASEO_FAKE_CLAUDE_NAMING_REPLY"] = json!(reply);
         }
-        let config = json!({"agents":{"providers":{"claude":{"command":[fake],"env":env}}}});
+        let mut agents = json!({"providers":{"claude":{"command":[fake],"env":env}}});
+        if let Some(metadata_generation) = metadata_generation {
+            agents["metadataGeneration"] = metadata_generation;
+        }
+        let config = json!({"agents": agents});
         fs::write(home.path().join("config.json"), config.to_string()).unwrap();
         let (config, integrations) = offline(home.path());
         #[cfg(unix)]
@@ -237,6 +248,31 @@ async fn invalid_branch_still_applies_title() {
     };
     let workspace = f.create(None, json!({"prompt":PROMPT})).await;
     f.assert_named(&workspace, "draft").await;
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn metadata_generation_providers_select_claude_model() {
+    let Some(mut f) = Fixture::new_with_metadata(
+        None,
+        Some(json!({"providers":[
+            {"provider":"codex","model":"gpt-x"},
+            {"provider":"claude","model":"claude-sonnet-4-5"}
+        ]})),
+    )
+    .await
+    else {
+        return;
+    };
+    let workspace = f.create(None, json!({"prompt":PROMPT})).await;
+    f.assert_named(&workspace, "test-workspace").await;
+    let args: Vec<String> =
+        serde_json::from_slice(&fs::read(f.home.path().join("record/internal/argv.json")).unwrap())
+            .unwrap();
+    assert!(
+        args.contains(&"--model=claude-sonnet-4-5".to_string()),
+        "{args:?}"
+    );
     f.daemon.shutdown().await.unwrap();
 }
 

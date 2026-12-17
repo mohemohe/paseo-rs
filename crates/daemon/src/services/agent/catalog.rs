@@ -33,6 +33,21 @@ fn unsupported_provider(provider: &str) -> String {
     format!("Provider '{provider}' is not supported by paseo-rs")
 }
 
+fn catalog_model(model: AgentModelDefinition) -> ClaudeModelDefinition {
+    ClaudeModelDefinition {
+        id: model.id,
+        label: model.label,
+        description: model.description.unwrap_or_default(),
+        aliases: model.aliases.unwrap_or_default(),
+        is_default: model.is_default.unwrap_or(false),
+        is_selectable: model.is_selectable != Some(false),
+        legacy: model.legacy.unwrap_or(false),
+        context_window_max_tokens: model.context_window_max_tokens,
+        thinking_options: model.thinking_options,
+        default_thinking_option_id: model.default_thinking_option_id,
+    }
+}
+
 fn wire_model(model: ClaudeModelDefinition) -> AgentModelDefinition {
     AgentModelDefinition {
         provider: CLAUDE_PROVIDER.to_owned(),
@@ -273,6 +288,40 @@ async fn discovered_ids(
     .unwrap_or_default()
 }
 
+fn claude_settings_path(provider: &ProviderOverride) -> PathBuf {
+    let env = provider.env.clone().unwrap_or_default();
+    let dir = paseo_agent::login_shell::claude_config_dir(&env)
+        .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.claude")));
+    dir.join("settings.json")
+}
+
+fn read_settings_file(path: &Path) -> Value {
+    std::fs::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+        .unwrap_or_default()
+}
+
+fn resolved_models_from_parts(
+    provider: &ProviderOverride,
+    version: Option<&str>,
+    discovered: Option<&BTreeSet<String>>,
+    settings: &Value,
+) -> Vec<AgentModelDefinition> {
+    if provider
+        .models
+        .as_ref()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        return merge_models(provider, vec![]);
+    }
+    let runtime = ClaudeModelDefinition::with_settings(version, discovered, settings)
+        .into_iter()
+        .map(wire_model)
+        .collect();
+    merge_models(provider, runtime)
+}
+
 async fn resolved_models(
     inner: &AgentServiceInner,
     executable: &Path,
@@ -286,25 +335,60 @@ async fn resolved_models(
     {
         return merge_models(provider, vec![]);
     }
-    let dir = paseo_agent::login_shell::claude_config_dir(
-        provider.env.as_ref().unwrap_or(&BTreeMap::new()),
-    )
-    .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.claude")));
-    let settings = tokio::task::spawn_blocking(move || {
-        std::fs::read(dir.join("settings.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
+    let path = claude_settings_path(provider);
+    let settings = tokio::task::spawn_blocking(move || read_settings_file(&path))
+        .await
+        .ok()
+        .unwrap_or_default();
     let discovered = discovered_ids(inner, executable, provider, version).await;
-    let runtime = ClaudeModelDefinition::with_settings(version, Some(&discovered), &settings)
+    resolved_models_from_parts(provider, version, Some(&discovered), &settings)
+}
+
+/// The provider snapshot's model catalogue for structured generation, using
+/// the agent's cached CLI version and discovery results.
+pub(super) async fn generation_models(
+    inner: &AgentServiceInner,
+    provider: &ProviderOverride,
+) -> Vec<ClaudeModelDefinition> {
+    let Ok(Some((launch, executable))) = available_launch(inner, provider) else {
+        return Vec::new();
+    };
+    let version = config::claude_cli_version(inner, &launch).await;
+    resolved_models(inner, &executable, provider, version.as_deref())
+        .await
         .into_iter()
-        .map(wire_model)
-        .collect();
-    merge_models(provider, runtime)
+        .map(catalog_model)
+        .collect()
+}
+
+/// The same catalogue for callers without an agent service (commit/PR text).
+/// It reuses the shared CLI version cache when the agent has probed it and
+/// otherwise treats the version as unknown (no minimum-version filter).
+pub(crate) fn standalone_generation_models(
+    provider: &ProviderOverride,
+) -> Vec<ClaudeModelDefinition> {
+    let args = provider
+        .command
+        .as_deref()
+        .and_then(|command| command.get(1..))
+        .unwrap_or_default()
+        .to_vec();
+    let env = provider.env.clone().unwrap_or_default();
+    let executable = provider
+        .command
+        .as_deref()
+        .and_then(|command| command.first())
+        .map(|program| PathBuf::from(expand_tilde(program)))
+        .unwrap_or_else(|| PathBuf::from("claude"));
+    let version = config::cached_claude_version(&executable, &args, &env);
+    let settings = read_settings_file(&claude_settings_path(provider));
+    // Discovery has not run here; match the provider snapshot's failed-discovery
+    // behaviour by leaving out models that require verified access.
+    let discovered = BTreeSet::new();
+    resolved_models_from_parts(provider, version.as_deref(), Some(&discovered), &settings)
+        .into_iter()
+        .map(catalog_model)
+        .collect()
 }
 
 pub(super) async fn claude_default_model_id(

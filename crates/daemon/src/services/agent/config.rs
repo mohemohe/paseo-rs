@@ -452,6 +452,50 @@ pub(super) fn record_model_settings(
 
 pub(super) type VersionCache = Mutex<HashMap<ClaudeLaunch, (std::time::Instant, Option<String>)>>;
 
+type SharedVersionKey = (PathBuf, Vec<String>, BTreeMap<String, String>);
+type SharedVersions = HashMap<SharedVersionKey, (std::time::Instant, Option<String>)>;
+static SHARED_VERSIONS: std::sync::OnceLock<std::sync::Mutex<SharedVersions>> =
+    std::sync::OnceLock::new();
+
+fn shared_versions() -> &'static std::sync::Mutex<SharedVersions> {
+    SHARED_VERSIONS.get_or_init(Default::default)
+}
+
+fn shared_version_key(
+    executable: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> SharedVersionKey {
+    (executable.to_path_buf(), args.to_vec(), env.clone())
+}
+
+fn record_shared_version(launch: &ClaudeLaunch, version: &Option<String>) {
+    let mut versions = shared_versions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    versions.insert(
+        shared_version_key(&launch.executable, &launch.args, &launch.env),
+        (std::time::Instant::now(), version.clone()),
+    );
+}
+
+/// Last probed CLI version for a launch configuration, if still fresh. Used by
+/// callers that cannot reach the agent service's own version cache.
+pub(crate) fn cached_claude_version(
+    executable: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let versions = shared_versions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (at, version) = versions.get(&shared_version_key(executable, args, env))?;
+    if at.elapsed() >= std::time::Duration::from_secs(30 * 60) {
+        return None;
+    }
+    version.clone()
+}
+
 pub(super) async fn claude_cli_version(
     inner: &AgentServiceInner,
     launch: &ClaudeLaunch,
@@ -490,6 +534,7 @@ pub(super) async fn probe_claude(
         .ok()
         .and_then(|probe| probe.version);
     versions.insert(launch.clone(), (std::time::Instant::now(), version.clone()));
+    record_shared_version(launch, &version);
     version
 }
 
