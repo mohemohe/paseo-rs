@@ -1,14 +1,14 @@
 //! Bundled macOS notifications through `UNUserNotificationCenter`, with clicks queued for the UI.
 //!
-//! Only a bundled app can post through `UNUserNotificationCenter`; anything else (and denied or
-//! unavailable authorization) falls back to `osascript` in the parent module, where clicks are
-//! not delivered. The delegate is installed on the UI thread while the app starts. Rune core does
+//! Only a bundled app can post through `UNUserNotificationCenter`; anything else falls back to
+//! `osascript` in the parent module, where clicks are not delivered. A denied authorization is
+//! respected and posts nothing. The delegate is installed on the UI thread while the app starts. Rune core does
 //! not install a `UNUserNotificationCenter` delegate on macOS (its remote-notification hooks are
 //! iOS-only), so there is nothing to chain with.
 
 use std::ffi::{CStr, CString};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
 
 use block2::{Block, DynBlock, RcBlock};
 use objc2::rc::Retained;
@@ -26,6 +26,32 @@ const PRESENT_SOUND_LIST_BANNER: usize = (1 << 1) | (1 << 3) | (1 << 4);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static INSTALL_DELEGATE: Once = Once::new();
+
+/// A process-unique prefix (start time in nanoseconds and pid) so identifiers never collide with
+/// notifications left by a previous launch.
+fn process_id() -> &'static str {
+    static PROCESS_ID: OnceLock<String> = OnceLock::new();
+    PROCESS_ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        format!("{nanos}-{}", std::process::id())
+    })
+}
+
+fn next_identifier() -> String {
+    format!(
+        "dev.paseo-rs.desktop.{}.{}",
+        process_id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Whether a bundled delivery should fall back to `osascript`. A denied authorization posts
+/// nothing; a granted authorization whose request could not be added falls back.
+fn should_fallback_osascript(granted: bool, added: bool) -> bool {
+    granted && !added
+}
 
 fn objc_class(name: &CStr) -> Option<&'static AnyClass> {
     AnyClass::get(name)
@@ -231,10 +257,12 @@ pub(super) fn post(title: &str, body: &str, target: Option<&super::NotificationT
             return false;
         }
         let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
-            let posted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                granted.as_bool() && add(&title, &body, target.as_ref())
-            }));
-            if !matches!(posted, Ok(true)) {
+            let granted = granted.as_bool();
+            let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                granted && add(&title, &body, target.as_ref())
+            }))
+            .unwrap_or(false);
+            if should_fallback_osascript(granted, added) {
                 super::post_osascript(&title, &body);
             }
         });
@@ -281,10 +309,7 @@ unsafe fn add(title: &str, body: &str, target: Option<&super::NotificationTarget
                 let sound: *mut AnyObject = msg_send![sound_class, defaultSound];
                 let _: () = msg_send![content_ptr, setSound: sound];
             }
-            let id = format!(
-                "dev.paseo-rs.desktop.{}",
-                NEXT_ID.fetch_add(1, Ordering::Relaxed)
-            );
+            let id = next_identifier();
             let request: *mut AnyObject = msg_send![
                 request_class,
                 requestWithIdentifier: ns(&id),
@@ -311,4 +336,32 @@ unsafe fn add(title: &str, body: &str, target: Option<&super::NotificationTarget
         });
     }
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_authorization_never_falls_back_to_osascript() {
+        assert!(!should_fallback_osascript(false, false));
+        assert!(!should_fallback_osascript(false, true));
+        assert!(!should_fallback_osascript(true, true));
+        assert!(should_fallback_osascript(true, false));
+    }
+
+    #[test]
+    fn notification_identifiers_are_unique_per_process() {
+        let first = next_identifier();
+        let second = next_identifier();
+        assert_ne!(first, second);
+        let prefix = format!("dev.paseo-rs.desktop.{}.", process_id());
+        assert!(first.starts_with(&prefix), "{first}");
+        assert!(second.starts_with(&prefix), "{second}");
+        assert!(
+            process_id().ends_with(&format!("-{}", std::process::id())),
+            "{}",
+            process_id()
+        );
+    }
 }
