@@ -45,7 +45,9 @@ mod rewind;
 mod setup;
 pub(crate) mod turn_overlay;
 mod workspace_layout;
-pub(crate) use fork::{FORK_FAILED, ForkTarget, PendingFork, fork_turn};
+#[cfg(test)]
+pub(crate) use fork::fork_turn;
+pub(crate) use fork::{FORK_FAILED, ForkTarget, PendingFork, fork_turn_for};
 use paseo_protocol::{
     AgentMetric, AgentPermissionAction, AgentPermissionResponse, AgentTimelineCursor,
     PermissionRequestKind,
@@ -3565,9 +3567,14 @@ impl State {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn retry_timeline(&mut self) {
         let agent_id = self.selected_agent.clone();
-        let Some(page) = self.timeline_pages.get_mut(&agent_id) else {
+        self.retry_timeline_for(&agent_id);
+    }
+
+    pub(crate) fn retry_timeline_for(&mut self, agent_id: &str) {
+        let Some(page) = self.timeline_pages.get_mut(agent_id) else {
             return;
         };
         if page.status() != TimelineLoad::Failed {
@@ -3576,13 +3583,15 @@ impl State {
         if page.load == TimelineLoad::Failed {
             if self.bridge_commands.as_ref().is_some_and(|commands| {
                 commands
-                    .send(BridgeCommand::RetryTimeline { agent_id })
+                    .send(BridgeCommand::RetryTimeline {
+                        agent_id: agent_id.to_owned(),
+                    })
                     .is_ok()
             }) {
                 page.load = TimelineLoad::Retrying;
             }
         } else {
-            self.load_older_timeline();
+            self.load_older_timeline_for(agent_id);
         }
     }
 
@@ -4990,19 +4999,52 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     }
 }
 
+fn pending_permission_for(state: &State, key: &PermissionKey) -> Option<PendingPermission> {
+    if state.live_mode {
+        state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .find(|agent| agent.id == key.0)?
+            .pending_permissions
+            .iter()
+            .find(|request| request.agent_id == key.0 && request.id == key.1)
+            .cloned()
+    } else {
+        state
+            .pending_permission
+            .as_ref()
+            .filter(|request| request.agent_id == key.0 && request.id == key.1)
+            .cloned()
+    }
+}
+
 /// Answers the visible permission request through the live bridge, or appends the answer to
 /// the mock outgoing-action log and deterministic timeline outside live mode.
+#[cfg(test)]
 pub(crate) fn respond_to_permission(
     state: &mut State,
     key: &PermissionKey,
     button: &str,
     response: AgentPermissionResponse,
 ) {
-    let Some(request) = state
+    if !state
         .selected_permissions()
-        .find(|r| r.agent_id == key.0 && r.id == key.1)
-        .cloned()
-    else {
+        .any(|r| r.agent_id == key.0 && r.id == key.1)
+    {
+        return;
+    }
+    respond_to_permission_for(state, key, button, response);
+}
+
+/// Answers `key` for the pane agent `key.0` even when another agent is selected.
+pub(crate) fn respond_to_permission_for(
+    state: &mut State,
+    key: &PermissionKey,
+    button: &str,
+    response: AgentPermissionResponse,
+) {
+    let Some(request) = pending_permission_for(state, key) else {
         return;
     };
     if state.live_mode {

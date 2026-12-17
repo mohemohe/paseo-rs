@@ -8,7 +8,7 @@ use super::{TurnFooter, synced_loader};
 use crate::i18n::tr;
 use crate::icons;
 use crate::state::turn_overlay::{StatsSource, TurnOverlay};
-use crate::state::{ForkTarget, State, fork_turn};
+use crate::state::{ForkTarget, State, fork_turn_for};
 use crate::theme::{self, Theme, metrics, type_scale};
 
 const FORK: &str = "メッセージをフォーク";
@@ -35,7 +35,13 @@ fn trigger(key: String, label: &str, glyph: &'static Icon, open: bool, t: &Theme
         )
 }
 
-pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>) -> El {
+pub(super) fn fork_menu(
+    state: &State,
+    key: &str,
+    agent_id: &str,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
     let lang = state.settings.lang();
     let fork = tr(lang, FORK);
     let open = matches!(&state.turn_overlay, TurnOverlay::Fork(active) if active == key);
@@ -77,6 +83,7 @@ pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>
             ),
         ] {
             let footer = key.to_owned();
+            let agent_id = agent_id.to_owned();
             let leading = if pending == Some(target) {
                 synced_loader(lang, metrics::ICON_SM, t.foreground)
             } else {
@@ -89,7 +96,7 @@ pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>
                     .disabled(pending.is_some() && pending != Some(target))
                     .on_select(move |state: &mut State| {
                         if state.pending_fork.is_none() {
-                            fork_turn(state, &footer, target);
+                            fork_turn_for(state, &agent_id, &footer, target);
                         }
                     }),
             );

@@ -232,7 +232,8 @@ pub(crate) fn session_content(
             lang,
             status == TimelineLoad::Retrying,
             t,
-            None,
+            false,
+            agent.id.clone(),
             session.id,
         ));
     }
@@ -351,14 +352,11 @@ fn history_error(
     lang: Lang,
     retrying: bool,
     t: &Theme,
-    archived: Option<String>,
+    archived: bool,
+    agent_id: String,
     pane_id: Option<u64>,
 ) -> El {
-    let prefix = if archived.is_some() {
-        "archived"
-    } else {
-        "agent"
-    };
+    let prefix = if archived { "archived" } else { "agent" };
     let label = if retrying {
         tr(lang, "再試行しています…")
     } else {
@@ -396,9 +394,12 @@ fn history_error(
         !retrying,
         t.surface2,
         t.foreground,
-        move |state, _| match &archived {
-            Some(id) => state.retry_archived_timeline(id),
-            None => state.retry_timeline(),
+        move |state, _| {
+            if archived {
+                state.retry_archived_timeline(&agent_id);
+            } else {
+                state.retry_timeline_for(&agent_id);
+            }
         },
     ))
 }
@@ -478,7 +479,7 @@ fn timeline_entries(
             .contains_key(&agent.id);
         let id = agent.id.clone();
         if tab.error.is_some() {
-            entries.push_child(history_error(lang, loading, t, Some(id), None));
+            entries.push_child(history_error(lang, loading, t, true, id.clone(), None));
         } else if tab.has_older
             && let Some(cursor) = tab.start_cursor.clone()
         {
@@ -2450,7 +2451,13 @@ fn turn_footer(
         && session.child.is_none()
         && (footer.boundary_cursor.is_some() || footer.boundary_message_id.is_some())
     {
-        content.push_child(turn_actions::fork_menu(state, &footer.key, t, layer));
+        content.push_child(turn_actions::fork_menu(
+            state,
+            &footer.key,
+            session.agent_id,
+            t,
+            layer,
+        ));
     }
     if session.interactive && !footer.metrics.is_empty() {
         content.push_child(turn_actions::stats_button(state, footer, t, layer));
@@ -2576,7 +2583,13 @@ fn running_indicator(
         .center_y()
         .child(synced_loader(lang, metrics::ICON_SM, t.foreground).ml(-2.0));
     if session.interactive && session.child.is_none() {
-        content.push_child(turn_actions::fork_menu(state, key, t, layer));
+        content.push_child(turn_actions::fork_menu(
+            state,
+            key,
+            session.agent_id,
+            t,
+            layer,
+        ));
     }
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
     if let Some(started) = started_ms.filter(|_| state.live_mode) {
@@ -2811,6 +2824,90 @@ mod tests {
                 approved: true,
             }]
         );
+    }
+
+    #[test]
+    fn keyboard_actions_in_unfocused_pane_target_its_agent() {
+        use crate::bridge::BridgeCommand;
+        use crate::state::PaneDirection::{Left, Right};
+        use crate::state::{TimelineLoad, sample_permission};
+        use rune::{Key, KeyEvent};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.live_mode = true;
+        state
+            .timeline_pages
+            .entry("agent-review".to_owned())
+            .or_default()
+            .load = TimelineLoad::Failed;
+        let mut permission = sample_permission(&state);
+        permission.agent_id = "agent-review".to_owned();
+        permission.id = "perm-review".to_owned();
+        let agent = state.agent_by_id_mut("agent-review").unwrap();
+        agent.pending_permissions.push(permission);
+        agent.timeline = vec![
+            TimelineEntry {
+                id: "review-prompt".into(),
+                kind: TimelineKind::User,
+                body: "Question".into(),
+                message_id: Some("review-prompt-message".into()),
+                ..Default::default()
+            },
+            TimelineEntry {
+                id: "review-reply".into(),
+                kind: TimelineKind::Assistant,
+                body: "Answer".into(),
+                message_id: Some("review-message".into()),
+                ..Default::default()
+            },
+        ];
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        let press = |rt: &mut Runtime<State>, key: &str| {
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            rt.key(KeyEvent::from(Key::Text(" ".into())));
+            rt.frame(0.0);
+        };
+
+        press(&mut rt, "pane-0-agent-timeline-sync-retry");
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        press(&mut rt, "permission-approve-12:agent-review-perm-review");
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        let footer = "turn-footer-review-reply";
+        press(&mut rt, &format!("{footer}-fork"));
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        press(&mut rt, &format!("{footer}-fork-new-tab"));
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+
+        let commands: Vec<_> = received.try_iter().collect();
+        assert!(commands.contains(&BridgeCommand::RetryTimeline {
+            agent_id: "agent-review".to_owned(),
+        }));
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            BridgeCommand::RespondPermission {
+                agent_id,
+                permission_id,
+                ..
+            } if agent_id == "agent-review" && permission_id == "perm-review"
+        )));
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            BridgeCommand::ForkContext {
+                agent_id,
+                boundary_message_id,
+                ..
+            } if agent_id == "agent-review"
+                && boundary_message_id.as_deref() == Some("review-message")
+        )));
     }
 
     #[test]

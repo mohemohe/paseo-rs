@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{
     PendingPermission, PermissionDraft, PermissionKey, QuestionAnswer, State, ToolKind,
-    respond_to_permission,
+    respond_to_permission_for,
 };
 use crate::theme::{self, Theme, type_scale};
 use crate::view::action_button;
@@ -272,7 +272,7 @@ impl Card<'_> {
             ink,
             move |s, _| {
                 if let Some(response) = response.clone() {
-                    respond_to_permission(s, &key, &id, response);
+                    respond_to_permission_for(s, &key, &id, response);
                 }
             },
         )
