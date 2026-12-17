@@ -21,13 +21,17 @@ use paseo_protocol::{
     IsoDateTimeString, OptionalNullable, PluginCatalogEntry, PluginCatalogGetRequestPayload,
     PluginCatalogGetResponsePayload, PluginDirectoryInspectRequestPayload,
     PluginDirectoryInspectResponsePayload, PluginDirectoryInstallRequestPayload,
-    PluginIdRequestPayload, PluginInstallation, PluginListItem, PluginListRequestPayload,
-    PluginListResponsePayload, PluginLogEntry as ProtocolPluginLogEntry,
-    PluginLogStream as ProtocolPluginLogStream, PluginLogsGetRequestPayload,
-    PluginLogsGetResponsePayload, PluginMutationResponsePayload, PluginRemoveResponsePayload,
-    PluginRequirements as ProtocolPluginRequirements, PluginRpcInvokeRequestPayload,
-    PluginRpcInvokeResponsePayload, PluginRpcSubscribeRequestPayload, PluginSourceIdentity,
-    PluginSourceInstallRequestPayload, PluginStatus, SessionOutboundMessage,
+    PluginIdRequestPayload, PluginListItem, PluginListRequestPayload, PluginListResponsePayload,
+    PluginLogEntry as ProtocolPluginLogEntry, PluginLogStream as ProtocolPluginLogStream,
+    PluginLogsGetRequestPayload, PluginLogsGetResponsePayload, PluginMutationResponsePayload,
+    PluginRegistryGetRequestPayload, PluginRegistryGetResponsePayload,
+    PluginRegistryListRequestPayload, PluginRegistryListResponsePayload,
+    PluginRemoveResponsePayload, PluginRequirements as ProtocolPluginRequirements,
+    PluginRpcInvokeRequestPayload, PluginRpcInvokeResponsePayload,
+    PluginRpcSubscribeRequestPayload, PluginSourceIdentity, PluginSourceInstallRequestPayload,
+    PluginSourceKind, PluginSourceUpdateApplyRequestPayload,
+    PluginSourceUpdatePreviewRequestPayload, PluginStatus, PluginUpdateApply,
+    PluginUpdateApplyOutcome, PluginUpdatePreview, PluginUpdateResponse, SessionOutboundMessage,
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -42,6 +46,12 @@ mod agent_tools;
 pub(crate) use agent_tools::{
     AgentOpenRequest, AgentToolDescriptor, AgentToolResult, PluginAgentTools, PluginHookAgent,
 };
+mod managed_source;
+use managed_source::{
+    InstallInput, ManagedPluginSources, ManagedSourceOptions,
+    PluginUpdatePreview as ManagedUpdatePreview, PluginUpdateProposal as ManagedUpdateProposal,
+    PluginUpdateSelection, RegistryOptions,
+};
 mod notifications;
 mod paseo;
 mod runtime_controller;
@@ -52,16 +62,18 @@ pub(crate) use runtime_controller::worktree::{validate_worktree_path, worktree_p
 use runtime_controller::{PluginRuntimeController, PluginRuntimeStatus};
 use subscriptions::SubscriptionRelease;
 
-const MVP_SOURCE_UNSUPPORTED: &str = "not supported by paseo-rs MVP";
 const PLUGIN_DAEMON_COMPATIBILITY_VERSION: &str = "0.20.3";
 
 pub(crate) enum PluginRequest {
-    UnsupportedRegistry(&'static str, String),
+    RegistryList(Box<PluginRegistryListRequestPayload>),
+    RegistryGet(Box<PluginRegistryGetRequestPayload>),
     List(Box<PluginListRequestPayload>),
     LogsGet(Box<PluginLogsGetRequestPayload>),
     DirectoryInstall(Box<PluginDirectoryInstallRequestPayload>),
     DirectoryInspect(Box<PluginDirectoryInspectRequestPayload>),
     SourceInstall(Box<PluginSourceInstallRequestPayload>),
+    UpdatePreview(Box<PluginSourceUpdatePreviewRequestPayload>),
+    UpdateApply(Box<PluginSourceUpdateApplyRequestPayload>),
     CatalogGet(Box<PluginCatalogGetRequestPayload>),
     Enable(Box<PluginIdRequestPayload>),
     Disable(Box<PluginIdRequestPayload>),
@@ -88,6 +100,7 @@ pub(crate) struct PluginService {
     daemon_config: super::daemon_config::DaemonConfigStore,
     paseo_home: PathBuf,
     config_lifecycle: AsyncMutex<()>,
+    managed_source_lifecycle: AsyncMutex<()>,
     plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     runtime: Arc<PluginRuntimeController>,
     shutting_down: AtomicBool,
@@ -133,6 +146,7 @@ impl PluginService {
             daemon_config,
             paseo_home,
             config_lifecycle: AsyncMutex::new(()),
+            managed_source_lifecycle: AsyncMutex::new(()),
             plugin_lifecycles: StdMutex::new(HashMap::new()),
             runtime,
             shutting_down: AtomicBool::new(false),
@@ -145,14 +159,52 @@ impl PluginService {
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: PluginRequest) {
         match message {
-            PluginRequest::UnsupportedRegistry(kind, request_id) => {
-                send_operation_error(
-                    ctx,
-                    kind,
-                    &request_id,
-                    OperationError::upstream(MVP_SOURCE_UNSUPPORTED),
-                )
-                .await;
+            PluginRequest::RegistryList(payload) => {
+                let request_id = payload.request_id.clone();
+                match self.list_registry_plugins().await {
+                    Ok(index) => {
+                        ctx.send_session(SessionOutboundMessage::PluginRegistryListResponse {
+                            payload: Box::new(PluginRegistryListResponsePayload {
+                                request_id,
+                                index,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.registry.list.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::RegistryGet(payload) => {
+                let request_id = payload.request_id.clone();
+                let id = payload.id.clone();
+                match self.get_registry_plugin(&id).await {
+                    Ok(plugin) => {
+                        ctx.send_session(SessionOutboundMessage::PluginRegistryGetResponse {
+                            payload: Box::new(PluginRegistryGetResponsePayload {
+                                request_id,
+                                plugin,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.registry.get.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
             }
             PluginRequest::List(payload) => {
                 let request_id = payload.request_id.clone();
@@ -271,6 +323,53 @@ impl PluginService {
                     .await;
                 }
             },
+            PluginRequest::UpdatePreview(payload) => {
+                let request_id = payload.request_id.clone();
+                match self.preview_updates(&payload).await {
+                    Ok(plugins) => {
+                        ctx.send_session(SessionOutboundMessage::PluginUpdatePreviewResponse {
+                            payload: Box::new(PluginUpdateResponse {
+                                request_id,
+                                plugins,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.source.update.preview.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PluginRequest::UpdateApply(payload) => {
+                let request_id = payload.request_id.clone();
+                match parse_update_proposals(&payload.proposals) {
+                    Ok(proposals) => {
+                        let plugins = self.apply_updates(proposals).await;
+                        ctx.send_session(SessionOutboundMessage::PluginUpdateApplyResponse {
+                            payload: Box::new(PluginUpdateResponse {
+                                request_id,
+                                plugins,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.source.update.apply.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
             PluginRequest::Enable(payload) => {
                 let plugin_id = payload.plugin_id.to_string();
                 match self.enable_plugin(&plugin_id).await {
@@ -556,7 +655,10 @@ impl PluginService {
         .await;
         let mut plugins = Vec::new();
         for ((id, source), manifest) in configured.into_iter().zip(manifests) {
-            plugins.push(self.list_item_for(&id, &source, globally_enabled, manifest.as_ref())?);
+            plugins.push(
+                self.list_item_for(&id, &source, globally_enabled, manifest.as_ref())
+                    .await?,
+            );
         }
         Ok(plugins)
     }
@@ -644,12 +746,14 @@ impl PluginService {
         }
 
         let manifest = self.read_manifest_for_list(&directory).await;
-        let item = self.list_item_for(
-            &plugin_id,
-            &source,
-            config.plugins_enabled == Some(true),
-            manifest.as_ref(),
-        )?;
+        let item = self
+            .list_item_for(
+                &plugin_id,
+                &source,
+                config.plugins_enabled == Some(true),
+                manifest.as_ref(),
+            )
+            .await?;
         if item.status == PluginStatus::Failed {
             return Err(OperationError::upstream(
                 item.error
@@ -675,8 +779,8 @@ impl PluginService {
             assert_plugin_id_not_reserved(id.as_str())?;
         }
         let reference = parse_plugin_source_reference(&formatted);
-        if reference.kind != PluginSourceReferenceKind::Directory {
-            return Err(OperationError::upstream(MVP_SOURCE_UNSUPPORTED));
+        if reference.kind == PluginSourceReferenceKind::Managed {
+            return self.install_managed_source(payload, &reference).await;
         }
 
         let directory = resolve_path_string(&expand_tilde(&reference.source));
@@ -694,6 +798,458 @@ impl PluginService {
             resolve_local_plugin_path(&directory, reference.plugin_path.as_deref())?;
         self.install_directory_inner(&plugin_directory, payload.id.as_ref().map(|id| id.as_str()))
             .await
+    }
+
+    async fn install_managed_source(
+        &self,
+        payload: &PluginSourceInstallRequestPayload,
+        reference: &ParsedPluginSourceReference,
+    ) -> Result<PluginListItem, OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
+        let config = self.read_config().await?;
+        let options = managed_source_options(&config);
+        let prepare_sources = ManagedPluginSources::load(&self.paseo_home, options.clone())
+            .map_err(OperationError::upstream)?;
+        let input = InstallInput {
+            source: reference.source.clone(),
+            r#ref: payload
+                .r#ref
+                .as_ref()
+                .map(|value| value.as_str().to_owned()),
+            plugin_path: reference.plugin_path.clone(),
+        };
+        let candidate = prepare_sources
+            .prepare_install(input, None)
+            .await
+            .map_err(OperationError::upstream)?;
+        if let Err(error) =
+            validate_candidate_requirements(&candidate.directory.to_string_lossy()).await
+        {
+            prepare_sources.discard(&candidate).await;
+            return Err(error);
+        }
+        if let Err(error) = prepare_sources.run_build(&candidate).await {
+            prepare_sources.discard(&candidate).await;
+            return Err(OperationError::upstream(error));
+        }
+        let compiled = match compile_plugin(&candidate.directory.to_string_lossy()).await {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = validate_manifest_compatibility(&compiled.manifest) {
+            prepare_sources.discard(&candidate).await;
+            return Err(error);
+        }
+        let plugin_id = payload
+            .id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_else(|| compiled.manifest.id.as_str().to_owned());
+        if let Err(error) = assert_plugin_id_not_reserved(&plugin_id) {
+            prepare_sources.discard(&candidate).await;
+            return Err(error);
+        }
+
+        let lifecycle = self.plugin_lifecycle(&plugin_id);
+        let _operation = lifecycle.lock().await;
+        let _managed = self.managed_source_lifecycle.lock().await;
+        let sources = match ManagedPluginSources::load(&self.paseo_home, options) {
+            Ok(sources) => sources,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(OperationError::upstream(error));
+            }
+        };
+        let placed = match sources.place(&plugin_id, &candidate).await {
+            Ok(placed) => placed,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(OperationError::upstream(error));
+            }
+        };
+        if let Err(error) = sources.verify_candidate(&plugin_id, &placed, None).await {
+            sources.discard(&placed).await;
+            return Err(OperationError::upstream(error));
+        }
+        let config_outcome = {
+            let _config_write = self.config_lifecycle.lock().await;
+            match self.read_config().await {
+                Ok(mut config) => {
+                    if config
+                        .plugins
+                        .as_ref()
+                        .is_some_and(|plugins| plugins.contains_key(&plugin_id))
+                    {
+                        Err(OperationError::upstream(format!(
+                            "Plugin ID \"{plugin_id}\" is already configured; choose another ID with --id"
+                        )))
+                    } else {
+                        let source = PluginSourceConfig {
+                            source: "directory".to_owned(),
+                            path: placed.directory.to_string_lossy().into_owned(),
+                            enabled: Some(true),
+                        };
+                        config
+                            .plugins
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(plugin_id.clone(), source.clone());
+                        match self.save_config(&config, gate.clone()).await {
+                            Ok(()) => Ok((config, source)),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let (config, source) = match config_outcome {
+            Ok(value) => value,
+            Err(error) => {
+                sources.discard(&placed).await;
+                return Err(error);
+            }
+        };
+        if config.plugins_enabled == Some(true) {
+            if let Err(error) = self
+                .start_plugin_runtime(&plugin_id, &placed.directory)
+                .await
+            {
+                let _ = self.runtime.stop(&plugin_id).await;
+                self.rollback_managed_source_config(&plugin_id, &gate).await;
+                sources.discard(&placed).await;
+                return Err(error);
+            }
+        } else {
+            self.runtime.events.catalog_changed(&plugin_id).await;
+        }
+        if let Err(error) = sources.commit(&plugin_id, placed.record.clone()) {
+            let _ = self.runtime.stop(&plugin_id).await;
+            self.rollback_managed_source_config(&plugin_id, &gate).await;
+            sources.discard(&placed).await;
+            return Err(OperationError::upstream(error));
+        }
+        self.daemon_config
+            .plugin_applied(&plugin_id, Some(&source))
+            .await;
+        let manifest = self.read_manifest_for_list(&source.path).await;
+        let item = self
+            .list_item_for(
+                &plugin_id,
+                &source,
+                config.plugins_enabled == Some(true),
+                manifest.as_ref(),
+            )
+            .await?;
+        if item.status == PluginStatus::Failed {
+            return Err(OperationError::upstream(
+                item.error
+                    .clone()
+                    .unwrap_or_else(|| format!("Plugin failed to start: {plugin_id}")),
+            ));
+        }
+        Ok(item)
+    }
+
+    async fn list_registry_plugins(
+        &self,
+    ) -> Result<paseo_protocol::PluginListingIndex, OperationError> {
+        let config = self.read_config().await?;
+        let sources = ManagedPluginSources::load(&self.paseo_home, managed_source_options(&config))
+            .map_err(OperationError::upstream)?;
+        sources
+            .list_registry()
+            .await
+            .map_err(OperationError::upstream)
+    }
+
+    async fn get_registry_plugin(
+        &self,
+        id: &str,
+    ) -> Result<paseo_protocol::PluginListingDetail, OperationError> {
+        let config = self.read_config().await?;
+        let sources = ManagedPluginSources::load(&self.paseo_home, managed_source_options(&config))
+            .map_err(OperationError::upstream)?;
+        sources
+            .get_registry_plugin(id)
+            .await
+            .map_err(OperationError::upstream)
+    }
+
+    async fn preview_updates(
+        &self,
+        payload: &PluginSourceUpdatePreviewRequestPayload,
+    ) -> Result<Vec<PluginUpdatePreview>, OperationError> {
+        let target = payload
+            .target
+            .as_ref()
+            .map(|value| {
+                serde_json::from_value::<PluginUpdateSelection>(value.clone()).map_err(|error| {
+                    OperationError::upstream(format!("Invalid plugin update target: {error}"))
+                })
+            })
+            .transpose()?;
+        if target.is_some() && payload.plugin_id.is_none() {
+            return Err(OperationError::upstream(
+                "An explicit update target requires one plugin ID",
+            ));
+        }
+        let config = self.read_config().await?;
+        let sources = ManagedPluginSources::load(&self.paseo_home, managed_source_options(&config))
+            .map_err(OperationError::upstream)?;
+        let ids: Vec<String> = match &payload.plugin_id {
+            Some(id) => vec![id.as_str().to_owned()],
+            None => config
+                .plugins
+                .as_ref()
+                .map(|plugins| plugins.keys().cloned().collect())
+                .unwrap_or_default(),
+        };
+        let mut previews = Vec::with_capacity(ids.len());
+        for id in ids {
+            let wire_id = match &payload.plugin_id {
+                Some(id) => id.clone(),
+                None => paseo_protocol::PluginId::new(id.clone()).map_err(|error| {
+                    OperationError::upstream(format!("invalid plugin id {id:?}: {error}"))
+                })?,
+            };
+            let result = async {
+                let source = require_source(&config, &id).map_err(|error| error.message)?;
+                sources.preview(&id, &source.path, target.as_ref()).await
+            }
+            .await;
+            let preview = match result {
+                Ok(preview) => protocol_update_preview(preview),
+                Err(message) => Err(message),
+            };
+            previews.push(match preview {
+                Ok(preview) => preview,
+                Err(error) => PluginUpdatePreview {
+                    id: wire_id,
+                    outcome: paseo_protocol::PluginUpdatePreviewOutcome::Error,
+                    links: Value::Array(Vec::new()),
+                    current: None,
+                    target: None,
+                    proposal: None,
+                    error: Some(error),
+                },
+            });
+        }
+        Ok(previews)
+    }
+
+    async fn apply_updates(&self, proposals: Vec<ManagedUpdateProposal>) -> Vec<PluginUpdateApply> {
+        let mut results = Vec::with_capacity(proposals.len());
+        for proposal in &proposals {
+            let Ok(wire_id) = paseo_protocol::PluginId::new(proposal.id.clone()) else {
+                continue;
+            };
+            match self.apply_update(proposal).await {
+                Ok((plugin, warning)) => results.push(PluginUpdateApply {
+                    id: wire_id,
+                    outcome: PluginUpdateApplyOutcome::Updated,
+                    plugin: serde_json::to_value(&plugin).ok(),
+                    error: None,
+                    warning,
+                }),
+                Err(error) => results.push(PluginUpdateApply {
+                    id: wire_id,
+                    outcome: PluginUpdateApplyOutcome::Error,
+                    plugin: None,
+                    error: Some(error.message),
+                    warning: None,
+                }),
+            }
+        }
+        results
+    }
+
+    async fn apply_update(
+        &self,
+        proposal: &ManagedUpdateProposal,
+    ) -> Result<(PluginListItem, Option<String>), OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
+        let plugin_id = proposal.id.clone();
+        let initial_config = self.read_config().await?;
+        let initial_source = require_source(&initial_config, &plugin_id)?;
+        let options = managed_source_options(&initial_config);
+        let prepare_sources = ManagedPluginSources::load(&self.paseo_home, options.clone())
+            .map_err(OperationError::upstream)?;
+        let candidate = prepare_sources
+            .prepare_update(proposal, &initial_source.path)
+            .await
+            .map_err(OperationError::upstream)?;
+        if let Err(error) =
+            validate_candidate_requirements(&candidate.directory.to_string_lossy()).await
+        {
+            prepare_sources.discard(&candidate).await;
+            return Err(error);
+        }
+        if let Err(error) = prepare_sources.run_build(&candidate).await {
+            prepare_sources.discard(&candidate).await;
+            return Err(OperationError::upstream(error));
+        }
+        let compiled = match compile_plugin(&candidate.directory.to_string_lossy()).await {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = validate_manifest_compatibility(&compiled.manifest) {
+            prepare_sources.discard(&candidate).await;
+            return Err(error);
+        }
+
+        let lifecycle = self.plugin_lifecycle(&plugin_id);
+        let _operation = lifecycle.lock().await;
+        let _managed = self.managed_source_lifecycle.lock().await;
+        let sources = match ManagedPluginSources::load(&self.paseo_home, options) {
+            Ok(sources) => sources,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(OperationError::upstream(error));
+            }
+        };
+        let config = match self.read_config().await {
+            Ok(config) => config,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(error);
+            }
+        };
+        let source = match require_source(&config, &plugin_id) {
+            Ok(source) => source,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = sources.assert_current(proposal, &source.path).await {
+            prepare_sources.discard(&candidate).await;
+            return Err(OperationError::upstream(error));
+        }
+        let placed = match sources.place(&plugin_id, &candidate).await {
+            Ok(placed) => placed,
+            Err(error) => {
+                prepare_sources.discard(&candidate).await;
+                return Err(OperationError::upstream(error));
+            }
+        };
+        if let Err(error) = sources
+            .verify_candidate(&plugin_id, &placed, Some(&proposal.target))
+            .await
+        {
+            sources.discard(&placed).await;
+            return Err(OperationError::upstream(error));
+        }
+        if let Err(error) = sources.assert_current(proposal, &source.path).await {
+            sources.discard(&placed).await;
+            return Err(OperationError::upstream(error));
+        }
+
+        let globally_enabled = config.plugins_enabled == Some(true);
+        let should_activate = source.enabled != Some(false) && globally_enabled;
+        let is_running = self
+            .runtime
+            .catalog()
+            .iter()
+            .any(|(id, _)| id == &plugin_id);
+        if should_activate
+            && is_running
+            && let Err(error) = self.runtime.stop(&plugin_id).await
+        {
+            sources.discard(&placed).await;
+            return Err(OperationError::upstream(error));
+        }
+        if should_activate
+            && let Err(error) = self
+                .start_plugin_runtime(&plugin_id, &placed.directory)
+                .await
+        {
+            let recovery = self
+                .restore_previous_runtime(&plugin_id, &source.path, is_running, should_activate)
+                .await;
+            sources.discard(&placed).await;
+            return Err(update_rollback_error(error, recovery));
+        }
+
+        let patch_result = async {
+            let _config_write = self.config_lifecycle.lock().await;
+            let mut latest = self.read_config().await?;
+            let mut updated = require_source(&latest, &plugin_id)?;
+            updated.path = placed.directory.to_string_lossy().into_owned();
+            latest
+                .plugins
+                .get_or_insert_with(BTreeMap::new)
+                .insert(plugin_id.clone(), updated.clone());
+            self.save_config(&latest, gate.clone()).await?;
+            Ok::<PluginSourceConfig, OperationError>(updated)
+        }
+        .await;
+        let saved_source = match patch_result {
+            Ok(source) => source,
+            Err(error) => {
+                let recovery = self
+                    .restore_previous_runtime(&plugin_id, &source.path, is_running, should_activate)
+                    .await;
+                sources.discard(&placed).await;
+                return Err(update_rollback_error(error, recovery));
+            }
+        };
+        self.daemon_config
+            .plugin_applied(&plugin_id, Some(&saved_source))
+            .await;
+        self.runtime.clear_failure(&plugin_id);
+        if !should_activate {
+            self.runtime.events.catalog_changed(&plugin_id).await;
+        }
+
+        let mut warning = None;
+        if let Err(error) = sources.remove_version(&plugin_id, &source.path).await {
+            warning = Some(format!(
+                "Plugin updated, but previous installation cleanup failed: {error}"
+            ));
+        }
+        let manifest = self.read_manifest_for_list(&saved_source.path).await;
+        let item = self
+            .list_item_for(
+                &plugin_id,
+                &saved_source,
+                globally_enabled,
+                manifest.as_ref(),
+            )
+            .await?;
+        Ok((item, warning))
+    }
+
+    async fn restore_previous_runtime(
+        &self,
+        plugin_id: &str,
+        previous_path: &str,
+        is_running: bool,
+        should_activate: bool,
+    ) -> Result<(), OperationError> {
+        if should_activate {
+            let _ = self.runtime.stop(plugin_id).await;
+        }
+        if is_running && should_activate {
+            self.start_plugin_runtime(plugin_id, Path::new(previous_path))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn rollback_managed_source_config(&self, plugin_id: &str, gate: &ConfigReadGuard) {
+        let _config_write = self.config_lifecycle.lock().await;
+        if let Ok(mut config) = self.read_config().await {
+            if let Some(plugins) = config.plugins.as_mut() {
+                plugins.remove(plugin_id);
+            }
+            let _ = self.save_config(&config, gate.clone()).await;
+        }
     }
 
     async fn enable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
@@ -722,12 +1278,14 @@ impl PluginService {
             self.runtime.events.catalog_changed(plugin_id).await;
         }
         let manifest = self.read_manifest_for_list(&source.path).await;
-        let item = self.list_item_for(
-            plugin_id,
-            &source,
-            config.plugins_enabled == Some(true),
-            manifest.as_ref(),
-        )?;
+        let item = self
+            .list_item_for(
+                plugin_id,
+                &source,
+                config.plugins_enabled == Some(true),
+                manifest.as_ref(),
+            )
+            .await?;
         self.daemon_config
             .plugin_applied(plugin_id, Some(&source))
             .await;
@@ -757,12 +1315,14 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
         self.runtime.clear_failure(plugin_id);
         let manifest = self.read_manifest_for_list(&source.path).await;
-        let item = self.list_item_for(
-            plugin_id,
-            &source,
-            config.plugins_enabled == Some(true),
-            manifest.as_ref(),
-        )?;
+        let item = self
+            .list_item_for(
+                plugin_id,
+                &source,
+                config.plugins_enabled == Some(true),
+                manifest.as_ref(),
+            )
+            .await?;
         self.daemon_config
             .plugin_applied(plugin_id, Some(&source))
             .await;
@@ -790,6 +1350,16 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
         self.runtime.clear_failure(plugin_id);
         self.runtime.clear_logs(plugin_id);
+        {
+            let _managed = self.managed_source_lifecycle.lock().await;
+            let sources =
+                ManagedPluginSources::load(&self.paseo_home, ManagedSourceOptions::default())
+                    .map_err(OperationError::upstream)?;
+            sources
+                .remove(plugin_id)
+                .await
+                .map_err(OperationError::upstream)?;
+        }
         self.remove_plugin_settings(plugin_id).await?;
         self.daemon_config.plugin_applied(plugin_id, None).await;
         Ok(())
@@ -812,12 +1382,14 @@ impl PluginService {
         self.start_plugin_runtime(plugin_id, Path::new(&source.path))
             .await?;
         let manifest = self.read_manifest_for_list(&source.path).await;
-        let item = self.list_item_for(
-            plugin_id,
-            &source,
-            config.plugins_enabled == Some(true),
-            manifest.as_ref(),
-        )?;
+        let item = self
+            .list_item_for(
+                plugin_id,
+                &source,
+                config.plugins_enabled == Some(true),
+                manifest.as_ref(),
+            )
+            .await?;
         self.daemon_config
             .plugin_applied(plugin_id, Some(&source))
             .await;
@@ -936,7 +1508,7 @@ impl PluginService {
         .flatten()
     }
 
-    fn list_item_for(
+    async fn list_item_for(
         &self,
         id: &str,
         source: &PluginSourceConfig,
@@ -962,7 +1534,20 @@ impl PluginService {
         } else {
             None
         };
-        let installation_path = resolve_path_string(&source.path);
+        let sources = ManagedPluginSources::load(&self.paseo_home, ManagedSourceOptions::default())
+            .map_err(OperationError::upstream)?;
+        let installation = sources
+            .describe(id, &source.path)
+            .await
+            .map_err(OperationError::upstream)?;
+        let (source_kind, remote, commit) = match &installation.identity {
+            PluginSourceIdentity::Git { remote, .. } => (
+                Some(PluginSourceKind::Git),
+                Some(remote.clone()),
+                installation.current_revision.clone(),
+            ),
+            _ => (None, None, None),
+        };
         Ok(PluginListItem {
             id: wire_id,
             name: manifest.and_then(|manifest| manifest.name.clone()),
@@ -983,17 +1568,12 @@ impl PluginService {
             path: source.path.clone(),
             enabled,
             status,
-            source: None,
+            source: source_kind,
             npm: None,
-            installation: Some(PluginInstallation {
-                identity: PluginSourceIdentity::Directory {
-                    path: installation_path,
-                },
-                current_revision: None,
-            }),
-            remote: None,
+            installation: Some(installation),
+            remote,
             r#ref: None,
-            commit: None,
+            commit,
             error,
         })
     }
@@ -1054,6 +1634,65 @@ fn protocol_plugin_requirements(
     }
 }
 
+fn parse_update_proposals(values: &[Value]) -> Result<Vec<ManagedUpdateProposal>, OperationError> {
+    if values.is_empty() {
+        return Err(OperationError::upstream(
+            "At least one plugin update proposal is required",
+        ));
+    }
+    let mut proposals = Vec::with_capacity(values.len());
+    for value in values {
+        let proposal: ManagedUpdateProposal =
+            serde_json::from_value(value.clone()).map_err(|error| {
+                OperationError::upstream(format!("Invalid plugin update proposal: {error}"))
+            })?;
+        paseo_protocol::PluginId::new(proposal.id.clone()).map_err(|error| {
+            OperationError::upstream(format!("Invalid plugin update proposal: {error}"))
+        })?;
+        proposals.push(proposal);
+    }
+    Ok(proposals)
+}
+
+fn protocol_update_preview(preview: ManagedUpdatePreview) -> Result<PluginUpdatePreview, String> {
+    let id = paseo_protocol::PluginId::new(preview.id).map_err(|error| error.to_string())?;
+    let current = serde_json::to_value(&preview.current).map_err(|error| error.to_string())?;
+    let target = preview
+        .target
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let proposal = preview
+        .proposal
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    Ok(PluginUpdatePreview {
+        id,
+        outcome: preview.outcome,
+        links: Value::Array(preview.links.into_iter().map(Value::String).collect()),
+        current: Some(current),
+        target,
+        proposal,
+        error: None,
+    })
+}
+
+fn update_rollback_error(
+    error: OperationError,
+    recovery: Result<(), OperationError>,
+) -> OperationError {
+    match recovery {
+        Ok(()) => error,
+        Err(recovery_error) => OperationError::upstream(format!(
+            "Update failed: {}; restoring previous plugin also failed: {}",
+            error.message, recovery_error.message
+        )),
+    }
+}
+
 async fn send_operation_error(
     ctx: &SessionContext,
     request_type: &'static str,
@@ -1070,6 +1709,26 @@ async fn send_operation_error(
     .await;
     ctx.send_activity_log_error(format!("Error: {}", error.message))
         .await;
+}
+
+fn managed_source_options(config: &PersistedConfig) -> ManagedSourceOptions {
+    let registries = config
+        .plugin_registries
+        .as_ref()
+        .map(|registries| {
+            registries
+                .iter()
+                .map(|(host, authorization)| (host.clone(), authorization.authorization.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    ManagedSourceOptions {
+        npm: None,
+        registry: RegistryOptions {
+            default_url: None,
+            registries,
+        },
+    }
 }
 
 fn require_source(
@@ -1104,6 +1763,17 @@ fn assert_plugin_id_not_reserved(plugin_id: &str) -> Result<(), OperationError> 
         )));
     }
     Ok(())
+}
+
+async fn validate_candidate_requirements(path: &str) -> Result<(), OperationError> {
+    let path = PathBuf::from(path);
+    let manifest = tokio::task::spawn_blocking(move || {
+        paseo_plugin_compiler::read_directory_manifest(&path, None)
+    })
+    .await
+    .map_err(|error| OperationError::upstream(format!("plugin manifest task failed: {error}")))?
+    .map_err(|error| OperationError::upstream(error.to_string()))?;
+    validate_manifest_compatibility(&manifest)
 }
 
 async fn compile_plugin(path: &str) -> Result<CompiledPlugin, OperationError> {
@@ -1367,6 +2037,13 @@ fn parse_plugin_source_reference(reference: &str) -> ParsedPluginSourceReference
             kind: PluginSourceReferenceKind::Directory,
             source: parsed.source,
             plugin_path: parsed.plugin_path,
+        };
+    }
+    if prefix.is_none() && managed_source::parse_registry_reference(reference, None).is_some() {
+        return ParsedPluginSourceReference {
+            kind: PluginSourceReferenceKind::Managed,
+            source: reference.to_owned(),
+            plugin_path: None,
         };
     }
     ParsedPluginSourceReference {

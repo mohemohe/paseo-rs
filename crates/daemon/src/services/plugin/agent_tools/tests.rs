@@ -89,6 +89,7 @@ async fn exercise_service(runtime: PluginRuntimeController) {
         ),
         paseo_home: home.path().to_owned(),
         config_lifecycle: Default::default(),
+        managed_source_lifecycle: Default::default(),
         plugin_lifecycles: Default::default(),
         runtime: Arc::new(runtime),
         shutting_down: Default::default(),

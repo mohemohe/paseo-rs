@@ -123,6 +123,18 @@ enum ControlMessage {
         request_id: u64,
         result: Result<Value, String>,
     },
+    PaseoSubscribeResult {
+        subscription_id: u64,
+        result: Result<Value, String>,
+    },
+    PaseoEvent {
+        subscription_id: u64,
+        event: Value,
+    },
+    PaseoSubscriptionClosed {
+        subscription_id: u64,
+        error: Option<String>,
+    },
     CancelLifecycle(u64),
     Invoke {
         lifecycle: Option<u64>,
@@ -374,6 +386,35 @@ impl PluginRuntime {
         result: Result<Value, String>,
     ) -> Result<(), PluginError> {
         self.enqueue(ControlMessage::PaseoCallResult { request_id, result })
+    }
+
+    pub fn paseo_subscribe_result(
+        &self,
+        subscription_id: u64,
+        result: Result<Value, String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::PaseoSubscribeResult {
+            subscription_id,
+            result,
+        })
+    }
+
+    pub fn paseo_event(&self, subscription_id: u64, event: Value) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::PaseoEvent {
+            subscription_id,
+            event,
+        })
+    }
+
+    pub fn paseo_subscription_closed(
+        &self,
+        subscription_id: u64,
+        error: Option<String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::PaseoSubscriptionClosed {
+            subscription_id,
+            error,
+        })
     }
 
     /// Queue in wire order. The reply runs on the worker and must not wait on it.
@@ -670,6 +711,24 @@ fn worker_main(
                     .remove(&request_id);
                 worker.finish_daemon_request(pending, result);
             }
+            ControlMessage::PaseoSubscribeResult {
+                subscription_id,
+                result,
+            } => {
+                worker.finish_paseo_subscribe(subscription_id, result);
+            }
+            ControlMessage::PaseoEvent {
+                subscription_id,
+                event,
+            } => {
+                worker.handle_paseo_event(subscription_id, event);
+            }
+            ControlMessage::PaseoSubscriptionClosed {
+                subscription_id,
+                error,
+            } => {
+                worker.close_paseo_subscription(subscription_id, error);
+            }
             ControlMessage::CancelLifecycle(id) => {
                 pending.retain(|rpc| rpc.lifecycle != Some(id));
                 worker.abort_lifecycle(id, false);
@@ -776,6 +835,163 @@ impl PluginWorker {
             let _ = callback.call(&JsValue::undefined(), &[value], &mut self.context);
             let _ = pump_jobs(&mut self.context, &self.executor, "daemon response");
         }
+    }
+
+    fn finish_paseo_subscribe(&mut self, subscription_id: u64, result: Result<Value, String>) {
+        let pending = self
+            .state
+            .0
+            .borrow_mut()
+            .paseo_pending
+            .remove(&subscription_id);
+        match (pending, result) {
+            (Some(resolvers), Ok(value)) => {
+                match JsValue::from_json(&value, &mut self.context) {
+                    Ok(value) => {
+                        let _ = resolvers.resolve.call(
+                            &JsValue::undefined(),
+                            &[value],
+                            &mut self.context,
+                        );
+                    }
+                    Err(error) => {
+                        self.state
+                            .0
+                            .borrow_mut()
+                            .paseo_subscriptions
+                            .remove(&subscription_id);
+                        let error = JsNativeError::error().with_message(error.to_string());
+                        let value = error.into_opaque(&mut self.context);
+                        let _ = resolvers.reject.call(
+                            &JsValue::undefined(),
+                            &[JsValue::from(value)],
+                            &mut self.context,
+                        );
+                    }
+                }
+                let _ = pump_jobs(&mut self.context, &self.executor, "paseo subscription");
+            }
+            (Some(resolvers), Err(message)) => {
+                self.state
+                    .0
+                    .borrow_mut()
+                    .paseo_subscriptions
+                    .remove(&subscription_id);
+                let error = JsNativeError::error().with_message(message);
+                let value = error.into_opaque(&mut self.context);
+                let _ = resolvers.reject.call(
+                    &JsValue::undefined(),
+                    &[JsValue::from(value)],
+                    &mut self.context,
+                );
+                let _ = pump_jobs(&mut self.context, &self.executor, "paseo subscription");
+            }
+            (None, Err(_)) => {
+                self.state
+                    .0
+                    .borrow_mut()
+                    .paseo_subscriptions
+                    .remove(&subscription_id);
+            }
+            (None, Ok(_)) => {}
+        }
+    }
+
+    fn handle_paseo_event(&mut self, subscription_id: u64, event: Value) {
+        let emit = self
+            .state
+            .0
+            .borrow()
+            .paseo_subscriptions
+            .get(&subscription_id)
+            .map(|subscription| subscription.emit.clone());
+        let Some(emit) = emit else {
+            return;
+        };
+        let value = match JsValue::from_json(&event, &mut self.context) {
+            Ok(value) => value,
+            Err(error) => {
+                self.log_runtime(format!(
+                    "Paseo event could not be delivered to JavaScript: {error}"
+                ));
+                return;
+            }
+        };
+        match emit.call(&JsValue::undefined(), &[value], &mut self.context) {
+            Ok(_) => {
+                if let Err(error) = pump_jobs(&mut self.context, &self.executor, "paseo event") {
+                    self.log_runtime(format!("Paseo event job failed: {error}"));
+                }
+            }
+            Err(error) => {
+                self.log_runtime(format!(
+                    "Paseo event handler failed: {}",
+                    describe_js_error(&error)
+                ));
+            }
+        }
+    }
+
+    fn close_paseo_subscription(&mut self, subscription_id: u64, error: Option<String>) {
+        let callbacks = self
+            .state
+            .0
+            .borrow_mut()
+            .paseo_subscriptions
+            .remove(&subscription_id);
+        let pending = self
+            .state
+            .0
+            .borrow_mut()
+            .paseo_pending
+            .remove(&subscription_id);
+        if let Some(resolvers) = pending {
+            let message = error.unwrap_or_else(|| "Subscription closed".to_owned());
+            let error = JsNativeError::error().with_message(message);
+            let value = error.into_opaque(&mut self.context);
+            let _ = resolvers.reject.call(
+                &JsValue::undefined(),
+                &[JsValue::from(value)],
+                &mut self.context,
+            );
+            let _ = pump_jobs(&mut self.context, &self.executor, "paseo subscription");
+            return;
+        }
+        let Some(callbacks) = callbacks else {
+            return;
+        };
+        let value = match error {
+            Some(message) => {
+                let error = JsNativeError::error().with_message(message);
+                JsValue::from(error.into_opaque(&mut self.context))
+            }
+            None => JsValue::undefined(),
+        };
+        if let Err(error) =
+            callbacks
+                .closed
+                .call(&JsValue::undefined(), &[value], &mut self.context)
+        {
+            self.log_runtime(format!(
+                "Paseo subscription close handler failed: {}",
+                describe_js_error(&error)
+            ));
+        } else if let Err(error) =
+            pump_jobs(&mut self.context, &self.executor, "paseo subscription")
+        {
+            self.log_runtime(format!("Paseo subscription close job failed: {error}"));
+        }
+    }
+
+    fn log_runtime(&self, message: String) {
+        let (sink, plugin_id) = {
+            let state = self.state.0.borrow();
+            (state.log_sink.clone(), state.plugin_id.clone())
+        };
+        sink.emit(
+            crate::PluginLogStream::Runtime,
+            format!("plugin {plugin_id:?}: {message}"),
+        );
     }
 
     fn finish_void_request(

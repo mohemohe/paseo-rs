@@ -244,9 +244,13 @@ async fn valid_hello_receives_server_info_first() {
             assert_eq!(features["daemonStatusRpc"], true);
             assert_eq!(features["daemonConfigReload"], true);
             assert_eq!(features["plugins"], true);
+            assert_eq!(features["pluginManagement"], true);
+            assert_eq!(features["pluginGitManagement"], true);
+            assert_eq!(features["pluginSourceInstallation"], true);
+            assert_eq!(features["pluginSourceUpdates"], true);
+            assert_eq!(features["pluginRegistry"], true);
+            assert_eq!(features["pluginRegistryScorecards"], true);
             assert_eq!(features["pluginSubscriptions"], true);
-            assert!(!features.contains_key("pluginRegistry"));
-            assert!(!features.contains_key("pluginRegistryScorecards"));
         }
         other => panic!("expected server_info status first, received {other:?}"),
     }

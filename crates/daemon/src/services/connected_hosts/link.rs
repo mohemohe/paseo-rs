@@ -197,6 +197,10 @@ impl SshProcess {
         self.detail.lock().unwrap().clone()
     }
 
+    fn auth_failed(&self) -> bool {
+        *self.auth_failed.borrow()
+    }
+
     async fn shutdown(&self) {
         let child = self.child.lock().unwrap().take();
         if let Some(mut child) = child {
@@ -308,12 +312,16 @@ fn is_auth_failure(detail: &str) -> bool {
     .any(|pattern| detail.contains(pattern))
 }
 
+fn ssh_auth_failure() -> Error {
+    error(
+        "authentication_failed",
+        "SSH authentication or host verification failed. Check the SSH configuration on this daemon.",
+    )
+}
+
 fn ssh_failure(detail: &str, fallback: Error) -> Error {
     if is_auth_failure(detail) {
-        error(
-            "authentication_failed",
-            "SSH authentication or host verification failed. Check the SSH configuration on this daemon.",
-        )
+        ssh_auth_failure()
     } else {
         fallback
     }
@@ -324,7 +332,12 @@ async fn dial_failure(process: Option<&Arc<SshProcess>>, fallback: Error) -> Err
         return fallback;
     };
     let detail = process.failure_detail().await;
-    let failure = ssh_failure(&detail, fallback);
+    // A match detected earlier must survive later stderr output pushing it out of the tail.
+    let failure = if process.auth_failed() {
+        ssh_auth_failure()
+    } else {
+        ssh_failure(&detail, fallback)
+    };
     process.shutdown().await;
     failure
 }
@@ -665,19 +678,11 @@ impl ConnectedHostsService {
             }
             Err(dial_failure(ssh_process.as_ref(), offline()).await)
         };
-        let (socket, info) = if let Some(process) = &ssh_process {
-            let mut auth = process.auth_failed.subscribe();
-            tokio::select! {
-                result = exchange => result?,
-                _ = async { let _ = auth.wait_for(|failed| *failed).await; } => {
-                    // Classify as soon as stderr shows an authentication failure instead of
-                    // waiting for the ssh process to close stderr or the dial deadline.
-                    return Err(dial_failure(Some(process), offline()).await);
-                }
-            }
-        } else {
-            exchange.await?
-        };
+        // Upstream classifies SSH stderr only after the connection attempt fails. A
+        // live ssh process may print "permission denied" (for example from verbose
+        // logging) while still forwarding a healthy connection, so stderr alone must
+        // not abort the dial.
+        let (socket, info) = exchange.await?;
         Ok((socket, info, ssh_process))
     }
 
@@ -988,18 +993,23 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn ssh_auth_failure_is_classified_without_waiting_for_stderr_eof() {
+    fn fake_ssh(dir: &tempfile::TempDir, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-ssh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'Permission denied (publickey).\\n' >&2\nsleep 60\n",
-        )
-        .unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_auth_failure_is_classified_after_connection_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_ssh(
+            &dir,
+            "printf 'Permission denied (publickey).\\n' >&2\nexit 1",
+        );
         let info =
             serde_json::from_value(json!({"status":"server_info","serverId":"local"})).unwrap();
         let service = ConnectedHostsService::new(dir.path(), &info, None, script);
@@ -1009,16 +1019,122 @@ mod tests {
             service.dial("h", "ssh://build-box", &slot),
         )
         .await
-        .expect("dial settles without waiting for ssh stderr EOF");
+        .expect("dial settles after ssh exits");
         let failure = result.err().expect("dial fails");
         assert_eq!(failure.code, "authentication_failed");
         assert_eq!(
             failure.message,
             "SSH authentication or host verification failed. Check the SSH configuration on this daemon."
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_debug_permission_denied_does_not_abort_a_healthy_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = socket.next().await.unwrap().unwrap();
+            let status = json!({
+                "type":"session",
+                "message":{"type":"status","payload":{"status":"server_info","serverId":"remote"}}
+            });
+            socket
+                .send(Message::text(status.to_string()))
+                .await
+                .unwrap();
+            while socket.next().await.is_some() {}
+        });
+        let dir = tempfile::tempdir().unwrap();
+        // Verbose ssh can report an unreadable known_hosts entry and still connect.
+        let script = fake_ssh(
+            &dir,
+            &format!(
+                "printf 'debug1: /etc/ssh/ssh_known_hosts: Permission denied\\n' >&2\nsleep 0.2\nexec nc 127.0.0.1 {port}"
+            ),
+        );
+        let info =
+            serde_json::from_value(json!({"status":"server_info","serverId":"local"})).unwrap();
+        let service = ConnectedHostsService::new(dir.path(), &info, None, script);
+        let slot = StdMutex::new(None);
+        let connection = format!("ssh://build-box?daemonPort={port}");
+        let result = timeout(
+            Duration::from_secs(5),
+            service.dial("h", &connection, &slot),
+        )
+        .await
+        .expect("dial settles");
+        match result {
+            Ok((_socket, server_info, process)) => {
+                assert_eq!(server_info.server_id.as_str(), "remote");
+                if let Some(process) = process {
+                    process.shutdown().await;
+                }
+            }
+            Err(failure) => panic!("healthy ssh dial was aborted: {}", failure.code),
+        }
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_ssh_auth_failure_survives_stderr_tail_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_ssh(
+            &dir,
+            "printf 'Permission denied (publickey).\\n' >&2\nsleep 0.05\nprintf '%09000d' 0 >&2\nexit 1",
+        );
+        let target = target::SshTarget {
+            user: None,
+            host: "build-box".into(),
+            ssh_port: None,
+            daemon_port: 6767,
+        };
+        let (_stream, process) = spawn_ssh(&target, &script).unwrap();
+        let failure = dial_failure(Some(&process), offline()).await;
+        assert_eq!(failure.code, "authentication_failed");
+        assert_eq!(
+            failure.message,
+            "SSH authentication or host verification failed. Check the SSH configuration on this daemon."
+        );
+        let detail = process.detail.lock().unwrap().clone();
+        assert!(
+            !is_auth_failure(&detail),
+            "tail should be evicted: {detail}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_auth_failure_is_classified_from_stderr_after_dial_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_ssh(
+            &dir,
+            "printf 'Permission denied (publickey).\\n' >&2\nsleep 60",
+        );
+        let target = target::SshTarget {
+            user: None,
+            host: "build-box".into(),
+            ssh_port: None,
+            daemon_port: 6767,
+        };
+        let (_stream, process) = spawn_ssh(&target, &script).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while process.detail.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stderr is read");
         // A dial deadline uses the stderr already read to classify the failure.
-        let process = slot.lock().unwrap().clone();
-        let failure = dial_failure(process.as_ref(), offline()).await;
+        let failure = timeout(
+            Duration::from_secs(3),
+            dial_failure(Some(&process), offline()),
+        )
+        .await
+        .expect("dial_failure settles");
         assert_eq!(failure.code, "authentication_failed");
     }
 

@@ -34,6 +34,11 @@ pub(crate) struct RegisteredRpc {
 /// Rust-only host state stored in Boa's `HostDefined` context slot. It is only
 /// accessed on the owning Boa thread. Host callbacks reach it through `Context`
 /// rather than closing over untraced GC values.
+pub(crate) struct PaseoSubscriptionCallbacks {
+    pub emit: JsFunction,
+    pub closed: JsFunction,
+}
+
 pub(crate) struct PluginHostState {
     pub plugin_id: String,
     pub registrations: BTreeMap<String, RegisteredRpc>,
@@ -48,6 +53,9 @@ pub(crate) struct PluginHostState {
     pub timeline_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
     pub timeline_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
     next_append: u64,
+    pub paseo_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
+    pub paseo_subscriptions: BTreeMap<u64, PaseoSubscriptionCallbacks>,
+    next_paseo_subscription: u64,
     pub log_sink: PluginLogSink,
 }
 
@@ -66,6 +74,9 @@ impl PluginHostState {
             timeline_sink: None,
             timeline_pending: BTreeMap::new(),
             next_append: 0,
+            paseo_pending: BTreeMap::new(),
+            paseo_subscriptions: BTreeMap::new(),
+            next_paseo_subscription: 0,
             cleanup_invoked: false,
             log_sink,
         }
@@ -838,6 +849,9 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
 pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
     let agents_ref = NativeFunction::from_copy_closure(agent_ref).to_js_function(context.realm());
     let request = NativeFunction::from_copy_closure(paseo_request).to_js_function(context.realm());
+    let subscribe =
+        NativeFunction::from_copy_closure(paseo_subscribe).to_js_function(context.realm());
+    let release = NativeFunction::from_copy_closure(paseo_release).to_js_function(context.realm());
     let factory = context
         .eval(boa_engine::Source::from_bytes(include_str!(
             "runtime/paseo.js"
@@ -848,13 +862,116 @@ pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
         .expect("paseo API factory is callable")
         .call(
             &JsValue::undefined(),
-            &[agents_ref.into(), request.into()],
+            &[
+                agents_ref.into(),
+                request.into(),
+                subscribe.into(),
+                release.into(),
+            ],
             context,
         )
         .expect("paseo API factory succeeds");
     ObjectInitializer::new(context)
         .property(js_string!("paseo"), paseo, Attribute::all())
         .build()
+}
+
+fn paseo_subscribe(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let method = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("Expected a Paseo API method name"))?
+        .to_std_string_escaped();
+    let payload = match args.get(1).cloned().unwrap_or_default() {
+        value if value.is_undefined() || value.is_null() => serde_json::json!({}),
+        value => {
+            crate::runtime::json_object_argument(value, "Paseo API options", "paseo API", context)?
+        }
+    };
+    let emit = args
+        .get(2)
+        .and_then(JsValue::as_object)
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| type_error("Expected a subscription event handler"))?;
+    let closed = args
+        .get(3)
+        .and_then(JsValue::as_object)
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| type_error("Expected a subscription close handler"))?;
+    let state = HostStateHandle::get(context)?;
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let (sink, subscription_id) = {
+        let mut state = state.0.borrow_mut();
+        if state.cleanup_invoked {
+            return Err(JsNativeError::error()
+                .with_message("Plugin is stopping")
+                .into());
+        }
+        let sink = state
+            .timeline_sink
+            .clone()
+            .or_else(|| state.daemon_sink.clone());
+        if sink.is_none() && state.cleanup.is_some() {
+            return Err(type_error("No daemon connected"));
+        }
+        state.next_paseo_subscription += 1;
+        let subscription_id = state.next_paseo_subscription;
+        state.paseo_pending.insert(subscription_id, resolvers);
+        state
+            .paseo_subscriptions
+            .insert(subscription_id, PaseoSubscriptionCallbacks { emit, closed });
+        (sink, subscription_id)
+    };
+    let event = crate::PluginHostEvent::PaseoSubscribe {
+        request_id: subscription_id,
+        method,
+        payload,
+    };
+    if let Some(sink) = sink {
+        sink(&event);
+    } else {
+        state.0.borrow_mut().startup_notifications.push(event);
+    }
+    let result = ObjectInitializer::new(context)
+        .property(
+            js_string!("id"),
+            JsValue::from(subscription_id as f64),
+            Attribute::all(),
+        )
+        .property(js_string!("promise"), promise, Attribute::all())
+        .build();
+    Ok(result.into())
+}
+
+fn paseo_release(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(subscription_id) = args
+        .first()
+        .and_then(JsValue::as_number)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value as u64)
+    else {
+        return Err(type_error("Expected a subscription id"));
+    };
+    let state = HostStateHandle::get(context)?;
+    let sink = {
+        let mut state = state.0.borrow_mut();
+        state.paseo_subscriptions.remove(&subscription_id);
+        if let Some(resolvers) = state.paseo_pending.remove(&subscription_id) {
+            let error = JsNativeError::error().with_message("Subscription released");
+            let value = error.into_opaque(context);
+            let _ = resolvers
+                .reject
+                .call(&JsValue::undefined(), &[JsValue::from(value)], context);
+        }
+        state
+            .timeline_sink
+            .clone()
+            .or_else(|| state.daemon_sink.clone())
+    };
+    if let Some(sink) = sink {
+        sink(&crate::PluginHostEvent::PaseoRelease { subscription_id });
+    }
+    Ok(JsValue::undefined())
 }
 
 fn paseo_request(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
