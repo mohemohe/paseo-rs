@@ -160,8 +160,10 @@ impl SearchFs {
             };
             drop(permit.take());
             let Some(waiters) = waiters else {
-                // A different operation holds the path. Retry when it finishes.
-                let _ = rx.changed().await;
+                // The worker can keep its sender alive after its own waiters expire.
+                let _ = tokio::time::timeout(self.timeout, rx.changed())
+                    .await
+                    .ok()?;
                 continue;
             };
             let deadline = tokio::time::Instant::now() + self.timeout;
@@ -1261,6 +1263,49 @@ mod tests {
         assert!(fs.resolve(root.path()).await.is_none());
         assert!(fs.metadata(root.path()).await.is_none());
         assert!(fs.call(root.path(), fs.read).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_other_operation_skips_to_healthy_sibling() {
+        static TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        for name in ["a-stalled", "b-healthy"] {
+            let folder = root.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("needle.txt"), "").unwrap();
+        }
+        let path = root.path().canonicalize().unwrap().join("a-stalled");
+        let owner = SearchFs::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut call = Box::pin(owner.call_with_slots(&TEST_SLOTS, &path, move |_, _| {
+            started.send(()).unwrap();
+            wait.recv().ok()
+        }));
+        tokio::select! {
+            result = &mut call => panic!("unexpected completion: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+
+        let filesystem = SearchFs {
+            timeout: Duration::from_millis(100),
+            ..SearchFs::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with_fs(
+                state.path().to_owned(),
+                request(root.path(), "needle"),
+                filesystem,
+            ),
+        )
+        .await
+        .unwrap();
+        drop(call);
+        drop(release);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "b-healthy/needle.txt");
     }
 
     #[tokio::test]
