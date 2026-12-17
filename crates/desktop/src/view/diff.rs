@@ -69,7 +69,7 @@ fn document(state: &State, layout: DiffLayout, t: &Theme) -> El {
     if files.is_empty() && !model.diff_too_large {
         return document.child(message(tr(lang, "表示する変更はありません"), t));
     }
-    let palette = crate::theme::diff_syntax(t, &crate::theme::kit(t.dark));
+    let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
     for file in files {
         let collapsed = model.collapsed_diffs.contains(&file.path);
         document.push_child(header(lang, file, collapsed, t));
@@ -250,6 +250,8 @@ fn line_spans(line: &DiffLine, palette: &SyntaxTheme, dark: bool) -> Vec<Span> {
     let Some(tokens) = &line.tokens else {
         return Vec::new();
     };
+    let (class, tag) =
+        crate::theme::syntax_class_tag(crate::theme::appearance().syntax_theme, dark);
     let mut spans = Vec::new();
     let mut offset = 0;
     for token in tokens {
@@ -276,8 +278,8 @@ fn line_spans(line: &DiffLine, palette: &SyntaxTheme, dark: bool) -> Vec<Span> {
             "variable" => palette.color(Syntax::Variable),
             "punctuation" => palette.color(Syntax::Punctuation),
             "heading" => palette.color(Syntax::Heading),
-            "class" => rune::color::hex(if dark { "#ffa657" } else { "#953800" }).unwrap(),
-            "tag" => rune::color::hex(if dark { "#7ee787" } else { "#116329" }).unwrap(),
+            "class" => class,
+            "tag" => tag,
             _ => continue,
         };
         let mut span = Span::new(start, offset);
@@ -392,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_syntax_uses_github_palette_regardless_of_setting() {
+    fn diff_tokens_follow_the_selected_syntax_palette() {
         use crate::preferences::{AppSettings, SyntaxThemeId};
         use crate::theme::{self, appearance, install_appearance};
 
@@ -400,40 +402,88 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.syntax_theme = SyntaxThemeId::One;
         install_appearance(theme::Appearance::from_settings(&settings));
+        // (text, token style, light colour, dark colour) from the One palette.
         let tokens = [
-            ("kw ", "keyword"),
-            ("var ", "variable"),
-            ("pun ", "punctuation"),
-            ("cls ", "class"),
-            ("tag", "tag"),
+            ("kw ", "keyword", "#a626a4", "#c678dd"),
+            ("ty ", "type", "#c18401", "#e5c07b"),
+            ("cm ", "comment", "#a0a1a7", "#5c6370"),
+            ("mt ", "meta", "#a0a1a7", "#5c6370"),
+            ("st ", "string", "#50a14f", "#98c379"),
+            ("rx ", "regexp", "#50a14f", "#98c379"),
+            ("ln ", "link", "#50a14f", "#98c379"),
+            ("fn ", "function", "#4078f2", "#61afef"),
+            ("df ", "definition", "#4078f2", "#61afef"),
+            ("nm ", "number", "#986801", "#d19a66"),
+            ("lt ", "literal", "#986801", "#d19a66"),
+            ("es ", "escape", "#986801", "#d19a66"),
+            ("at ", "attribute", "#986801", "#d19a66"),
+            ("pr ", "property", "#986801", "#d19a66"),
+            ("op ", "operator", "#0184bc", "#56b6c2"),
+            ("vr ", "variable", "#383a42", "#abb2bf"),
+            ("pn ", "punctuation", "#383a42", "#abb2bf"),
+            ("hd ", "heading", "#4078f2", "#61afef"),
+            ("cl ", "class", "#c18401", "#e5c07b"),
+            ("tg ", "tag", "#e45649", "#e06c75"),
         ];
         for dark in [false, true] {
-            let palette = theme::diff_syntax(theme::theme(dark), &theme::kit(dark));
+            let palette = theme::preview_syntax(theme::theme(dark), &theme::kit(dark));
             let line = DiffLine {
                 r#type: Add,
-                content: tokens.iter().map(|(text, _)| *text).collect(),
+                content: tokens.iter().map(|(text, ..)| *text).collect(),
                 tokens: Some(
                     tokens
                         .iter()
-                        .map(|(text, style)| paseo_protocol::checkout::HighlightToken {
-                            text: (*text).into(),
-                            style: Some((*style).into()).into(),
-                        })
+                        .map(
+                            |(text, style, ..)| paseo_protocol::checkout::HighlightToken {
+                                text: (*text).into(),
+                                style: Some((*style).into()).into(),
+                            },
+                        )
                         .collect(),
                 ),
             };
             let spans = line_spans(&line, &palette, dark);
-            let expected: &[&str] = if dark {
-                &["#ff7b72", "#c9d1d9", "#c9d1d9", "#ffa657", "#7ee787"]
-            } else {
-                &["#cf222e", "#24292f", "#24292f", "#953800", "#116329"]
-            };
-            assert_eq!(spans.len(), expected.len(), "dark={dark}");
-            for (span, hex) in spans.iter().zip(expected) {
+            assert_eq!(spans.len(), tokens.len(), "dark={dark}");
+            for (span, (_, style, light, dark_color)) in spans.iter().zip(&tokens) {
+                let hex = if dark { dark_color } else { light };
                 assert_eq!(
                     span.color,
                     Some(rune::color::hex(hex).unwrap()),
-                    "{hex} (dark={dark})"
+                    "{style} should use {hex} (dark={dark})"
+                );
+            }
+        }
+        settings.syntax_theme = SyntaxThemeId::Github;
+        install_appearance(theme::Appearance::from_settings(&settings));
+        let github = [
+            ("cl ", "class", "#953800", "#ffa657"),
+            ("tg ", "tag", "#116329", "#7ee787"),
+        ];
+        for dark in [false, true] {
+            let palette = theme::preview_syntax(theme::theme(dark), &theme::kit(dark));
+            let line = DiffLine {
+                r#type: Add,
+                content: github.iter().map(|(text, ..)| *text).collect(),
+                tokens: Some(
+                    github
+                        .iter()
+                        .map(
+                            |(text, style, ..)| paseo_protocol::checkout::HighlightToken {
+                                text: (*text).into(),
+                                style: Some((*style).into()).into(),
+                            },
+                        )
+                        .collect(),
+                ),
+            };
+            let spans = line_spans(&line, &palette, dark);
+            assert_eq!(spans.len(), github.len(), "dark={dark}");
+            for (span, (_, style, light, dark_color)) in spans.iter().zip(&github) {
+                let hex = if dark { dark_color } else { light };
+                assert_eq!(
+                    span.color,
+                    Some(rune::color::hex(hex).unwrap()),
+                    "GitHub {style} should use {hex} (dark={dark})"
                 );
             }
         }

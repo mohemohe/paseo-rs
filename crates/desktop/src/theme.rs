@@ -451,9 +451,37 @@ pub(crate) fn preview_syntax(t: &Theme, kit: &Kit) -> rune_kit::syntax::SyntaxTh
     syntax_theme_for(appearance().syntax_theme, t.dark, kit)
 }
 
-/// The diff view always uses the GitHub palette, whatever the syntax theme setting.
-pub(crate) fn diff_syntax(t: &Theme, kit: &Kit) -> rune_kit::syntax::SyntaxTheme {
-    syntax_theme_for(SyntaxThemeId::Github, t.dark, kit)
+/// The `class` and `tag` diff token colours from upstream's syntax themes
+/// (`packages/highlight/src/{colors,themes}.ts`): GitHub's hand-tuned values, and for the other
+/// themes the role palette's `tag` alongside the existing `type` colour.
+pub(crate) fn syntax_class_tag(id: SyntaxThemeId, dark: bool) -> (Color, Color) {
+    use SyntaxThemeId::*;
+    let tag = match (id, dark) {
+        (Github, false) => "#116329",
+        (Github, true) => "#7ee787",
+        (Catppuccin, false) => "#8839ef",
+        (Catppuccin, true) => "#cba6f7",
+        (Dracula, _) => "#ff79c6",
+        (TokyoNight, false) => "#f52a65",
+        (TokyoNight, true) => "#f7768e",
+        (One, false) => "#e45649",
+        (One, true) => "#e06c75",
+        (Nord, false) => "#5e81ac",
+        (Nord, true) => "#81a1c1",
+        (Gruvbox, false) => "#076678",
+        (Gruvbox, true) => "#83a598",
+        (Solarized, _) => "#268bd2",
+    };
+    let class = if id == Github {
+        if dark { "#ffa657" } else { "#953800" }
+    } else {
+        syntax_palette(id, dark)
+            .into_iter()
+            .find(|(kind, _)| *kind == Syntax::Type)
+            .map(|(_, value)| value)
+            .expect("every syntax palette has a type colour")
+    };
+    (color(class), color(tag))
 }
 
 /// Upstream's assistant Markdown (`components/markdown/styles.ts` and the enriched-markdown web
