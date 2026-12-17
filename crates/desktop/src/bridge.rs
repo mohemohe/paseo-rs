@@ -10381,12 +10381,9 @@ async fn send_message_control_events(
                 // The daemon answers once the message is dispatched, which can first relaunch
                 // Claude for a config change: the connection's short default would give up on a
                 // send that still goes through.
+                let timeout = bridge_composer::request_timeout(&request);
                 let response = client
-                    .request_with_timeout(
-                        request,
-                        &request_id,
-                        bridge_composer::COMPOSER_REQUEST_TIMEOUT,
-                    )
+                    .request_with_timeout(request, &request_id, timeout)
                     .await;
                 let failure = send_prompt_response_event(lang.get(), agent_id, response);
                 if failure.is_none() {
@@ -12234,7 +12231,7 @@ const AGENT_RUN_START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upstream `SEND_AGENT_MESSAGE_TIMEOUT_MS`
 /// (`packages/client/src/daemon-client-core.ts`): allow the daemon's 120-second run-start wait
 /// to finish and return its result.
-const SEND_AGENT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(150);
+pub(crate) const SEND_AGENT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(150);
 
 const _: () = assert!(SEND_AGENT_MESSAGE_TIMEOUT.as_secs() > AGENT_RUN_START_TIMEOUT.as_secs());
 

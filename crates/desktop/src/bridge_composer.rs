@@ -24,7 +24,7 @@ use paseo_protocol::{
 };
 use serde_json::Value;
 
-use crate::bridge::BridgeEvent;
+use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT};
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
@@ -38,6 +38,17 @@ use crate::timeline::NoticeLevel;
 /// agent) before it answers, so the connection's short default would give up on a change the
 /// daemon still applies.
 pub(crate) const COMPOSER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a composer request may take to be answered: a message send allows the daemon's
+/// 120-second wait for the run to start (upstream `SEND_AGENT_MESSAGE_TIMEOUT_MS`), so a send
+/// that is merely slow to start is not reported as failed; every other request keeps
+/// `COMPOSER_REQUEST_TIMEOUT`.
+pub(crate) fn request_timeout(message: &SessionInboundMessage) -> Duration {
+    match message {
+        SessionInboundMessage::SendAgentMessage(_) => SEND_AGENT_MESSAGE_TIMEOUT,
+        _ => COMPOSER_REQUEST_TIMEOUT,
+    }
+}
 
 /// How long a model change may take to be answered: the daemon can wait on three of Claude's
 /// control responses for it (`set_model`, then the Ultracode and fast-mode flag settings), each
@@ -1488,6 +1499,32 @@ mod tests {
     use super::*;
     use crate::composer::{ForkProject, NewWorkspaceForm, WorkspaceIsolation};
     use serde_json::json;
+
+    #[test]
+    fn message_sends_wait_the_send_timeout_and_other_requests_stay_short() {
+        let send =
+            SessionInboundMessage::SendAgentMessage(Box::new(SendAgentMessageRequestPayload {
+                request_id: "request".into(),
+                agent_id: "agent".into(),
+                text: "hello".into(),
+                source_agent_id: None,
+                source_agent_server_id: None,
+                session_mode: None,
+                message_id: Some("message".into()),
+                active_turn_behavior: None,
+                images: None,
+                attachments: None,
+            }));
+        assert_eq!(request_timeout(&send), SEND_AGENT_MESSAGE_TIMEOUT);
+        assert_eq!(request_timeout(&send), Duration::from_secs(150));
+
+        let other = SessionInboundMessage::FetchAgent {
+            request_id: "request".into(),
+            agent_id: "agent".into(),
+        };
+        assert_eq!(request_timeout(&other), COMPOSER_REQUEST_TIMEOUT);
+        assert_eq!(request_timeout(&other), Duration::from_secs(60));
+    }
 
     #[test]
     fn provider_condition_requires_matching_icons() {
