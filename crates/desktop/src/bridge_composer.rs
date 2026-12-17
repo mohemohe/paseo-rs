@@ -1223,6 +1223,26 @@ pub(super) async fn branch_query(
             };
             let _ = reply.set(result);
         }
+        BranchQuery::ExactRefs { cwd, query, reply } => {
+            let message = paseo_client::branch_suggestions_request(
+                &id,
+                &cwd,
+                Some(&query),
+                Some(paseo_protocol::PageLimit::new(200).unwrap()),
+                Some(paseo_protocol::BranchRefMode),
+            );
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::BranchSuggestionsResponse { payload }) => {
+                    match payload.error.as_option() {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(payload.branches),
+                    }
+                }
+                Ok(_) => Err(tr(lang.get(), "ブランチ候補の取得要求に対する応答が不正です").into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
         BranchQuery::Suggestions { cwd, query, reply } => {
             let message =
                 paseo_client::branch_suggestions_request(&id, &cwd, Some(query.trim()), None, None);

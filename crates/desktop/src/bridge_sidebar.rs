@@ -674,6 +674,9 @@ impl SidebarRequests {
             GitRequest::UpdateFromBase(base) => {
                 checkout_merge_from_base_request(&request_id, &cwd, Some(base), Some(true))
             }
+            GitRequest::SetBase(base) => {
+                paseo_client::workspace_base_branch_set_request(&request_id, &workspace_id, &base)
+            }
             GitRequest::Refresh => checkout_refresh_request(&request_id, &cwd),
             // Upstream `pullAndPush` pulls first and pushes only after the pull succeeded.
             GitRequest::Pull | GitRequest::PullAndPush => checkout_pull_request(&request_id, &cwd),
@@ -817,6 +820,32 @@ impl SidebarRequests {
                 {
                     observed.events.push(self.usage_event());
                 }
+            }
+            SessionOutboundMessage::WorkspaceBaseBranchSetResponse { payload } => {
+                let Pending::Git {
+                    workspace_id,
+                    action,
+                    cwd,
+                    ..
+                } = self.pending.remove(&payload.request_id)?
+                else {
+                    return None;
+                };
+                let error =
+                    if payload.accepted {
+                        self.checkout_reads.remove(&cwd);
+                        self.refresh_checkout = Some(cwd);
+                        None
+                    } else {
+                        Some(payload.error.as_option().cloned().unwrap_or_else(|| {
+                            tr(self.lang.get(), action.failure_title()).to_owned()
+                        }))
+                    };
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action,
+                    error,
+                });
             }
             SessionOutboundMessage::CheckoutRefreshResponse { payload }
             | SessionOutboundMessage::CheckoutMergeResponse { payload }
@@ -2364,6 +2393,32 @@ mod tests {
                 Some(false)
             )]
         );
+    }
+
+    #[test]
+    fn workspace_base_picker_preserves_exact_ref_and_refreshes() {
+        let mut sidebar = SidebarRequests::default();
+        let base = "refs/remotes/fork/main";
+        let SessionInboundMessage::WorkspaceBaseBranchSet(request) = sidebar.git_request(
+            "ws".into(),
+            "/repo".into(),
+            GitRequest::SetBase(base.into()),
+        ) else {
+            panic!("expected base branch update")
+        };
+        assert_eq!(request.workspace_id, "ws");
+        assert_eq!(request.base_ref, base);
+        let reply = SessionOutboundMessage::WorkspaceBaseBranchSetResponse {
+            payload: serde_json::from_value(json!({
+                "requestId": request.request_id, "workspaceId": "ws",
+                "accepted": true, "baseRef": base, "error": null
+            }))
+            .unwrap(),
+        };
+        let observed = sidebar.observe(&reply).unwrap();
+        assert!(matches!(observed.events.as_slice(),
+            [BridgeEvent::GitActionFinished { workspace_id, error: None, .. }] if workspace_id == "ws"));
+        assert_eq!(sidebar.checkout_request().unwrap().0, "/repo");
     }
 
     #[test]

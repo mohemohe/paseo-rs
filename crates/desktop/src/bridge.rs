@@ -247,6 +247,11 @@ pub enum BranchQuery {
         query: String,
         reply: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
     },
+    ExactRefs {
+        cwd: String,
+        query: String,
+        reply: BranchReply<Vec<String>>,
+    },
     Suggestions {
         cwd: String,
         query: String,
@@ -268,7 +273,7 @@ impl BranchQuery {
             Self::DefaultBase { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
-            Self::Suggestions { reply, .. } => {
+            Self::ExactRefs { reply, .. } | Self::Suggestions { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
             Self::Validate { reply, .. } => {

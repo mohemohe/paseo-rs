@@ -1272,7 +1272,27 @@ pub(crate) fn git_pending(state: &State, workspace_id: &str) -> bool {
         .is_some_and(|entry| entry.status == GitActionStatus::Pending)
 }
 
-fn dispatch_git(state: &mut State, workspace_id: String, cwd: String, request: GitRequest) {
+pub(crate) fn query_base_refs(state: &mut State) {
+    state.base_due = None;
+    let Some(workspace) = state.selected_workspace() else {
+        return;
+    };
+    let request = crate::bridge::BranchQuery::ExactRefs {
+        cwd: workspace.path.clone(),
+        query: state.base_search.text.clone(),
+        reply: state.base_refs.clone(),
+    };
+    if !send(state, BridgeCommand::Branch(request.clone())) {
+        request.reject(tr(state.settings.lang(), "ホストが接続されていません"));
+    }
+}
+
+pub(crate) fn dispatch_git(
+    state: &mut State,
+    workspace_id: String,
+    cwd: String,
+    request: GitRequest,
+) {
     let action = request.action();
     if state.live_mode {
         if !state.is_connected()
@@ -1342,6 +1362,16 @@ pub(crate) fn finish_git_action(
 /// Returns success captions to the plain label once their second passed, and asks to be polled
 /// again when the next one is due. `true` when a caption went away.
 pub(crate) fn expire_git_successes(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if let Some(due) = state.base_due {
+        let delay = due.saturating_duration_since(std::time::Instant::now());
+        if state.open_menu != Some(ShellMenu::GitBase) {
+            state.base_due = None;
+        } else if delay.is_zero() {
+            query_base_refs(state);
+        } else {
+            tx.wake_after(delay);
+        }
+    }
     let mut changed = false;
     let mut next_due: Option<f64> = None;
     state.git_actions.retain(|_, entry| {

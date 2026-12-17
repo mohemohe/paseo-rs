@@ -453,6 +453,7 @@ pub enum ShellMenu {
     Editor,
     /// The header's git actions chevron menu.
     Git,
+    GitBase,
     /// The footer's usage details popover.
     Usage,
     Hosts,
@@ -495,6 +496,7 @@ pub enum GitRequest {
     Pull,
     Push,
     PullAndPush,
+    SetBase(String),
     UpdateFromBase(String),
     MergeLocally(String),
     Refresh,
@@ -509,7 +511,7 @@ impl GitRequest {
             Self::PullAndPush => GitAction::PullAndPush,
             Self::UpdateFromBase(_) => GitAction::UpdateFromBase,
             Self::MergeLocally(_) => GitAction::MergeLocally,
-            Self::Refresh => GitAction::Refresh,
+            Self::SetBase(_) | Self::Refresh => GitAction::Refresh,
         }
     }
 }
@@ -1510,6 +1512,9 @@ pub struct State {
     pub usage_reports: Vec<UsageReportView>,
     /// Why the latest usage read failed, when it did.
     pub usage_error: Option<String>,
+    pub(crate) base_search: TextEdit,
+    pub(crate) base_due: Option<std::time::Instant>,
+    pub(crate) base_refs: crate::bridge::BranchReply<Vec<String>>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
     pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
@@ -1924,6 +1929,9 @@ impl Default for State {
             open_created_workspace: None,
             usage_reports: mock_usage_reports(),
             usage_error: None,
+            base_search: Default::default(),
+            base_due: None,
+            base_refs: Default::default(),
             git_actions: BTreeMap::new(),
             add_project_dialog: None,
             selected_project: None,
