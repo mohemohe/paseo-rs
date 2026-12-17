@@ -1801,6 +1801,62 @@ mod host_tests {
     }
 
     #[test]
+    fn routed_host_keeps_the_manager_online_for_diagnostics() {
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, requests) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = ConnectionStatus::Connecting {
+            endpoint: "local".into(),
+        };
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        let deliver = |rt: &mut Runtime<State>, event| {
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                poll(state, 0.0, tx);
+            });
+        };
+        let info = |id: &str| ServerInfoView {
+            server_id: id.into(),
+            features: ["daemonDiagnostics".into()].into(),
+            ..Default::default()
+        };
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info("manager"), ServerInfoRole::Manager),
+        );
+        deliver(
+            &mut rt,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
+                reason: "switching".into(),
+            }),
+        );
+        rt.state.active_host = Some("remote".into());
+        deliver(
+            &mut rt,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
+                endpoint: "local".into(),
+            }),
+        );
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info("remote"), ServerInfoRole::Routed("remote".into())),
+        );
+        crate::diagnostics::collect(&mut rt.state);
+        let mut servers = requests
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::CollectDiagnostics { server_id, .. } => Some(server_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        servers.sort();
+        assert_eq!(servers, ["manager", "remote"]);
+    }
+
+    #[test]
     fn connected_refreshes_providers_without_losing_model_draft() {
         let (events, incoming) = std::sync::mpsc::channel();
         let (commands, requests) = std::sync::mpsc::channel();

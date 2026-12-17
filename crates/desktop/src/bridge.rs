@@ -457,6 +457,115 @@ impl DiagnosticsProbe {
     }
 }
 
+/// Probes a host on its own connection. A routed session's events socket answers only for the
+/// displayed host, so the manager keeps its own diagnostics connection.
+async fn probe_diagnostics_host(
+    connector: ComposerConnector,
+    server_id: String,
+    request_id: String,
+    supported: bool,
+) -> Vec<BridgeEvent> {
+    let lang = &connector.lang;
+    let mut client = match host_client(&connector, &server_id).await {
+        Ok(client) => client,
+        Err(message) => return failed_diagnostics(server_id, request_id, supported, message),
+    };
+    let diagnostics_supported = client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get("daemonDiagnostics"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let ping_id = format!("{request_id}-ping");
+    let started = time::Instant::now();
+    let ping = SessionInboundMessage::Ping {
+        request_id: ping_id.clone(),
+        client_sent_at: None,
+    };
+    let latency = match client
+        .request_with_timeout(ping, &ping_id, PING_TIMEOUT)
+        .await
+    {
+        Ok(SessionOutboundMessage::Pong { .. }) if started.elapsed() < PING_TIMEOUT => {
+            Ok(started.elapsed())
+        }
+        Ok(_) => Err(tr(lang.get(), "タイムアウトしました").to_owned()),
+        Err(error) => Err(diagnostics_error(lang, error)),
+    };
+    let mut events = vec![BridgeEvent::DiagnosticsLatency {
+        server_id: server_id.clone(),
+        request_id: request_id.clone(),
+        result: latency,
+    }];
+    if !supported {
+        return events;
+    }
+    if !diagnostics_supported {
+        events.push(BridgeEvent::DiagnosticsReport {
+            server_id,
+            request_id,
+            result: Err(tr(lang.get(), "このホストではサポートされていません").to_owned()),
+        });
+        return events;
+    }
+    let started = time::Instant::now();
+    let report = match client
+        .request_with_timeout(
+            SessionInboundMessage::Diagnostics {
+                request_id: request_id.clone(),
+            },
+            &request_id,
+            DIAGNOSTICS_TIMEOUT,
+        )
+        .await
+    {
+        Ok(SessionOutboundMessage::DiagnosticsResponse { payload })
+            if started.elapsed() < DIAGNOSTICS_TIMEOUT =>
+        {
+            Ok(payload.diagnostic.clone())
+        }
+        Ok(_) => Err(tr(lang.get(), "タイムアウトしました").to_owned()),
+        Err(error) => Err(diagnostics_error(lang, error)),
+    };
+    events.push(BridgeEvent::DiagnosticsReport {
+        server_id,
+        request_id,
+        result: report,
+    });
+    events
+}
+
+fn diagnostics_error(lang: &LangHandle, error: paseo_client::ClientError) -> String {
+    match error {
+        paseo_client::ClientError::Timeout { .. } => {
+            tr(lang.get(), "タイムアウトしました").to_owned()
+        }
+        other => client_error_parts(lang.get(), other).1,
+    }
+}
+
+fn failed_diagnostics(
+    server_id: String,
+    request_id: String,
+    supported: bool,
+    message: String,
+) -> Vec<BridgeEvent> {
+    let mut events = vec![BridgeEvent::DiagnosticsLatency {
+        server_id: server_id.clone(),
+        request_id: request_id.clone(),
+        result: Err(message.clone()),
+    }];
+    if supported {
+        events.push(BridgeEvent::DiagnosticsReport {
+            server_id,
+            request_id,
+            result: Err(message),
+        });
+    }
+    events
+}
+
 /// One timeline owner for the visible set. Only the focused agent owns a message queue.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct ViewedAgents {
@@ -8833,6 +8942,23 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::CollectDiagnostics { server_id, request_id, supported }) => {
+                            // A routed session's events socket answers only for the displayed host.
+                            // Probe the manager on its own connection, as its other host requests do.
+                            if routed && server_id == checkout_connector.manager_id {
+                                let connector = checkout_connector.clone();
+                                let events = events.clone();
+                                let waker = waker.clone();
+                                cache.host_tasks.spawn(async move {
+                                    for event in probe_diagnostics_host(
+                                        connector, server_id, request_id, supported,
+                                    )
+                                    .await
+                                    {
+                                        let _ = emit(&events, &waker, event);
+                                    }
+                                });
+                                continue;
+                            }
                             let (mut probe, messages) = DiagnosticsProbe::start(
                                 server_id, request_id, supported && diagnostics_supported, lang.clone(),
                             );
@@ -10357,12 +10483,15 @@ async fn control_loop(
                     diffs
                         .subscribe(&mut client, workspace, cwd, *generation)
                         .await
+                // The HTTP download route is only reachable on a direct connection to the
+                // displayed host; a routed session downloads over its session socket instead.
                 } else if let BridgeCommand::ExplorerDownload {
                     cwd,
                     path,
                     destination,
                     ..
                 } = &*command
+                    && !routed
                     && let Some(transport) = download_transport(&connector.endpoint)
                 {
                     match explorer_download_token(&mut client, cwd, path, lang).await {
@@ -13537,6 +13666,66 @@ fn remote_projection_directory(lang: Lang) -> DirectoryState {
     directory
 }
 
+/// A remote agent page read that failed, split by whether retrying can succeed (#583).
+pub(super) enum RemoteAgentPageError {
+    /// The host has no such agent; the live subscription must stop retrying.
+    Terminal(String),
+    /// A failure that may clear on a later attempt.
+    Retry(String),
+}
+
+impl RemoteAgentPageError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Terminal(message) | Self::Retry(message) => message,
+        }
+    }
+}
+
+/// Whether a host error says the agent does not exist, matching upstream's not-found check.
+fn agent_not_found(message: &str) -> bool {
+    let trimmed = message.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("agent not found") || trimmed.contains("エージェントが見つかりません")
+}
+
+fn classified_page_error(message: String) -> RemoteAgentPageError {
+    if agent_not_found(&message) {
+        RemoteAgentPageError::Terminal(message)
+    } else {
+        RemoteAgentPageError::Retry(message)
+    }
+}
+
+/// Reads the agent snapshot from a `fetch_agent_response`; a missing agent ends the subscription.
+fn fetched_agent(
+    payload: Box<paseo_protocol::FetchAgentResponsePayload>,
+    request_id: &str,
+    lang: Lang,
+    agent_id: &str,
+) -> Result<Box<AgentSnapshot>, RemoteAgentPageError> {
+    let payload = *payload;
+    if payload.request_id != request_id {
+        return Err(RemoteAgentPageError::Retry(
+            tr(lang, "エージェントの操作に失敗しました").into(),
+        ));
+    }
+    if let Some(error) = payload.error.into_option() {
+        return Err(RemoteAgentPageError::Terminal(error));
+    }
+    let Some(agent) = payload.agent.into_option() else {
+        return Err(RemoteAgentPageError::Terminal(
+            tr(lang, "エージェントが見つかりません").into(),
+        ));
+    };
+    if agent.id != agent_id {
+        return Err(RemoteAgentPageError::Terminal(
+            tr(lang, "エージェントが見つかりません").into(),
+        ));
+    }
+    Ok(agent)
+}
+
 async fn remote_agent_page(
     connector: &ComposerConnector,
     server_id: &str,
@@ -13549,7 +13738,9 @@ async fn remote_agent_page(
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
     let mut directory = remote_projection_directory(lang);
-    remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory).await
+    remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory)
+        .await
+        .map_err(RemoteAgentPageError::message)
 }
 
 /// Reads one page on an existing client and projects it through `directory`, which keeps the
@@ -13560,7 +13751,7 @@ async fn remote_agent_page_on(
     agent_id: &str,
     before: Option<AgentTimelineCursor>,
     directory: &mut DirectoryState,
-) -> Result<RemoteAgentPage, String> {
+) -> Result<RemoteAgentPage, RemoteAgentPageError> {
     let host_features = Some(server_info_view(client).features);
     let mut snapshot = None;
     if before.is_none() {
@@ -13572,33 +13763,30 @@ async fn remote_agent_page_on(
         let payload = client
             .request(message, &request_id)
             .await
-            .map_err(|error| connected_host_error(lang, error))?;
+            .map_err(|error| {
+                classified_page_error(connected_host_error(lang, error))
+            })?;
         let SessionOutboundMessage::FetchAgentResponse { payload } = payload else {
-            return Err(tr(lang, "エージェントの操作に失敗しました").into());
+            return Err(RemoteAgentPageError::Retry(
+                tr(lang, "エージェントの操作に失敗しました").into(),
+            ));
         };
-        let payload = *payload;
-        if payload.request_id != request_id {
-            return Err(tr(lang, "エージェントの操作に失敗しました").into());
-        }
-        if let Some(error) = payload.error.into_option() {
-            return Err(error);
-        }
-        let Some(agent) = payload.agent.into_option() else {
-            return Err(tr(lang, "エージェントが見つかりません").into());
-        };
-        if agent.id != agent_id {
-            return Err(tr(lang, "エージェントが見つかりません").into());
-        }
-        snapshot = Some(agent);
+        snapshot = Some(fetched_agent(payload, &request_id, lang, agent_id)?);
     }
     let direction = if before.is_some() {
         AgentTimelineDirection::Before
     } else {
         AgentTimelineDirection::Tail
     };
-    let mut page = fetch_timeline_page(client, agent_id, direction, before)
-        .await?
-        .ok_or_else(|| tr(lang, "このデーモンはタイムライン取得に対応していません").to_owned())?;
+    let mut page = match fetch_timeline_page(client, agent_id, direction, before).await {
+        Ok(Some(page)) => page,
+        Ok(None) => {
+            return Err(RemoteAgentPageError::Retry(
+                tr(lang, "このデーモンはタイムライン取得に対応していません").into(),
+            ));
+        }
+        Err(error) => return Err(classified_page_error(error)),
+    };
     if snapshot.is_none() {
         snapshot = std::mem::replace(&mut page.agent, paseo_protocol::RequiredNullable::null())
             .into_option();
@@ -17148,6 +17336,43 @@ mod remote_agent_tests {
     fn remote_send_timeouts_match_upstream() {
         assert_eq!(SEND_AGENT_MESSAGE_TIMEOUT, Duration::from_secs(150));
         assert_eq!(AGENT_RUN_START_TIMEOUT, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn fetch_agent_without_a_target_is_a_terminal_page_error() {
+        let payload = paseo_protocol::FetchAgentResponsePayload {
+            request_id: "req-1".into(),
+            agent: paseo_protocol::RequiredNullable::null(),
+            project: Default::default(),
+            error: paseo_protocol::RequiredNullable::value("Agent not found: gone".into()),
+        };
+        let error = fetched_agent(Box::new(payload), "req-1", Lang::En, "gone").err();
+        assert!(matches!(
+            error,
+            Some(RemoteAgentPageError::Terminal(message)) if message == "Agent not found: gone"
+        ));
+        let missing = paseo_protocol::FetchAgentResponsePayload {
+            request_id: "req-2".into(),
+            agent: paseo_protocol::RequiredNullable::null(),
+            project: Default::default(),
+            error: paseo_protocol::RequiredNullable::null(),
+        };
+        assert!(matches!(
+            fetched_agent(Box::new(missing), "req-2", Lang::En, "gone"),
+            Err(RemoteAgentPageError::Terminal(_))
+        ));
+        assert!(agent_not_found("Agent not found: gone"));
+        assert!(agent_not_found("agent not found"));
+        assert!(agent_not_found("エージェントが見つかりません"));
+        assert!(!agent_not_found("connection closed"));
+        assert!(matches!(
+            classified_page_error("connection closed".into()),
+            RemoteAgentPageError::Retry(_)
+        ));
+        assert!(matches!(
+            classified_page_error("Agent not found: gone".into()),
+            RemoteAgentPageError::Terminal(_)
+        ));
     }
 
     #[test]

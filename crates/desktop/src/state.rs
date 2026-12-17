@@ -4372,7 +4372,7 @@ impl State {
         &mut self,
         server_id: &str,
         agent_id: &str,
-        _error: String,
+        error: String,
     ) {
         let Some(view) = self.remote_agent.as_mut() else {
             return;
@@ -4381,6 +4381,7 @@ impl State {
             return;
         }
         view.live = false;
+        view.error = Some(error);
     }
 
     pub(crate) fn request_archived_timeline(
@@ -7059,6 +7060,10 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
     }
     state.connected_hosts_loaded = false;
     if routed {
+        // A routed session is carried through the manager, so the manager is still online.
+        if let Some(manager) = state.manager_server_info.clone() {
+            state.support.connected(&manager);
+        }
         state.server_info = Some(info);
     } else {
         state.active_host = None;
