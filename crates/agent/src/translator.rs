@@ -4212,7 +4212,7 @@ impl ClaudeEventTranslator {
             // Upstream reads the failure text from the tool_result block itself;
             // structured tool_use_result metadata can omit or shadow the message.
             let message = content
-                .and_then(tool_result_content_text)
+                .and_then(tool_result_error_text)
                 .filter(|text| !text.is_empty())
                 .or_else(|| output_text(output.as_ref()))
                 .unwrap_or_else(|| "tool failed".to_string());
@@ -4848,6 +4848,23 @@ fn tool_result_content_text(value: &Value) -> Option<String> {
     }
 }
 
+/// Reads the failure message from a tool_result block: text blocks are joined
+/// in order (no separator, matching upstream) and non-text blocks are skipped.
+fn tool_result_error_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) => {
+            let text = items
+                .iter()
+                .filter(|item| is_tool_result_text_block(item))
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<String>();
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
 /// Normalizes Claude tool result content the way upstream `buildToolOutput`
 /// does: plain text and text-block arrays become the `{ "output": ... }`
 /// envelope detail parsers understand.
@@ -4919,8 +4936,10 @@ fn search_detail(
                     let text = out["output"].as_str()?;
                     let paths = text
                         .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty() && *line != "No files found")
+                        .filter(|line| {
+                            let trimmed = line.trim();
+                            !trimmed.is_empty() && trimmed != "No files found"
+                        })
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
                     let count = paths.len();
@@ -5960,6 +5979,84 @@ mod tests {
             .expect("tool call");
         assert_eq!(status, ToolCallStatus::Failed);
         assert_eq!(error["message"], json!("Permission denied"));
+    }
+
+    #[test]
+    fn failed_tool_result_with_mixed_content_uses_text_blocks() {
+        let mut translator = ClaudeEventTranslator::new();
+        translate_json(
+            &mut translator,
+            json!({
+                "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                    {"type":"tool_use","id":"call","name":"Read","input":{"file_path":"/tmp/a"}}
+                ]}
+            }),
+        );
+        let finished = translate_json(
+            &mut translator,
+            json!({
+                "type":"user","uuid":"u","session_id":"s",
+                "tool_use_result":{"is_error":true},
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call","is_error":true,"content":[
+                        {"type":"text","text":"boom"},
+                        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}
+                    ]}
+                ]}
+            }),
+        );
+        let (status, error) = finished
+            .iter()
+            .find_map(|event| match event {
+                AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                    AgentTimelineItem::ToolCall { status, error, .. } => {
+                        Some((*status, error.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(status, ToolCallStatus::Failed);
+        assert_eq!(error["message"], json!("boom"));
+    }
+
+    #[test]
+    fn glob_text_result_keeps_path_whitespace() {
+        let mut translator = ClaudeEventTranslator::new();
+        translate_json(
+            &mut translator,
+            json!({
+                "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                    {"type":"tool_use","id":"call","name":"Glob","input":{"pattern":"*"}}
+                ]}
+            }),
+        );
+        let finished = translate_json(
+            &mut translator,
+            json!({
+                "type":"user","uuid":"u","session_id":"s",
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call","is_error":false,
+                     "content":"src/a.rs\nname with trailing space \n"}
+                ]}
+            }),
+        );
+        let detail = finished
+            .iter()
+            .find_map(|event| match event {
+                AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                    AgentTimelineItem::ToolCall { detail, .. } => Some(json!(detail)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(
+            detail["filePaths"],
+            json!(["src/a.rs", "name with trailing space "])
+        );
+        assert_eq!(detail["numFiles"], json!(2.0));
     }
 
     #[test]
