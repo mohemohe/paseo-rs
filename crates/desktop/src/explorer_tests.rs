@@ -820,3 +820,55 @@ fn explorer_overlay_and_dock_at_compact_breakpoint() {
         rt.click("explorer-toggle");
     }
 }
+
+#[test]
+fn desktop_t1_explorer_reveals_files_and_changes_only_dismissing_overlay() {
+    use rune::{Env, Runtime};
+
+    for width in [599., 600.] {
+        for (changes, key) in [
+            (false, "explorer-row-src/main.rs"),
+            (true, "explorer-change-src/lib.rs"),
+        ] {
+            let mut state = State::default();
+            if changes {
+                crate::scenes::working_diff_scene(&mut state);
+            } else {
+                crate::scenes::explorer_files(&mut state);
+            }
+            state.sidebar_open = false;
+            let mut rt = Runtime::new(state, crate::spec().view, (width, 720.), Env::new(true, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.016);
+            rt.click(key);
+            rt.frame(0.016);
+            assert_eq!(rt.find("explorer").is_some(), width >= 600., "{key}");
+        }
+    }
+}
+
+#[test]
+fn desktop_t1_picker_checks_missing_upstream_base() {
+    use crate::composer;
+    use rune::{Env, Runtime, accesskit::Toggled};
+
+    let mut state = State::default();
+    composer::open_workspace_form(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let form = composer::workspace_form_mut(&mut state, &key).unwrap();
+    form.project.is_git = true;
+    form.isolation = composer::WorkspaceIsolation::Worktree;
+    form.worktree.default_ref = Some("refs/remotes/upstream/main".into());
+    let inputs = state.compose.branches.entry(key).or_default();
+    inputs.suggestions.set(Ok(vec!["refs/remotes/origin/main".into()])).unwrap();
+    state.open_menu = Some(crate::state::ShellMenu::WorkspaceRef);
+    let mut rt = Runtime::new(state, crate::spec().view, (1280., 900.), Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("new-workspace-ref-main").is_some());
+    let tree = rt.accessibility_tree();
+    let row = tree.nodes.iter().find(|(_, node)| {
+        node.author_id() == Some("new-workspace-ref-main (upstream)")
+    }).unwrap();
+    assert_eq!(row.1.toggled(), Some(Toggled::True));
+}
