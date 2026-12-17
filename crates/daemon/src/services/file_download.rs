@@ -125,6 +125,7 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     policy: Option<&tokio::sync::watch::Receiver<paseo_core::config::RequestPolicy>>,
 ) -> io::Result<Option<impl AsyncRead + AsyncWrite + Unpin + use<R, W>>> {
     const PREFIX: &[u8] = b"GET /api/files/download";
+    const STATUS: &[u8] = b"GET /api/status";
     let mut buf = [0; PREFIX.len() + 1];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut n = 0;
@@ -134,7 +135,10 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         b"DELETE /mcp/agents",
         b"OPTIONS /mcp/agents",
     ];
-    while PREFIX.starts_with(&buf[..n]) || mcp.iter().any(|prefix| prefix.starts_with(&buf[..n])) {
+    while PREFIX.starts_with(&buf[..n])
+        || STATUS.starts_with(&buf[..n])
+        || mcp.iter().any(|prefix| prefix.starts_with(&buf[..n]))
+    {
         let count = tokio::time::timeout_at(deadline, reader.read(&mut buf[n..])).await??;
         if count == 0 {
             return Ok(None);
@@ -153,19 +157,56 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         super::mcp_http::serve(reader, writer, services, policy.is_some(), &head).await?;
         return Ok(None);
     }
-    if !download {
+    let status = matches!(buf[..n].strip_prefix(STATUS), Some([b'?' | b' ', ..]));
+    if !download && !status {
         return Ok(Some(tokio::io::join(reader, writer)));
     }
     let head = tokio::time::timeout_at(deadline, read_head(BufReader::new(reader))).await??;
-    if let Some(policy) = policy {
-        let host = head.split(|b| *b == b'\n').skip(1).find_map(|line| {
+    let header = |name: &str| {
+        head.split(|b| *b == b'\n').skip(1).find_map(|line| {
             let (key, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
-            key.eq_ignore_ascii_case("host").then_some(value.trim())
-        });
-        if !host.is_some_and(|h| policy.borrow().allows_host(h)) {
+            key.eq_ignore_ascii_case(name).then_some(value.trim())
+        })
+    };
+    if let Some(policy) = policy {
+        if !header("Host").is_some_and(|h| policy.borrow().allows_host(h)) {
             reject(&mut writer, "403 Forbidden", "Invalid Host header").await?;
             return Ok(None);
         }
+    }
+    if status {
+        if let Some(hash) = services.password.hash() {
+            let mut parts = header("Authorization")
+                .unwrap_or_default()
+                .split_ascii_whitespace();
+            let authorized = match (parts.next(), parts.next(), parts.next()) {
+                (Some("Bearer"), Some(token), None) => {
+                    services.matches_local_credential(token)
+                        || (crate::transport::verify(token.to_owned(), &hash).await
+                            && services.password.hash() == Some(hash))
+                }
+                _ => false,
+            };
+            if !authorized {
+                reject(&mut writer, "401 Unauthorized", "Unauthorized").await?;
+                return Ok(None);
+            }
+        }
+        let info = services.server_info();
+        let mut body = serde_json::json!({
+            "status": info.status,
+            "serverId": info.server_id,
+            "hostname": info.hostname,
+            "version": info.version,
+            "listen": services.bound_listen(),
+            "passwordConfigured": services.password.configured(),
+            "passwordManagedByEnv": services.password.managed_by_env(),
+        });
+        if let paseo_protocol::OptionalNullable::Value(kind) = &info.machine_kind {
+            body["machineKind"] = serde_json::json!(kind);
+        }
+        send_json(&mut writer, "200 OK", body).await?;
+        return Ok(None);
     }
     let Some(token) = read_token(&head) else {
         reject(&mut writer, "400 Bad Request", "Missing download token").await?;
@@ -242,7 +283,15 @@ async fn reject(
     status: &str,
     message: &str,
 ) -> io::Result<()> {
-    let body = serde_json::json!({"error":message}).to_string();
+    send_json(stream, status, serde_json::json!({"error":message})).await
+}
+
+async fn send_json(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: &str,
+    body: serde_json::Value,
+) -> io::Result<()> {
+    let body = body.to_string();
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
