@@ -4,6 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use serde_json::{Value, json};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -16,6 +17,7 @@ use tokio::{
     net::TcpStream,
     process::{Child, ChildStdout, Command},
     sync::{mpsc, oneshot, watch},
+    task::{JoinError, JoinHandle},
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
@@ -111,6 +113,30 @@ pub(super) fn ssh_command(target: &target::SshTarget, program: &Path) -> SshComm
     SshCommand {
         program: program.to_path_buf(),
         args,
+    }
+}
+
+// Abort a spawned task when its owner is dropped, including when the parent future
+// is cancelled mid-connect.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(handle)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Future for AbortOnDrop {
+    type Output = Result<(), JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
     }
 }
 
@@ -486,14 +512,14 @@ impl ConnectedHostsService {
         // by a dedicated writer task so a blocked write cannot stall the receive and
         // heartbeat loop.
         let (mut sink, mut incoming) = socket.split();
-        let mut writer = tokio::spawn(async move {
+        let mut writer = AbortOnDrop::new(tokio::spawn(async move {
             let mut rx = rx;
             while let Some(message) = rx.recv().await {
                 if sink.send(message).await.is_err() {
                     break;
                 }
             }
-        });
+        }));
         let timing = self.liveness;
         let mut next_ping = Instant::now() + timing.interval;
         let mut probe_deadline: Option<Instant> = None;
@@ -548,7 +574,7 @@ impl ConnectedHostsService {
             }
         }
         .await;
-        writer.abort();
+        drop(writer);
         outcome
     }
 

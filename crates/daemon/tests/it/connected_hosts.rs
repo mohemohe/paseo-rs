@@ -1207,6 +1207,24 @@ async fn liveness_heartbeat_disconnects_when_link_writes_stall() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let server = tokio::spawn(async move {
+            async fn next_frame(
+                ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            ) -> Message {
+                loop {
+                    let frame = ws.next().await.unwrap().unwrap();
+                    if let Message::Text(text) = &frame
+                        && serde_json::from_str::<Value>(text)
+                            .ok()
+                            .is_some_and(|v| v["type"] == "ping")
+                    {
+                        ws.send(Message::text(json!({"type":"pong"}).to_string()))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    return frame;
+                }
+            }
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_async(stream).await.unwrap();
             let hello = ws.next().await.unwrap().unwrap();
@@ -1217,12 +1235,12 @@ async fn liveness_heartbeat_disconnects_when_link_writes_stall() {
             let info = json!({"type":"session","message":{"type":"status","payload":{"status":"server_info","serverId":"stalled","features":{"connectedHosts":true,"hostMultiplexing":true}}}});
             ws.send(Message::text(info.to_string())).await.unwrap();
             // Admit one route so the client can push frames to this host link.
-            let request = ws.next().await.unwrap().unwrap();
+            let request = next_frame(&mut ws).await;
             let request: Value =
                 serde_json::from_str(request.to_text().unwrap()).unwrap();
             assert_eq!(request["message"]["type"], "hosts.link.open.request");
             ws.send(Message::text(json!({"type":"session","message":{"type":"hosts.link.open.response","payload":{"requestId":request["message"]["requestId"],"routeId":"link-id","flowControl":true}}}).to_string())).await.unwrap();
-            let forwarded = ws.next().await.unwrap().unwrap();
+            let forwarded = next_frame(&mut ws).await;
             let forwarded: Value =
                 serde_json::from_str(forwarded.to_text().unwrap()).unwrap();
             assert_eq!(forwarded["message"]["routeId"], "link-id");
@@ -1230,7 +1248,7 @@ async fn liveness_heartbeat_disconnects_when_link_writes_stall() {
             // Wait for the stalled large frame, then stop reading while keeping the TCP
             // connection open and never answering liveness pings.
             loop {
-                let frame = ws.next().await.unwrap().unwrap();
+                let frame = next_frame(&mut ws).await;
                 if let Message::Text(text) = &frame
                     && text.len() > 256 * 1024
                 {
