@@ -5282,6 +5282,34 @@ impl State {
         self.composer_key_for(owner, crate::view::COMPOSER_INPUT_KEY)
     }
 
+    /// Whether `owner` is the composer the active workspace tab shows.
+    pub(crate) fn composer_is_selected(&self, owner: &ComposerDraftKey) -> bool {
+        self.selected_composer_key().as_ref() == Some(owner)
+    }
+
+    /// Makes `owner`'s split pane active, if `owner` is shown in one; returns whether `owner`
+    /// is now the selected composer.
+    pub(crate) fn activate_composer_owner(&mut self, owner: &ComposerDraftKey) -> bool {
+        if !self.composer_is_selected(owner) {
+            let Some(pane) = self.composer_pane_id(owner) else {
+                return false;
+            };
+            self.focus_pane(pane);
+        }
+        self.composer_is_selected(owner)
+    }
+
+    /// Activates `owner`'s pane after its TextArea gained keyboard focus. Rune synced the
+    /// focused flag into the parked editor before the focus callback ran; switching the active
+    /// composer copies the previous active editor's (unfocused) flag over it, so restore it.
+    pub(crate) fn focus_composer_owner(&mut self, owner: &ComposerDraftKey) -> bool {
+        if !self.activate_composer_owner(owner) {
+            return false;
+        }
+        self.composer_mut_for(owner).focused = true;
+        true
+    }
+
     /// A composer element key of the active composer, scoped like [`Self::composer_input_key`].
     pub(crate) fn composer_key(&self, key: &str) -> String {
         match self.selected_composer_key() {

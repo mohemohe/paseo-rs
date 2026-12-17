@@ -224,7 +224,7 @@ pub(crate) fn inactive_composer(
         return fullscreen::inactive_editor(state, owner, id, t, chrome);
     }
     let kit = theme::kit(t.dark);
-    let view = composer::controls_view_for_agent(state, &owner.agent_id);
+    let view = composer::controls_view_for_owner(state, owner);
     let creating = state.compose.creating.contains_key(owner);
     let keys = Keys::for_owner(owner, id);
     // Each pane's toolbar picks its density from its own width and its own previous density.
@@ -1234,6 +1234,9 @@ fn text_surface(
     let (min_rows, max_rows) = editor_rows.map_or((1, MAX_INPUT_ROWS), |rows| (rows, rows));
     let edit_owner = owner.clone();
     let change_owner = owner.clone();
+    let submit_owner = owner.clone();
+    let key_owner = owner.clone();
+    let paste_owner = owner.clone();
     let input = TextArea::new(&editor)
         .plain()
         .auto_grow(min_rows, max_rows)
@@ -1250,9 +1253,19 @@ fn text_surface(
         .on_change(move |state: &mut State, tx: &mut Tx| {
             state.composer_changed_for(&change_owner, tx)
         })
-        .on_submit(|state: &mut State, tx: &mut Tx| composer::submit(state, tx))
-        .on_key_preview(composer_key_preview)
-        .on_input_paste(composer::paste)
+        .on_submit(move |state: &mut State, tx: &mut Tx| {
+            if state.activate_composer_owner(&submit_owner) {
+                composer::submit(state, tx);
+            }
+        })
+        .on_key_preview(move |state: &mut State, event: &KeyEvent, tx: &mut Tx| {
+            composer_key_preview_for(state, &key_owner, event, tx)
+        })
+        .on_input_paste(
+            move |state: &mut State, content: &rune::ClipboardContent, tx: &mut Tx| {
+                composer::paste_for(state, &paste_owner, content, tx)
+            },
+        )
         .build(&kit)
         .key(input_key.clone())
         .grow(1.0)
@@ -1304,6 +1317,22 @@ fn text_surface(
         );
     }
     surface
+}
+
+/// Key handling for `owner`'s focused input: make its pane active first, and never run the
+/// selected composer's handling for another pane's input.
+fn composer_key_preview_for(
+    state: &mut State,
+    owner: &ComposerDraftKey,
+    event: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if !state.composer_is_selected(owner) && !state.activate_composer_owner(owner) {
+        // Editing keys still reach this input's own editor; send and interrupt keys are
+        // swallowed rather than reaching the selected composer.
+        return matches!(event.key, Key::Enter | Key::Escape);
+    }
+    composer_key_preview(state, event, tx)
 }
 
 /// Intercept Mod+Enter before TextArea handles plain Enter. Escape interrupts.
@@ -3051,6 +3080,70 @@ mod tests {
         assert_eq!(rt.state.composer_text(&left_owner), "left draft!");
         assert_eq!(rt.state.composer_text(&right_owner), "right draft");
         assert_eq!(rt.state.composer.text, "left draft!");
+    }
+
+    #[test]
+    fn keyboard_focus_on_an_inactive_composer_activates_its_pane_before_sending() {
+        use crate::state::ComposerDraftKey;
+        use crate::state::MockOutgoingAction;
+        use crate::state::PaneDirection::{Left, Right};
+        use rune::{Key, KeyEvent};
+
+        let mut state = State::default();
+        state.sidebar_open = false;
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
+        let right_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+        state.set_composer_text(&left_owner, "left draft".to_owned());
+        state.set_composer_text(&right_owner, "right draft".to_owned());
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert_eq!(rt.state.composer.text, "right draft");
+
+        // Move keyboard focus into the unfocused pane's TextArea without a pointer press.
+        rt.update(|_, tx| tx.focus("pane-0-composer", false));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert_eq!(rt.state.composer.text, "left draft");
+        assert!(
+            rt.state.composer.focused,
+            "the keyboard-focused editor keeps its focused flag"
+        );
+        let editor = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("pane-0-composer"))
+            .expect("left composer editor")
+            .path;
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.focused && el.path.starts_with(&editor)),
+            "keyboard focus stays on the left composer's editor"
+        );
+
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert!(
+            rt.state.outgoing_actions.iter().any(|action| matches!(
+                action,
+                MockOutgoingAction::PromptSubmitted { agent_id, prompt, .. }
+                    if agent_id == "agent-review" && prompt == "left draft"
+            )),
+            "the focused pane's draft is sent: {:?}",
+            rt.state.outgoing_actions
+        );
+        assert!(!rt.state.outgoing_actions.iter().any(|action| matches!(
+            action,
+            MockOutgoingAction::PromptSubmitted { agent_id, .. } if agent_id == "agent-claude"
+        )));
+        assert_eq!(rt.state.composer_text(&right_owner), "right draft");
     }
 
     #[test]

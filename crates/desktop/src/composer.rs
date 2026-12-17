@@ -2067,8 +2067,16 @@ pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
 
 /// The selected composer's controls, or `None` without a composer.
 pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
-    let lang = state.settings.lang();
     let key = state.selected_composer_key()?;
+    controls_view_for_owner(state, &key)
+}
+
+/// The controls of a specific composer, for the selected composer or an unfocused pane.
+pub(crate) fn controls_view_for_owner(
+    state: &State,
+    key: &ComposerDraftKey,
+) -> Option<ControlsView> {
+    let lang = state.settings.lang();
     if let Some(server_id) = key.server_id.as_deref() {
         let remote = state.remote_agent.as_ref()?;
         if remote.server_id != server_id || remote.agent_id != key.agent_id {
@@ -2086,7 +2094,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     };
     if key.is_draft() {
         let default = DraftConfig::default();
-        let draft = store.drafts.get(&key).unwrap_or(&default);
+        let draft = store.drafts.get(key).unwrap_or(&default);
         let provider = draft
             .fork
             .as_ref()
@@ -2166,7 +2174,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
         let model_loading = loading(catalog);
         return Some(ControlsView {
             lang,
-            target: ControlTarget::Draft(key),
+            target: ControlTarget::Draft(key.clone()),
             provider: provider.to_owned(),
             provider_label: catalog.map_or_else(
                 || {
@@ -2192,7 +2200,16 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
             usage: None,
         });
     }
-    let agent = state.selected_agent()?;
+    let agent = state
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == key.workspace_id)
+        .and_then(|workspace| {
+            workspace
+                .agents
+                .iter()
+                .find(|agent| agent.id == key.agent_id)
+        })?;
     Some(agent_controls(state, agent))
 }
 
@@ -4016,6 +4033,20 @@ pub(crate) fn paste(state: &mut State, content: &ClipboardContent, _tx: &mut Tx)
         return true;
     }
     false
+}
+
+/// Pastes into `owner`'s composer, activating its pane first; a paste from another pane's
+/// input is consumed without touching the selected composer when that is not possible.
+pub(crate) fn paste_for(
+    state: &mut State,
+    owner: &ComposerDraftKey,
+    content: &ClipboardContent,
+    tx: &mut Tx,
+) -> bool {
+    if !state.composer_is_selected(owner) && !state.activate_composer_owner(owner) {
+        return true;
+    }
+    paste(state, content, tx)
 }
 
 pub(crate) fn remove_attachment(state: &mut State, id: u64) {
