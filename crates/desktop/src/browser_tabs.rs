@@ -440,6 +440,10 @@ pub(crate) fn tab_views(rt: &Runtime<State>) -> Vec<TabView> {
                         .find_map(|(pane, _)| rects.get(&pane_key(Some(pane.id), &key)))
                 })
                 .copied();
+            // A restored remote tab waits for its host's proxy instead of loading locally.
+            let rect = (!state.pending_browser_proxy_hosts.contains(&b.server_id))
+                .then_some(rect)
+                .flatten();
             TabView {
                 browser_id: id.clone(),
                 server_id: b.server_id.clone(),

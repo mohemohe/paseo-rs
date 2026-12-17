@@ -2373,6 +2373,90 @@ fn successful_read_replaces_a_fallback_thumbnail_still_decoding() {
 }
 
 #[test]
+fn a_fallback_thumbnail_is_replaceable_until_its_decode_finishes_successfully() {
+    let (state, _received) = live_state();
+    let cache = &state.compose.image_cache;
+    let failed = cache.load_scaled(
+        Arc::<[u8]>::from(&b"garbage"[..]),
+        THUMBNAIL_POINTS,
+        THUMBNAIL_SCALE,
+    );
+    assert!(failed.wait().is_err());
+    let ok = cache.load_scaled(
+        Arc::<[u8]>::from(&include_bytes!("../tests/golden/default.png")[..]),
+        THUMBNAIL_POINTS,
+        THUMBNAIL_SCALE,
+    );
+    assert!(ok.wait().is_ok());
+    for (image, decoded_ok, replaceable) in [(failed, false, true), (ok, true, false)] {
+        let thumbnail = Thumbnail {
+            pixels: image.pixels().clone(),
+            failure_reported: false,
+            fallback: true,
+            failed_at: None,
+            image: Some(image),
+        };
+        assert_eq!(thumbnail.decoded_ok(), decoded_ok);
+        assert_eq!(thumbnail.replaceable_by_read(), replaceable);
+    }
+}
+
+#[test]
+fn a_decode_failure_without_a_recorded_time_is_not_retried_at_once() {
+    let (mut state, received) = live_state();
+    let path = "/remote/corrupt.png".to_owned();
+    let key = message_image_key(None, &path);
+    let entries = [crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "corrupt.png".into(),
+        }],
+        ..Default::default()
+    }];
+    load_message_thumbnails(&mut state, None, &entries);
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
+    finish_message_image(&mut state, None, path.clone(), Some(b"garbage".to_vec()));
+    let thumbnail = &state.compose.message_thumbnails[&key];
+    assert!(thumbnail.image.as_ref().expect("decode").wait().is_err());
+    assert!(thumbnail.failed());
+    assert!(
+        thumbnail.failed_at.is_none(),
+        "the poll has not recorded the failure time yet"
+    );
+
+    // Showing the message again before the poll records the failure must not request the
+    // corrupt bytes again right away.
+    load_message_thumbnails(&mut state, None, &entries);
+    assert!(drain(&received).is_empty());
+    poll_thumbnail_errors(&mut state.compose);
+    let failed_at = state.compose.message_thumbnails[&key]
+        .failed_at
+        .expect("failure time");
+    load_message_thumbnails_at(
+        &mut state,
+        None,
+        &entries,
+        failed_at + FAILED_THUMBNAIL_RETRY - Duration::from_secs(1),
+    );
+    assert!(drain(&received).is_empty());
+    load_message_thumbnails_at(
+        &mut state,
+        None,
+        &entries,
+        failed_at + FAILED_THUMBNAIL_RETRY + Duration::from_secs(1),
+    );
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { path: requested, .. }] if requested == &path
+    ));
+}
+
+#[test]
 fn restored_queue_image_retries_a_failed_thumbnail() {
     let (mut state, received) = live_state();
     let path = "/remote/photo.png";
@@ -2971,6 +3055,165 @@ fn a_failed_draft_controls_request_is_asked_again() {
     rt.update(|state, tx| retry_failed_requests(state, 10.0, tx));
     rt.update(|state, tx| retry_failed_requests(state, 11.0, tx));
     assert_eq!(queries(&received).len(), 1, "the draft asks again");
+}
+
+#[test]
+fn draft_controls_are_asked_again_when_listing_changes_the_creation_options() {
+    let (state, received) = live_state();
+    let mut rt = runtime(state);
+    rt.update(|state, _| open_new_agent_tab(state));
+    let queries = |received: &Receiver<BridgeCommand>| {
+        drain(received)
+            .into_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::FetchDraftControls(query) => Some(query),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = queries(&received).pop().expect("the draft's first query");
+    rt.update(move |state, _| {
+        draft_controls_loaded(
+            state,
+            &first.workspace_id,
+            &first.draft_id,
+            &first.provider,
+            first.model.clone(),
+            first.options.clone(),
+            mock_controls(first.model.as_deref()),
+        );
+        toggle_option(state, "fast_mode");
+    });
+    let toggled = queries(&received)
+        .pop()
+        .expect("a query with the toggled option");
+    assert_eq!(toggled.options.get("fast_mode"), Some(&true.into()));
+
+    // The new model's first query cannot include fast_mode yet: its controls are not listed.
+    rt.update(|state, _| {
+        apply_change(
+            state,
+            ConfigChange::Model(Some("claude-fable-5-2".to_owned())),
+        );
+    });
+    let switched = queries(&received).pop().expect("the new model's query");
+    assert_eq!(switched.model.as_deref(), Some("claude-fable-5-2"));
+    assert!(
+        switched.options.is_empty(),
+        "the new model's toggles are not known yet"
+    );
+
+    // Listing them brings fast_mode back into the creation options, so the draft asks again with
+    // the effective options.
+    rt.update({
+        let switched = switched.clone();
+        move |state, _| {
+            draft_controls_loaded(
+                state,
+                &switched.workspace_id,
+                &switched.draft_id,
+                &switched.provider,
+                switched.model.clone(),
+                switched.options.clone(),
+                mock_controls(switched.model.as_deref()),
+            );
+        }
+    });
+    let refetched = queries(&received)
+        .pop()
+        .expect("a refetch with the effective options");
+    assert_eq!(refetched.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(refetched.options.get("fast_mode"), Some(&true.into()));
+}
+
+#[test]
+fn stale_draft_controls_responses_leave_the_retry_state_alone() {
+    let (state, received) = live_state();
+    let mut rt = runtime(state);
+    rt.update(|state, _| open_new_agent_tab(state));
+    let key = rt.state.selected_composer_key().expect("draft key");
+    let queries = |received: &Receiver<BridgeCommand>| {
+        drain(received)
+            .into_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::FetchDraftControls(query) => Some(query),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = queries(&received).pop().expect("the first query");
+    rt.update(|state, _| {
+        apply_change(
+            state,
+            ConfigChange::Model(Some("claude-fable-5-2".to_owned())),
+        );
+    });
+    let second = queries(&received).pop().expect("the second query");
+    assert_eq!(second.model.as_deref(), Some("claude-fable-5-2"));
+
+    // A failure for the superseded query leaves the draft and the shared failure flag alone,
+    // so changing to another model asks at once.
+    rt.update({
+        let first = first.clone();
+        move |state, _| {
+            draft_controls_failed(
+                state,
+                &first.workspace_id,
+                &first.draft_id,
+                &first.provider,
+                first.model.clone(),
+                first.options.clone(),
+            );
+        }
+    });
+    assert!(!rt.state.compose.draft_controls_failed);
+    assert_eq!(
+        rt.state.compose.drafts[&key].controls_model,
+        Some(Some("claude-fable-5-2".to_owned()))
+    );
+    rt.update(|state, _| {
+        apply_change(
+            state,
+            ConfigChange::Model(Some("claude-sonnet-5-5".to_owned())),
+        );
+    });
+    let third = queries(&received)
+        .pop()
+        .expect("a query right after the model changed");
+    assert_eq!(third.model.as_deref(), Some("claude-sonnet-5-5"));
+
+    // The current query fails and starts its backoff; a late success for the first query must
+    // not reset it.
+    rt.update({
+        let third = third.clone();
+        move |state, tx| {
+            draft_controls_failed(
+                state,
+                &third.workspace_id,
+                &third.draft_id,
+                &third.provider,
+                third.model.clone(),
+                third.options.clone(),
+            );
+            retry_failed_requests(state, 10.0, tx);
+        }
+    });
+    assert!(rt.state.compose.draft_controls_failed);
+    rt.update(move |state, _| {
+        draft_controls_loaded(
+            state,
+            &first.workspace_id,
+            &first.draft_id,
+            &first.provider,
+            first.model.clone(),
+            first.options.clone(),
+            mock_controls(first.model.as_deref()),
+        );
+    });
+    assert_eq!(rt.state.compose.draft_controls_retry.at, Some(11.0));
+    rt.update(|state, tx| retry_failed_requests(state, 11.0, tx));
+    let retried = queries(&received).pop().expect("the backoff retries");
+    assert_eq!(retried.model.as_deref(), Some("claude-sonnet-5-5"));
 }
 
 #[test]

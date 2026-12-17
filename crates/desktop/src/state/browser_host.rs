@@ -70,7 +70,15 @@ impl State {
     }
 
     pub(super) fn remove_browser(&mut self, id: &str) {
-        self.browsers.remove(id);
+        if let Some(host) = self.browsers.remove(id).map(|browser| browser.server_id)
+            && !self
+                .browsers
+                .values()
+                .any(|browser| browser.server_id == host)
+        {
+            self.pending_browser_proxy_hosts.remove(&host);
+            self.pending_browser_proxy_feature_requests.remove(&host);
+        }
         self.browser_tab_closed(id);
         self.browser_tabs.borrow_mut().remove(id);
     }
@@ -109,6 +117,11 @@ impl State {
     fn ensure_browser_view(&self, id: &str, restore: bool) -> Result<(), String> {
         let browser = self.browsers.get(id).ok_or("Browser tab not found")?;
         let server_id = browser.server_id.clone();
+        if self.pending_browser_proxy_hosts.contains(&server_id) {
+            // Creating the webview now would load a restored loopback URL against this Mac
+            // instead of the remote host (#652).
+            return Err("Browser proxy is not ready for this host".into());
+        }
         let mut tabs = self.browser_tabs.borrow_mut();
         let sink = tabs.sinks()(id);
         let url = (restore && !browser.url.is_empty()).then(|| browser.url.clone());
@@ -312,6 +325,30 @@ mod tests {
             .borrow_mut()
             .set_factory(Some(fake.factory()));
         (state, fake)
+    }
+
+    #[test]
+    fn pending_browser_proxy_host_blocks_webview_creation_on_operations() -> Result<(), String> {
+        let (mut state, fake) = with_views();
+        let workspace = state.selected_workspace.clone();
+        let id = "pending-tab".to_owned();
+        state.browsers.insert(
+            id.clone(),
+            crate::browser::BrowserState::new(
+                &workspace,
+                "peer",
+                Some("http://127.0.0.1:8080/".into()),
+            ),
+        );
+        state.pending_browser_proxy_hosts.insert("peer".into());
+
+        assert!(state.reload(&id).is_err());
+        assert!(state.load_url(&id, "http://127.0.0.1:8080/next").is_err());
+        assert!(
+            fake.calls().is_empty(),
+            "a pending host must not create a webview through browser operations"
+        );
+        Ok(())
     }
 
     #[test]

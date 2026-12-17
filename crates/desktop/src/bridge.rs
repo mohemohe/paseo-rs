@@ -2893,10 +2893,12 @@ pub enum BridgeEvent {
         title: String,
         message: String,
     },
-    /// The result of a `SelectHost` request; a failure asks the UI to revert its selection.
+    /// The result of a `SelectHost` request; a failure asks the UI to revert its selection
+    /// to `active_host`, the host the bridge is actually connected to (`None` is the manager).
     SelectHostFinished {
         request_id: u64,
         result: Result<(), String>,
+        active_host: Option<String>,
     },
     /// Projects the daemon listed, including those without workspaces.
     Projects {
@@ -4822,6 +4824,8 @@ struct ComposerConnector {
     endpoint: String,
     home: PathBuf,
     timeout: Duration,
+    /// Live workspace subscriptions for the other hosts' sidebar directories.
+    host_directories: host_remote_data::HostDirectories,
 }
 
 impl ComposerConnector {
@@ -5089,6 +5093,9 @@ struct ReconnectState {
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
     projects: BTreeMap<String, project_sync::Replica>,
+    /// The last client heartbeat reported while connected. A routed session's manager
+    /// connection sends it when it opens so the manager does not treat the client as idle.
+    last_heartbeat: Option<paseo_protocol::ClientHeartbeatPayload>,
 }
 
 #[derive(Default)]
@@ -5165,12 +5172,14 @@ async fn run_bridge(
                 if let Some(pending) = cache.pending_select.take() {
                     // The requested host is unreachable: return to the host the UI restores.
                     cache.active_host = pending.previous_host;
+                    let active_host = cache.active_host.clone();
                     let _ = emit(
                         &events,
                         &waker,
                         BridgeEvent::SelectHostFinished {
                             request_id: pending.request_id,
                             result: Err(reason.clone()),
+                            active_host,
                         },
                     );
                     let _ = emit(
@@ -5226,12 +5235,14 @@ async fn run_bridge(
         backoff = options.reconnect_initial;
         cache.active_host = session.host.clone();
         if let Some(pending) = cache.pending_select.take() {
+            let active_host = cache.active_host.clone();
             let _ = emit(
                 &events,
                 &waker,
                 BridgeEvent::SelectHostFinished {
                     request_id: pending.request_id,
                     result: Ok(()),
+                    active_host,
                 },
             );
         }
@@ -6333,6 +6344,7 @@ async fn establish_session(
             endpoint: endpoint.clone(),
             home: options.home.clone(),
             timeout: options.connect_timeout,
+            host_directories: host_remote_data::HostDirectories::new(events.clone(), waker.clone()),
         },
         connect_listen: ConnectListen::new(endpoint),
         local_daemon: local_daemon && host.is_none(),
@@ -6659,12 +6671,53 @@ async fn host_providers(
         })
 }
 
-/// Keeps the manager's connected-host directory live in the UI while a routed session is shown.
+/// Manager-level events relayed from the manager's own connection while a routed host is shown.
+enum ManagerEvent {
+    PluginNotification(Box<paseo_protocol::PluginNotificationPayload>),
+    Status(Box<paseo_protocol::OtherStatusPayload>),
+}
+
+/// The manager status events that change the plugin gallery and settings while routed.
+const MANAGER_STATUS_EVENTS: [SessionEventSubscription; 3] = [
+    SessionEventSubscription::StatusDaemonConfigChanged,
+    SessionEventSubscription::StatusPluginCatalogChanged,
+    SessionEventSubscription::StatusPluginSettingsChanged,
+];
+
+/// Whether a tagged frame belongs to the accepted subscription (`None` for legacy frames).
+fn routes_manager_subscription(current: Option<&str>, received: Option<&str>) -> bool {
+    match received {
+        Some(id) => current == Some(id),
+        None => true,
+    }
+}
+
+/// The heartbeat this connection reports for the client. The displayed routed host's agent is
+/// not the manager's, so it is never reported as focused on the manager.
+fn manager_heartbeat(
+    payload: &paseo_protocol::ClientHeartbeatPayload,
+) -> paseo_protocol::ClientHeartbeatPayload {
+    paseo_protocol::ClientHeartbeatPayload {
+        focused_agent_id: None.into(),
+        ..payload.clone()
+    }
+}
+
+/// Keeps the manager's connected-host directory and manager-level events live in the UI while a
+/// routed session is shown.
+///
+/// A routed session's events socket answers only for the displayed host, so the manager keeps
+/// its own connection for the directory, status changes and plugin notifications, as upstream's
+/// per-server clients do.
+#[allow(clippy::too_many_arguments)]
 async fn run_manager_hosts_directory(
     connector: ComposerConnector,
     events: Sender<BridgeEvent>,
     waker: BridgeWaker,
     known_hosts: Arc<Mutex<Option<Vec<paseo_protocol::ConnectedHost>>>>,
+    manager_events: tokio_mpsc::UnboundedSender<ManagerEvent>,
+    mut heartbeats: tokio_mpsc::UnboundedReceiver<paseo_protocol::ClientHeartbeatPayload>,
+    initial_heartbeat: Option<paseo_protocol::ClientHeartbeatPayload>,
 ) {
     let Ok(mut client) = manager_client(&connector, &connector.manager_id).await else {
         return;
@@ -6677,46 +6730,149 @@ async fn run_manager_hosts_directory(
     {
         return;
     }
-    loop {
-        match client.next_session_message().await {
-            Ok(SessionOutboundMessage::HostsListResponse { payload })
-                if payload.request_id == request_id =>
-            {
-                publish_connected_hosts(
-                    &connector.manager_id,
-                    payload.directory,
-                    &events,
-                    &waker,
-                    &known_hosts,
-                );
-            }
-            Ok(SessionOutboundMessage::HostsChanged { payload }) => {
-                publish_connected_hosts(
-                    &connector.manager_id,
-                    payload.directory,
-                    &events,
-                    &waker,
-                    &known_hosts,
-                );
-            }
-            Ok(_) => {}
-            Err(paseo_client::ClientError::Rpc {
-                request_id: id,
-                code,
-                message,
-                ..
-            }) if id == request_id => {
-                let _ = emit(
-                    &events,
-                    &waker,
-                    BridgeEvent::ConnectedHosts {
-                        server_id: connector.manager_id.clone(),
-                        result: Err(daemon_error_message(code, message)),
-                    },
-                );
+    let owned = client.owned_subscriptions();
+    let mut events_active = true;
+    let mut events_pending = None::<String>;
+    let mut events_subscription = None::<String>;
+    if client.takes_event_subscriptions() {
+        let events_request_id = new_request_id();
+        if let Some(message) = client.events_subscription_request(
+            &events_request_id,
+            &MANAGER_STATUS_EVENTS,
+            Some(true),
+        ) {
+            if client.send(message).await.is_err() {
                 return;
             }
-            Err(_) => return,
+            events_active = false;
+            events_pending = Some(events_request_id);
+        }
+    }
+    let mut plugin_pending = None::<String>;
+    let mut plugin_subscription = None::<String>;
+    if owned
+        && client
+            .server_info()
+            .features
+            .as_ref()
+            .and_then(|features| features.get("pluginNotifications"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        let plugin_request_id = new_request_id();
+        if let Some(message) = client.events_subscription_request(
+            &plugin_request_id,
+            &[SessionEventSubscription::PluginNotification],
+            Some(true),
+        ) {
+            if client.send(message).await.is_err() {
+                return;
+            }
+            plugin_pending = Some(plugin_request_id);
+        }
+    }
+    if let Some(payload) = initial_heartbeat
+        && client
+            .send_client_heartbeat(manager_heartbeat(&payload))
+            .await
+            .is_err()
+    {
+        return;
+    }
+    loop {
+        tokio::select! {
+            heartbeat = heartbeats.recv() => {
+                let Some(payload) = heartbeat else {
+                    return;
+                };
+                if client
+                    .send_client_heartbeat(manager_heartbeat(&payload))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            message = client.next_session_message() => match message {
+                Ok(SessionOutboundMessage::HostsListResponse { payload })
+                    if payload.request_id == request_id =>
+                {
+                    publish_connected_hosts(
+                        &connector.manager_id,
+                        payload.directory,
+                        &events,
+                        &waker,
+                        &known_hosts,
+                    );
+                }
+                Ok(SessionOutboundMessage::HostsChanged { payload }) => {
+                    publish_connected_hosts(
+                        &connector.manager_id,
+                        payload.directory,
+                        &events,
+                        &waker,
+                        &known_hosts,
+                    );
+                }
+                Ok(SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload }) => {
+                    let accepted = payload.subscription_id.filter(|id| !id.is_empty());
+                    if events_pending.as_deref() == Some(&payload.request_id) {
+                        if owned && accepted.is_none() {
+                            return;
+                        }
+                        events_pending = None;
+                        events_subscription = accepted;
+                        events_active = true;
+                    } else if plugin_pending.as_deref() == Some(&payload.request_id) {
+                        if owned && accepted.is_none() {
+                            return;
+                        }
+                        plugin_pending = None;
+                        plugin_subscription = accepted;
+                    }
+                }
+                Ok(SessionOutboundMessage::OtherStatus { payload })
+                    if events_active
+                        && matches!(
+                            payload.status.as_str(),
+                            "plugin_catalog_changed" | "plugin_settings_changed" | "daemon_config_changed"
+                        )
+                        && routes_manager_subscription(
+                            events_subscription.as_deref(),
+                            payload.str_field("subscriptionId"),
+                        ) =>
+                {
+                    let _ = manager_events.send(ManagerEvent::Status(payload));
+                }
+                Ok(SessionOutboundMessage::PluginNotification { payload }) => {
+                    if plugin_subscription.is_some()
+                        && routes_manager_subscription(
+                            plugin_subscription.as_deref(),
+                            payload.subscription_id.as_deref(),
+                        )
+                    {
+                        let _ = manager_events.send(ManagerEvent::PluginNotification(payload));
+                    }
+                }
+                Ok(_) => {}
+                Err(paseo_client::ClientError::Rpc {
+                    request_id: id,
+                    code,
+                    message,
+                    ..
+                }) if id == request_id => {
+                    let _ = emit(
+                        &events,
+                        &waker,
+                        BridgeEvent::ConnectedHosts {
+                            server_id: connector.manager_id.clone(),
+                            result: Err(daemon_error_message(code, message)),
+                        },
+                    );
+                    return;
+                }
+                Err(_) => return,
+            },
         }
     }
 }
@@ -6871,15 +7027,29 @@ async fn run_connected(
     let known_hosts = std::sync::Arc::new(std::sync::Mutex::new(
         None::<Vec<paseo_protocol::ConnectedHost>>,
     ));
-    let manager_hosts_task = routed.then(|| {
+    let (manager_event_tx, mut manager_event_rx) = tokio_mpsc::unbounded_channel::<ManagerEvent>();
+    let manager_session = routed.then(|| {
         let connector = checkout_connector.clone();
         let events = events.clone();
         let waker = waker.clone();
         let known_hosts = known_hosts.clone();
-        tokio::spawn(async move {
-            run_manager_hosts_directory(connector, events, waker, known_hosts).await;
-        })
+        let initial_heartbeat = cache.last_heartbeat.clone();
+        let (heartbeat_tx, heartbeat_rx) = tokio_mpsc::unbounded_channel();
+        let task = tokio::spawn(run_manager_hosts_directory(
+            connector,
+            events,
+            waker,
+            known_hosts,
+            manager_event_tx,
+            heartbeat_rx,
+            initial_heartbeat,
+        ));
+        (task, heartbeat_tx)
     });
+    let (manager_hosts_task, manager_heartbeat_tx) = match manager_session {
+        Some((task, heartbeat_tx)) => (Some(task), Some(heartbeat_tx)),
+        None => (None, None),
+    };
     let diagnostics_supported = supports("daemonDiagnostics");
     let agent_history_search = supports("agentHistorySearch");
     let archived_agents_filter = supports("archivedAgentsFilter");
@@ -7057,6 +7227,46 @@ async fn run_connected(
                 permit.send(ControlCommand::ArchiveAgents(archive_batches.pop_front().unwrap()));
             }
             _ = cache.daemon.restart_requested() => break 'connected LoopExit::RestartOwned,
+            Some(event) = manager_event_rx.recv(), if routed => {
+                match event {
+                    ManagerEvent::PluginNotification(payload) => {
+                        if !emit(events, waker, BridgeEvent::PluginNotification(payload)) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    ManagerEvent::Status(payload) => {
+                        if payload.status == "daemon_config_changed"
+                            && let Some(config) = payload.fields.get("config")
+                            && !emit(
+                                events,
+                                waker,
+                                BridgeEvent::ManagerConfigChanged {
+                                    server_id: checkout_connector.manager_id.clone(),
+                                    config: config.clone(),
+                                },
+                            )
+                        {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                        // The plugin control connection is the manager's while routed, so its
+                        // catalog or settings change refetches the manager's plugin list.
+                        plugin_list_pending = true;
+                        if let Some(enabled) = payload
+                            .fields
+                            .get("config")
+                            .and_then(|config| config.get("pluginsEnabled"))
+                            .and_then(Value::as_bool)
+                            && !emit(
+                                events,
+                                waker,
+                                BridgeEvent::PluginGallery(PluginGalleryUpdate::Config(Some(enabled))),
+                            )
+                        {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                }
+            }
             message = events_client.next_session_message() => {
                 if let Some(result) = file_search.as_ref().and_then(|search| search.response(&message))
                     && let Some(search) = file_search.take()
@@ -7872,12 +8082,14 @@ async fn run_connected(
                                 Some(checkout_connector.manager_id.as_str()),
                             );
                             if target == cache.active_host {
+                                let active_host = cache.active_host.clone();
                                 let _ = emit(
                                     events,
                                     waker,
                                     BridgeEvent::SelectHostFinished {
                                         request_id,
                                         result: Ok(()),
+                                        active_host,
                                     },
                                 );
                                 continue;
@@ -7914,6 +8126,7 @@ async fn run_connected(
                                         BridgeEvent::SelectHostFinished {
                                             request_id,
                                             result: Err(message),
+                                            active_host: cache.active_host.clone(),
                                         },
                                     );
                                     continue;
@@ -8170,6 +8383,10 @@ async fn run_connected(
                             );
                         }
                         Ok(BridgeCommand::Heartbeat(payload)) => {
+                            cache.last_heartbeat = Some(payload.clone());
+                            if let Some(tx) = &manager_heartbeat_tx {
+                                let _ = tx.send(manager_heartbeat(&payload));
+                            }
                             if let Err(error) = events_client.send_client_heartbeat(payload).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
@@ -13710,7 +13927,7 @@ impl RemoteAgentPageError {
 }
 
 /// Whether a host error says the agent does not exist, matching upstream's not-found check.
-fn agent_not_found(message: &str) -> bool {
+pub(crate) fn agent_not_found(message: &str) -> bool {
     let trimmed = message.trim();
     let lower = trimmed.to_ascii_lowercase();
     lower.contains("agent not found") || trimmed.contains("エージェントが見つかりません")

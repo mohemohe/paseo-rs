@@ -80,6 +80,8 @@ pub(crate) struct SidebarLayout {
     pub grouping: Grouping,
     pub sort: Sort,
     pub show_background: bool,
+    /// Server ids the sidebar is narrowed to. Empty means every host.
+    pub host_filters: Vec<String>,
     pub collapsed: Collapsed,
 }
 
@@ -90,6 +92,7 @@ impl Default for SidebarLayout {
             grouping: Grouping::Project,
             sort: Sort::Created,
             show_background: false,
+            host_filters: Vec::new(),
             collapsed: Collapsed::default(),
         }
     }
@@ -125,6 +128,38 @@ impl State {
         self.sidebar_layout.show_background = show;
         self.prefs.set_sidebar_background(show);
         crate::sidebar_archive::reconcile(self);
+    }
+    pub(crate) fn set_sidebar_host_filters(&mut self, filters: Vec<String>) {
+        let mut cleaned = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in filters {
+            let id = id.trim();
+            if !id.is_empty() && seen.insert(id.to_owned()) {
+                cleaned.push(id.to_owned());
+            }
+        }
+        if self.sidebar_layout.host_filters == cleaned {
+            return;
+        }
+        self.sidebar_layout.host_filters = cleaned;
+        self.prefs
+            .set_sidebar_host_filters(&self.sidebar_layout.host_filters);
+    }
+    pub(crate) fn toggle_sidebar_host_filter(&mut self, server_id: &str) {
+        let id = server_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let mut filters = self.sidebar_layout.host_filters.clone();
+        if let Some(index) = filters.iter().position(|filter| filter == id) {
+            filters.remove(index);
+        } else {
+            filters.push(id.to_owned());
+        }
+        self.set_sidebar_host_filters(filters);
+    }
+    pub(crate) fn clear_sidebar_host_filters(&mut self) {
+        self.set_sidebar_host_filters(Vec::new());
     }
     pub(crate) fn toggle_sidebar_section(&mut self, section: &Section) {
         self.sidebar_layout.collapsed.toggle(section);
@@ -482,10 +517,60 @@ pub(crate) fn blocks(state: &State) -> Vec<Block<'_>> {
     projected_blocks(state, true)
 }
 
+/// Hosts the sidebar can show, with their labels, in host-filter menu order: the managing
+/// host, the displayed host, registered connected hosts, then loaded host directories.
+pub(crate) fn sidebar_host_entries(state: &State) -> Vec<(String, String)> {
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(id) = crate::state::host_id(state) {
+        ids.push(id.to_owned());
+    }
+    if let Some(id) = crate::state::displayed_host(state) {
+        ids.push(id.to_owned());
+    }
+    ids.extend(
+        state
+            .connected_hosts
+            .iter()
+            .filter_map(|host| host.server_id.as_option().cloned()),
+    );
+    ids.extend(state.host_directories.keys().cloned());
+    let mut entries = Vec::new();
+    for id in ids {
+        if id.trim().is_empty() || entries.iter().any(|(existing, _)| existing == &id) {
+            continue;
+        }
+        let label = crate::state::host_label_for(state, &id);
+        entries.push((id, label));
+    }
+    entries
+}
+
+/// The selected hosts when the host filter narrows the sidebar. `None` means every host,
+/// either because nothing is selected or because none of the selected ids match a host.
+pub(crate) fn visible_host_filter(state: &State) -> Option<BTreeSet<String>> {
+    let filters = &state.sidebar_layout.host_filters;
+    if filters.is_empty() {
+        return None;
+    }
+    let selected: BTreeSet<&str> = filters.iter().map(String::as_str).collect();
+    let matched: BTreeSet<String> = sidebar_host_entries(state)
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| selected.contains(id.as_str()))
+        .collect();
+    (!matched.is_empty()).then_some(matched)
+}
+
 /// The displayed host's groups followed by every other host's, merging projects that share
 /// a view key (upstream's equivalence key) like the sidebar does across hosts.
 fn combined_groups<'a>(state: &'a State, show_background: bool) -> SidebarGroups<'a> {
     let displayed = crate::state::displayed_host_id(state);
+    let visible = visible_host_filter(state);
+    let shown = |server_id: &str| {
+        visible
+            .as_ref()
+            .is_none_or(|hosts| hosts.contains(server_id))
+    };
     let mut pinned = Vec::new();
     let mut unowned = Vec::new();
     let mut projects: Vec<ProjectGroup<'a>> = Vec::new();
@@ -506,14 +591,16 @@ fn combined_groups<'a>(state: &'a State, show_background: bool) -> SidebarGroups
             }
         }
     };
-    add(groups_with_background_for_host(
-        &state.workspaces,
-        &state.projects,
-        show_background,
-        &displayed,
-    ));
+    if shown(&displayed) {
+        add(groups_with_background_for_host(
+            &state.workspaces,
+            &state.projects,
+            show_background,
+            &displayed,
+        ));
+    }
     for (server_id, directory) in &state.host_directories {
-        if *server_id == displayed || !directory.loaded {
+        if *server_id == displayed || !directory.loaded || !shown(server_id) {
             continue;
         }
         add(groups_with_background_for_host(
