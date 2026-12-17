@@ -656,6 +656,9 @@ async fn start_daemon_internal(
     };
 
     let (published, local_addr) = listener.address();
+    if let Some(addr) = local_addr {
+        let _ = password.mcp_addr.set(addr);
+    }
     let restart_listen = if local_addr.is_some() {
         published.clone()
     } else {
@@ -1333,7 +1336,6 @@ fn websocket_config_with_max_size(max_websocket_bytes: usize) -> WebSocketConfig
 }
 
 mod admission;
-pub(crate) use admission::verify;
 
 async fn accept_loop(
     listener: Listener,
@@ -1447,11 +1449,16 @@ async fn run_connection(
     };
 
     let pre_admitted = if let (Some(token), Some(hash)) = (bearer, services.password.hash()) {
-        if !admission::verify(token, &hash).await {
+        let result = services.password.verify(token, &hash).await;
+        if !matches!(result, Ok(true)) {
+            let (code, reason) = match result {
+                Err(_) => admission::THROTTLED,
+                _ => (admission::AUTH_FAILED, "Incorrect password"),
+            };
             let _ = websocket
                 .close(Some(CloseFrame {
-                    code: CloseCode::from(admission::AUTH_FAILED),
-                    reason: "Incorrect password".into(),
+                    code: CloseCode::from(code),
+                    reason: reason.into(),
                 }))
                 .await;
             return;
@@ -1949,8 +1956,20 @@ async fn handle_text_message(
                 let resolved = if ctx.plugin_id.is_some() {
                     Some((AuthMethod::Plugin, None))
                 } else {
-                    admission::resolve(services, connection.admission.pre_admitted.take(), auth)
-                        .await
+                    match admission::resolve(
+                        services,
+                        connection.admission.pre_admitted.take(),
+                        auth,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => resolved,
+                        Err(_) => {
+                            let (code, reason) = admission::THROTTLED;
+                            send_close(outbound, code, reason).await;
+                            return false;
+                        }
+                    }
                 };
                 resolved.and_then(|(method, hash)| {
                     services

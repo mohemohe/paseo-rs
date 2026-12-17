@@ -36,7 +36,7 @@ pub(crate) struct DaemonConfigStore {
     state: Arc<Mutex<Snapshots>>,
     config_gate: Arc<RwLock<()>>,
     events: Arc<EventSources>,
-    password: Arc<super::password::PasswordStore>,
+    pub(super) password: Arc<super::password::PasswordStore>,
     server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
 }
 

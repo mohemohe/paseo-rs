@@ -77,6 +77,7 @@ impl SharedRegistries {
 }
 
 pub(crate) mod password;
+mod password_attempts;
 
 /// Extra listeners retry until the first successful bind, then serve until shutdown.
 pub(crate) struct ExtraListener {

@@ -591,3 +591,59 @@ async fn rejects_ambiguous_framing() {
     .await;
     daemon.shutdown().await.unwrap();
 }
+
+mod capability {
+    use super::*;
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+    #[tokio::test]
+    async fn injected_header_authenticates_on_the_bound_listener() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let record = home.path().join("record");
+        let fake = crate::fake_claude::find().unwrap();
+        fs::write(
+            home.path().join("config.json"),
+            json!({
+                "daemon":{"auth":{"password":paseo_core::auth::bcrypt_hash("secret", 4).unwrap()}},
+                "agents":{"providers":{"claude":{"command":[fake]}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let daemon = start(home.path()).await;
+        let addr = daemon.local_addr();
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("Authorization", "Bearer secret".parse().unwrap());
+        let (socket, _) = connect_async(request).await.unwrap();
+        let (mut client, _) =
+            Client::hello(socket, uuid::Uuid::new_v4().to_string(), None, None).await;
+        let created = client
+            .request(
+                json!({
+                    "type":"agent.create.request","config":{"provider":"claude","cwd":cwd.path()},
+                    "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"mcp","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
+                }),
+                "agent.create.response",
+            )
+            .await;
+        assert!(created["error"].is_null(), "{created}");
+        let id = created["agent"]["id"].as_str().unwrap();
+        let input = fs::read_to_string(record.join("stdin.jsonl")).unwrap();
+        let init: Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
+        let server = &init["request"]["mcpServers"]["paseo"];
+        let query = format!("?callerAgentId={id}");
+        assert_eq!(server["url"], format!("http://{addr}/mcp/agents{query}"));
+        let header = server["headers"]["Authorization"].as_str().unwrap();
+        assert!(header.starts_with("Bearer ") && header != "Bearer secret");
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        for (credential, code) in [("Bearer wrong", 401), (header, 200), ("Bearer secret", 200)] {
+            let headers = format!("{JSON}Authorization: {credential}\r\n");
+            raw(addr, "POST", &query, &headers, ping, code).await;
+        }
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+}

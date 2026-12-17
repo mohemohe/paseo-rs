@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use paseo_core::auth::{DAEMON_PASSWORD_COST, MAX_PASSWORD_BYTES, bcrypt_hash, bcrypt_verify};
+use paseo_core::auth::{DAEMON_PASSWORD_COST, MAX_PASSWORD_BYTES, bcrypt_hash};
 use paseo_protocol::{
     DaemonAuthPasswordSetRequest, DaemonAuthPasswordSetResponsePayload, SessionOutboundMessage,
 };
@@ -34,14 +34,52 @@ struct State {
     connections: HashMap<u64, Connection>,
 }
 
+pub(crate) use super::password_attempts::Throttled;
+
 pub(crate) struct PasswordStore {
+    attempts: super::password_attempts::Attempts,
+    pub(super) mcp_token: String,
+    pub(crate) mcp_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pub(super) clients: Arc<Registry>,
     managed_by_env: bool,
     state: Mutex<State>,
     pub(super) mutations: Arc<tokio::sync::Mutex<()>>,
 }
 
+pub(super) struct HttpRejection(
+    pub tokio_tungstenite::tungstenite::http::StatusCode,
+    pub &'static str,
+);
+
 impl PasswordStore {
+    pub(super) async fn authorize_http(
+        &self,
+        header: Option<&str>,
+        bypass: impl FnOnce(&str) -> bool,
+    ) -> Result<(), HttpRejection> {
+        use tokio_tungstenite::tungstenite::http::StatusCode;
+        let Some(hash) = self.hash() else {
+            return Ok(());
+        };
+        let mut parts = header.unwrap_or_default().split_ascii_whitespace();
+        if let (Some("Bearer"), Some(token), None) = (parts.next(), parts.next(), parts.next()) {
+            if bypass(token) {
+                return Ok(());
+            }
+            match self.verify(token.to_owned(), &hash).await {
+                Ok(true) => return Ok(()),
+                Err(_) => {
+                    return Err(HttpRejection(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many authentication attempts",
+                    ));
+                }
+                Ok(false) => {}
+            }
+        }
+        Err(HttpRejection(StatusCode::UNAUTHORIZED, "Unauthorized"))
+    }
+
     /// Called on the blocking pool during startup.
     pub(crate) fn load(home: &Path, password_env: Option<String>) -> Result<Self, String> {
         let password = password_env
@@ -59,6 +97,9 @@ impl PasswordStore {
                 .and_then(|auth| auth.password),
         };
         Ok(Self {
+            attempts: Default::default(),
+            mcp_token: uuid::Uuid::new_v4().to_string(),
+            mcp_addr: Default::default(),
             clients: Arc::default(),
             managed_by_env: password.is_some(),
             state: Mutex::new(State {
@@ -67,6 +108,11 @@ impl PasswordStore {
             }),
             mutations: Arc::default(),
         })
+    }
+
+    pub(crate) async fn verify(&self, candidate: String, hash: &str) -> Result<bool, Throttled> {
+        Ok(self.attempts.verify(candidate, hash.to_owned()).await?
+            && self.hash().as_deref() == Some(hash))
     }
 
     pub(crate) fn managed_by_env(&self) -> bool {
@@ -158,6 +204,7 @@ impl PasswordStore {
         } else {
             "Password required"
         };
+        self.attempts.reset();
         state.hash = hash;
         if state.hash.is_none() {
             return Some(0);
@@ -217,19 +264,19 @@ async fn change(
         return Ok(0);
     }
     let local = ctx.auth_method() == AuthMethod::LocalCredential;
-    let hash = spawn_blocking(move || {
-        if !local && let Some(hash) = old_hash {
-            let candidate = current.filter(|s| !s.is_empty()).ok_or(Domain(
-                "current_password_required",
-                "Current password is required",
-            ))?;
-            if !bcrypt_verify(&candidate, &hash) {
-                return Err(Domain(
-                    "incorrect_password",
-                    "Current password is incorrect",
-                ));
-            }
+    if !local && let Some(hash) = old_hash {
+        let candidate = current.filter(|s| !s.is_empty()).ok_or(Domain(
+            "current_password_required",
+            "Current password is required",
+        ))?;
+        if !store.verify(candidate, &hash).await.unwrap_or(false) {
+            return Err(Domain(
+                "incorrect_password",
+                "Current password is incorrect",
+            ));
         }
+    }
+    let hash = spawn_blocking(move || {
         password
             .map(|value| bcrypt_hash(&value, DAEMON_PASSWORD_COST))
             .transpose()
