@@ -391,10 +391,6 @@ impl WorkspaceService {
             }
             None => None,
         };
-        // Read checkouts before taking the locks: a slow git read must not hold
-        // up creations, and its upserts reach other observers on their own.
-        let cwds = runtime::active_git_cwds(&self.inner).await;
-        runtime::warm_cwds(&self.inner.git, cwds).await;
         let _guard = self.inner.operation_lock.lock().await;
         let _publication_guard = self.inner.publication_lock.lock().await;
 
@@ -446,7 +442,6 @@ impl WorkspaceService {
             for release in displaced {
                 release().await;
             }
-            self.kick_observer();
 
             let disconnect = ctx.disconnect_watch();
             let watcher_registration_id = registration_id.clone();
@@ -481,6 +476,7 @@ impl WorkspaceService {
 
         match listing {
             Ok(page) => {
+                self.kick_observer();
                 if let Some(registration_id) = subscription_id.as_deref()
                     && let Some(subscriber) = self
                         .inner

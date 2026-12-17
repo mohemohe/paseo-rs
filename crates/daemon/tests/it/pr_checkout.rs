@@ -1,4 +1,4 @@
-//! Real local pull refs, with only GitHub's metadata API replaced.
+//! Real local change request refs with fake forge CLIs.
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -37,6 +37,10 @@ impl Fixture {
     }
 
     async fn with_command(fork: bool, command: Option<PathBuf>) -> Self {
+        Self::with_forge(fork, command, false).await
+    }
+
+    async fn with_forge(fork: bool, command: Option<PathBuf>, gitlab: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         git(dir, &["init", "-b", "main", "seed"]);
@@ -62,7 +66,12 @@ impl Fixture {
         git(&seed, &["commit", "--allow-empty", "-m", "PR head"]);
         let tip = git(&seed, &["rev-parse", "HEAD"]);
         let origin = dir.join("widgets.git");
-        git(&origin, &["fetch", "../seed", "HEAD:refs/pull/7/head"]);
+        let head = if gitlab {
+            "HEAD:refs/merge-requests/7/head"
+        } else {
+            "HEAD:refs/pull/7/head"
+        };
+        git(&origin, &["fetch", "../seed", head]);
         if !fork {
             git(&origin, &["update-ref", "refs/heads/feature", &tip]);
         }
@@ -100,6 +109,46 @@ esac
         );
         fs::write(&integrations.gh_program, script).unwrap();
         fs::set_permissions(&integrations.gh_program, fs::Permissions::from_mode(0o755)).unwrap();
+        if gitlab {
+            // Serve the GitLab SSH URL from the local bare repository.
+            git(
+                &repo,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "git@gitlab.com:Acme/widgets.git",
+                ],
+            );
+            git(&repo, &["config", "ssh.variant", "ssh"]);
+            git(
+                &repo,
+                &[
+                    "config",
+                    "core.sshCommand",
+                    "sh -c 'exec git-upload-pack ../widgets.git'",
+                ],
+            );
+            integrations.glab_program = dir.join("glab");
+            let mr = json!({"iid":7,"title":"New feature","source_branch":"feature",
+                "target_branch":"main","source_project_id":if fork {2} else {1},"target_project_id":1});
+            fs::write(
+                &integrations.glab_program,
+                format!(
+                    r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/glab-argv"
+[ "$*" = "mr view 7 -F json --repo gitlab.com/Acme/widgets" ] || exit 1
+echo '{mr}'
+"#
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(
+                &integrations.glab_program,
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
         let daemon = start_daemon_with_integrations(config, integrations)
             .await
             .unwrap();
@@ -520,13 +569,72 @@ async fn agent_checkout_pr_uses_resolved_worktree() {
 }
 
 #[tokio::test]
+async fn gitlab_merge_request_checkout_and_fork_gate() {
+    for fork in [true, false] {
+        let mut f = Fixture::with_forge(fork, None, true).await;
+        let reply = f
+            .create(json!({"action":"checkout","checkoutSource":{
+                "kind":"change_request","forge":"gitlab","number":7,"projectPath":"Acme/widgets"
+            }}))
+            .await;
+        assert_eq!(reply["error"], Value::Null, "{reply}");
+        let path = PathBuf::from(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
+        assert!(path.ends_with("feature"), "{path:?}");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), f.tip);
+        assert_eq!(git(&path, &["branch", "--show-current"]), "feature");
+        let meta = metadata(&path);
+        if fork {
+            let expected = json!({"kind":"change_request","forge":"gitlab","number":7,"headRepository":"unknown repository"});
+            assert_eq!(meta["untrustedSource"], expected);
+            let status = setup_status(&mut f.client, &reply["workspace"]["id"]).await;
+            assert_eq!(status["status"], "blocked");
+            assert_eq!(status["blockedSource"], expected);
+            assert!(!path.join("setup-marker").exists());
+        } else {
+            assert!(meta.get("untrustedSource").is_none());
+            assert_eq!(
+                git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+                "origin/feature"
+            );
+        }
+        f.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gitlab_checkout_pins_origin_with_upstream_present() {
+    let mut f = Fixture::with_forge(true, None, true).await;
+    git(&f.repo, &["remote", "add", "upstream", "../seed"]);
+    git(
+        &f.repo,
+        &["update-ref", "refs/merge-requests/7/head", "HEAD"],
+    );
+    git(&f.repo, &["push", "upstream", "refs/merge-requests/7/head"]);
+    let reply = f
+        .create(json!({"action":"checkout","checkoutSource":{
+            "kind":"change_request","forge":"gitlab","number":7
+        }}))
+        .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    let path = PathBuf::from(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), f.tip);
+    let args = fs::read_to_string(f.root.path().join("glab-argv")).unwrap();
+    assert!(
+        args.lines()
+            .any(|line| line == "mr view 7 -F json --repo gitlab.com/Acme/widgets"),
+        "{args}"
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn forge_errors_precede_pr_lookup() {
     let mut f = Fixture::new(false).await;
     let reply = f
-        .create(json!({"checkoutSource":{"kind":"change_request","forge":"gitlab","number":7}}))
+        .create(json!({"checkoutSource":{"kind":"change_request","forge":"other","number":7}}))
         .await;
     assert_eq!(
-        reply["error"], "Checkout from change request is not supported for gitlab yet",
+        reply["error"], "Checkout from change request is not supported for other yet",
         "{reply}"
     );
     git(
