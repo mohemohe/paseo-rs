@@ -384,57 +384,79 @@ impl ConnectedHostsService {
     }
 
     async fn connect(&self, id: &str, connection: &str) -> Result<(), Error> {
-        let (mut socket, info) = timeout(Duration::from_secs(10), self.dial(id, connection))
+        let (socket, info) = timeout(Duration::from_secs(10), self.dial(id, connection))
             .await
             .map_err(|_| offline())??;
-        let (tx, mut rx) = mpsc::channel(256);
-        let link = self.accept(id, info, tx).await?;
+        let (tx, rx) = mpsc::channel(256);
+        let link = self.accept(id, info, tx.clone()).await?;
+        // All outbound frames, including liveness pings, share one ordered queue drained
+        // by a dedicated writer task so a blocked write cannot stall the receive and
+        // heartbeat loop.
+        let (mut sink, mut incoming) = socket.split();
+        let mut writer = tokio::spawn(async move {
+            let mut rx = rx;
+            while let Some(message) = rx.recv().await {
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
         let timing = self.liveness;
         let mut next_ping = Instant::now() + timing.interval;
         let mut probe_deadline: Option<Instant> = None;
         let mut received_activity = false;
         let mut failures = 0u32;
-        loop {
-            let ping_due = probe_deadline.is_none().then_some(next_ping);
-            let probe_due = probe_deadline;
-            tokio::select! {
-                incoming=socket.next()=>match incoming{
-                    Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
-                    Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
-                    Some(Ok(message))=>{
-                        // Any inbound frame proves the link is alive, matching upstream's
-                        // transport activity reset. Only a pong settles an outstanding probe.
-                        failures = 0;
-                        if probe_deadline.is_some() {
-                            received_activity = true;
+        let outcome = async {
+            loop {
+                let ping_due = probe_deadline.is_none().then_some(next_ping);
+                let probe_due = probe_deadline;
+                tokio::select! {
+                    _ = &mut writer => return Ok(()),
+                    incoming=incoming.next()=>match incoming{
+                        Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
+                        Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
+                        Some(Ok(message))=>{
+                            // Any inbound frame proves the link is alive, matching upstream's
+                            // transport activity reset. Only a pong settles an outstanding probe.
+                            failures = 0;
+                            if probe_deadline.is_some() {
+                                received_activity = true;
+                            }
+                            if is_pong(&message) && probe_deadline.take().is_some() {
+                                received_activity = false;
+                                next_ping = Instant::now() + timing.interval;
+                            }
+                            link.receive(message);
                         }
-                        if is_pong(&message) && probe_deadline.take().is_some() {
-                            received_activity = false;
-                            next_ping = Instant::now() + timing.interval;
+                    },
+                    _=sleep_until(ping_due.unwrap_or_else(Instant::now)), if ping_due.is_some()=>{
+                        // Never await delivery: the probe window starts when the ping is
+                        // queued, even if the writer is blocked on a full socket buffer.
+                        let ping = Message::text(json!({"type":"ping"}).to_string());
+                        match tx.try_send(ping) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                         }
-                        link.receive(message);
-                    }
-                },
-                Some(message)=rx.recv()=>if socket.send(message).await.is_err(){return Ok(())},
-                _=sleep_until(ping_due.unwrap_or_else(Instant::now)), if ping_due.is_some()=>{
-                    let ping = Message::text(json!({"type":"ping"}).to_string());
-                    if socket.send(ping).await.is_err(){return Ok(())}
-                    probe_deadline = Some(Instant::now() + timing.timeout);
-                    received_activity = false;
-                },
-                _=sleep_until(probe_due.unwrap_or_else(Instant::now)), if probe_due.is_some()=>{
-                    if !received_activity {
-                        failures += 1;
-                        if failures >= LIVENESS_FAILURE_RECONNECT_THRESHOLD {
-                            return Ok(());
+                        probe_deadline = Some(Instant::now() + timing.timeout);
+                        received_activity = false;
+                    },
+                    _=sleep_until(probe_due.unwrap_or_else(Instant::now)), if probe_due.is_some()=>{
+                        if !received_activity {
+                            failures += 1;
+                            if failures >= LIVENESS_FAILURE_RECONNECT_THRESHOLD {
+                                return Ok(());
+                            }
                         }
-                    }
-                    probe_deadline = None;
-                    received_activity = false;
-                    next_ping = Instant::now() + timing.interval;
-                },
+                        probe_deadline = None;
+                        received_activity = false;
+                        next_ping = Instant::now() + timing.interval;
+                    },
+                }
             }
         }
+        .await;
+        writer.abort();
+        outcome
     }
 
     pub(super) async fn run(self: Arc<Self>, id: String, connection: String) {

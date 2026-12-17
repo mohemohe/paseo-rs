@@ -1186,3 +1186,83 @@ async fn liveness_heartbeat_disconnects_silent_host_and_reconnects() {
     server.abort();
     a.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn liveness_heartbeat_disconnects_when_link_writes_stall() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("hosts-liveness-test.json"),
+            json!({"intervalMs": 300, "timeoutMs": 300}).to_string(),
+        )
+        .unwrap();
+        let a = start(home.path()).await;
+        let mut observer = Client::connect(&a, None).await;
+        let sid = observe(&mut observer).await;
+        let mut sender = Client::connect(&a, None).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["hostLink"],
+                true
+            );
+            let info = json!({"type":"session","message":{"type":"status","payload":{"status":"server_info","serverId":"stalled","features":{"connectedHosts":true,"hostMultiplexing":true}}}});
+            ws.send(Message::text(info.to_string())).await.unwrap();
+            // Admit one route so the client can push frames to this host link.
+            let request = ws.next().await.unwrap().unwrap();
+            let request: Value =
+                serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(request["message"]["type"], "hosts.link.open.request");
+            ws.send(Message::text(json!({"type":"session","message":{"type":"hosts.link.open.response","payload":{"requestId":request["message"]["requestId"],"routeId":"link-id","flowControl":true}}}).to_string())).await.unwrap();
+            let forwarded = ws.next().await.unwrap().unwrap();
+            let forwarded: Value =
+                serde_json::from_str(forwarded.to_text().unwrap()).unwrap();
+            assert_eq!(forwarded["message"]["routeId"], "link-id");
+            ws.send(Message::text(json!({"type":"session","message":{"type":"hosts.route.frame","payload":{"subscriptionId":"link-id","binary":false,"data":info.to_string()}}}).to_string())).await.unwrap();
+            // Wait for the stalled large frame, then stop reading while keeping the TCP
+            // connection open and never answering liveness pings.
+            loop {
+                let frame = ws.next().await.unwrap().unwrap();
+                if let Message::Text(text) = &frame
+                    && text.len() > 256 * 1024
+                {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let id = add(&mut observer, address).await;
+        let online = wait(&mut observer, &sid, &id, "online").await;
+        assert!(online["error"].is_null());
+        let server_id = online["serverId"].clone();
+        let route = open(&mut sender, &server_id, "stalled").await;
+        send(&mut sender, &route, hello()).await;
+        assert_eq!(inner(&mut sender, &route).await["type"], "status");
+        let flood = tokio::spawn(async move {
+            let payload = "x".repeat(1024 * 1024);
+            loop {
+                sender
+                    .send_session(json!({"type":"hosts.route.frame.request","binary":false,"routeId":route,"data":payload}))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let offline = wait(&mut observer, &sid, &id, "offline").await;
+        assert_eq!(offline["error"]["code"], "host_offline");
+        assert!(offline["nextRetryAt"].is_string());
+        flood.abort();
+        server.abort();
+        a.shutdown().await.unwrap();
+    })
+    .await
+    .expect("link should expire liveness while blocked on writes");
+}
