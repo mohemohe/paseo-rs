@@ -2258,6 +2258,9 @@ impl State {
 
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
+        self.fail_remote_agent_read(
+            tr(self.settings.lang(), "ホストとの接続が切れました").to_owned(),
+        );
         self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
@@ -3345,12 +3348,19 @@ impl State {
     /// A host change aborts the bridge's host tasks without a `RemoteAgent` reply, so a
     /// pending read would stay loading forever. Supersede it and show a retryable error.
     pub(crate) fn fail_remote_agent_request(&mut self) {
+        self.fail_remote_agent_read(
+            tr(self.settings.lang(), "接続先のホストが変更されました").to_owned(),
+        );
+    }
+
+    /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
+    /// reply cannot revive it and the loading state cannot stick.
+    fn fail_remote_agent_read(&mut self, message: String) {
         if self.remote_agent.as_ref().is_none_or(|view| !view.loading) {
             return;
         }
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
-        let message = tr(self.settings.lang(), "接続先のホストが変更されました").to_owned();
         if let Some(view) = self.remote_agent.as_mut() {
             view.request_id = request_id;
             view.loading = false;
