@@ -240,10 +240,17 @@ struct Targets {
     legacy: PathBuf,
 }
 
+fn normalize_config_home(config: &Path) -> io::Result<PathBuf> {
+    match config.canonicalize() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => std::path::absolute(config),
+        result => result,
+    }
+}
+
 impl Targets {
     fn new(home: &Path, config: &Path) -> io::Result<Self> {
         Ok(Self {
-            config_home: std::path::absolute(config)?,
+            config_home: normalize_config_home(config)?,
             active: [".agents/skills", ".claude/skills", ".gemini/config/skills"]
                 .map(|p| home.join(p)),
             legacy: home.join(".codex/skills"),
