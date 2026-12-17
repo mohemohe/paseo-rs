@@ -4822,6 +4822,8 @@ struct ComposerConnector {
     endpoint: String,
     home: PathBuf,
     timeout: Duration,
+    /// Live workspace subscriptions for the other hosts' sidebar directories.
+    host_directories: host_remote_data::HostDirectories,
 }
 
 impl ComposerConnector {
@@ -6333,6 +6335,7 @@ async fn establish_session(
             endpoint: endpoint.clone(),
             home: options.home.clone(),
             timeout: options.connect_timeout,
+            host_directories: host_remote_data::HostDirectories::new(events.clone(), waker.clone()),
         },
         connect_listen: ConnectListen::new(endpoint),
         local_daemon: local_daemon && host.is_none(),
@@ -13710,7 +13713,7 @@ impl RemoteAgentPageError {
 }
 
 /// Whether a host error says the agent does not exist, matching upstream's not-found check.
-fn agent_not_found(message: &str) -> bool {
+pub(crate) fn agent_not_found(message: &str) -> bool {
     let trimmed = message.trim();
     let lower = trimmed.to_ascii_lowercase();
     lower.contains("agent not found") || trimmed.contains("エージェントが見つかりません")

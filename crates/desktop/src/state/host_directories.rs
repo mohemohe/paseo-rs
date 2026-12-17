@@ -16,13 +16,21 @@ impl State {
         }
         let displayed = displayed_host_id(self);
         let manager = host_id(self).map(str::to_owned);
-        let targets: Vec<String> = self
+        let mut targets: Vec<String> = self
             .connected_hosts
             .iter()
             .filter(|host| host.enabled && host.status == paseo_protocol::HostStatus::Online)
             .filter_map(|host| host.server_id.as_option().cloned())
-            .filter(|id| *id != displayed && manager.as_deref() != Some(id.as_str()))
+            .filter(|id| *id != displayed)
             .collect();
+        // While another host is displayed the manager's own directory is not on the events
+        // connection, so it is read like any other host and kept live the same way (#622).
+        if let Some(manager) = manager
+            && manager != displayed
+            && !targets.contains(&manager)
+        {
+            targets.push(manager);
+        }
         for server_id in targets {
             let _ = send_host_command(
                 self,

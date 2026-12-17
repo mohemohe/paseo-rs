@@ -106,6 +106,205 @@ fn workspace_create_request(request_id: String, path: &Path) -> SessionInboundMe
     }))
 }
 
+async fn create_workspace_at(address: &str, home: &Path, directory: &str) -> String {
+    let mut client = DaemonClient::connect(
+        address,
+        home,
+        Duration::from_secs(2),
+        &ClientIdentity::new(
+            paseo_protocol::ClientType::Cli,
+            "host-directory-live-test",
+            "0",
+            "host-directory-live-test-client",
+        ),
+    )
+    .await
+    .expect("test client should connect");
+    let workspace_path = home.join(directory);
+    std::fs::create_dir_all(&workspace_path).expect("create workspace directory");
+    let request_id = new_request_id();
+    let response = tokio::time::timeout(
+        WAIT,
+        client.request(
+            workspace_create_request(request_id.clone(), &workspace_path),
+            &request_id,
+        ),
+    )
+    .await
+    .expect("workspace create timed out")
+    .expect("workspace create should be answered");
+    let SessionOutboundMessage::WorkspaceCreateResponse { payload } = response else {
+        panic!("unexpected workspace create response: {response:?}");
+    };
+    let id = payload
+        .workspace
+        .as_option()
+        .map(|workspace| workspace.id.clone())
+        .expect("created workspace descriptor");
+    client.close().await;
+    id
+}
+
+fn wait_for_event(
+    handle: &bridge::BridgeHandle,
+    what: &str,
+    mut ready: impl FnMut(&BridgeEvent) -> bool,
+) -> BridgeEvent {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match handle.events.recv_timeout(remaining) {
+            Ok(event) if ready(&event) => return event,
+            Ok(_) => {}
+            Err(error) => panic!("timed out waiting for {what}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn other_host_directory_updates_live_when_workspaces_change() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let manager = tokio.block_on(start_host(manager_home.path()));
+    let manager_address = manager.local_addr().to_string();
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+
+    let handle = spawn_test_bridge(manager_home.path());
+    let manager_id = match wait_for_event(&handle, "manager handshake", |event| {
+        matches!(event, BridgeEvent::ServerInfo(_, ServerInfoRole::Manager))
+    }) {
+        BridgeEvent::ServerInfo(info, ServerInfoRole::Manager) => info.server_id,
+        _ => unreachable!(),
+    };
+    handle
+        .commands
+        .send(BridgeCommand::AddConnectedHost {
+            server_id: manager_id.clone(),
+            connection: remote_address.clone(),
+            label: Some("Second daemon".into()),
+        })
+        .expect("add the peer host");
+    let remote_id = match wait_for_event(&handle, "peer online", |event| {
+        matches!(
+            event,
+            BridgeEvent::ConnectedHosts { result: Ok(directory), .. }
+                if directory.hosts.iter().any(|host| {
+                    host.enabled
+                        && host.status == paseo_protocol::HostStatus::Online
+                        && host.label.as_option().map(String::as_str) == Some("Second daemon")
+                })
+        )
+    }) {
+        BridgeEvent::ConnectedHosts {
+            result: Ok(directory),
+            ..
+        } => directory
+            .hosts
+            .iter()
+            .find(|host| {
+                host.enabled
+                    && host.status == paseo_protocol::HostStatus::Online
+                    && host.label.as_option().map(String::as_str) == Some("Second daemon")
+            })
+            .and_then(|host| host.server_id.as_option().cloned())
+            .expect("the peer server id"),
+        _ => unreachable!(),
+    };
+
+    handle
+        .commands
+        .send(BridgeCommand::FetchHostWorkspaceDirectory {
+            server_id: remote_id.clone(),
+        })
+        .expect("read the peer directory");
+    wait_for_event(&handle, "peer directory", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &remote_id && directory.loaded
+        )
+    });
+    let remote_workspace = tokio.block_on(create_workspace_at(
+        &remote_address,
+        remote_home.path(),
+        "live-remote",
+    ));
+    wait_for_event(&handle, "peer directory update", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &remote_id
+                    && directory.workspaces.iter().any(|workspace| workspace.id == remote_workspace)
+        )
+    });
+
+    // Switch to the peer: the manager's directory is now a non-displayed host too.
+    handle
+        .commands
+        .send(BridgeCommand::SelectHost {
+            server_id: remote_id.clone(),
+            request_id: 1,
+        })
+        .expect("switch to the peer host");
+    wait_for_event(&handle, "routed handshake", |event| {
+        matches!(
+            event,
+            BridgeEvent::ServerInfo(_, ServerInfoRole::Routed(host)) if host == &remote_id
+        )
+    });
+    wait_for_event(&handle, "routed directory", |event| {
+        matches!(event, BridgeEvent::Directory { .. })
+    });
+    handle
+        .commands
+        .send(BridgeCommand::FetchHostWorkspaceDirectory {
+            server_id: manager_id.clone(),
+        })
+        .expect("read the manager directory");
+    wait_for_event(&handle, "manager directory", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &manager_id && directory.loaded
+        )
+    });
+    let manager_workspace = tokio.block_on(create_workspace_at(
+        &manager_address,
+        manager_home.path(),
+        "live-manager",
+    ));
+    wait_for_event(&handle, "manager directory update", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &manager_id
+                    && directory.workspaces.iter().any(|workspace| workspace.id == manager_workspace)
+        )
+    });
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .expect("remote shutdown timed out")
+            .expect("remote daemon should shut down");
+        tokio::time::timeout(WAIT, manager.shutdown())
+            .await
+            .expect("manager shutdown timed out")
+            .expect("manager daemon should shut down");
+    });
+}
+
 #[test]
 fn selecting_a_host_switches_the_session_and_returns_to_the_manager() {
     let tokio = test_tokio();
