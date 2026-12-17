@@ -56,6 +56,12 @@ pub(super) fn stop_command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Permit forced local process cleanup"),
         )
+        .arg(
+            Arg::new("keep-terminals")
+                .long("keep-terminals")
+                .action(ArgAction::SetTrue)
+                .help("Leave terminals running; the next daemon started for this home takes them back"),
+        )
 }
 
 fn timeout(args: &ArgMatches, name: &str) -> Result<Duration, CliError> {
@@ -72,6 +78,26 @@ fn timeout(args: &ArgMatches, name: &str) -> Result<Duration, CliError> {
     Ok(Duration::from_millis((seconds * 1000.0).ceil() as u64))
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn detach_session(command: &mut Process) {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: pre_exec runs in the child after fork; setsid is async-signal-safe
+    // and replaces the inherited process group with a new session.
+    unsafe {
+        command.pre_exec(|| {
+            // SAFETY: setsid takes no arguments and needs no pointers.
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn spawn(home: &Path, path: &Path) -> std::io::Result<Child> {
     fs::create_dir_all(home)?;
     let mut options = OpenOptions::new();
@@ -84,10 +110,7 @@ fn spawn(home: &Path, path: &Path) -> std::io::Result<Child> {
     let log = options.open(path)?;
     let mut command = Process::new(std::env::current_exe()?);
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    detach_session(&mut command);
     command
         .args(["daemon", "run", "--managed", "--home"])
         .arg(home)
@@ -447,12 +470,66 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
     })
 }
 
+fn require_terminal_keep_capability(client: &DaemonClient, target: &str) -> Result<(), CliError> {
+    let server_info = client.server_info();
+    if paseo_client::supports_terminal_keep(server_info) {
+        return Ok(());
+    }
+    let version = server_info
+        .version
+        .as_deref()
+        .filter(|version| !version.is_empty())
+        .map_or_else(String::new, |version| format!(" (v{version})"));
+    Err(CliError::new(
+        "TERMINALS_KEEP_UNSUPPORTED",
+        format!(
+            "The daemon at {target}{version} closes terminals when it stops. Update it first, or run `paseo daemon stop` to stop it and close them."
+        ),
+    ))
+}
+
+async fn request_shutdown(
+    listen: &str,
+    client_home: &Path,
+    target: &str,
+    keep_terminals: bool,
+    limit: Duration,
+) -> Result<(), CliError> {
+    let id = paseo_client::new_request_id();
+    let response = tokio::time::timeout(limit, async {
+        let mut client = DaemonClient::connect(listen, client_home, limit)
+            .await
+            .map_err(ClientError::into_cli_error)?;
+        if keep_terminals && let Err(error) = require_terminal_keep_capability(&client, target) {
+            client.close().await;
+            return Err(error);
+        }
+        let result = client
+            .request(
+                paseo_client::shutdown_server_request(&id, keep_terminals),
+                &id,
+            )
+            .await
+            .map_err(ClientError::into_cli_error);
+        client.close().await;
+        result
+    })
+    .await
+    .map_err(|_| CliError::new("DAEMON_REQUEST_TIMEOUT", "Shutdown request timed out"))??;
+    if !matches!(response,SessionOutboundMessage::OtherStatus{payload} if matches!(payload.shutdown_requested(),Some(Ok(_))))
+    {
+        return Err(CliError::unknown("Unexpected daemon shutdown response"));
+    }
+    Ok(())
+}
+
 pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let target = select_daemon_target(global, false)?;
     let limit = timeout(args, "timeout")?;
     let force = args.get_flag("force");
-    let home = match target {
-        DaemonTarget::Instance { home } => home,
+    let keep_terminals = args.get_flag("keep-terminals");
+    let home = match &target {
+        DaemonTarget::Instance { home } => home.clone(),
         DaemonTarget::Endpoint { host } => {
             if force {
                 return Err(CliError::new(
@@ -460,27 +537,32 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                     "--force requires a local --home; an endpoint gives no remote process authority.",
                 ));
             }
-            let id = paseo_client::new_request_id();
-            let response = tokio::time::timeout(
+            let connection = resolve_connection_target(&target)?;
+            request_shutdown(
+                &connection.listen,
+                &connection.client_home,
+                crate::home::display_host(host),
+                keep_terminals,
                 limit,
-                super::daemon_request(global, paseo_client::shutdown_server_request(&id), &id),
             )
-            .await
-            .map_err(|_| CliError::new("DAEMON_REQUEST_TIMEOUT", "Shutdown request timed out"))??;
-            if !matches!(response,SessionOutboundMessage::OtherStatus{payload} if matches!(payload.shutdown_requested(),Some(Ok(_))))
-            {
-                return Err(CliError::unknown("Unexpected daemon shutdown response"));
-            }
+            .await?;
             return print_output(
-                &json!({"action":"shutdown_requested","host":crate::home::display_host(&host)}),
+                &json!({"action":"shutdown_requested","host":crate::home::display_host(host)}),
                 QuietId::Field("action"),
                 || println!("Shutdown requested; remote process exit was not verified."),
             );
         }
     };
+    if force && keep_terminals {
+        return Err(CliError::new(
+            "INVALID_OPTIONS",
+            "--force kills terminals; it cannot be combined with --keep-terminals.",
+        ));
+    }
     let kill_limit = timeout(args, "kill-timeout")?;
     let lock = live_lock(&home)?;
     let mut forced = false;
+    let mut used_lifecycle_rpc = false;
     if let Some(record) = &lock {
         let pid = u32::try_from(record.pid)
             .ok()
@@ -494,29 +576,64 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                 "The daemon runs inside the Paseo.rs desktop app. Quit the app to stop it. The daemon shares the app's process, so signalling it would terminate the app.",
             ));
         }
-        loop {
-            let limit = if forced { kill_limit } else { limit };
-            if !signal_process(pid, forced)
-                .map_err(|e| CliError::new("STOP_NOT_CONFIRMED", e.to_string()))?
-                || wait_exit(&home, record, pid, limit).await?
-            {
-                break;
-            }
-            if forced || !force {
-                let hint = if forced {
-                    ""
-                } else {
-                    "; use --force to permit forced cleanup"
-                };
+        if keep_terminals {
+            let listen = record
+                .listen
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CliError::new(
+                        "STOP_NO_GRACEFUL_CHANNEL",
+                        format!(
+                            "PID {} for {} has no listen address, so it cannot be asked to keep its terminals.",
+                            record.pid,
+                            home.display()
+                        ),
+                    )
+                })?;
+            request_shutdown(
+                &crate::home::normalize_host_target(listen)?,
+                &home,
+                &format!("home {}", home.display()),
+                true,
+                limit,
+            )
+            .await?;
+            used_lifecycle_rpc = true;
+            if !wait_exit(&home, record, pid, limit).await? {
                 return Err(CliError::new(
                     "STOP_NOT_CONFIRMED",
                     format!(
-                        "Timed out waiting for supervisor PID {pid} in {} to exit{hint}.",
+                        "Timed out waiting for supervisor PID {pid} in {} to exit; use --force to permit forced cleanup",
                         home.display()
                     ),
                 ));
             }
-            forced = true;
+        } else {
+            loop {
+                let limit = if forced { kill_limit } else { limit };
+                if !signal_process(pid, forced)
+                    .map_err(|e| CliError::new("STOP_NOT_CONFIRMED", e.to_string()))?
+                    || wait_exit(&home, record, pid, limit).await?
+                {
+                    break;
+                }
+                if forced || !force {
+                    let hint = if forced {
+                        ""
+                    } else {
+                        "; use --force to permit forced cleanup"
+                    };
+                    return Err(CliError::new(
+                        "STOP_NOT_CONFIRMED",
+                        format!(
+                            "Timed out waiting for supervisor PID {pid} in {} to exit{hint}.",
+                            home.display()
+                        ),
+                    ));
+                }
+                forced = true;
+            }
         }
         release_pid_lock(&home, Some(record.pid), Some(&record.started_at));
     }
@@ -525,7 +642,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
     } else {
         "not_running"
     };
-    let data = json!({"action":action,"pid":lock.map(|r|r.pid),"forced":forced,"usedLifecycleRpc":false,"home":home});
+    let data = json!({"action":action,"pid":lock.map(|r|r.pid),"forced":forced,"usedLifecycleRpc":used_lifecycle_rpc,"home":home});
     print_output(&data, QuietId::Field("action"), || {
         println!("{}: {}", action.replace('_', " "), home.display())
     })

@@ -344,7 +344,7 @@ pub(crate) fn session_content(
             t,
         );
     }
-    let pane = pane.child(super::composer::composer(state, t, chrome, layer));
+    let pane = pane.child(super::composer::composer(state, t, chrome, layer, pane_id));
     super::composer::file_drop_zone(pane, state, t)
 }
 
@@ -2766,15 +2766,11 @@ mod tests {
         assert_eq!(rt.state.timeline_scroll_key(), right);
         assert!(rt.find("pane-0-agent-timeline-sync-retry").is_some());
         assert!(rt.find("pane-1-agent-timeline-sync-retry").is_none());
-        assert_eq!(
-            rt.elements()
-                .iter()
-                .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
-                .count(),
-            1
-        );
-        // The unfocused pane still shows its own composer, without a second live editor.
+        assert!(rt.find("pane-0-composer").is_some());
+        assert!(rt.find("pane-1-composer").is_some());
+        // Both panes draw their own composer editor.
         assert!(rt.find("pane-0-composer-box").is_some());
+        assert!(rt.find("pane-1-composer-box").is_some());
 
         rt.update(|_, tx| tx.scroll_to_instant(left, 0.0, 0.0));
         rt.frame(0.0);
@@ -2810,26 +2806,24 @@ mod tests {
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.settle_all();
-        let draft_text = |rt: &Runtime<State>, key: &str| {
-            rt.elements()
-                .into_iter()
-                .find(|element| element.key.as_deref() == Some(key))
-                .and_then(|element| element.text)
+        let input_in = |rt: &Runtime<State>, pane: &str| {
+            rt.elements().into_iter().find(|element| {
+                element.key.as_deref() == Some("input")
+                    && element.role == "textbox"
+                    && element.path.split('/').any(|segment| segment == pane)
+            })
         };
+        let draft_text =
+            |rt: &Runtime<State>, pane: &str| input_in(rt, pane).and_then(|element| element.text);
         assert_eq!(rt.state.composer.text, "right draft");
-        assert_eq!(
-            rt.elements()
-                .iter()
-                .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
-                .count(),
-            1
-        );
-        assert_eq!(
-            draft_text(&rt, "pane-0-composer-draft").as_deref(),
-            Some("left draft")
-        );
+        assert!(rt.find("pane-0-composer").is_some());
+        assert!(rt.find("pane-1-composer").is_some());
+        assert!(rt.find("pane-0-composer-draft").is_none());
+        assert!(rt.find("pane-1-composer-draft").is_none());
+        assert_eq!(draft_text(&rt, "pane-0").as_deref(), Some("left draft"));
+        assert_eq!(draft_text(&rt, "pane-1").as_deref(), Some("right draft"));
         assert!(rt.find("pane-0-composer-box").is_some());
-        assert!(rt.find("pane-1-composer-box").is_none());
+        assert!(rt.find("pane-1-composer-box").is_some());
 
         rt.click("pane-0-composer-box");
         rt.settle_all();
@@ -2839,8 +2833,8 @@ mod tests {
         let composer_path = rt
             .elements()
             .into_iter()
-            .find(|element| element.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
-            .expect("active composer")
+            .find(|element| element.key.as_deref() == Some("pane-0-composer"))
+            .expect("left composer")
             .path;
         assert!(
             rt.elements()
@@ -2848,10 +2842,7 @@ mod tests {
                 .any(|element| element.focused && element.path.starts_with(&composer_path)),
             "real editor should take keyboard focus"
         );
-        assert_eq!(
-            draft_text(&rt, "pane-1-composer-draft").as_deref(),
-            Some("right draft")
-        );
+        assert_eq!(draft_text(&rt, "pane-1").as_deref(), Some("right draft"));
 
         rt.key(KeyEvent::from(Key::Text("!".into())));
         rt.frame(0.0);
@@ -2862,10 +2853,7 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.selected_agent, "agent-claude");
         assert_eq!(rt.state.composer.text, "right draft");
-        assert_eq!(
-            draft_text(&rt, "pane-0-composer-draft").as_deref(),
-            Some("left draft!")
-        );
+        assert_eq!(draft_text(&rt, "pane-0").as_deref(), Some("left draft!"));
     }
 
     #[test]
@@ -2888,29 +2876,25 @@ mod tests {
         assert!(state.compose.fullscreen_owners.contains(&left_owner));
         assert_eq!(state.composer.text, "right draft");
 
-        let text_of = |rt: &Runtime<State>, key: &str| {
+        let input_text = |rt: &Runtime<State>, pane: &str| {
             rt.elements()
                 .into_iter()
-                .find(|element| element.key.as_deref() == Some(key))
+                .find(|element| {
+                    element.key.as_deref() == Some("input")
+                        && element.role == "textbox"
+                        && element.path.split('/').any(|segment| segment == pane)
+                })
                 .and_then(|element| element.text)
         };
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.settle_all();
-        // Pane A shows its fullscreen panel with its own draft; pane B owns the live editor.
+        // Pane A shows its fullscreen TextArea with its own draft; pane B owns the live editor.
         assert!(rt.find("pane-0-composer-collapse").is_some());
         assert!(rt.find("pane-0-composer-toolbar").is_none());
-        assert_eq!(
-            text_of(&rt, "pane-0-composer-draft").as_deref(),
-            Some("left draft")
-        );
-        let inputs: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
-            .collect();
-        assert_eq!(inputs.len(), 1);
-        assert!(inputs[0].path.split('/').any(|segment| segment == "pane-1"));
+        assert_eq!(input_text(&rt, "pane-0").as_deref(), Some("left draft"));
+        assert_eq!(input_text(&rt, "pane-1").as_deref(), Some("right draft"));
+        assert!(rt.find("pane-1-composer").is_some());
         assert_eq!(rt.state.selected_agent, "agent-claude");
         assert_eq!(rt.state.composer.text, "right draft");
 
@@ -2937,7 +2921,7 @@ mod tests {
         assert_eq!(rt.state.selected_agent, "agent-review");
         assert!(rt.state.compose.fullscreen);
         assert_eq!(rt.state.composer.text, "left draft");
-        assert!(rt.find("composer-collapse").is_some());
+        assert!(rt.find("pane-0-composer-collapse").is_some());
     }
 
     #[test]
@@ -2955,30 +2939,28 @@ mod tests {
         assert!(!state.compose.fullscreen);
         assert!(state.compose.fullscreen_owners.contains(&draft_owner));
 
-        let text_of = |rt: &Runtime<State>, key: &str| {
+        let input_text = |rt: &Runtime<State>, pane: &str| {
             rt.elements()
                 .into_iter()
-                .find(|element| element.key.as_deref() == Some(key))
+                .find(|element| {
+                    element.key.as_deref() == Some("input")
+                        && element.role == "textbox"
+                        && element.path.split('/').any(|segment| segment == pane)
+                })
                 .and_then(|element| element.text)
         };
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.settle_all();
-        // The unfocused new-tab pane shows its fullscreen panel with its draft and collapse toggle.
+        // The unfocused new-tab pane shows its fullscreen TextArea and collapse toggle.
         assert!(rt.find("pane-1-composer-collapse").is_some());
         assert!(rt.find("pane-1-composer-toolbar").is_none());
         assert!(rt.find("pane-1-draft").is_none());
         assert_eq!(
-            text_of(&rt, "pane-1-composer-draft").as_deref(),
+            input_text(&rt, "pane-1").as_deref(),
             Some("new agent draft")
         );
-        let inputs: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
-            .collect();
-        assert_eq!(inputs.len(), 1);
-        assert!(inputs[0].path.split('/').any(|segment| segment == "pane-0"));
+        assert!(rt.find("pane-0-composer").is_some());
 
         // Pressing the draft's fullscreen body focuses the pane and restores the live editor.
         rt.click("pane-1-composer-text");
@@ -2987,7 +2969,7 @@ mod tests {
         assert_eq!(rt.state.selected_composer_key(), Some(draft_owner));
         assert!(rt.state.compose.fullscreen);
         assert_eq!(rt.state.composer.text, "new agent draft");
-        assert!(rt.find("composer-collapse").is_some());
+        assert!(rt.find("pane-1-composer-collapse").is_some());
     }
 
     #[test]

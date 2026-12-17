@@ -210,6 +210,7 @@ static EN: &[(&str, &str)] = &[
     ("{0} の機能を使うには {1} を実行してください。", "Run {1} to use {0} features."),
     ("{0} の許可リクエストが保留中です", "Pending permission request for {0}"),
     ("{0} の詳細", "Details for {0}"),
+    ("{0} はこのワークスペースの外にあります", "{0} is outside this workspace"),
     ("{0} をアンインストールしますか？", "Uninstall {0}?"),
     ("{0} を再読み込み", "Reload {0}"),
     ("{0} を再読み込みしました", "Reloaded {0}"),

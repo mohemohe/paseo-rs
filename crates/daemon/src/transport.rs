@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,8 +35,8 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::integrations::{DaemonIntegrations, PushSender};
 use crate::router::{
-    DeliveryCapabilities, OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext,
-    outbound_channel,
+    DeliveryCapabilities, MAX_OUTBOUND_QUEUE_BYTES, OutboundConnectionReceiver, OutboundFrame,
+    OutboundSender, SessionContext, outbound_connection_channel,
 };
 use crate::services::file_download;
 use crate::services::password::{AuthMethod, PasswordStore};
@@ -227,6 +227,7 @@ pub(crate) struct DaemonSignals {
     shutdown: watch::Receiver<bool>,
     restart: watch::Sender<Option<RestartRequest>>,
     shutdown_request: watch::Sender<bool>,
+    outbound_queue_limit: Arc<AtomicUsize>,
 }
 
 pub struct DaemonHandle {
@@ -255,6 +256,14 @@ impl DaemonHandle {
     #[doc(hidden)]
     pub fn set_client_session_retention_for_tests(&self, retention: Duration) {
         self.runtime.services.clients.set_retention(retention);
+    }
+
+    /// Per-daemon outbound queue byte limit override for integration tests.
+    #[doc(hidden)]
+    pub fn set_outbound_queue_limit_for_tests(&self, bytes: usize) {
+        self.signals
+            .outbound_queue_limit
+            .store(bytes, Ordering::SeqCst);
     }
 
     /// Per-daemon timing override for integration tests, before sending any peers.
@@ -792,6 +801,7 @@ async fn start_daemon_internal(
         shutdown: shutdown_rx,
         restart,
         shutdown_request,
+        outbound_queue_limit: Arc::new(AtomicUsize::new(MAX_OUTBOUND_QUEUE_BYTES)),
     };
     tasks.accept_tasks.spawn(accept_loop(
         listener,
@@ -1547,8 +1557,10 @@ pub(crate) async fn run_session(
     let host_signals = signals.clone();
     let mut shutdown_rx = signals.shutdown;
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
-    let (outbound, outbound_receiver) =
-        outbound_channel(OUTBOUND_QUEUE_CAPACITY, disconnect_rx.clone());
+    let (outbound, outbound_receiver) = outbound_connection_channel(
+        signals.outbound_queue_limit.load(Ordering::SeqCst),
+        disconnect_rx.clone(),
+    );
     let writer_task = tokio::spawn(outbound_writer(
         writer,
         outbound_receiver,
@@ -1735,97 +1747,133 @@ async fn write_message(
 
 async fn outbound_writer(
     mut writer: impl Sink<Message> + Unpin,
-    mut frames: mpsc::Receiver<OutboundFrame>,
+    mut frames: OutboundConnectionReceiver,
     restart: watch::Sender<Option<RestartRequest>>,
     shutdown_request: watch::Sender<bool>,
     disconnect_tx: watch::Sender<bool>,
 ) {
     let mut encoder = FrameEncoder::new(FrameTransportConfig::plain());
-    while let Some(frame) = frames.recv().await {
-        match frame {
-            // One queue item makes the plain hello response and encoder switch atomic.
-            OutboundFrame::ServerInfo(text, config) => {
-                if writer.send(Message::text(text)).await.is_err() {
-                    break;
-                }
-                encoder = FrameEncoder::new(config);
-            }
-            OutboundFrame::Host { message, written } => {
-                let sent = match message {
-                    Message::Text(text) => {
-                        write_message(
-                            &mut writer,
-                            &encoder,
-                            LogicalMessage::Text(text.to_string()),
-                        )
-                        .await
-                    }
-                    Message::Binary(bytes) => {
-                        write_message(
-                            &mut writer,
-                            &encoder,
-                            LogicalMessage::Binary(bytes.to_vec()),
-                        )
-                        .await
-                    }
-                    control => writer.send(control).await.is_ok(),
-                };
-                if !sent {
-                    break;
-                }
-                let _ = written.send(());
-            }
-            OutboundFrame::Binary(bytes) => {
-                if !write_message(&mut writer, &encoder, LogicalMessage::Binary(bytes)).await {
-                    break;
-                }
-            }
-            OutboundFrame::Text(text) => {
-                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
-                    break;
-                }
-            }
-            OutboundFrame::ShutdownAck(ack) => {
-                let message = WSOutboundMessage::Session {
-                    message: SessionOutboundMessage::OtherStatus {
-                        payload: Box::new(ack.into()),
-                    },
-                };
-                let text =
-                    encode_ws_outbound(&message).expect("shutdown acknowledgement serializes");
-                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
-                    break;
-                }
-                shutdown_request.send_replace(true);
-            }
-            OutboundFrame::RestartAck(ack) => {
-                let request = RestartRequest {
-                    reason: ack.reason.clone(),
-                };
-                let message = WSOutboundMessage::Session {
-                    message: SessionOutboundMessage::OtherStatus {
-                        payload: Box::new(ack.into()),
-                    },
-                };
-                let text =
-                    encode_ws_outbound(&message).expect("restart acknowledgement serializes");
-                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
-                    break;
-                }
-                // An owner can tear down every connection immediately upon notification.
-                restart.send_replace(Some(request));
-            }
-            OutboundFrame::Close { code, reason } => {
-                let frame = CloseFrame {
-                    code: CloseCode::from(code),
-                    reason: reason.into(),
-                };
-                let _ = writer.send(Message::Close(Some(frame))).await;
-                break;
-            }
+    let mut abort = frames.abort_watch();
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = abort.wait_for(|aborted| *aborted) => break,
+            frame = frames.recv() => match frame {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
+        let bytes = frame.byte_len();
+        let mut written = None;
+        let keep_going = tokio::select! {
+            biased;
+            _ = abort.wait_for(|aborted| *aborted) => false,
+            keep_going = write_outbound_frame(
+                &mut writer,
+                &mut encoder,
+                frame,
+                &restart,
+                &shutdown_request,
+                &mut written,
+            ) => keep_going,
+        };
+        frames.release(bytes);
+        if let Some(written) = written {
+            let _ = written.send(());
+        }
+        if !keep_going {
+            break;
         }
     }
     let _ = disconnect_tx.send_replace(true);
+}
+
+async fn write_outbound_frame(
+    writer: &mut (impl Sink<Message> + Unpin),
+    encoder: &mut FrameEncoder,
+    frame: OutboundFrame,
+    restart: &watch::Sender<Option<RestartRequest>>,
+    shutdown_request: &watch::Sender<bool>,
+    completion: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> bool {
+    match frame {
+        // One queue item makes the plain hello response and encoder switch atomic.
+        OutboundFrame::ServerInfo(text, config) => {
+            if writer.send(Message::text(text)).await.is_err() {
+                return false;
+            }
+            *encoder = FrameEncoder::new(config);
+        }
+        OutboundFrame::Host { message, written } => {
+            let sent = match message {
+                Message::Text(text) => {
+                    write_message(writer, encoder, LogicalMessage::Text(text.to_string())).await
+                }
+                Message::Binary(bytes) => {
+                    write_message(writer, encoder, LogicalMessage::Binary(bytes.to_vec())).await
+                }
+                control => writer.send(control).await.is_ok(),
+            };
+            if !sent {
+                return false;
+            }
+            let _ = written.send(());
+        }
+        OutboundFrame::Binary(bytes) => {
+            if !write_message(writer, encoder, LogicalMessage::Binary(bytes)).await {
+                return false;
+            }
+        }
+        OutboundFrame::BinaryWritten { bytes, written } => {
+            if !write_message(writer, encoder, LogicalMessage::Binary(bytes)).await {
+                return false;
+            }
+            // Signalled by the writer loop after the frame's bytes are released.
+            *completion = Some(written);
+        }
+        OutboundFrame::Text(text) => {
+            if !write_message(writer, encoder, LogicalMessage::Text(text)).await {
+                return false;
+            }
+        }
+        OutboundFrame::ShutdownAck(ack) => {
+            let message = WSOutboundMessage::Session {
+                message: SessionOutboundMessage::OtherStatus {
+                    payload: Box::new(ack.into()),
+                },
+            };
+            let text = encode_ws_outbound(&message).expect("shutdown acknowledgement serializes");
+            if !write_message(writer, encoder, LogicalMessage::Text(text)).await {
+                return false;
+            }
+            shutdown_request.send_replace(true);
+        }
+        OutboundFrame::RestartAck(ack) => {
+            let request = RestartRequest {
+                reason: ack.reason.clone(),
+            };
+            let message = WSOutboundMessage::Session {
+                message: SessionOutboundMessage::OtherStatus {
+                    payload: Box::new(ack.into()),
+                },
+            };
+            let text = encode_ws_outbound(&message).expect("restart acknowledgement serializes");
+            if !write_message(writer, encoder, LogicalMessage::Text(text)).await {
+                return false;
+            }
+            // An owner can tear down every connection immediately upon notification.
+            restart.send_replace(Some(request));
+        }
+        OutboundFrame::Close { code, reason } => {
+            let frame = CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            };
+            let _ = writer.send(Message::Close(Some(frame))).await;
+            return false;
+        }
+    }
+    true
 }
 
 async fn finish_connection(
@@ -2322,7 +2370,7 @@ async fn send_close(outbound: &OutboundSender, code: u16, reason: &'static str) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::router::iso8601_utc_from_unix_ms;
+    use crate::router::{iso8601_utc_from_unix_ms, outbound_channel};
     use std::fs;
 
     mod pr_write_capabilities {
@@ -2700,5 +2748,221 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[tokio::test]
+    async fn outbound_writer_keeps_frame_bytes_charged_until_write_completes() {
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, receiver) = crate::router::outbound_connection_channel(10, disconnect_rx);
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let write_gate = Arc::new(tokio::sync::Notify::new());
+        let sink = Box::pin({
+            let write_started = Arc::clone(&write_started);
+            let write_gate = Arc::clone(&write_gate);
+            futures_util::sink::unfold((), move |(), message: Message| {
+                let write_started = Arc::clone(&write_started);
+                let write_gate = Arc::clone(&write_gate);
+                Box::pin(async move {
+                    let _ = message;
+                    write_started.notify_one();
+                    write_gate.notified().await;
+                    Ok::<_, io::Error>(())
+                })
+            })
+        });
+        let (restart, _) = watch::channel(None);
+        let (shutdown_request, _) = watch::channel(false);
+        let task = tokio::spawn(outbound_writer(
+            sink,
+            receiver,
+            restart,
+            shutdown_request,
+            disconnect_tx,
+        ));
+
+        assert!(outbound.send_text("0123456789".into()).await);
+        write_started.notified().await;
+        assert_eq!(outbound.queued_bytes(), 10);
+        // The in-flight frame still owns the whole budget, so one more frame
+        // overflows and fails the connection instead of waiting for the socket.
+        assert!(!outbound.send_text("x".into()).await);
+        assert!(!outbound.send_text("x".into()).await);
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("failed connection writer exits")
+            .expect("writer task completed");
+    }
+
+    #[tokio::test]
+    async fn outbound_writer_releases_frame_bytes_after_write_completes() {
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, receiver) = crate::router::outbound_connection_channel(10, disconnect_rx);
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let write_gate = Arc::new(tokio::sync::Notify::new());
+        let (written_tx, mut written_rx) = mpsc::unbounded_channel::<Message>();
+        let sink = Box::pin({
+            let write_started = Arc::clone(&write_started);
+            let write_gate = Arc::clone(&write_gate);
+            let written_tx = written_tx.clone();
+            futures_util::sink::unfold((), move |(), message: Message| {
+                let write_started = Arc::clone(&write_started);
+                let write_gate = Arc::clone(&write_gate);
+                let written_tx = written_tx.clone();
+                Box::pin(async move {
+                    write_started.notify_one();
+                    write_gate.notified().await;
+                    let _ = written_tx.send(message);
+                    Ok::<_, io::Error>(())
+                })
+            })
+        });
+        let (restart, _) = watch::channel(None);
+        let (shutdown_request, _) = watch::channel(false);
+        let task = tokio::spawn(outbound_writer(
+            sink,
+            receiver,
+            restart,
+            shutdown_request,
+            disconnect_tx,
+        ));
+
+        assert!(outbound.send_text("0123456789".into()).await);
+        write_started.notified().await;
+        assert_eq!(outbound.queued_bytes(), 10);
+        write_gate.notify_one();
+        let first = time::timeout(Duration::from_secs(1), written_rx.recv())
+            .await
+            .expect("first write completes")
+            .expect("written message");
+        assert!(matches!(first, Message::Text(_)));
+        for _ in 0..200 {
+            if outbound.queued_bytes() == 0 {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(outbound.queued_bytes(), 0);
+
+        // The budget is available again once the writer finished the frame.
+        assert!(outbound.send_text("abcdefghij".into()).await);
+        write_started.notified().await;
+        write_gate.notify_one();
+        let second = time::timeout(Duration::from_secs(1), written_rx.recv())
+            .await
+            .expect("second write completes")
+            .expect("written message");
+        assert!(matches!(second, Message::Text(_)));
+
+        drop(outbound);
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("writer exits after the channel closes")
+            .expect("writer task completed");
+    }
+
+    #[tokio::test]
+    async fn send_binary_and_wait_resolves_after_the_frame_is_written_and_released() {
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, receiver) = crate::router::outbound_connection_channel(1024, disconnect_rx);
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let write_gate = Arc::new(tokio::sync::Notify::new());
+        let sink = Box::pin({
+            let write_started = Arc::clone(&write_started);
+            let write_gate = Arc::clone(&write_gate);
+            futures_util::sink::unfold((), move |(), message: Message| {
+                let write_started = Arc::clone(&write_started);
+                let write_gate = Arc::clone(&write_gate);
+                Box::pin(async move {
+                    let _ = message;
+                    write_started.notify_one();
+                    write_gate.notified().await;
+                    Ok::<_, io::Error>(())
+                })
+            })
+        });
+        let (restart, _) = watch::channel(None);
+        let (shutdown_request, _) = watch::channel(false);
+        let task = tokio::spawn(outbound_writer(
+            sink,
+            receiver,
+            restart,
+            shutdown_request,
+            disconnect_tx,
+        ));
+
+        let sender = tokio::spawn({
+            let outbound = outbound.clone();
+            async move { outbound.send_binary_and_wait(vec![1, 2, 3, 4]).await }
+        });
+        write_started.notified().await;
+        assert!(!sender.is_finished(), "must wait for the socket write");
+        assert_eq!(outbound.queued_bytes(), 4);
+        write_gate.notify_one();
+        let sent = time::timeout(Duration::from_secs(1), sender)
+            .await
+            .expect("send completes after the write")
+            .expect("sender task completed");
+        assert!(sent);
+        assert_eq!(
+            outbound.queued_bytes(),
+            0,
+            "bytes are released before waking"
+        );
+
+        drop(outbound);
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("writer exits after the channel closes")
+            .expect("writer task completed");
+    }
+
+    #[tokio::test]
+    async fn send_binary_and_wait_returns_false_when_the_connection_fails_mid_write() {
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, receiver) = crate::router::outbound_connection_channel(10, disconnect_rx);
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let write_gate = Arc::new(tokio::sync::Notify::new());
+        let sink = Box::pin({
+            let write_started = Arc::clone(&write_started);
+            let write_gate = Arc::clone(&write_gate);
+            futures_util::sink::unfold((), move |(), message: Message| {
+                let write_started = Arc::clone(&write_started);
+                let write_gate = Arc::clone(&write_gate);
+                Box::pin(async move {
+                    let _ = message;
+                    write_started.notify_one();
+                    write_gate.notified().await;
+                    Ok::<_, io::Error>(())
+                })
+            })
+        });
+        let (restart, _) = watch::channel(None);
+        let (shutdown_request, _) = watch::channel(false);
+        let task = tokio::spawn(outbound_writer(
+            sink,
+            receiver,
+            restart,
+            shutdown_request,
+            disconnect_tx,
+        ));
+
+        let sender = tokio::spawn({
+            let outbound = outbound.clone();
+            async move { outbound.send_binary_and_wait(vec![0; 10]).await }
+        });
+        write_started.notified().await;
+        assert!(!sender.is_finished(), "must wait for the socket write");
+        // Over the limit while the in-flight frame still owns the budget:
+        // the connection fails and the waiting sender unblocks with false.
+        assert!(!outbound.send_text("x".into()).await);
+        let sent = time::timeout(Duration::from_secs(1), sender)
+            .await
+            .expect("connection failure unblocks the waiter")
+            .expect("sender task completed");
+        assert!(!sent);
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("failed writer exits")
+            .expect("writer task completed");
     }
 }

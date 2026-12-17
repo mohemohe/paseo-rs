@@ -304,8 +304,14 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
-    let input_key = state.composer_input_key();
-    if !tx.focus_within(&input_key) || !state.is_connected() {
+    let input_key = state
+        .selected_composer_key()
+        .map(|owner| state.composer_input_key(&owner));
+    if !input_key
+        .as_deref()
+        .is_some_and(|input_key| tx.focus_within(input_key))
+        || !state.is_connected()
+    {
         let changed = state.compose.completion.active.is_some();
         state.compose.completion.close();
         return changed;
@@ -421,8 +427,10 @@ pub(crate) fn accept(state: &mut State, index: usize, tx: &mut Tx) {
     state.composer.set_selection(caret, caret);
     state.compose.completion.close();
     state.composer_changed(tx);
-    let input_key = state.composer_input_key();
-    tx.focus(&input_key, false);
+    if let Some(owner) = state.selected_composer_key() {
+        let input_key = state.composer_input_key(&owner);
+        tx.focus(&input_key, false);
+    }
 }
 
 pub(crate) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {

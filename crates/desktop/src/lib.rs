@@ -97,8 +97,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             if shortcuts::preview(state, event, tx) {
                 return true;
             }
-            let input_key = state.composer_input_key();
-            if event.key != Key::Escape || !tx.focus_within(&input_key) {
+            let input_key = state
+                .selected_composer_key()
+                .map(|owner| state.composer_input_key(&owner));
+            if event.key != Key::Escape
+                || !input_key
+                    .as_deref()
+                    .is_some_and(|input_key| tx.focus_within(input_key))
+            {
                 return false;
             }
             state.open_menu.take().is_some()
@@ -295,7 +301,10 @@ fn run_fallback(id: &str, state: &mut State, tx: &mut Tx) -> bool {
         }
         UNDO => return sidebar_archive::undo(state),
         COMPOSER => {
-            let key = state.composer_input_key();
+            let Some(owner) = state.selected_composer_key() else {
+                return false;
+            };
+            let key = state.composer_input_key(&owner);
             tx.focus(&key, false);
         }
         INTERRUPT => state::interrupt_selected_agent(state),

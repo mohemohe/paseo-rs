@@ -6,8 +6,11 @@
 use crate::offline_daemon;
 #[cfg(debug_assertions)]
 use crate::test_paths;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
@@ -36,12 +39,16 @@ fn test_tokio() -> tokio::runtime::Runtime {
 }
 
 async fn start_host(home: &Path) -> DaemonHandle {
+    start_host_on(home, "0").await
+}
+
+async fn start_host_on(home: &Path, listen: &str) -> DaemonHandle {
     tokio::time::timeout(
         WAIT,
         paseo_daemon::start_daemon_with_integrations(
             DaemonConfig {
                 paseo_home: home.to_owned(),
-                listen: "0".to_owned(),
+                listen: listen.to_owned(),
             },
             offline_daemon::integrations_for(home),
         ),
@@ -161,6 +168,86 @@ fn wait_for_event(
             Err(error) => panic!("timed out waiting for {what}: {error}"),
         }
     }
+}
+
+fn wait_for_peer_online(handle: &bridge::BridgeHandle, label: &str) -> String {
+    let is_online = |event: &BridgeEvent| {
+        matches!(
+            event,
+            BridgeEvent::ConnectedHosts { result: Ok(directory), .. }
+                if directory.hosts.iter().any(|host| {
+                    host.enabled
+                        && host.status == paseo_protocol::HostStatus::Online
+                        && host.label.as_option().map(String::as_str) == Some(label)
+                })
+        )
+    };
+    match wait_for_event(handle, "peer online", is_online) {
+        BridgeEvent::ConnectedHosts {
+            result: Ok(directory),
+            ..
+        } => directory
+            .hosts
+            .iter()
+            .find(|host| {
+                host.enabled
+                    && host.status == paseo_protocol::HostStatus::Online
+                    && host.label.as_option().map(String::as_str) == Some(label)
+            })
+            .and_then(|host| host.server_id.as_option().cloned())
+            .expect("the peer server id"),
+        _ => unreachable!(),
+    }
+}
+
+fn wait_for_manager_profile(
+    handle: &bridge::BridgeHandle,
+    manager_id: &str,
+    profile_id: &str,
+) -> BridgeEvent {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match handle.events.recv_timeout(remaining) {
+            Ok(event @ BridgeEvent::ManagerConfigChanged { .. }) => {
+                let BridgeEvent::ManagerConfigChanged { server_id, config } = &event else {
+                    unreachable!()
+                };
+                if server_id == manager_id
+                    && config["agentProfiles"].as_array().is_some_and(|profiles| {
+                        profiles.iter().any(|profile| profile["id"] == profile_id)
+                    })
+                {
+                    return event;
+                }
+            }
+            Ok(BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })) => {
+                panic!("{reason}")
+            }
+            Ok(_) => {}
+            Err(error) => panic!("timed out waiting for manager profile {profile_id}: {error}"),
+        }
+    }
+}
+
+fn set_manager_profile(
+    tokio: &tokio::runtime::Runtime,
+    admin: &mut DaemonClient,
+    profile_id: &str,
+    auto_archive: bool,
+) {
+    let patch = serde_json::json!({
+        "autoArchiveAfterMerge": auto_archive,
+        "agentProfiles": [{"id": profile_id, "name": profile_id, "provider": "claude"}],
+    });
+    let patch: paseo_protocol::MutableDaemonConfigPatch =
+        serde_json::from_value(patch).expect("daemon config patch");
+    tokio
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), admin.set_daemon_config(patch)).await
+        })
+        .expect("daemon config change timed out")
+        .expect("daemon config change should apply");
 }
 
 #[test]
@@ -287,6 +374,114 @@ fn other_host_directory_updates_live_when_workspaces_change() {
             BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
                 if server_id == &manager_id
                     && directory.workspaces.iter().any(|workspace| workspace.id == manager_workspace)
+        )
+    });
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .expect("remote shutdown timed out")
+            .expect("remote daemon should shut down");
+        tokio::time::timeout(WAIT, manager.shutdown())
+            .await
+            .expect("manager shutdown timed out")
+            .expect("manager daemon should shut down");
+    });
+}
+
+#[test]
+fn other_host_directory_resubscribes_after_connection_loss() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let manager = tokio.block_on(start_host(manager_home.path()));
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+
+    let handle = spawn_test_bridge(manager_home.path());
+    let manager_id = match wait_for_event(&handle, "manager handshake", |event| {
+        matches!(event, BridgeEvent::ServerInfo(_, ServerInfoRole::Manager))
+    }) {
+        BridgeEvent::ServerInfo(info, ServerInfoRole::Manager) => info.server_id,
+        _ => unreachable!(),
+    };
+    handle
+        .commands
+        .send(BridgeCommand::AddConnectedHost {
+            server_id: manager_id,
+            connection: remote_address.clone(),
+            label: Some("Second daemon".into()),
+        })
+        .expect("add the peer host");
+    let remote_id = wait_for_peer_online(&handle, "Second daemon");
+
+    handle
+        .commands
+        .send(BridgeCommand::FetchHostWorkspaceDirectory {
+            server_id: remote_id.clone(),
+        })
+        .expect("read the peer directory");
+    wait_for_event(&handle, "peer directory", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &remote_id && directory.loaded
+        )
+    });
+    let before = tokio.block_on(create_workspace_at(
+        &remote_address,
+        remote_home.path(),
+        "before-restart",
+    ));
+    wait_for_event(&handle, "live peer directory update", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &remote_id
+                    && directory.workspaces.iter().any(|workspace| workspace.id == before)
+        )
+    });
+
+    // Restart the peer on the same address so only the peer's subscription socket drops while
+    // the displayed manager session stays up.
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .expect("remote shutdown timed out")
+            .expect("remote daemon should shut down");
+    });
+    let remote = tokio.block_on(start_host_on(remote_home.path(), &remote_address));
+    assert_eq!(
+        remote.local_addr().to_string(),
+        remote_address,
+        "the peer restarted on the same address"
+    );
+    assert_eq!(
+        wait_for_peer_online(&handle, "Second daemon"),
+        remote_id,
+        "the manager sees the same peer come back online"
+    );
+
+    let after = tokio.block_on(create_workspace_at(
+        &remote_address,
+        remote_home.path(),
+        "after-restart",
+    ));
+    wait_for_event(&handle, "peer directory update after reconnect", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &remote_id
+                    && directory.workspaces.iter().any(|workspace| workspace.id == after)
         )
     });
 
@@ -1150,53 +1345,19 @@ fn routed_session_receives_manager_config_changes() {
         manager_home.path(),
         "routed-manager-config-test",
     );
-    let deadline = Instant::now() + WAIT;
-    let mut toggle = false;
-    let mut delivered = false;
-    while Instant::now() < deadline && !delivered {
-        toggle = !toggle;
-        let patch = serde_json::json!({
-            "autoArchiveAfterMerge": toggle,
-            "agentProfiles": [{"id": "manager-profile", "name": "Manager", "provider": "claude"}],
-        });
-        let patch: paseo_protocol::MutableDaemonConfigPatch =
-            serde_json::from_value(patch).expect("daemon config patch");
-        tokio
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(2), admin.set_daemon_config(patch)).await
-            })
-            .expect("daemon config change timed out")
-            .expect("daemon config change should apply");
-        let wait_until = Instant::now() + Duration::from_millis(300);
-        loop {
-            let remaining = wait_until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match handle.events.recv_timeout(remaining) {
-                Ok(BridgeEvent::ManagerConfigChanged { server_id, config })
-                    if server_id == manager_id =>
-                {
-                    if config["agentProfiles"].as_array().is_some_and(|profiles| {
-                        profiles
-                            .iter()
-                            .any(|profile| profile["id"] == "manager-profile")
-                    }) {
-                        delivered = true;
-                        break;
-                    }
-                }
-                Ok(BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })) => {
-                    panic!("{reason}")
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-    }
-    assert!(
-        delivered,
-        "the manager's daemon config change was not observed while routed"
+    // Confirm the initial manager config fetch has settled before rewriting it, so a delayed
+    // fetch cannot carry the new value into the assertion below.
+    set_manager_profile(&tokio, &mut admin, "manager-config-before", false);
+    wait_for_manager_profile(&handle, &manager_id, "manager-config-before");
+
+    set_manager_profile(&tokio, &mut admin, "manager-profile", true);
+    let event = wait_for_manager_profile(&handle, &manager_id, "manager-profile");
+    let BridgeEvent::ManagerConfigChanged { server_id, .. } = &event else {
+        unreachable!()
+    };
+    assert_eq!(
+        server_id, &manager_id,
+        "the config change was attributed to the manager"
     );
     tokio.block_on(admin.close());
 
@@ -1351,6 +1512,329 @@ fn routed_session_receives_manager_plugin_notifications() {
         delivered,
         "the manager's plugin notification was not observed while routed"
     );
+    tokio.block_on(admin.close());
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        shutdown_test_host(remote).await;
+        shutdown_test_host(manager).await;
+    });
+}
+
+/// A live relay connection that is known to belong to the manager's own events connection.
+struct RelayConnection {
+    client: TcpStream,
+    upstream: TcpStream,
+}
+
+/// Tracks the relay connections that carried the manager's `hosts.list.request`.
+#[derive(Default)]
+struct ManagerConnections {
+    connections: Mutex<Vec<RelayConnection>>,
+    changed: Condvar,
+}
+
+impl ManagerConnections {
+    fn register(&self, connection: RelayConnection) {
+        self.connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(connection);
+        self.changed.notify_all();
+    }
+
+    fn count(&self) -> usize {
+        self.connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    fn kill_all(&self) {
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for connection in connections.iter() {
+            let _ = connection.client.shutdown(Shutdown::Both);
+            let _ = connection.upstream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn wait_for_count(&self, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while connections.len() < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {count} manager relay connection(s), saw {}",
+                connections.len()
+            );
+            let (guard, _) = self
+                .changed
+                .wait_timeout(connections, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            connections = guard;
+        }
+    }
+}
+
+/// The length of the complete client frame at the start of `bytes`, once all of it has arrived.
+fn client_frame_length(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let second = bytes[1];
+    let (mut header, length) = match second & 0x7f {
+        126 if bytes.len() >= 4 => (4, u16::from_be_bytes([bytes[2], bytes[3]]) as usize),
+        127 if bytes.len() >= 10 => {
+            let mut length = [0_u8; 8];
+            length.copy_from_slice(&bytes[2..10]);
+            (10, usize::try_from(u64::from_be_bytes(length)).ok()?)
+        }
+        length @ 0..=125 => (2, length as usize),
+        _ => return None,
+    };
+    if second & 0x80 != 0 {
+        header += 4;
+    }
+    let total = header + length;
+    (bytes.len() >= total).then_some(total)
+}
+
+/// Watches client-to-server WebSocket frames for the `hosts.list.request` that only the
+/// manager's own events connection sends (routed connections open a route instead).
+struct ManagerSniffer {
+    headers_done: bool,
+    buffer: Vec<u8>,
+}
+
+impl ManagerSniffer {
+    fn new() -> Self {
+        Self {
+            headers_done: false,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn sees_manager_request(&mut self, data: &[u8]) -> bool {
+        self.buffer.extend_from_slice(data);
+        if !self.headers_done {
+            let Some(position) = self
+                .buffer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            else {
+                return false;
+            };
+            self.buffer.drain(..position + 4);
+            self.headers_done = true;
+        }
+        loop {
+            let Some(total) = client_frame_length(&self.buffer) else {
+                return false;
+            };
+            let frame: Vec<u8> = self.buffer.drain(..total).collect();
+            if frame[0] & 0x0f != 0x1 {
+                continue;
+            }
+            let second = frame[1];
+            let (mut offset, payload_len) = match second & 0x7f {
+                126 => (4, u16::from_be_bytes([frame[2], frame[3]]) as usize),
+                127 => {
+                    let mut length = [0_u8; 8];
+                    length.copy_from_slice(&frame[2..10]);
+                    (
+                        10,
+                        usize::try_from(u64::from_be_bytes(length)).unwrap_or(usize::MAX),
+                    )
+                }
+                length => (2, length as usize),
+            };
+            let mask = (second & 0x80 != 0).then(|| {
+                let key = [
+                    frame[offset],
+                    frame[offset + 1],
+                    frame[offset + 2],
+                    frame[offset + 3],
+                ];
+                offset += 4;
+                key
+            });
+            let payload: Vec<u8> = frame[offset..offset + payload_len]
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| mask.map_or(*byte, |key| *byte ^ key[index % 4]))
+                .collect();
+            if String::from_utf8_lossy(&payload).contains("hosts.list.request") {
+                return true;
+            }
+        }
+    }
+}
+
+fn relay_client_direction(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    connection: RelayConnection,
+    registry: Arc<ManagerConnections>,
+) {
+    let mut sniffer = ManagerSniffer::new();
+    let mut connection = Some(connection);
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match client.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if upstream.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+                if connection.is_some()
+                    && sniffer.sees_manager_request(&buffer[..read])
+                    && let Some(connection) = connection.take()
+                {
+                    registry.register(connection);
+                }
+            }
+        }
+    }
+    let _ = upstream.shutdown(Shutdown::Both);
+}
+
+/// A loopback relay in front of the manager daemon that can pause new connections and cut the
+/// manager's own events connection without touching the routed session's connections.
+fn start_manager_relay(daemon: String) -> (String, Arc<ManagerConnections>, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind manager relay");
+    let address = listener
+        .local_addr()
+        .expect("manager relay address")
+        .to_string();
+    let connections = Arc::new(ManagerConnections::default());
+    let paused = Arc::new(AtomicBool::new(false));
+    let registry = connections.clone();
+    let pause_flag = paused.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            if pause_flag.load(Ordering::SeqCst) {
+                continue;
+            }
+            let Ok(upstream) = TcpStream::connect(&daemon) else {
+                continue;
+            };
+            let (
+                Ok(client_reader),
+                Ok(client_writer),
+                Ok(client_kill),
+                Ok(upstream_reader),
+                Ok(upstream_writer),
+                Ok(upstream_kill),
+            ) = (
+                client.try_clone(),
+                client.try_clone(),
+                client.try_clone(),
+                upstream.try_clone(),
+                upstream.try_clone(),
+                upstream.try_clone(),
+            )
+            else {
+                continue;
+            };
+            let registry = registry.clone();
+            std::thread::spawn(move || {
+                relay_client_direction(
+                    client_reader,
+                    upstream_writer,
+                    RelayConnection {
+                        client: client_kill,
+                        upstream: upstream_kill,
+                    },
+                    registry,
+                );
+            });
+            std::thread::spawn(move || {
+                let mut reader = upstream_reader;
+                let mut writer = client_writer;
+                let _ = std::io::copy(&mut reader, &mut writer);
+                let _ = writer.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (address, connections, paused)
+}
+
+#[test]
+fn routed_manager_events_reconnect_after_connection_loss() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let manager = tokio.block_on(start_host(manager_home.path()));
+    let manager_address = manager.local_addr().to_string();
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+
+    let (relay, manager_connections, paused) = start_manager_relay(manager_address.clone());
+    let bridge_home = tempfile::tempdir().expect("bridge home");
+    paseo_core::acquire_pid_lock(
+        bridge_home.path(),
+        Some(relay.as_str()),
+        Some(u64::from(std::process::id())),
+    )
+    .expect("publish the relay as the bridge home's daemon");
+    let handle = bridge::spawn(
+        BridgeOptions {
+            daemon_launcher: offline_daemon::launcher(),
+            home: bridge_home.path().to_path_buf(),
+            auto_start_daemon: false,
+            connect_timeout: Duration::from_secs(2),
+            reconnect_initial: Duration::from_millis(50),
+            reconnect_max: Duration::from_millis(200),
+            daemon_shutdown_timeout: Duration::from_secs(1),
+            usage_reports: false,
+        },
+        Arc::new(|| {}),
+    )
+    .expect("bridge thread should start");
+    let (manager_id, _) = select_routed_peer(&handle, &remote_address);
+
+    // The non-routed session's events connection also sent a hosts list; the routed session's
+    // manager events connection is the second one.
+    manager_connections.wait_for_count(2);
+    assert!(
+        manager_connections.count() >= 2,
+        "the routed manager events connection went through the relay"
+    );
+
+    // Cut only the manager events connection and keep new connections out while the manager
+    // config changes, so the change can only arrive through the refetch on reconnect.
+    paused.store(true, Ordering::SeqCst);
+    manager_connections.kill_all();
+    let mut admin = connect_test_cli(
+        &tokio,
+        &manager_address,
+        manager_home.path(),
+        "routed-manager-reconnect-test",
+    );
+    set_manager_profile(&tokio, &mut admin, "manager-reconnected", false);
+    paused.store(false, Ordering::SeqCst);
+    manager_connections.wait_for_count(3);
+    wait_for_manager_profile(&handle, &manager_id, "manager-reconnected");
+
+    // The resubscribed status stream keeps delivering later manager config changes.
+    set_manager_profile(&tokio, &mut admin, "manager-live", true);
+    wait_for_manager_profile(&handle, &manager_id, "manager-live");
     tokio.block_on(admin.close());
 
     handle

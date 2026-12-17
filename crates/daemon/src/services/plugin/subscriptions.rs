@@ -194,7 +194,7 @@ async fn deliver_subscription(
                 // v0.20.3 gates invoke results on plugin_binary_payloads.
                 // Subscription events only require a binary transport.
                 match encode_plugin_event_frame(&ids.response_id, &bytes) {
-                    Ok(frame) => outbound.send_binary(frame).await,
+                    Ok(frame) => outbound.send_binary_and_wait(frame).await,
                     Err(error) => break Some(error.to_owned()),
                 }
             }

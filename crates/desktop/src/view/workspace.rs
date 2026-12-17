@@ -186,6 +186,16 @@ impl WorkspaceView<'_> {
                         }
                         s.focus_pane(id);
                     });
+                    // Tab into this pane's composer from outside focuses the pane too. Focus
+                    // rescued within the pane (a decided button handing focus on) stays put.
+                    if let Some(owner) = pane_composer_owner(&self.workspace.id, pane) {
+                        let input_key = self.state.composer_input_key(&owner);
+                        leaf = leaf.on_focus_within_change(move |state: &mut State, within, tx| {
+                            if within && tx.focus_within(&input_key) {
+                                state.focus_composer_owner(&owner);
+                            }
+                        });
+                    }
                 }
                 leaf.push_child(self.tab_rail(Some(pane), focused, layer));
                 if focused && let Some(error) = &self.state.visible_error {
@@ -337,13 +347,33 @@ impl WorkspaceView<'_> {
             ),
             WorkspaceTab::NewWorkspace { id: tab_id } => {
                 let owner = ComposerDraftKey::draft_tab(&workspace.id, *tab_id);
-                super::composer::inactive_fullscreen_editor(state, &owner, id, t, chrome)
-                    .unwrap_or_else(|| empty_state(id, "draft", tr(lang, NEW_WORKSPACE), t))
+                draft_pane_for(
+                    state,
+                    id,
+                    Some(&owner),
+                    false,
+                    "new-workspace-form",
+                    tr(lang, NEW_WORKSPACE),
+                    true,
+                    t,
+                    chrome,
+                    layer,
+                )
             }
             WorkspaceTab::NewAgent { id: tab_id } => {
                 let owner = ComposerDraftKey::draft_tab(&workspace.id, *tab_id);
-                super::composer::inactive_fullscreen_editor(state, &owner, id, t, chrome)
-                    .unwrap_or_else(|| empty_state(id, "draft", tr(lang, NEW_AGENT), t))
+                draft_pane_for(
+                    state,
+                    id,
+                    Some(&owner),
+                    false,
+                    "new-agent-title",
+                    tr(lang, NEW_AGENT),
+                    false,
+                    t,
+                    chrome,
+                    layer,
+                )
             }
             WorkspaceTab::Setup => {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
@@ -702,6 +732,20 @@ fn browser_tab(
     )
 }
 
+/// The composer owner a split pane's selected tab shows, matching `State`'s pane lookup.
+fn pane_composer_owner(workspace_id: &str, pane: &Pane) -> Option<ComposerDraftKey> {
+    match &pane.selected {
+        Some(WorkspaceTabSlot::Agent(agent_id)) => {
+            Some(ComposerDraftKey::new(workspace_id, agent_id))
+        }
+        Some(WorkspaceTabSlot::Other(
+            WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id },
+        )) => Some(ComposerDraftKey::draft_tab(workspace_id, *id)),
+        None if pane.slots.is_empty() => Some(ComposerDraftKey::empty_workspace(workspace_id)),
+        _ => None,
+    }
+}
+
 fn empty_state(id: Option<u64>, key: &str, message: &str, t: &Theme) -> El {
     col()
         .key(pane_key(id, "session-pane"))
@@ -730,7 +774,48 @@ fn draft_pane(
     chrome: Chrome,
     layer: &mut Vec<El>,
 ) -> El {
-    let draft = state.selected_composer_key();
+    let owner = state.selected_composer_key();
+    let new_workspace = matches!(
+        state.active_tab,
+        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+    );
+    draft_pane_for(
+        state,
+        id,
+        owner.as_ref(),
+        true,
+        key,
+        title,
+        new_workspace,
+        t,
+        chrome,
+        layer,
+    )
+}
+
+/// A draft pane's conversation and composer. `live` is false for a split pane's unfocused
+/// draft tab, which draws its own `owner`'s TextArea in the same layout and keys.
+#[allow(clippy::too_many_arguments)]
+fn draft_pane_for(
+    state: &State,
+    id: Option<u64>,
+    owner: Option<&ComposerDraftKey>,
+    live: bool,
+    key: &str,
+    title: &str,
+    new_workspace: bool,
+    t: &Theme,
+    chrome: Chrome,
+    layer: &mut Vec<El>,
+) -> El {
+    if !live
+        && let Some(owner) = owner
+        && let Some(editor) =
+            super::composer::inactive_fullscreen_editor(state, owner, id, t, chrome)
+    {
+        return editor;
+    }
+    let draft = owner.cloned();
     let fork = draft
         .as_ref()
         .and_then(|key| state.compose.drafts.get(key)?.fork.as_deref());
@@ -754,9 +839,9 @@ fn draft_pane(
             t,
         ));
     }
-    if let Some(creation) = state
-        .selected_composer_key()
-        .and_then(|key| state.compose.creating.get(&key))
+    if let Some(creation) = draft
+        .as_ref()
+        .and_then(|key| state.compose.creating.get(key))
         .filter(|creation| !creation.prompt.is_empty() || !creation.attachments.is_empty())
     {
         conversation.push_child(session::pending_prompt(state, creation, t));
@@ -801,6 +886,13 @@ fn draft_pane(
         }
         conversation.push_child(super::content_width(row()).px(12.0).pt(8.0).child(pill));
     }
+    let composer = match (owner, live) {
+        (Some(_), true) => super::composer::composer(state, t, chrome, layer, id),
+        (Some(owner), false) => {
+            super::composer::inactive_composer(state, owner, id, t, chrome, layer)
+        }
+        _ => el(),
+    };
     let mut pane = col()
         .key(pane_key(id, "session-pane"))
         .role("region")
@@ -814,11 +906,8 @@ fn draft_pane(
         .gap(12.0)
         .items_center()
         .child(conversation)
-        .child(super::composer::composer(state, t, chrome, layer));
-    if matches!(
-        state.active_tab,
-        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
-    ) {
+        .child(composer);
+    if new_workspace {
         pane.push_child(
             super::content_width(row()).child(
                 row()
@@ -851,7 +940,13 @@ fn draft_pane(
             ),
         );
     }
-    super::composer::file_drop_zone(pane, state, t)
+    if live {
+        super::composer::file_drop_zone(pane, state, t)
+    } else if let Some(owner) = owner {
+        super::composer::file_drop_zone_for_owner(pane, state, owner.clone(), id, t)
+    } else {
+        pane
+    }
 }
 
 fn workspace_source(
@@ -2201,6 +2296,58 @@ fn new_tab_menu(
     }
     menu.on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
+}
+
+#[test]
+fn unfocused_draft_tab_draws_its_composer_as_a_text_area() {
+    use crate::state::ComposerDraftKey;
+    use crate::state::PaneDirection::Right;
+
+    let mut state = State::default();
+    state.sidebar_open = false;
+    assert!(state.split_pane(Right));
+    let draft_owner = state
+        .selected_composer_key()
+        .expect("the right pane's new-agent draft");
+    assert!(draft_owner.is_draft());
+    assert!(state.focus_pane(0));
+    let other_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+    state.set_composer_text(&draft_owner, "new agent draft".to_owned());
+    state.set_composer_text(&other_owner, "agent draft".to_owned());
+    assert_eq!(state.selected_composer_key(), Some(other_owner.clone()));
+
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    assert!(
+        rt.find("pane-1-draft").is_none(),
+        "no empty-state placeholder"
+    );
+    assert!(rt.find("pane-1-new-agent-title").is_some());
+    assert!(rt.find("pane-1-composer").is_some());
+    let input = rt
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element.key.as_deref() == Some("input")
+                && element.role == "textbox"
+                && element.path.split('/').any(|segment| segment == "pane-1")
+        })
+        .expect("the unfocused draft tab's TextArea");
+    assert_eq!(input.text.as_deref(), Some("new agent draft"));
+
+    rt.update(|state, tx| {
+        state.composer_mut_for(&draft_owner).insert("!");
+        state.composer_changed_for(&draft_owner, tx);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer_text(&draft_owner), "new agent draft!");
+    assert_eq!(rt.state.composer_text(&other_owner), "agent draft");
 }
 
 #[test]

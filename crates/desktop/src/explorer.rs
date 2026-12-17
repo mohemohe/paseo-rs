@@ -641,6 +641,14 @@ impl State {
         }
     }
 
+    /// Shows a workspace-relative folder in the Files panel (upstream `openInlineDirectory`:
+    /// `revealDirectory` then the explorer sidebar in its files view).
+    pub(crate) fn reveal_explorer_folder(&mut self, path: &str) {
+        self.explorer_open = true;
+        self.select_explorer_tab(ExplorerTab::Files);
+        self.reveal_explorer_directory(path);
+    }
+
     fn reveal_explorer_directory(&mut self, mut path: &str) {
         let m = self.explorer_model_mut();
         m.clear_search();
@@ -1038,7 +1046,7 @@ impl State {
         };
         let path = self.explorer_copy_path(path, false);
         if !directory {
-            crate::sidebar_actions::open_timeline_file(self, path);
+            crate::sidebar_actions::open_file_external(self, path, None);
         } else if !self.live_mode {
             self.outgoing_actions
                 .push(crate::state::MockOutgoingAction::OpenInEditorRequested { editor_id, path });

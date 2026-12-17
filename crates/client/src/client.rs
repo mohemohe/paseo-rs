@@ -3317,6 +3317,11 @@ fn server_feature(server_info: &ServerInfoStatusPayload, feature: &str) -> bool 
         == Some(&Value::Bool(true))
 }
 
+/// Upstream `server_info.features?.terminalsSurviveRestart === true`.
+pub fn supports_terminal_keep(server_info: &ServerInfoStatusPayload) -> bool {
+    server_feature(server_info, "terminalsSurviveRestart")
+}
+
 fn accept_subscription_id_for(
     owned: bool,
     subscription_id: Option<&str>,

@@ -4363,8 +4363,10 @@ impl State {
                         .apply_live_row(&mut view.session.timeline, entry);
                     // Trimming after pinned older pages drops rows in the middle, so the
                     // oldest shown row's cursor still points "load older" before the head (#657).
+                    // Once a rewind removed the pinned rows, trimming drops from the head again
+                    // and the oldest cursor must follow the new head (#680).
                     if let Some(cursor) = trimmed
-                        && view.retention.protected_through.is_none()
+                        && view.retention.head_dropped
                     {
                         view.start_cursor = Some(cursor);
                         view.has_older = true;
@@ -4807,7 +4809,7 @@ impl State {
         if page.is_some_and(|page| page.retired(&entry)) {
             return false;
         }
-        let retention = page.map(|p| p.retention).unwrap_or_default();
+        let mut retention = page.map(|p| p.retention).unwrap_or_default();
         let Some(rows) = self.agent_timeline_mut(agent_id) else {
             return false;
         };
@@ -5234,20 +5236,88 @@ impl State {
         }
     }
 
-    /// The focused composer's text input key. A remote composer includes its host so it never
-    /// shares focus with a local composer.
-    pub(crate) fn composer_input_key(&self) -> String {
-        match &self.remote_agent {
-            Some(view) => format!("remote-composer-{}", view.server_id),
-            None => "composer".to_owned(),
+    /// The pane showing `owner` in a split workspace, or `None` when it is unsplit or not shown.
+    fn composer_pane_id(&self, owner: &ComposerDraftKey) -> Option<u64> {
+        if owner.is_remote() || owner.workspace_id != self.selected_workspace {
+            return None;
+        }
+        let layout = self.selected_workspace_layout()?;
+        if !matches!(layout.root, SplitNode::Group { .. }) {
+            return None;
+        }
+        layout.panes().find_map(|(pane, _)| {
+            let matches = match pane.selected.as_ref() {
+                Some(WorkspaceTabSlot::Agent(agent_id)) => *agent_id == owner.agent_id,
+                Some(WorkspaceTabSlot::Other(
+                    WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id },
+                )) => owner == &ComposerDraftKey::draft_tab(&owner.workspace_id, *id),
+                Some(_) => false,
+                None => {
+                    pane.slots.is_empty()
+                        && owner == &ComposerDraftKey::empty_workspace(&owner.workspace_id)
+                }
+            };
+            matches.then_some(pane.id)
+        })
+    }
+
+    /// An owner's composer element key. A split pane carries its pane id and a remote composer
+    /// its host, so every pane's editor keeps its own identity across focus changes.
+    fn composer_key_for(&self, owner: &ComposerDraftKey, key: &str) -> String {
+        if let Some(server_id) = &owner.server_id {
+            return format!("remote-composer-{server_id}-{key}");
+        }
+        match self.composer_pane_id(owner) {
+            Some(pane) => crate::view::pane_key(Some(pane), key),
+            None => key.to_owned(),
         }
     }
 
-    /// A composer element key, prefixed with the remote host while one is shown.
+    /// The text input key of `owner`'s composer. A remote composer includes its host so it
+    /// never shares focus with a local composer; a split pane includes its pane id.
+    pub(crate) fn composer_input_key(&self, owner: &ComposerDraftKey) -> String {
+        if let Some(server_id) = &owner.server_id {
+            return format!("remote-composer-{server_id}");
+        }
+        self.composer_key_for(owner, crate::view::COMPOSER_INPUT_KEY)
+    }
+
+    /// Whether `owner` is the composer the active workspace tab shows.
+    pub(crate) fn composer_is_selected(&self, owner: &ComposerDraftKey) -> bool {
+        self.selected_composer_key().as_ref() == Some(owner)
+    }
+
+    /// Makes `owner`'s split pane active, if `owner` is shown in one; returns whether `owner`
+    /// is now the selected composer.
+    pub(crate) fn activate_composer_owner(&mut self, owner: &ComposerDraftKey) -> bool {
+        if !self.composer_is_selected(owner) {
+            let Some(pane) = self.composer_pane_id(owner) else {
+                return false;
+            };
+            self.focus_pane(pane);
+        }
+        self.composer_is_selected(owner)
+    }
+
+    /// Activates `owner`'s pane after its TextArea gained keyboard focus. Rune synced the
+    /// focused flag into the parked editor before the focus callback ran; switching the active
+    /// composer copies the previous active editor's (unfocused) flag over it, so restore it.
+    pub(crate) fn focus_composer_owner(&mut self, owner: &ComposerDraftKey) -> bool {
+        if !self.activate_composer_owner(owner) {
+            return false;
+        }
+        self.composer_mut_for(owner).focused = true;
+        true
+    }
+
+    /// A composer element key of the active composer, scoped like [`Self::composer_input_key`].
     pub(crate) fn composer_key(&self, key: &str) -> String {
-        match &self.remote_agent {
-            Some(view) => format!("remote-composer-{}-{}", view.server_id, key),
-            None => key.to_owned(),
+        match self.selected_composer_key() {
+            Some(owner) => self.composer_key_for(&owner, key),
+            None => match &self.remote_agent {
+                Some(view) => format!("remote-composer-{}-{}", view.server_id, key),
+                None => key.to_owned(),
+            },
         }
     }
 
@@ -5371,6 +5441,65 @@ impl State {
                 .map_or("", String::as_str);
         }
         self.composer_drafts.get(key).map_or("", String::as_str)
+    }
+
+    /// A view snapshot of `owner`'s editor for its keyed `TextArea`.
+    pub(crate) fn composer_editor_snapshot(&self, owner: &ComposerDraftKey) -> TextEdit {
+        if self.composer_owner.as_ref() == Some(owner) {
+            return self.composer.clone();
+        }
+        if let Some(editor) = self.parked_composers.get(owner) {
+            return editor.clone();
+        }
+        TextEdit::new(self.composer_text(owner).to_owned())
+    }
+
+    /// The editor `owner`'s composer edits, switching the active editor only when `owner` is
+    /// selected. An edit event from an unfocused pane stays on that pane's own parked editor.
+    pub(crate) fn composer_mut_for(&mut self, owner: &ComposerDraftKey) -> &mut TextEdit {
+        if self.composer_owner.as_ref() != Some(owner)
+            && self.selected_composer_key().as_ref() == Some(owner)
+        {
+            self.sync_composer_owner();
+        }
+        if self.composer_owner.as_ref() == Some(owner) {
+            return &mut self.composer;
+        }
+        if !self.parked_composers.contains_key(owner) {
+            let editor = TextEdit::new(self.composer_text(owner).to_owned());
+            self.parked_composers.insert(owner.clone(), editor);
+        }
+        self.parked_composers
+            .get_mut(owner)
+            .expect("parked composer editor")
+    }
+
+    /// Refreshes the active composer's completion draft, or stores an unfocused pane's edit in
+    /// its draft map without touching the active pane's composer.
+    pub(crate) fn composer_changed_for(&mut self, owner: &ComposerDraftKey, tx: &mut rune::Tx) {
+        if self.composer_owner.as_ref() == Some(owner) {
+            self.composer_text_changed(None, tx);
+            return;
+        }
+        let text = self
+            .parked_composers
+            .get(owner)
+            .map(|editor| editor.text.clone());
+        let Some(text) = text else {
+            return;
+        };
+        if let Some(server_id) = &owner.server_id {
+            let key = (server_id.clone(), owner.agent_id.clone());
+            if text.is_empty() {
+                self.remote_drafts.remove(&key);
+            } else {
+                self.remote_drafts.insert(key, text);
+            }
+        } else if text.is_empty() {
+            self.composer_drafts.remove(owner);
+        } else {
+            self.composer_drafts.insert(owner.clone(), text);
+        }
     }
 
     /// Whether `key`'s composer has neither text nor attachments.

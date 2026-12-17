@@ -1396,7 +1396,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("pane-1-workspace-tabs").is_some());
             assert!(rt.find("pane-0-timeline-scroll").is_some());
             assert!(rt.find("plugin-counter-panel").is_some());
-            assert!(rt.find("composer-box").is_some());
+            assert!(rt.find("pane-0-composer-box").is_some());
             continue;
         }
         if name.starts_with("schedules-") {
@@ -1756,7 +1756,7 @@ fn split_panes_focus_before_click_and_keep_menus_local() {
     assert!(rt.find("pane-0-browser-tab").is_some());
     assert!(rt.find("plugin-counter-panel").is_some());
     rt.click("pane-0-tab-agent-claude");
-    assert!(rt.find("composer-box").is_some());
+    assert!(rt.find("pane-0-composer-box").is_some());
 }
 
 #[test]
@@ -4530,8 +4530,8 @@ fn plugin_external_link_press_only_requests_web_urls() {
     }
 }
 
-/// Links in a reply: HTTP(S) links ask for the browser and file paths for the editor (mock mode
-/// records both); other schemes do nothing.
+/// Links in a reply: HTTP(S) links ask for the browser, file paths open the workspace file tab
+/// (upstream `openInlineFile`), and other schemes do nothing.
 #[test]
 fn reply_links_open_urls_and_files_in_mock_mode() {
     let mut state = State::default();
@@ -4555,12 +4555,60 @@ fn reply_links_open_urls_and_files_in_mock_mode() {
             MockOutgoingAction::ExternalUrlRequested {
                 url: "HtTpS://example.com/docs".to_owned(),
             },
-            MockOutgoingAction::OpenFileRequested {
-                editor_id: Some("vscode".to_owned()),
-                path: "src/query/filter.rs".to_owned(),
-            },
         ]
     );
+    assert_eq!(
+        state.active_tab,
+        ActiveTab::Other(crate::state::WorkspaceTab::File {
+            path: "src/query/filter.rs".into(),
+        })
+    );
+    assert!(state.file_tab("src/query/filter.rs").is_some());
+}
+
+/// A file link outside the workspace, on another host, or with no workspace keeps the editor
+/// fallback; a directory link reveals the folder in the explorer instead (upstream
+/// `openOutsideDirectory` and `openInlineDirectory`).
+#[test]
+fn file_links_fall_back_outside_the_workspace_and_reveal_directories() {
+    let mut state = State::default();
+    crate::sidebar_actions::open_timeline_link(&mut state, None, "/outside/notes.md");
+    assert_eq!(
+        state.outgoing_actions,
+        [MockOutgoingAction::OpenFileRequested {
+            editor_id: Some("vscode".to_owned()),
+            path: "/outside/notes.md".to_owned(),
+        }]
+    );
+    assert!(state.file_tab("/outside/notes.md").is_none());
+
+    crate::sidebar_actions::open_timeline_link(&mut state, None, "docs/");
+    assert!(state.explorer_open);
+    assert_eq!(state.explorer_tab(), crate::explorer::ExplorerTab::Files);
+    assert_eq!(
+        state.explorer_model().unwrap().selected.as_deref(),
+        Some("docs")
+    );
+
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "host".into(),
+        ..Default::default()
+    });
+    crate::sidebar_actions::open_timeline_link(&mut state, Some("peer"), "src/remote.rs");
+    assert!(matches!(
+        state.outgoing_actions.last(),
+        Some(MockOutgoingAction::OpenFileRequested { path, .. })
+            if path == "src/remote.rs"
+    ));
+    assert!(state.file_tab("src/remote.rs").is_none());
+
+    state.workspaces.clear();
+    state.selected_workspace.clear();
+    crate::sidebar_actions::open_timeline_link(&mut state, None, "src/main.rs");
+    assert!(matches!(
+        state.outgoing_actions.last(),
+        Some(MockOutgoingAction::OpenFileRequested { path, .. }) if path == "src/main.rs"
+    ));
 }
 
 /// A running turn's working indicator counts its time from the prompt against a daemon; mock

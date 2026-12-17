@@ -371,8 +371,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }),
                     None => state.selected_agent().is_some_and(|a| a.id == agent_id),
                 };
-                if target_shown {
-                    let input = state.composer_input_key();
+                if target_shown && let Some(owner) = selected.as_ref() {
+                    let input = state.composer_input_key(owner);
                     tx.focus(&input, false);
                 }
             }

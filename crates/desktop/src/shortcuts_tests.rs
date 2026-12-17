@@ -214,7 +214,8 @@ fn pane_shortcuts_route_split_focus_move_and_close() {
         assert_eq!(focused(&rt.state), dest);
 
         // Only focus changes yield to the editor's text selection keys.
-        rt.click(crate::view::COMPOSER_INPUT_KEY);
+        let composer = |state: &State| format!("pane-{}-composer", focused(state));
+        rt.click(&composer(&rt.state));
         rt.update(|_, tx| assert!(tx.text_focused()));
         press(&mut rt, arrow(previous.clone(), false));
         assert_eq!(focused(&rt.state), dest);
@@ -225,7 +226,7 @@ fn pane_shortcuts_route_split_focus_move_and_close() {
         press(&mut rt, arrow(next.clone(), false));
         assert_eq!(focused(&rt.state), dest);
         press(&mut rt, arrow(previous.clone(), false));
-        rt.click(crate::view::COMPOSER_INPUT_KEY);
+        rt.click(&composer(&rt.state));
         press(&mut rt, arrow(next.clone(), true));
         assert_eq!(focused(&rt.state), dest);
         assert_eq!(rt.state.selected_agent, "agent-claude");

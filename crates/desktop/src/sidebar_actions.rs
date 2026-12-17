@@ -1923,8 +1923,10 @@ pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
     }
 }
 
-/// Open web links in the browser and local paths in the preferred editor. A loopback URL on a
-/// remote host opens in that host's proxied workspace browser tab (upstream
+/// Open web links in the browser and local paths in the workspace's file tab (upstream
+/// `openInlineFile`) or the explorer for directories. A path the file tab cannot show (no
+/// selected workspace, outside it, or another host) keeps opening in the preferred editor. A
+/// loopback URL on a remote host opens in that host's proxied workspace browser tab (upstream
 /// `shouldOpenUrlInProxiedWorkspaceBrowser`).
 pub(crate) fn open_timeline_link(state: &mut State, server_id: Option<&str>, target: &str) {
     if file_links::is_web_link(target) {
@@ -1951,10 +1953,10 @@ pub(crate) fn open_timeline_link(state: &mut State, server_id: Option<&str>, tar
         }
         return;
     }
-    let Some(path) = file_links::file_link_path(target) else {
+    let Some((path, lines)) = file_links::file_link_location(target) else {
         return;
     };
-    open_timeline_file(state, path);
+    open_timeline_path(state, server_id, path, lines, None);
 }
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
@@ -1967,6 +1969,132 @@ pub(crate) fn open_timeline_file_at(
     path: String,
     cwd: Option<&std::path::Path>,
 ) {
+    open_timeline_path(state, None, path, None, cwd);
+}
+
+/// Whether the path names a directory by its spelling (upstream `normalizeInlinePathTarget`).
+fn is_explicit_directory(path: &str) -> bool {
+    let path = path.trim();
+    path == "." || path.ends_with('/') || path.ends_with('\\')
+}
+
+/// The path relative to the selected workspace, resolving relative names against `base` (the
+/// agent's cwd, or the workspace root). Home-relative paths stay outside like upstream's
+/// `isOutsideWorkspacePath`.
+fn file_relative_to(workspace_root: &str, base: Option<&str>, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return None;
+    }
+    let resolved = file_links::resolve_path(base, trimmed)?;
+    file_links::relative_to(workspace_root, &resolved)
+}
+
+/// Probe the filesystem only when it describes the workspace's host: local live daemons and the
+/// mock app. A remote host has no usable local probe (upstream treats an unavailable client as a
+/// file).
+fn is_directory_probe(state: &State, path: &std::path::Path) -> bool {
+    (!state.live_mode || state.row_actions.local)
+        && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+fn path_host_matches(state: &State, server_id: Option<&str>) -> bool {
+    let Some(host) = server_id.map(str::trim).filter(|host| !host.is_empty()) else {
+        return true;
+    };
+    crate::state::displayed_host(state).is_none_or(|displayed| displayed == host)
+}
+
+fn directory_label(path: &str) -> String {
+    let trimmed = path.trim();
+    let label = trimmed.trim_end_matches(['/', '\\']);
+    if !label.is_empty() {
+        label.to_owned()
+    } else if trimmed.starts_with('/') {
+        "/".into()
+    } else {
+        ".".into()
+    }
+}
+
+fn open_timeline_path(
+    state: &mut State,
+    server_id: Option<&str>,
+    path: String,
+    lines: Option<(u64, u64)>,
+    cwd: Option<&std::path::Path>,
+) {
+    let workspace = state
+        .selected_workspace()
+        .map(|workspace| workspace.path.clone());
+    let base = cwd
+        .and_then(std::path::Path::to_str)
+        .map(str::to_owned)
+        .or_else(|| workspace.clone());
+    let resolved = file_links::resolve_path(base.as_deref(), path.trim());
+    let same_host = path_host_matches(state, server_id);
+    let relative = if same_host {
+        workspace
+            .as_deref()
+            .and_then(|root| file_relative_to(root, base.as_deref(), &path))
+    } else {
+        None
+    };
+    let directory = is_explicit_directory(&path)
+        || (lines.is_none()
+            && (relative.as_deref() == Some(".")
+                || resolved
+                    .as_deref()
+                    .is_some_and(|target| is_directory_probe(state, target))));
+    if directory {
+        open_directory_link(
+            state,
+            &path,
+            resolved.as_deref(),
+            relative.as_deref(),
+            same_host,
+        );
+        return;
+    }
+    let relative = if same_host { relative } else { None };
+    if let Some(relative) = relative.filter(|relative| relative != ".") {
+        state.open_file_tab_at(&relative, lines);
+        return;
+    }
+    open_file_external(state, path, cwd);
+}
+
+fn open_directory_link(
+    state: &mut State,
+    path: &str,
+    resolved: Option<&std::path::Path>,
+    relative: Option<&str>,
+    same_host: bool,
+) {
+    if same_host && let Some(relative) = relative {
+        state.reveal_explorer_folder(relative);
+        return;
+    }
+    let lang = state.settings.lang();
+    let shown = directory_label(path);
+    let opened = same_host
+        && state.live_mode
+        && state.row_actions.local
+        && state.is_connected()
+        && resolved.is_some_and(|directory| {
+            crate::sidebar_rows::open_folder_now(state, directory.display().to_string())
+        });
+    if !opened {
+        crate::sidebar_archive::toast(
+            state,
+            trf(lang, "{0} はこのワークスペースの外にあります", &[&shown]),
+        );
+    }
+}
+
+/// Opens a path in the preferred editor, without the workspace file tab. The fallback for links
+/// the app cannot show, and the explorer's explicit external action.
+pub(crate) fn open_file_external(state: &mut State, path: String, cwd: Option<&std::path::Path>) {
     let editor_id = preferred_editor(state).map(|editor| editor.id.clone());
     let workspace = cwd
         .and_then(std::path::Path::to_str)
