@@ -4135,25 +4135,35 @@ impl ClaudeEventTranslator {
             });
         let (output, images) = match split {
             Some((text, images)) => (Some(Value::String(text)), images),
-            None => (tool_use_result.or(content).cloned(), Vec::new()),
+            None => (
+                tool_use_result
+                    .filter(|value| !value.is_null())
+                    .or(content)
+                    .cloned(),
+                Vec::new(),
+            ),
         };
+        let output = normalize_tool_result_output(output);
+        let error = if failed {
+            json!({"message": output_text(output.as_ref()).unwrap_or_else(|| "tool failed".to_string())})
+        } else {
+            Value::Null
+        };
+        // Upstream drops tool output on errors, so failures keep their typed detail from the input.
+        let detail_output = if failed { None } else { output };
         let mut events = vec![timeline(
             AgentTimelineItem::ToolCall {
                 agent_message: None,
                 call_id: id.to_owned(),
                 name: entry.name.clone(),
-                detail: tool_detail(&entry.name, &entry.input, output.clone()),
+                detail: tool_detail(&entry.name, &entry.input, detail_output),
                 metadata: None,
                 status: if failed {
                     ToolCallStatus::Failed
                 } else {
                     ToolCallStatus::Completed
                 },
-                error: if failed {
-                    json!({"message": output_text(output.as_ref()).unwrap_or_else(|| "tool failed".to_string())})
-                } else {
-                    Value::Null
-                },
+                error,
             },
             // The turn the call started in, as its running updates carried it.
             entry.turn_id.clone(),
@@ -4607,6 +4617,33 @@ fn output_text(output: Option<&Value>) -> Option<String> {
     }
 }
 
+fn is_tool_result_text_block(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("text")
+        && value.get("text").is_some_and(Value::is_string)
+}
+
+/// Normalizes Claude tool result content the way upstream `buildToolOutput`
+/// does: plain text and text-block arrays become the `{ "output": ... }`
+/// envelope detail parsers understand.
+fn normalize_tool_result_output(output: Option<Value>) -> Option<Value> {
+    let value = output?;
+    if value.is_null() {
+        return None;
+    }
+    let text = match &value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) if items.iter().all(is_tool_result_text_block) => items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<String>(),
+        _ => return Some(value),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(json!({ "output": text }))
+}
+
 fn search_detail(
     tool: paseo_protocol::SearchToolName,
     input: &BTreeMap<String, Value>,
@@ -4745,10 +4782,13 @@ fn tool_detail(
     use paseo_protocol::SearchToolName;
     let result = output.as_ref().filter(|value| !value.is_null());
     let detail = match name {
-        "Grep" => search_detail(SearchToolName::Grep, input, result),
-        "Glob" => search_detail(SearchToolName::Glob, input, result),
-        "WebSearch" => search_detail(SearchToolName::WebSearch, input, result),
-        "WebFetch" => fetch_detail(input, result),
+        "Grep" | "grep" => search_detail(SearchToolName::Grep, input, result),
+        "Glob" | "glob" => search_detail(SearchToolName::Glob, input, result),
+        "WebSearch" | "web_search" => search_detail(SearchToolName::WebSearch, input, result),
+        "search" => search_detail(SearchToolName::Search, input, result),
+        "WebFetch" | "web_fetch" | "WebFetchTool" | "web_fetch_tool" | "webfetch" => {
+            fetch_detail(input, result)
+        }
         _ => None,
     };
     if let Some(detail) = detail {
@@ -5267,6 +5307,238 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             assert_eq!(detail(finished), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn grep_plain_text_result_maps_to_search_detail() {
+        for (content, tool_use_result) in [
+            (json!("Found 2 files\nsrc/foo.tsx\nsrc/bar.tsx"), None),
+            (
+                json!([
+                    {"type":"text","text":"Found 2 files\n"},
+                    {"type":"text","text":"src/foo.tsx\nsrc/bar.tsx"}
+                ]),
+                Some(Value::Null),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":"Grep","input":{"pattern":"MaskedView","output_mode":"files_with_matches"}}
+                    ]}
+                }),
+            );
+            let mut user = json!({
+                "type":"user","uuid":"u","session_id":"s",
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":content}]}
+            });
+            if let Some(tool_use_result) = tool_use_result {
+                user["tool_use_result"] = tool_use_result;
+            }
+            let finished = translate_json(&mut translator, user);
+            let detail = finished
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { detail, .. } => Some(json!(detail)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call");
+            assert_eq!(
+                detail,
+                json!({
+                    "type":"search",
+                    "toolName":"grep",
+                    "query":"MaskedView",
+                    "content":"Found 2 files\nsrc/foo.tsx\nsrc/bar.tsx",
+                    "numFiles":0.0
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn claude_search_fetch_aliases_map_to_typed_detail() {
+        for (name, input, expected) in [
+            (
+                "Grep",
+                json!({"pattern":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+            ),
+            (
+                "grep",
+                json!({"pattern":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+            ),
+            (
+                "Glob",
+                json!({"pattern":"*.rs"}),
+                json!({"type":"search","toolName":"glob","query":"*.rs"}),
+            ),
+            (
+                "glob",
+                json!({"pattern":"*.rs"}),
+                json!({"type":"search","toolName":"glob","query":"*.rs"}),
+            ),
+            (
+                "WebSearch",
+                json!({"query":"rust"}),
+                json!({"type":"search","toolName":"web_search","query":"rust"}),
+            ),
+            (
+                "web_search",
+                json!({"query":"rust"}),
+                json!({"type":"search","toolName":"web_search","query":"rust"}),
+            ),
+            (
+                "search",
+                json!({"query":"rust"}),
+                json!({"type":"search","toolName":"search","query":"rust"}),
+            ),
+            (
+                "WebFetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "web_fetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "WebFetchTool",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "web_fetch_tool",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "webfetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            let started = translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":name,"input":input}
+                    ]}
+                }),
+            );
+            let detail = started
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { detail, .. } => Some(json!(detail)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call");
+            assert_eq!(detail, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_web_fetch_keeps_fetch_detail_and_error() {
+        for (name, input, expected_detail) in [
+            (
+                "WebFetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "Grep",
+                json!({"pattern":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":name,"input":input}
+                    ]}
+                }),
+            );
+            let finished = translate_json(
+                &mut translator,
+                json!({
+                    "type":"user","uuid":"u","session_id":"s",
+                    "message":{"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"call","content":"Request failed","is_error":true}
+                    ]}
+                }),
+            );
+            let (status, detail, error) = finished
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall {
+                            status,
+                            detail,
+                            error,
+                            ..
+                        } => Some((status, json!(detail), error.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call");
+            assert_eq!(*status, ToolCallStatus::Failed, "{name}");
+            assert_eq!(detail, expected_detail, "{name}");
+            assert_eq!(error["message"], json!("Request failed"), "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_bash_detail_has_no_output_and_keeps_error_message() {
+        let mut translator = ClaudeEventTranslator::new();
+        translate_json(
+            &mut translator,
+            json!({
+                "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                    {"type":"tool_use","id":"call","name":"Bash","input":{"command":"false"}}
+                ]}
+            }),
+        );
+        let finished = translate_json(
+            &mut translator,
+            json!({
+                "type":"user","uuid":"u","session_id":"s",
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call","content":"command failed","is_error":true}
+                ]}
+            }),
+        );
+        let (status, detail, error) = finished
+            .iter()
+            .find_map(|event| match event {
+                AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                    AgentTimelineItem::ToolCall {
+                        status,
+                        detail,
+                        error,
+                        ..
+                    } => Some((status, json!(detail), error.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(*status, ToolCallStatus::Failed);
+        assert_eq!(detail, json!({"type":"shell","command":"false"}));
+        assert_eq!(error["message"], json!("command failed"));
     }
 
     #[test]
