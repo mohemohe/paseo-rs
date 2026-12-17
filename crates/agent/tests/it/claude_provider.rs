@@ -758,6 +758,53 @@ async fn subagent_timeline_is_separate_and_background_shell_can_stop_after_turn(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn stop_waits_for_matching_notification_after_ack() {
+    for status in ["stopped", "completed", "failed"] {
+        let (temp, mut session) = start_fake("stop-gated").await;
+        let stop = session.control().stop_task("shell");
+        tokio::pin!(stop);
+        // The fake sends this inventory after the ack and an unrelated stop.
+        collect_until(&mut session, "background_work_changed").await;
+        tokio::select! {
+            biased;
+            result = &mut stop => panic!("stop resolved before notification: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(
+            session.control().stop_task("shell").await.unwrap_err(),
+            "Stop is already pending"
+        );
+        let release = temp.path().join("record/release");
+        std::fs::write(release.with_extension("tmp"), status).unwrap();
+        std::fs::rename(release.with_extension("tmp"), release).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .expect("stop hung after notification");
+        if status == "stopped" {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                format!("Background work stop: {status}")
+            );
+        }
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_fails_when_session_drops_after_ack() {
+    let (_temp, mut session) = start_fake("stop-gated").await;
+    let stop = session.control().stop_task("shell");
+    collect_until(&mut session, "background_work_changed").await;
+    drop(session);
+    assert_eq!(
+        stop.await.unwrap_err(),
+        "Background work stop: connection lost"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn streaming_tool_input_is_updated_before_tool_completion() {
     let (_temp, mut session) = start_fake("stream-tool").await;
     session.send_prompt("run echo").await.expect("prompt");
