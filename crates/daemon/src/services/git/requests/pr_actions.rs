@@ -102,13 +102,17 @@ impl GitRuntimeService {
                     .map_err(unknown)?;
                     gitlab_created(&output)
                 }
-                ForgeTarget::Gitea { .. } => {
+                ForgeTarget::Gitea { web_host, .. } => {
                     let tea = Tea {
                         program: &inner.tea_program,
                         cwd: git.cwd(),
                     };
-                    let output = tea
-                        .pr_write(&[
+                    let login = tea.login_for_origin(&web_host);
+                    let args = gitea_write_args(
+                        login
+                            .as_ref()
+                            .map(|(login, repo)| (login.as_str(), repo.as_str())),
+                        &[
                             "pr",
                             "create",
                             "--title",
@@ -119,8 +123,9 @@ impl GitRuntimeService {
                             &head,
                             "--base",
                             &base,
-                        ])
-                        .map_err(unknown)?;
+                        ],
+                    );
+                    let output = tea.pr_write(&args).map_err(unknown)?;
                     let pattern = regex::Regex::new(r"https?://\S+/pulls/([0-9]+)").unwrap();
                     let captures = pattern.captures(&output).ok_or_else(|| {
                         unknown("tea reported a created pull request but returned no URL")
@@ -208,14 +213,20 @@ impl GitRuntimeService {
                     }
                     gitlab::mr_write(&inner.glab_program, cwd, web_host, &args).map_err(unknown)?;
                 }
-                ForgeTarget::Gitea { .. } => {
+                ForgeTarget::Gitea { web_host, .. } => {
                     validate_gitea(&status)?;
-                    Tea {
+                    let tea = Tea {
                         program: &inner.tea_program,
                         cwd,
-                    }
-                    .pr_write(&["pr", "merge", &number, "--style", method.as_str()])
-                    .map_err(unknown)?;
+                    };
+                    let login = tea.login_for_origin(web_host);
+                    let args = gitea_write_args(
+                        login
+                            .as_ref()
+                            .map(|(login, repo)| (login.as_str(), repo.as_str())),
+                        &["pr", "merge", &number, "--style", method.as_str()],
+                    );
+                    tea.pr_write(&args).map_err(unknown)?;
                 }
                 _ => {
                     return Err(unknown(format!(
@@ -227,6 +238,14 @@ impl GitRuntimeService {
         })
         .await
     }
+}
+
+fn gitea_write_args<'a>(target: Option<(&'a str, &'a str)>, args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = args.to_vec();
+    if let Some((login, repo)) = target {
+        args.extend(["--login", login, "--repo", repo]);
+    }
+    args
 }
 
 fn repo_view(gh: &GhCli<'_>, origin: Option<&str>) -> Option<String> {
@@ -390,4 +409,35 @@ fn validate_gitea(status: &CheckoutPrStatus) -> Result<(), CheckoutError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitea_write_args_append_selected_login_and_repo() {
+        let create = gitea_write_args(
+            Some(("f", "o/r")),
+            &["pr", "create", "--title", "T", "--head", "h", "--base", "b"],
+        );
+        assert_eq!(
+            create,
+            [
+                "pr", "create", "--title", "T", "--head", "h", "--base", "b", "--login", "f",
+                "--repo", "o/r"
+            ]
+        );
+        let merge = gitea_write_args(
+            Some(("f", "o/r")),
+            &["pr", "merge", "42", "--style", "squash"],
+        );
+        assert_eq!(
+            merge,
+            [
+                "pr", "merge", "42", "--style", "squash", "--login", "f", "--repo", "o/r"
+            ]
+        );
+        assert_eq!(gitea_write_args(None, &["pr", "merge"]), ["pr", "merge"]);
+    }
 }

@@ -135,8 +135,7 @@ impl Resolver {
                         host: &resolved,
                     };
                     let (github, gitlab, family) = std::thread::scope(|scope| {
-                        let family = scope
-                            .spawn(|| super::gitea::probe(tea, cwd, &resolved, base.as_deref()));
+                        let family = scope.spawn(|| super::gitea::probe(tea, cwd, &resolved, url));
                         let lab = scope.spawn(|| gitlab::auth_state(glab, cwd, &resolved));
                         (
                             self.github_auth(&cli) == ForgeAuthState::Authenticated,

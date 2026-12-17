@@ -517,6 +517,11 @@ impl ChangeRequestWatches {
                     .min(Duration::from_secs(300))
             };
             let fetcher = this.fetcher.clone();
+            let poll_interval = if cr.forge == "github" {
+                this.timing.poll_interval
+            } else {
+                this.other_poll_interval
+            };
             let mut due = group.and_then(|g| g.pending_digest.as_ref()).map(|d| d.due);
             drop(state);
             drop(this);
@@ -548,11 +553,19 @@ impl ChangeRequestWatches {
                             fetcher.fetch_known(&cr, seen.clone()).await
                         })
                         .await;
-                    // Admission can race another poll receiving a 429.
+                    // Admission can race another poll receiving a 429. Retry no
+                    // sooner than a normal poll interval and any origin pause.
                     if !registering
                         && let Err(error) = &result
                         && cr.gitea_deferred(error)
                     {
+                        let retry_at = fetcher
+                            .paused_until(&cr)
+                            .or_else(|| cr.gitea_paused_until())
+                            .map_or(Instant::now() + poll_interval, |until| {
+                                (Instant::now() + poll_interval).max(until)
+                            });
+                        sleep_until(retry_at).await;
                         continue;
                     }
                     return result;
@@ -899,5 +912,86 @@ mod poll_tests {
         assert!(rx.try_recv().is_err());
         release.send(()).unwrap();
         let _third = next(&mut rx, &third).await;
+    }
+
+    struct Deferring {
+        calls: Mutex<Vec<Instant>>,
+    }
+
+    impl ChangeRequestFetcher for Deferring {
+        fn resolve(&self, input: &str) -> BoxFuture<'_, Result<ResolvedChangeRequest, String>> {
+            let url = canonical_url(input);
+            Box::pin(async move {
+                Ok(ResolvedChangeRequest {
+                    forge: "gitea".into(),
+                    url: url?,
+                })
+            })
+        }
+
+        fn fetch(
+            &self,
+            cr: &ResolvedChangeRequest,
+        ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
+            let error = format!("Gitea rate limit reached for {}.", cr.url);
+            Box::pin(async move {
+                let mut calls = self.calls.lock().await;
+                calls.push(Instant::now());
+                if (2..5).contains(&calls.len()) {
+                    return Err(error);
+                }
+                Ok(ChangeRequestSnapshotData {
+                    snapshot: ChangeRequestStatus {
+                        state: RequestState::Open,
+                        head_sha: "abc".into(),
+                        checks_state: CheckState::Pending,
+                        checks: Vec::new(),
+                        review_decision: None,
+                    },
+                    activity: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_gitea_retries_wait_for_the_poll_interval() {
+        let fetcher = Arc::new(Deferring {
+            calls: Mutex::new(Vec::new()),
+        });
+        let (sink, _rx) = mpsc::unbounded_channel();
+        let sink = Arc::new(Fixture(sink));
+        let interval = Duration::from_millis(50);
+        let home = tempfile::tempdir().unwrap();
+        let service = ChangeRequestWatches::new(
+            home.path().to_owned(),
+            fetcher.clone(),
+            sink,
+            WatchTiming {
+                initial_delay: Duration::ZERO,
+                poll_interval: interval,
+                digest_window: Duration::from_millis(20),
+                retry_delay: Duration::from_millis(10),
+            },
+        );
+        let cr = request(8443, 1);
+        let result = service.subscribe("agent", &cr.url, |_| true).await.unwrap();
+        assert_eq!(result["state"], "open");
+        timeout(Duration::from_secs(5), async {
+            while fetcher.calls.lock().await.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let calls = fetcher.calls.lock().await.clone();
+        for pair in calls[1..4].windows(2) {
+            assert!(
+                pair[1].duration_since(pair[0]) >= interval,
+                "{:?}",
+                pair[1].duration_since(pair[0])
+            );
+        }
+        service.shutdown().await;
     }
 }
