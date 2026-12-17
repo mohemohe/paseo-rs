@@ -104,6 +104,48 @@ fn backup_name(index: usize, name: &str) -> PathBuf {
     Path::new("backup").join(index.to_string()).join(name)
 }
 
+// Anchor the name at its parent so creating the root doesn't change its lock.
+fn root_lock_key(root: &Path) -> io::Result<String> {
+    use std::fmt::Write;
+
+    let root = match root.canonicalize() {
+        Ok(real) => real,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => std::path::absolute(root)?,
+        Err(err) => return Err(err),
+    };
+    for parent in root.ancestors().skip(1) {
+        let anchor = match parent.canonicalize() {
+            Ok(real) => real,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let relative = root.strip_prefix(parent).unwrap();
+        #[cfg(unix)]
+        let mut key = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = anchor.metadata()?;
+            format!("{:x}-{:x}-", meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let mut key = {
+            let mut prefix = String::new();
+            for byte in anchor.as_os_str().as_encoded_bytes() {
+                write!(prefix, "{byte:02x}").unwrap();
+            }
+            prefix.push('-');
+            prefix
+        };
+        for byte in relative.as_os_str().as_encoded_bytes() {
+            write!(key, "{byte:02x}").unwrap();
+        }
+        return Ok(key);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "missing skills root parent",
+    ))
+}
+
 impl Targets {
     // Keep the pre-Gemini journal index for Codex.
     pub(super) fn roots(&self) -> [&Path; 4] {
@@ -129,14 +171,14 @@ impl Targets {
         // Serialize creation of missing roots without creating skill directories
         // during status/import. Existing roots may be shared via symlinks.
         let mut locks = vec![lock(home.join(".paseo-skills-home.lock"))?];
-        let mut roots = std::collections::BTreeSet::new();
+        let dir = home.join(".paseo-skills-locks");
+        fs::create_dir_all(&dir)?;
+        let mut keys = std::collections::BTreeSet::new();
         for root in self.roots() {
-            if root.is_dir() {
-                roots.insert(root.canonicalize()?);
-            }
+            keys.insert(root_lock_key(root)?);
         }
-        for root in roots {
-            locks.push(lock(root.join(".paseo-skills.lock"))?);
+        for key in keys {
+            locks.push(lock(dir.join(format!("{key}.lock")))?);
         }
         Ok(locks)
     }
@@ -260,7 +302,7 @@ impl Transaction {
     fn valid(&self, targets: &Targets) -> io::Result<bool> {
         if self.journal.owner != OWNER
             || self.journal.version != 2
-            || self.journal.config_home != targets.config_home
+            || normalize_config_home(&self.journal.config_home)? != targets.config_home
         {
             return Ok(false);
         }
@@ -641,6 +683,76 @@ mod tests {
         }
     }
 
+    fn probe_lock(home: &Path, root: &Path) -> fs::File {
+        let key = root_lock_key(root).unwrap();
+        fs::File::open(home.join(".paseo-skills-locks").join(format!("{key}.lock"))).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_root_needs_no_local_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (home, targets, _) = fixture();
+        let root = &targets.active[0];
+        fs::create_dir_all(root).unwrap();
+        let original = root.metadata().unwrap().permissions();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+        let locks = targets.lock_roots(home.path());
+        fs::set_permissions(root, original).unwrap();
+        let _locks = locks.unwrap();
+        assert!(fs::read_dir(root).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_roots_lock_once() {
+        let (home, targets, _) = fixture();
+        let shared = home.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        for root in &targets.active[..2] {
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&shared, root).unwrap();
+        }
+        let locks = targets.lock_roots(home.path()).unwrap();
+        assert_eq!(locks.len(), 4); // Home and three distinct roots.
+    }
+
+    #[test]
+    fn missing_root_keeps_lock_after_creation() {
+        let (home, targets, _) = fixture();
+        let root = &targets.active[0];
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let _locks = targets.lock_roots(home.path()).unwrap();
+        assert!(!root.exists());
+        fs::create_dir(root).unwrap();
+        let probe = probe_lock(home.path(), root);
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_aliases_accept_each_others_journals() {
+        let (home, _, next) = fixture();
+        let config = home.path().join("config");
+        let alias = home.path().join("alias");
+        fs::create_dir(&config).unwrap();
+        std::os::unix::fs::symlink(&config, &alias).unwrap();
+        let real = Targets::new(home.path(), &config).unwrap();
+        let linked = Targets::new(home.path(), &alias).unwrap();
+        assert_eq!(linked.config_home, real.config_home);
+        for (writer, reader) in [(&real, &linked), (&linked, &real)] {
+            let plan = writer.scan(String::new(), next.clone()).unwrap();
+            let mut tx = Transaction::capture(writer, &Selection::All, &plan).unwrap();
+            assert!(tx.valid(reader).unwrap());
+            tx.journal.config_home = alias.clone(); // Older journal.
+            assert!(tx.valid(reader).unwrap());
+        }
+    }
+
     #[test]
     fn shared_roots_serialize_and_ignore_another_configs_journal() {
         let (home, targets, next) = fixture();
@@ -648,7 +760,7 @@ mod tests {
         let live = targets.active[0].join("paseo");
         seed(&live, "old");
         let locks = targets.lock_roots(home.path()).unwrap();
-        let probe = fs::File::open(other.active[0].join(".paseo-skills.lock")).unwrap();
+        let probe = probe_lock(home.path(), &other.active[0]);
         assert!(matches!(
             probe.try_lock(),
             Err(fs::TryLockError::WouldBlock)
