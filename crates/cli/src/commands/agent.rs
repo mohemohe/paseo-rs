@@ -384,11 +384,35 @@ fn run_workspace_source(
             .build_source(Some(cwd.to_owned()), None)
             .map(Some)
             .map_err(|message| CliError::new("INVALID_OPTIONS", message)),
-        Some(_) => Ok(Some(WorkspaceCreateSource::Directory {
-            path: cwd.to_owned(),
-            project_id: None,
-        })),
+        Some(_) => Ok(Some(local_run_source(cwd))),
         None => Ok(None),
+    }
+}
+
+fn local_run_source(cwd: &str) -> WorkspaceCreateSource {
+    WorkspaceCreateSource::Directory {
+        path: cwd.to_owned(),
+        project_id: None,
+    }
+}
+
+async fn run_caller(client: &mut DaemonClient) -> Result<Option<String>, CliError> {
+    let value = std::env::var("PASEO_AGENT_ID").unwrap_or_default();
+    let id = value.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    match resolve_agent(client, id).await {
+        Ok(agent) => Ok((agent.id == id).then(|| id.to_owned())),
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "AGENT_NOT_FOUND" | "AGENT_RESOLUTION_FAILED"
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -434,6 +458,7 @@ async fn existing_run_workspace(
 async fn create_run_workspace(
     client: &mut DaemonClient,
     source: WorkspaceCreateSource,
+    caller_agent_id: Option<String>,
 ) -> Result<WorkspaceDescriptor, CliError> {
     let request_id = new_request_id();
     let message = SessionInboundMessage::WorkspaceCreate(Box::new(WorkspaceCreateRequestPayload {
@@ -447,7 +472,7 @@ async fn create_run_workspace(
         first_agent_context: None,
         internal: None,
         background: None,
-        caller_agent_id: None,
+        caller_agent_id,
         source,
     }));
     let response = client
@@ -465,7 +490,23 @@ async fn create_run_workspace(
             .unwrap_or_else(|| "Failed to create workspace for this run".to_owned());
         return Err(CliError::new("WORKSPACE_CREATE_FAILED", message));
     };
-    eprintln!("Created workspace {} - {}", workspace.id, workspace.name);
+    let branch = workspace
+        .git_runtime
+        .as_value()
+        .and_then(|git| git.current_branch.as_value())
+        .filter(|branch| !branch.is_empty())
+        .map(|branch| format!(" ({branch})"))
+        .unwrap_or_default();
+    eprintln!(
+        "Created workspace {} - {}{branch}",
+        workspace.id, workspace.name
+    );
+    if let Some(reason) = payload.setup_skipped_reason.filter(|s| !s.is_empty()) {
+        eprintln!("{reason}");
+    }
+    eprintln!(
+        "Tip: pass --workspace <id> (or set PASEO_WORKSPACE_ID) to run in an existing workspace."
+    );
     Ok((**workspace).clone())
 }
 
@@ -1255,6 +1296,8 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     let cwd = resolve_path_string(&expanded);
     let workspace_source = run_workspace_source(matches, &cwd)?;
     let mut fields = build_create_fields(matches, cwd)?;
+    let mut client = connect(global).await?;
+    fields.caller_agent_id = run_caller(&mut client).await?;
     let ambient = std::env::var("PASEO_WORKSPACE_ID").ok();
     let existing = option(matches, "workspace")
         .map(str::trim)
@@ -1262,12 +1305,14 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         .or_else(|| {
             ambient
                 .as_deref()
+                .filter(|_| fields.caller_agent_id.is_none())
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
         });
-    let mut client = connect(global).await?;
     let workspace = if let Some(source) = workspace_source {
-        create_run_workspace(&mut client, source).await.map(Some)
+        create_run_workspace(&mut client, source, fields.caller_agent_id.clone())
+            .await
+            .map(Some)
     } else if let Some(id) = existing {
         existing_run_workspace(&mut client, id)
             .await
@@ -1275,8 +1320,12 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
                 eprintln!("Using workspace {id}");
                 Some(workspace)
             })
-    } else {
+    } else if fields.caller_agent_id.is_some() {
         Ok(None)
+    } else {
+        create_run_workspace(&mut client, local_run_source(&fields.config.cwd), None)
+            .await
+            .map(Some)
     };
     let workspace_id = match workspace {
         Ok(Some(workspace)) => {
