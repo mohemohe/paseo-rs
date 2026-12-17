@@ -3414,6 +3414,7 @@ impl State {
             .retain(|id, _| workspace_ids.contains(id));
         self.prune_workspace_browsers(false);
         let mut focus_changed = false;
+        let mut promoted = false;
         for workspace in &self.workspaces {
             let layout = self.workspace_tabs.entry(workspace.id.clone()).or_default();
             let mut missing = workspace
@@ -3431,10 +3432,15 @@ impl State {
                 pane.slots.retain_mut(|slot| match slot {
                     WorkspaceTabSlot::Agent(id) => missing.remove(id.as_str()),
                     WorkspaceTabSlot::PendingAgent(id) => {
+                        if self.pending_archives.contains_key(id) {
+                            return false;
+                        }
                         if missing.remove(id.as_str()) {
                             if pane.selected.as_ref()
                                 == Some(&WorkspaceTabSlot::PendingAgent(id.clone()))
                             {
+                                promoted |=
+                                    workspace.id == self.selected_workspace && pane.id == old_focus;
                                 pane.selected = Some(WorkspaceTabSlot::Agent(id.clone()));
                             }
                             *slot = WorkspaceTabSlot::Agent(std::mem::take(id));
@@ -3478,8 +3484,22 @@ impl State {
                 && (old_focus != layout.focused_pane_id
                     || old_selection != layout.focused().selected);
         }
+        if let Some((ws, id)) = &self.layout.maximized_pane
+            && self
+                .workspace_tabs
+                .get(ws)
+                .and_then(|layout| layout.root.pane(*id))
+                .is_none()
+        {
+            self.layout.maximized_pane = None;
+        }
         if focus_changed {
+            // Listing the selected agent refreshes focus without changing the close target.
+            let actions = std::mem::take(&mut self.tab_actions);
             self.reconcile_pane_focus();
+            if promoted {
+                self.tab_actions.restore_confirmation(actions);
+            }
         }
     }
 

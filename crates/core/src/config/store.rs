@@ -224,10 +224,7 @@ fn parse_config_document(
     config_path: &Path,
     raw: &str,
 ) -> Result<(Value, ParsedPersistedConfig), ConfigError> {
-    let parsed = parse_config_text(raw).map_err(|error| ConfigError::InvalidJson {
-        path: config_path.to_path_buf(),
-        message: error,
-    })?;
+    let parsed = parse_config_json(config_path, raw)?;
     let validated = parse_config_value(&parsed).map_err(|issues| ConfigError::InvalidConfig {
         path: config_path.to_path_buf(),
         issues,
@@ -235,8 +232,43 @@ fn parse_config_document(
     Ok((parsed, validated))
 }
 
+pub(super) fn parse_config_json(config_path: &Path, raw: &str) -> Result<Value, ConfigError> {
+    parse_config_text(raw).map_err(|error| ConfigError::InvalidJson {
+        path: config_path.to_path_buf(),
+        message: error,
+    })
+}
+
 fn parse_config_value(parsed: &Value) -> Result<ParsedPersistedConfig, Vec<String>> {
     let (normalized, warnings) = normalize_config_value(parsed);
+    validate_normalized_config(normalized, warnings)
+}
+
+/// Keep the JSON representation for path edits, including loose fields and key order.
+pub(super) fn normalize_path_config(
+    mut config: Value,
+) -> Result<(Value, PersistedConfig), ConfigError> {
+    // Validate the normalized model, but keep legacy credentials in the editable JSON.
+    let parsed = parse_config_value(&config)
+        .map_err(|issues| ConfigError::InvalidConfig {
+            path: PathBuf::from("<config-json>"),
+            issues,
+        })?
+        .config;
+    // Host compatibility runs after validation. Use its result for precedence.
+    if let Some(daemon) = config.get_mut("daemon").and_then(Value::as_object_mut)
+        && let Some(hostnames) = parsed.daemon.as_ref().and_then(|d| d.hostnames.as_ref())
+        && daemon.shift_remove("allowedHosts").is_some()
+    {
+        daemon.insert("hostnames".into(), serde_json::json!(hostnames));
+    }
+    Ok((config, parsed))
+}
+
+fn validate_normalized_config(
+    normalized: Value,
+    warnings: Vec<String>,
+) -> Result<ParsedPersistedConfig, Vec<String>> {
     if let Err(issue) = validate_config_object_shapes(&normalized) {
         return Err(vec![format_config_issue(issue)]);
     }

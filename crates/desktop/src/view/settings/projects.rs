@@ -590,7 +590,9 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
             .center_y()
             .gap(8.)
             .child(preview.key("project-icon-preview"));
-        let enabled = d.icon_picker.is_none() && d.icon_response.is_none();
+        let enabled = d.icon_picker.is_none()
+            && d.icon_response.is_none()
+            && (state.managed_host.is_some() || !state.row_actions.project.is_saving());
         #[cfg(target_os = "macos")]
         {
             let label = tr(lang, "アイコンを変更…");
@@ -918,6 +920,34 @@ mod tests {
         let mut rt = rune::Runtime::new(s, crate::view, (1280., 2400.), rune::Env::new(true, 1.));
         rt.frame(0.);
         (rt, rx)
+    }
+
+    #[test]
+    fn t7_manager_icon_reset_waits_for_pending_write() {
+        let (mut rt, rx) = editor_runtime();
+        rt.click("project-edit-app");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::HostProjectConfigRead { .. })
+        ));
+        rt.update(|s, _| {
+            s.server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("projectCustomIcon".into());
+            s.row_actions
+                .project
+                .headers
+                .revisions
+                .insert("app".into(), (None, true));
+        });
+        rt.click("project-reset-icon");
+        let first = rx.try_recv().unwrap();
+        assert!(matches!(first, BridgeCommand::ProjectAction { .. }));
+        rt.frame(0.);
+        rt.click("project-reset-icon");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

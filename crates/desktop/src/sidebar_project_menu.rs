@@ -33,6 +33,10 @@ pub(crate) struct ProjectActions {
 }
 
 impl ProjectActions {
+    pub(crate) fn is_saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
     pub(crate) fn mock() -> Self {
         Self {
             supported: true,

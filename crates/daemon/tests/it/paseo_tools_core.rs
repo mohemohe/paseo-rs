@@ -145,10 +145,25 @@ async fn disabled_at_launch() {
     assert_no_server(json!({"pluginsEnabled":true,"agents":{"providers":{"claude":{"paseoTools":{"enabled":false}}}}})).await;
     assert_no_server(json!({"daemon":{"tools":{"enabled":false}}})).await;
     assert_no_server(json!({"daemon":{"mcp":{"injectIntoAgents":false}}})).await;
-    assert_no_server(json!({"daemon":{"tools":{"groups":{
-        "orchestration":false,"schedules":false,"changeRequests":false
-    }}}}))
+}
+
+#[tokio::test]
+async fn empty_catalog_gains_tools_without_relaunch() {
+    let mut f = Fixture::new(Some(json!({"daemon":{"tools":{"groups":{
+        "orchestration":false,"schedules":false,"changeRequests":false,"browser":false
+    }}}})))
     .await;
+    assert_eq!(f.initialize()["sdkMcpServers"], json!(["paseo"]));
+    assert!(f.tools_list_names().is_empty());
+    let id = f.id.clone();
+    f.set_config(json!({"tools":{"groups":{"orchestration":true}}}))
+        .await;
+    assert_catalog(f.relist_tools(&id).await, &[ORCHESTRATION]);
+    assert_eq!(
+        f.call_tool(&id, "list_hosts", json!({})).await["isError"],
+        false
+    );
+    f.shutdown().await;
 }
 
 #[tokio::test]

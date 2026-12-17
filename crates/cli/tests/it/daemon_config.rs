@@ -229,7 +229,7 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
     check_hint(
         cli_command(home),
         "restartCommand",
-        &format!("paseo-rs daemon stop --home {quoted} && paseo-rs daemon start --home {quoted}"),
+        &format!("paseo-rs daemon restart --home {quoted}"),
     );
     let mut remote = Command::new(binary::paseo_rs());
     remote
@@ -240,8 +240,11 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
         .arg("daemon");
     check_hint(
         remote,
-        "message",
-        "The daemon must be restarted by its owner.",
+        "restartCommand",
+        &format!(
+            "paseo-rs daemon restart --host {}",
+            json!(daemon.local_addr().to_string())
+        ),
     );
 
     let pid = home.join("paseo.pid");
@@ -270,4 +273,47 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
         "{data}"
     );
     shutdown_test_daemon(daemon).await;
+}
+
+#[test]
+fn legacy_hosts_are_read_set_and_unset_by_canonical_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let file = home.join("config.json");
+    let original = r#"{"daemon":{"allowedHosts":["a"]}}"#;
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let key = "daemon.hostnames";
+
+    std::fs::write(&file, original).unwrap();
+    assert_eq!(structured(home, &["get", key])["value"], json!(["a"]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    run_cli(home, &["unset", key]);
+    assert_eq!(saved(), json!({"daemon":{}}));
+
+    std::fs::write(&file, original).unwrap();
+    run_cli(home, &["set", key, r#"["b"]"#]);
+    assert_eq!(saved(), json!({"daemon":{"hostnames":["b"]}}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_hint_keeps_ssl_and_redacts_other_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start_test_daemon(&dir).await;
+    structured(dir.path(), &["set", "daemon.listen", "127.0.0.1:6790"]);
+    let address = daemon.local_addr();
+    let output = Command::new(binary::paseo_rs())
+        .env("PASEO_HOME", dir.path())
+        .env_remove("PASEO_HOST")
+        .arg("--host")
+        .arg(format!("tcp://{address}?ssl=false&token=secret"))
+        .args(["daemon", "reload", "--json"])
+        .output()
+        .unwrap();
+    shutdown_test_daemon(daemon).await;
+    assert!(output.status.success(), "{output:?}");
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        data["restartCommand"],
+        format!(r#"paseo-rs daemon restart --host "tcp://{address}?ssl=false&token=REDACTED""#)
+    );
 }

@@ -17,8 +17,15 @@ const DAY_MS: i64 = 86_400_000;
 fn midnight(ms: i64, offset: impl Fn(i64) -> i32) -> i64 {
     let shift = i64::from(offset(ms)) * 1000;
     let wall = (ms + shift).div_euclid(DAY_MS) * DAY_MS;
-    // Midnight may precede a daylight-saving transition on the same date.
-    wall - i64::from(offset(wall - shift)) * 1000
+    // Try the previous day's offset first so a repeated midnight resolves
+    // to its earlier occurrence. Verify it still applies at that instant.
+    let prior = offset(wall - shift - DAY_MS);
+    let candidate = wall - i64::from(prior) * 1000;
+    if offset(candidate) == prior {
+        candidate
+    } else {
+        wall - i64::from(offset(wall - shift)) * 1000
+    }
 }
 
 fn section(lang: Lang, updated: &str, today: i64, offset: impl Fn(i64) -> i32) -> &'static str {
@@ -38,6 +45,16 @@ fn section(lang: Lang, updated: &str, today: i64, offset: impl Fn(i64) -> i32) -
             _ => tr(lang, "以前"),
         }
     }
+}
+
+#[test]
+fn history_repeated_midnight_uses_first_instant() {
+    use crate::sidebar_model::iso_millis;
+    let first = iso_millis("2026-11-01T04:00:00Z").unwrap();
+    let second = first + 3_600_000;
+    let offset = |ms| if ms < second { -4 * 3600 } else { -5 * 3600 };
+    assert_eq!(midnight(first, offset), first);
+    assert_eq!(midnight(second, offset), first);
 }
 
 #[test]

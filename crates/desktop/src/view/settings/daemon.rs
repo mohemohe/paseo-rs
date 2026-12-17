@@ -577,6 +577,50 @@ mod tests {
     }
 
     #[test]
+    fn connected_hosts_offline_transition_keeps_update_disabled() {
+        use paseo_protocol::{HostDirectory, HostDirectorySelf, HostStatus};
+
+        let (mut rt, _rx) = connected_hosts_settings();
+        let mut hosts = crate::state::sample_connected_hosts();
+        let id = hosts[0].server_id.0.clone().unwrap();
+        rt.update(|s, _| {
+            s.select_settings_host(Some(id.clone()));
+            assert!(s.settings_online());
+            s.remote_settings.info = Some(ServerInfoView {
+                server_id: id,
+                features: ["daemonSelfUpdate".into()].into(),
+                version: Some("1.2.3".into()),
+                ..Default::default()
+            });
+        });
+        rt.frame(0.);
+        let update_disabled = |rt: &rune::Runtime<State>| {
+            rt.accessibility_tree().nodes.iter().find_map(|(_, node)| {
+                (node.author_id() == Some("settings-daemon-update")).then(|| node.is_disabled())
+            })
+        };
+        assert_eq!(update_disabled(&rt), Some(false));
+
+        hosts[0].status = HostStatus::Offline;
+        rt.update(|s, _| {
+            crate::state::apply_connected_hosts(
+                s,
+                "test-host".into(),
+                Ok(HostDirectory {
+                    self_host: HostDirectorySelf {
+                        server_id: "test-host".into(),
+                        label: "Manager".into(),
+                    },
+                    hosts,
+                }),
+            );
+        });
+        rt.frame(0.);
+        assert!(!rt.state.settings_online());
+        assert_eq!(update_disabled(&rt), Some(true));
+    }
+
+    #[test]
     fn connected_hosts_picker_routes_commands_and_ignores_previous_host_results() {
         use crate::bridge::BridgeEvent;
         let (mut rt, rx) = connected_hosts_settings();

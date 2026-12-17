@@ -188,6 +188,39 @@ mod tests {
     }
 
     #[test]
+    fn t5_password_reaches_existing_and_future_windows() {
+        let store = ManagerIdentities::default();
+        let open = || {
+            ManagerIdentity::for_window(&store, Path::new("home"), "endpoint", || {
+                identity_with_password(Some("old".into()))
+            })
+        };
+        let first = open();
+        let second = open();
+        sync_password(&first, "a", "a", true, Some("new".into()), &Ok((true, 1)));
+        assert_eq!(second.snapshot().password.as_deref(), Some("new"));
+        assert_eq!(open().snapshot().password.as_deref(), Some("new"));
+        sync_password(&second, "a", "a", true, None, &Ok((false, 0)));
+        assert_eq!(first.snapshot().password, None);
+        assert_eq!(open().snapshot().password, None);
+    }
+
+    #[test]
+    fn t5_password_is_scoped_to_home_and_resolved_endpoint() {
+        let store = ManagerIdentities::default();
+        let open = |home: &str, endpoint: &str| {
+            ManagerIdentity::for_window(&store, Path::new(home), endpoint, || {
+                identity_with_password(Some("old".into()))
+            })
+        };
+        let first = open("home-a", "one");
+        sync_password(&first, "a", "a", true, Some("new".into()), &Ok((true, 1)));
+        for other in [open("home-b", "one"), open("home-a", "two")] {
+            assert_eq!(other.snapshot().password.as_deref(), Some("old"));
+        }
+    }
+
+    #[test]
     fn change_reaches_existing_connector_clones() {
         let manager = manager();
         let connector = manager.clone();

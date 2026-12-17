@@ -130,6 +130,7 @@ pub fn cli_identity() -> paseo_client::ClientIdentity {
         env!("CARGO_PKG_VERSION"),
         "cli-client-id",
     );
+    identity.timeline_rewind_operations = true;
     identity.password =
         paseo_client::normalize_env_password(crate::home::env_var_raw("PASEO_PASSWORD"));
     identity

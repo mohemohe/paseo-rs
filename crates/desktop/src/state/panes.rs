@@ -701,6 +701,23 @@ mod tests {
     }
 
     #[test]
+    fn pane_reconciliation_clears_maximized_id_before_reuse() {
+        let mut s = two_agents();
+        let id = focused(&s);
+        s.toggle_pane_maximized(id);
+        assert!(s.maximized_pane().is_some());
+        // An archive can complete after the user switches workspaces.
+        s.selected_workspace = s.workspaces[1].id.clone();
+        s.workspaces[0].agents.retain(|agent| agent.id != A);
+        s.reconcile_workspace_tabs();
+        s.selected_workspace = WS.into();
+        assert!(s.layout.maximized_pane.is_none());
+        assert!(s.split_pane(Right));
+        assert_eq!(focused(&s), id);
+        assert!(s.maximized_pane().is_none());
+    }
+
+    #[test]
     fn split_panes_maximize_is_transient_and_workspace_scoped() {
         let mut s = two_agents();
         let id = focused(&s);

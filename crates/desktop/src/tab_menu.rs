@@ -22,6 +22,12 @@ pub(crate) struct TabActions {
     input: TextEdit,
 }
 
+impl TabActions {
+    pub(crate) fn restore_confirmation(&mut self, previous: Self) {
+        self.confirm = previous.confirm;
+    }
+}
+
 pub(crate) fn resume_command(provider: &str, session_id: &str) -> Option<String> {
     let id = session_id.trim();
     if id.is_empty() {
@@ -89,9 +95,7 @@ pub(crate) fn close(s: &mut State, tab: Slot) -> bool {
 }
 
 fn archive_id<'a>(s: &State, tab: &'a Slot) -> Option<&'a str> {
-    let Slot::Agent(id) = tab else {
-        return None;
-    };
+    let id = tab.agent_id()?;
     agent(s, id)
         .is_none_or(|a| a.parent_agent_id.is_none())
         .then_some(id)
@@ -269,8 +273,17 @@ pub(crate) fn archive_agent_tab(s: &mut State, id: &str) -> bool {
 }
 
 fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
-    tabs.retain(|tab| {
-        s.selected_workspace_tabs().contains(tab) && !matches!(tab, Slot::PendingAgent(_))
+    let current = s.selected_workspace_tabs();
+    tabs.retain_mut(|tab| {
+        if let Slot::PendingAgent(id) = tab
+            && let Some(listed) = current
+                .iter()
+                .find(|slot| matches!(slot, Slot::Agent(a) if a == id))
+        {
+            *tab = listed.clone();
+            return true;
+        }
+        current.contains(tab)
     });
     let agents: Vec<_> = tabs
         .iter()
@@ -311,7 +324,7 @@ fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
         }
     }
     for (index, slot) in order.iter().enumerate() {
-        if let Slot::Agent(id) = slot
+        if let Slot::Agent(id) | Slot::PendingAgent(id) = slot
             && tabs.contains(slot)
         {
             if !archive_children && archive_id(s, slot).is_none() {
@@ -321,13 +334,15 @@ fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
             let pane_id = s.workspace_tabs[&ws].focused_pane_id;
             s.pending_archives
                 .insert(id.clone(), (ws.clone(), pane_id, index));
-            if !s.live_mode {
+        }
+    }
+    if tabs.iter().any(|tab| tab.agent_id().is_some()) {
+        s.reconcile_workspace_tabs();
+        if !s.live_mode {
+            for id in tabs.iter().filter_map(Slot::agent_id) {
                 s.finish_tab_archive(id, None);
             }
         }
-    }
-    if tabs.iter().any(|tab| matches!(tab, Slot::Agent(_))) {
-        s.reconcile_workspace_tabs();
     }
     let lost_agent = tabs.contains(&Slot::Agent(s.selected_agent.clone()));
     if lost_agent {
@@ -892,6 +907,39 @@ mod tests {
             },
         );
         assert!(close_warning(&s, &tabs, false).is_none());
+    }
+
+    #[test]
+    fn pane_reconciliation_closes_pending_agent_even_after_promotion() {
+        for listed in [false, true] {
+            let mut s = State::default();
+            assert!(s.split_pane(crate::state::PaneDirection::Right));
+            let key = s.selected_composer_key().unwrap();
+            crate::composer::agent_created(&mut s, &key.workspace_id, &key.agent_id, "created");
+            assert_eq!(
+                s.selected_workspace_tabs(),
+                [Slot::PendingAgent("created".into())]
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.live_mode = true;
+            s.bridge_commands = Some(tx);
+            assert!(s.close_pane());
+            if listed {
+                let mut rows = s.workspaces.clone();
+                rows[0].agents.push(AgentSession {
+                    id: "created".into(),
+                    ..Default::default()
+                });
+                s.replace_live_workspaces(rows);
+                assert_eq!(s.selected_workspace_tabs(), [Slot::Agent("created".into())]);
+            }
+            let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
+            commit_close(&mut s, tabs);
+            assert!(!s.can_maximize_pane());
+            assert!(rx.try_iter().any(|command| {
+                command == BridgeCommand::ArchiveAgents(vec!["created".into()])
+            }));
+        }
     }
 
     #[test]

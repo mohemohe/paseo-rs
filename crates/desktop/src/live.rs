@@ -983,6 +983,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         crate::plugin_icons::snapshot_icons(&payload.entries),
                     );
                 }
+                // Pushes can be cwd-specific or hash-only. Fetch the host-wide snapshot
+                // without resetting the settings editor or clearing the previous entries.
+                if state.settings_target_server_id() == Some(&server_id) {
+                    crate::state::send_host_command(
+                        state,
+                        BridgeCommand::FetchHostProviders { server_id: server_id.clone() },
+                    );
+                }
                 composer::catalog_update(state, &server_id, *payload)
             }
             BridgeEvent::ProviderIconsHydrated {
@@ -1528,6 +1536,40 @@ mod host_tests {
             }
             assert!(rt.state.restart_deadline.is_none());
         }
+    }
+
+    #[test]
+    fn t5_provider_update_refetches_loading_host() {
+        let mut state = State::default();
+        request_host_providers(&mut state);
+        let entries = state.host_providers.as_mut().unwrap().as_mut().unwrap();
+        entries[0].status = "loading".into();
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, requests) = std::sync::mpsc::channel();
+        state.live_mode = true;
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        state.server_info = Some(ServerInfoView {
+            server_id: "server".into(),
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        events.send(BridgeEvent::ProvidersUpdated {
+            server_id: "server".into(),
+            payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
+                subscription_id: None,
+                cwd: None,
+                entries: vec![],
+                compact_snapshot: None,
+                snapshot_hash: Some("ready".into()),
+                fetched_at: None,
+                generated_at: "now".into(),
+            }),
+        }).unwrap();
+        rt.update(|state, tx| { poll(state, 0.0, tx); });
+        assert!(requests.try_iter().any(|command| matches!(
+            command, BridgeCommand::FetchHostProviders { server_id } if server_id == "server"
+        )));
     }
 
     #[test]

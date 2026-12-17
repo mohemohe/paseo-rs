@@ -11,7 +11,7 @@ async fn setup(script: &str) -> (TempDir, DaemonHandle, String) {
     let fake = fake_claude::find().expect("fake Claude is required for agent logs tests");
     let home = tempfile::tempdir().unwrap();
     let config = json!({"agents":{"providers":{"claude":{
-        "command":[fake],"env":{"PASEO_FAKE_CLAUDE_SCRIPT":script}
+        "command":[fake],"env":{"PASEO_FAKE_CLAUDE_SCRIPT":script,"CLAUDE_CONFIG_DIR":home.path().join("claude")}
     }}}});
     fs::write(home.path().join("config.json"), config.to_string()).unwrap();
     let daemon = timeout(
@@ -181,6 +181,57 @@ mod streaming {
         assert_eq!(rows[0]["id"], id);
         assert_eq!(rows[0]["status"], "running");
         cli(h, &["stop", &id], 0).await;
+        timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rewind_notifies_follow_and_attach() {
+        let (home, daemon, id) = setup("rewind").await;
+        let h = home.path();
+        let history: Value =
+            serde_json::from_str(&cli(h, &["logs", &id, "--json"], 0).await).unwrap();
+        let prompt = history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "user_message")
+            .unwrap();
+        let message_id = prompt["messageId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{prompt}"));
+        let mut logs = Reader::spawn(h, &["logs", &id, "-f"]);
+        logs.until("Following logs").await;
+        let mut attach = Reader::spawn(h, &["attach", &id]);
+        attach.until("Attached to agent").await;
+
+        let mut client = paseo_client::DaemonClient::connect(
+            &daemon.local_addr().to_string(),
+            h,
+            TIMEOUT,
+            &paseo_client::ClientIdentity::new(
+                paseo_protocol::ClientType::Cli,
+                "rewind-test",
+                "0",
+                "rewind-test-id",
+            ),
+        )
+        .await
+        .unwrap();
+        client
+            .rewind_agent(
+                &id,
+                message_id,
+                paseo_protocol::AgentRewindMode::Conversation,
+            )
+            .await
+            .unwrap();
+        client.close().await;
+        let notice =
+            "[Conversation rewound; output since the rewound message is no longer current]\n";
+        logs.until(notice).await;
+        attach.until(notice).await;
+        logs.stop("-INT", false).await;
+        attach.stop("-INT", true).await;
         timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
     }
 

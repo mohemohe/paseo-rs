@@ -2,7 +2,8 @@ use std::{fmt, fs, io, path::Path};
 
 use serde_json::{Value, json};
 
-use super::{default_persisted_config, parse_persisted_config_str};
+use super::default_persisted_config;
+use super::store::{normalize_path_config, parse_config_json};
 use crate::private_files::write_private_file_atomic;
 
 #[derive(Debug)]
@@ -124,8 +125,10 @@ fn read(home: &Path, defaults: bool) -> Result<Value, ConfigPathError> {
             )));
         }
     };
-    parse_persisted_config_str(&raw).map_err(ConfigPathError::new)?;
-    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).map_err(ConfigPathError::new)
+    let input =
+        parse_config_json(Path::new("<config-json>"), &raw).map_err(ConfigPathError::new)?;
+    let (config, _) = normalize_path_config(input).map_err(ConfigPathError::new)?;
+    Ok(config)
 }
 
 /// Read the configured value without writing or introducing defaults.
@@ -183,12 +186,11 @@ fn edit(home: &Path, path: &str, value: Option<Value>) -> Result<(), ConfigPathE
     if let Some(value) = value {
         object.insert(leaf.to_owned(), value);
     } else {
-        object.remove(leaf);
+        object.shift_remove(leaf);
     }
-    // Validate through the store, but retain unmodified legacy keys and values
-    // that would otherwise be transformed by typed serialization.
+    // A replacement object can itself introduce legacy keys.
+    let (config, persisted) = normalize_path_config(config).map_err(ConfigPathError::new)?;
     let data = serde_json::to_string_pretty(&config).map_err(ConfigPathError::new)? + "\n";
-    let persisted = parse_persisted_config_str(&data).map_err(ConfigPathError::new)?;
     if let Some(listen) = persisted.daemon.and_then(|daemon| daemon.listen) {
         super::listen::validate_listen_syntax(&listen)
             .map_err(|reason| ConfigPathError::new(format!("Invalid daemon.listen: {reason}")))?;
@@ -202,6 +204,56 @@ fn edit(home: &Path, path: &str, value: Option<Value>) -> Result<(), ConfigPathE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_edits_preserve_legacy_openai_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file = home.join("config.json");
+        let openai = json!({"apiKey": "legacy-test-key"});
+        let config = json!({"providers": {"openai": openai}});
+        fs::write(&file, config.to_string()).unwrap();
+
+        set_persisted_config_value(home, "pluginsEnabled", json!(false)).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["providers"]["openai"], openai);
+        unset_persisted_config_value(home, "pluginsEnabled").unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved, config);
+    }
+
+    #[test]
+    fn canonical_hosts_win_and_migrate_on_unrelated_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file = home.join("config.json");
+        let raw = r#"{"daemon":{"allowedHosts":["old"],"listen":"0","hostnames":true,"auth":{}}}"#;
+        fs::write(&file, raw).unwrap();
+        let expected = json!({"listen":"0","hostnames":true,"auth":{}});
+        assert_eq!(
+            get_persisted_config_value(home, None).unwrap().unwrap()["daemon"],
+            expected
+        );
+        assert_eq!(
+            get_persisted_config_value(home, Some("daemon.allowedHosts")).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        set_persisted_config_value(home, "pluginsEnabled", json!(false)).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved["daemon"].to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn replacement_daemon_migrates_legacy_hosts_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::write(home.join("config.json"), "{}").unwrap();
+        set_persisted_config_value(home, "daemon", json!({"allowedHosts":["a"]})).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(home.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved, json!({"daemon":{"hostnames":["a"]}}));
+    }
 
     #[test]
     fn missing_then_edit_and_unset() {
@@ -295,7 +347,7 @@ mod tests {
         let saved = get_persisted_config_value(home, None).unwrap().unwrap();
         assert_eq!(
             saved["daemon"],
-            serde_json::from_str::<Value>(raw).unwrap()["daemon"]
+            json!({"auth": {}, "hostnames": ["example.org"]})
         );
         assert!(saved.get("version").is_none());
     }
