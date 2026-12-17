@@ -260,14 +260,17 @@ fn move_noreplace(stage: &Path, live: &Path) -> io::Result<()> {
 }
 
 // A crash between create_dir(live) and rename in move_noreplace leaves an
-// empty directory at live. Only that leftover is cleared; any non-empty live
-// stays as an existing entry.
+// empty directory at live. Only that leftover is cleared, and only when the
+// staged source is itself a real directory (move_noreplace creates live only
+// for directories; files and symlinks do not go through create_dir). A
+// non-directory source or a non-empty live stays as an existing entry.
 fn restore_staged_move(stage: &Path, live: &Path) -> io::Result<()> {
     match move_noreplace(stage, live) {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let empty_dir =
-                metadata(live)?.is_some_and(|m| m.is_dir()) && fs::read_dir(live)?.next().is_none();
-            if !empty_dir || metadata(stage)?.is_none() {
+            let stage_is_dir = metadata(stage)?.is_some_and(|m| m.file_type().is_dir());
+            let empty_dir = metadata(live)?.is_some_and(|m| m.file_type().is_dir())
+                && fs::read_dir(live)?.next().is_none();
+            if !stage_is_dir || !empty_dir {
                 return Err(err);
             }
             fs::remove_dir(live)?;
@@ -1125,6 +1128,38 @@ mod tests {
         move_noreplace(&stage, &live).unwrap();
         assert!(!stage.exists());
         assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_preserves_empty_live_for_staged_file() {
+        let home = tempfile::tempdir().unwrap();
+        let live = home.path().join("live");
+        let stage = home.path().join("stage");
+        fs::create_dir(&live).unwrap();
+        fs::write(&stage, "old file").unwrap();
+        assert_eq!(
+            restore_staged_move(&stage, &live).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(fs::read_dir(&live).unwrap().next().is_none());
+        assert_eq!(fs::read(&stage).unwrap(), b"old file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_preserves_empty_live_for_staged_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let live = home.path().join("live");
+        let stage = home.path().join("stage");
+        fs::create_dir(&live).unwrap();
+        std::os::unix::fs::symlink("target", &stage).unwrap();
+        assert_eq!(
+            restore_staged_move(&stage, &live).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(fs::read_dir(&live).unwrap().next().is_none());
+        assert_eq!(fs::read_link(&stage).unwrap(), Path::new("target"));
     }
 
     #[test]

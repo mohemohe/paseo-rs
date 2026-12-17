@@ -76,20 +76,6 @@ impl ListenerReload<'_> {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct ListenerCheck(Arc<Manager>);
-
-impl ListenerCheck {
-    pub(super) async fn owns(&self, host: &str, port: u16) -> std::io::Result<bool> {
-        if !self.0.has_port(port) {
-            return Ok(false);
-        }
-        let host = host.trim_matches(['[', ']']);
-        let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
-        Ok(self.0.owns_destination(&addresses))
-    }
-}
-
 impl Network {
     pub(super) fn new(interfaces: Arc<dyn NetworkInterfaces>, main: Option<SocketAddr>) -> Self {
         Self {
@@ -164,10 +150,6 @@ impl Network {
         }
         let (sender, receiver) = mpsc::channel(32);
         self.listeners.sender.set(sender).expect("one accept loop");
-        services
-            .workspace
-            .tunnels()
-            .set_listener_check(ListenerCheck(self.listeners.clone()));
         self.changes.lock().await.startup = listen.to_owned();
         for address in extras {
             self.listeners.add(address).await;

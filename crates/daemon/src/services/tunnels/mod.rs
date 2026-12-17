@@ -47,7 +47,6 @@ struct State {
     providers: BTreeMap<String, Arc<dyn TunnelProvider>>,
     active: HashMap<String, Entry>,
     observers: HashMap<String, mpsc::UnboundedSender<TunnelExposure>>,
-    listener_check: super::network_tunnel::ListenerCheck,
     listener: Option<Listener>,
     shutdown: bool,
 }
@@ -97,10 +96,6 @@ fn http_url(url: &str) -> bool {
 }
 
 impl TunnelService {
-    pub(super) fn set_listener_check(&self, check: super::network_tunnel::ListenerCheck) {
-        self.0.lock().unwrap().listener_check = check;
-    }
-
     pub(crate) fn configure(&self, providers: Vec<Arc<dyn TunnelProvider>>, listener: Listener) {
         let mut state = self.0.lock().unwrap();
         state.listener = Some(listener);
@@ -216,17 +211,6 @@ impl TunnelService {
             return Err(TunnelError::new(
                 "invalid_target",
                 "Tunnel target port must be an integer between 1 and 65535 (got 0)",
-            ));
-        }
-        let listeners = self.0.lock().unwrap().listener_check.clone();
-        if listeners
-            .owns(host, input.port)
-            .await
-            .map_err(|_| TunnelError::new("invalid_target", "Could not resolve tunnel target"))?
-        {
-            return Err(TunnelError::new(
-                "invalid_target",
-                "Tunnel target must not be the daemon's own listener",
             ));
         }
         let id = input.id.map_or_else(

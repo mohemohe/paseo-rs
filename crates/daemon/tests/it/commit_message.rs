@@ -1,8 +1,9 @@
 //! Checkout commits over the websocket transport with a recording, offline generator.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,12 +61,13 @@ async fn commit(
     commit_with_home_config(request, response, expected, None).await
 }
 
-async fn commit_with_home_config(
-    mut request: Value,
-    response: Option<&'static str>,
-    expected: Result<&str, &str>,
-    home_config: Option<&str>,
-) -> Vec<CommitMessageRequest> {
+struct Fixture {
+    home: tempfile::TempDir,
+    _checkout: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+fn prepare_fixture(home_config: Option<&str>) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     if let Some(config) = home_config {
         fs::write(home.path().join("config.json"), config).unwrap();
@@ -95,14 +97,25 @@ async fn commit_with_home_config(
     fs::write(repo.join("other.txt"), "unrelated change\n").unwrap();
     git(&repo, &["add", "other.txt"]);
     fs::write(repo.join("widget.txt"), "new component\n").unwrap();
+    Fixture {
+        home,
+        _checkout: checkout,
+        repo,
+    }
+}
 
-    let fake = Arc::new(Fake {
-        response,
-        requests: Mutex::default(),
-    });
+async fn run_commit(
+    fixture: Fixture,
+    generator: Arc<dyn CommitMessageGenerator>,
+    claude_usage: Arc<dyn ClaudeUsageBackend>,
+    mut request: Value,
+    expected: Result<&str, &str>,
+) -> PathBuf {
+    let repo = fixture.repo.clone();
+    let home = fixture.home.path();
     let daemon = start_daemon_with_integrations(
         DaemonConfig {
-            paseo_home: home.path().to_owned(),
+            paseo_home: home.to_owned(),
             listen: "0".into(),
         },
         DaemonIntegrations {
@@ -110,13 +123,13 @@ async fn commit_with_home_config(
                 paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
             ),
             tunnels: Vec::new(),
-            gh_program: home.path().join("nonexistent-gh"),
-            ssh_program: home.path().join("nonexistent-ssh"),
+            gh_program: home.join("nonexistent-gh"),
+            ssh_program: home.join("nonexistent-ssh"),
             tea_program: "/nonexistent/paseo-tests/tea".into(),
-            glab_program: home.path().join("nonexistent-glab"),
+            glab_program: home.join("nonexistent-glab"),
             git_poll_interval: Duration::from_secs(60),
-            claude_usage: fake.clone(),
-            commit_message_generator: fake.clone(),
+            claude_usage,
+            commit_message_generator: generator,
         },
     )
     .await
@@ -149,11 +162,66 @@ async fn commit_with_home_config(
         }
     }
     daemon.shutdown().await.unwrap();
+    repo
+}
+
+async fn commit_with_home_config(
+    request: Value,
+    response: Option<&'static str>,
+    expected: Result<&str, &str>,
+    home_config: Option<&str>,
+) -> Vec<CommitMessageRequest> {
+    let fixture = prepare_fixture(home_config);
+    let fake = Arc::new(Fake {
+        response,
+        requests: Mutex::default(),
+    });
+    let repo = run_commit(fixture, fake.clone(), fake.clone(), request, expected).await;
     let requests = std::mem::take(&mut *fake.requests.lock().unwrap());
     for request in &requests {
         assert_eq!(request.cwd, repo);
     }
     requests
+}
+
+struct OffWorkerCheck {
+    handle: tokio::runtime::Handle,
+    answered: AtomicBool,
+}
+
+impl OffWorkerCheck {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            handle: tokio::runtime::Handle::current(),
+            answered: AtomicBool::new(false),
+        })
+    }
+}
+
+impl CommitMessageGenerator for OffWorkerCheck {
+    fn generate(&self, _request: CommitMessageRequest) -> Result<String, CommitMessageError> {
+        // On a single-threaded runtime, blocking an async worker here prevents
+        // this spawned task from sending. A dedicated blocking thread leaves the
+        // worker free to run it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.handle.spawn(async move {
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            self.answered.store(true, Ordering::SeqCst);
+        }
+        Ok("Add widget".to_owned())
+    }
+}
+
+impl ClaudeUsageBackend for OffWorkerCheck {
+    fn read_credentials(&self) -> Option<ClaudeCredentials> {
+        None
+    }
+
+    fn fetch(&self, _: &str, _: &str) -> Result<ClaudeHttpResponse, String> {
+        panic!("unexpected Claude usage request")
+    }
 }
 
 #[tokio::test]
@@ -259,4 +327,22 @@ async fn long_generated_body_falls_back() {
     )
     .await;
     assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn generation_runs_off_the_async_worker_thread() {
+    let fixture = prepare_fixture(None);
+    let generator = OffWorkerCheck::new();
+    run_commit(
+        fixture,
+        generator.clone(),
+        generator.clone(),
+        json!({"paths": ["widget.txt"]}),
+        Ok("Add widget"),
+    )
+    .await;
+    assert!(
+        generator.answered.load(Ordering::SeqCst),
+        "commit message generation blocked the async worker thread"
+    );
 }
