@@ -1321,6 +1321,7 @@ impl WorkspaceAgentReceipt {
                 Ok(AgentLaunch {
                     snapshot: agent,
                     prompt_started,
+                    ..
                 }) => {
                     record.snapshot.agent = Some(Box::new(agent));
                     if prompt_started {

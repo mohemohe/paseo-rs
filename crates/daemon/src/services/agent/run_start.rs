@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 /// Upstream `AGENT_RUN_START_TIMEOUT_MS`.
 pub(super) const AGENT_RUN_START_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(super) type RunStart = oneshot::Receiver<Result<(), String>>;
+pub(crate) type RunStart = oneshot::Receiver<Result<(), String>>;
 
 #[derive(Default)]
 pub(super) struct RunStartWaiters {
@@ -54,21 +54,41 @@ impl RunStartWaiters {
     }
 }
 
+pub(super) enum RunStartFailure {
+    Rejected(String),
+    TimedOut(String),
+}
+
+pub(super) async fn wait_for_run_start_detailed(
+    started: RunStart,
+    provider: &str,
+    agent_id: &str,
+    timeout: Duration,
+) -> Result<(), RunStartFailure> {
+    match tokio::time::timeout(timeout, started).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(error))) => Err(RunStartFailure::Rejected(error)),
+        Ok(Err(_)) => Err(RunStartFailure::Rejected(format!(
+            "Agent {agent_id} run finished before starting"
+        ))),
+        Err(_) => Err(RunStartFailure::TimedOut(format!(
+            "{provider} run did not start within {} seconds (phase: run start)",
+            timeout.as_secs()
+        ))),
+    }
+}
+
 pub(super) async fn wait_for_run_start(
     started: RunStart,
     provider: &str,
     agent_id: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    match tokio::time::timeout(timeout, started).await {
-        Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(error))) => Err(error),
-        Ok(Err(_)) => Err(format!("Agent {agent_id} run finished before starting")),
-        Err(_) => Err(format!(
-            "{provider} run did not start within {} seconds (phase: run start)",
-            timeout.as_secs()
-        )),
-    }
+    wait_for_run_start_detailed(started, provider, agent_id, timeout)
+        .await
+        .map_err(|failure| match failure {
+            RunStartFailure::Rejected(error) | RunStartFailure::TimedOut(error) => error,
+        })
 }
 
 #[cfg(test)]
@@ -135,5 +155,31 @@ mod tests {
             wait_for_run_start(started, "claude", "a1", Duration::from_secs(1)).await,
             Err("claude run did not start within 1 seconds (phase: run start)".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn detailed_reports_rejected_start() {
+        let mut waiters = RunStartWaiters::default();
+        let started = waiters.register("turn-1".to_owned());
+        waiters.rejected("turn-1", "boom".to_owned());
+        match wait_for_run_start_detailed(started, "claude", "a1", Duration::from_secs(1)).await {
+            Err(RunStartFailure::Rejected(error)) => assert_eq!(error, "boom"),
+            Err(RunStartFailure::TimedOut(error)) => panic!("unexpected timeout: {error}"),
+            Ok(()) => panic!("expected rejection"),
+        }
+    }
+
+    #[tokio::test]
+    async fn detailed_reports_timeout() {
+        let mut waiters = RunStartWaiters::default();
+        let started = waiters.register("turn-1".to_owned());
+        match wait_for_run_start_detailed(started, "claude", "a1", Duration::from_secs(1)).await {
+            Err(RunStartFailure::TimedOut(error)) => assert_eq!(
+                error,
+                "claude run did not start within 1 seconds (phase: run start)"
+            ),
+            Err(RunStartFailure::Rejected(error)) => panic!("unexpected rejection: {error}"),
+            Ok(()) => panic!("expected timeout"),
+        }
     }
 }

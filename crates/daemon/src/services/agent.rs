@@ -23,7 +23,7 @@ mod recent;
 mod restart_recovery;
 mod resume;
 mod rewind;
-mod run_start;
+pub(super) mod run_start;
 mod timeline_search;
 mod tool_actions;
 mod turn_metrics;
@@ -213,6 +213,7 @@ fn default_agent_resumer() -> AgentResumer {
 pub(super) struct AgentLaunch {
     pub(super) snapshot: AgentSnapshot,
     pub(super) prompt_started: bool,
+    pub(super) run_start: Option<run_start::RunStart>,
 }
 
 pub(super) struct AgentLaunchError {
@@ -1230,13 +1231,30 @@ impl AgentService {
         connection: Option<SessionContext>,
     ) -> Result<AgentLaunch, String> {
         let service = self.clone();
-        self.run_creation_task(async move {
-            service
-                .launch_agent(request, workspace_prompt, None, None, connection)
-                .await
-                .map_err(|error| error.message)
-        })
-        .await
+        let mut launch = self
+            .run_creation_task(async move {
+                service
+                    .launch_agent(request, workspace_prompt, None, None, connection)
+                    .await
+                    .map_err(|error| error.message)
+            })
+            .await?;
+        // The session monitor is released before its launch returns, so the
+        // initial turn can open while the creation response is still pending.
+        if let Some(started) = launch.run_start.take() {
+            let agent_id = launch.snapshot.id.clone();
+            if let Err(error) = run_start::wait_for_run_start(
+                started,
+                "claude",
+                &agent_id,
+                run_start::AGENT_RUN_START_TIMEOUT,
+            )
+            .await
+            {
+                eprintln!("Failed to run initial prompt: agent_id={agent_id} error={error}");
+            }
+        }
+        Ok(launch)
     }
 
     pub(super) fn set_schedule_service(&self, schedules: Weak<ScheduleService>) {
@@ -1396,7 +1414,11 @@ impl AgentService {
             prompt.set_caller(NonEmptyString::new(id.clone())?);
         }
         let prepared = workspace_create::WorkspacePrompt { prompt, receipt };
-        let agent = self
+        // Standalone creations from a client connection keep the created agent
+        // when its initial prompt does not start; tool and schedule creations
+        // report the start failure (upstream "throw" / "return-error").
+        let client_creation = connection.is_some();
+        let mut agent = self
             .launch_agent(
                 request,
                 Some(prepared),
@@ -1409,6 +1431,25 @@ impl AgentService {
         // stays at the prompt boundary so it cannot be sent again on retry.
         if let Some(error) = &agent.snapshot.last_error {
             return Err(error.clone().into());
+        }
+        if let Some(started) = agent.run_start.take() {
+            let wait = run_start::wait_for_run_start(
+                started,
+                "claude",
+                &agent.snapshot.id,
+                run_start::AGENT_RUN_START_TIMEOUT,
+            )
+            .await;
+            if let Err(error) = wait {
+                if client_creation {
+                    eprintln!(
+                        "Failed to run initial prompt: agent_id={} error={error}",
+                        agent.snapshot.id
+                    );
+                } else {
+                    return Err(error.into());
+                }
+            }
         }
         Ok(agent)
     }
@@ -1892,7 +1933,7 @@ impl AgentService {
             request.fields.config.mode_id.clone(),
         );
         let prompt_started = initial_turn.is_some();
-        let (_, monitor) = spawn_held_session_monitor(
+        let (_, monitor, run_start) = spawn_held_session_monitor(
             inner.clone(),
             agent_id,
             session,
@@ -1909,6 +1950,7 @@ impl AgentService {
             AgentLaunch {
                 snapshot,
                 prompt_started,
+                run_start,
             },
             monitor,
         ))
@@ -6026,7 +6068,7 @@ async fn spawn_session_monitor(
     record: &StoredAgentRecord,
     effective_options: paseo_protocol::ProviderOptions,
 ) -> mpsc::Sender<SessionCommand> {
-    let (commands, monitor) = spawn_held_session_monitor(
+    let (commands, monitor, _) = spawn_held_session_monitor(
         inner.clone(),
         agent_id.clone(),
         session,
@@ -6050,7 +6092,11 @@ async fn spawn_held_session_monitor(
     record: &StoredAgentRecord,
     initial_turn: Option<String>,
     effective_options: paseo_protocol::ProviderOptions,
-) -> (mpsc::Sender<SessionCommand>, SessionMonitorRelease) {
+) -> (
+    mpsc::Sender<SessionCommand>,
+    SessionMonitorRelease,
+    Option<run_start::RunStart>,
+) {
     // The actor owns the live child session, but only weakly references the
     // service. Client disconnects never own agent processes; when the daemon
     // drops the service, `AgentServiceInner::drop` aborts these actors and
@@ -6061,21 +6107,24 @@ async fn spawn_held_session_monitor(
         .fetch_add(1, Ordering::Relaxed);
     let (torn_down, torn_down_receiver) = watch::channel(false);
     let (registered, registration) = oneshot::channel::<()>();
-    {
+    let run_start = {
         let mut state = inner.state.lock().await;
-        state.live.insert(
-            agent_id.clone(),
-            LiveAgentState {
-                effective_options,
-                slash_commands: session.list_commands(),
-                internal: record.internal == Some(true),
-                pending_turn_ids: initial_turn.into_iter().collect(),
-                session_generation: generation,
-                runtime_opened_at: crate::router::unix_time_ms(),
-                ..LiveAgentState::default()
-            },
-        );
-    }
+        let mut live = LiveAgentState {
+            effective_options,
+            slash_commands: session.list_commands(),
+            internal: record.internal == Some(true),
+            pending_turn_ids: initial_turn.iter().cloned().collect(),
+            session_generation: generation,
+            runtime_opened_at: crate::router::unix_time_ms(),
+            ..LiveAgentState::default()
+        };
+        // Register before the monitor can process the initial turn's start.
+        let run_start = initial_turn
+            .as_ref()
+            .map(|turn_id| live.run_start_waiters.register(turn_id.clone()));
+        state.live.insert(agent_id.clone(), live);
+        run_start
+    };
     let policy = record
         .config
         .as_option()
@@ -6115,7 +6164,7 @@ async fn spawn_held_session_monitor(
             torn_down: torn_down_receiver,
         },
     );
-    (commands, SessionMonitorRelease(registered))
+    (commands, SessionMonitorRelease(registered), run_start)
 }
 
 fn is_terminal_turn_event(event: &AgentStreamEvent) -> bool {
@@ -7828,6 +7877,15 @@ async fn flush_agent_queue(
                 } else {
                     PromptDisposition::TurnStarted
                 };
+                let started = if matches!(disposition, PromptDisposition::TurnStarted) {
+                    let mut state = inner.state.lock().await;
+                    state
+                        .live
+                        .get_mut(agent_id)
+                        .map(|live| live.run_start_waiters.register(turn_id.clone()))
+                } else {
+                    None
+                };
                 for item in &items {
                     note_queued_message_delivered(
                         &inner,
@@ -7857,6 +7915,29 @@ async fn flush_agent_queue(
                     .map(|(_, prompt)| prompt.text.as_str());
                 record_user_message(inner.clone(), agent_id, user_text).await;
                 finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
+                if let Some(started) = started {
+                    let agent_id = agent_id.to_owned();
+                    // The actor must keep processing events; a refused start is a delivery
+                    // failure, while a timeout stays an abort (the provider may still run).
+                    tokio::spawn(async move {
+                        match run_start::wait_for_run_start_detailed(
+                            started,
+                            "claude",
+                            &agent_id,
+                            run_start::AGENT_RUN_START_TIMEOUT,
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(run_start::RunStartFailure::Rejected(error)) => {
+                                eprintln!(
+                                    "Agent message delivery failed: agent_id={agent_id} error={error}"
+                                );
+                            }
+                            Err(run_start::RunStartFailure::TimedOut(_)) => {}
+                        }
+                    });
+                }
                 QueueFlushOutcome::Owned
             }
             Err(error) if ack.is_some() && !provider_session_live(session) => {
