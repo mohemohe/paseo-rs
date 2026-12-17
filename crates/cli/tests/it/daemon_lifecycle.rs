@@ -123,15 +123,32 @@ fn remote_shutdown_acknowledged_before_exit() {
 }
 
 #[test]
-fn foreground_listen_override_survives_config_edit() {
+fn removed_launch_options_and_stopped_restart() {
     let home = Home::new();
+    for command in ["start", "restart"] {
+        let output = home.run(&[command, "--port", "1", "--json"]);
+        assert_eq!(output.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "REMOVED_LAUNCH_OPTION");
+        assert_eq!(
+            error["error"]["message"],
+            "--port was removed. Use paseo daemon config set daemon.listen <value> --home <path>, then start or restart. Deployment environment overrides belong to paseo daemon run."
+        );
+    }
+    let output = home.run(&["restart", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "DAEMON_NOT_RUNNING");
+}
+
+fn foreground(home: &Home) -> std::process::Child {
     let mut child = Command::new(binary::paseo_rs())
         .env("PASEO_HOME", home.0.path())
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_DESKTOP_MANAGED")
-        .env_remove("PASEO_LISTEN")
+        .env("PASEO_LISTEN", "127.0.0.1:0")
         .env_remove("PORT")
-        .args(["daemon", "run", "--listen", "127.0.0.1:0", "--home"])
+        .args(["daemon", "run", "--home"])
         .arg(home.0.path())
         .stdin(Stdio::null())
         .spawn()
@@ -153,6 +170,41 @@ fn foreground_listen_override_survives_config_edit() {
         );
         thread::sleep(Duration::from_millis(50));
     }
+    child
+}
+
+#[test]
+fn foreground_restart_preserves_listen_override() {
+    let home = Home::new();
+    let mut child = foreground(&home);
+    let before = home.json(&["status"]);
+    let listen = before["listen"].as_str().unwrap();
+    let result = home.json(&["restart", "--timeout", "10"]);
+    assert_eq!(result["action"], "restarted");
+    assert_eq!(result["acknowledged"], true);
+    assert_eq!(result["previousWorkerPid"], child.id());
+    assert_eq!(result["workerPid"], child.id());
+    let after = home.json(&["status"]);
+    assert_eq!(after["connectedDaemon"], "reachable");
+    assert_eq!(after["listen"], listen);
+    assert_ne!(after["startedAt"], before["startedAt"]);
+    let output = home.run(&["restart", "--host", listen, "--timeout", "10"]);
+    assert!(output.status.success(), "{output:?}");
+    let pid = child.id();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        format!("Restarted worker {pid} → {pid} at {listen}. Supervisor launch retained.")
+    );
+    assert_eq!(home.json(&["status", "--host", listen])["workerPid"], pid);
+    let exit = thread::spawn(move || child.wait().unwrap());
+    assert_eq!(home.json(&["stop"])["action"], "stopped");
+    assert!(exit.join().unwrap().success());
+}
+
+#[test]
+fn foreground_listen_override_survives_config_edit() {
+    let home = Home::new();
+    let mut child = foreground(&home);
     let result = home.json(&["config", "set", "daemon.listen", "127.0.0.1:6790"]);
     assert_eq!(result["overrideControlledPaths"], json!(["daemon.listen"]));
     assert_eq!(result["restartRequiredPaths"], json!([]));

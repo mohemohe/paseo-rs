@@ -229,7 +229,7 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
     check_hint(
         cli_command(home),
         "restartCommand",
-        &format!("paseo-rs daemon stop --home {quoted} && paseo-rs daemon start --home {quoted}"),
+        &format!("paseo-rs daemon restart --home {quoted}"),
     );
     let mut remote = Command::new(binary::paseo_rs());
     remote
@@ -240,8 +240,11 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
         .arg("daemon");
     check_hint(
         remote,
-        "message",
-        "The daemon must be restarted by its owner.",
+        "restartCommand",
+        &format!(
+            "paseo-rs daemon restart --host {}",
+            json!(daemon.local_addr().to_string())
+        ),
     );
 
     let pid = home.join("paseo.pid");

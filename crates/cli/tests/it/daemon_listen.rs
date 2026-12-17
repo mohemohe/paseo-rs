@@ -106,19 +106,19 @@ fn paseo_listen_env_overrides_config_listen() {
 }
 
 #[test]
-fn listen_flag_overrides_paseo_listen_env() {
+fn removed_listen_flag_is_rejected() {
     let home = home_with_config(CONFIG_WITH_PIPE_LISTEN);
     let output = daemon_run(
         home.path(),
-        &["--listen", "127.0.0.1:"],
+        &["--listen", "127.0.0.1:1"],
         &[("PASEO_LISTEN", "pipe://from-env")],
     );
     let (code, message) = json_error(&output);
-    assert_eq!(code, "LISTEN_INVALID", "message: {message}");
-    assert!(message.contains("`127.0.0.1:`"), "{message}");
-    assert!(
-        message.contains("Invalid port in listen string"),
-        "{message}"
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(code, "REMOVED_LAUNCH_OPTION");
+    assert_eq!(
+        message,
+        "--listen was removed. Use paseo daemon config set daemon.listen <value> --home <path>, then start or restart. Deployment environment overrides belong to paseo daemon run."
     );
     assert_no_pid_lock(&home);
 }

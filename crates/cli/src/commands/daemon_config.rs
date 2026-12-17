@@ -189,8 +189,9 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
     let mut data = paths(&payload);
     if !payload.restart_required_paths.is_empty() {
         match target {
-            DaemonTarget::Endpoint { .. } => {
-                data["message"] = json!("The daemon must be restarted by its owner.");
+            DaemonTarget::Endpoint { host } => {
+                let host = json!(crate::home::display_host(&host));
+                data["restartCommand"] = json!(format!("paseo-rs daemon restart --host {host}"));
             }
             DaemonTarget::Instance { home } => {
                 if read_running_lock(&home)?.desktop_managed == Some(true) {
@@ -198,9 +199,8 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
                         json!("Quit and reopen the Paseo.rs app to restart the daemon.");
                 } else {
                     let home = json!(home.to_string_lossy());
-                    data["restartCommand"] = json!(format!(
-                        "paseo-rs daemon stop --home {home} && paseo-rs daemon start --home {home}"
-                    ));
+                    data["restartCommand"] =
+                        json!(format!("paseo-rs daemon restart --home {home}"));
                 }
             }
         }
