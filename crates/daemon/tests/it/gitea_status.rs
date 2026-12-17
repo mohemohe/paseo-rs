@@ -21,10 +21,8 @@ case "$*" in
     echo '{"state":"success","statuses":[{"id":11,"context":"lint","status":"success"}]}';;
   "api --login work -i repos/acme/widgets/actions/tasks?limit=50&page=1")
     echo '{"total_count":2,"workflow_runs":[{"id":12,"head_sha":"other","name":"other","status":"success"},{"id":13,"head_sha":"HEAD_SHA","name":"build","status":"failure"}]}';;
-  "pr 7 -o json")
-    echo '{"index":7,"url":"https://HOST/acme/widgets/pulls/7","title":"Widgets","state":"open","base":"main","head":"feature"}';;
-  "api repos/acme/widgets/pulls/7")
-    echo '{"flow":0,"head":{"ref":"feature","repo":{"id":1}},"base":{"repo":{"id":1}}}';;
+  "api --login work -i repos/acme/widgets/pulls/7")
+    echo '{"flow":0,"head":{"ref":"feature","repo":{"id":1}},"base":{"ref":"main","repo":{"id":1}}}';;
   *) exit 1;;
 esac
 "#;
@@ -197,7 +195,9 @@ async fn same_repo_checkout_falls_back_to_origin_branch() {
         git(path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
         "origin/feature"
     );
-    assert!(calls.contains("pr 7 -o json"), "{calls}");
-    assert!(calls.contains("api repos/acme/widgets/pulls/7"), "{calls}");
+    assert!(
+        calls.contains("api --login work -i repos/acme/widgets/pulls/7"),
+        "{calls}"
+    );
     daemon.shutdown().await.unwrap();
 }

@@ -5,6 +5,7 @@ use super::{
 };
 use paseo_protocol::{AgentTimelineItem, structured_response as response};
 use serde_json::Value;
+use std::collections::HashSet;
 
 pub(super) struct StructuredRun {
     validator: jsonschema::Validator,
@@ -166,22 +167,54 @@ fn error_line(error: &jsonschema::ValidationError<'_>) -> String {
     format!("{}: {error}", error_path(error))
 }
 
-fn collect_errors(error: &jsonschema::ValidationError<'_>, errors: &mut Vec<String>) {
+// The keyword site of the `propertyNames` schema that produced this error.
+fn property_names_site(error: &jsonschema::ValidationError<'_>) -> String {
+    let path = error.evaluation_path();
+    let path = path.as_str();
+    let segments: Vec<_> = path.split('/').collect();
+    let mut site = path;
+    let mut start = 0;
+    for (index, segment) in segments.iter().enumerate().skip(1) {
+        start += segment.len() + 1;
+        let previous = segments[index - 1];
+        if *segment == "propertyNames"
+            && !matches!(
+                previous,
+                "properties" | "patternProperties" | "$defs" | "definitions"
+            )
+        {
+            site = &path[..start];
+        }
+    }
+    site.to_owned()
+}
+
+fn collect_errors(
+    error: &jsonschema::ValidationError<'_>,
+    errors: &mut Vec<String>,
+    property_names: &mut HashSet<(String, String)>,
+) {
     match error.kind() {
         jsonschema::error::ValidationErrorKind::AnyOf { context }
         | jsonschema::error::ValidationErrorKind::OneOfNotValid { context } => {
             for branch in context {
                 for nested in branch {
-                    collect_errors(nested, errors);
+                    collect_errors(nested, errors, property_names);
                 }
             }
         }
         jsonschema::error::ValidationErrorKind::PropertyNames { error: inner } => {
-            collect_errors(inner, errors);
-            errors.push(format!(
-                "{}: property name must be valid",
-                error_path(error)
-            ));
+            collect_errors(inner, errors, property_names);
+            let key = (
+                error.instance_path().as_str().to_owned(),
+                property_names_site(error),
+            );
+            if property_names.insert(key) {
+                errors.push(format!(
+                    "{}: property name must be valid",
+                    error_path(error)
+                ));
+            }
             return;
         }
         _ => {}
@@ -191,8 +224,9 @@ fn collect_errors(error: &jsonschema::ValidationError<'_>, errors: &mut Vec<Stri
 
 fn validation_errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
     let mut errors = Vec::new();
+    let mut property_names = HashSet::new();
     for error in validator.iter_errors(value) {
-        collect_errors(&error, &mut errors);
+        collect_errors(&error, &mut errors, &mut property_names);
     }
     errors
 }
@@ -426,6 +460,41 @@ mod agent_output_schema {
         assert_eq!(wrapper.len(), 1, "{errors:?}");
         assert_eq!(
             wrapper[0], "/obj: property name must be valid",
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn property_names_wrapper_is_deduplicated_per_application() {
+        let schema = json!({
+            "type": "object",
+            "propertyNames": {"minLength": 3, "pattern": "^[a-z]+$"}
+        });
+        let errors = validate_output(&schema, &json!({"AA": 1}));
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("is shorter than 3 characters"))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains(r#"does not match "^[a-z]+$""#))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        let wrapper: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("property name must be valid"))
+            .collect();
+        assert_eq!(wrapper.len(), 1, "{errors:?}");
+        assert_eq!(
+            wrapper[0], "(root): property name must be valid",
             "{errors:?}"
         );
     }
