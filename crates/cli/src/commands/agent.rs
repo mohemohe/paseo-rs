@@ -32,6 +32,8 @@ use crate::output::{CliError, QuietId, TableStyle, print_output, print_styled_ta
 pub mod agent_manage;
 #[path = "agent_stream.rs"]
 mod agent_stream;
+#[path = "agent_output_schema.rs"]
+mod output_schema;
 
 const SEND_DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -210,6 +212,12 @@ fn run_command() -> Command {
                 .allow_hyphen_values(true)
                 .value_name("duration")
                 .help("Maximum wait for completion (e.g. 5m, default: no limit)"),
+        )
+        .arg(
+            Arg::new("output-schema")
+                .long("output-schema")
+                .value_name("file-or-inline-json")
+                .help("Output JSON matching the provided schema file path or inline JSON schema"),
         )
         .args(new_workspace_args())
 }
@@ -1055,6 +1063,7 @@ const MAX_WAIT_TIMEOUT_MS: u64 = (1 << 53) - 1;
 
 /// The daemon's answer to `wait_for_finish_request` (upstream `WaitForFinishResult`).
 struct FinishState {
+    last_message: Option<String>,
     status: WaitForFinishStatus,
     final_agent: Option<Box<AgentSnapshot>>,
     error: Option<String>,
@@ -1137,6 +1146,7 @@ async fn wait_for_finish(
         None => receive.await?,
     };
     Ok(FinishState {
+        last_message: reply.last_message.into_option(),
         status: reply.status,
         final_agent: reply.final_agent.into_option(),
         error: reply.error.into_option(),
@@ -1419,6 +1429,9 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     };
     let workspace_source = run_workspace_source(matches, &cwd)?;
     let mut fields = build_create_fields(matches, cwd)?;
+    let structured = option(matches, "output-schema")
+        .map(|source| output_schema::prepare(source, no_wait, &mut fields))
+        .transpose()?;
     let mut client =
         connect_to(resolve_connection_target(&target)?, DEFAULT_REQUEST_TIMEOUT).await?;
     fields.caller_agent_id = run_caller(&mut client).await?;
@@ -1531,8 +1544,9 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     let mut stash = VecDeque::new();
     let result = async {
         let created = admit_create(&mut client, &request_id, &mut stash).await?;
-        let state = if created.status == AgentStatus::Error {
+        let state = if structured.is_none() && created.status == AgentStatus::Error {
             FinishState {
+                last_message: None,
                 status: WaitForFinishStatus::Error,
                 final_agent: None,
                 error: Some(
@@ -1545,22 +1559,44 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         } else {
             wait_for_finish(&mut client, &agent_uuid, timeout, stash).await?
         };
-        Ok::<_, CliError>((created, state))
+        if let Some(schema) = structured {
+            let value = schema
+                .finish(&mut client, &agent_uuid, timeout, state)
+                .await?;
+            let options = crate::output::output_options();
+            if options.structured() && !options.quiet {
+                return crate::output::print_json(&value);
+            }
+            return print_run_result(
+                &agent_uuid,
+                "completed",
+                &created.provider,
+                &created.cwd,
+                created.title.as_option().map(String::as_str),
+            );
+        }
+        print_finished_run(&agent_uuid, &created, state)
     }
     .await;
     client.close().await;
-    let (created, state) = result?;
+    result
+}
 
-    let resolved_title = run_title(&created, state.final_agent.as_deref());
+fn print_finished_run(
+    agent_uuid: &str,
+    created: &AgentSnapshot,
+    state: FinishState,
+) -> Result<(), CliError> {
+    let resolved_title = run_title(created, state.final_agent.as_deref());
     let status = match state.status {
         WaitForFinishStatus::Idle => "completed",
         WaitForFinishStatus::Permission => "permission",
         WaitForFinishStatus::Error => "error",
         WaitForFinishStatus::Timeout => "timeout",
     };
-    let snapshot = state.final_agent.as_deref().unwrap_or(&created);
+    let snapshot = state.final_agent.as_deref().unwrap_or(created);
     print_run_result(
-        &agent_uuid,
+        agent_uuid,
         status,
         &snapshot.provider,
         &snapshot.cwd,
@@ -1672,6 +1708,34 @@ fn build_send_request(
     })
 }
 
+async fn send_turn(
+    client: &mut DaemonClient,
+    request: SendAgentMessageRequestPayload,
+) -> Result<Box<paseo_protocol::SendAgentMessageResponsePayload>, CliError> {
+    let request_id = request.request_id.clone();
+    let response = client
+        .request_with_timeout(
+            SessionInboundMessage::SendAgentMessage(Box::new(request)),
+            &request_id,
+            Duration::from_secs(150),
+        )
+        .await
+        .map_err(crate::client::ClientError::into_cli_error)?;
+    let SessionOutboundMessage::SendAgentMessageResponse { payload } = response else {
+        return Err(unexpected_response("send_agent_message_response"));
+    };
+    if let Some(error) = payload.error.as_option() {
+        return Err(send_failure(error, payload.error_code.as_deref()));
+    }
+    if !payload.accepted {
+        return Err(CliError::new(
+            "SEND_FAILED",
+            "The daemon did not accept the message",
+        ));
+    }
+    Ok(payload)
+}
+
 async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let identifier = matches
         .get_one::<String>("id")
@@ -1709,37 +1773,13 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     };
     let agent_id = agent.id;
     request.agent_id = agent_id.clone();
-    let request_id = request.request_id.clone();
-    let response = client
-        .request_with_timeout(
-            SessionInboundMessage::SendAgentMessage(Box::new(request)),
-            &request_id,
-            Duration::from_secs(150),
-        )
-        .await
-        .map_err(crate::client::ClientError::into_cli_error);
-    let response = match response {
-        Ok(response) => response,
+    let payload = match send_turn(&mut client, request).await {
+        Ok(payload) => payload,
         Err(error) => {
             client.close().await;
             return Err(error);
         }
     };
-    let SessionOutboundMessage::SendAgentMessageResponse { payload } = response else {
-        client.close().await;
-        return Err(unexpected_response("send_agent_message_response"));
-    };
-    if let Some(error) = payload.error.as_option() {
-        client.close().await;
-        return Err(send_failure(error, payload.error_code.as_deref()));
-    }
-    if !payload.accepted {
-        client.close().await;
-        return Err(CliError::new(
-            "SEND_FAILED",
-            "The daemon did not accept the message",
-        ));
-    }
 
     if no_wait {
         let (status, message) = match payload.delivery_status {

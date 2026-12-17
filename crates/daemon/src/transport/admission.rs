@@ -1,5 +1,6 @@
 use super::{AuthMethod, DaemonServices, HandshakeRequest, HeaderValue, HelloAuth};
 
+pub(super) const THROTTLED: (u16, &str) = (1013, "Too many password attempts");
 pub(super) const AUTH_FAILED: u16 = 4401;
 const PREFIX: &str = "paseo.bearer.";
 
@@ -33,33 +34,26 @@ pub(super) fn upgrade_credentials(
     )
 }
 
-pub(crate) async fn verify(candidate: String, hash: &str) -> bool {
-    let hash = hash.to_owned();
-    tokio::task::spawn_blocking(move || paseo_core::auth::bcrypt_verify(&candidate, &hash))
-        .await
-        .unwrap_or(false)
-}
-
 pub(super) async fn resolve(
     services: &DaemonServices,
     pre_admitted: Option<String>,
     auth: Option<HelloAuth>,
-) -> Option<(AuthMethod, Option<String>)> {
+) -> Result<Option<(AuthMethod, Option<String>)>, crate::services::password::Throttled> {
     if let Some(hash) = pre_admitted {
-        return Some((AuthMethod::HeaderBearer, Some(hash)));
+        return Ok(Some((AuthMethod::HeaderBearer, Some(hash))));
     }
     if let Some(HelloAuth::LocalCredential { token }) = &auth
         && services.matches_local_credential(token)
     {
-        return Some((AuthMethod::LocalCredential, None));
+        return Ok(Some((AuthMethod::LocalCredential, None)));
     }
     let Some(hash) = services.password.hash() else {
-        return Some((AuthMethod::Unprotected, None));
+        return Ok(Some((AuthMethod::Unprotected, None)));
     };
     if let Some(HelloAuth::Password { password }) = auth
-        && verify(password, &hash).await
+        && services.password.verify(password, &hash).await?
     {
-        return Some((AuthMethod::Password, Some(hash)));
+        return Ok(Some((AuthMethod::Password, Some(hash))));
     }
-    None
+    Ok(None)
 }

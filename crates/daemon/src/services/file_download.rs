@@ -205,28 +205,21 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             writer.write_all(response.as_bytes()).await?;
             return Ok(None);
         }
-        if let Some(hash) = services.password.hash() {
-            let mut parts = header("Authorization")
-                .unwrap_or_default()
-                .split_ascii_whitespace();
-            let authorized = match (parts.next(), parts.next(), parts.next()) {
-                (Some("Bearer"), Some(token), None) => {
-                    services.matches_local_credential(token)
-                        || (crate::transport::verify(token.to_owned(), &hash).await
-                            && services.password.hash() == Some(hash))
-                }
-                _ => false,
-            };
-            if !authorized {
-                send_json(
-                    &mut writer,
-                    "401 Unauthorized",
-                    &cors,
-                    serde_json::json!({"error": "Unauthorized"}),
-                )
-                .await?;
-                return Ok(None);
-            }
+        if let Err(super::password::HttpRejection(status, error)) = services
+            .password
+            .authorize_http(header("Authorization"), |token| {
+                services.matches_local_credential(token)
+            })
+            .await
+        {
+            send_json(
+                &mut writer,
+                &status.to_string(),
+                &cors,
+                serde_json::json!({"error": error}),
+            )
+            .await?;
+            return Ok(None);
         }
         let info = services.server_info();
         let mut body = serde_json::json!({

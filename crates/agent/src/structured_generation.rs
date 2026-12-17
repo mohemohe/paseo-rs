@@ -89,10 +89,7 @@ async fn run(request: StructuredGenerationRequest) -> Result<Value, StructuredGe
     if schema.is_object() && !schema["title"].is_string() {
         schema["title"] = Value::String(schema_name);
     }
-    let base = format!(
-        "{}\n\nYou must respond with JSON only that matches this JSON Schema:\n{schema:#}",
-        prompt.trim()
-    );
+    let base = base_prompt(&prompt, &schema);
     let mut command =
         ClaudeCliLauncher::new(spec.executable).build_spec(&ClaudeSessionOptions {
             cwd: spec.cwd,
@@ -170,72 +167,13 @@ async fn attempts(
             });
         }
         retries -= 1;
-        prompt = format!(
-            "{base}\n\nPrevious response was invalid with validation errors:\n- {}\n\nRespond again with JSON only that matches the schema.",
-            errors.join("\n- ")
-        );
+        prompt = retry_prompt(base, &errors);
     }
 }
 
-fn extract(text: &str) -> serde_json::Result<Value> {
-    for (i, marker) in text.match_indices("```") {
-        let rest = &text[i + marker.len()..];
-        if let Some((tag, body)) = rest.split_once('\n')
-            && matches!(tag.trim_end(), "" | "json")
-            && let Some((json, _)) = body.split_once("\n```")
-        {
-            return serde_json::from_str(json.trim());
-        }
-    }
-    // Deserialize just one value so trailing prose is harmless.
-    for (start, _) in text.match_indices(['{', '[']) {
-        let mut parser = serde_json::Deserializer::from_str(&text[start..]);
-        if let Ok(value) = serde::Deserialize::deserialize(&mut parser) {
-            return Ok(value);
-        }
-    }
-    serde_json::from_str(text.trim())
-}
-
-fn validate(schema: &Value, value: &Value) -> Vec<String> {
-    if !value.is_object() {
-        return vec!["(root): must be object".into()];
-    }
-    let mut errors = Vec::new();
-    if let Some(required) = schema["required"].as_array() {
-        for key in required.iter().filter_map(Value::as_str) {
-            if value.get(key).is_none() {
-                errors.push(format!("(root): must have required property '{key}'"));
-            }
-        }
-    }
-    if let Some(properties) = schema["properties"].as_object() {
-        for (key, rule) in properties {
-            let Some(field) = value.get(key) else {
-                continue;
-            };
-            if rule["type"] != "string" {
-                continue;
-            }
-            let Some(text) = field.as_str() else {
-                errors.push(format!("/{key}: must be string"));
-                continue;
-            };
-            let length = text.chars().count() as u64;
-            if let Some(min) = rule["minLength"].as_u64()
-                && length < min
-            {
-                errors.push(format!("/{key}: must NOT have fewer than {min} characters"));
-            }
-            if let Some(max) = rule["maxLength"].as_u64()
-                && length > max
-            {
-                errors.push(format!("/{key}: must NOT have more than {max} characters"));
-            }
-        }
-    }
-    errors
-}
+#[path = "structured_response.rs"]
+mod response;
+use response::{base_prompt, extract, retry_prompt, validate};
 
 #[cfg(test)]
 mod tests {

@@ -22,12 +22,23 @@ pub(super) async fn start(
     spec: ClaudeCommandSpec,
     record: &StoredAgentRecord,
     reason: &'static str,
+    version: Option<&str>,
 ) -> Result<ClaudeAgentSession, ClaudeError> {
     let Some(mcp) = inner.paseo_mcp.get() else {
         return ClaudeAgentSession::start(spec).await;
     };
     mcp.plugin_tools.open(record, reason).await;
     if mcp.config().should_start_claude_paseo_mcp().await {
+        let password = &mcp.config().password;
+        if password.configured()
+            // Like upstream, allow wrappers that report no version.
+            && version
+                .and_then(paseo_agent::parse_claude_code_version)
+                .is_none_or(|v| v >= [2, 1, 326])
+            && let Some(servers) = password.runtime_mcp_servers(&record.id)
+        {
+            return ClaudeAgentSession::start_with_http_mcp(spec, servers).await;
+        }
         let handler = Paseo {
             ctx: mcp.clone(),
             scope: ToolScope::Agent(ToolCaller {
@@ -64,5 +75,28 @@ impl SdkMcpHandler for Paseo {
             &SDK_SERVER_INFO,
             message,
         ))
+    }
+}
+
+impl super::super::password::PasswordStore {
+    pub(in crate::services) fn runtime_mcp_servers(&self, agent_id: &str) -> Option<Value> {
+        let mut addr = *self.mcp_addr.get()?;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(if addr.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        if !addr.ip().is_loopback() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "paseo": {
+                "type": "http",
+                "url": format!("http://{addr}/mcp/agents?callerAgentId={agent_id}"),
+                "headers": {"Authorization": format!("Bearer {}", self.mcp_token)}
+            }
+        }))
     }
 }

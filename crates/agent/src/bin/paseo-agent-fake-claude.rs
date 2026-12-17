@@ -1843,6 +1843,10 @@ fn emit_subagent_turn(user_uuid: &str) -> Result<(), String> {
         json!({"type":"system","subtype":"task_started","session_id":SESSION_ID,
             "task_type":"local_agent","task_id":"agent-1","tool_use_id":"toolu_task_1",
             "description":"Inspect files","prompt":"List the files","subagent_type":"general-purpose"}),
+        json!({"type":"control_request","request_id":"observe-child","request":{
+            "subtype":"hook_callback","callback_id":"hook_0","tool_use_id":"child-tool",
+            "input":{"hook_event_name":"PreToolUse","agent_id":"agent-1","effort":{"level":"xhigh"}}
+        }}),
         assistant(
             "child-text",
             Some("toolu_task_1"),
@@ -1870,6 +1874,10 @@ fn emit_subagent_turn(user_uuid: &str) -> Result<(), String> {
             None,
             json!({"type":"text","text":"Parent finished"}),
         ),
+        json!({"type":"control_request","request_id":"observe-stop","request":{
+            "subtype":"hook_callback","callback_id":"hook_3",
+            "input":{"hook_event_name":"Stop","session_crons":[{"recurring":true}]}
+        }}),
     ])?;
     emit_result(user_uuid, true, false)
 }

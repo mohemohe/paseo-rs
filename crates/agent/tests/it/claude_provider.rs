@@ -693,7 +693,13 @@ async fn subagent_timeline_is_separate_and_background_shell_can_stop_after_turn(
     assert_eq!(
         read_stdin_lines(&temp)[0]["request"],
         serde_json::json!({
-            "subtype":"initialize","forwardSubagentText":true,"perTaskStopAffordance":true
+            "subtype":"initialize","forwardSubagentText":true,"perTaskStopAffordance":true,
+            "hooks":{
+                "PreToolUse":[{"hookCallbackIds":["hook_0"]}],
+                "PostToolUse":[{"hookCallbackIds":["hook_1"]}],
+                "SubagentStop":[{"hookCallbackIds":["hook_2"]}],
+                "Stop":[{"hookCallbackIds":["hook_3"]}]
+            }
         })
     );
     session.send_prompt("inspect files").await.expect("prompt");
@@ -738,7 +744,7 @@ async fn subagent_timeline_is_separate_and_background_shell_can_stop_after_turn(
     assert!(
         last.subtitle
             .as_deref()
-            .is_some_and(|subtitle| subtitle.contains("claude-sonnet-4-5")),
+            .is_some_and(|subtitle| subtitle.ends_with("claude-sonnet-4-5 · Extra High")),
         "running subtitle: {:?}",
         last.subtitle
     );
@@ -759,6 +765,18 @@ async fn subagent_timeline_is_separate_and_background_shell_can_stop_after_turn(
     assert_eq!(shell.command.as_deref(), Some("sleep 20"));
     assert_eq!(shell.description.as_deref(), Some("Wait briefly"));
     assert!(shell.can_stop);
+    for id in ["observe-child", "observe-stop"] {
+        let needle = format!(r#""request_id":"{id}""#);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_stdin_containing(&temp, &needle),
+        )
+        .await
+        .expect("hook response");
+        assert!(read_stdin_lines(&temp).contains(&serde_json::json!({
+            "type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}
+        })));
+    }
 
     session
         .control()
@@ -769,6 +787,7 @@ async fn subagent_timeline_is_separate_and_background_shell_can_stop_after_turn(
     assert!(
         matches!(updates.last(), Some(AgentStreamEvent::BackgroundWorkChanged { items, .. }) if items.is_empty())
     );
+    assert!(!session.can_stop_runtime(), "Stop reported a session cron");
     session.close().await.expect("close");
 }
 

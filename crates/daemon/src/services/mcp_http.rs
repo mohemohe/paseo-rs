@@ -88,21 +88,15 @@ impl<'a> Request<'a> {
         headers
     }
 
-    async fn authorized(&self, password: &super::password::PasswordStore) -> bool {
-        let Some(hash) = password.hash() else {
-            return true;
-        };
-        let mut parts = self
-            .header("Authorization")
-            .unwrap_or_default()
-            .split_ascii_whitespace();
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some("Bearer"), Some(token), None) => {
-                crate::transport::verify(token.to_owned(), &hash).await
-                    && password.hash() == Some(hash)
-            }
-            _ => false,
-        }
+    async fn authorized(&self, password: &super::password::PasswordStore) -> Result<(), Response> {
+        password
+            .authorize_http(self.header("Authorization"), |token| {
+                paseo_core::auth::tokens_equal(&password.mcp_token, token)
+            })
+            .await
+            .map_err(|super::password::HttpRejection(status, error)| {
+                json_response(status, json!({"error": error}))
+            })
     }
 
     fn framing(&self) -> io::Result<Framing> {
@@ -246,8 +240,8 @@ impl<'a> Request<'a> {
         {
             return json_response(StatusCode::FORBIDDEN, json!({"error":"Origin not allowed"}));
         }
-        if !self.authorized(&services.password).await {
-            return json_response(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+        if let Err(response) = self.authorized(&services.password).await {
+            return response;
         }
         if self.method != "POST" {
             return rpc_error(StatusCode::METHOD_NOT_ALLOWED, -32000, "Method not allowed");
@@ -457,6 +451,60 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn runtime_capability_and_password_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let load = || super::super::password::PasswordStore::load(home.path(), None).unwrap();
+        let password = load();
+        password.install(
+            Some(paseo_core::auth::bcrypt_hash("secret", 4).unwrap()),
+            None,
+        );
+        password
+            .mcp_addr
+            .set("0.0.0.0:4321".parse().unwrap())
+            .unwrap();
+        let config = password.runtime_mcp_servers("agent").unwrap();
+        assert_eq!(
+            config["paseo"]["url"],
+            "http://127.0.0.1:4321/mcp/agents?callerAgentId=agent"
+        );
+        let header = format!(
+            "Authorization: {}\r\n",
+            config["paseo"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+        );
+        let valid = Request {
+            method: "POST",
+            query: "",
+            headers: &header,
+        };
+        let wrong = Request {
+            headers: "Authorization: Bearer wrong\r\n",
+            ..valid
+        };
+        assert_ne!(password.mcp_token, load().mcp_token);
+        for _ in 0..4 {
+            assert_eq!(
+                wrong.authorized(&password).await.unwrap_err().0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // Poll once per request to occupy two workers and all sixteen queue slots.
+        let mut pending = Vec::new();
+        for _ in 0..18 {
+            let mut attempt = Box::pin(wrong.authorized(&password));
+            assert!(futures_util::poll!(&mut attempt).is_pending());
+            pending.push(attempt);
+        }
+        let (status, _, body) = wrong.authorized(&password).await.unwrap_err();
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body, r#"{"error":"Too many authentication attempts"}"#);
+        assert!(valid.authorized(&password).await.is_ok());
+        drop(pending);
+    }
+
+    #[tokio::test]
     async fn rejects_password_rotated_during_verification() {
         let home = tempfile::tempdir().unwrap();
         let password = super::super::password::PasswordStore::load(home.path(), None).unwrap();
@@ -467,10 +515,10 @@ mod tests {
             query: "",
             headers: "Authorization: Bearer old\r\n",
         };
-        assert!(request.authorized(&password).await);
+        assert!(request.authorized(&password).await.is_ok());
         let mut pending = std::pin::pin!(request.authorized(&password));
         assert!(futures_util::poll!(&mut pending).is_pending());
         password.install(hash("new"), None);
-        assert!(!pending.await);
+        assert!(pending.await.is_err());
     }
 }

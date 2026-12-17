@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock};
 
+mod transaction;
+
 const MANIFEST: &str = ".paseo-managed-files.json";
 const SKILL: &str = "SKILL.md";
 
@@ -134,6 +136,8 @@ impl AgentSkills {
             Some(Stored::Custom { skills }) => normalize(Selection::Custom { skills }),
             _ => Selection::All,
         };
+        let targets = Targets::new(self.home.as_deref().ok_or("cannot resolve skills home")?);
+        targets.recover(&previous)?;
         let mut persist = |selection: &Selection| {
             let stored = match selection {
                 Selection::All => Stored::All {},
@@ -169,7 +173,6 @@ impl AgentSkills {
                 }),
             });
         }
-        let targets = Targets::new(self.home.as_deref().ok_or("cannot resolve skills home")?);
         Ok(match request {
             Request::AgentSkillsGetStatus { request_id } => {
                 Response::AgentSkillsGetStatusResponse {
@@ -177,20 +180,20 @@ impl AgentSkills {
                 }
             }
             Request::AgentSkillsReconcile { request_id } => {
-                let plan = targets.scan(request_id, previous)?;
-                let status = if drift_only && plan.state != State::Drift {
-                    plan
+                let plan = targets.plan(request_id, previous)?;
+                let status = if drift_only && plan.status.state != State::Drift {
+                    plan.status
                 } else {
-                    targets.apply(plan, false)?
+                    targets.converge(plan, false)?
                 };
                 Response::AgentSkillsReconcileResponse {
                     payload: Box::new(status),
                 }
             }
             Request::AgentSkillsUninstall { request_id } => {
-                attempt_all(catalog().keys().map(|name| targets.remove(name)))?;
+                let plan = targets.plan(request_id, previous)?;
                 Response::AgentSkillsUninstallResponse {
-                    payload: Box::new(targets.scan(request_id, previous)?),
+                    payload: Box::new(targets.converge(plan, true)?),
                 }
             }
             Request::AgentSkillsSaveSelection {
@@ -198,30 +201,12 @@ impl AgentSkills {
                 selection,
                 confirmed_removals,
             } => {
-                let plan = targets.scan(request_id, normalize(selection))?;
-                let removals: Vec<_> = plan
-                    .ops
-                    .iter()
-                    .filter(|op| op.kind == Kind::Delete)
-                    .map(|op| op.name.clone())
-                    .collect();
-                let confirmed = confirmed_removals.unwrap_or_default();
-                let (status, confirmation_required) = if removals
-                    .iter()
-                    .any(|name| !confirmed.iter().any(|s| s.trim() == name))
-                {
-                    (
-                        targets.scan(plan.request_id, previous)?,
-                        Some(AgentSkillsConfirmation { removals }),
-                    )
-                } else {
-                    let status = targets.apply(plan, true)?;
-                    if !status.ops.is_empty() {
-                        return Err("skills changed during save".into());
-                    }
-                    persist(&status.selection)?;
-                    (status, None)
-                };
+                let (status, confirmation_required) = targets.save(
+                    previous,
+                    targets.plan(request_id, normalize(selection))?,
+                    &confirmed_removals.unwrap_or_default(),
+                    |next| persist(next).map_err(io::Error::other),
+                )?;
                 Response::AgentSkillsSaveSelectionResponse {
                     payload: Box::new(AgentSkillsSavePayload {
                         status,
@@ -232,6 +217,19 @@ impl AgentSkills {
             _ => unreachable!("router dispatches only skill requests"),
         })
     }
+}
+
+#[derive(PartialEq)]
+enum Revision {
+    Missing,
+    Link(PathBuf),
+    File(String),
+    Other(Option<std::time::SystemTime>),
+}
+
+struct Plan {
+    status: Status,
+    revision: Vec<Revision>,
 }
 
 struct Targets {
@@ -260,16 +258,45 @@ impl Targets {
             .any(|root| root.join(name).canonicalize().ok().as_ref() == Some(&path))
     }
 
+    fn plan(&self, request_id: String, selection: Selection) -> io::Result<Plan> {
+        let revision = self.revision()?;
+        Ok(Plan {
+            status: self.scan(request_id, selection)?,
+            revision,
+        })
+    }
+
+    // Scan before capture and compare again immediately before mutating. Two
+    // different edits of SKILL.md can both appear as the very same Update op.
+    fn revision(&self) -> io::Result<Vec<Revision>> {
+        let mut entries = Vec::new();
+        for root in self.roots() {
+            for name in catalog().keys() {
+                let dir = root.join(name);
+                for path in [&dir, &dir.join(SKILL), &dir.join(MANIFEST)] {
+                    entries.push(match path.symlink_metadata() {
+                        Err(_) => Revision::Missing,
+                        Ok(info) if info.is_symlink() => Revision::Link(fs::read_link(path)?),
+                        Ok(info) if info.is_file() && path != &dir => {
+                            Revision::File(hash(&fs::read(path)?))
+                        }
+                        Ok(info) => Revision::Other(info.modified().ok()),
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
     fn scan(&self, request_id: String, selection: Selection) -> io::Result<Status> {
         let mut installed = vec![];
         let mut ops = vec![];
         let mut any = false;
         for (name, data) in catalog() {
             let active = self.active.each_ref().map(|root| root.join(name));
-            let active: Vec<_> = active.into_iter().filter(|dir| !dir.is_symlink()).collect();
+
             let legacy = self.legacy.join(name);
-            let present =
-                (!legacy.is_symlink() && legacy.is_dir()) || active.iter().any(|dir| dir.is_dir());
+            let present = legacy.is_dir() || active.iter().any(|dir| dir.is_dir());
             if present {
                 installed.push(name.to_owned());
                 any |= data.is_some();
@@ -281,10 +308,10 @@ impl Targets {
             let kind = if let Some(bytes) = desired {
                 if active.iter().any(|dir| !dir.is_dir()) {
                     Kind::Add
-                } else if active
-                    .iter()
-                    .any(|dir| fs::read(dir.join(SKILL)).as_deref().ok() != Some(bytes))
-                    || (self.distinct_legacy(name) && manifest(&legacy)?.is_some())
+                } else if active.iter().any(|dir| {
+                    dir.join(SKILL).is_symlink()
+                        || fs::read(dir.join(SKILL)).as_deref().ok() != Some(bytes)
+                }) || (self.distinct_legacy(name) && manifest(&legacy)?.is_some())
                 {
                     Kind::Update
                 } else {
@@ -317,63 +344,84 @@ impl Targets {
         })
     }
 
-    fn apply(&self, plan: Status, delete: bool) -> io::Result<Status> {
-        let names = catalog();
-        attempt_all(
-            plan.ops
+    fn save(
+        &self,
+        previous: Selection,
+        mut frozen: Plan,
+        confirmed: &[String],
+        mut persist: impl FnMut(&Selection) -> io::Result<()>,
+    ) -> io::Result<(Status, Option<AgentSkillsConfirmation>)> {
+        for _ in 0..3 {
+            let plan = &frozen.status;
+            let request_id = plan.request_id.clone();
+            let next = &plan.selection;
+            let removals: Vec<_> = plan
+                .ops
                 .iter()
-                .filter(|op| op.kind != Kind::Delete)
-                .map(|op| {
-                    let data = names[op.name.as_str()].expect("write requires bundled skill");
-                    attempt_all(
-                        self.active
-                            .iter()
-                            .map(|root| sync(&root.join(&op.name), Some(data))),
-                    )?;
-                    if self.distinct_legacy(&op.name) {
-                        sync(&self.legacy.join(&op.name), None)?;
-                    }
-                    Ok(())
-                }),
-        )?;
-        if delete {
-            attempt_all(
-                plan.ops
-                    .iter()
-                    .filter(|op| op.kind == Kind::Delete)
-                    .map(|op| self.remove(&op.name)),
-            )?;
-        }
-        self.scan(plan.request_id, plan.selection)
-    }
-
-    fn remove(&self, name: &str) -> io::Result<()> {
-        attempt_all(self.active.iter().chain([&self.legacy]).map(|root| {
-            let path = root.join(name);
-            match fs::symlink_metadata(&path) {
-                Ok(info) if info.is_dir() => fs::remove_dir_all(path),
-                Ok(_) => Ok(()),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    Ok(())
-                }
-                Err(e) => Err(e),
+                .filter(|op| op.kind == Kind::Delete)
+                .map(|op| op.name.clone())
+                .collect();
+            if removals
+                .iter()
+                .any(|name| !confirmed.iter().any(|s| s.trim() == name))
+            {
+                return Ok((
+                    self.scan(request_id, previous)?,
+                    Some(AgentSkillsConfirmation { removals }),
+                ));
             }
-        }))
+            if let Some(status) = self.transact(&previous, &frozen, || {
+                let status = self.scan(request_id.clone(), next.clone())?;
+                if !status.ops.is_empty() {
+                    return Ok(None);
+                }
+                persist(next)?;
+                Ok(Some(status))
+            })? {
+                return Ok((status, None));
+            }
+            frozen = self.plan(request_id, next.clone())?;
+        }
+        Err(io::Error::other("skills changed repeatedly during save"))
     }
-}
 
-// Keep attempting healthy targets after a failure, returning the first error.
-fn attempt_all(results: impl Iterator<Item = io::Result<()>>) -> io::Result<()> {
-    let mut first = Ok(());
-    for result in results {
-        first = first.and(result);
+    fn converge(&self, mut frozen: Plan, uninstall: bool) -> io::Result<Status> {
+        for _ in 0..3 {
+            let plan = &mut frozen.status;
+            if uninstall {
+                plan.ops = catalog()
+                    .keys()
+                    .filter(|name| {
+                        self.roots()
+                            .iter()
+                            .any(|root| root.join(name).symlink_metadata().is_ok())
+                    })
+                    .map(|name| AgentSkillOperation {
+                        name: name.to_string(),
+                        kind: Kind::Delete,
+                    })
+                    .collect();
+            } else {
+                plan.ops.retain(|op| op.kind != Kind::Delete);
+            }
+            let plan = &frozen.status;
+            if let Some(status) = self.transact(&plan.selection, &frozen, || {
+                let status = self.scan(plan.request_id.clone(), plan.selection.clone())?;
+                let done = if uninstall {
+                    status.installed.is_empty()
+                } else {
+                    status.ops.iter().all(|op| op.kind == Kind::Delete)
+                };
+                Ok(done.then_some(status))
+            })? {
+                return Ok(status);
+            }
+            frozen = self.plan(plan.request_id.clone(), plan.selection.clone())?;
+        }
+        Err(io::Error::other(
+            "skills changed repeatedly during convergence",
+        ))
     }
-    first
 }
 
 #[derive(Deserialize, Serialize)]
@@ -417,16 +465,29 @@ fn hash(bytes: &[u8]) -> String {
 
 fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if fs::read(path).as_deref().ok() != Some(bytes) {
-        fs::write(path, bytes)?;
+        let tmp = path.with_file_name(format!(".paseo-write-{}", uuid::Uuid::new_v4()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = (|| {
+            io::Write::write_all(&mut file, bytes)?;
+            if let Ok(info) = path.symlink_metadata() {
+                file.set_permissions(info.permissions())?;
+            }
+            drop(file);
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result?;
     }
     Ok(())
 }
 
 /// None retires only unchanged, previously managed files in the legacy root.
 fn sync(dir: &Path, data: Option<&[u8]>) -> io::Result<()> {
-    // Configured roots may alias one another, but a linked skill belongs to the user.
+    // Follow directory links for installs, never for legacy pruning.
     match fs::symlink_metadata(dir) {
-        Ok(info) if info.is_symlink() => return Ok(()),
+        Ok(info) if info.is_symlink() && data.is_none() => return Ok(()),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
@@ -462,14 +523,7 @@ fn sync(dir: &Path, data: Option<&[u8]>) -> io::Result<()> {
     }
     let path = dir.join(MANIFEST);
     if let Some(bytes) = data {
-        let next = Manifest {
-            version: 1,
-            files: BTreeMap::from([(SKILL.to_owned(), hash(bytes))]),
-        };
-        write_changed(
-            &path,
-            format!("{}\n", serde_json::to_string_pretty(&next)?).as_bytes(),
-        )
+        write_changed(&path, &manifest_bytes(bytes)?)
     } else {
         fs::remove_file(path)?;
         match fs::remove_dir(dir) {
@@ -477,4 +531,12 @@ fn sync(dir: &Path, data: Option<&[u8]>) -> io::Result<()> {
             result => result,
         }
     }
+}
+
+fn manifest_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let next = Manifest {
+        version: 1,
+        files: BTreeMap::from([(SKILL.to_owned(), hash(bytes))]),
+    };
+    Ok(format!("{}\n", serde_json::to_string_pretty(&next)?).into_bytes())
 }

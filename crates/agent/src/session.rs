@@ -397,6 +397,8 @@ fn uses_daemon_login(
 }
 
 struct Relaunch {
+    // Runtime credentials stay out of the command spec and stored session options.
+    http_mcp: Option<Value>,
     image_store: Option<crate::ProviderImageStore>,
     spec: ClaudeCommandSpec,
     initialize_timeout: Duration,
@@ -431,27 +433,44 @@ impl ClaudeAgentSession {
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
-        Self::start_inner(spec, initialize_timeout, None).await
+        Self::start_inner(spec, initialize_timeout, None, None).await
     }
 
     pub async fn start_with_sdk_mcp(
         spec: ClaudeCommandSpec,
         handler: Option<Arc<dyn SdkMcpHandler>>,
     ) -> Result<Self, ClaudeError> {
-        Self::start_inner(spec, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, handler).await
+        Self::start_inner(spec, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, handler, None).await
+    }
+
+    pub async fn start_with_http_mcp(
+        spec: ClaudeCommandSpec,
+        servers: Value,
+    ) -> Result<Self, ClaudeError> {
+        Self::start_inner(
+            spec,
+            DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT,
+            None,
+            Some(servers),
+        )
+        .await
     }
 
     async fn start_inner(
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
         handler: Option<Arc<dyn SdkMcpHandler>>,
+        http_mcp: Option<Value>,
     ) -> Result<Self, ClaudeError> {
         let program = spec.program.display().to_string();
-        let mut session = Self::spawn_uninitialized(handler, spec, initialize_timeout).await?;
+        let mut session =
+            Self::spawn_uninitialized(handler, http_mcp, spec, initialize_timeout).await?;
         let server = session.shared.sdk_mcp.as_ref().map(|h| h.server_name());
         match timeout(
             initialize_timeout,
-            session.control.initialize_with_sdk(server),
+            session
+                .control
+                .initialize_with_mcp(server, session.launch.http_mcp.as_ref()),
         )
         .await
         {
@@ -480,6 +499,7 @@ impl ClaudeAgentSession {
 
     async fn spawn_uninitialized(
         sdk_mcp: Option<Arc<dyn SdkMcpHandler>>,
+        http_mcp: Option<Value>,
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
@@ -581,6 +601,7 @@ impl ClaudeAgentSession {
                     crate::login_shell::var(key).and_then(|v| v.into_string().ok())
                 }),
             launch: Box::new(Relaunch {
+                http_mcp,
                 image_store: None,
                 spec,
                 initialize_timeout,
@@ -763,6 +784,7 @@ impl ClaudeAgentSession {
                 self.launch.spec.clone(),
                 self.launch.initialize_timeout,
                 self.shared.sdk_mcp.clone(),
+                self.launch.http_mcp.clone(),
             ))
             .await?;
             next.control.inherit_plan_resume_mode(&self.control);
@@ -1452,7 +1474,7 @@ async fn run_actor(
             ActorInput::Frame(frame) => {
                 if !failed {
                     let control_effect =
-                        handle_frame(&frame, &shared, &control, &events, &translator);
+                        handle_frame(&frame, &shared, &control, &events, &mut translator);
                     match control_effect {
                         FrameControlEffect::InterruptAccepted(completion) => {
                             let request_id = completion.request_id.clone();
@@ -2075,7 +2097,7 @@ fn handle_frame(
     shared: &Arc<SharedSession>,
     control: &ClaudeControlClient,
     events: &UnboundedSender<AgentStreamEvent>,
-    translator: &ClaudeEventTranslator,
+    translator: &mut ClaudeEventTranslator,
 ) -> FrameControlEffect {
     let mut control_effect = FrameControlEffect::None;
     match frame {
@@ -2139,7 +2161,7 @@ fn handle_frame(
                     }
                 }
             }
-            _ => respond_to_non_tool_request(shared, control, request),
+            _ => respond_to_non_tool_request(shared, control, request, events, translator),
         },
         ClaudeInboundFrame::ControlCancelRequest { request_id } => {
             let (cancelled_host_kind, permission) = {
@@ -2173,7 +2195,7 @@ fn handle_frame(
                     && let Ok(success) = &completed.result
                 {
                     if shared.commit_ready_if_starting() {
-                        redeliver_pending_requests(success, shared, control, events);
+                        redeliver_pending_requests(success, shared, control, events, translator);
                     } else {
                         completed.result = Err(ClaudeControlError::ChannelClosed {
                             request_id: completed.request_id.clone(),
@@ -2226,6 +2248,8 @@ fn respond_to_non_tool_request(
     shared: &SharedSession,
     control: &ClaudeControlClient,
     request: &ClaudeControlRequest,
+    events: &UnboundedSender<AgentStreamEvent>,
+    translator: &mut ClaudeEventTranslator,
 ) {
     let id = &request.request_id;
     let field = |key: &str| match &request.request {
@@ -2265,10 +2289,33 @@ fn respond_to_non_tool_request(
                 .into_iter()
                 .collect(),
         ),
-        "hook_callback" => ClaudeControlResponse::error(
-            id,
-            format!("No hook callback found for ID: {}", field("callback_id")),
-        ),
+        "hook_callback" => {
+            let callback = field("callback_id");
+            if let Some((event, _)) = crate::control::OBSERVATION_HOOKS
+                .iter()
+                .find(|(_, id)| *id == callback)
+                && let ClaudeControlRequestInner::Unknown { raw, .. } = &request.request
+            {
+                if let Some(input) = raw.get("input") {
+                    if *event == "Stop" {
+                        // Older CLIs omit the roster. Only an explicit empty list clears it.
+                        if input["hook_event_name"] == "Stop"
+                            && let Some(crons) = input["session_crons"].as_array()
+                        {
+                            lock_control(&shared.control).session_crons = crons.len();
+                        }
+                    } else if let Some(update) = translator.observe_subagent_hook(input) {
+                        let _ = events.send(update);
+                    }
+                }
+                ClaudeControlResponse::success(id, Default::default())
+            } else {
+                ClaudeControlResponse::error(
+                    id,
+                    format!("No hook callback found for ID: {callback}"),
+                )
+            }
+        }
         "mcp_message" => ClaudeControlResponse::error(
             id,
             format!("SDK MCP server not found: {}", field("server_name")),
@@ -2301,6 +2348,7 @@ fn redeliver_pending_requests(
     shared: &Arc<SharedSession>,
     control: &ClaudeControlClient,
     events: &UnboundedSender<AgentStreamEvent>,
+    translator: &mut ClaudeEventTranslator,
 ) {
     for request in success
         .pending_permission_requests
@@ -2309,7 +2357,7 @@ fn redeliver_pending_requests(
         .chain(&success.pending_elicitation_requests)
     {
         let ClaudeControlRequestInner::CanUseTool(can_use_tool) = &request.request else {
-            respond_to_non_tool_request(shared, control, request);
+            respond_to_non_tool_request(shared, control, request, events, translator);
             continue;
         };
         if try_bypass_ask(shared, control, &request.request_id, can_use_tool) {
@@ -2525,8 +2573,40 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn http_mcp_survives_relaunch() {
+        // Only acknowledge initialize if this child received the runtime header.
+        let script = r#"
+            IFS= read -r request
+            case "$request" in
+                *'"mcpServers"'*'"Authorization":"Bearer test-only"'*) ;;
+                *) exit 1 ;;
+            esac
+            echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-init-0001","response":{"commands":[],"agents":[],"output_style":"","available_output_styles":[],"models":[],"account":{}}}}'
+            read -r next
+        "#;
+        let spec = ClaudeCommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::current_dir().unwrap(),
+            env: Default::default(),
+        };
+        let servers = serde_json::json!({
+            "paseo": {"type":"http", "headers":{"Authorization":"Bearer test-only"}}
+        });
+        let mut session = ClaudeAgentSession::start_with_http_mcp(spec, servers)
+            .await
+            .unwrap();
+        session.force_close().await;
+        session.launch.pending = true;
+        session.ensure_running().await.unwrap();
+        session.force_close().await;
+    }
+
     fn test_launch() -> Box<Relaunch> {
         Box::new(Relaunch {
+            http_mcp: None,
             image_store: None,
             spec: crate::ClaudeCliLauncher::new("test")
                 .build_spec(&Default::default())
@@ -4459,7 +4539,7 @@ mod tests {
 
         let control = test_control(&shared);
         let late = can_use_tool_frame("control-late-canceled-permission", tool_id);
-        let _ = handle_frame(&late, &shared, &control, &events, &translator);
+        let _ = handle_frame(&late, &shared, &control, &events, &mut translator);
         assert!(
             event_receiver.try_recv().is_err(),
             "a permission for the already-canceled tool must not surface as actionable UI"
@@ -4467,7 +4547,7 @@ mod tests {
 
         let successor =
             can_use_tool_frame("control-successor-permission", "toolu-unrelated-successor");
-        let _ = handle_frame(&successor, &shared, &control, &events, &translator);
+        let _ = handle_frame(&successor, &shared, &control, &events, &mut translator);
         let event = event_receiver
             .try_recv()
             .expect("unrelated successor permission must remain actionable");

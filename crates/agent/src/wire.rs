@@ -368,6 +368,8 @@ pub enum ClaudeTaskEvent {
         usage: Value,
     },
     TaskNotification {
+        uuid: Option<String>,
+        output_file: Option<String>,
         #[serde(default)]
         task_id: String,
         tool_use_id: Option<String>,

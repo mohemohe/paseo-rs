@@ -314,7 +314,7 @@ async fn aliased_codex_root_and_explicit_all() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn linked_skills_are_unmanaged() {
+async fn linked_skill_directories_update_in_place_and_uninstall_unlinks() {
     let mut f = Fixture::start().await;
     let home = f.home.path().to_owned();
     let checkout = home.join("checkout");
@@ -331,28 +331,26 @@ async fn linked_skills_are_unmanaged() {
         std::os::unix::fs::symlink(&checkout, home.join(root).join("paseo")).unwrap();
     }
     let plan = f.rpc("get_status", json!({})).await;
-    assert_eq!(plan["installed"], json!([]));
+    assert_eq!(plan["installed"], json!(["paseo"]));
     assert!(
         plan["ops"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|op| op["name"] != "paseo")
+            .any(|op| op["name"] == "paseo" && op["kind"] == "update")
     );
-    // A missing sibling still needs installation, without writing through the other roots.
-    let sibling = home.join(".claude/skills/paseo");
-    fs::remove_file(&sibling).unwrap();
     let status = f.rpc("reconcile", json!({})).await;
     assert_eq!(status["ops"], json!([]));
-    assert!(sibling.join("SKILL.md").is_file());
+    let installed = fs::read(checkout.join("SKILL.md")).unwrap();
+    assert_ne!(installed, b"personal");
+    for root in roots {
+        assert!(home.join(root).join("paseo").is_symlink());
+    }
     f.rpc("uninstall", json!({})).await;
-    assert!(!sibling.exists());
-    assert!(home.join(".agents/skills/paseo").is_symlink());
-    assert_eq!(
-        fs::read_to_string(checkout.join("SKILL.md")).unwrap(),
-        "personal"
-    );
-    assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
+    for root in roots {
+        assert!(!home.join(root).join("paseo").is_symlink());
+    }
+    assert_eq!(fs::read(checkout.join("SKILL.md")).unwrap(), installed);
     f.handle.shutdown().await.unwrap();
 }
 

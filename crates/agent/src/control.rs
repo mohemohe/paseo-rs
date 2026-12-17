@@ -16,6 +16,13 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+pub(crate) const OBSERVATION_HOOKS: [(&str, &str); 4] = [
+    ("PreToolUse", "hook_0"),
+    ("PostToolUse", "hook_1"),
+    ("SubagentStop", "hook_2"),
+    ("Stop", "hook_3"),
+];
+
 pub(crate) type SharedStdin = Arc<StdinState>;
 
 type StdinWriter = Box<dyn AsyncWrite + Send + Unpin>;
@@ -239,6 +246,7 @@ pub(crate) enum PermissionResponseStart {
 
 #[derive(Default)]
 pub(crate) struct ControlState {
+    pub(crate) session_crons: usize,
     pub(crate) current_mode: Option<String>,
     pub(crate) plan_resume_mode: Option<&'static str>,
     next_ids: HashMap<&'static str, u64>,
@@ -252,7 +260,8 @@ pub(crate) struct ControlState {
 
 impl ControlState {
     pub(crate) fn has_pending_work(&self) -> bool {
-        !self.pending_stops.is_empty()
+        self.session_crons > 0
+            || !self.pending_stops.is_empty()
             || !self.pending_host.is_empty()
             || !self.permissions_by_control_id.is_empty()
     }
@@ -967,19 +976,28 @@ impl ClaudeControlClient {
     }
 
     pub async fn initialize(&self) -> Result<ClaudeInitializeResponse, ClaudeError> {
-        self.initialize_with_sdk(None).await
+        self.initialize_with_mcp(None, None).await
     }
 
-    pub(crate) async fn initialize_with_sdk(
+    pub(crate) async fn initialize_with_mcp(
         &self,
         server: Option<&str>,
+        http_servers: Option<&Value>,
     ) -> Result<ClaudeInitializeResponse, ClaudeError> {
         let mut extra = Map::from_iter([
+            (
+                "hooks".into(),
+                Value::Object(Map::from_iter(OBSERVATION_HOOKS.map(|(event, id)| {
+                    (event.into(), serde_json::json!([{"hookCallbackIds":[id]}]))
+                }))),
+            ),
             ("forwardSubagentText".into(), Value::Bool(true)),
             ("perTaskStopAffordance".into(), Value::Bool(true)),
         ]);
         if let Some(name) = server {
             extra.insert("sdkMcpServers".into(), serde_json::json!([name]));
+        } else if let Some(servers) = http_servers {
+            extra.insert("mcpServers".into(), servers.clone());
         }
         let success = self
             .send_request(

@@ -2,13 +2,6 @@ use super::*;
 
 const ID: &str = "local-example";
 
-fn controller() -> PluginRuntimeController {
-    PluginRuntimeController {
-        restart_backoff: Duration::from_millis(40),
-        ..Default::default()
-    }
-}
-
 fn process(controller: &PluginRuntimeController) -> Process {
     let states = controller.states.lock().unwrap();
     let Some(PluginRuntimeState::Running(RunningPlugin {
@@ -41,15 +34,6 @@ async fn wait_until(mut ready: impl FnMut() -> bool) {
     .expect("plugin supervisor did not reach the expected state");
 }
 
-async fn restarted(controller: &PluginRuntimeController, old: u32) -> u32 {
-    let worker = process(controller);
-    wait_until(|| worker.pid().is_some_and(|pid| pid != old)).await;
-    assert!(!signal(old, "-0"), "old child must have been reaped");
-    assert_eq!(controller.status(ID).status, PluginRuntimeStatus::Running);
-    assert_eq!(controller.catalog().len(), 1);
-    worker.pid().unwrap()
-}
-
 async fn start_busy(controller: &PluginRuntimeController) -> u32 {
     let plugin = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -69,7 +53,7 @@ async fn start_busy(controller: &PluginRuntimeController) -> u32 {
         export default function contribute(server) {
             server.addHook("worktree.create.after", ({busy}, {signal}) => {
                 if (busy) {
-                    const end = Date.now() + 15000;
+                    const end = Date.now() + 1000;
                     while (Date.now() < end) slice(end);
                 }
                 return new Promise(resolve => {
@@ -79,7 +63,7 @@ async fn start_busy(controller: &PluginRuntimeController) -> u32 {
             server.handle(increment, value => {
                 if (value < 0) {
                     console.log("busy");
-                    const end = Date.now() + 15000;
+                    const end = Date.now() + (value === -2 ? 1000 : 15000);
                     while (Date.now() < end) slice(end);
                 }
                 return value + 1;
@@ -90,8 +74,6 @@ async fn start_busy(controller: &PluginRuntimeController) -> u32 {
     )
     .unwrap();
     controller.start(ID, plugin.path()).await.unwrap();
-    // The temporary source directory disappears here. Restarts must reuse
-    // the compiled bundle, including the original catalog and methods.
     process(controller).pid().unwrap()
 }
 
@@ -108,7 +90,7 @@ async fn busy(controller: &PluginRuntimeController) -> tokio::task::JoinHandle<I
 
 #[tokio::test]
 async fn dropping_controller_reaps_busy_child_without_shutdown() {
-    let controller = controller();
+    let controller = PluginRuntimeController::default();
     let pid = start_busy(&controller).await;
     let call = busy(&controller).await;
     // Release the task's controller clone while JS is still executing.
@@ -120,8 +102,8 @@ async fn dropping_controller_reaps_busy_child_without_shutdown() {
 }
 
 #[tokio::test]
-async fn killed_child_logs_before_rejecting_pending_then_serves_rpc_again() {
-    let controller = controller();
+async fn killed_child_logs_and_rejects_pending_requests() {
+    let controller = PluginRuntimeController::default();
     let pid = start_busy(&controller).await;
     assert_eq!(
         increment(&controller, 41).await.unwrap(),
@@ -141,16 +123,14 @@ async fn killed_child_logs_before_rejecting_pending_then_serves_rpc_again() {
             && e.message.contains("stderr tail:")),
         "{logs:?}"
     );
-    restarted(&controller, pid).await;
-    let (a, b) = tokio::join!(increment(&controller, 6), increment(&controller, 11));
-    assert_eq!(a.unwrap(), PluginOutput::Json(Some(json!(7))));
-    assert_eq!(b.unwrap(), PluginOutput::Json(Some(json!(12))));
+    assert_eq!(controller.status(ID).status, PluginRuntimeStatus::Failed);
+    assert!(increment(&controller, 6).await.is_err());
     controller.stop_all().await;
 }
 
 #[tokio::test]
 async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement() {
-    let controller = controller();
+    let controller = PluginRuntimeController::default();
     let fixture = crate::test_paths::manifest_dir().join("tests/fixtures/subscriptions");
     controller.start(ID, &fixture).await.unwrap();
     let pid = process(&controller).pid().unwrap();
@@ -158,11 +138,10 @@ async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement(
     let old = controller.subscribe(ID, "watch", None, sink).await.unwrap();
     assert!(!events.is_closed());
     assert!(signal(pid, "-KILL"));
-    restarted(&controller, pid).await;
+    wait_until(|| process(&controller).finished()).await;
+    controller.start(ID, &fixture).await.unwrap();
     assert!(events.is_closed(), "crash must end the old event stream");
 
-    // Both subscriptions are the first request on their respective children.
-    // An id reused after restart would allow this release to abort the new one.
     let (sink, events) = Events::channel(1024);
     let new = controller.subscribe(ID, "watch", None, sink).await.unwrap();
     drop(old);
@@ -182,13 +161,9 @@ async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement(
 }
 
 #[tokio::test]
-async fn idle_crashes_exhaust_three_restarts() {
-    let controller = controller();
-    let mut pid = start_busy(&controller).await;
-    for _ in 0..3 {
-        assert!(signal(pid, "-KILL"));
-        pid = restarted(&controller, pid).await;
-    }
+async fn idle_crash_fails_without_restart() {
+    let controller = PluginRuntimeController::default();
+    let pid = start_busy(&controller).await;
     assert!(signal(pid, "-KILL"));
     let worker = process(&controller);
     wait_until(|| worker.finished()).await;
@@ -208,14 +183,14 @@ async fn idle_crashes_exhaust_three_restarts() {
             .iter()
             .filter(|e| e.message == "[paseo] Plugin restarted")
             .count(),
-        3
+        0
     );
     controller.stop_all().await;
 }
 
 #[tokio::test]
-async fn lifecycle_timeout_only_restarts_a_blocked_host() {
-    let controller = controller();
+async fn lifecycle_timeout_keeps_even_a_blocked_host_alive() {
+    let controller = PluginRuntimeController::default();
     let pid = start_busy(&controller).await;
     for busy in [false, true] {
         let worker = process(&controller);
@@ -233,9 +208,7 @@ async fn lifecycle_timeout_only_restarts_a_blocked_host() {
             result.unwrap_err(),
             "Plugin RPC timed out: local-example.hook"
         );
-        if busy {
-            restarted(&controller, pid).await;
-        } else {
+        if !busy {
             wait_until(|| {
                 controller
                     .logs(ID)
@@ -243,29 +216,31 @@ async fn lifecycle_timeout_only_restarts_a_blocked_host() {
                     .any(|e| e.message == "AbortError")
             })
             .await;
-            assert_eq!(
-                increment(&controller, 1).await.unwrap(),
-                PluginOutput::Json(Some(json!(2)))
-            );
-            assert_eq!(process(&controller).pid(), Some(pid));
         }
+        assert_eq!(
+            increment(&controller, 1).await.unwrap(),
+            PluginOutput::Json(Some(json!(2)))
+        );
+        assert_eq!(process(&controller).pid(), Some(pid));
     }
     controller.stop_all().await;
 }
 
 #[tokio::test]
-async fn timeout_kills_child_and_rejects_its_other_invocation() {
-    let mut controller = controller();
-    controller.rpc_timeout = Duration::from_millis(400);
+async fn timeout_ignores_late_result_and_preserves_peer_and_worker() {
+    let controller = PluginRuntimeController::default();
     let pid = start_busy(&controller).await;
-    let call = busy(&controller).await;
+    let mut impatient = controller.clone();
+    impatient.rpc_timeout = Duration::from_millis(400);
+    let call = tokio::spawn(async move { increment(&impatient, -2).await });
+    wait_until(|| controller.logs(ID).iter().any(|e| e.message == "busy")).await;
     let (timeout, peer) = tokio::join!(call, increment(&controller, 11));
     assert_eq!(
         timeout.unwrap().unwrap_err(),
         "Plugin RPC timed out: local-example.increment"
     );
-    assert_eq!(peer.unwrap_err(), "Plugin process exited: local-example");
-    restarted(&controller, pid).await;
+    assert_eq!(peer.unwrap(), PluginOutput::Json(Some(json!(12))));
+    assert_eq!(process(&controller).pid(), Some(pid));
     assert_eq!(
         increment(&controller, 1).await.unwrap(),
         PluginOutput::Json(Some(json!(2)))
@@ -274,9 +249,8 @@ async fn timeout_kills_child_and_rejects_its_other_invocation() {
 }
 
 #[tokio::test]
-async fn stop_during_backoff_cancels_restart_and_reload_uses_a_new_supervisor() {
-    let mut controller = controller();
-    controller.restart_backoff = Duration::from_millis(200);
+async fn explicit_reload_after_crash_uses_a_new_supervisor() {
+    let controller = PluginRuntimeController::default();
     let pid = start_busy(&controller).await;
     let previous = process(&controller);
     assert!(signal(pid, "-KILL"));
@@ -299,8 +273,10 @@ async fn stop_during_backoff_cancels_restart_and_reload_uses_a_new_supervisor() 
 
 #[tokio::test]
 async fn shutdown_kills_and_reaps_busy_process_before_replacement() {
-    let mut controller = controller();
-    controller.shutdown_timeout = Duration::from_millis(200);
+    let controller = PluginRuntimeController {
+        shutdown_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
     let pid = start_busy(&controller).await;
     let call = busy(&controller).await;
     let old = process(&controller);
@@ -319,7 +295,7 @@ async fn shutdown_kills_and_reaps_busy_process_before_replacement() {
 
 #[tokio::test]
 async fn queue_overflow_releases_worker_before_session_drains_events() {
-    let controller = controller();
+    let controller = PluginRuntimeController::default();
     let fixture = crate::test_paths::manifest_dir().join("tests/fixtures/subscriptions");
     controller.start(ID, &fixture).await.unwrap();
     // "mixed" consumes seven JSON bytes, then the three binary bytes overflow.

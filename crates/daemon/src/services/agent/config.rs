@@ -688,7 +688,10 @@ pub(super) async fn claude_launch_for_record(
     inner: Arc<AgentServiceInner>,
     record: &StoredAgentRecord,
     session: ClaudeSessionSelection,
-) -> Result<(ClaudeCommandSpec, ClaudeModelSettings), (AgentResumeFailureReason, String)> {
+) -> Result<
+    (ClaudeCommandSpec, ClaudeModelSettings, Option<String>),
+    (AgentResumeFailureReason, String),
+> {
     use AgentResumeFailureReason as Reason;
     let config = record.config.as_option();
     let mode_id = record
@@ -758,7 +761,7 @@ pub(super) async fn claude_launch_for_record(
                 format!("Failed to build Claude launch command: {error}"),
             )
         })?;
-    Ok((spec, settings))
+    Ok((spec, settings, version))
 }
 
 pub(super) fn provider_image_store(home: &Path) -> paseo_agent::ProviderImageStore {
@@ -832,20 +835,21 @@ pub(super) async fn relaunch(
         Some(session_id) if !missing => ClaudeSessionSelection::Resume(session_id),
         _ => ClaudeSessionSelection::New,
     };
-    let (spec, settings) = claude_launch_for_record(inner.clone(), &record, selection)
+    let (spec, settings, version) = claude_launch_for_record(inner.clone(), &record, selection)
         .await
         .map_err(|(_, error)| error)?;
     // A missing result can also be buffered when refresh starts retiring the child.
-    let (spec, settings) = if retire_provider(inner.clone(), agent_id, session).await {
+    let (spec, settings, version) = if retire_provider(inner.clone(), agent_id, session).await {
         claude_launch_for_record(inner.clone(), &record, ClaudeSessionSelection::New)
             .await
             .map_err(|(_, error)| error)?
     } else {
-        (spec, settings)
+        (spec, settings, version)
     };
-    let mut relaunched = super::paseo_mcp::start(&inner, spec, &record, "refresh")
-        .await
-        .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
+    let mut relaunched =
+        super::paseo_mcp::start(&inner, spec, &record, "refresh", version.as_deref())
+            .await
+            .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
     apply_post_launch_settings(&inner.paseo_home, &mut relaunched, &settings).await?;
     relaunched
         .control()

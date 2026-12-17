@@ -1677,9 +1677,15 @@ impl AgentService {
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
 
-        let mut session = Box::pin(paseo_mcp::start(&inner, spec, &record, "create"))
-            .await
-            .map_err(|error| format!("Failed to start Claude session: {error}"))?;
+        let mut session = Box::pin(paseo_mcp::start(
+            &inner,
+            spec,
+            &record,
+            "create",
+            version.as_deref(),
+        ))
+        .await
+        .map_err(|error| format!("Failed to start Claude session: {error}"))?;
         config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
         // The session handshake has completed. Without a first prompt there
         // is no turn event to settle it for mark-unread (agent-manager.ts:6514).
@@ -4331,18 +4337,24 @@ async fn resume_agent_session(
         session_selection,
     ))
     .await;
-    let (spec, settings) = launch
+    let (spec, settings, version) = launch
         .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
     let root = claude_root(&spec.env);
-    let mut session = Box::pin(paseo_mcp::start(&inner, spec, &record, "resume"))
-        .await
-        .map_err(|error| {
-            AgentResumeError::new(
-                AgentResumeFailureReason::from_start_error(&error),
-                format!("Failed to start Claude session: {error}"),
-            )
-            .resuming(resuming)
-        })?;
+    let mut session = Box::pin(paseo_mcp::start(
+        &inner,
+        spec,
+        &record,
+        "resume",
+        version.as_deref(),
+    ))
+    .await
+    .map_err(|error| {
+        AgentResumeError::new(
+            AgentResumeFailureReason::from_start_error(&error),
+            format!("Failed to start Claude session: {error}"),
+        )
+        .resuming(resuming)
+    })?;
     config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings)
         .await
         .map_err(|error| {
