@@ -864,16 +864,27 @@ fn handle_inbound(shared: &Shared, frame: Frame) {
                 return;
             }
             let n = data.len() as u32;
-            let tx = {
+            let (tx, conn_frame) = {
                 let mut flow = shared.flow.lock().unwrap();
-                match flow.streams.get_mut(&id) {
+                let tx = match flow.streams.get_mut(&id) {
                     Some(stream) if stream.opened => {
                         stream.recv_pending = stream.recv_pending.saturating_add(n);
                         Some(stream.inbound_tx.clone())
                     }
                     _ => None,
+                };
+                if tx.is_some() {
+                    (tx, None)
+                } else {
+                    // The stream is gone locally (closed or discarded), but the
+                    // daemon already consumed connection credit for these bytes.
+                    flow.conn_recv_consumed = flow.conn_recv_consumed.saturating_add(n);
+                    (None, conn_window_frame(&mut flow, &shared.limits))
                 }
             };
+            if let Some(frame) = conn_frame {
+                let _ = shared.send_frame(&frame);
+            }
             if let Some(tx) = tx {
                 let _ = tx.send(StreamEvent::Data(data));
             }
@@ -1305,5 +1316,101 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_stream_returns_connection_credit_for_late_data() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let home = tempfile::tempdir().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let hello: Value = serde_json::from_str(&hello).unwrap();
+            assert_eq!(hello["type"], "tunnel_hello");
+            socket.send(Message::text(ready_json())).await.unwrap();
+            let frame = match socket.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => network_tunnel::decode(&bytes).unwrap(),
+                _ => panic!("expected Open frame"),
+            };
+            assert!(matches!(frame.payload, Payload::Open { .. }));
+            let stream_id = frame.stream_id;
+            send_frame(
+                &mut socket,
+                &Frame {
+                    stream_id,
+                    flags: 0,
+                    payload: Payload::Opened {
+                        initial_window_bytes: OPENED_WINDOW,
+                    },
+                },
+            )
+            .await;
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let frame = network_tunnel::decode(&bytes).unwrap();
+                        if matches!(frame.payload, Payload::Close { .. }) {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => continue,
+                    _ => panic!("tunnel closed before client sent Close"),
+                }
+            }
+            let half = READY_CONN_WINDOW / 2;
+            let chunk = vec![0x55u8; READY_MAX_FRAME as usize];
+            let mut sent = 0;
+            while sent < half {
+                send_frame(
+                    &mut socket,
+                    &Frame {
+                        stream_id,
+                        flags: 0,
+                        payload: Payload::Data(chunk.clone()),
+                    },
+                )
+                .await;
+                sent += READY_MAX_FRAME;
+            }
+            let credit = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match socket.next().await {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let frame = network_tunnel::decode(&bytes).unwrap();
+                            if frame.stream_id == 0
+                                && let Payload::WindowUpdate { credit_bytes } = frame.payload
+                            {
+                                return credit_bytes;
+                            }
+                        }
+                        Some(Ok(_)) => continue,
+                        _ => panic!("tunnel closed before connection credit was returned"),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for connection window update");
+            assert!(credit >= half, "credit {credit} should cover {half}");
+        });
+
+        let tunnel = NetworkTunnel::connect(
+            &listen,
+            home.path(),
+            std::time::Duration::from_secs(10),
+            &test_identity(),
+            "ticket-123",
+        )
+        .await
+        .unwrap();
+        let client = tunnel.open_stream("localhost", 8080).await.unwrap();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        tunnel.close();
     }
 }
