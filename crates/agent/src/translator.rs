@@ -4209,7 +4209,14 @@ impl ClaudeEventTranslator {
         };
         let output = normalize_tool_result_output(output);
         let error = if failed {
-            json!({"message": output_text(output.as_ref()).unwrap_or_else(|| "tool failed".to_string())})
+            // Upstream reads the failure text from the tool_result block itself;
+            // structured tool_use_result metadata can omit or shadow the message.
+            let message = content
+                .and_then(tool_result_content_text)
+                .filter(|text| !text.is_empty())
+                .or_else(|| output_text(output.as_ref()))
+                .unwrap_or_else(|| "tool failed".to_string());
+            json!({"message": message})
         } else {
             Value::Null
         };
@@ -4527,7 +4534,7 @@ impl TimelineAssembler {
     }
 
     fn consume_snapshot(&mut self, message_id: &str, content: &[Value]) -> Vec<AgentStreamEvent> {
-        let fragments = content
+        let mut fragments = content
             .iter()
             .filter_map(Value::as_object)
             .filter_map(|block| match block.get("type").and_then(Value::as_str)? {
@@ -4544,8 +4551,19 @@ impl TimelineAssembler {
             .collect::<Vec<_>>();
         let state = self.messages.entry(message_id.to_string()).or_default();
         let mut output = Vec::new();
+        let discarded_envelope_from = state.discarded_envelope_from;
+        if discarded_envelope_from.is_some() {
+            suppress_snapshot_notifications(&mut fragments);
+        }
+        let snapshot_text = discarded_envelope_from.map(|_| {
+            fragments
+                .iter()
+                .filter(|(kind, _)| *kind == FragmentKind::Assistant)
+                .map(|(_, text)| text.as_str())
+                .collect::<String>()
+        });
         for (kind, text) in fragments {
-            let mut index = state
+            let index = state
                 .blocks
                 .iter()
                 .position(|slot| {
@@ -4553,39 +4571,13 @@ impl TimelineAssembler {
                         .is_some_and(|block| block.kind == kind && !block.snapshot_applied)
                 })
                 .unwrap_or(state.blocks.len());
-            let mut reconciled = false;
             // A late snapshot can replay the discarded suffix as new text blocks.
+            // Those fragments are reconciled as one snapshot text below.
             if kind == FragmentKind::Assistant
-                && let Some(start) = state.discarded_envelope_from
+                && let Some(start) = discarded_envelope_from
+                && index >= start
             {
-                // Envelope fragments keep their opening tag regardless of block layout.
-                if text.contains(crate::subagents::NOTIFICATION_OPEN) {
-                    continue;
-                }
-                if index == state.blocks.len() {
-                    // A snapshot that completed the envelope arrives stripped of the
-                    // notification; reconcile it with the discarded block that holds
-                    // the already emitted prefix so trailing text is not lost.
-                    let reconciled_block = state.blocks.iter().enumerate().skip(start).find_map(
-                        |(block_index, slot)| {
-                            let block = slot.as_ref()?;
-                            (block.kind == FragmentKind::Assistant
-                                && block.snapshot_applied
-                                && block
-                                    .text
-                                    .get(..block.emitted)
-                                    .is_some_and(|prefix| text.starts_with(prefix)))
-                            .then_some(block_index)
-                        },
-                    );
-                    let Some(block_index) = reconciled_block else {
-                        continue;
-                    };
-                    index = block_index;
-                    reconciled = true;
-                } else if index >= start {
-                    continue;
-                }
+                continue;
             }
             let block = state
                 .slot(index)
@@ -4594,9 +4586,8 @@ impl TimelineAssembler {
             if block.text != text && !(kind == FragmentKind::Reasoning && text.is_empty()) {
                 // A snapshot can complete a buffered envelope before block_stop.
                 if kind != FragmentKind::Assistant
-                    || (!reconciled
-                        && (block.emitted == block.text.len()
-                            || !text.starts_with(&block.text[..block.emitted])))
+                    || block.emitted == block.text.len()
+                    || !text.starts_with(&block.text[..block.emitted])
                 {
                     block.emitted = 0;
                 }
@@ -4626,6 +4617,46 @@ impl TimelineAssembler {
                     ));
                 }
                 _ => {}
+            }
+        }
+        if let (Some(start), Some(snapshot_text)) = (discarded_envelope_from, snapshot_text) {
+            // The snapshot arrived stripped of the notification; compare the whole
+            // snapshot text with what was already emitted so only new trailing text
+            // is shown, regardless of how the snapshot splits its blocks.
+            let emitted = state
+                .blocks
+                .iter()
+                .filter_map(|slot| slot.as_ref())
+                .filter(|block| block.kind == FragmentKind::Assistant)
+                .map(|block| block.text.get(..block.emitted).unwrap_or(&block.text))
+                .collect::<String>();
+            let matched = common_prefix_len(&emitted, &snapshot_text);
+            let tail = &snapshot_text[matched..];
+            if !tail.is_empty() {
+                let target = state
+                    .blocks
+                    .iter_mut()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, slot)| {
+                        (i >= start
+                            && slot
+                                .as_ref()
+                                .is_some_and(|block| block.kind == FragmentKind::Assistant))
+                        .then_some(slot)
+                    });
+                if let Some(Some(block)) = target {
+                    block.text.push_str(tail);
+                    block.emitted = block.text.len();
+                    block.snapshot_applied = true;
+                    output.push(timeline(
+                        AgentTimelineItem::AssistantMessage {
+                            text: tail.to_string(),
+                            message_id: Some(message_id.to_string()),
+                        },
+                        None,
+                    ));
+                }
             }
         }
         state
@@ -4689,6 +4720,83 @@ impl TimelineAssembler {
     }
 }
 
+fn suppress_snapshot_notifications(fragments: &mut Vec<(FragmentKind, String)>) {
+    use crate::subagents::{NOTIFICATION_CLOSE as CLOSE, NOTIFICATION_OPEN as OPEN};
+
+    let mut joined = String::new();
+    let mut spans = Vec::new();
+    for (index, (kind, text)) in fragments.iter().enumerate() {
+        if *kind != FragmentKind::Assistant {
+            continue;
+        }
+        let start = joined.len();
+        joined.push_str(text);
+        spans.push((index, start, joined.len()));
+    }
+    if joined.is_empty() {
+        return;
+    }
+    let mut removals = Vec::new();
+    let mut suppress_from = None;
+    let mut cursor = 0;
+    while let Some(offset) = joined[cursor..].find(OPEN) {
+        let start = cursor + offset;
+        let Some(end) = joined[start..].find(CLOSE) else {
+            suppress_from = Some(start);
+            break;
+        };
+        let stop = start + end + CLOSE.len();
+        removals.push((start, stop));
+        cursor = stop;
+    }
+    let limit = suppress_from.unwrap_or(joined.len());
+    let mut pieces = vec![None; fragments.len()];
+    for (index, start, end) in spans {
+        let end = end.min(limit);
+        if start >= end {
+            pieces[index] = Some(String::new());
+            continue;
+        }
+        let mut kept = String::new();
+        let mut position = start;
+        for &(removal_start, removal_end) in &removals {
+            if removal_end <= position || removal_start >= end {
+                continue;
+            }
+            let cut_start = removal_start.max(position);
+            let cut_end = removal_end.min(end);
+            if cut_start > position {
+                kept.push_str(&joined[position..cut_start]);
+            }
+            position = cut_end.max(position);
+        }
+        if position < end {
+            kept.push_str(&joined[position..end]);
+        }
+        pieces[index] = Some(kept);
+    }
+    let mut filtered = Vec::with_capacity(fragments.len());
+    for (fragment, piece) in fragments.drain(..).zip(pieces) {
+        match piece {
+            Some(text) if text.is_empty() => {}
+            Some(text) => filtered.push((fragment.0, text)),
+            None => filtered.push(fragment),
+        }
+    }
+    *fragments = filtered;
+}
+
+fn common_prefix_len(left: &str, right: &str) -> usize {
+    let mut matched = 0;
+    for ((offset, left_char), right_char) in left.char_indices().zip(right.chars()) {
+        if left_char != right_char {
+            break;
+        }
+        matched = offset + left_char.len_utf8();
+    }
+    matched
+}
+
 fn output_text(output: Option<&Value>) -> Option<String> {
     match output? {
         Value::String(text) => Some(text.clone()),
@@ -4715,6 +4823,19 @@ fn is_tool_result_text_block(value: &Value) -> bool {
         && value.get("text").is_some_and(Value::is_string)
 }
 
+fn tool_result_content_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) if items.iter().all(is_tool_result_text_block) => Some(
+            items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<String>(),
+        ),
+        _ => None,
+    }
+}
+
 /// Normalizes Claude tool result content the way upstream `buildToolOutput`
 /// does: plain text and text-block arrays become the `{ "output": ... }`
 /// envelope detail parsers understand.
@@ -4723,13 +4844,8 @@ fn normalize_tool_result_output(output: Option<Value>) -> Option<Value> {
     if value.is_null() {
         return None;
     }
-    let text = match &value {
-        Value::String(text) => text.clone(),
-        Value::Array(items) if items.iter().all(is_tool_result_text_block) => items
-            .iter()
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
-            .collect::<String>(),
-        _ => return Some(value),
+    let Some(text) = tool_result_content_text(&value) else {
+        return Some(value);
     };
     if text.is_empty() {
         return None;
@@ -4786,7 +4902,20 @@ fn search_detail(
                     detail.num_files = Some(0.0);
                     return Some(ToolCallDetail::Search(Box::new(detail)));
                 }
-                _ => return None,
+                _ => {
+                    // Claude's plain-text Glob result lists one path per line.
+                    let text = out["output"].as_str()?;
+                    let paths = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && *line != "No files found")
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    let count = paths.len();
+                    detail.file_paths = (!paths.is_empty()).then_some(paths);
+                    detail.num_files = Some(count as f64);
+                    return Some(ToolCallDetail::Search(Box::new(detail)));
+                }
             }
             if tool == SearchToolName::Glob {
                 detail.duration_ms = Some(out["durationMs"].as_f64()?);
@@ -4804,29 +4933,67 @@ fn search_detail(
             }
         }
         SearchToolName::WebSearch => {
-            out["query"].as_str()?;
-            let mut hits = Vec::new();
-            let mut annotations = Vec::new();
-            for entry in out["results"].as_array()? {
-                if let Some(text) = entry.as_str() {
-                    annotations.push(text.to_owned());
-                } else {
-                    entry["tool_use_id"].as_str()?;
-                    for hit in entry["content"].as_array()? {
-                        hits.push(SearchWebResult {
-                            title: hit["title"].as_str()?.to_owned(),
-                            url: hit["url"].as_str()?.to_owned(),
-                        });
+            if out.get("results").is_some() {
+                out["query"].as_str()?;
+                let mut hits = Vec::new();
+                let mut annotations = Vec::new();
+                for entry in out["results"].as_array()? {
+                    if let Some(text) = entry.as_str() {
+                        annotations.push(text.to_owned());
+                    } else {
+                        entry["tool_use_id"].as_str()?;
+                        for hit in entry["content"].as_array()? {
+                            hits.push(SearchWebResult {
+                                title: hit["title"].as_str()?.to_owned(),
+                                url: hit["url"].as_str()?.to_owned(),
+                            });
+                        }
                     }
                 }
+                detail.web_results = (!hits.is_empty()).then_some(hits);
+                detail.annotations = (!annotations.is_empty()).then_some(annotations);
+                detail.duration_seconds = Some(out["durationSeconds"].as_f64()?);
+            } else {
+                // Without the structured Output, Claude's WebSearch text lists its
+                // hits on a `Links: [...]` JSON line.
+                let text = out["output"].as_str()?;
+                let hits = parse_claude_web_search_text(text);
+                if hits.is_empty() {
+                    return None;
+                }
+                detail.content = Some(text.to_owned()).filter(|s| !s.is_empty());
+                detail.web_results = Some(hits);
             }
-            detail.web_results = (!hits.is_empty()).then_some(hits);
-            detail.annotations = (!annotations.is_empty()).then_some(annotations);
-            detail.duration_seconds = Some(out["durationSeconds"].as_f64()?);
         }
         SearchToolName::Search => {}
     }
     Some(ToolCallDetail::Search(Box::new(detail)))
+}
+
+fn parse_claude_web_search_text(text: &str) -> Vec<paseo_protocol::SearchWebResult> {
+    let mut results = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("Links: ") else {
+            continue;
+        };
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(rest.trim_end()) else {
+            continue;
+        };
+        let Some(hits) = items
+            .iter()
+            .map(|item| {
+                Some(paseo_protocol::SearchWebResult {
+                    title: item.get("title")?.as_str()?.to_owned(),
+                    url: item.get("url")?.as_str()?.to_owned(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        results.extend(hits);
+    }
+    results
 }
 
 fn fetch_detail(input: &BTreeMap<String, Value>, output: Option<&Value>) -> Option<ToolCallDetail> {
@@ -4857,6 +5024,12 @@ fn fetch_detail(input: &BTreeMap<String, Value>, output: Option<&Value>) -> Opti
         duration_ms: None,
     };
     if let Some(out) = output {
+        if out.get("url").is_none() && out.get("result").is_none() {
+            // Plain-text WebFetch results carry the fetched content as output.
+            let text = out["output"].as_str()?;
+            detail.result = (!text.is_empty()).then(|| text.to_owned());
+            return Some(ToolCallDetail::Fetch(Box::new(detail)));
+        }
         out["url"].as_str()?;
         detail.result = Some(out["result"].as_str()?.to_owned()).filter(|s| !s.is_empty());
         detail.code = Some(out["code"].as_i64()? as f64);
@@ -5473,6 +5646,82 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_glob_web_search_and_web_fetch_results_map_to_typed_detail() {
+        let web_search_text = concat!(
+            "Web search results for query: \"rust\"\n\n",
+            "Links: [{\"title\":\"Rust\",\"url\":\"https://rust-lang.org\"}]\n\n",
+            "Rust summary."
+        );
+        for (name, input, content, expected) in [
+            (
+                "Glob",
+                json!({"pattern":"*.rs"}),
+                json!("src/a.rs\nsrc/b.rs"),
+                json!({
+                    "type":"search",
+                    "toolName":"glob",
+                    "query":"*.rs",
+                    "filePaths":["src/a.rs","src/b.rs"],
+                    "numFiles":2.0
+                }),
+            ),
+            (
+                "WebSearch",
+                json!({"query":"rust"}),
+                json!(web_search_text),
+                json!({
+                    "type":"search",
+                    "toolName":"web_search",
+                    "query":"rust",
+                    "content":web_search_text,
+                    "webResults":[{"title":"Rust","url":"https://rust-lang.org"}]
+                }),
+            ),
+            (
+                "WebFetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!("Fetched summary"),
+                json!({
+                    "type":"fetch",
+                    "url":"https://example.org",
+                    "prompt":"summarize",
+                    "result":"Fetched summary"
+                }),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":name,"input":input}
+                    ]}
+                }),
+            );
+            let finished = translate_json(
+                &mut translator,
+                json!({
+                    "type":"user","uuid":"u","session_id":"s",
+                    "message":{"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"call","content":content,"is_error":false}
+                    ]}
+                }),
+            );
+            let detail = finished
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { detail, .. } => Some(json!(detail)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call");
+            assert_eq!(detail, expected, "{name}");
+        }
+    }
+
+    #[test]
     fn grep_plain_text_result_maps_to_search_detail() {
         for (content, tool_use_result) in [
             (json!("Found 2 files\nsrc/foo.tsx\nsrc/bar.tsx"), None),
@@ -5662,6 +5911,43 @@ mod tests {
             assert_eq!(detail, expected_detail, "{name}");
             assert_eq!(error["message"], json!("Request failed"), "{name}");
         }
+    }
+
+    #[test]
+    fn failed_tool_result_error_prefers_block_content_over_tool_use_result() {
+        let mut translator = ClaudeEventTranslator::new();
+        translate_json(
+            &mut translator,
+            json!({
+                "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                    {"type":"tool_use","id":"call","name":"Bash","input":{"command":"false"}}
+                ]}
+            }),
+        );
+        let finished = translate_json(
+            &mut translator,
+            json!({
+                "type":"user","uuid":"u","session_id":"s",
+                "tool_use_result":{"is_error":true},
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call","content":"Permission denied","is_error":true}
+                ]}
+            }),
+        );
+        let (status, error) = finished
+            .iter()
+            .find_map(|event| match event {
+                AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                    AgentTimelineItem::ToolCall { status, error, .. } => {
+                        Some((*status, error.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(status, ToolCallStatus::Failed);
+        assert_eq!(error["message"], json!("Permission denied"));
     }
 
     #[test]
@@ -6527,6 +6813,56 @@ mod tests {
         // extract_notifications strips the closed envelope before the snapshot is applied.
         let snapshot = assembler.consume_snapshot("m", &[json!({"type":"text","text":"前文後文"})]);
         assert_eq!(assistant_texts(&snapshot).concat(), "後文");
+    }
+
+    #[test]
+    fn late_snapshot_split_blocks_suppress_unclosed_discarded_envelope() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "<task-notification>本体"),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert!(assistant_texts(&events).is_empty());
+        assert!(
+            assembler
+                .consume_snapshot(
+                    "m",
+                    &[
+                        json!({"type":"text","text":"<task-notification>"}),
+                        json!({"type":"text","text":"本体"}),
+                    ]
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn late_snapshot_closing_discarded_envelope_in_later_block_keeps_trailing_text() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "Before<task-notification>本体"),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert_eq!(assistant_texts(&events).concat(), "Before");
+        // extract_notifications strips the closed envelope before the snapshot is applied.
+        let snapshot = assembler.consume_snapshot(
+            "m",
+            &[
+                json!({"type":"text","text":"Before"}),
+                json!({"type":"text","text":"After"}),
+            ],
+        );
+        assert_eq!(assistant_texts(&snapshot).concat(), "After");
     }
 
     #[test]
