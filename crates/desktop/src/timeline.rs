@@ -1198,6 +1198,8 @@ fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Retention {
     pub(crate) protected_through: Option<u64>,
+    /// Whether the last trim dropped rows from the head, moving the oldest shown row.
+    pub(crate) head_dropped: bool,
 }
 
 impl Retention {
@@ -1219,7 +1221,7 @@ impl Retention {
     }
 
     pub(crate) fn apply_live_row(
-        &self,
+        &mut self,
         rows: &mut Vec<TimelineEntry>,
         entry: TimelineEntry,
     ) -> Option<AgentTimelineCursor> {
@@ -1229,7 +1231,7 @@ impl Retention {
 
     /// If daemon rows were dropped, return the new exclusive `before` cursor.
     /// Local notices need no refetch and have no wire sequence.
-    fn cap(&self, rows: &mut Vec<TimelineEntry>) -> Option<AgentTimelineCursor> {
+    fn cap(&mut self, rows: &mut Vec<TimelineEntry>) -> Option<AgentTimelineCursor> {
         let protected = self
             .protected_through
             .and_then(|end| {
@@ -1238,6 +1240,7 @@ impl Retention {
             })
             .map_or(0, |index| index + 1);
         let overflow = (rows.len() - protected).saturating_sub(MAX_LIVE_TIMELINE_ENTRIES);
+        self.head_dropped = overflow > 0 && protected == 0;
         if overflow == 0 {
             return None;
         }

@@ -4363,8 +4363,10 @@ impl State {
                         .apply_live_row(&mut view.session.timeline, entry);
                     // Trimming after pinned older pages drops rows in the middle, so the
                     // oldest shown row's cursor still points "load older" before the head (#657).
+                    // Once a rewind removed the pinned rows, trimming drops from the head again
+                    // and the oldest cursor must follow the new head (#680).
                     if let Some(cursor) = trimmed
-                        && view.retention.protected_through.is_none()
+                        && view.retention.head_dropped
                     {
                         view.start_cursor = Some(cursor);
                         view.has_older = true;
@@ -4807,7 +4809,7 @@ impl State {
         if page.is_some_and(|page| page.retired(&entry)) {
             return false;
         }
-        let retention = page.map(|p| p.retention).unwrap_or_default();
+        let mut retention = page.map(|p| p.retention).unwrap_or_default();
         let Some(rows) = self.agent_timeline_mut(agent_id) else {
             return false;
         };
