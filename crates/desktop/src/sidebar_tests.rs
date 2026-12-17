@@ -3678,6 +3678,31 @@ fn pending_agent_link_waits_for_directory() {
 }
 
 #[test]
+fn archived_agent_link_notifies_without_restoring() {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    state.directory_loaded = true;
+    state.history = HistoryState::Loaded(vec![history_fixture("old")]);
+    state.pending_agent_link = crate::internal_link::parse_agent_link("paseo://h/host/agent/old");
+
+    crate::internal_link::resolve(&mut state);
+
+    assert!(commands.try_recv().is_err());
+    assert!(state.pending_agent_link.is_none());
+    assert!(state.history_controls.reopening.is_none());
+    assert!(matches!(&state.history, HistoryState::Loaded(rows) if rows[0].archived));
+    let message = crate::i18n::tr(
+        state.settings.lang(),
+        "このエージェントはアーカイブされています",
+    );
+    let rt = runtime(state);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("sidebar-toast")
+            && node.label().is_some_and(|label| label.contains(message))
+    }));
+}
+
+#[test]
 fn foreign_agent_link_notifies_without_selecting_local_namesake() {
     let (mut state, _commands) = live_state();
     state.server_info = Some(archive_server());

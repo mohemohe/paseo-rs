@@ -65,17 +65,13 @@ pub(crate) fn resolve(state: &mut State) {
         select_agent(state, &workspace, &agent);
         return;
     } else {
-        let row = match history_target(state, link) {
+        match history_target(state, link) {
             PeerLookup::Pending => return,
-            PeerLookup::Resolved(row) => row,
-            PeerLookup::Failed => None,
-        };
-        if let Some(row) = row {
-            state.pending_agent_link = None;
-            crate::sidebar_actions::restore_history_entry(state, &row);
-            return;
+            PeerLookup::Resolved(Some(row)) if row.archived => {
+                "このエージェントはアーカイブされています"
+            }
+            _ => "エージェントを開けませんでした",
         }
-        "エージェントを開けませんでした"
     };
     state.pending_agent_link = None;
     crate::sidebar_archive::toast(state, crate::i18n::tr(state.settings.lang(), message));
