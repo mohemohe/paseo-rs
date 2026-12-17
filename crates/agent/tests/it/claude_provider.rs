@@ -709,23 +709,38 @@ async fn subagent_timeline_is_separate_and_background_shell_can_stop_after_turn(
             .iter()
             .any(|text| text.contains("Child found README.md"))
     );
-    let statuses = events
+    let upserts = events
         .iter()
         .filter_map(|event| match event {
             AgentStreamEvent::ProviderSubagentUpserted { subagent, .. }
                 if subagent.id == "toolu_task_1" =>
             {
-                Some(subagent.status)
+                Some(subagent)
             }
             _ => None,
         })
         .collect::<Vec<_>>();
+    let mut statuses = upserts.iter().map(|s| s.status).collect::<Vec<_>>();
+    statuses.dedup();
     assert_eq!(
         statuses,
         [
             ProviderSubagentStatus::Running,
             ProviderSubagentStatus::Completed
         ]
+    );
+    let mut running = upserts
+        .iter()
+        .filter(|s| s.status == ProviderSubagentStatus::Running);
+    let first = running.next().expect("initial running descriptor");
+    let last = running.next_back().expect("updated running descriptor");
+    assert_ne!(first.subtitle, last.subtitle);
+    assert!(
+        last.subtitle
+            .as_deref()
+            .is_some_and(|subtitle| subtitle.contains("claude-sonnet-4-5")),
+        "running subtitle: {:?}",
+        last.subtitle
     );
     assert!(events.iter().any(|event| matches!(event,
         AgentStreamEvent::ProviderSubagentTimeline {
