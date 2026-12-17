@@ -84,7 +84,14 @@ pub trait SdkMcpHandler: Send + Sync {
     ) -> std::pin::Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>>;
 }
 
+#[derive(Default)]
+struct WakeupRoster {
+    unconfirmed: bool,
+    one_shots: usize,
+}
+
 struct SharedSession {
+    wakeups: Mutex<WakeupRoster>,
     sdk_mcp: Option<Arc<dyn SdkMcpHandler>>,
     control: Arc<Mutex<ControlState>>,
     process_state: Mutex<ClaudeProcessState>,
@@ -99,6 +106,24 @@ struct SharedSession {
 }
 
 impl SharedSession {
+    fn has_pending_work(&self) -> bool {
+        let roster = self.wakeups.lock().unwrap_or_else(|e| e.into_inner());
+        roster.unconfirmed || roster.one_shots > 0 || lock_control(&self.control).has_pending_work()
+    }
+
+    fn observe_stop(&self, input: &Value) {
+        let mut roster = self.wakeups.lock().unwrap_or_else(|e| e.into_inner());
+        roster.unconfirmed = false;
+        // Older CLIs omit the roster. Preserve the last known counts in that case.
+        if let Some(crons) = input["session_crons"].as_array() {
+            roster.one_shots = crons
+                .iter()
+                .filter(|cron| cron["recurring"] != true)
+                .count();
+            lock_control(&self.control).session_crons = crons.len() - roster.one_shots;
+        }
+    }
+
     fn state(&self) -> ClaudeProcessState {
         self.process_state
             .lock()
@@ -548,6 +573,7 @@ impl ClaudeAgentSession {
         let stdin_writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin> = Box::new(stdin);
         let stdin: SharedStdin = Arc::new(StdinState::new(stdin_writer));
         let shared = Arc::new(SharedSession {
+            wakeups: Mutex::default(),
             sdk_mcp,
             control: control_state.clone(),
             process_state: Mutex::new(ClaudeProcessState::Starting),
@@ -666,7 +692,7 @@ impl ClaudeAgentSession {
         matches!(self.process_state(), ClaudeProcessState::Ready { .. })
             && self.events.is_empty()
             && self.shared.user_turn_ids().is_empty()
-            && !lock_control(&self.shared.control).has_pending_work()
+            && !self.shared.has_pending_work()
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -2101,6 +2127,24 @@ fn handle_frame(
 ) -> FrameControlEffect {
     let mut control_effect = FrameControlEffect::None;
     match frame {
+        ClaudeInboundFrame::Assistant(message) => {
+            // Interrupted turns can skip Stop, leaving the last roster stale.
+            if message.message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block["type"] == "tool_use"
+                        && matches!(
+                            block["name"].as_str(),
+                            Some("CronCreate" | "CronDelete" | "ScheduleWakeup")
+                        )
+                })
+            }) {
+                shared
+                    .wakeups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unconfirmed = true;
+            }
+        }
         ClaudeInboundFrame::ControlRequest(request) => match &request.request {
             ClaudeControlRequestInner::CanUseTool(can_use_tool) => {
                 if translator.canceled_tool_evidence_contains(&can_use_tool.tool_use_id) {
@@ -2298,11 +2342,8 @@ fn respond_to_non_tool_request(
             {
                 if let Some(input) = raw.get("input") {
                     if *event == "Stop" {
-                        // Older CLIs omit the roster. Only an explicit empty list clears it.
-                        if input["hook_event_name"] == "Stop"
-                            && let Some(crons) = input["session_crons"].as_array()
-                        {
-                            lock_control(&shared.control).session_crons = crons.len();
+                        if input["hook_event_name"] == "Stop" {
+                            shared.observe_stop(input);
                         }
                     } else if let Some(update) = translator.observe_subagent_hook(input) {
                         let _ = events.send(update);
@@ -2622,6 +2663,7 @@ mod tests {
             Box::new(tokio::io::sink());
         let stdin: SharedStdin = Arc::new(StdinState::new(stdin_writer));
         Arc::new(SharedSession {
+            wakeups: Mutex::default(),
             sdk_mcp: None,
             control: Arc::new(Mutex::new(ControlState::default())),
             process_state: Mutex::new(ClaudeProcessState::Starting),
@@ -2788,6 +2830,48 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn cron_create_interrupted_before_stop_blocks_idle_retirement() {
+        let shared = test_shared();
+        let control = test_control(&shared);
+        let (events, mut receiver) = unbounded_channel();
+        let mut translator = ClaudeEventTranslator::new();
+        begin_test_turn(&shared, "turn-a");
+        translator.set_prompt_turn_ids(vec!["turn-a".to_string()]);
+        let _ = translator.translate_frame(&system_init_frame("init-cron"));
+        let mut create = assistant_tool_frame("turn-a", "cron");
+        if let ClaudeInboundFrame::Assistant(message) = &mut create {
+            message.message["content"][0]["name"] = "CronCreate".into();
+        }
+        for frame in [create, tool_result_frame("cron")] {
+            let _ = handle_frame(&frame, &shared, &control, &events, &mut translator);
+            let _ = translator.translate_frame(&frame);
+        }
+        translator.note_interrupt_started("interrupt".into());
+        apply_interruption(
+            &shared,
+            &events,
+            &mut translator,
+            "interrupt",
+            Some(&[]),
+            &[],
+        )
+        .await;
+        while receiver.try_recv().is_ok() {}
+        assert!(matches!(shared.state(), ClaudeProcessState::Ready { .. }));
+        assert!(shared.user_turn_ids().is_empty());
+        assert!(shared.has_pending_work());
+
+        shared.observe_stop(&serde_json::json!({"session_crons": [
+            {"recurring": false}, {"recurring": false}
+        ]}));
+        assert_eq!(shared.wakeups.lock().unwrap().one_shots, 2);
+        shared.observe_stop(&serde_json::json!({"session_crons": [{"recurring": false}]}));
+        assert!(shared.has_pending_work());
+        shared.observe_stop(&serde_json::json!({"session_crons": []}));
+        assert!(!shared.has_pending_work());
     }
 
     #[tokio::test(flavor = "current_thread")]
