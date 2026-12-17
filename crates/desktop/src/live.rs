@@ -123,6 +123,58 @@ pub(crate) fn sync_browser_host(state: &mut State) {
     }
 }
 
+fn refresh_browser_proxy(state: &mut State) {
+    use crate::browser_tabs::BrowserProxyRoute;
+
+    let endpoint = state.browser_proxy_endpoint.clone();
+    let server_id = state.browser_proxy_server_id.clone();
+    let home = state.browser_proxy_home.clone();
+    let remote = endpoint
+        .as_deref()
+        .is_some_and(|endpoint| !bridge::local_workspace_endpoint(endpoint));
+    let tunnel_supported = state
+        .server_info
+        .as_ref()
+        .is_some_and(|info| info.features.contains("networkTunnel"));
+
+    if let (Some(endpoint), Some(server_id), Some(home)) = (endpoint, server_id, home)
+        && remote
+        && tunnel_supported
+    {
+        if let Some(proxy) = &state.browser_proxy
+            && proxy.endpoint() == endpoint
+        {
+            let port = proxy.port();
+            state
+                .browser_tabs
+                .borrow_mut()
+                .set_proxy(Some(BrowserProxyRoute { port, server_id }));
+            return;
+        }
+        state.browser_proxy = None;
+        match crate::browser_proxy::host::HostBrowserProxy::start(
+            &endpoint,
+            &home,
+            bridge::desktop_identity(),
+        ) {
+            Ok(proxy) => {
+                let port = proxy.port();
+                state.browser_proxy = Some(proxy);
+                state
+                    .browser_tabs
+                    .borrow_mut()
+                    .set_proxy(Some(BrowserProxyRoute { port, server_id }));
+            }
+            Err(_) => {
+                state.browser_tabs.borrow_mut().set_proxy(None);
+            }
+        }
+    } else {
+        state.browser_proxy = None;
+        state.browser_tabs.borrow_mut().set_proxy(None);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn browser_host_availability_is_per_window() {
@@ -307,12 +359,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 archived_agents_filter,
                 server_id,
                 endpoint,
+                home,
             } => {
                 state.connect_drafts(&server_id, &endpoint);
                 state.connect_layout(&server_id, &endpoint);
                 state.supports_rewind = supports_rewind;
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
+                state.browser_proxy_endpoint = Some(endpoint);
+                state.browser_proxy_server_id = Some(server_id);
+                state.browser_proxy_home = Some(home);
+                refresh_browser_proxy(state);
             }
             BridgeEvent::ServerInfo(info) => {
                 state.compose.profiles.clear();
@@ -329,6 +386,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if state.support.dialog == Some(crate::diagnostics::Dialog::Diagnostics) {
                     crate::diagnostics::collect(state);
                 }
+                refresh_browser_proxy(state);
             }
             BridgeEvent::ActivityLog { server_id, payload } => {
                 state.support.activity(&server_id, *payload);

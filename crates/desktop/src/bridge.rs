@@ -2294,6 +2294,7 @@ pub enum BridgeEvent {
         archived_agents_filter: bool,
         server_id: String,
         endpoint: String,
+        home: PathBuf,
     },
     DaemonRestart {
         server_id: String,
@@ -5979,6 +5980,7 @@ async fn run_connected(
             archived_agents_filter,
             server_id: directory.server_id.clone(),
             endpoint: endpoint.clone(),
+            home: home.clone(),
         },
     );
     let _ = emit(

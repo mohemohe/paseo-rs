@@ -4,6 +4,7 @@
 //! tunnel in production); every other destination is dialed directly.
 
 pub mod classify;
+pub mod host;
 pub mod socks5;
 
 pub use classify::is_loopback_host;

@@ -104,6 +104,12 @@ fn queue_event(
     schedule(event, slot);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrowserProxyRoute {
+    pub port: u16,
+    pub server_id: String,
+}
+
 #[derive(Default)]
 pub(crate) struct BrowserTabs {
     live: BTreeMap<String, Live>,
@@ -113,6 +119,7 @@ pub(crate) struct BrowserTabs {
     factory: Option<Box<dyn BrowserWebviewFactory>>,
     handle: Option<AppHandle<State>>,
     pending_ipc: Arc<AtomicUsize>,
+    proxy: Option<BrowserProxyRoute>,
 }
 
 impl BrowserTabs {
@@ -120,6 +127,15 @@ impl BrowserTabs {
         self.live.clear();
         self.failed.clear();
         self.factory = factory;
+    }
+
+    pub fn set_proxy(&mut self, route: Option<BrowserProxyRoute>) {
+        if self.proxy == route {
+            return;
+        }
+        self.live.clear();
+        self.failed.clear();
+        self.proxy = route;
     }
 
     pub fn has_backend(&self) -> bool {
@@ -196,12 +212,20 @@ impl BrowserTabs {
             .fixed_sizes
             .get(id)
             .map_or(HIDDEN_BOUNDS, |&size| fixed_bounds(None, size));
+        let data_store_identifier = match &self.proxy {
+            Some(route) => Some(proxy_data_store_identifier(
+                self.stores.get(id).copied(),
+                &route.server_id,
+            )),
+            None => self.stores.get(id).copied(),
+        };
         let spec = WebviewSpec {
             initial_bounds,
             browser_id: id.into(),
             url: url.clone(),
-            data_store_identifier: self.stores.get(id).copied(),
+            data_store_identifier,
             init_script: init_script(),
+            proxy_port: self.proxy.as_ref().map(|route| route.port),
         };
         let view = factory.create(spec, sink).inspect_err(|_| {
             self.failed.insert(id.into());
@@ -337,6 +361,28 @@ impl BrowserTabs {
             })
         }
     }
+}
+
+// Proxy settings live on the shared data store, so proxied tabs use a derived store
+// that keeps the user's profile separation without leaking the proxy to local tabs.
+fn proxy_data_store_identifier(store: Option<[u8; 16]>, server_id: &str) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"paseo-browser-proxy-store-v1\0");
+    match store {
+        Some(bytes) => {
+            hasher.update([1]);
+            hasher.update(bytes);
+        }
+        None => {
+            hasher.update([0]);
+        }
+    }
+    hasher.update(server_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut identifier = [0u8; 16];
+    identifier.copy_from_slice(&digest[..16]);
+    identifier
 }
 
 pub(crate) fn tab_views(rt: &Runtime<State>) -> Vec<TabView> {
@@ -628,7 +674,8 @@ mod tests {
                     browser_id: "a".into(),
                     url: Some(URL.into()),
                     data_store_identifier: None,
-                    init_script: init_script()
+                    init_script: init_script(),
+                    proxy_port: None
                 }),
                 SetBounds(RECT),
                 SetVisible(true)
@@ -682,6 +729,73 @@ mod tests {
         tabs.navigate("a", URL)?;
         assert!(tabs.reconcile(&displayed, &sinks).is_empty());
         assert_eq!(fake.live_ids(), ["a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_proxy_route_sets_port_and_derived_store() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.set_factory(Some(fake.factory()));
+        let original = [7u8; 16];
+        tabs.stores.insert("a".into(), original);
+        let sinks = tabs.sinks();
+        let route = |server_id: &str| BrowserProxyRoute {
+            port: 4311,
+            server_id: server_id.into(),
+        };
+        tabs.set_proxy(Some(route("server-1")));
+        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        let calls = fake.take_calls();
+        let [(_, Create(spec))] = calls.as_slice() else {
+            panic!("unexpected calls: {calls:?}");
+        };
+        assert_eq!(spec.proxy_port, Some(4311));
+        let derived = proxy_data_store_identifier(Some(original), "server-1");
+        assert_ne!(derived, original);
+        assert_eq!(spec.data_store_identifier, Some(derived));
+
+        tabs.set_proxy(Some(route("server-1")));
+        assert_eq!(fake.live_ids(), ["a"]);
+
+        tabs.set_proxy(None);
+        assert!(fake.live_ids().is_empty());
+        assert!(matches!(fake.take_calls().as_slice(), [(_, Drop)]));
+        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        let calls = fake.take_calls();
+        let [(_, Create(spec))] = calls.as_slice() else {
+            panic!("unexpected calls: {calls:?}");
+        };
+        assert_eq!(spec.proxy_port, None);
+        assert_eq!(spec.data_store_identifier, Some(original));
+
+        tabs.remove("a");
+        fake.take_calls();
+        tabs.set_proxy(Some(route("server-2")));
+        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        let calls = fake.take_calls();
+        let [(_, Create(spec))] = calls.as_slice() else {
+            panic!("unexpected calls: {calls:?}");
+        };
+        assert_eq!(spec.proxy_port, Some(4311));
+        assert_eq!(
+            spec.data_store_identifier,
+            Some(proxy_data_store_identifier(None, "server-2"))
+        );
+        assert_ne!(
+            spec.data_store_identifier,
+            Some(proxy_data_store_identifier(None, "server-1"))
+        );
+
+        tabs.set_proxy(None);
+        assert!(matches!(fake.take_calls().as_slice(), [(_, Drop)]));
+        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        let calls = fake.take_calls();
+        let [(_, Create(spec))] = calls.as_slice() else {
+            panic!("unexpected calls: {calls:?}");
+        };
+        assert_eq!(spec.proxy_port, None);
+        assert_eq!(spec.data_store_identifier, None);
         Ok(())
     }
 }
