@@ -671,12 +671,12 @@ pub(crate) fn collapse_path(path: &Path) -> PathBuf {
 /// Splits a normalized (`/`-separated) Windows absolute path into its root (`C:/` or
 /// `//server/share`) and the remaining `/`-separated path.
 fn split_windows_root(value: &str) -> Option<(String, &str)> {
-    if value.starts_with("//") {
-        let mut parts = value[2..].splitn(3, '/');
+    if let Some(after) = value.strip_prefix("//") {
+        let mut parts = after.splitn(3, '/');
         let server = parts.next().filter(|part| !part.is_empty())?;
         let share = parts.next().filter(|part| !part.is_empty())?;
-        let prefix_len = 2 + server.len() + 1 + share.len();
-        let rest = value.get(prefix_len..).unwrap_or("");
+        let prefix_len = server.len() + 1 + share.len();
+        let rest = after.get(prefix_len..).unwrap_or("");
         let rest = rest.strip_prefix('/').unwrap_or(rest);
         Some((format!("//{server}/{share}"), rest))
     } else {
