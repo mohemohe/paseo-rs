@@ -556,6 +556,14 @@ impl SessionContext {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_heartbeat_for_test(&self, heartbeat: paseo_protocol::ClientHeartbeatPayload) {
+        self.owned_streams
+            .lock()
+            .expect("owned streams mutex poisoned")
+            .heartbeat = Some(heartbeat);
+    }
+
     pub(crate) fn attention_deliveries(
         &self,
         event: SessionEventSubscription,

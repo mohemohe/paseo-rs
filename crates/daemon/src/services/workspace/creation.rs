@@ -382,6 +382,7 @@ impl WorkspaceUpdatePublisher {
         request: AgentCreateRequest,
         progress: Option<OutboundSender>,
         runtime_cwd: Option<String>,
+        connection: Option<crate::router::SessionContext>,
     ) -> AgentOutcome {
         let key = request
             .idempotency_key
@@ -451,7 +452,7 @@ impl WorkspaceUpdatePublisher {
                 .insert(identity.clone(), receiver);
             drop(admission);
             let result = agents
-                .launch_standalone_agent(request, receipt.clone(), runtime_cwd)
+                .launch_standalone_agent(request, receipt.clone(), runtime_cwd, connection)
                 .await;
             let outcome = receipt.finish(result).await;
             store
