@@ -572,7 +572,7 @@ impl Snapshots {
             applied.insert("daemon.auth.password".to_owned());
         }
         // Empty provider overrides have no leaves for diff to visit.
-        if self.last["agents"]["providers"] != persisted["agents"]["providers"] {
+        if providers_changed(&self.last, &persisted) {
             applied.insert("agents.providers".to_owned());
         }
         diff(&self.last, &persisted, "", &mut paths);
@@ -635,6 +635,22 @@ impl Snapshots {
             override_controlled_paths: controlled,
         }
     }
+}
+
+fn providers_changed(before: &Value, after: &Value) -> bool {
+    let empty = serde_json::Map::new();
+    before["agents"]["providers"].as_object().unwrap_or(&empty)
+        != after["agents"]["providers"].as_object().unwrap_or(&empty)
+}
+
+#[test]
+fn missing_and_empty_provider_maps_are_equivalent() {
+    let missing = json!({});
+    let empty = json!({"agents": {"providers": {}}});
+    let entry = json!({"agents": {"providers": {"claude": {}}}});
+    assert!(!providers_changed(&missing, &empty));
+    assert!(!providers_changed(&empty, &missing));
+    assert!(providers_changed(&empty, &entry));
 }
 
 fn live_owner(path: &str) -> Option<&str> {
