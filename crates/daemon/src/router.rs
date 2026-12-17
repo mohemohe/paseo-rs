@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,16 +23,19 @@ use crate::services::git::requests::CheckoutMutation;
 use crate::services::plugin::PluginRequest;
 use crate::services::workspace::{ArchiveAction, WorkspaceRequest};
 
-pub(crate) const OUTBOUND_QUEUE_CAPACITY: usize = 256;
+/// Upstream `FrameTransport` byte limit for the logical outbound queue
+/// (`MAX_WEBSOCKET_MESSAGE_BYTES`: `100 * 1024 * 1024`).
+pub(crate) const MAX_OUTBOUND_QUEUE_BYTES: usize = 100 * 1024 * 1024;
 const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Frames are serialized by one writer task so socket writes never share a
-/// `SplitSink`. When the bounded queue is full, sends race connection
-/// cancellation and a one-second timeout: a stuck or slow socket can delay the
-/// read loop briefly, but never indefinitely. Close frames ignore the
-/// cancellation race (they are the shutdown path) while retaining the timeout;
-/// once a close frame reaches the writer, the writer emits it and exits, so no
-/// later application frame can overtake it on the wire.
+/// `SplitSink`. Connection queues are limited by queued bytes like upstream
+/// `FrameTransport`: admitting a frame past the limit fails the connection and
+/// closes it, and later sends return `false`. Small count-bounded queues remain
+/// for in-process test channels. Close frames ignore connection cancellation
+/// (they are the shutdown path); once a close frame reaches the writer, the
+/// writer emits it and exits, so no later application frame can overtake it on
+/// the wire.
 #[derive(Debug)]
 pub(crate) enum OutboundFrame {
     ServerInfo(String, FrameTransportConfig),
@@ -50,9 +53,118 @@ pub(crate) enum OutboundFrame {
     },
 }
 
+impl OutboundFrame {
+    /// Logical wire bytes counted against the connection's outbound queue.
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::ServerInfo(text, _) | Self::Text(text) => text.len(),
+            Self::Binary(bytes) => bytes.len(),
+            Self::Host { message, .. } => message.len(),
+            // Acknowledgements are serialized by the writer with their payload fields.
+            Self::RestartAck(ack) => {
+                ack.reason.as_deref().map_or(0, str::len)
+                    + ack.client_id.len()
+                    + ack.request_id.len()
+                    + 160
+            }
+            Self::ShutdownAck(ack) => ack.client_id.len() + ack.request_id.len() + 96,
+            Self::Close { reason, .. } => 2 + reason.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OutboundQueue {
+    Counted(mpsc::Sender<OutboundFrame>),
+    ByteLimited {
+        frames: mpsc::UnboundedSender<OutboundFrame>,
+        state: Arc<OutboundQueueState>,
+    },
+}
+
+/// Byte accounting shared between senders and the writer task of one connection.
+#[derive(Debug)]
+pub(crate) struct OutboundQueueState {
+    queued_bytes: AtomicUsize,
+    limit: usize,
+    failed: AtomicBool,
+    abort: watch::Sender<bool>,
+}
+
+impl OutboundQueueState {
+    fn new(limit: usize, abort: watch::Sender<bool>) -> Self {
+        Self {
+            queued_bytes: AtomicUsize::new(0),
+            limit,
+            failed: AtomicBool::new(false),
+            abort,
+        }
+    }
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        if self.is_failed() {
+            return false;
+        }
+        let mut current = self.queued_bytes.load(Ordering::Acquire);
+        loop {
+            if self.is_failed() {
+                return false;
+            }
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn fail(&self) {
+        if !self.failed.swap(true, Ordering::SeqCst) {
+            let _ = self.abort.send_replace(true);
+        }
+    }
+}
+
+pub(crate) struct OutboundConnectionReceiver {
+    frames: mpsc::UnboundedReceiver<OutboundFrame>,
+    state: Arc<OutboundQueueState>,
+}
+
+impl OutboundConnectionReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<OutboundFrame> {
+        self.frames.recv().await
+    }
+
+    pub(crate) fn abort_watch(&self) -> watch::Receiver<bool> {
+        self.state.abort.subscribe()
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        self.state.release(bytes);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct OutboundSender {
-    frames: mpsc::Sender<OutboundFrame>,
+    frames: OutboundQueue,
     cancellation: watch::Receiver<bool>,
     close_queued: Arc<AtomicBool>,
     // Host IDs are unique even when a legacy response ID is reused.
@@ -108,12 +220,29 @@ impl OutboundSender {
         self.close_queued.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self) -> usize {
+        match &self.frames {
+            OutboundQueue::Counted(_) => 0,
+            OutboundQueue::ByteLimited { state, .. } => state.queued_bytes.load(Ordering::Acquire),
+        }
+    }
+
     async fn send_frame(&self, frame: OutboundFrame, ignore_cancellation: bool) -> bool {
         if !ignore_cancellation && *self.cancellation.borrow() {
             return false;
         }
+        let OutboundQueue::Counted(frames) = &self.frames else {
+            // Byte-limited enqueue is synchronous: no capacity wait, and an
+            // over-limit frame fails the connection instead of being dropped.
+            let disconnected = self.cancellation.borrow();
+            if !ignore_cancellation && *disconnected {
+                return false;
+            }
+            return self.enqueue_byte_limited(frame);
+        };
         let mut cancellation = self.cancellation.clone();
-        let send = self.frames.reserve();
+        let send = frames.reserve();
         let result = time::timeout(OUTBOUND_SEND_TIMEOUT, async {
             tokio::select! {
                 result = send => result.ok(),
@@ -149,6 +278,44 @@ impl OutboundSender {
         }
         true
     }
+
+    fn enqueue_byte_limited(&self, frame: OutboundFrame) -> bool {
+        let OutboundQueue::ByteLimited { frames, state } = &self.frames else {
+            unreachable!("byte-limited enqueue requires a byte-limited queue");
+        };
+        if state.is_failed() {
+            return false;
+        }
+        let bytes = frame.byte_len();
+        let send = |frame| {
+            if !state.try_reserve(bytes) {
+                state.fail();
+                return false;
+            }
+            if frames.send(frame).is_err() {
+                state.release(bytes);
+                return false;
+            }
+            true
+        };
+        // Removal and enqueue share the registry lock, so release cannot
+        // acknowledge a frame that is still being enqueued.
+        if let Some((registry, id)) = &self.owner {
+            let Some(registry) = registry.upgrade() else {
+                return false;
+            };
+            let registry_state = registry
+                .state
+                .lock()
+                .expect("subscription registry mutex poisoned");
+            if !registry_state.releases.contains_key(id) {
+                return false;
+            }
+            send(frame)
+        } else {
+            send(frame)
+        }
+    }
 }
 
 pub(crate) fn outbound_channel(
@@ -158,12 +325,38 @@ pub(crate) fn outbound_channel(
     let (frames, receiver) = mpsc::channel(capacity);
     (
         OutboundSender {
-            frames,
+            frames: OutboundQueue::Counted(frames),
             cancellation,
             owner: None,
             close_queued: Arc::new(AtomicBool::new(false)),
         },
         receiver,
+    )
+}
+
+/// Connection outbound queue matching upstream `FrameTransport`: unbounded
+/// frame count with a byte limit on the in-flight and queued frames.
+pub(crate) fn outbound_connection_channel(
+    byte_limit: usize,
+    cancellation: watch::Receiver<bool>,
+) -> (OutboundSender, OutboundConnectionReceiver) {
+    let (frames, receiver) = mpsc::unbounded_channel();
+    let (abort, _) = watch::channel(false);
+    let state = Arc::new(OutboundQueueState::new(byte_limit, abort));
+    (
+        OutboundSender {
+            frames: OutboundQueue::ByteLimited {
+                frames,
+                state: Arc::clone(&state),
+            },
+            cancellation,
+            owner: None,
+            close_queued: Arc::new(AtomicBool::new(false)),
+        },
+        OutboundConnectionReceiver {
+            frames: receiver,
+            state,
+        },
     )
 }
 
@@ -3465,5 +3658,60 @@ mod subscription_ownership_tests {
         );
         assert!(ctx.take_subscription_release(&first.id).is_some());
         assert!(ctx.take_subscription_release(&second.response_id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod outbound_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn byte_limited_queue_fails_connection_on_overflow_and_rejects_later_sends() {
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, mut frames) = outbound_connection_channel(16, disconnect_rx);
+        assert!(outbound.send_text("0123456789".into()).await);
+        assert!(outbound.send_text("012345".into()).await);
+        // The next frame would take the queued bytes past 16: the connection
+        // fails instead of dropping or blocking the sender.
+        assert!(!outbound.send_text("x".into()).await);
+        assert!(frames.state.is_failed());
+        assert!(!outbound.send_text("x".into()).await);
+        assert!(!outbound.send_close(1000, "bye").await);
+        assert!(!outbound.close_was_queued());
+
+        let mut queued = 0;
+        while let Ok(frame) = frames.frames.try_recv() {
+            assert!(matches!(frame, OutboundFrame::Text(_)));
+            queued += 1;
+        }
+        assert_eq!(queued, 2, "the rejected frame is not queued");
+    }
+
+    #[tokio::test]
+    async fn byte_limited_queue_releases_bytes_when_writer_finishes_a_frame() {
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, mut frames) = outbound_connection_channel(10, disconnect_rx);
+        assert!(outbound.send_text("0123456789".into()).await);
+        let frame = frames.frames.try_recv().expect("first frame is queued");
+        frames.release(frame.byte_len());
+        assert!(!frames.state.is_failed());
+        assert!(outbound.send_text("abcdefghij".into()).await);
+        let frame = frames.frames.try_recv().expect("second frame is queued");
+        assert_eq!(frame.byte_len(), 10);
+    }
+
+    #[tokio::test]
+    async fn byte_limited_queue_does_not_drop_frames_at_the_old_count_capacity() {
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, mut frames) = outbound_connection_channel(1024, disconnect_rx);
+        for index in 0..300 {
+            assert!(outbound.send_text("x".into()).await, "frame {index}");
+        }
+        let mut queued = 0;
+        while frames.frames.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, 300);
+        assert!(!frames.state.is_failed());
     }
 }
