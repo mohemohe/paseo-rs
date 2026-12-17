@@ -188,6 +188,22 @@ mod tests {
     }
 
     #[test]
+    fn t5_password_reaches_existing_and_future_windows() {
+        let store = std::sync::OnceLock::new();
+        let open = || {
+            ManagerIdentity::for_window(&store, || identity_with_password(Some("old".into())))
+        };
+        let first = open();
+        let second = open();
+        sync_password(&first, "a", "a", true, Some("new".into()), &Ok((true, 1)));
+        assert_eq!(second.snapshot().password.as_deref(), Some("new"));
+        assert_eq!(open().snapshot().password.as_deref(), Some("new"));
+        sync_password(&second, "a", "a", true, None, &Ok((false, 0)));
+        assert_eq!(first.snapshot().password, None);
+        assert_eq!(open().snapshot().password, None);
+    }
+
+    #[test]
     fn change_reaches_existing_connector_clones() {
         let manager = manager();
         let connector = manager.clone();

@@ -4068,11 +4068,20 @@ const MAX_COMPOSER_CONNECTIONS: usize = 4;
 /// How many composer connections stay open between requests.
 const MAX_IDLE_COMPOSER_CONNECTIONS: usize = 1;
 
-/// Shared by all sessions of one bridge, including reconnects.
+/// Shared by all desktop windows, including future bridges and reconnects.
+static DESKTOP_MANAGER: std::sync::OnceLock<ManagerIdentity> = std::sync::OnceLock::new();
+
 #[derive(Clone)]
 struct ManagerIdentity(Arc<Mutex<ClientIdentity>>);
 
 impl ManagerIdentity {
+    fn for_window(
+        store: &std::sync::OnceLock<Self>,
+        initialize: impl FnOnce() -> ClientIdentity,
+    ) -> Self {
+        store.get_or_init(|| Self::new(initialize())).clone()
+    }
+
     fn new(identity: ClientIdentity) -> Self {
         Self(Arc::new(Mutex::new(identity)))
     }
@@ -4362,7 +4371,7 @@ async fn run_bridge(
     role: crate::live::WindowRole,
     lang: LangHandle,
 ) {
-    let manager_identity = ManagerIdentity::new(desktop_identity());
+    let manager_identity = ManagerIdentity::for_window(&DESKTOP_MANAGER, desktop_identity);
     let mut backoff = options.reconnect_initial;
 
     let mut viewed = ViewedAgents::default();
