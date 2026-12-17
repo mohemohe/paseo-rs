@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -206,6 +206,7 @@ type DrainingWorker = Shared<BoxFuture<'static, ()>>;
 #[derive(Clone)]
 pub(crate) struct PluginRuntimeController {
     agent: Option<crate::services::agent::AgentService>,
+    services: super::paseo::ServicesCell,
     pub(super) events: Arc<EventSources>,
     states: Arc<Mutex<HashMap<String, PluginRuntimeState>>>,
     draining: Arc<Mutex<HashMap<String, DrainingWorker>>>,
@@ -240,6 +241,7 @@ impl PluginRuntimeController {
     ) -> Self {
         Self {
             agent,
+            services: Arc::new(OnceLock::new()),
             events,
             states: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(Mutex::new(HashMap::new())),
@@ -252,6 +254,10 @@ impl PluginRuntimeController {
             rpc_timeout: PLUGIN_RPC_TIMEOUT,
             inflight_starts: InFlightStartTracker::default(),
         }
+    }
+
+    pub(crate) fn attach_services(&self, services: Weak<crate::services::DaemonServices>) {
+        let _ = self.services.set(services);
     }
 }
 
@@ -420,6 +426,7 @@ impl PluginRuntimeController {
                 sink,
                 self.shutting_down.subscribe(),
                 self.agent.clone(),
+                Arc::clone(&self.services),
             )
             .await?;
             let changes = process.phase_changes();
@@ -442,6 +449,7 @@ impl PluginRuntimeController {
         let runtime = Arc::new(runtime);
         let worker = Arc::downgrade(&runtime);
         let agent = self.agent.clone();
+        let services = Arc::clone(&self.services);
         let handle = tokio::runtime::Handle::current();
         let notifications = Mutex::new(super::notifications::Dispatcher::default());
         runtime
@@ -515,6 +523,26 @@ impl PluginRuntimeController {
                         );
                         handle.spawn(async move {
                             let _ = worker.respond_to_permission_result(request_id, respond.await);
+                        });
+                    }
+                    PluginHostEvent::PaseoCall {
+                        request_id,
+                        method,
+                        payload,
+                    } => {
+                        let services = Arc::clone(&services);
+                        let (sender, receiver) = oneshot::channel();
+                        // Detach accepted daemon work from the plugin runtime:
+                        // stopping the caller must not abort effects such as
+                        // config.patch. The result is dropped if the plugin is gone.
+                        handle.spawn(async move {
+                            let result = super::paseo::call(services, method, payload).await;
+                            let _ = sender.send(result);
+                        });
+                        handle.spawn(async move {
+                            if let Ok(result) = receiver.await {
+                                let _ = worker.paseo_call_result(request_id, result);
+                            }
                         });
                     }
                     _ => {}

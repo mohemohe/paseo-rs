@@ -59,6 +59,18 @@ fn supervisor_stop_unconfirmed_message(home: &Path, pid: u64) -> String {
     )
 }
 
+fn stop_not_confirmed_message(home: &Path, pid: u32, force: bool) -> String {
+    format!(
+        "Timed out waiting for supervisor PID {pid} in {} to exit{}.",
+        home.display(),
+        if force {
+            ""
+        } else {
+            "; use --force to permit forced cleanup"
+        }
+    )
+}
+
 fn daemon_not_running_message(home: &Path) -> String {
     let quoted = serde_json::to_string(home.to_string_lossy().as_ref())
         .unwrap_or_else(|_| format!("{:?}", home.display().to_string()));
@@ -715,10 +727,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             if !wait_exit(&home, record, pid, deadline).await? {
                 return Err(CliError::new(
                     "STOP_NOT_CONFIRMED",
-                    format!(
-                        "Timed out waiting for supervisor PID {pid} in {} to exit; use --force to permit forced cleanup",
-                        home.display()
-                    ),
+                    stop_not_confirmed_message(&home, pid, false),
                 ));
             }
         } else {
@@ -735,17 +744,9 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                     break;
                 }
                 if forced || !force {
-                    let hint = if forced {
-                        ""
-                    } else {
-                        "; use --force to permit forced cleanup"
-                    };
                     return Err(CliError::new(
                         "STOP_NOT_CONFIRMED",
-                        format!(
-                            "Timed out waiting for supervisor PID {pid} in {} to exit{hint}.",
-                            home.display()
-                        ),
+                        stop_not_confirmed_message(&home, pid, forced),
                     ));
                 }
                 forced = true;
@@ -852,6 +853,19 @@ mod tests {
         assert_eq!(
             daemon_not_running_message(home),
             "Daemon is not running for /tmp/paseo-home. Start with: paseo daemon start --home \"/tmp/paseo-home\""
+        );
+    }
+
+    #[test]
+    fn stop_not_confirmed_message_matches_upstream() {
+        let home = Path::new("/tmp/paseo-home");
+        assert_eq!(
+            stop_not_confirmed_message(home, 4321, false),
+            "Timed out waiting for supervisor PID 4321 in /tmp/paseo-home to exit; use --force to permit forced cleanup."
+        );
+        assert_eq!(
+            stop_not_confirmed_message(home, 4321, true),
+            "Timed out waiting for supervisor PID 4321 in /tmp/paseo-home to exit."
         );
     }
 

@@ -836,19 +836,49 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
 }
 
 pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
-    let agents = ObjectInitializer::new(context)
-        .function(
-            NativeFunction::from_copy_closure(agent_ref),
-            js_string!("ref"),
-            1,
+    let agents_ref = NativeFunction::from_copy_closure(agent_ref).to_js_function(context.realm());
+    let request = NativeFunction::from_copy_closure(paseo_request).to_js_function(context.realm());
+    let factory = context
+        .eval(boa_engine::Source::from_bytes(include_str!(
+            "runtime/paseo.js"
+        )))
+        .expect("paseo API factory evaluates");
+    let paseo = factory
+        .as_callable()
+        .expect("paseo API factory is callable")
+        .call(
+            &JsValue::undefined(),
+            &[agents_ref.into(), request.into()],
+            context,
         )
-        .build();
-    let paseo = ObjectInitializer::new(context)
-        .property(js_string!("agents"), agents, Attribute::all())
-        .build();
+        .expect("paseo API factory succeeds");
     ObjectInitializer::new(context)
         .property(js_string!("paseo"), paseo, Attribute::all())
         .build()
+}
+
+fn paseo_request(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let result = (|| -> JsResult<JsValue> {
+        let Some(method) = args.first().and_then(JsValue::as_string) else {
+            return Err(type_error("Expected a Paseo API method name"));
+        };
+        let method = method.to_std_string_escaped();
+        let payload = match args.get(1).cloned().unwrap_or_default() {
+            value if value.is_undefined() || value.is_null() => serde_json::json!({}),
+            value => crate::runtime::json_object_argument(
+                value,
+                "Paseo API options",
+                "paseo API",
+                context,
+            )?,
+        };
+        timeline_request(context, |request_id| crate::PluginHostEvent::PaseoCall {
+            request_id,
+            method,
+            payload,
+        })
+    })();
+    promise_or_rejection(result, context)
 }
 
 fn agent_ref(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

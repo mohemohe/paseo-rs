@@ -170,6 +170,7 @@ struct SshProcess {
     child: StdMutex<Option<Child>>,
     stderr_task: StdMutex<Option<JoinHandle<()>>>,
     detail: Arc<StdMutex<String>>,
+    auth_failed: watch::Sender<bool>,
 }
 
 impl SshProcess {
@@ -254,6 +255,8 @@ fn spawn_ssh(
     let mut stderr = child.stderr.take().expect("piped ssh stderr");
     let detail = Arc::new(StdMutex::new(String::new()));
     let stderr_detail = Arc::clone(&detail);
+    let (auth_failed, _) = watch::channel(false);
+    let stderr_auth = auth_failed.clone();
     // Drain stderr so a chatty ssh process cannot block on a full pipe, keeping the
     // same bounded tail upstream uses to classify authentication and host-key failures.
     let stderr_task = tokio::spawn(async move {
@@ -268,13 +271,20 @@ fn spawn_ssh(
                 .rev()
                 .nth(SSH_STDERR_LIMIT - 1)
                 .map_or(0, |(i, _)| i);
-            *stderr_detail.lock().unwrap() = text[start..].to_owned();
+            let tail = text[start..].to_owned();
+            // Upstream classifies stderr as it arrives, without waiting for EOF.
+            let authentication_failed = is_auth_failure(&tail);
+            *stderr_detail.lock().unwrap() = tail;
+            if authentication_failed {
+                stderr_auth.send_replace(true);
+            }
         }
     });
     let process = Arc::new(SshProcess {
         child: StdMutex::new(Some(child)),
         stderr_task: StdMutex::new(Some(stderr_task)),
         detail,
+        auth_failed,
     });
     let stream: Box<dyn Stream> = Box::new(tokio::io::join(
         SshOutput {
@@ -286,9 +296,9 @@ fn spawn_ssh(
     Ok((stream, process))
 }
 
-fn ssh_failure(detail: &str, fallback: Error) -> Error {
+fn is_auth_failure(detail: &str) -> bool {
     let detail = detail.to_ascii_lowercase();
-    if [
+    [
         "permission denied",
         "authentication failed",
         "host key verification failed",
@@ -296,7 +306,10 @@ fn ssh_failure(detail: &str, fallback: Error) -> Error {
     ]
     .iter()
     .any(|pattern| detail.contains(pattern))
-    {
+}
+
+fn ssh_failure(detail: &str, fallback: Error) -> Error {
+    if is_auth_failure(detail) {
         error(
             "authentication_failed",
             "SSH authentication or host verification failed. Check the SSH configuration on this daemon.",
@@ -316,20 +329,30 @@ async fn dial_failure(process: Option<&Arc<SshProcess>>, fallback: Error) -> Err
     failure
 }
 
-fn pipe_unsupported() -> Error {
+pub(super) fn pipe_unsupported() -> Error {
     error(
         "invalid_connection",
         "Windows named pipe targets are not supported by paseo-rs.",
     )
 }
 
-fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::home_dir()
+// Upstream replaces only the leading `~` before `/` with the home directory, so
+// `~//x.sock` stays under home instead of resolving to an absolute `/x.sock`.
+fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home
+        && let Some(rest) = path.strip_prefix('~')
+        && rest.starts_with('/')
     {
-        return home.join(rest);
+        let mut expanded = home.as_os_str().to_os_string();
+        expanded.push(rest);
+        return PathBuf::from(expanded);
     }
     PathBuf::from(path)
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    let home = std::env::home_dir();
+    expand_home_in(path, home.as_deref())
 }
 
 #[cfg(unix)]
@@ -528,6 +551,7 @@ impl ConnectedHostsService {
         &self,
         id: &str,
         connection: &str,
+        ssh_slot: &StdMutex<Option<Arc<SshProcess>>>,
     ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
         let target = target::parse(connection)?;
         let mut request = target
@@ -549,6 +573,7 @@ impl ConnectedHostsService {
         let (stream, ssh_process): (Box<dyn Stream>, Option<Arc<SshProcess>>) =
             if let Some(ssh) = &target.ssh {
                 let (stream, process) = spawn_ssh(ssh, &self.ssh_program)?;
+                *ssh_slot.lock().unwrap() = Some(Arc::clone(&process));
                 (stream, Some(process))
             } else if let Some(path) = &target.socket_path {
                 if target.pipe {
@@ -587,54 +612,73 @@ impl ConnectedHostsService {
                 };
                 (stream, None)
             };
-        let (mut socket, _) = match client_async_with_config(request, stream, Some(config)).await {
-            Ok(value) => value,
-            Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
-        };
-        if socket
-            .send(Message::text(self.hello(id, target.password).to_string()))
-            .await
-            .is_err()
-        {
-            return Err(dial_failure(ssh_process.as_ref(), offline()).await);
-        }
-        loop {
-            let frame = match socket.next().await {
-                Some(Ok(frame)) => frame,
-                Some(Err(_)) | None => break,
-            };
-            let text = match frame {
-                Message::Text(text) => text,
-                Message::Close(Some(close)) if u16::from(close.code) == 4401 => {
+        let exchange = async {
+            let (mut socket, _) =
+                match client_async_with_config(request, stream, Some(config)).await {
+                    Ok(value) => value,
+                    Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
+                };
+            if socket
+                .send(Message::text(self.hello(id, target.password).to_string()))
+                .await
+                .is_err()
+            {
+                return Err(dial_failure(ssh_process.as_ref(), offline()).await);
+            }
+            loop {
+                let frame = match socket.next().await {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(_)) | None => break,
+                };
+                let text = match frame {
+                    Message::Text(text) => text,
+                    Message::Close(Some(close)) if u16::from(close.code) == 4401 => {
+                        return Err(
+                            dial_failure(ssh_process.as_ref(), authentication_failed()).await
+                        );
+                    }
+                    _ => continue,
+                };
+                let value: Value = match serde_json::from_str(&text) {
+                    Ok(value) => value,
+                    Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
+                };
+                if value["type"] == "hello.rejected" {
                     return Err(dial_failure(ssh_process.as_ref(), authentication_failed()).await);
                 }
-                _ => continue,
-            };
-            let value: Value = match serde_json::from_str(&text) {
-                Ok(value) => value,
-                Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
-            };
-            if value["type"] == "hello.rejected" {
-                return Err(dial_failure(ssh_process.as_ref(), authentication_failed()).await);
+                if value["type"] == "session"
+                    && value["message"]["type"] == "status"
+                    && value["message"]["payload"]["status"] == "server_info"
+                {
+                    let info = match serde_json::from_value(value["message"]["payload"].clone()) {
+                        Ok(info) => info,
+                        Err(_) => {
+                            return Err(dial_failure(
+                                ssh_process.as_ref(),
+                                error("host_offline", "No daemon identity received"),
+                            )
+                            .await);
+                        }
+                    };
+                    return Ok((socket, info));
+                }
             }
-            if value["type"] == "session"
-                && value["message"]["type"] == "status"
-                && value["message"]["payload"]["status"] == "server_info"
-            {
-                let info = match serde_json::from_value(value["message"]["payload"].clone()) {
-                    Ok(info) => info,
-                    Err(_) => {
-                        return Err(dial_failure(
-                            ssh_process.as_ref(),
-                            error("host_offline", "No daemon identity received"),
-                        )
-                        .await);
-                    }
-                };
-                return Ok((socket, info, ssh_process));
+            Err(dial_failure(ssh_process.as_ref(), offline()).await)
+        };
+        let (socket, info) = if let Some(process) = &ssh_process {
+            let mut auth = process.auth_failed.subscribe();
+            tokio::select! {
+                result = exchange => result?,
+                _ = async { let _ = auth.wait_for(|failed| *failed).await; } => {
+                    // Classify as soon as stderr shows an authentication failure instead of
+                    // waiting for the ssh process to close stderr or the dial deadline.
+                    return Err(dial_failure(Some(process), offline()).await);
+                }
             }
-        }
-        Err(dial_failure(ssh_process.as_ref(), offline()).await)
+        } else {
+            exchange.await?
+        };
+        Ok((socket, info, ssh_process))
     }
 
     async fn accept(
@@ -698,10 +742,23 @@ impl ConnectedHostsService {
     }
 
     async fn connect(&self, id: &str, connection: &str) -> Result<(), Error> {
-        let (socket, info, ssh_process) =
-            timeout(Duration::from_secs(10), self.dial(id, connection))
-                .await
-                .map_err(|_| offline())??;
+        let (socket, info, ssh_process) = {
+            let ssh_slot: StdMutex<Option<Arc<SshProcess>>> = StdMutex::new(None);
+            match timeout(
+                Duration::from_secs(10),
+                self.dial(id, connection, &ssh_slot),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    // A dial deadline can fire after authentication failure was already
+                    // printed to stderr, so classify what was read before calling it offline.
+                    let process = ssh_slot.lock().unwrap().clone();
+                    return Err(dial_failure(process.as_ref(), offline()).await);
+                }
+            }
+        };
         let (tx, rx) = mpsc::channel(256);
         let link = match self.accept(id, info, tx.clone()).await {
             Ok(link) => link,
@@ -906,6 +963,66 @@ mod tests {
     }
 
     #[test]
+    fn expand_home_replaces_only_the_leading_tilde() {
+        let home = Path::new("/home/deploy");
+        assert_eq!(
+            expand_home_in("~//x.sock", Some(home)).to_string_lossy(),
+            "/home/deploy//x.sock"
+        );
+        assert_eq!(
+            expand_home_in("~/paseo.sock", Some(home)).to_string_lossy(),
+            "/home/deploy/paseo.sock"
+        );
+        assert_eq!(
+            expand_home_in("/tmp/paseo.sock", Some(home)).to_string_lossy(),
+            "/tmp/paseo.sock"
+        );
+        assert_eq!(
+            expand_home_in("~other/x.sock", Some(home)).to_string_lossy(),
+            "~other/x.sock"
+        );
+        assert_eq!(
+            expand_home_in("~/x.sock", None).to_string_lossy(),
+            "~/x.sock"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_auth_failure_is_classified_without_waiting_for_stderr_eof() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-ssh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'Permission denied (publickey).\\n' >&2\nsleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let info =
+            serde_json::from_value(json!({"status":"server_info","serverId":"local"})).unwrap();
+        let service = ConnectedHostsService::new(dir.path(), &info, None, script);
+        let slot = StdMutex::new(None);
+        let result = timeout(
+            Duration::from_secs(3),
+            service.dial("h", "ssh://build-box", &slot),
+        )
+        .await
+        .expect("dial settles without waiting for ssh stderr EOF");
+        let failure = result.err().expect("dial fails");
+        assert_eq!(failure.code, "authentication_failed");
+        assert_eq!(
+            failure.message,
+            "SSH authentication or host verification failed. Check the SSH configuration on this daemon."
+        );
+        // A dial deadline uses the stderr already read to classify the failure.
+        let process = slot.lock().unwrap().clone();
+        let failure = dial_failure(process.as_ref(), offline()).await;
+        assert_eq!(failure.code, "authentication_failed");
+    }
+
+    #[test]
     fn ssh_stderr_classifies_authentication_failures_like_upstream() {
         for detail in [
             "Permission denied (publickey).",
@@ -987,6 +1104,7 @@ mod tests {
             child: StdMutex::new(None),
             stderr_task: StdMutex::new(Some(task)),
             detail: Arc::new(StdMutex::new("detail".into())),
+            auth_failed: watch::channel(false).0,
         };
         // Poll the future once so it has taken the stderr handle and is waiting on it,
         // then drop it as a cancelled dial would.

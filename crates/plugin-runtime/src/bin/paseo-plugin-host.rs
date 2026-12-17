@@ -293,6 +293,12 @@ fn run() -> i32 {
                     break;
                 }
             }
+            PluginHostCommand::PaseoCallResult { request_id, result } => {
+                if let Err(error) = runtime.paseo_call_result(request_id, result) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
             PluginHostCommand::Release { subscription_id } => {
                 if let Err(error) = runtime.release(subscription_id) {
                     write_event(

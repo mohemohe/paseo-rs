@@ -119,6 +119,10 @@ enum ControlMessage {
         request_id: u64,
         result: Result<(), String>,
     },
+    PaseoCallResult {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
     CancelLifecycle(u64),
     Invoke {
         lifecycle: Option<u64>,
@@ -362,6 +366,14 @@ impl PluginRuntime {
         result: Result<Value, String>,
     ) -> Result<(), PluginError> {
         self.enqueue(ControlMessage::DaemonResult { request_id, result })
+    }
+
+    pub fn paseo_call_result(
+        &self,
+        request_id: u64,
+        result: Result<Value, String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::PaseoCallResult { request_id, result })
     }
 
     /// Queue in wire order. The reply runs on the worker and must not wait on it.
@@ -648,6 +660,15 @@ fn worker_main(
                     .timeline_pending
                     .remove(&request_id);
                 worker.finish_void_request(pending, result);
+            }
+            ControlMessage::PaseoCallResult { request_id, result } => {
+                let pending = worker
+                    .state
+                    .0
+                    .borrow_mut()
+                    .timeline_pending
+                    .remove(&request_id);
+                worker.finish_daemon_request(pending, result);
             }
             ControlMessage::CancelLifecycle(id) => {
                 pending.retain(|rpc| rpc.lifecycle != Some(id));
@@ -1803,7 +1824,7 @@ pub(crate) fn timeline_item(
         .map_err(|error| JsNativeError::typ().with_message(error.to_string()).into())
 }
 
-fn json_object_argument(
+pub(crate) fn json_object_argument(
     value: JsValue,
     label: &'static str,
     method: &'static str,
