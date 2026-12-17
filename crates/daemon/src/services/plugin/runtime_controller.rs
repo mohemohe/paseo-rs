@@ -563,13 +563,16 @@ impl PluginRuntimeController {
                     } => {
                         let services = Arc::clone(&services);
                         let plugin_id = plugin_id.clone();
+                        let paseo_host = Arc::clone(&paseo_host);
                         let (sender, receiver) = oneshot::channel();
                         // Detach accepted daemon work from the plugin runtime:
                         // stopping the caller must not abort effects such as
                         // config.patch. The result is dropped if the plugin is gone.
                         handle.spawn(async move {
-                            let result =
-                                super::paseo::call(services, &plugin_id, method, payload).await;
+                            let result = super::paseo::call(
+                                paseo_host, services, &plugin_id, method, payload,
+                            )
+                            .await;
                             let _ = sender.send(result);
                         });
                         handle.spawn(async move {

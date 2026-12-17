@@ -2,17 +2,21 @@
 //! handlers. Each call runs against a private synthetic session so the plugin
 //! receives the same wire-shaped result as a regular modern client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use crate::services::usage::USAGE_OFF_MESSAGE;
 use paseo_protocol::{
-    DaemonPermission, SessionInboundMessage, UsageEntryReport, UsageListReportsResponsePayload,
-    UsageListReportsUpdatePayload, UsageProblem, UsageReportEntry,
+    ClientType, DaemonPermission, HelloCapabilities, HostsRouteCloseRequestPayload,
+    HostsRouteOpenRequestPayload, NonEmptyString, SessionInboundMessage, UsageEntryReport,
+    UsageListReportsResponsePayload, UsageListReportsUpdatePayload, UsageProblem, UsageReportEntry,
+    WS_PROTOCOL_VERSION, WSInboundMessage, encode_ws_inbound,
 };
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::router::{
     DeliveryCapabilities, OutboundFrame, OutboundSender, SessionContext, outbound_channel,
@@ -26,6 +30,9 @@ static NEXT_SUBSCRIPTION_CONNECTION_ID: AtomicU64 = AtomicU64::new(1 << 63);
 fn next_subscription_connection_id() -> u64 {
     NEXT_SUBSCRIPTION_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
 }
+
+const HOST_CLIENT_CLOSED: &str = "Paseo host client is closed";
+const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub(super) enum PaseoDelivery {
@@ -45,15 +52,33 @@ pub(super) enum PaseoDelivery {
 
 pub(super) type PaseoDeliver = Arc<dyn Fn(PaseoDelivery) -> bool + Send + Sync>;
 
-struct ActiveSubscription {
-    disconnect: watch::Sender<bool>,
-    abort: tokio::task::AbortHandle,
+enum ActiveSubscription {
+    Local {
+        disconnect: watch::Sender<bool>,
+        abort: tokio::task::AbortHandle,
+    },
+    Remote {
+        scope: Weak<HostScope>,
+        subscription_id: u64,
+    },
 }
 
 impl Drop for ActiveSubscription {
     fn drop(&mut self) {
-        let _ = self.disconnect.send_replace(true);
-        self.abort.abort();
+        match self {
+            Self::Local { disconnect, abort } => {
+                let _ = disconnect.send_replace(true);
+                abort.abort();
+            }
+            Self::Remote {
+                scope,
+                subscription_id,
+            } => {
+                if let Some(scope) = scope.upgrade() {
+                    scope.release_subscription(*subscription_id);
+                }
+            }
+        }
     }
 }
 
@@ -66,6 +91,7 @@ pub(super) struct PaseoHost {
     deliver: PaseoDeliver,
     handle: tokio::runtime::Handle,
     active: Mutex<HashMap<u64, ActiveSubscription>>,
+    hosts: Mutex<HashMap<String, Arc<HostScope>>>,
 }
 
 impl PaseoHost {
@@ -76,6 +102,7 @@ impl PaseoHost {
             deliver,
             handle: tokio::runtime::Handle::current(),
             active: Mutex::new(HashMap::new()),
+            hosts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -94,6 +121,59 @@ impl PaseoHost {
         method: String,
         payload: Value,
     ) {
+        let (payload, host_id) = match extract_paseo_host(payload) {
+            Ok(parts) => parts,
+            Err(error) => {
+                (self.deliver)(PaseoDelivery::Subscribed {
+                    subscription_id,
+                    result: Err(error),
+                });
+                return;
+            }
+        };
+        if let Some(host_id) = host_id {
+            let scope = match self.host_scope(&host_id) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    (self.deliver)(PaseoDelivery::Subscribed {
+                        subscription_id,
+                        result: Err(error),
+                    });
+                    return;
+                }
+            };
+            let request = match build_subscription(&method, payload) {
+                Ok(request) => request,
+                Err(error) => {
+                    (self.deliver)(PaseoDelivery::Subscribed {
+                        subscription_id,
+                        result: Err(error),
+                    });
+                    return;
+                }
+            };
+            match scope.start_subscription(subscription_id, &request, Arc::clone(&self.deliver)) {
+                Ok(()) => {
+                    self.active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(
+                            subscription_id,
+                            ActiveSubscription::Remote {
+                                scope: Arc::downgrade(&scope),
+                                subscription_id,
+                            },
+                        );
+                }
+                Err(error) => {
+                    (self.deliver)(PaseoDelivery::Subscribed {
+                        subscription_id,
+                        result: Err(error),
+                    });
+                }
+            }
+            return;
+        }
         let services = match self.services.get().and_then(Weak::upgrade) {
             Some(services) => services,
             None => {
@@ -133,6 +213,7 @@ impl PaseoHost {
                 inbound,
                 response_type,
                 request_id,
+                creation_key: _,
             } = request;
             let dispatch = crate::router::dispatch(Arc::clone(&services), ctx, inbound);
             serve_subscription(
@@ -150,7 +231,968 @@ impl PaseoHost {
         self.active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(subscription_id, ActiveSubscription { disconnect, abort });
+            .insert(
+                subscription_id,
+                ActiveSubscription::Local { disconnect, abort },
+            );
+    }
+
+    fn host_scope(&self, host_id: &str) -> Result<Arc<HostScope>, String> {
+        let scope = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(host_id)
+            .cloned();
+        match scope {
+            Some(scope) if !scope.is_closed() => Ok(scope),
+            _ => Err(HOST_CLIENT_CLOSED.to_owned()),
+        }
+    }
+
+    fn close_host_client(&self, host_id: &str) {
+        let scope = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id);
+        if let Some(scope) = scope {
+            scope.close();
+        }
+    }
+}
+
+impl Drop for PaseoHost {
+    fn drop(&mut self) {
+        let hosts = std::mem::take(
+            &mut *self
+                .hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (_, scope) in hosts {
+            scope.close();
+        }
+    }
+}
+
+fn extract_paseo_host(mut payload: Value) -> Result<(Value, Option<String>), String> {
+    let Some(map) = payload.as_object_mut() else {
+        return Ok((payload, None));
+    };
+    let Some(value) = map.remove("$paseoHost") else {
+        return Ok((payload, None));
+    };
+    match value {
+        Value::String(id) if !id.is_empty() => Ok((payload, Some(id))),
+        Value::String(_) => Err("$paseoHost must be a non-empty string".to_owned()),
+        _ => Err("$paseoHost must be a string".to_owned()),
+    }
+}
+
+struct HostOpenFailure {
+    code: String,
+    message: String,
+}
+
+impl HostOpenFailure {
+    fn offline(message: impl Into<String>) -> Self {
+        Self {
+            code: "host_offline".to_owned(),
+            message: message.into(),
+        }
+    }
+}
+
+fn open_failure_json(server_id: &str, failure: HostOpenFailure) -> String {
+    json!({
+        "message": failure.message,
+        "code": failure.code,
+        "serverId": server_id,
+    })
+    .to_string()
+}
+
+impl PaseoHost {
+    async fn open_host_client(
+        &self,
+        services: ServicesCell,
+        payload: &Value,
+    ) -> Result<Value, String> {
+        let server_id = payload
+            .get("serverId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| "hosts.client.open requires a string serverId".to_owned())?
+            .to_owned();
+        let result = match services.get().and_then(Weak::upgrade) {
+            Some(services) => self.open_host_scope(&services, &server_id).await,
+            None => Err(HostOpenFailure::offline("Plugin has no daemon connection")),
+        };
+        match result {
+            Ok(host_id) => Ok(json!({ "hostId": host_id })),
+            Err(failure) => Err(open_failure_json(&server_id, failure)),
+        }
+    }
+
+    async fn open_host_scope(
+        &self,
+        services: &Arc<DaemonServices>,
+        server_id: &str,
+    ) -> Result<String, HostOpenFailure> {
+        let scope_id = uuid::Uuid::new_v4().to_string();
+        let (disconnect, disconnect_rx) = watch::channel(false);
+        let (outbound, mut frames) = outbound_channel(256, disconnect_rx.clone());
+        let connection_id = next_subscription_connection_id();
+        let ctx = plugin_session_context(
+            connection_id,
+            services,
+            &self.plugin_id,
+            disconnect_rx,
+            outbound,
+        );
+        ctx.hosts
+            .set_session_id(format!("plugin-host-{}-{connection_id}", self.plugin_id));
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let inbound =
+            SessionInboundMessage::HostsRouteOpen(Box::new(HostsRouteOpenRequestPayload {
+                request_id: request_id.clone(),
+                server_id: server_id.to_owned(),
+                scope_id: scope_id.clone(),
+            }));
+        let deadline = tokio::time::Instant::now() + HOST_HANDSHAKE_TIMEOUT;
+        crate::router::dispatch(Arc::clone(services), ctx.clone(), inbound).await;
+        let route_id = match wait_route_opened(&mut frames, &request_id, deadline).await {
+            Ok(route_id) => route_id,
+            Err(failure) => {
+                close_open_attempt(&ctx, &disconnect, &scope_id, None).await;
+                return Err(failure);
+            }
+        };
+        let hello = route_hello(&scope_id, services.server_info().version.clone());
+        let hello_text = match encode_ws_inbound(&hello) {
+            Ok(text) => text,
+            Err(error) => {
+                close_open_attempt(&ctx, &disconnect, &scope_id, Some(&route_id)).await;
+                return Err(HostOpenFailure::offline(format!(
+                    "Host handshake failed: {error}"
+                )));
+            }
+        };
+        let verified = tokio::time::timeout_at(deadline, async {
+            ctx.hosts
+                .frame(&ctx, &route_id, WsMessage::text(hello_text))
+                .await;
+            wait_route_status(&mut frames, &route_id, server_id).await
+        })
+        .await;
+        let verified = match verified {
+            Ok(result) => result,
+            Err(_) => Err(HostOpenFailure::offline("Host handshake timed out")),
+        };
+        if let Err(failure) = verified {
+            close_open_attempt(&ctx, &disconnect, &scope_id, Some(&route_id)).await;
+            return Err(failure);
+        }
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel::<String>();
+        let host_id = uuid::Uuid::new_v4().to_string();
+        let scope = Arc::new(HostScope {
+            route_id,
+            ctx,
+            disconnect,
+            handle: self.handle.clone(),
+            outbound: wire_tx,
+            state: Mutex::new(HostScopeState::default()),
+            reader: OnceLock::new(),
+            sender_task: OnceLock::new(),
+        });
+        spawn_host_scope(&scope, frames, wire_rx);
+        self.hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(host_id.clone(), scope);
+        Ok(host_id)
+    }
+}
+
+async fn close_open_attempt(
+    ctx: &SessionContext,
+    disconnect: &watch::Sender<bool>,
+    scope_id: &str,
+    route_id: Option<&str>,
+) {
+    ctx.hosts
+        .close(
+            ctx,
+            HostsRouteCloseRequestPayload {
+                route_id: route_id.map(str::to_owned),
+                scope_id: if route_id.is_some() {
+                    None
+                } else {
+                    Some(scope_id.to_owned())
+                },
+            },
+        )
+        .await;
+    disconnect.send_replace(true);
+}
+
+async fn wait_route_opened(
+    frames: &mut mpsc::Receiver<OutboundFrame>,
+    request_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String, HostOpenFailure> {
+    let wait = async {
+        loop {
+            let Some(frame) = frames.recv().await else {
+                return Err(HostOpenFailure::offline("Host connection closed"));
+            };
+            match frame {
+                OutboundFrame::Host { written, .. } => {
+                    let _ = written.send(());
+                }
+                OutboundFrame::Text(text) => {
+                    let Some(message) = parse_session_message(&text) else {
+                        continue;
+                    };
+                    let kind = message
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+                    let matches =
+                        payload.get("requestId").and_then(Value::as_str) == Some(request_id);
+                    if kind == "hosts.route.open.response" && matches {
+                        let route_id = payload
+                            .get("routeId")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .ok_or_else(|| {
+                                HostOpenFailure::offline("Invalid host route open response")
+                            })?;
+                        return Ok(route_id.to_owned());
+                    }
+                    if kind == "rpc_error" && matches {
+                        let code = payload
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .filter(|code| !code.is_empty())
+                            .unwrap_or("host_offline")
+                            .to_owned();
+                        let message = payload
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Could not admit host channel")
+                            .to_owned();
+                        return Err(HostOpenFailure { code, message });
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout_at(deadline, wait)
+        .await
+        .map_err(|_| HostOpenFailure::offline("Host handshake timed out"))?
+}
+
+fn parse_session_message(text: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    Some(value.get("message").cloned().unwrap_or(value))
+}
+
+fn route_frame_data(outer: &str, route_id: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(outer).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    let message = value.get("message")?;
+    if message.get("type").and_then(Value::as_str) != Some("hosts.route.frame") {
+        return None;
+    }
+    let payload = message.get("payload")?;
+    if payload.get("subscriptionId").and_then(Value::as_str) != Some(route_id) {
+        return None;
+    }
+    if payload.get("binary").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    payload
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+enum RouteStatus {
+    Pending,
+    Verified,
+}
+
+fn check_route_status(value: &Value, server_id: &str) -> Result<RouteStatus, HostOpenFailure> {
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind == "hello.rejected" {
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("reason").and_then(Value::as_str))
+            .unwrap_or("Routed hello rejected");
+        return Err(HostOpenFailure::offline(message));
+    }
+    if kind != "session" {
+        return Ok(RouteStatus::Pending);
+    }
+    let Some(message) = value.get("message") else {
+        return Ok(RouteStatus::Pending);
+    };
+    let message_kind = message
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if message_kind == "hello.rejected" {
+        return Err(HostOpenFailure::offline("Routed hello rejected"));
+    }
+    if message_kind != "status" {
+        return Ok(RouteStatus::Pending);
+    }
+    let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+    if payload.get("status").and_then(Value::as_str) != Some("server_info") {
+        return Ok(RouteStatus::Pending);
+    }
+    if payload.get("serverId").and_then(Value::as_str) != Some(server_id) {
+        return Err(HostOpenFailure::offline(
+            "Host identity changed; explicit replacement required",
+        ));
+    }
+    if payload
+        .get("features")
+        .and_then(|features| features.get("connectedHosts"))
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Err(HostOpenFailure::offline("Update the destination daemon"));
+    }
+    Ok(RouteStatus::Verified)
+}
+
+async fn wait_route_status(
+    frames: &mut mpsc::Receiver<OutboundFrame>,
+    route_id: &str,
+    server_id: &str,
+) -> Result<(), HostOpenFailure> {
+    loop {
+        let Some(frame) = frames.recv().await else {
+            return Err(HostOpenFailure::offline("Host connection closed"));
+        };
+        match frame {
+            OutboundFrame::Host { message, written } => {
+                let _ = written.send(());
+                let WsMessage::Text(outer) = message else {
+                    continue;
+                };
+                let Some(data) = route_frame_data(outer.as_str(), route_id) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&data) else {
+                    return Err(HostOpenFailure::offline("Invalid host handshake response"));
+                };
+                if matches!(
+                    check_route_status(&value, server_id)?,
+                    RouteStatus::Verified
+                ) {
+                    return Ok(());
+                }
+            }
+            OutboundFrame::Text(text) => {
+                if let Some(message) = parse_session_message(&text) {
+                    let kind = message
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+                    if kind == "hosts.route.closed"
+                        && payload.get("subscriptionId").and_then(Value::as_str) == Some(route_id)
+                    {
+                        let message = payload
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Host route closed");
+                        return Err(HostOpenFailure::offline(message));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn route_hello(scope_id: &str, app_version: Option<String>) -> WSInboundMessage {
+    let mut extra = std::collections::BTreeMap::new();
+    for key in [
+        "plugin_binary_payloads",
+        "agent_active_turn_behaviors",
+        "owned_subscriptions",
+        "projected_subagent_timeline",
+        "workspace_setup_blocked",
+        "workspace_setup_observation",
+    ] {
+        extra.insert(key.to_owned(), Value::Bool(true));
+    }
+    let capabilities = HelloCapabilities {
+        voice: None,
+        hello_rejection: Some(true),
+        evolvable_hello_rejection: Some(true),
+        push_notifications: None,
+        explicit_event_subscriptions: Some(true),
+        all_providers: Some(true),
+        reasoning_merge_enum: Some(true),
+        selective_agent_timeline: Some(true),
+        custom_mode_icons: Some(true),
+        terminal_reflowable_snapshot: Some(true),
+        provider_subagents: Some(true),
+        project_updates: Some(true),
+        compact_provider_snapshots: Some(true),
+        provider_snapshot_references: Some(true),
+        timeline_replacement_invalidation: Some(true),
+        timeline_rewind_operations: None,
+        timeline_notifications: Some(true),
+        plugin_timeline_items: Some(true),
+        timeline_provider_switches: Some(true),
+        background_agents: Some(true),
+        browser_host: None,
+        binary_chunking_v1: None,
+        frame_codecs: None,
+        extra,
+    };
+    WSInboundMessage::Hello {
+        session_permissions: None,
+        routed: None,
+        host_link: None,
+        producer: None,
+        client_id: NonEmptyString::new(format!("plugin-host-{scope_id}"))
+            .expect("generated client id is non-empty"),
+        client_type: ClientType::Cli,
+        protocol_version: WS_PROTOCOL_VERSION,
+        auth: None,
+        app_version,
+        client_info: None,
+        capabilities: Some(Box::new(capabilities)),
+    }
+}
+
+struct HostScope {
+    route_id: String,
+    ctx: SessionContext,
+    disconnect: watch::Sender<bool>,
+    handle: tokio::runtime::Handle,
+    outbound: mpsc::UnboundedSender<String>,
+    state: Mutex<HostScopeState>,
+    reader: OnceLock<tokio::task::AbortHandle>,
+    sender_task: OnceLock<tokio::task::AbortHandle>,
+}
+
+#[derive(Default)]
+struct HostScopeState {
+    closed: bool,
+    pending: HashMap<String, Pending>,
+    released_pending: HashSet<String>,
+    subs: HashMap<u64, RemoteSubscription>,
+    remote_subs: HashMap<String, u64>,
+    creation_subs: HashMap<String, u64>,
+}
+
+enum Pending {
+    Request {
+        response_type: String,
+        tx: mpsc::UnboundedSender<Value>,
+    },
+    Subscribe {
+        response_type: String,
+        subscription_id: u64,
+    },
+}
+
+impl Pending {
+    fn response_type(&self) -> &str {
+        match self {
+            Self::Request { response_type, .. } | Self::Subscribe { response_type, .. } => {
+                response_type
+            }
+        }
+    }
+}
+
+struct RemoteSubscription {
+    deliver: PaseoDeliver,
+    remote_id: Option<String>,
+    creation_key: Option<String>,
+}
+
+fn creation_key_for_event<'a>(kind: &str, payload: &'a Value) -> Option<&'a str> {
+    match kind {
+        "agent.create.update" | "workspace.create.update" => payload
+            .get("idempotencyKey")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty()),
+        _ => None,
+    }
+}
+
+impl HostScope {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, HostScopeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock_state().closed
+    }
+
+    fn begin_request(
+        &self,
+        request_id: &str,
+        response_type: &str,
+    ) -> Result<mpsc::UnboundedReceiver<Value>, String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut state = self.lock_state();
+        if state.closed {
+            return Err(HOST_CLIENT_CLOSED.to_owned());
+        }
+        state.released_pending.remove(request_id);
+        state.pending.insert(
+            request_id.to_owned(),
+            Pending::Request {
+                response_type: response_type.to_owned(),
+                tx,
+            },
+        );
+        Ok(rx)
+    }
+
+    fn cancel_request(&self, request_id: &str) {
+        self.lock_state().pending.remove(request_id);
+    }
+
+    fn send_wire(&self, text: String) -> Result<(), String> {
+        if self.is_closed() {
+            return Err(HOST_CLIENT_CLOSED.to_owned());
+        }
+        self.outbound
+            .send(text)
+            .map_err(|_| HOST_CLIENT_CLOSED.to_owned())
+    }
+
+    fn start_subscription(
+        &self,
+        subscription_id: u64,
+        request: &BuildSubscription,
+        deliver: PaseoDeliver,
+    ) -> Result<(), String> {
+        let wire = encode_ws_inbound(&WSInboundMessage::Session {
+            message: request.inbound.clone(),
+        })
+        .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
+        {
+            let mut state = self.lock_state();
+            if state.closed {
+                return Err(HOST_CLIENT_CLOSED.to_owned());
+            }
+            let creation_key = request.creation_key.clone();
+            state.subs.insert(
+                subscription_id,
+                RemoteSubscription {
+                    deliver,
+                    remote_id: None,
+                    creation_key: creation_key.clone(),
+                },
+            );
+            if let Some(key) = creation_key {
+                state.creation_subs.insert(key, subscription_id);
+            }
+            state.released_pending.remove(&request.request_id);
+            state.pending.insert(
+                request.request_id.clone(),
+                Pending::Subscribe {
+                    response_type: request.response_type.to_owned(),
+                    subscription_id,
+                },
+            );
+        }
+        if self.send_wire(wire).is_err() {
+            self.release_subscription(subscription_id);
+            return Err(HOST_CLIENT_CLOSED.to_owned());
+        }
+        Ok(())
+    }
+
+    fn release_subscription(&self, subscription_id: u64) {
+        let mut remote_release = None;
+        {
+            let mut state = self.lock_state();
+            if let Some(sub) = state.subs.remove(&subscription_id) {
+                if let Some(remote_id) = &sub.remote_id {
+                    state.remote_subs.remove(remote_id);
+                    remote_release = Some(remote_id.clone());
+                }
+                if let Some(key) = &sub.creation_key {
+                    state.creation_subs.remove(key);
+                }
+            }
+            let mut released = Vec::new();
+            state.pending.retain(|request_id, pending| match pending {
+                Pending::Subscribe {
+                    subscription_id: id,
+                    ..
+                } if *id == subscription_id => {
+                    released.push(request_id.clone());
+                    false
+                }
+                _ => true,
+            });
+            for request_id in released {
+                state.released_pending.insert(request_id);
+            }
+            if state.closed {
+                remote_release = None;
+            }
+        }
+        if let Some(remote_id) = remote_release {
+            self.send_subscription_release(remote_id);
+        }
+    }
+
+    fn send_subscription_release(&self, remote_id: String) {
+        if self.is_closed() {
+            return;
+        }
+        let inbound = SessionInboundMessage::SubscriptionRelease {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            subscription_id: remote_id,
+        };
+        if let Ok(text) = encode_ws_inbound(&WSInboundMessage::Session { message: inbound }) {
+            let _ = self.outbound.send(text);
+        }
+    }
+
+    fn mark_closed(&self) -> Vec<(PaseoDeliver, PaseoDelivery)> {
+        let mut actions = Vec::new();
+        let mut state = self.lock_state();
+        if state.closed {
+            return actions;
+        }
+        state.closed = true;
+        let pending = std::mem::take(&mut state.pending);
+        for (_, pending) in pending {
+            match pending {
+                Pending::Request { tx, .. } => drop(tx),
+                Pending::Subscribe {
+                    subscription_id, ..
+                } => {
+                    if let Some(sub) = state.subs.remove(&subscription_id) {
+                        actions.push((
+                            sub.deliver,
+                            PaseoDelivery::Subscribed {
+                                subscription_id,
+                                result: Err(HOST_CLIENT_CLOSED.to_owned()),
+                            },
+                        ));
+                        if let Some(remote_id) = sub.remote_id {
+                            state.remote_subs.remove(&remote_id);
+                        }
+                        if let Some(key) = sub.creation_key {
+                            state.creation_subs.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        for (subscription_id, sub) in state.subs.drain() {
+            actions.push((
+                sub.deliver,
+                PaseoDelivery::Closed {
+                    subscription_id,
+                    error: Some(HOST_CLIENT_CLOSED.to_owned()),
+                },
+            ));
+        }
+        state.remote_subs.clear();
+        state.creation_subs.clear();
+        state.released_pending.clear();
+        actions
+    }
+
+    fn close(&self) {
+        let actions = self.mark_closed();
+        self.disconnect.send_replace(true);
+        if let Some(reader) = self.reader.get() {
+            reader.abort();
+        }
+        if let Some(sender) = self.sender_task.get() {
+            sender.abort();
+        }
+        let ctx = self.ctx.clone();
+        let route_id = self.route_id.clone();
+        let _ = self.handle.spawn(async move {
+            ctx.hosts
+                .close(
+                    &ctx,
+                    HostsRouteCloseRequestPayload {
+                        route_id: Some(route_id),
+                        scope_id: None,
+                    },
+                )
+                .await;
+        });
+        for (deliver, delivery) in actions {
+            deliver(delivery);
+        }
+    }
+
+    fn handle_message(&self, message: Value) {
+        let mut actions: Vec<(PaseoDeliver, PaseoDelivery)> = Vec::new();
+        let mut releases = Vec::new();
+        {
+            let mut state = self.lock_state();
+            if state.closed {
+                return;
+            }
+            let kind = message
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+            let request_id = payload
+                .get("requestId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if kind == "rpc_error" {
+                if let Some(request_id) = request_id.as_deref() {
+                    if let Some(pending) = state.pending.remove(request_id) {
+                        match pending {
+                            Pending::Request { tx, .. } => {
+                                let _ = tx.send(message);
+                            }
+                            Pending::Subscribe {
+                                subscription_id, ..
+                            } => {
+                                if let Some(sub) = state.subs.remove(&subscription_id) {
+                                    if let Some(remote_id) = &sub.remote_id {
+                                        state.remote_subs.remove(remote_id);
+                                    }
+                                    if let Some(key) = &sub.creation_key {
+                                        state.creation_subs.remove(key);
+                                    }
+                                    let error = payload
+                                        .get("error")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Paseo API request failed")
+                                        .to_owned();
+                                    actions.push((
+                                        sub.deliver,
+                                        PaseoDelivery::Subscribed {
+                                            subscription_id,
+                                            result: Err(error),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        state.released_pending.remove(request_id);
+                    }
+                }
+            } else {
+                let resolved_id = match request_id {
+                    Some(id) => Some(id),
+                    None if !kind.is_empty() => {
+                        let mut matches = state
+                            .pending
+                            .iter()
+                            .filter(|(_, pending)| pending.response_type() == kind)
+                            .map(|(id, _)| id.clone());
+                        let first = matches.next();
+                        if first.is_some() && matches.next().is_none() {
+                            first
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let mut handled = false;
+                if let Some(request_id) = resolved_id {
+                    let pending_kind = state.pending.get(&request_id).map(|pending| {
+                        (
+                            pending.response_type() == kind,
+                            matches!(pending, Pending::Request { .. }),
+                        )
+                    });
+                    if let Some((terminal, is_request)) = pending_kind {
+                        if terminal {
+                            let pending = state.pending.remove(&request_id);
+                            match pending {
+                                Some(Pending::Request { tx, .. }) => {
+                                    let _ = tx.send(message.clone());
+                                }
+                                Some(Pending::Subscribe {
+                                    subscription_id, ..
+                                }) => {
+                                    let remote_id = payload
+                                        .get("subscriptionId")
+                                        .and_then(Value::as_str)
+                                        .filter(|id| !id.is_empty())
+                                        .map(str::to_owned);
+                                    let deliver = state.subs.get_mut(&subscription_id).map(|sub| {
+                                        if let Some(remote_id) = &remote_id {
+                                            sub.remote_id = Some(remote_id.clone());
+                                        }
+                                        sub.deliver.clone()
+                                    });
+                                    if let Some(deliver) = deliver {
+                                        if let Some(remote_id) = remote_id {
+                                            state.remote_subs.insert(remote_id, subscription_id);
+                                        }
+                                        actions.push((
+                                            deliver,
+                                            PaseoDelivery::Subscribed {
+                                                subscription_id,
+                                                result: Ok(payload.clone()),
+                                            },
+                                        ));
+                                    }
+                                }
+                                None => {}
+                            }
+                            handled = true;
+                        } else if is_request {
+                            if let Some(Pending::Request { tx, .. }) =
+                                state.pending.get(&request_id)
+                            {
+                                let _ = tx.send(message.clone());
+                            }
+                            handled = true;
+                        }
+                    } else if state.released_pending.remove(&request_id) {
+                        if let Some(remote_id) = payload
+                            .get("subscriptionId")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                        {
+                            releases.push(remote_id.to_owned());
+                        }
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    let by_subscription = payload
+                        .get("subscriptionId")
+                        .and_then(Value::as_str)
+                        .and_then(|remote_id| state.remote_subs.get(remote_id).copied());
+                    let subscription_id = by_subscription.or_else(|| {
+                        creation_key_for_event(&kind, &payload)
+                            .and_then(|key| state.creation_subs.get(key).copied())
+                    });
+                    if let Some(subscription_id) = subscription_id
+                        && let Some(sub) = state.subs.get(&subscription_id)
+                    {
+                        actions.push((
+                            sub.deliver.clone(),
+                            PaseoDelivery::Event {
+                                subscription_id,
+                                event: message,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for (deliver, delivery) in actions {
+            deliver(delivery);
+        }
+        for remote_id in releases {
+            self.send_subscription_release(remote_id);
+        }
+    }
+}
+
+fn spawn_host_scope(
+    scope: &Arc<HostScope>,
+    frames: mpsc::Receiver<OutboundFrame>,
+    wire_rx: mpsc::UnboundedReceiver<String>,
+) {
+    let reader_scope = Arc::clone(scope);
+    let reader = scope.handle.spawn(async move {
+        run_host_scope(reader_scope, frames).await;
+    });
+    let sender_scope = Arc::clone(scope);
+    let sender = scope.handle.spawn(async move {
+        let ctx = sender_scope.ctx.clone();
+        let route_id = sender_scope.route_id.clone();
+        let mut wire_rx = wire_rx;
+        while let Some(text) = wire_rx.recv().await {
+            if sender_scope.is_closed() {
+                break;
+            }
+            ctx.hosts
+                .frame(&ctx, &route_id, WsMessage::text(text))
+                .await;
+        }
+    });
+    let _ = scope.reader.set(reader.abort_handle());
+    let _ = scope.sender_task.set(sender.abort_handle());
+    drop(reader);
+    drop(sender);
+}
+
+async fn run_host_scope(scope: Arc<HostScope>, mut frames: mpsc::Receiver<OutboundFrame>) {
+    loop {
+        let Some(frame) = frames.recv().await else {
+            break;
+        };
+        match frame {
+            OutboundFrame::Host { message, written } => {
+                let _ = written.send(());
+                if let WsMessage::Text(outer) = message
+                    && let Some(data) = route_frame_data(outer.as_str(), &scope.route_id)
+                    && let Ok(value) = serde_json::from_str::<Value>(&data)
+                {
+                    let message = value.get("message").cloned().unwrap_or(value);
+                    scope.handle_message(message);
+                }
+            }
+            OutboundFrame::Text(text) => {
+                if let Some(message) = parse_session_message(&text) {
+                    let kind = message
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+                    if kind == "hosts.route.closed"
+                        && payload.get("subscriptionId").and_then(Value::as_str)
+                            == Some(scope.route_id.as_str())
+                    {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    finish_closed(&scope);
+}
+
+fn finish_closed(scope: &Arc<HostScope>) {
+    let actions = scope.mark_closed();
+    scope.disconnect.send_replace(true);
+    if let Some(sender) = scope.sender_task.get() {
+        sender.abort();
+    }
+    for (deliver, delivery) in actions {
+        deliver(delivery);
     }
 }
 
@@ -158,37 +1200,68 @@ struct BuildSubscription {
     inbound: SessionInboundMessage,
     response_type: &'static str,
     request_id: String,
+    creation_key: Option<String>,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Local {
+        services: Arc<DaemonServices>,
+        plugin_id: Arc<str>,
+    },
+    Host(Arc<HostScope>),
 }
 
 pub(super) async fn call(
+    host: Arc<PaseoHost>,
     services: ServicesCell,
     plugin_id: &str,
     method: String,
     payload: Value,
 ) -> Result<Value, String> {
-    let services = services
-        .get()
-        .and_then(Weak::upgrade)
-        .ok_or_else(|| "Plugin has no daemon connection".to_owned())?;
     match method.as_str() {
-        "agents.list" => agents_list(services, plugin_id, payload).await,
-        "agents.create" => agents_create(services, plugin_id, payload).await,
-        "workspaces.list" => workspaces_list(services, plugin_id, payload).await,
-        "workspaces.create" => workspaces_create(services, plugin_id, payload).await,
-        "workspaces.find" => workspaces_find(services, plugin_id, payload).await,
-        "workspaces.open" => workspaces_open(services, plugin_id, payload).await,
-        "workspaces.archive" => workspaces_archive(services, plugin_id, payload).await,
-        "workspaces.setTitle" => workspace_title_set(services, plugin_id, payload).await,
-        "workspaces.setMetadata" => workspace_metadata_update(services, plugin_id, payload).await,
-        "workspaces.setPinned" => workspace_pin_set(services, plugin_id, payload).await,
-        "workspaces.setLabel" => workspace_label_set(services, plugin_id, payload).await,
-        "workspaces.listLabels" => workspace_label_list(services, plugin_id, payload).await,
-        "workspaces.setBaseBranch" => workspace_base_branch_set(services, plugin_id, payload).await,
-        "projects.list" => projects_list(services, plugin_id, payload).await,
+        "hosts.client.open" => return host.open_host_client(services, &payload).await,
+        "hosts.client.close" => {
+            let options = object(&payload)?;
+            let host_id = options
+                .get("hostId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "hosts.client.close requires a string hostId".to_owned())?
+                .to_owned();
+            host.close_host_client(&host_id);
+            return Ok(json!({}));
+        }
+        _ => {}
+    }
+    let (payload, host_id) = extract_paseo_host(payload)?;
+    let backend = match host_id {
+        Some(host_id) => Backend::Host(host.host_scope(&host_id)?),
+        None => Backend::Local {
+            services: services
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| "Plugin has no daemon connection".to_owned())?,
+            plugin_id: Arc::from(plugin_id),
+        },
+    };
+    match method.as_str() {
+        "agents.list" => agents_list(&backend, payload).await,
+        "agents.create" => agents_create(&backend, payload).await,
+        "workspaces.list" => workspaces_list(&backend, payload).await,
+        "workspaces.create" => workspaces_create(&backend, payload).await,
+        "workspaces.find" => workspaces_find(&backend, payload).await,
+        "workspaces.open" => workspaces_open(&backend, payload).await,
+        "workspaces.archive" => workspaces_archive(&backend, payload).await,
+        "workspaces.setTitle" => workspace_title_set(&backend, payload).await,
+        "workspaces.setMetadata" => workspace_metadata_update(&backend, payload).await,
+        "workspaces.setPinned" => workspace_pin_set(&backend, payload).await,
+        "workspaces.setLabel" => workspace_label_set(&backend, payload).await,
+        "workspaces.listLabels" => workspace_label_list(&backend, payload).await,
+        "workspaces.setBaseBranch" => workspace_base_branch_set(&backend, payload).await,
+        "projects.list" => projects_list(&backend, payload).await,
         "providers.listModels" => {
             provider_message(
-                services,
-                plugin_id,
+                &backend,
                 payload,
                 "list_provider_models_request",
                 &["provider", "cwd"],
@@ -198,8 +1271,7 @@ pub(super) async fn call(
         }
         "providers.listModes" => {
             provider_message(
-                services,
-                plugin_id,
+                &backend,
                 payload,
                 "list_provider_modes_request",
                 &["provider", "cwd"],
@@ -209,8 +1281,7 @@ pub(super) async fn call(
         }
         "providers.listControls" => {
             provider_draft_message(
-                services,
-                plugin_id,
+                &backend,
                 payload,
                 "provider.controls.list.request",
                 "provider.controls.list.response",
@@ -219,8 +1290,7 @@ pub(super) async fn call(
         }
         "providers.listFeatures" => {
             provider_draft_message(
-                services,
-                plugin_id,
+                &backend,
                 payload,
                 "list_provider_features_request",
                 "list_provider_features_response",
@@ -231,8 +1301,7 @@ pub(super) async fn call(
             let mut options = object(&payload)?;
             let request_id = take_request_id(&mut options)?;
             perform(
-                services,
-                plugin_id,
+                &backend,
                 json!({
                     "type": "list_available_providers_request",
                     "requestId": request_id,
@@ -243,8 +1312,7 @@ pub(super) async fn call(
         }
         "providers.snapshot" => {
             provider_message(
-                services,
-                plugin_id,
+                &backend,
                 payload,
                 "get_providers_snapshot_request",
                 &["cwd", "ifNoneMatch"],
@@ -254,8 +1322,7 @@ pub(super) async fn call(
         }
         "providers.refresh" => {
             provider_message(
-                services,
-                plugin_id,
+                &backend,
                 payload,
                 "refresh_providers_snapshot_request",
                 &["cwd", "providers"],
@@ -265,8 +1332,7 @@ pub(super) async fn call(
         }
         "providers.diagnostic" => {
             provider_message(
-                services,
-                plugin_id,
+                &backend,
                 payload,
                 "provider_diagnostic_request",
                 &["provider"],
@@ -274,15 +1340,14 @@ pub(super) async fn call(
             )
             .await
         }
-        "providers.listUsage" => providers_list_usage(services, plugin_id, payload).await,
-        "config.get" => config_get(services, plugin_id, payload).await,
-        "config.patch" => config_patch(services, plugin_id, payload).await,
+        "providers.listUsage" => providers_list_usage(&backend, payload).await,
+        "config.get" => config_get(&backend, payload).await,
+        "config.patch" => config_patch(&backend, payload).await,
         "hosts.list" => {
             let mut options = object(&payload)?;
             let request_id = take_request_id(&mut options)?;
             perform(
-                services,
-                plugin_id,
+                &backend,
                 json!({"type": "hosts.list.request", "requestId": request_id}),
                 "hosts.list.response",
             )
@@ -296,8 +1361,7 @@ pub(super) async fn call(
                 .filter(Value::is_object)
                 .ok_or_else(|| "hosts.add requires an input object".to_owned())?;
             perform(
-                services,
-                plugin_id,
+                &backend,
                 json!({
                     "type": "hosts.add.request",
                     "requestId": request_id,
@@ -320,8 +1384,7 @@ pub(super) async fn call(
                 .filter(Value::is_object)
                 .ok_or_else(|| "hosts.update requires a patch object".to_owned())?;
             perform(
-                services,
-                plugin_id,
+                &backend,
                 json!({
                     "type": "hosts.update.request",
                     "requestId": request_id,
@@ -341,8 +1404,7 @@ pub(super) async fn call(
                 .ok_or_else(|| "hosts.remove requires a string registrationId".to_owned())?
                 .to_owned();
             perform(
-                services,
-                plugin_id,
+                &backend,
                 json!({
                     "type": "hosts.remove.request",
                     "requestId": request_id,
@@ -385,11 +1447,7 @@ fn copy_fields(target: &mut Map<String, Value>, source: &Map<String, Value>, fie
     }
 }
 
-async fn agents_list(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn agents_list(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     options.remove("timeout");
     options.remove("signal");
@@ -419,13 +1477,7 @@ async fn agents_list(
             "includeBackground",
         ],
     );
-    perform(
-        services,
-        plugin_id,
-        Value::Object(message),
-        "fetch_agents_response",
-    )
-    .await
+    perform(backend, Value::Object(message), "fetch_agents_response").await
 }
 
 fn agents_create_message(payload: &Value, subscribe: bool) -> Result<Map<String, Value>, String> {
@@ -483,26 +1535,12 @@ fn agents_create_message(payload: &Value, subscribe: bool) -> Result<Map<String,
     Ok(message)
 }
 
-async fn agents_create(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn agents_create(backend: &Backend, payload: Value) -> Result<Value, String> {
     let message = agents_create_message(&payload, false)?;
-    perform(
-        services,
-        plugin_id,
-        Value::Object(message),
-        "agent.create.response",
-    )
-    .await
+    perform(backend, Value::Object(message), "agent.create.response").await
 }
 
-async fn workspaces_open(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspaces_open(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let cwd = options
         .remove("cwd")
@@ -510,19 +1548,14 @@ async fn workspaces_open(
         .ok_or_else(|| "workspaces.open requires a string cwd".to_owned())?;
     let request_id = take_request_id(&mut options)?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({"type": "open_project_request", "requestId": request_id, "cwd": cwd}),
         "open_project_response",
     )
     .await
 }
 
-async fn workspaces_archive(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspaces_archive(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -536,19 +1569,14 @@ async fn workspaces_archive(
     message.insert("workspaceId".into(), json!(workspace_id));
     copy_fields(&mut message, &options, &["force"]);
     perform(
-        services,
-        plugin_id,
+        backend,
         Value::Object(message),
         "archive_workspace_response",
     )
     .await
 }
 
-async fn workspace_title_set(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspace_title_set(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -563,8 +1591,7 @@ async fn workspace_title_set(
     }
     let request_id = take_request_id(&mut options)?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({
             "type": "workspace.title.set.request",
             "requestId": request_id,
@@ -576,11 +1603,7 @@ async fn workspace_title_set(
     .await
 }
 
-async fn workspace_metadata_update(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspace_metadata_update(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -593,8 +1616,7 @@ async fn workspace_metadata_update(
         .ok_or_else(|| "workspaces.setMetadata requires a patch object".to_owned())?;
     let request_id = take_request_id(&mut options)?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({
             "type": "workspace.metadata.update.request",
             "requestId": request_id,
@@ -606,11 +1628,7 @@ async fn workspace_metadata_update(
     .await
 }
 
-async fn workspace_pin_set(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspace_pin_set(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -623,8 +1641,7 @@ async fn workspace_pin_set(
         .ok_or_else(|| "workspaces.setPinned requires a boolean pinned".to_owned())?;
     let request_id = take_request_id(&mut options)?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({
             "type": "workspace.pin.set.request",
             "requestId": request_id,
@@ -636,11 +1653,7 @@ async fn workspace_pin_set(
     .await
 }
 
-async fn workspace_label_list(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspace_label_list(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     let mut message = Map::new();
@@ -648,19 +1661,14 @@ async fn workspace_label_list(
     message.insert("requestId".into(), json!(request_id));
     copy_fields(&mut message, &options, &["sync"]);
     perform(
-        services,
-        plugin_id,
+        backend,
         Value::Object(message),
         "workspace.label.list.response",
     )
     .await
 }
 
-async fn workspace_label_set(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspace_label_set(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -677,8 +1685,7 @@ async fn workspace_label_set(
         .ok_or_else(|| "workspaces.setLabel requires a boolean assigned".to_owned())?;
     let request_id = take_request_id(&mut options)?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({
             "type": "workspace.label.assignment.set.request",
             "requestId": request_id,
@@ -691,11 +1698,7 @@ async fn workspace_label_set(
     .await
 }
 
-async fn workspace_base_branch_set(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspace_base_branch_set(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -708,8 +1711,7 @@ async fn workspace_base_branch_set(
         .ok_or_else(|| "workspaces.setBaseBranch requires a string baseRef".to_owned())?;
     let request_id = take_request_id(&mut options)?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({
             "type": "workspace.base_branch.set.request",
             "requestId": request_id,
@@ -721,11 +1723,7 @@ async fn workspace_base_branch_set(
     .await
 }
 
-async fn providers_list_usage(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn providers_list_usage(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     let inbound: SessionInboundMessage = serde_json::from_value(json!({
@@ -733,21 +1731,15 @@ async fn providers_list_usage(
         "requestId": request_id,
     }))
     .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
-    let (cancel, disconnect) = watch::channel(false);
-    let (outbound, mut frames) = outbound_channel(256, disconnect.clone());
-    let ctx = plugin_session_context(0, &services, plugin_id, disconnect, outbound);
-    crate::router::dispatch(services, ctx, inbound).await;
+    let mut stream =
+        start_request(backend, inbound, &request_id, "usage.list_reports.response").await?;
     let mut reports = Vec::new();
     let response = loop {
-        let Some(frame) = frames.recv().await else {
-            return Err("No response from daemon for Paseo API request".to_owned());
+        let message = match stream.next().await {
+            Some(Ok(message)) => message,
+            Some(Err(error)) => return Err(error),
+            None => return Err(stream.closed_error()),
         };
-        let OutboundFrame::Text(text) = frame else {
-            continue;
-        };
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|error| format!("Invalid Paseo API response: {error}"))?;
-        let message = value.get("message").cloned().unwrap_or(value);
         let kind = message
             .get("type")
             .and_then(Value::as_str)
@@ -784,7 +1776,6 @@ async fn providers_list_usage(
             _ => {}
         }
     };
-    drop(cancel);
     if let Some(error) = response.error.as_option() {
         if error == USAGE_OFF_MESSAGE {
             return Err(error.clone());
@@ -891,11 +1882,7 @@ fn legacy_usage_problem(problem: &UsageProblem, now_ms: i64) -> String {
     }
 }
 
-async fn workspaces_list(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspaces_list(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     options.remove("timeout");
     options.remove("signal");
@@ -917,13 +1904,7 @@ async fn workspaces_list(
         &options,
         &["filter", "sort", "page", "sync", "includeBackground"],
     );
-    perform(
-        services,
-        plugin_id,
-        Value::Object(message),
-        "fetch_workspaces_response",
-    )
-    .await
+    perform(backend, Value::Object(message), "fetch_workspaces_response").await
 }
 
 fn workspaces_create_message(
@@ -967,26 +1948,12 @@ fn workspaces_create_message(
     Ok(message)
 }
 
-async fn workspaces_create(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspaces_create(backend: &Backend, payload: Value) -> Result<Value, String> {
     let message = workspaces_create_message(&payload, false)?;
-    perform(
-        services,
-        plugin_id,
-        Value::Object(message),
-        "workspace.create.response",
-    )
-    .await
+    perform(backend, Value::Object(message), "workspace.create.response").await
 }
 
-async fn workspaces_find(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn workspaces_find(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let workspace_id = options
         .get("workspaceId")
@@ -1009,13 +1976,7 @@ async fn workspaces_find(
         message.insert("requestId".into(), json!(request_id));
         message.insert("filter".into(), Value::Object(filter));
         message.insert("page".into(), Value::Object(page));
-        let result = perform(
-            Arc::clone(&services),
-            plugin_id,
-            Value::Object(message),
-            "fetch_workspaces_response",
-        )
-        .await?;
+        let result = perform(backend, Value::Object(message), "fetch_workspaces_response").await?;
         if let Some(entry) = result
             .get("entries")
             .and_then(Value::as_array)
@@ -1043,29 +2004,18 @@ async fn workspaces_find(
     }
 }
 
-async fn projects_list(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn projects_list(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     let mut message = Map::new();
     message.insert("type".into(), json!("project.list.request"));
     message.insert("requestId".into(), json!(request_id));
     copy_fields(&mut message, &options, &["sync"]);
-    perform(
-        services,
-        plugin_id,
-        Value::Object(message),
-        "project.list.response",
-    )
-    .await
+    perform(backend, Value::Object(message), "project.list.response").await
 }
 
 async fn provider_message(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
+    backend: &Backend,
     payload: Value,
     kind: &str,
     fields: &[&str],
@@ -1077,12 +2027,11 @@ async fn provider_message(
     message.insert("type".into(), json!(kind));
     message.insert("requestId".into(), json!(request_id));
     copy_fields(&mut message, &options, fields);
-    perform(services, plugin_id, Value::Object(message), response_type).await
+    perform(backend, Value::Object(message), response_type).await
 }
 
 async fn provider_draft_message(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
+    backend: &Backend,
     payload: Value,
     kind: &str,
     response_type: &str,
@@ -1098,30 +2047,21 @@ async fn provider_draft_message(
         "requestId": request_id,
         "draftConfig": draft_config,
     });
-    perform(services, plugin_id, message, response_type).await
+    perform(backend, message, response_type).await
 }
 
-async fn config_get(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn config_get(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({"type": "get_daemon_config_request", "requestId": request_id}),
         "get_daemon_config_response",
     )
     .await
 }
 
-async fn config_patch(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
+async fn config_patch(backend: &Backend, payload: Value) -> Result<Value, String> {
     let mut options = object(&payload)?;
     let request_id = take_request_id(&mut options)?;
     let config = options
@@ -1129,8 +2069,7 @@ async fn config_patch(
         .filter(Value::is_object)
         .ok_or_else(|| "config.patch requires a config object".to_owned())?;
     perform(
-        services,
-        plugin_id,
+        backend,
         json!({
             "type": "set_daemon_config_request",
             "requestId": request_id,
@@ -1141,12 +2080,91 @@ async fn config_patch(
     .await
 }
 
-async fn perform(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    message: Value,
+enum RequestStream {
+    Local {
+        frames: mpsc::Receiver<OutboundFrame>,
+        _cancel: watch::Sender<bool>,
+        _session: SessionContext,
+    },
+    Remote {
+        scope: Arc<HostScope>,
+        rx: mpsc::UnboundedReceiver<Value>,
+    },
+}
+
+impl RequestStream {
+    async fn next(&mut self) -> Option<Result<Value, String>> {
+        match self {
+            Self::Local { frames, .. } => loop {
+                let frame = frames.recv().await?;
+                let OutboundFrame::Text(text) = frame else {
+                    continue;
+                };
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(value) => {
+                        return Some(Ok(value.get("message").cloned().unwrap_or(value)));
+                    }
+                    Err(error) => {
+                        return Some(Err(format!("Invalid Paseo API response: {error}")));
+                    }
+                }
+            },
+            Self::Remote { rx, .. } => rx.recv().await.map(Ok),
+        }
+    }
+
+    fn closed_error(&self) -> String {
+        match self {
+            Self::Local { .. } => "No response from daemon for Paseo API request".to_owned(),
+            Self::Remote { scope, .. } => {
+                if scope.is_closed() {
+                    HOST_CLIENT_CLOSED.to_owned()
+                } else {
+                    "No response from daemon for Paseo API request".to_owned()
+                }
+            }
+        }
+    }
+}
+
+async fn start_request(
+    backend: &Backend,
+    inbound: SessionInboundMessage,
+    request_id: &str,
     response_type: &str,
-) -> Result<Value, String> {
+) -> Result<RequestStream, String> {
+    match backend {
+        Backend::Local {
+            services,
+            plugin_id,
+        } => {
+            let (cancel, disconnect) = watch::channel(false);
+            let (outbound, frames) = outbound_channel(256, disconnect.clone());
+            let ctx = plugin_session_context(0, services, plugin_id, disconnect, outbound);
+            crate::router::dispatch(Arc::clone(services), ctx.clone(), inbound).await;
+            Ok(RequestStream::Local {
+                frames,
+                _cancel: cancel,
+                _session: ctx,
+            })
+        }
+        Backend::Host(scope) => {
+            let wire = encode_ws_inbound(&WSInboundMessage::Session { message: inbound })
+                .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
+            let rx = scope.begin_request(request_id, response_type)?;
+            if scope.send_wire(wire).is_err() {
+                scope.cancel_request(request_id);
+                return Err(HOST_CLIENT_CLOSED.to_owned());
+            }
+            Ok(RequestStream::Remote {
+                scope: Arc::clone(scope),
+                rx,
+            })
+        }
+    }
+}
+
+async fn perform(backend: &Backend, message: Value, response_type: &str) -> Result<Value, String> {
     let request_id = message
         .get("requestId")
         .and_then(Value::as_str)
@@ -1154,20 +2172,13 @@ async fn perform(
         .to_owned();
     let inbound: SessionInboundMessage = serde_json::from_value(message)
         .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
-    let (_cancel, disconnect) = watch::channel(false);
-    let (outbound, mut frames) = outbound_channel(256, disconnect.clone());
-    let ctx = plugin_session_context(0, &services, plugin_id, disconnect, outbound);
-    crate::router::dispatch(services, ctx, inbound).await;
+    let mut stream = start_request(backend, inbound, &request_id, response_type).await?;
     loop {
-        let Some(frame) = frames.recv().await else {
-            return Err("No response from daemon for Paseo API request".to_owned());
+        let message = match stream.next().await {
+            Some(Ok(message)) => message,
+            Some(Err(error)) => return Err(error),
+            None => return Err(stream.closed_error()),
         };
-        let OutboundFrame::Text(text) = frame else {
-            continue;
-        };
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|error| format!("Invalid Paseo API response: {error}"))?;
-        let message = value.get("message").cloned().unwrap_or(value);
         let kind = message
             .get("type")
             .and_then(Value::as_str)
@@ -1251,7 +2262,7 @@ fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription,
             message.insert("requestId".into(), json!(request_id));
             message.insert("events".into(), events);
             copy_fields(&mut message, &options, &["notifications"]);
-            subscription_request(message, "session.events.set_subscription.response")
+            subscription_request(message, "session.events.set_subscription.response", None)
         }
         "hosts.observe" => {
             let request_id = uuid::Uuid::new_v4().to_string();
@@ -1259,15 +2270,23 @@ fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription,
             message.insert("type".into(), json!("hosts.list.request"));
             message.insert("requestId".into(), json!(request_id));
             message.insert("observe".into(), json!(true));
-            subscription_request(message, "hosts.list.response")
+            subscription_request(message, "hosts.list.response", None)
         }
         "agents.create" => {
             let message = agents_create_message(&payload, true)?;
-            subscription_request(message, "agent.create.response")
+            let key = message
+                .get("idempotencyKey")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            subscription_request(message, "agent.create.response", key)
         }
         "workspaces.create" => {
             let message = workspaces_create_message(&payload, true)?;
-            subscription_request(message, "workspace.create.response")
+            let key = message
+                .get("idempotencyKey")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            subscription_request(message, "workspace.create.response", key)
         }
         "agents.list" => {
             let mut options = object(&payload)?;
@@ -1303,7 +2322,7 @@ fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription,
                     "includeBackground",
                 ],
             );
-            subscription_request(message, "fetch_agents_response")
+            subscription_request(message, "fetch_agents_response", None)
         }
         "workspaces.list" => {
             let mut options = object(&payload)?;
@@ -1331,7 +2350,7 @@ fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription,
                 &options,
                 &["filter", "sort", "page", "sync", "includeBackground"],
             );
-            subscription_request(message, "fetch_workspaces_response")
+            subscription_request(message, "fetch_workspaces_response", None)
         }
         other => Err(format!(
             "Paseo API subscription '{other}' is not supported by the paseo-rs plugin runtime"
@@ -1342,6 +2361,7 @@ fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription,
 fn subscription_request(
     message: Map<String, Value>,
     response_type: &'static str,
+    creation_key: Option<String>,
 ) -> Result<BuildSubscription, String> {
     let request_id = message
         .get("requestId")
@@ -1354,6 +2374,7 @@ fn subscription_request(
         inbound,
         response_type,
         request_id,
+        creation_key,
     })
 }
 
@@ -1564,6 +2585,287 @@ mod tests {
                 .filter(|delivery| matches!(delivery, PaseoDelivery::Event { .. }))
                 .count(),
             300
+        );
+    }
+
+    #[test]
+    fn paseo_host_field_is_extracted_from_objects_only() {
+        let (payload, host) =
+            extract_paseo_host(json!({"workspaceId": "w", "$paseoHost": "host-1"})).unwrap();
+        assert_eq!(host.as_deref(), Some("host-1"));
+        assert_eq!(payload, json!({"workspaceId": "w"}));
+
+        let (payload, host) = extract_paseo_host(json!({"workspaceId": "w"})).unwrap();
+        assert_eq!(host, None);
+        assert_eq!(payload, json!({"workspaceId": "w"}));
+
+        assert!(extract_paseo_host(json!({"$paseoHost": 7})).is_err());
+    }
+
+    fn test_host() -> (Arc<PaseoHost>, ServicesCell) {
+        let services: ServicesCell = Arc::new(OnceLock::new());
+        let host = Arc::new(PaseoHost::new(
+            Arc::clone(&services),
+            "plugin-test".to_owned(),
+            Arc::new(|_| true),
+        ));
+        (host, services)
+    }
+
+    #[tokio::test]
+    async fn unknown_paseo_host_is_closed_for_calls_and_subscriptions() {
+        let (host, services) = test_host();
+        let error = call(
+            Arc::clone(&host),
+            services,
+            "plugin-test",
+            "agents.list".to_owned(),
+            json!({"$paseoHost": "missing"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, HOST_CLIENT_CLOSED);
+
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&deliveries);
+        let subscribed_host = Arc::new(PaseoHost::new(
+            Arc::new(OnceLock::new()),
+            "plugin-test".to_owned(),
+            Arc::new(move |delivery| {
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(delivery);
+                true
+            }),
+        ));
+        subscribed_host.subscribe(
+            42,
+            "agents.list".to_owned(),
+            json!({"subscribe": {}, "$paseoHost": "missing"}),
+        );
+        let deliveries = deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            matches!(
+                deliveries.first(),
+                Some(PaseoDelivery::Subscribed {
+                    subscription_id: 42,
+                    result: Err(error)
+                }) if error == HOST_CLIENT_CLOSED
+            ),
+            "{deliveries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hosts_client_close_unknown_host_is_idempotent() {
+        let (host, services) = test_host();
+        let result = call(
+            host,
+            services,
+            "plugin-test",
+            "hosts.client.close".to_owned(),
+            json!({"hostId": "missing"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({}));
+    }
+
+    #[tokio::test]
+    async fn hosts_client_open_failure_returns_json_error() {
+        let (host, services) = test_host();
+        let error = call(
+            host,
+            services,
+            "plugin-test",
+            "hosts.client.open".to_owned(),
+            json!({"serverId": "missing"}),
+        )
+        .await
+        .unwrap_err();
+        let value: Value = serde_json::from_str(&error).expect("JSON error payload");
+        assert_eq!(value["serverId"], "missing");
+        assert_eq!(value["code"], "host_offline");
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn route_open_rpc_error_preserves_code_in_error_json() {
+        let (_cancel, disconnect_rx) = watch::channel(false);
+        let (outbound, mut frames) = outbound_channel(4, disconnect_rx);
+        assert!(
+            outbound
+                .send_text(
+                    json!({
+                        "type": "session",
+                        "message": {
+                            "type": "rpc_error",
+                            "payload": {
+                                "requestId": "req-1",
+                                "requestType": "hosts.route.open.request",
+                                "error": "Unknown host missing",
+                                "code": "host_unknown"
+                            }
+                        }
+                    })
+                    .to_string()
+                )
+                .await
+        );
+        let failure = wait_route_opened(
+            &mut frames,
+            "req-1",
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code, "host_unknown");
+        assert_eq!(failure.message, "Unknown host missing");
+        let value: Value = serde_json::from_str(&open_failure_json("missing", failure)).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "message": "Unknown host missing",
+                "code": "host_unknown",
+                "serverId": "missing"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn host_scope_correlates_requests_subscriptions_and_close() {
+        let (disconnect, disconnect_rx) = watch::channel(false);
+        let (outbound, _frames) = outbound_channel(4, disconnect_rx.clone());
+        let ctx = SessionContext::new(1, outbound, disconnect_rx);
+        let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<String>();
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&deliveries);
+        let deliver: PaseoDeliver = Arc::new(move |delivery| {
+            captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(delivery);
+            true
+        });
+        let scope = Arc::new(HostScope {
+            route_id: "route-1".into(),
+            ctx,
+            disconnect,
+            handle: tokio::runtime::Handle::current(),
+            outbound: wire_tx,
+            state: Mutex::new(HostScopeState::default()),
+            reader: OnceLock::new(),
+            sender_task: OnceLock::new(),
+        });
+
+        let mut rx = scope
+            .begin_request("req-1", "fetch_agents_response")
+            .unwrap();
+        assert!(scope.send_wire("wire-request".into()).is_ok());
+        assert_eq!(wire_rx.recv().await.as_deref(), Some("wire-request"));
+        scope.handle_message(json!({"type": "agent_update", "payload": {"revision": 1}}));
+        scope.handle_message(json!({
+            "type": "fetch_agents_response",
+            "payload": {"requestId": "req-1", "entries": []}
+        }));
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response["type"], "fetch_agents_response");
+        assert!(rx.try_recv().is_err());
+
+        let request = BuildSubscription {
+            inbound: serde_json::from_value(json!({
+                "type": "session.events.set_subscription.request",
+                "requestId": "sub-req",
+                "events": ["project.update"]
+            }))
+            .unwrap(),
+            response_type: "session.events.set_subscription.response",
+            request_id: "sub-req".into(),
+            creation_key: None,
+        };
+        scope
+            .start_subscription(9, &request, Arc::clone(&deliver))
+            .unwrap();
+        let _ = wire_rx.recv().await.unwrap();
+        scope.handle_message(json!({
+            "type": "session.events.set_subscription.response",
+            "payload": {"requestId": "sub-req", "subscriptionId": "remote-sub"}
+        }));
+        scope.handle_message(json!({
+            "type": "project.update",
+            "payload": {"subscriptionId": "remote-sub", "kind": "upsert", "label": "x"}
+        }));
+        scope.handle_message(json!({
+            "type": "project.update",
+            "payload": {"subscriptionId": "other-sub", "kind": "upsert"}
+        }));
+        {
+            let deliveries = deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                matches!(
+                    deliveries.first(),
+                    Some(PaseoDelivery::Subscribed {
+                        subscription_id: 9,
+                        result: Ok(value)
+                    }) if value["subscriptionId"] == "remote-sub"
+                ),
+                "{deliveries:?}"
+            );
+            assert!(
+                matches!(
+                    deliveries.get(1),
+                    Some(PaseoDelivery::Event {
+                        subscription_id: 9,
+                        event
+                    }) if event["payload"]["label"] == "x"
+                ),
+                "{deliveries:?}"
+            );
+            assert_eq!(deliveries.len(), 2);
+        }
+
+        scope.release_subscription(9);
+        let release_wire = wire_rx.recv().await.unwrap();
+        let release: Value = serde_json::from_str(&release_wire).unwrap();
+        assert_eq!(release["type"], "session");
+        assert_eq!(release["message"]["type"], "subscription.release.request");
+        assert_eq!(release["message"]["subscriptionId"], "remote-sub");
+
+        let mut pending = scope
+            .begin_request("req-2", "get_daemon_config_response")
+            .unwrap();
+        scope
+            .start_subscription(10, &request, Arc::clone(&deliver))
+            .unwrap();
+        let _ = wire_rx.recv().await.unwrap();
+        scope.handle_message(json!({
+            "type": "session.events.set_subscription.response",
+            "payload": {"requestId": "sub-req", "subscriptionId": "remote-sub-2"}
+        }));
+        scope.close();
+        assert!(scope.is_closed());
+        assert!(pending.recv().await.is_none());
+        let deliveries = deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            deliveries.iter().any(|delivery| matches!(
+                delivery,
+                PaseoDelivery::Closed {
+                    subscription_id: 10,
+                    error: Some(error)
+                } if error == HOST_CLIENT_CLOSED
+            )),
+            "{deliveries:?}"
         );
     }
 }
