@@ -32,12 +32,15 @@ use crate::timeline;
 
 mod browser_events;
 mod browser_host;
+mod browser_routing;
 mod connected_hosts;
 mod host_devices;
+mod host_directories;
 pub(crate) mod host_remote_data;
 pub(crate) use connected_hosts::*;
 pub use host_devices::DevicePart;
 pub(crate) use host_devices::HostDevices;
+pub use host_directories::HostWorkspaceDirectory;
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
 mod fork;
@@ -225,6 +228,8 @@ pub struct GitSyncRemotes {
 /// A workspace and its agent sessions, with the descriptor data the sidebar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Workspace {
+    /// The host that owns the workspace; empty means the displayed host.
+    pub server_id: String,
     pub id: String,
     /// The descriptor's `name` (usually derived from the branch or directory).
     pub name: String,
@@ -706,6 +711,15 @@ pub struct ServerInfoView {
     pub features: BTreeSet<String>,
 }
 
+/// Which session a handshake came from: the managing daemon, or a routed host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerInfoRole {
+    /// The managing daemon's own session.
+    Manager,
+    /// A routed session connected to the host with this id.
+    Routed(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostProviderView {
     pub id: String,
@@ -863,8 +877,12 @@ struct RemoteResend {
 /// A remote send whose reply is still awaited, with the trimmed text that was sent (#544).
 struct RemoteSend {
     request_id: u64,
+    message_id: String,
     text: String,
     attachments: Vec<u64>,
+    /// A queued send clears the composer and shows an optimistic queue row until it fails.
+    queued: bool,
+    queued_attachments: Vec<composer::ComposerAttachment>,
 }
 
 #[derive(Default)]
@@ -1386,6 +1404,20 @@ pub enum PluginEvent {
     CounterIncremented { value: u32, handled_by: String },
 }
 
+/// The key of an agent's queue in [`State::queues`]. Local agents use their id; remote agents use
+/// their composer key so an id on another host cannot share a queue with a local agent.
+pub(crate) fn queue_key(server_id: Option<&str>, agent_id: &str) -> String {
+    match server_id {
+        Some(server_id) => format!("remote-composer-{server_id}-{agent_id}"),
+        None => agent_id.to_owned(),
+    }
+}
+
+/// Whether `key` names a queue kept for an agent on another host.
+pub(crate) fn is_remote_queue_key(key: &str) -> bool {
+    key.starts_with("remote-composer-")
+}
+
 /// Whose composer text, attachments and draft config: an agent's, or a draft's (`draft:N` for
 /// a "新しいエージェント" tab, `draft:empty` for a workspace without agents).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1430,6 +1462,11 @@ impl ComposerDraftKey {
     /// Whether this composer belongs to an agent on another host.
     pub fn is_remote(&self) -> bool {
         self.server_id.is_some()
+    }
+
+    /// The key of this composer's agent queue in [`State::queues`].
+    pub(crate) fn queue_key(&self) -> String {
+        queue_key(self.server_id.as_deref(), &self.agent_id)
     }
 
     /// Whether sending creates an agent rather than messaging one.
@@ -1863,9 +1900,12 @@ pub struct State {
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
     archived_browser_urls: BTreeMap<String, String>,
     pub(crate) browser_tabs: Rc<std::cell::RefCell<crate::browser_tabs::BrowserTabs>>,
-    pub(crate) browser_proxy: Option<std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
+    /// Browser proxies by host server id; each stays alive while the state holds it.
+    pub(crate) browser_proxies:
+        BTreeMap<String, std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
+    /// Daemon features of remote hosts learned while reading their agents (browser routing).
+    pub(crate) remote_host_features: BTreeMap<String, BTreeSet<String>>,
     pub(crate) browser_proxy_connect_listen: Option<crate::bridge::ConnectListen>,
-    pub(crate) browser_proxy_local_daemon: Option<bool>,
     pub(crate) browser_proxy_server_id: Option<String>,
     pub(crate) browser_proxy_home: Option<std::path::PathBuf>,
     pub(crate) browser_webview_available: bool,
@@ -1915,6 +1955,14 @@ pub struct State {
     pub editors: Vec<EditorTarget>,
     pub setup: SetupState,
     pub server_info: Option<ServerInfoView>,
+    /// The managing daemon's handshake while another host's session is displayed.
+    manager_server_info: Option<ServerInfoView>,
+    /// The connected host whose session the window displays; `None` shows the manager.
+    pub(crate) active_host: Option<String>,
+    /// Sidebar directories of hosts that are not currently displayed, by server id.
+    pub(crate) host_directories: BTreeMap<String, HostWorkspaceDirectory>,
+    /// A workspace to select once the host switched to for it delivers its directory.
+    pub(crate) pending_host_workspace: Option<(String, String)>,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
@@ -2308,9 +2356,8 @@ impl Default for State {
             browsers: BTreeMap::new(),
             archived_browser_urls: BTreeMap::new(),
             browser_tabs: Default::default(),
-            browser_proxy: None,
+            browser_proxies: BTreeMap::new(),
             browser_proxy_connect_listen: None,
-            browser_proxy_local_daemon: None,
             browser_proxy_server_id: None,
             browser_proxy_home: None,
             browser_webview_available: false,
@@ -2365,6 +2412,11 @@ impl Default for State {
             editors: mock_editors(),
             setup: SetupState::default(),
             server_info: None,
+            manager_server_info: None,
+            active_host: None,
+            host_directories: BTreeMap::new(),
+            remote_host_features: BTreeMap::new(),
+            pending_host_workspace: None,
             support: Default::default(),
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
@@ -2847,7 +2899,7 @@ impl State {
         }
         let _ = commands.send(BridgeCommand::PluginWorkspaceInput {
             theme: self.plugin_theme.get(),
-            host_label: host_display_label(self),
+            host_label: displayed_host_label(self),
             workspace_id,
             workspace_name,
             open_panels,
@@ -3622,13 +3674,26 @@ impl State {
 
     /// Sends the remote view's input to the displayed agent on its host. The input stays in
     /// place until the host accepts it; a failure keeps it for a retry and shows the error.
+    #[cfg(test)]
     pub(crate) fn send_remote_message(&mut self) {
+        self.send_remote_message_action(false);
+    }
+
+    /// Sends the remote view's input using the same active-turn behavior decision as a local
+    /// composer send; a queued send clears the composer and shows its optimistic queue row.
+    pub(crate) fn send_remote_message_action(&mut self, alternate: bool) {
         let Some(view) = self.remote_agent.as_ref() else {
             return;
         };
         if view.sending {
             return;
         }
+        let behavior = crate::composer::send_behavior_for_host(
+            self,
+            Some(&view.server_id),
+            &view.session,
+            alternate,
+        );
         let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
         let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
         let text = self.composer_text(&composer_key).trim().to_owned();
@@ -3650,6 +3715,8 @@ impl State {
             }
             return;
         }
+        let queued = behavior == crate::composer::SendBehavior::Queue;
+        let owner_key = composer_key.queue_key();
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
         let key = (server_id.clone(), agent_id.clone());
@@ -3667,6 +3734,14 @@ impl State {
                 message_id: message_id.clone(),
             },
         );
+        if queued {
+            self.queues.entry(owner_key.clone()).or_default().enqueue(
+                &message_id,
+                &text,
+                &images,
+                &ready,
+            );
+        }
         let sent = self.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(crate::bridge::BridgeCommand::SendRemoteMessage {
@@ -3674,21 +3749,37 @@ impl State {
                     agent_id,
                     text: text.clone(),
                     request_id,
-                    message_id,
+                    message_id: message_id.clone(),
                     images,
                     attachments: ready,
+                    behavior,
                 })
                 .is_ok()
         });
+        let mut queued_attachments = Vec::new();
         if sent {
+            if queued {
+                queued_attachments = self
+                    .compose
+                    .attachments
+                    .remove(&composer_key)
+                    .unwrap_or_default();
+                self.clear_composer_draft(&composer_key);
+                self.compose.notices.remove(&owner_key);
+            }
             self.remote_sends.insert(
                 key,
                 RemoteSend {
                     request_id,
+                    message_id,
                     text: text.clone(),
                     attachments: attachment_ids,
+                    queued,
+                    queued_attachments,
                 },
             );
+        } else if queued && let Some(queue) = self.queues.get_mut(&owner_key) {
+            queue.rollback_enqueue(&message_id);
         }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
@@ -3723,7 +3814,7 @@ impl State {
             .remote_sends
             .remove(&key)
             .expect("the pending send was found");
-        let sent_text = sent.text;
+        let sent_text = sent.text.clone();
         let showing = self
             .remote_agent
             .as_ref()
@@ -3733,6 +3824,19 @@ impl State {
             Ok(()) => {
                 // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
+                if sent.queued {
+                    // A queued send already cleared the composer; newer input stays.
+                    if showing {
+                        if let Some(view) = self.remote_agent.as_mut()
+                            && view.send_request_id == request_id
+                        {
+                            view.sending = false;
+                            view.send_error = None;
+                        }
+                        self.refresh_remote_agent();
+                    }
+                    return;
+                }
                 let empty =
                     if let Some(attachments) = self.compose.attachments.get_mut(&composer_key) {
                         attachments.retain(|item| !sent.attachments.contains(&item.id));
@@ -3778,6 +3882,9 @@ impl State {
                 }
             }
             Err(message) => {
+                if sent.queued {
+                    self.rollback_remote_queued_send(&server_id, &agent_id, &sent);
+                }
                 if !showing {
                     return;
                 }
@@ -3803,23 +3910,49 @@ impl State {
         }
     }
 
-    fn fail_remote_message_send(&mut self, message: String) {
-        let Some(view) = self.remote_agent.as_mut() else {
-            return;
-        };
-        if !view.sending {
+    /// Undoes a failed queued remote send: removes its optimistic row and puts the message
+    /// back into the remote composer.
+    fn rollback_remote_queued_send(&mut self, server_id: &str, agent_id: &str, sent: &RemoteSend) {
+        if !sent.queued {
             return;
         }
-        view.sending = false;
-        view.send_error = Some(message);
-        let key = (view.server_id.clone(), view.agent_id.clone());
-        let request_id = view.send_request_id;
-        if self
+        let owner = queue_key(Some(server_id), agent_id);
+        if let Some(queue) = self.queues.get_mut(&owner) {
+            queue.rollback_enqueue(&sent.message_id);
+        }
+        let key = ComposerDraftKey::remote(server_id, agent_id);
+        let _ = composer::put_back(
+            self,
+            &key,
+            sent.text.clone(),
+            sent.queued_attachments.clone(),
+            false,
+        );
+    }
+
+    fn fail_remote_message_send(&mut self, message: String) {
+        let (server_id, agent_id, request_id) = {
+            let Some(view) = self.remote_agent.as_mut() else {
+                return;
+            };
+            if !view.sending {
+                return;
+            }
+            view.sending = false;
+            view.send_error = Some(message);
+            (
+                view.server_id.clone(),
+                view.agent_id.clone(),
+                view.send_request_id,
+            )
+        };
+        let key = (server_id.clone(), agent_id.clone());
+        let matches = self
             .remote_sends
             .get(&key)
-            .is_some_and(|pending| pending.request_id == request_id)
-        {
-            self.remote_sends.remove(&key);
+            .is_some_and(|pending| pending.request_id == request_id);
+        if matches && let Some(pending) = self.remote_sends.remove(&key) {
+            self.rollback_remote_queued_send(&server_id, &agent_id, &pending);
         }
     }
 
@@ -3958,13 +4091,22 @@ impl State {
         request_id: u64,
         result: Result<crate::bridge::RemoteAgentPage, String>,
     ) {
+        if self.remote_agent.as_ref().is_none_or(|view| {
+            view.request_id != request_id
+                || view.server_id != server_id
+                || view.agent_id != agent_id
+        }) {
+            return;
+        }
+        if let Ok(page) = &result
+            && let Some(features) = &page.host_features
+        {
+            self.remote_host_features
+                .insert(server_id.clone(), features.clone());
+        }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
         };
-        if view.request_id != request_id || view.server_id != server_id || view.agent_id != agent_id
-        {
-            return;
-        }
         view.loading = false;
         let mut pending_permissions_updated = false;
         let read_ok = match result {
@@ -4073,7 +4215,12 @@ impl State {
                     view.session.requires_attention = requires_attention;
                     view.session.attention_reason = page.attention_reason;
                 }
-                if let Some(pending) = page.pending_permissions {
+                // While the live subscription is active it is the source of truth for pending
+                // permissions: a page read taken earlier (or before the request arrived) must
+                // not drop the displayed card or its answer draft (#577).
+                if let Some(pending) = page.pending_permissions
+                    && !view.live
+                {
                     view.pending_permissions = pending.into_iter().collect();
                     pending_permissions_updated = true;
                 }
@@ -4115,13 +4262,23 @@ impl State {
         event: RemoteAgentLiveEvent,
     ) {
         let mut prune_permissions = false;
+        if self
+            .remote_agent
+            .as_ref()
+            .is_none_or(|view| view.server_id != server_id || view.agent_id != agent_id)
+        {
+            return;
+        }
+        if let RemoteAgentLiveEvent::Page(page) = &event
+            && let Some(features) = &page.host_features
+        {
+            self.remote_host_features
+                .insert(server_id.to_owned(), features.clone());
+        }
         {
             let Some(view) = self.remote_agent.as_mut() else {
                 return;
             };
-            if view.server_id != server_id || view.agent_id != agent_id {
-                return;
-            }
             view.live = true;
             match event {
                 RemoteAgentLiveEvent::Page(page) => {
@@ -4682,6 +4839,7 @@ impl State {
         self.prune_workspace_browsers(false);
         let mut focus_changed = false;
         let mut promoted = false;
+        let displayed_host = displayed_host_id(self);
         for workspace in &self.workspaces {
             let layout = self.workspace_tabs.entry(workspace.id.clone()).or_default();
             let mut missing = workspace
@@ -4716,10 +4874,14 @@ impl State {
                     }
                     WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
                         if let Some(url) = self.archived_browser_urls.remove(browser_id) {
-                            self.browsers.insert(
-                                browser_id.clone(),
-                                crate::browser::BrowserState::new(&workspace.id, Some(url)),
-                            );
+                            self.browsers.insert(browser_id.clone(), {
+                                let host = if workspace.server_id.trim().is_empty() {
+                                    displayed_host.clone()
+                                } else {
+                                    workspace.server_id.clone()
+                                };
+                                crate::browser::BrowserState::new(&workspace.id, &host, Some(url))
+                            });
                         }
                         true
                     }
@@ -4919,6 +5081,14 @@ impl State {
     pub(crate) fn host_supports(&self, feature: &str) -> bool {
         self.server_info
             .as_ref()
+            .is_some_and(|server| server.features.contains(feature))
+    }
+
+    /// Features of the managing daemon (connected hosts and host settings).
+    pub(crate) fn manager_supports(&self, feature: &str) -> bool {
+        self.manager_server_info
+            .as_ref()
+            .or(self.server_info.as_ref())
             .is_some_and(|server| server.features.contains(feature))
     }
 
@@ -6528,12 +6698,27 @@ pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
     state.open_menu = menu;
 }
 
-pub(crate) fn host_id(state: &State) -> Option<&str> {
+fn manager_info(state: &State) -> Option<&ServerInfoView> {
     state
-        .server_info
+        .manager_server_info
         .as_ref()
+        .or(state.server_info.as_ref())
+}
+
+/// The managing daemon's id, even while another host's session is displayed.
+pub(crate) fn host_id(state: &State) -> Option<&str> {
+    manager_info(state)
         .map(|info| info.server_id.as_str())
         .filter(|id| !id.trim().is_empty())
+}
+
+/// The host whose session the window displays: the selected host, or the manager.
+pub(crate) fn displayed_host(state: &State) -> Option<&str> {
+    state.active_host.as_deref().or_else(|| host_id(state))
+}
+
+pub(crate) fn displayed_host_id(state: &State) -> String {
+    displayed_host(state).unwrap_or_default().to_owned()
 }
 
 pub(crate) fn custom_host_label<'a>(state: &'a State, id: &str) -> Option<&'a str> {
@@ -6547,12 +6732,13 @@ pub(crate) fn custom_host_label<'a>(state: &'a State, id: &str) -> Option<&'a st
 }
 
 pub(crate) fn host_display_label(state: &State) -> String {
-    host_id(state)
+    let manager = manager_info(state);
+    manager
+        .map(|info| info.server_id.as_str())
+        .filter(|id| !id.trim().is_empty())
         .and_then(|id| custom_host_label(state, id))
         .or_else(|| {
-            state
-                .server_info
-                .as_ref()?
+            manager?
                 .hostname
                 .as_deref()
                 .map(str::trim)
@@ -6564,6 +6750,161 @@ pub(crate) fn host_display_label(state: &State) -> String {
             ConnectionStatus::Disconnected { .. } => tr(state.settings.lang(), "ホストオフライン"),
         })
         .to_owned()
+}
+
+/// The label of the host whose session is displayed, falling back to its id.
+pub(crate) fn displayed_host_label(state: &State) -> String {
+    if state.active_host.is_none() {
+        return host_display_label(state);
+    }
+    let id = displayed_host_id(state);
+    custom_host_label(state, &id)
+        .map(str::to_owned)
+        .or_else(|| {
+            state
+                .connected_hosts
+                .iter()
+                .find(|host| {
+                    host.server_id
+                        .as_option()
+                        .is_some_and(|server| server == &id)
+                })
+                .and_then(|host| host.label.as_option().map(|label| label.trim().to_owned()))
+                .filter(|label| !label.is_empty())
+        })
+        .or_else(|| {
+            state
+                .server_info
+                .as_ref()?
+                .hostname
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or(id)
+}
+
+/// The label of any host: the displayed one, a custom name, a connected host's label, or its id.
+pub(crate) fn host_label_for(state: &State, server_id: &str) -> String {
+    if server_id.is_empty() || displayed_host(state) == Some(server_id) {
+        return displayed_host_label(state);
+    }
+    if let Some(label) = custom_host_label(state, server_id) {
+        return label.to_owned();
+    }
+    if let Some(label) = state
+        .connected_hosts
+        .iter()
+        .find(|host| host.server_id.as_option().is_some_and(|id| id == server_id))
+        .and_then(|host| host.label.as_option().map(|label| label.trim().to_owned()))
+        .filter(|label| !label.is_empty())
+    {
+        return label;
+    }
+    if host_id(state) == Some(server_id)
+        && let Some(hostname) = manager_info(state)
+            .and_then(|info| info.hostname.as_deref())
+            .map(str::trim)
+            .filter(|hostname| !hostname.is_empty())
+    {
+        return hostname.to_owned();
+    }
+    server_id.to_owned()
+}
+
+/// Whether the sidebar shows workspaces from more than one host.
+pub(crate) fn multiple_hosts_visible(state: &State) -> bool {
+    let displayed = displayed_host_id(state);
+    let mut hosts = BTreeSet::new();
+    let has_rows = |workspaces: &[Workspace], projects: &[ProjectInfo]| {
+        workspaces.iter().any(|workspace| !workspace.background) || !projects.is_empty()
+    };
+    if has_rows(&state.workspaces, &state.projects) {
+        hosts.insert(displayed.clone());
+    }
+    for (server_id, directory) in &state.host_directories {
+        if *server_id != displayed
+            && directory.loaded
+            && has_rows(&directory.workspaces, &directory.projects)
+        {
+            hosts.insert(server_id.clone());
+        }
+    }
+    hosts.len() >= 2
+}
+
+/// Switches the window to the session of a connected host; the manager id or an empty id
+/// returns to the manager session.
+pub(crate) fn select_host(state: &mut State, server_id: &str) {
+    let server_id = server_id.trim();
+    let manager_id = host_id(state).map(str::to_owned);
+    let target = if server_id.is_empty() || manager_id.as_deref() == Some(server_id) {
+        None
+    } else {
+        Some(server_id.to_owned())
+    };
+    if target == state.active_host {
+        return;
+    }
+    if state.files.values().any(file_tab::Model::dirty) {
+        let lang = state.settings.lang();
+        state.visible_error = Some(VisibleError {
+            title: tr(lang, "未保存の変更").to_owned(),
+            message: tr(lang, "未保存の変更があるためホストを切り替えできません").to_owned(),
+        });
+        return;
+    }
+    // `server_info` is about to describe another host's session: keep the manager's.
+    if state.active_host.is_none() && state.manager_server_info.is_none() {
+        state.manager_server_info = state.server_info.clone();
+    }
+    // Keep the host being left in the sidebar until its directory is fetched again.
+    if state.directory_loaded
+        && let Some(previous) = displayed_host(state).map(str::to_owned)
+    {
+        state.host_directories.insert(
+            previous,
+            HostWorkspaceDirectory {
+                workspaces: state.workspaces.clone(),
+                projects: state.projects.clone(),
+                loaded: true,
+            },
+        );
+    }
+    let requested = target.clone().unwrap_or_default();
+    state.active_host = target;
+    state.close_remote_agent();
+    reset_displayed_host(state);
+    if let Some(commands) = &state.bridge_commands {
+        let _ = commands.send(BridgeCommand::SelectHost {
+            server_id: requested,
+        });
+    }
+    state.fetch_host_workspace_directories();
+}
+
+/// Drops the displayed host's directory and selection; the next host's directory replaces them.
+fn reset_displayed_host(state: &mut State) {
+    state.fail_remote_agent_request();
+    state.pending_host_workspace = None;
+    state.replace_live_workspaces(Vec::new());
+    state.directory_loaded = false;
+    state.projects.clear();
+    state.projects_loaded = false;
+    state.workspace_tabs.clear();
+    state.initial_project = None;
+    state.selected_project = None;
+    state.open_created_workspace = None;
+    state.creating_workspace = None;
+    state.pending_archives.clear();
+    state.closed_child_tabs.clear();
+    state.expanded_groups.clear();
+    state.sidebar_archived.clear();
+    state.sidebar_archive_request = None;
+    state.history = HistoryState::NotLoaded;
+    state.timeline_pages.clear();
+    crate::sidebar_labels::host_changed(state);
 }
 
 pub(crate) fn rename_host(state: &mut State) {
@@ -6596,18 +6937,40 @@ pub(crate) fn rename_host(state: &mut State) {
     }
 }
 
-pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
-    let changed_host = host_id(state) != Some(info.server_id.as_str());
-    state.connected_hosts_loaded = false;
-    if changed_host {
-        state.fail_remote_agent_request();
+/// Whether a handshake still describes the session the window displays.
+pub(crate) fn server_info_applies(state: &State, role: &ServerInfoRole) -> bool {
+    match role {
+        ServerInfoRole::Manager => true,
+        ServerInfoRole::Routed(host) => state.active_host.as_deref() == Some(host.as_str()),
     }
+}
+
+pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: ServerInfoRole) {
+    let previous_displayed = displayed_host(state).map(str::to_owned);
+    let manager_before = host_id(state).map(str::to_owned);
+    // A handshake for a routed host that is no longer selected is stale.
+    if !server_info_applies(state, &role) {
+        return;
+    }
+    let routed = matches!(role, ServerInfoRole::Routed(_));
+    let changed_host = !routed && manager_before.as_deref() != Some(info.server_id.as_str());
     // Only a handshake from the direct target can complete a local lifecycle action.
-    if state.managed_host.is_none() {
+    if state.managed_host.is_none() && !routed {
         apply_daemon_handshake(state, &info, changed_host);
     }
-    state.server_info = Some(info);
-    if changed_host || !crate::sidebar_actions::archives_supported(state) {
+    state.connected_hosts_loaded = false;
+    if routed {
+        state.server_info = Some(info);
+    } else {
+        state.active_host = None;
+        state.manager_server_info = Some(info.clone());
+        state.server_info = Some(info);
+    }
+    let display_changed = previous_displayed.as_deref() != displayed_host(state);
+    if display_changed {
+        reset_displayed_host(state);
+    }
+    if display_changed || !crate::sidebar_actions::archives_supported(state) {
         state.sidebar_archived.clear();
         state.sidebar_archive_request = None;
     }
@@ -6615,7 +6978,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     if changed_host {
         state.remote_settings = RemoteSettings::default();
     }
-    if changed_host || !state.host_supports("connectedHosts") {
+    if changed_host || !state.manager_supports("connectedHosts") {
         state.connected_hosts.clear();
         state.host_management = HostManagement::default();
         state.select_settings_host(None);
@@ -6964,14 +7327,31 @@ impl State {
             self.open_menu = None;
             return;
         }
-        self.insert_browser_tab(self.selected_workspace.clone(), url);
+        let host = self.browser_tab_host();
+        let _ = self.ensure_browser_proxy_for_host(&host);
+        self.insert_browser_tab_on_host(self.selected_workspace.clone(), host, url);
     }
 
-    fn new_browser_tab(&mut self, workspace: &str, url: Option<String>) -> String {
+    /// Opens a tab attached to `server_id` in the selected workspace, as a link on that host did.
+    pub(crate) fn open_browser_tab_for_host(
+        &mut self,
+        server_id: &str,
+        url: Option<String>,
+    ) -> bool {
+        if self.selected_workspace().is_none() {
+            self.open_menu = None;
+            return false;
+        }
+        let host = self.resolve_browser_host(server_id);
+        self.insert_browser_tab_on_host(self.selected_workspace.clone(), host, url);
+        true
+    }
+
+    fn new_browser_tab(&mut self, workspace: &str, server_id: &str, url: Option<String>) -> String {
         let browser_id = paseo_client::new_request_id();
         self.browsers.insert(
             browser_id.clone(),
-            crate::browser::BrowserState::new(workspace, url),
+            crate::browser::BrowserState::new(workspace, server_id, url),
         );
         browser_id
     }
@@ -7284,10 +7664,10 @@ mod host_tests {
             server_id: "id".into(),
             ..Default::default()
         };
-        apply_server_info(&mut state, info.clone());
+        apply_server_info(&mut state, info.clone(), ServerInfoRole::Manager);
         assert_eq!(host_display_label(&state), "local mock endpoint");
         info.hostname = Some("machine".into());
-        apply_server_info(&mut state, info);
+        apply_server_info(&mut state, info, ServerInfoRole::Manager);
         assert_eq!(host_display_label(&state), "machine");
 
         state.host_name = TextEdit::new("  マイホスト  ");

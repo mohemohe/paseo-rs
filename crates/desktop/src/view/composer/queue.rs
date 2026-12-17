@@ -7,7 +7,7 @@ use rune::{El, Icon, ScrollSpec, col, icon, row, text};
 
 use crate::i18n::{tr, trf};
 use crate::icons;
-use crate::state::State;
+use crate::state::{ComposerDraftKey, State};
 use crate::theme::{Theme, type_scale};
 use crate::timeline::{TimelineEntry, TimelineKind};
 
@@ -17,29 +17,33 @@ static PAUSE: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5"><rect x="14" y="3" width="4" height="18" rx="1"/><rect x="6" y="3" width="4" height="18" rx="1"/></g>"#,
 };
 
-pub(super) fn track(state: &State, agent_id: &str, t: &Theme) -> Option<El> {
+pub(super) fn track(state: &State, key: &ComposerDraftKey, t: &Theme) -> Option<El> {
     let lang = state.settings.lang();
-    let items = state.queued_items(agent_id);
+    let items = state.queued_items_for(key);
+    let timeline = match &key.server_id {
+        Some(server_id) => state
+            .remote_agent
+            .as_ref()
+            .filter(|view| &view.server_id == server_id && view.agent_id == key.agent_id)
+            .map_or(&[][..], |view| view.session.timeline.as_slice()),
+        None => state
+            .selected_agent()
+            .map_or(&[][..], |agent| agent.timeline.as_slice()),
+    };
     // A timeline commit may beat the queue's removal delta. Only hide dispatching
     // items, since a rejected send can remain queued with the same id.
     let visible: Vec<_> = items
         .iter()
         .filter(|item| {
             item.state != QueuedMessageState::Dispatching
-                || !state.selected_agent().is_some_and(|agent| {
-                    agent
-                        .timeline
-                        .iter()
-                        .rev()
-                        .any(|row| delivered(row, &item.id))
-                })
+                || !timeline.iter().rev().any(|row| delivered(row, &item.id))
         })
         .collect();
     if visible.is_empty() {
         return None;
     }
     let mut track = col().w_full().min_h(0.0).shrink().gap(8.0);
-    if visible.len() == items.len() && state.queue_held(agent_id) {
+    if visible.len() == items.len() && state.queue_held_for(key) {
         track.push_child(
             meta(
                 &PAUSE,
@@ -51,7 +55,7 @@ pub(super) fn track(state: &State, agent_id: &str, t: &Theme) -> Option<El> {
     }
     let rows = visible
         .into_iter()
-        .map(|item| queue_row(state, agent_id, item, t));
+        .map(|item| queue_row(state, key, item, t));
     Some(
         track.child(
             col()
@@ -94,7 +98,7 @@ fn meta(glyph: &'static Icon, label: impl Into<String>, t: &Theme) -> El {
         )
 }
 
-fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El {
+fn queue_row(state: &State, key: &ComposerDraftKey, item: &QueuedItem, t: &Theme) -> El {
     use QueuedMessageSender as Sender;
     use QueuedNotificationEvent as Event;
 
@@ -166,19 +170,20 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
         ));
     }
 
-    let busy = state.queue_item_busy(agent_id, &item.id);
-    let button = |action: &str, glyph, label: &str, invoke: fn(&mut State, &str, &str)| {
-        let key = format!("queue-{action}-{}", item.id);
-        let button = super::toolbar_icon(&key, glyph, label, t.foreground_muted, t);
-        if busy {
-            return button.disabled(true).focusable(false).opacity(0.45);
-        }
-        let owner = agent_id.to_owned();
-        let id = item.id.clone();
-        button
-            .preserve_focus_on_press(true)
-            .on_press(move |state: &mut State| invoke(state, &owner, &id))
-    };
+    let busy = state.queue_item_busy(&key.queue_key(), &item.id);
+    let button =
+        |action: &str, glyph, label: &str, invoke: fn(&mut State, &ComposerDraftKey, &str)| {
+            let button_key = format!("queue-{action}-{}", item.id);
+            let button = super::toolbar_icon(&button_key, glyph, label, t.foreground_muted, t);
+            if busy {
+                return button.disabled(true).focusable(false).opacity(0.45);
+            }
+            let owner = key.clone();
+            let id = item.id.clone();
+            button
+                .preserve_focus_on_press(true)
+                .on_press(move |state: &mut State| invoke(state, &owner, &id))
+        };
     let mut actions = row().center_y().gap(4.0);
     // A restored draft cannot switch an existing agent's provider.
     if matches!(item.sender, Sender::User) && item.provider_switch.is_none() {
@@ -187,7 +192,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
             &icons::PENCIL,
             tr(lang, "キュー内のメッセージを編集"),
             |s, a, id| {
-                s.withdraw_queued(a, id, true);
+                s.withdraw_queued_key(a, id, true);
             },
         ));
     }
@@ -196,7 +201,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
         &icons::ARROW_UP,
         tr(lang, "キュー内のメッセージを今すぐ送信"),
         |s, a, id| {
-            s.promote_queued(a, id);
+            s.promote_queued_key(a, id);
         },
     ));
     actions.push_child(button(
@@ -204,7 +209,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
         &icons::X,
         tr(lang, "キュー内のメッセージを取り消す"),
         |s, a, id| {
-            s.withdraw_queued(a, id, false);
+            s.withdraw_queued_key(a, id, false);
         },
     ));
 

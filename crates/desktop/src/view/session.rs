@@ -719,7 +719,8 @@ fn push_pending_rows(
     };
     for row in pending {
         let (body, media) = composer::prompt_display(row.text, row.attachments);
-        let server_id = crate::state::host_id(state);
+        let displayed = crate::state::displayed_host(state).map(str::to_owned);
+        let server_id = displayed.as_deref();
         let attachments: Vec<El> = media
             .iter()
             .map(|attachment| super::composer::sent_attachment(state, attachment, server_id, t))
@@ -793,7 +794,8 @@ fn user_bubble(
 /// bubble, with the attachments it was sent with, the created agent's timeline then replaces.
 pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> El {
     let (body, media) = composer::prompt_display(&creation.prompt, &creation.attachments);
-    let server_id = crate::state::host_id(state);
+    let displayed = crate::state::displayed_host(state).map(str::to_owned);
+    let server_id = displayed.as_deref();
     let attachments: Vec<El> = media
         .iter()
         .map(|attachment| super::composer::sent_attachment(state, attachment, server_id, t))
@@ -980,10 +982,7 @@ fn peer_sender(
 ) -> Option<PeerSender> {
     let sender = entry.sender.as_ref()?;
     let id = sender.id.as_str();
-    let local = state
-        .server_info
-        .as_ref()
-        .map(|info| info.server_id.as_str());
+    let local = crate::state::displayed_host(state);
     let host = sender.server_id.as_deref().or(displayed_server).or(local);
     let fetched;
     let mut name = None;
@@ -1292,7 +1291,8 @@ fn user_message(
 ) -> El {
     let lang = state.settings.lang();
     let live_mode = state.live_mode;
-    let server_id = session.server_id.or_else(|| crate::state::host_id(state));
+    let displayed = crate::state::displayed_host(state).map(str::to_owned);
+    let server_id = session.server_id.or(displayed.as_deref());
     let mut trailing = row()
         .key(format!("timeline-entry-{}-trailing", entry.id))
         .w_full()
@@ -1457,7 +1457,8 @@ fn assistant_message(
     } else {
         cwd
     };
-    let server = server_id.or_else(|| crate::state::host_id(state));
+    let displayed = crate::state::displayed_host(state).map(str::to_owned);
+    let server = server_id.or(displayed.as_deref());
     let images = &state.compose.markdown_images;
     let (query, active) = state.find_marks(entry);
     let version = (
@@ -1493,6 +1494,7 @@ fn assistant_message(
                 })
                 .collect();
             let workspace = workspace.map(str::to_owned);
+            let link_host = server.map(str::to_owned);
             let resolve = images.resolver(reply_id, server, cwd, state);
             let markdown = Markdown::new(entry.body.clone())
                 .images(resolve)
@@ -1501,8 +1503,8 @@ fn assistant_message(
                 .hard_breaks(true)
                 .selectable(true)
                 .copy_source(true)
-                .on_link_tx(|state: &mut State, url: &str, _: &mut Tx| {
-                    open_timeline_link(state, url);
+                .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
+                    open_timeline_link(state, link_host.as_deref(), url);
                 })
                 .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
                 .code_link(t.accent_bright, file_links::inline_code_target)
@@ -2330,7 +2332,11 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
             t,
         );
     }
-    let Some((item, server)) = entry.plugin.as_ref().zip(crate::state::host_id(state)) else {
+    let Some((item, server)) = entry
+        .plugin
+        .as_ref()
+        .zip(crate::state::displayed_host(state))
+    else {
         return unavailable_plugin_row(state.settings.lang(), entry, t);
     };
     let Some(plugin) = state
@@ -2355,7 +2361,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
             .and_then(crate::sidebar_model::iso_millis)
             .unwrap_or_default(),
         theme: state.plugin_theme.get(),
-        host_label: crate::state::host_display_label(state),
+        host_label: crate::state::displayed_host_label(state),
     };
     if input.version().is_none() {
         return unavailable_plugin_row(state.settings.lang(), entry, t);

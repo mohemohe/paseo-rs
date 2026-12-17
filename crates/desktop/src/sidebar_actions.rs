@@ -61,6 +61,20 @@ pub(crate) fn open_workspace(state: &mut State, workspace_id: &str) {
     select_workspace(state, workspace_id);
 }
 
+/// Selects a sidebar row from another host: switches to that host and selects the workspace once
+/// its directory arrives.
+pub(crate) fn open_host_workspace(state: &mut State, server_id: &str, workspace_id: &str) {
+    if server_id.is_empty() || server_id == crate::state::displayed_host_id(state) {
+        return open_workspace(state, workspace_id);
+    }
+    crate::state::close_settings(state);
+    state.row_menu = None;
+    crate::state::select_host(state, server_id);
+    if crate::state::displayed_host_id(state) == server_id {
+        state.pending_host_workspace = Some((server_id.to_owned(), workspace_id.to_owned()));
+    }
+}
+
 pub(crate) fn open_project_window(state: &mut State, project_id: String) {
     let workspace_id = crate::sidebar_layout::first_project_workspace(state, &project_id);
     if state.live_mode {
@@ -1693,7 +1707,7 @@ fn editor_scope(state: &State) -> Option<String> {
     if !state.live_mode {
         return None;
     }
-    let server = state.server_info.as_ref()?.server_id.trim();
+    let server = crate::state::displayed_host(state)?.trim();
     let project = state.selected_workspace()?.project_id.trim();
     (!server.is_empty() && !project.is_empty())
         .then(|| crate::preferences::preferred_editor_key(server, project))
@@ -1830,7 +1844,17 @@ pub(crate) struct ServiceUrlPrompt {
 }
 
 pub(crate) fn open_service_url(state: &mut State, tx: &mut Tx, url: &str) {
-    route_service_url(state, tx, url, state.settings.service_url_behavior);
+    let host = state.workspace_host(&state.selected_workspace.clone());
+    if crate::browser_proxy::classify::should_open_url_in_proxied_workspace_browser(
+        url,
+        state.host_browser_routing(&host),
+    ) && state.ensure_browser_proxy_for_host(&host)
+        && state.open_browser_tab_for_host(&host, Some(url.to_owned()))
+    {
+        return;
+    }
+    let behavior = state.settings.service_url_behavior;
+    route_service_url(state, tx, url, behavior);
 }
 
 fn route_service_url(state: &mut State, tx: &mut Tx, url: &str, behavior: ServiceUrlBehavior) {
@@ -1897,9 +1921,20 @@ pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
     }
 }
 
-/// Open web links in the browser and local paths in the preferred editor.
-pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
+/// Open web links in the browser and local paths in the preferred editor. A loopback URL on a
+/// remote host opens in that host's proxied workspace browser tab (upstream
+/// `shouldOpenUrlInProxiedWorkspaceBrowser`).
+pub(crate) fn open_timeline_link(state: &mut State, server_id: Option<&str>, target: &str) {
     if file_links::is_web_link(target) {
+        let host = state.resolve_browser_host(server_id.unwrap_or(""));
+        if crate::browser_proxy::classify::should_open_url_in_proxied_workspace_browser(
+            target,
+            state.host_browser_routing(&host),
+        ) && state.ensure_browser_proxy_for_host(&host)
+            && state.open_browser_tab_for_host(&host, Some(target.to_owned()))
+        {
+            return;
+        }
         if state.live_mode {
             if let Err(message) = editors::open_browser_url(state.settings.lang(), target) {
                 state.visible_error = Some(VisibleError {

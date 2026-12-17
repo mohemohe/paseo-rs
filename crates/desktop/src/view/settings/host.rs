@@ -170,7 +170,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
                 .shrink()
                 .truncate()
         }));
-    if !state.host_supports("connectedHosts") {
+    if !state.manager_supports("connectedHosts") {
         return trigger;
     }
     let open = state.host_management.picker_open;
@@ -262,11 +262,14 @@ mod tests {
             rt.frame(0.);
         };
         let info = |id: &str| {
-            BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: id.into(),
-                features: ["connectedHosts".into()].into(),
-                ..Default::default()
-            })
+            BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: id.into(),
+                    features: ["connectedHosts".into()].into(),
+                    ..Default::default()
+                },
+                crate::state::ServerInfoRole::Manager,
+            )
         };
         let directory = |id: &str, hosts| BridgeEvent::ConnectedHosts {
             server_id: id.into(),

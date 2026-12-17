@@ -132,8 +132,7 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
         column.push_child(pills);
     }
     if !key.is_draft()
-        && !key.is_remote()
-        && let Some(track) = queue::track(state, &key.agent_id, t)
+        && let Some(track) = queue::track(state, &key, t)
     {
         column.push_child(track);
     }
@@ -737,10 +736,10 @@ fn attachment_pill(
     };
     let body = match &attachment.kind {
         AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => {
-            sent_attachment(state, attachment, crate::state::host_id(state), t)
+            sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
         AttachmentKind::Restored { .. } => {
-            sent_attachment(state, attachment, crate::state::host_id(state), t)
+            sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
@@ -1775,6 +1774,7 @@ fn attach_menu(
                 .on_select(|state: &mut State| composer::open_file_picker(state, false)),
         );
     if state.forge_search
+        && !owner.is_remote()
         && let Some(cwd) = composer::forge_cwd(state)
     {
         let cwd = cwd.to_owned();

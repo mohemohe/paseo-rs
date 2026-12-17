@@ -983,6 +983,100 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_page_keeps_live_permission_card_and_draft() {
+        use crate::bridge::{RemoteAgentLiveEvent, RemoteAgentPage};
+        use crate::state::{PendingPermission, PermissionTarget};
+        let permission = |id: &str| PendingPermission {
+            kind: paseo_protocol::PermissionRequestKind::Tool,
+            actions: Vec::new(),
+            input: Default::default(),
+            plan: None,
+            preview: None,
+            id: id.into(),
+            workspace_id: "remote-workspace".into(),
+            agent_id: "agent-review".into(),
+            tool_name: "Bash".into(),
+            summary: "Run a command".into(),
+            detail: "ls".into(),
+        };
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::PermissionRequested(permission("perm-1")),
+        );
+        let target = PermissionTarget::Remote {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            permission_id: "perm-1".into(),
+        };
+        {
+            let draft = state.permission_draft_mut(&target);
+            draft.answers.insert(
+                0,
+                crate::state::QuestionAnswer {
+                    selected: vec![1],
+                    other: rune::TextEdit::new("keep this draft"),
+                },
+            );
+        }
+        // A page read started before the request arrived carries an empty snapshot.
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                pending_permissions: Some(Vec::new()),
+                ..Default::default()
+            }),
+        );
+        let view = state.remote_agent.as_ref().unwrap();
+        assert_eq!(view.pending_permissions.len(), 1);
+        assert_eq!(view.pending_permissions[0].id, "perm-1");
+        let draft = state.permission_draft(&target).expect("answer draft kept");
+        assert_eq!(draft.answers[&0].other.text, "keep this draft");
+        assert_eq!(draft.answers[&0].selected, vec![1]);
+
+        // Without a live subscription, a page snapshot still replaces the pending list.
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                pending_permissions: Some(vec![permission("perm-2")]),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_permissions
+                .len(),
+            1
+        );
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                pending_permissions: Some(Vec::new()),
+                ..Default::default()
+            }),
+        );
+        assert!(
+            state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_permissions
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn remote_agent_live_permissions_are_stored_and_resolved() {
         use crate::bridge::RemoteAgentLiveEvent;
         let (mut state, _received, _events) = remote_state(false);

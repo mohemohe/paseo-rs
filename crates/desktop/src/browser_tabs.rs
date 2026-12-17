@@ -25,6 +25,7 @@ use crate::browser_automation::init_script;
 
 pub(crate) struct TabView {
     pub browser_id: String,
+    pub server_id: String,
     pub url: Option<String>,
     pub rect: Option<[f32; 4]>,
 }
@@ -119,7 +120,10 @@ pub(crate) struct BrowserTabs {
     factory: Option<Box<dyn BrowserWebviewFactory>>,
     handle: Option<AppHandle<State>>,
     pending_ipc: Arc<AtomicUsize>,
-    proxy: Option<BrowserProxyRoute>,
+    /// Proxy routes by host server id. Each host keeps its own route and live views.
+    proxies: BTreeMap<String, BrowserProxyRoute>,
+    /// The host each live or failed webview was created for.
+    hosts: BTreeMap<String, String>,
 }
 
 impl BrowserTabs {
@@ -129,13 +133,29 @@ impl BrowserTabs {
         self.factory = factory;
     }
 
-    pub fn set_proxy(&mut self, route: Option<BrowserProxyRoute>) {
-        if self.proxy == route {
+    /// Replaces one host's proxy route; only that host's webviews are recreated.
+    pub fn set_proxy(&mut self, server_id: &str, route: Option<BrowserProxyRoute>) {
+        if self.proxies.get(server_id) == route.as_ref() {
             return;
         }
-        self.live.clear();
-        self.failed.clear();
-        self.proxy = route;
+        match route {
+            Some(route) => {
+                self.proxies.insert(server_id.to_owned(), route);
+            }
+            None => {
+                self.proxies.remove(server_id);
+            }
+        }
+        let affected: Vec<String> = self
+            .hosts
+            .iter()
+            .filter(|(_, host)| host.as_str() == server_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in affected {
+            self.live.remove(&id);
+            self.failed.remove(&id);
+        }
     }
 
     pub fn has_backend(&self) -> bool {
@@ -183,6 +203,7 @@ impl BrowserTabs {
         self.stores.remove(id);
         self.fixed_sizes.remove(id);
         self.failed.remove(id);
+        self.hosts.remove(id);
     }
 
     pub fn clear(&mut self) {
@@ -190,6 +211,7 @@ impl BrowserTabs {
         self.stores.clear();
         self.fixed_sizes.clear();
         self.failed.clear();
+        self.hosts.clear();
     }
 
     pub fn hide_all(&mut self) {
@@ -201,9 +223,11 @@ impl BrowserTabs {
     pub fn ensure(
         &mut self,
         id: &str,
+        server_id: &str,
         url: Option<String>,
         sink: WebviewEventSink,
     ) -> Result<(), String> {
+        self.hosts.insert(id.into(), server_id.into());
         if self.live.contains_key(id) {
             return Ok(());
         }
@@ -212,7 +236,8 @@ impl BrowserTabs {
             .fixed_sizes
             .get(id)
             .map_or(HIDDEN_BOUNDS, |&size| fixed_bounds(None, size));
-        let data_store_identifier = match &self.proxy {
+        let route = self.proxies.get(server_id);
+        let data_store_identifier = match route {
             Some(route) => Some(proxy_data_store_identifier(
                 self.stores.get(id).copied(),
                 &route.server_id,
@@ -225,7 +250,7 @@ impl BrowserTabs {
             url: url.clone(),
             data_store_identifier,
             init_script: init_script(),
-            proxy_port: self.proxy.as_ref().map(|route| route.port),
+            proxy_port: route.map(|route| route.port),
         };
         let view = factory.create(spec, sink).inspect_err(|_| {
             self.failed.insert(id.into());
@@ -262,7 +287,7 @@ impl BrowserTabs {
             if tab.rect.is_some()
                 && !self.live.contains_key(id)
                 && !self.failed.contains(id)
-                && let Err(error) = self.ensure(id, tab.url.clone(), sink_for(id))
+                && let Err(error) = self.ensure(id, &tab.server_id, tab.url.clone(), sink_for(id))
             {
                 errors.push((id.clone(), error));
             }
@@ -417,6 +442,7 @@ pub(crate) fn tab_views(rt: &Runtime<State>) -> Vec<TabView> {
                 .copied();
             TabView {
                 browser_id: id.clone(),
+                server_id: b.server_id.clone(),
                 url: (!b.url.is_empty()).then(|| b.url.clone()),
                 rect,
             }
@@ -495,6 +521,7 @@ mod tests {
     fn tab(rect: Option<[f32; 4]>) -> TabView {
         TabView {
             browser_id: "a".into(),
+            server_id: "server-1".into(),
             url: Some(URL.into()),
             rect,
         }
@@ -560,6 +587,7 @@ mod tests {
         state.set_browser_profile(&id, "work");
         let frame = TabView {
             browser_id: id.clone(),
+            server_id: state.browsers[&id].server_id.clone(),
             url: Some(state.browsers[&id].url.clone()),
             rect: Some(RECT),
         };
@@ -597,7 +625,7 @@ mod tests {
         let mut tabs = BrowserTabs::default();
         tabs.set_factory(Some(fake.factory()));
         let sinks = tabs.sinks();
-        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        tabs.ensure("a", "server-1", Some(URL.into()), sinks("a"))?;
         tabs.reconcile(&[tab(None)], &sinks);
         assert!(
             matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 1280., 800.])
@@ -623,7 +651,7 @@ mod tests {
         let sinks = tabs.sinks();
         tabs.reconcile(&[tab(None)], &sinks);
         assert!(fake.calls().is_empty());
-        tabs.ensure("a", None, sinks("a"))?;
+        tabs.ensure("a", "server-1", None, sinks("a"))?;
         assert!(
             matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 640., 480.])
         );
@@ -644,7 +672,7 @@ mod tests {
             ]
         );
         tabs.remove("a");
-        tabs.ensure("a", None, sinks("a"))?;
+        tabs.ensure("a", "server-1", None, sinks("a"))?;
         assert!(
             matches!(fake.take_calls().as_slice(), [(_, Drop), (_, Create(spec))] if spec.initial_bounds == HIDDEN_BOUNDS)
         );
@@ -703,8 +731,8 @@ mod tests {
             calls(),
             [Evaluate("1+1".into()), Focus, SetVisible(false), Drop]
         );
-        tabs.ensure("a", None, sinks("a"))?;
-        tabs.ensure("b", None, sinks("b"))?;
+        tabs.ensure("a", "server-1", None, sinks("a"))?;
+        tabs.ensure("b", "server-1", None, sinks("b"))?;
         assert_eq!(fake.live_ids(), ["a", "b"]);
         tabs.set_factory(None);
         assert!(!tabs.has_backend());
@@ -744,8 +772,8 @@ mod tests {
             port: 4311,
             server_id: server_id.into(),
         };
-        tabs.set_proxy(Some(route("server-1")));
-        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        tabs.set_proxy("server-1", Some(route("server-1")));
+        tabs.ensure("a", "server-1", Some(URL.into()), sinks("a"))?;
         let calls = fake.take_calls();
         let [(_, Create(spec))] = calls.as_slice() else {
             panic!("unexpected calls: {calls:?}");
@@ -755,13 +783,13 @@ mod tests {
         assert_ne!(derived, original);
         assert_eq!(spec.data_store_identifier, Some(derived));
 
-        tabs.set_proxy(Some(route("server-1")));
+        tabs.set_proxy("server-1", Some(route("server-1")));
         assert_eq!(fake.live_ids(), ["a"]);
 
-        tabs.set_proxy(None);
+        tabs.set_proxy("server-1", None);
         assert!(fake.live_ids().is_empty());
         assert!(matches!(fake.take_calls().as_slice(), [(_, Drop)]));
-        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        tabs.ensure("a", "server-1", Some(URL.into()), sinks("a"))?;
         let calls = fake.take_calls();
         let [(_, Create(spec))] = calls.as_slice() else {
             panic!("unexpected calls: {calls:?}");
@@ -771,8 +799,8 @@ mod tests {
 
         tabs.remove("a");
         fake.take_calls();
-        tabs.set_proxy(Some(route("server-2")));
-        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        tabs.set_proxy("server-2", Some(route("server-2")));
+        tabs.ensure("a", "server-2", Some(URL.into()), sinks("a"))?;
         let calls = fake.take_calls();
         let [(_, Create(spec))] = calls.as_slice() else {
             panic!("unexpected calls: {calls:?}");
@@ -787,15 +815,70 @@ mod tests {
             Some(proxy_data_store_identifier(None, "server-1"))
         );
 
-        tabs.set_proxy(None);
+        tabs.set_proxy("server-2", None);
         assert!(matches!(fake.take_calls().as_slice(), [(_, Drop)]));
-        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        tabs.ensure("a", "server-2", Some(URL.into()), sinks("a"))?;
         let calls = fake.take_calls();
         let [(_, Create(spec))] = calls.as_slice() else {
             panic!("unexpected calls: {calls:?}");
         };
         assert_eq!(spec.proxy_port, None);
         assert_eq!(spec.data_store_identifier, None);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_proxy_route_changes_leave_other_hosts_tabs_live() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.set_factory(Some(fake.factory()));
+        let sinks = tabs.sinks();
+        let route = |server_id: &str, port: u16| BrowserProxyRoute {
+            port,
+            server_id: server_id.into(),
+        };
+        tabs.set_proxy("server-1", Some(route("server-1", 4311)));
+        tabs.set_proxy("server-2", Some(route("server-2", 4312)));
+        tabs.ensure("a", "server-1", Some(URL.into()), sinks("a"))?;
+        tabs.ensure("b", "server-2", Some(URL.into()), sinks("b"))?;
+        fake.take_calls();
+
+        // Changing one host's route recreates only that host's webview.
+        tabs.set_proxy("server-2", Some(route("server-2", 9999)));
+        assert_eq!(fake.live_ids(), ["a"]);
+        tabs.reconcile(
+            &[
+                TabView {
+                    browser_id: "a".into(),
+                    server_id: "server-1".into(),
+                    url: Some(URL.into()),
+                    rect: None,
+                },
+                TabView {
+                    browser_id: "b".into(),
+                    server_id: "server-2".into(),
+                    url: Some(URL.into()),
+                    rect: Some(RECT),
+                },
+            ],
+            &sinks,
+        );
+        assert_eq!(fake.live_ids(), ["a", "b"]);
+        let calls = fake.take_calls();
+        let created = calls
+            .iter()
+            .find_map(|(id, call)| match call {
+                Create(spec) if id == "b" => Some(spec.proxy_port),
+                _ => None,
+            })
+            .expect("b recreated");
+        assert_eq!(created, Some(9999));
+
+        // Clearing one host's route drops only its webview.
+        tabs.set_proxy("server-1", None);
+        assert_eq!(fake.live_ids(), ["b"]);
+        tabs.set_proxy("server-2", None);
+        assert!(fake.live_ids().is_empty());
         Ok(())
     }
 }

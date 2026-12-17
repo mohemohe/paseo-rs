@@ -15,8 +15,8 @@ use crate::preferences::{
     WorkspaceTitleSource,
 };
 use crate::sidebar_actions::{
-    self, PINNED_GROUP, create_workspace_in_project, open_history, open_hosts, open_row_menu,
-    open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
+    self, PINNED_GROUP, create_workspace_in_project, open_history, open_host_workspace, open_hosts,
+    open_row_menu, open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
     toggle_usage_popover,
 };
 use crate::sidebar_layout::{Header, Section, SidebarDrag, display_blocks, reorder};
@@ -438,7 +438,9 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         t,
         kit,
         shortcuts,
+        show_hosts: crate::state::multiple_hosts_visible(state),
     };
+    let displayed_host = crate::state::displayed_host(state).unwrap_or("");
     for block in display_blocks(state) {
         match block.header {
             Header::Pinned => {
@@ -452,7 +454,13 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
                     )
                     .mb(4.),
                 );
-                push_group_rows(&mut list, &cx, &block.rows, RowGroup::Pins, layer);
+                push_group_rows(
+                    &mut list,
+                    &cx,
+                    &block.rows,
+                    RowGroup::Pins(displayed_host),
+                    layer,
+                );
             }
             Header::Workspaces => {
                 list.push_child(
@@ -487,11 +495,27 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
                     Section::Status(key),
                     t,
                 ));
-                push_group_rows(&mut list, &cx, &block.rows, RowGroup::Other(key), layer);
+                push_group_rows(
+                    &mut list,
+                    &cx,
+                    &block.rows,
+                    RowGroup::Other {
+                        key,
+                        server_id: displayed_host,
+                    },
+                    layer,
+                );
             }
-            Header::Flat => {
-                push_group_rows(&mut list, &cx, &block.rows, RowGroup::Other("flat"), layer)
-            }
+            Header::Flat => push_group_rows(
+                &mut list,
+                &cx,
+                &block.rows,
+                RowGroup::Other {
+                    key: "flat",
+                    server_id: displayed_host,
+                },
+                layer,
+            ),
         }
     }
 
@@ -617,13 +641,14 @@ struct ListCx<'a> {
     t: &'a Theme,
     kit: &'a Kit,
     shortcuts: Vec<String>,
+    show_hosts: bool,
 }
 
 #[derive(Clone, Copy)]
 enum RowGroup<'a> {
-    Pins,
+    Pins(&'a str),
     Project(&'a ProjectGroup<'a>),
-    Other(&'a str),
+    Other { key: &'a str, server_id: &'a str },
 }
 
 /// Project drags start on the header but target the whole section. Rune falls
@@ -675,9 +700,9 @@ fn push_group_rows(
     }
     if visibility.can_toggle {
         let group_key = match group {
-            RowGroup::Pins => PINNED_GROUP,
+            RowGroup::Pins(_) => PINNED_GROUP,
             RowGroup::Project(project) => &project.key,
-            RowGroup::Other(key) => key,
+            RowGroup::Other { key, .. } => key,
         };
         let expanded = state.expanded_groups.contains(group_key);
         let key = group_key.to_owned();
@@ -784,28 +809,14 @@ fn project_block(
     let lang = state.settings.lang();
     let section = Section::Project(group.avatar_key.clone());
     let collapsed = state.sidebar_layout.collapsed.contains(&section);
-    let project_id = group.key.clone();
-    let root_path = group.root_path.clone();
-    let add = el()
-        .key(format!("project-{}-new-workspace", group.key))
-        .role("button")
-        .label(trf(lang, "{0}の新しいワークスペースを作成", &[&group.name]))
-        .help(tr(lang, "新しいワークスペース"))
-        .focusable(true)
-        .size(24.0, 24.0)
-        .center()
-        .radius(6.0)
-        .hover_fill(t.interaction_highlight)
-        .group_opacity(0.0, 1.0)
-        .child(icon(&icons::PLUS, 15.0).color(t.foreground_muted))
-        .on_press(move |state: &mut State| {
-            create_workspace_in_project(state, &project_id, &root_path)
-        });
-    let secondary_id = group.key.clone();
-    let editor = project_menu::editor(state, &group.key, kit);
-    let drag = (editor.is_none() && !archive::selecting(state))
+    let current_group =
+        group.server_id.is_empty() || group.server_id == crate::state::displayed_host_id(state);
+    let editor = current_group
+        .then(|| project_menu::editor(state, &group.key, kit))
+        .flatten();
+    let drag = (current_group && editor.is_none() && !archive::selecting(state))
         .then(|| SidebarDrag::Project(group.avatar_key.clone()));
-    let header = row()
+    let mut header = row()
         .key(format!("project-{}", group.key))
         .role("group")
         .label(group.name.clone())
@@ -832,12 +843,16 @@ fn project_block(
         )
         .child(
             el().size(16.0, 20.0).center().child(
-                state
-                    .row_actions
-                    .project
-                    .icons
-                    .image(&group.key)
-                    .map(|image| el().size(16., 16.).radius(4.).pixels(image.pixels()))
+                current_group
+                    .then(|| {
+                        state
+                            .row_actions
+                            .project
+                            .icons
+                            .image(&group.key)
+                            .map(|image| el().size(16., 16.).radius(4.).pixels(image.pixels()))
+                    })
+                    .flatten()
                     .unwrap_or_else(|| project_avatar(&group.avatar_key, &group.name)),
             ),
         )
@@ -849,16 +864,37 @@ fn project_block(
                 .shrink()
                 .min_w(0.0)
                 .truncate()
-        }))
-        .child(
-            row()
-                .mr(-6.0)
-                .child(project_menu::button(state, group, t, kit, layer))
-                .child(add),
-        )
-        .on_secondary_press(move |s: &mut State, point: PointerPress, _: &mut Tx| {
-            project_menu::open(s, &secondary_id, Some(point))
-        });
+        }));
+    if current_group {
+        let project_id = group.key.clone();
+        let root_path = group.root_path.clone();
+        let add = el()
+            .key(format!("project-{}-new-workspace", group.key))
+            .role("button")
+            .label(trf(lang, "{0}の新しいワークスペースを作成", &[&group.name]))
+            .help(tr(lang, "新しいワークスペース"))
+            .focusable(true)
+            .size(24.0, 24.0)
+            .center()
+            .radius(6.0)
+            .hover_fill(t.interaction_highlight)
+            .group_opacity(0.0, 1.0)
+            .child(icon(&icons::PLUS, 15.0).color(t.foreground_muted))
+            .on_press(move |state: &mut State| {
+                create_workspace_in_project(state, &project_id, &root_path)
+            });
+        let secondary_id = group.key.clone();
+        header = header
+            .child(
+                row()
+                    .mr(-6.0)
+                    .child(project_menu::button(state, group, t, kit, layer))
+                    .child(add),
+            )
+            .on_secondary_press(move |s: &mut State, point: PointerPress, _: &mut Tx| {
+                project_menu::open(s, &secondary_id, Some(point))
+            });
+    }
     let mut block = col()
         .key(format!("project-block-{}", group.key))
         .w_full()
@@ -871,7 +907,9 @@ fn project_block(
     }
     if !collapsed {
         if group.workspaces.is_empty() {
-            block.push_child(ghost_row(group, t, lang));
+            if current_group {
+                block.push_child(ghost_row(group, t, lang));
+            }
         } else {
             push_group_rows(&mut block, cx, visibility, RowGroup::Project(group), layer);
         }
@@ -984,7 +1022,12 @@ fn meta_separator(t: &Theme) -> El {
 
 /// The meta line: branch, pull request and checks, separated by dots (upstream
 /// `WorkspaceMetaRow`). `None` when it has nothing to show.
-fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
+fn meta_row(
+    state: &State,
+    workspace: &Workspace,
+    host_label: Option<&str>,
+    t: &Theme,
+) -> Option<El> {
     let lang = state.settings.lang();
     let mut items: Vec<El> = Vec::new();
     let prefs = state.settings.sidebar_row_items;
@@ -1009,6 +1052,15 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
         items.push(
             meta_text(workspace.project_name.clone(), t.foreground_muted)
                 .key(format!("workspace-{}-project", workspace.id))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    if let Some(host_label) = host_label.filter(|label| !label.is_empty()) {
+        items.push(
+            meta_text(host_label.to_owned(), t.foreground_muted)
+                .key(format!("workspace-{}-host", workspace.id))
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
@@ -1158,14 +1210,22 @@ fn workspace_row(
 ) -> El {
     let (state, t, kit) = (cx.state, cx.t, cx.kit);
     let lang = state.settings.lang();
-    let pinned = matches!(group, RowGroup::Pins);
-    let selecting = archive::selecting(state);
-    let selected = if selecting {
-        archive::selected(state, &workspace.id)
-    } else {
-        workspace.id == state.selected_workspace
+    let pinned = matches!(group, RowGroup::Pins(_));
+    let fallback_host = match group {
+        RowGroup::Pins(host) => host,
+        RowGroup::Project(project) => project.server_id.as_str(),
+        RowGroup::Other { server_id, .. } => server_id,
     };
-    let busy = archive::row_busy(state, workspace);
+    let host = crate::sidebar_model::workspace_host(workspace, fallback_host);
+    let current = host.is_empty() || host == crate::state::displayed_host_id(state);
+    let selecting = current && archive::selecting(state);
+    let selected = current
+        && if selecting {
+            archive::selected(state, &workspace.id)
+        } else {
+            workspace.id == state.selected_workspace
+        };
+    let busy = current && archive::row_busy(state, workspace);
     let bucket = effective_status(workspace);
     let backdrop = if selected {
         t.surface_sidebar_selected
@@ -1236,12 +1296,15 @@ fn workspace_row(
     } else {
         t.foreground.alpha(0.76)
     };
-    let rename = sidebar_rows::rename_field(state, workspace, t, kit);
-    let actions = !selecting && !busy && rename.is_none();
-    let menu_open = state
-        .row_menu
-        .as_ref()
-        .is_some_and(|m| m.workspace_id == workspace.id);
+    let rename = current
+        .then(|| sidebar_rows::rename_field(state, workspace, t, kit))
+        .flatten();
+    let actions = current && !selecting && !busy && rename.is_none();
+    let menu_open = current
+        && state
+            .row_menu
+            .as_ref()
+            .is_some_and(|m| m.workspace_id == workspace.id);
     let mut title_row = row().w_full().gap(8.0).child(rename.unwrap_or_else(|| {
         text(title)
             .key(format!("workspace-{}-title", workspace.id))
@@ -1253,11 +1316,14 @@ fn workspace_row(
             .min_w(0.0)
             .truncate()
     }));
-    let shortcut = cx
-        .shortcuts
-        .iter()
-        .take(9)
-        .position(|id| id == &workspace.id);
+    let shortcut = current
+        .then(|| {
+            cx.shortcuts
+                .iter()
+                .take(9)
+                .position(|id| id == &workspace.id)
+        })
+        .flatten();
     if let Some(index) = shortcut {
         title_row.push_child(
             el().key(format!("workspace-{}-shortcut", workspace.id))
@@ -1323,7 +1389,7 @@ fn workspace_row(
     }
     // Upstream's content column: the title row with the meta line directly under it.
     let mut content = col().grow(1.0).shrink().min_w(0.0).child(title_row);
-    if let Some(error) = sidebar_rows::rename_error(state, &workspace.id) {
+    if current && let Some(error) = sidebar_rows::rename_error(state, &workspace.id) {
         content.push_child(
             text(error.to_owned())
                 .key(format!("workspace-{}-rename-error", workspace.id))
@@ -1334,12 +1400,16 @@ fn workspace_row(
                 .wrap(),
         );
     }
-    if let Some(meta) = meta_row(state, workspace, t) {
+    let host_label = cx
+        .show_hosts
+        .then(|| crate::state::host_label_for(state, host));
+    if let Some(meta) = meta_row(state, workspace, host_label.as_deref(), t) {
         content.push_child(meta);
     }
 
     let workspace_id = workspace.id.clone();
     let secondary_id = workspace.id.clone();
+    let host_id = host.to_owned();
     let mut entry = row()
         .key(format!("workspace-{}", workspace.id))
         .role("option")
@@ -1379,7 +1449,7 @@ fn workspace_row(
             entry.push_child(row_menu_button(state, workspace, hovered, t, kit, layer));
         }
         let drag = match group {
-            RowGroup::Pins => Some(SidebarDrag::Pin(workspace.id.clone())),
+            RowGroup::Pins(_) => Some(SidebarDrag::Pin(workspace.id.clone())),
             RowGroup::Project(project)
                 if !workspace.project_id.is_empty()
                     && state.sidebar_layout.effective_sort()
@@ -1396,20 +1466,27 @@ fn workspace_row(
             entry = drop_target(entry.drag_payload(target.clone()), target, cx);
         }
     }
-    entry
-        .on_press_tx(move |state: &mut State, tx| {
-            let mods = tx.mods();
-            let shift =
-                mods.shift && (archive::selecting(state) || !(mods.ctrl || mods.cmd || mods.logo));
+    let entry = entry.on_press_tx(move |state: &mut State, tx| {
+        let mods = tx.mods();
+        let shift =
+            mods.shift && (archive::selecting(state) || !(mods.ctrl || mods.cmd || mods.logo));
+        if current {
             if !archive::press(state, &workspace_id, shift) {
                 open_workspace(state, &workspace_id);
             }
-        })
-        .on_secondary_press(
+        } else {
+            open_host_workspace(state, &host_id, &workspace_id);
+        }
+    });
+    if current {
+        entry.on_secondary_press(
             move |state: &mut State, point: PointerPress, _tx: &mut Tx| {
                 open_row_menu(state, &secondary_id, Some(point));
             },
         )
+    } else {
+        entry
+    }
 }
 
 /// The row's "…" (upstream kebab): over the trailing slot while the row is hovered.
@@ -2289,7 +2366,7 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .children(options),
         );
         for (key, label, action) in [
-            state.host_supports("connectedHosts").then_some((
+            state.manager_supports("connectedHosts").then_some((
                 "sidebar-host-add",
                 "ホストを追加",
                 sidebar_actions::add_host as fn(&mut State),
@@ -2333,7 +2410,7 @@ fn host_button(state: &State, t: &Theme) -> El {
     el().key("sidebar-hosts")
         .role("button")
         .label(tr(lang, "ホスト"))
-        .help(crate::state::host_display_label(state))
+        .help(crate::state::displayed_host_label(state))
         .focusable(true)
         .size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
         .center()

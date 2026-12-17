@@ -264,12 +264,19 @@ impl State {
     // The bridge gates Directory on both lists being loaded. Do not consume
     // startup state on an empty placeholder or before connection.
     pub(super) fn restore_layout(&mut self) -> bool {
+        if self
+            .layout
+            .store
+            .as_ref()
+            .is_none_or(|store| store.restored)
+            || self.workspaces.is_empty()
+        {
+            return false;
+        }
+        let fallback_host = super::displayed_host_id(self);
         let Some(store) = &mut self.layout.store else {
             return false;
         };
-        if store.restored || self.workspaces.is_empty() {
-            return false;
-        }
         let server = &store.server;
         store.restored = true;
         if !self.layout.explicit
@@ -325,7 +332,12 @@ impl State {
                             if browser_id.is_empty() || self.browsers.contains_key(browser_id) {
                                 continue;
                             }
-                            let mut browser = BrowserState::new(&ws.id, Some(url.clone()));
+                            let host = if ws.server_id.trim().is_empty() {
+                                fallback_host.clone()
+                            } else {
+                                ws.server_id.clone()
+                            };
+                            let mut browser = BrowserState::new(&ws.id, &host, Some(url.clone()));
                             browser.profile = normalize_profile(profile).into();
                             browsers.insert(browser_id.clone(), browser);
                         }

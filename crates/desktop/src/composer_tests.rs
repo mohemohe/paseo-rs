@@ -5632,7 +5632,7 @@ fn queue_deltas_sort_by_delivery_order_and_resync_once_on_gap_or_epoch_change() 
         state.queue_update(agent.clone(), update);
         assert_eq!(state.queued_items(&agent), [queue_item(2), queue_item(3)]);
         assert!(
-            matches!(drain(&received).as_slice(),[BridgeCommand::SyncQueue{agent_id}] if agent_id==&agent)
+            matches!(drain(&received).as_slice(),[BridgeCommand::SyncQueue{agent_id, ..}] if agent_id==&agent)
         );
     }
 }
@@ -5703,7 +5703,7 @@ fn t2_queue_actions_wait_for_edit_and_merge_the_returned_message() {
     rt.click("queue-send-q1");
     rt.click("queue-edit-q1");
     assert!(matches!(drain(&received).as_slice(),[
-        BridgeCommand::PromoteQueued{agent_id,message_id,behavior:paseo_protocol::ActiveTurnBehavior::Steer},
+        BridgeCommand::PromoteQueued{agent_id,message_id,behavior:paseo_protocol::ActiveTurnBehavior::Steer, ..},
         BridgeCommand::WithdrawQueued{edit:true,..}
     ] if agent_id==&agent && message_id=="q1"));
     assert!(rt.state.composer.text.is_empty());
@@ -5916,6 +5916,38 @@ fn forge_search_follows_the_active_checkout_and_its_git_status() {
     assert_eq!(forge_cwd(&state), None);
     open_fork_draft(&mut state, &source, fork, fork_history(), true);
     assert_eq!(forge_cwd(&state), None);
+}
+
+#[test]
+fn remote_composer_hides_and_ignores_forge_search() {
+    let (mut state, received) = live_state();
+    state.forge_search = true;
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Idle));
+    state.sync_composer_owner();
+    drain(&received);
+    assert_eq!(forge_cwd(&state), None);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("remote-composer-remote-composer-attach");
+    rt.frame(0.01);
+    assert!(
+        rt.elements().iter().all(|element| element
+            .key
+            .as_deref()
+            .is_none_or(|key| !key.contains("composer-attach-forge"))),
+        "the remote attach menu hides issue and PR search"
+    );
+    // A forge search command aimed at the remote composer does nothing.
+    rt.update(|state, _| {
+        search::open(state, search::Source::Forge("/checkout".into()));
+    });
+    assert!(rt.state.compose.picker.resources.is_none());
+    rt.frame(0.02);
+    assert!(
+        !drain(&received)
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::SearchAttachments(_)))
+    );
 }
 
 #[test]
@@ -6482,7 +6514,7 @@ fn optimistic_queue_ack_after_return_resyncs_missing_row() {
     assert!(rt.state.queued_items(&agent).is_empty());
     assert!(matches!(
         drain(&received).as_slice(),
-        [BridgeCommand::SyncQueue { agent_id }] if agent_id == &agent
+        [BridgeCommand::SyncQueue { agent_id, .. }] if agent_id == &agent
     ));
 }
 
@@ -6582,6 +6614,200 @@ fn remote_view(agent_id: &str, status: AgentStatus) -> crate::state::RemoteAgent
 }
 
 #[test]
+fn remote_queue_shows_rows_and_sends_host_scoped_commands() {
+    use paseo_protocol::{AgentQueueSnapshot, SyncCursor, VersionedQueuedItem};
+    let (mut state, received) = live_state();
+    state.queue_supported = true;
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Streaming));
+    state.sync_composer_owner();
+    let key = state.selected_composer_key().expect("remote composer key");
+    assert!(key.is_remote());
+    // A local queue with the same agent id stays separate from the remote composer's queue.
+    state.queue_snapshot(
+        "agent-review".into(),
+        AgentQueueSnapshot::default(),
+        SyncCursor {
+            epoch: "local".into(),
+            after_seq: 0,
+        },
+    );
+    state.queue_snapshot(
+        key.queue_key(),
+        AgentQueueSnapshot {
+            items: vec![VersionedQueuedItem {
+                seq: 1,
+                value: queue_item(1),
+            }],
+            ..Default::default()
+        },
+        SyncCursor {
+            epoch: "remote".into(),
+            after_seq: 1,
+        },
+    );
+    assert_eq!(state.queued_items_for(&key).len(), 1);
+    assert!(state.queued_items("agent-review").is_empty());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("composer-queue").is_some());
+    assert!(rt.find("queue-row-q1").is_some());
+    drain(&received);
+    rt.click("queue-send-q1");
+    rt.click("queue-edit-q1");
+    rt.click("queue-cancel-q1");
+    let commands = drain(&received);
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [
+                BridgeCommand::PromoteQueued {
+                    server_id: Some(server_id),
+                    agent_id,
+                    message_id,
+                    ..
+                },
+                BridgeCommand::WithdrawQueued {
+                    server_id: Some(edit_server_id),
+                    agent_id: edit_agent_id,
+                    message_id: edit_message_id,
+                    edit: true,
+                },
+                BridgeCommand::WithdrawQueued {
+                    server_id: Some(cancel_server_id),
+                    agent_id: cancel_agent_id,
+                    message_id: cancel_message_id,
+                    edit: false,
+                },
+            ] if server_id == "remote"
+                && agent_id == "agent-review"
+                && message_id == "q1"
+                && edit_server_id == "remote"
+                && edit_agent_id == "agent-review"
+                && edit_message_id == "q1"
+                && cancel_server_id == "remote"
+                && cancel_agent_id == "agent-review"
+                && cancel_message_id == "q1"
+        ),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn remote_queue_gap_resyncs_on_the_remote_host() {
+    use paseo_protocol::{AgentQueueSnapshot, AgentQueueUpdatePayload, SyncCursor};
+    let (mut state, received) = live_state();
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Streaming));
+    state.sync_composer_owner();
+    let key = state.selected_composer_key().expect("remote composer key");
+    state.queue_snapshot(
+        key.queue_key(),
+        AgentQueueSnapshot::default(),
+        SyncCursor {
+            epoch: "current".into(),
+            after_seq: 4,
+        },
+    );
+    drain(&received);
+    state.queue_update_host(
+        Some("remote".into()),
+        "agent-review".into(),
+        AgentQueueUpdatePayload {
+            subscription_id: None,
+            epoch: "other".into(),
+            prev_seq: 8,
+            seq: 9,
+            event: Default::default(),
+        },
+    );
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::SyncQueue {
+            server_id: Some(server_id),
+            agent_id,
+        }] if server_id == "remote" && agent_id == "agent-review"
+    ));
+}
+
+#[test]
+fn remote_send_queues_during_a_running_turn_and_failure_restores_the_draft() {
+    let (mut state, received) = live_state();
+    state.queue_supported = true;
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    state.remote_host_features.insert(
+        "remote".into(),
+        ["agentMessageQueue".to_owned()].into_iter().collect(),
+    );
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Streaming));
+    state.sync_composer_owner();
+    let key = state.selected_composer_key().expect("remote composer key");
+    state.set_composer_text(&key, "queued for remote".into());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    drain(&received);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [
+        BridgeCommand::SendRemoteMessage {
+            server_id,
+            agent_id,
+            request_id,
+            message_id,
+            behavior: crate::composer::SendBehavior::Queue,
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one queued remote send, got {commands:?}");
+    };
+    assert_eq!(server_id, "remote");
+    assert_eq!(agent_id, "agent-review");
+    // The optimistic row shows the queued message while the composer clears.
+    let rows = rt.state.queued_items_for(&key);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, *message_id);
+    assert_eq!(rows[0].text, "queued for remote");
+    assert!(rt.state.composer_text(&key).is_empty());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("queue-row-{message_id}")).is_some());
+
+    let request_id = *request_id;
+    let message_id = message_id.clone();
+    rt.update(move |state, _| {
+        state.apply_remote_message_sent(
+            "remote".into(),
+            "agent-review".into(),
+            request_id,
+            Err("offline".into()),
+        );
+    });
+    assert!(rt.state.queued_items_for(&key).is_empty());
+    assert_eq!(rt.state.composer_text(&key), "queued for remote");
+    assert!(rt.state.remote_agent.as_ref().unwrap().send_error.is_some());
+
+    // A retry accepted by the host leaves the queued row for the host's snapshot.
+    rt.update(submit);
+    let commands = drain(&received);
+    let [
+        BridgeCommand::SendRemoteMessage {
+            request_id,
+            message_id: retried_id,
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected a retried queued send, got {commands:?}");
+    };
+    assert_eq!(*retried_id, message_id);
+    let request_id = *request_id;
+    rt.update(|state, _| {
+        state.apply_remote_message_sent("remote".into(), "agent-review".into(), request_id, Ok(()));
+    });
+    assert_eq!(rt.state.queued_items_for(&key).len(), 1);
+    assert!(!rt.state.remote_agent.as_ref().unwrap().sending);
+    assert!(rt.state.remote_agent.as_ref().unwrap().send_error.is_none());
+}
+
+#[test]
 fn remote_stop_interrupts_the_remote_agent_not_the_selected_local_agent() {
     use crate::bridge::BridgeEvent;
     let (mut state, received) = live_state();
@@ -6642,6 +6868,49 @@ fn remote_stop_interrupts_the_remote_agent_not_the_selected_local_agent() {
             .iter()
             .any(|command| matches!(command, BridgeCommand::InterruptAgent { .. }))
     );
+}
+
+#[test]
+fn remote_controls_query_carries_snapshot_values_and_keeps_them() {
+    let (mut state, received) = live_state();
+    let mut view = remote_view("agent-review", AgentStatus::Idle);
+    view.session.config = mock_agent_config("high", true, false);
+    view.session.config.cwd = "/remote/repo".into();
+    state.remote_agent = Some(view);
+    state.compose.catalog_key = Some(selected_catalog(&state));
+    state.compose.catalogs = vec![ProviderCatalog::mock_claude()];
+    state.sync_composer_owner();
+    let (query, options) = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchRemoteAgentControls { query, options, .. } => {
+                Some((query, options))
+            }
+            _ => None,
+        })
+        .expect("remote controls query");
+    assert_eq!(query.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(query.mode_id.as_deref(), Some("auto"));
+    assert_eq!(query.thinking_option_id.as_deref(), Some("high"));
+    assert_eq!(options.get("fast_mode"), Some(&serde_json::json!(true)));
+    assert_eq!(options.get("ultracode"), Some(&serde_json::json!(false)));
+
+    // A response carrying provider defaults must not replace the snapshot's actual values.
+    remote_controls_loaded(
+        &mut state,
+        "remote",
+        "agent-review",
+        "claude",
+        Some("claude-opus-5-5".into()),
+        mock_controls(Some("claude-opus-5-5")),
+    );
+    let view = controls_view(&state).expect("remote controls");
+    let fast = view
+        .toggles
+        .iter()
+        .find(|toggle| toggle.key == "fast_mode")
+        .expect("fast_mode toggle");
+    assert!(fast.value, "the snapshot's Fast value is kept");
 }
 
 #[test]

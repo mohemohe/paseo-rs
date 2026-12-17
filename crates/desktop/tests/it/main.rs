@@ -37,6 +37,7 @@ mod project_actions;
 mod project_sync;
 mod remote_agent_live;
 mod schedules_bridge;
+mod select_host;
 mod text_segmentation;
 mod timeline_epochs;
 mod timeline_find;

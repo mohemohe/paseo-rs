@@ -10,9 +10,11 @@ use rune::{Chord, Key, KeyEvent, Tx};
 use std::{borrow::Cow, sync::LazyLock};
 
 pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
+    let displayed = state::displayed_host_id(state);
     crate::sidebar_layout::projected_blocks(state, false)
         .into_iter()
         .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
+        .filter(|w| crate::sidebar_model::workspace_host(w, &displayed) == displayed)
         .map(|w| w.id.clone())
         .collect()
 }
@@ -80,9 +82,11 @@ pub(crate) fn poll_badges(state: &mut State, seconds: f64) -> bool {
 }
 
 fn adjacent(state: &mut State, reverse: bool) {
+    let displayed = state::displayed_host_id(state);
     let rows: Vec<_> = crate::sidebar_layout::blocks(state)
         .into_iter()
         .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
+        .filter(|w| crate::sidebar_model::workspace_host(w, &displayed) == displayed)
         .map(|w| w.id.clone())
         .collect();
     let n = rows.len();

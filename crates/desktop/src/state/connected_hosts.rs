@@ -236,7 +236,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|info| info.features.contains(feature))
         } else {
-            self.host_supports(feature)
+            self.manager_supports(feature)
         }
     }
 
@@ -326,7 +326,7 @@ pub(crate) fn apply_connected_hosts(
     server_id: String,
     result: Result<HostDirectory, String>,
 ) {
-    if host_id(state) != Some(&server_id) || !state.host_supports("connectedHosts") {
+    if host_id(state) != Some(&server_id) || !state.manager_supports("connectedHosts") {
         return;
     }
     state.connected_hosts_loaded = true;
@@ -334,6 +334,16 @@ pub(crate) fn apply_connected_hosts(
         Ok(directory) => {
             let was_online = state.settings_online();
             state.connected_hosts = directory.hosts;
+            let manager = host_id(state).map(str::to_owned);
+            let connected = state.connected_hosts.clone();
+            state.host_directories.retain(|id, _| {
+                manager.as_deref() == Some(id.as_str())
+                    || connected.iter().any(|host| {
+                        host.server_id
+                            .as_option()
+                            .is_some_and(|server| server == id)
+                    })
+            });
             state.reconcile_schedules(false);
             if let Some(id) = &state.host_management.removing
                 && !state
@@ -356,6 +366,7 @@ pub(crate) fn apply_connected_hosts(
                     state.refresh_settings_host();
                 }
             }
+            state.fetch_host_workspace_directories();
         }
         Err(error) => state.host_management.error = Some(error),
     }
@@ -366,7 +377,7 @@ pub(crate) fn apply_connected_host_change(
     server_id: String,
     result: Result<(), String>,
 ) {
-    if host_id(state) != Some(&server_id) || !state.host_supports("connectedHosts") {
+    if host_id(state) != Some(&server_id) || !state.manager_supports("connectedHosts") {
         return;
     }
     let form = &mut state.host_management;
@@ -379,7 +390,7 @@ pub(crate) fn apply_connected_host_change(
 
 // Registry mutations always belong to the managing daemon, even with a remote selection.
 fn send_change(state: &mut State, command: impl FnOnce(String) -> BridgeCommand) {
-    if state.host_management.pending || !state.host_supports("connectedHosts") {
+    if state.host_management.pending || !state.manager_supports("connectedHosts") {
         return;
     }
     let Some(id) = host_id(state) else {
