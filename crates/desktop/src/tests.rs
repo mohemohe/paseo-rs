@@ -4595,13 +4595,20 @@ fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
         server_id: "host".into(),
         ..Default::default()
     });
+    let actions_before = state.outgoing_actions.len();
     crate::sidebar_actions::open_timeline_link(&mut state, Some("peer"), "src/remote.rs");
-    assert!(matches!(
-        state.outgoing_actions.last(),
-        Some(MockOutgoingAction::OpenFileRequested { path, .. })
-            if path == "src/remote.rs"
-    ));
+    assert_eq!(state.outgoing_actions.len(), actions_before);
     assert!(state.file_tab("src/remote.rs").is_none());
+    assert_eq!(
+        state
+            .visible_error
+            .as_ref()
+            .map(|error| error.message.as_str()),
+        Some(crate::i18n::tr(
+            state.settings.lang(),
+            "別のホストのファイルはここでは開けません"
+        ))
+    );
 
     state.workspaces.clear();
     state.selected_workspace.clear();
