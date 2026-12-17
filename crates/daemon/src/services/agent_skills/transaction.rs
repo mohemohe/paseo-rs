@@ -175,7 +175,12 @@ impl Targets {
         fs::create_dir_all(&dir)?;
         let mut keys = std::collections::BTreeSet::new();
         for root in self.roots() {
-            keys.insert(root_lock_key(root)?);
+            match root_lock_key(root) {
+                Ok(key) => keys.insert(key),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+                // Unusable roots should only fail when written to.
+                Err(_) => continue,
+            };
         }
         for key in keys {
             locks.push(lock(dir.join(format!("{key}.lock")))?);
@@ -1022,6 +1027,19 @@ mod tests {
         assert_eq!(confirmation.unwrap().removals, ["paseo-help"]);
         assert_eq!(fs::read(new.join(SKILL)).unwrap(), b"other writer");
         assert!(!targets.active[0].join("paseo").exists());
+    }
+
+    #[test]
+    fn blocked_gemini_parent_allows_locking_and_status() {
+        let (home, targets, _) = fixture();
+        fs::create_dir(home.path().join(".gemini")).unwrap();
+        fs::write(home.path().join(".gemini/config"), "blocked").unwrap();
+
+        let locks = targets.lock_roots(home.path()).unwrap();
+        assert_eq!(locks.len(), 4); // Home and the three remaining roots.
+        targets.recover(&Selection::All).unwrap();
+        let status = targets.scan(String::new(), Selection::All).unwrap();
+        assert!(matches!(status.state, super::super::State::NotInstalled));
     }
 
     #[test]
