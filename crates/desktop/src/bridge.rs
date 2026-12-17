@@ -563,14 +563,20 @@ pub enum BridgeCommand {
         agent_id: String,
     },
     SyncQueue {
+        /// Set when the queue belongs to the displayed remote agent's host.
+        server_id: Option<String>,
         agent_id: String,
     },
     WithdrawQueued {
+        /// Set when the queue belongs to the displayed remote agent's host.
+        server_id: Option<String>,
         agent_id: String,
         message_id: String,
         edit: bool,
     },
     PromoteQueued {
+        /// Set when the queue belongs to the displayed remote agent's host.
+        server_id: Option<String>,
         agent_id: String,
         message_id: String,
         behavior: paseo_protocol::ActiveTurnBehavior,
@@ -887,6 +893,7 @@ pub enum BridgeCommand {
         message_id: String,
         images: Vec<ComposerImage>,
         attachments: Vec<AgentAttachment>,
+        behavior: SendBehavior,
     },
     /// Cancel the displayed remote agent's active turn on its host.
     InterruptRemoteAgent {
@@ -2449,20 +2456,28 @@ pub enum BridgeEvent {
     AttachmentResults(String, Result<Items, String>),
     QueueSupported(bool),
     QueueSnapshot {
+        /// Set when the queue belongs to the displayed remote agent's host.
+        server_id: Option<String>,
         agent_id: String,
         snapshot: paseo_protocol::AgentQueueSnapshot,
         cursor: paseo_protocol::SyncCursor,
     },
     QueueUpdate {
+        /// Set when the queue belongs to the displayed remote agent's host.
+        server_id: Option<String>,
         agent_id: String,
         update: paseo_protocol::AgentQueueUpdatePayload,
     },
     QueueWithdrawalFailed {
+        /// Set when the queue belongs to the displayed remote agent's host.
+        server_id: Option<String>,
         agent_id: String,
         message_id: String,
         error: Option<String>,
     },
     QueueEdit {
+        /// Set when the queue belongs to the displayed remote agent's host.
+        server_id: Option<String>,
         agent_id: String,
         item: Box<paseo_protocol::QueuedItem>,
     },
@@ -4553,6 +4568,7 @@ enum ComposerCommand {
         message_id: String,
         images: Vec<ComposerImage>,
         attachments: Vec<AgentAttachment>,
+        behavior: SendBehavior,
     },
     RemoteSetAgentConfig {
         server_id: String,
@@ -5321,7 +5337,12 @@ fn drain_disconnected_commands(
         match commands.try_recv() {
             Ok(BridgeCommand::SetBrowserHost(enabled)) => browser_host.enabled = enabled,
             Ok(BridgeCommand::SelectHost { server_id }) => {
-                *active_host = host_selection_target(&server_id, manager_id);
+                let target = host_selection_target(&server_id, manager_id);
+                if *active_host != target {
+                    // The next host has its own agents; never subscribe to the old one's.
+                    *viewed = ViewedAgents::default();
+                    *active_host = target;
+                }
             }
             Ok(
                 BridgeCommand::BrowserAutomationResponse(_)
@@ -7132,7 +7153,10 @@ async fn run_connected(
                             }
                             if let Some((agent_id, message_id)) = queue.reject(request_id) {
                                 return Ok(BridgeEvent::QueueWithdrawalFailed {
-                                    agent_id, message_id, error: Some(error.to_string()),
+                                    server_id: None,
+                                    agent_id,
+                                    message_id,
+                                    error: Some(error.to_string()),
                                 });
                             }
                         }
@@ -7677,10 +7701,15 @@ async fn run_connected(
                                         },
                                     );
                                     if cache.active_host.take().is_some() {
+                                        *viewed = ViewedAgents::default();
                                         break 'connected LoopExit::SwitchHost;
                                     }
                                     continue;
                                 }
+                            }
+                            if cache.active_host != target {
+                                // The next host has its own agents; never subscribe to the old one's.
+                                *viewed = ViewedAgents::default();
                             }
                             cache.active_host = target;
                             break 'connected LoopExit::SwitchHost;
@@ -7785,12 +7814,24 @@ async fn run_connected(
                             }
                         }
                         Ok(command @ (BridgeCommand::WithdrawQueued { .. } | BridgeCommand::PromoteQueued { .. })) => {
-                            if queue_supported && let Err(error) = events_client.send(queue.action(command)).await {
+                            let remote = matches!(
+                                &command,
+                                BridgeCommand::WithdrawQueued { server_id: Some(_), .. }
+                                    | BridgeCommand::PromoteQueued { server_id: Some(_), .. }
+                            );
+                            if remote {
+                                remote_agent_live.queue_command(command);
+                            } else if queue_supported && let Err(error) = events_client.send(queue.action(command)).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
-                        Ok(BridgeCommand::SyncQueue { agent_id }) => {
-                            if queue_supported && viewed.focused.as_ref() == Some(&agent_id)
+                        Ok(BridgeCommand::SyncQueue { server_id, agent_id }) => {
+                            if server_id.is_some() {
+                                remote_agent_live.queue_command(BridgeCommand::SyncQueue {
+                                    server_id,
+                                    agent_id,
+                                });
+                            } else if queue_supported && viewed.focused.as_ref() == Some(&agent_id)
                                 && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
@@ -8398,6 +8439,7 @@ async fn run_connected(
                             message_id,
                             images,
                             attachments,
+                            behavior,
                         }) => {
                             queue_composer_command(
                                 lang.get(),
@@ -8410,6 +8452,7 @@ async fn run_connected(
                                     message_id,
                                     images,
                                     attachments,
+                                    behavior,
                                 },
                                 events,
                                 waker,
@@ -9586,6 +9629,7 @@ async fn run_composer_command(
             message_id,
             images,
             attachments,
+            behavior,
         } => {
             let result = remote_send_message(
                 &connector,
@@ -9595,6 +9639,7 @@ async fn run_composer_command(
                 &message_id,
                 images,
                 attachments,
+                behavior,
                 &prepared_sends,
             )
             .await;
@@ -13570,6 +13615,7 @@ fn remote_message_request(
     message_id: &str,
     images: Vec<paseo_protocol::ImageAttachment>,
     attachments: Vec<paseo_protocol::AgentAttachment>,
+    active_turn_behavior: Option<paseo_protocol::AgentActiveTurnBehavior>,
 ) -> SessionInboundMessage {
     SessionInboundMessage::SendAgentMessage(Box::new(
         paseo_protocol::SendAgentMessageRequestPayload {
@@ -13580,7 +13626,7 @@ fn remote_message_request(
             source_agent_server_id: None,
             session_mode: None,
             message_id: Some(message_id.to_owned()),
-            active_turn_behavior: None,
+            active_turn_behavior,
             images: (!images.is_empty()).then_some(images),
             attachments: (!attachments.is_empty())
                 .then_some(paseo_protocol::NormalizedAttachments(attachments)),
@@ -13639,6 +13685,7 @@ async fn remote_send_message(
     message_id: &str,
     images: Vec<ComposerImage>,
     attachments: Vec<AgentAttachment>,
+    behavior: SendBehavior,
     prepared: &Mutex<bridge_composer::PreparedSends>,
 ) -> Result<(), String> {
     let lang = connector.lang.get();
@@ -13656,8 +13703,15 @@ async fn remote_send_message(
     .await?;
     let attachments: Vec<AgentAttachment> = attachments.into_iter().chain(uploaded).collect();
     let request_id = new_request_id();
-    let message =
-        remote_message_request(agent_id, text, &request_id, message_id, inline, attachments);
+    let message = remote_message_request(
+        agent_id,
+        text,
+        &request_id,
+        message_id,
+        inline,
+        attachments,
+        Some(behavior),
+    );
     let response = client
         .request_with_timeout(message, &request_id, SEND_AGENT_MESSAGE_TIMEOUT)
         .await
@@ -16772,6 +16826,7 @@ mod composer_withdrawal_tests {
                 message_id: format!("msg_{request_id}"),
                 images: Vec::new(),
                 attachments: Vec::new(),
+                behavior: SendBehavior::Steer,
             };
         let interrupt = ComposerCommand::RemoteInterrupt {
             server_id: "remote".to_owned(),
@@ -16969,6 +17024,7 @@ mod remote_agent_tests {
             "msg-1",
             Vec::new(),
             Vec::new(),
+            None,
         );
         let value = serde_json::to_value(message).unwrap();
         assert_eq!(value["type"], "send_agent_message_request");
@@ -16989,6 +17045,17 @@ mod remote_agent_tests {
                 "{field} should be omitted: {value}"
             );
         }
+        let queued = remote_message_request(
+            "agent-review",
+            "queued",
+            "request-2",
+            "msg-2",
+            Vec::new(),
+            Vec::new(),
+            Some(SendBehavior::Queue),
+        );
+        let value = serde_json::to_value(queued).unwrap();
+        assert_eq!(value["activeTurnBehavior"], "queue");
     }
 
     #[test]
@@ -17011,6 +17078,7 @@ mod remote_agent_tests {
                 message_id: "msg-7".into(),
                 images: Vec::new(),
                 attachments: Vec::new(),
+                behavior: SendBehavior::Steer,
             })
             .unwrap();
         assert!(!drain_disconnected_commands(

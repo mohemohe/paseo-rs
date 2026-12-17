@@ -312,20 +312,33 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::QueueSupported(supported) => {
                 state.queue_supported = supported;
-                state.queues.clear();
+                state
+                    .queues
+                    .retain(|key, _| crate::state::is_remote_queue_key(key));
             }
             BridgeEvent::QueueSnapshot {
+                server_id,
                 agent_id,
                 snapshot,
                 cursor,
-            } => state.queue_snapshot(agent_id, snapshot, cursor),
-            BridgeEvent::QueueUpdate { agent_id, update } => state.queue_update(agent_id, update),
+            } => state.queue_snapshot(
+                crate::state::queue_key(server_id.as_deref(), &agent_id),
+                snapshot,
+                cursor,
+            ),
+            BridgeEvent::QueueUpdate {
+                server_id,
+                agent_id,
+                update,
+            } => state.queue_update_host(server_id, agent_id, update),
             BridgeEvent::QueueWithdrawalFailed {
+                server_id,
                 agent_id,
                 message_id,
                 error,
             } => {
-                if let Some(queue) = state.queues.get_mut(&agent_id) {
+                let owner = crate::state::queue_key(server_id.as_deref(), &agent_id);
+                if let Some(queue) = state.queues.get_mut(&owner) {
                     queue.rollback_withdraw(&message_id);
                 }
                 if let Some(message) = error {
@@ -336,7 +349,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 } else {
                     composer::show_notice(
                         state,
-                        &agent_id,
+                        &owner,
                         composer::ProviderNotice {
                             level: crate::timeline::NoticeLevel::Error,
                             message: tr(state.settings.lang(), "メッセージはすでに送信中です")
@@ -345,10 +358,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     );
                 }
             }
-            BridgeEvent::QueueEdit { agent_id, item } => {
-                state.restore_queued(&agent_id, *item);
-                if state.selected_agent().is_some_and(|a| a.id == agent_id) {
-                    tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+            BridgeEvent::QueueEdit {
+                server_id,
+                agent_id,
+                item,
+            } => {
+                state.restore_queued_host(server_id.as_deref(), &agent_id, *item);
+                let selected = state.selected_composer_key();
+                let target_shown = match server_id.as_deref() {
+                    Some(server_id) => selected.as_ref().is_some_and(|key| {
+                        key.server_id.as_deref() == Some(server_id) && key.agent_id == agent_id
+                    }),
+                    None => state.selected_agent().is_some_and(|a| a.id == agent_id),
+                };
+                if target_shown {
+                    let input = state.composer_input_key();
+                    tx.focus(&input, false);
                 }
             }
             BridgeEvent::Track(event) => state.apply_track(event),

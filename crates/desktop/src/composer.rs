@@ -1198,7 +1198,7 @@ struct Restored {
 
 /// How sent content went back into its composer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PutBack {
+pub(crate) enum PutBack {
     /// Into an empty composer.
     Alone,
     /// After content an earlier failed send put back, which the user has not changed since.
@@ -2797,13 +2797,13 @@ pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// Queue feedback belongs only to the selected agent.
 pub(crate) fn selected_notice(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
-    if key.is_draft() || key.is_remote() {
+    if key.is_draft() {
         return None;
     }
     state
         .compose
         .notices
-        .get(&key.agent_id)
+        .get(&key.queue_key())
         .map(|notice| notice.message.as_str())
 }
 
@@ -4254,9 +4254,20 @@ pub(crate) fn submit_modified(state: &mut State, tx: &mut Tx) {
 }
 
 fn send_behavior(state: &State, agent: &AgentSession, alternate: bool) -> SendBehavior {
+    send_behavior_for_host(state, None, agent, alternate)
+}
+
+/// The active-turn behavior for a composer on `server_id` (the local host when `None`),
+/// applying the same queue decision as the local send path.
+pub(crate) fn send_behavior_for_host(
+    state: &State,
+    server_id: Option<&str>,
+    agent: &AgentSession,
+    alternate: bool,
+) -> SendBehavior {
     use crate::preferences::SendBehavior as Preference;
 
-    let supported = state.supports_agent_message_queue();
+    let supported = state.supports_agent_message_queue_for(server_id);
     // resolveActiveSendBehavior: a parked turn needs interrupt even on legacy hosts.
     let active = match state.settings.send_behavior {
         Preference::Queue if !agent.pending_permissions.is_empty() => Preference::Interrupt,
@@ -4315,7 +4326,7 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         return;
     };
     if key.is_remote() {
-        state.send_remote_message();
+        state.send_remote_message_action(alternate);
         return;
     }
     if let Some(command) = state
@@ -4342,7 +4353,7 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         prompt_display(text, list).0
     };
     let (images, attachments) = outgoing_attachments(list);
-    state.compose.notices.remove(&key.agent_id);
+    state.compose.notices.remove(&key.queue_key());
     if key.is_draft() {
         create_agent(state, tx, key, text, images, attachments);
     } else {
@@ -5258,7 +5269,7 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
 
 /// Restore in lane order. Only withdrawals may precede newer user input.
 /// Track the restored prefix separately so the next withdrawal joins before that input.
-fn put_back(
+pub(crate) fn put_back(
     state: &mut State,
     key: &ComposerDraftKey,
     text: String,

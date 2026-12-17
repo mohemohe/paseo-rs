@@ -868,8 +868,12 @@ struct RemoteResend {
 /// A remote send whose reply is still awaited, with the trimmed text that was sent (#544).
 struct RemoteSend {
     request_id: u64,
+    message_id: String,
     text: String,
     attachments: Vec<u64>,
+    /// A queued send clears the composer and shows an optimistic queue row until it fails.
+    queued: bool,
+    queued_attachments: Vec<composer::ComposerAttachment>,
 }
 
 #[derive(Default)]
@@ -1391,6 +1395,20 @@ pub enum PluginEvent {
     CounterIncremented { value: u32, handled_by: String },
 }
 
+/// The key of an agent's queue in [`State::queues`]. Local agents use their id; remote agents use
+/// their composer key so an id on another host cannot share a queue with a local agent.
+pub(crate) fn queue_key(server_id: Option<&str>, agent_id: &str) -> String {
+    match server_id {
+        Some(server_id) => format!("remote-composer-{server_id}-{agent_id}"),
+        None => agent_id.to_owned(),
+    }
+}
+
+/// Whether `key` names a queue kept for an agent on another host.
+pub(crate) fn is_remote_queue_key(key: &str) -> bool {
+    key.starts_with("remote-composer-")
+}
+
 /// Whose composer text, attachments and draft config: an agent's, or a draft's (`draft:N` for
 /// a "新しいエージェント" tab, `draft:empty` for a workspace without agents).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1435,6 +1453,11 @@ impl ComposerDraftKey {
     /// Whether this composer belongs to an agent on another host.
     pub fn is_remote(&self) -> bool {
         self.server_id.is_some()
+    }
+
+    /// The key of this composer's agent queue in [`State::queues`].
+    pub(crate) fn queue_key(&self) -> String {
+        queue_key(self.server_id.as_deref(), &self.agent_id)
     }
 
     /// Whether sending creates an agent rather than messaging one.
@@ -3642,13 +3665,26 @@ impl State {
 
     /// Sends the remote view's input to the displayed agent on its host. The input stays in
     /// place until the host accepts it; a failure keeps it for a retry and shows the error.
+    #[cfg(test)]
     pub(crate) fn send_remote_message(&mut self) {
+        self.send_remote_message_action(false);
+    }
+
+    /// Sends the remote view's input using the same active-turn behavior decision as a local
+    /// composer send; a queued send clears the composer and shows its optimistic queue row.
+    pub(crate) fn send_remote_message_action(&mut self, alternate: bool) {
         let Some(view) = self.remote_agent.as_ref() else {
             return;
         };
         if view.sending {
             return;
         }
+        let behavior = crate::composer::send_behavior_for_host(
+            self,
+            Some(&view.server_id),
+            &view.session,
+            alternate,
+        );
         let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
         let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
         let text = self.composer_text(&composer_key).trim().to_owned();
@@ -3670,6 +3706,8 @@ impl State {
             }
             return;
         }
+        let queued = behavior == crate::composer::SendBehavior::Queue;
+        let owner_key = composer_key.queue_key();
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
         let key = (server_id.clone(), agent_id.clone());
@@ -3687,6 +3725,14 @@ impl State {
                 message_id: message_id.clone(),
             },
         );
+        if queued {
+            self.queues.entry(owner_key.clone()).or_default().enqueue(
+                &message_id,
+                &text,
+                &images,
+                &ready,
+            );
+        }
         let sent = self.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(crate::bridge::BridgeCommand::SendRemoteMessage {
@@ -3694,21 +3740,37 @@ impl State {
                     agent_id,
                     text: text.clone(),
                     request_id,
-                    message_id,
+                    message_id: message_id.clone(),
                     images,
                     attachments: ready,
+                    behavior,
                 })
                 .is_ok()
         });
+        let mut queued_attachments = Vec::new();
         if sent {
+            if queued {
+                queued_attachments = self
+                    .compose
+                    .attachments
+                    .remove(&composer_key)
+                    .unwrap_or_default();
+                self.clear_composer_draft(&composer_key);
+                self.compose.notices.remove(&owner_key);
+            }
             self.remote_sends.insert(
                 key,
                 RemoteSend {
                     request_id,
+                    message_id,
                     text: text.clone(),
                     attachments: attachment_ids,
+                    queued,
+                    queued_attachments,
                 },
             );
+        } else if queued && let Some(queue) = self.queues.get_mut(&owner_key) {
+            queue.rollback_enqueue(&message_id);
         }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
@@ -3743,7 +3805,7 @@ impl State {
             .remote_sends
             .remove(&key)
             .expect("the pending send was found");
-        let sent_text = sent.text;
+        let sent_text = sent.text.clone();
         let showing = self
             .remote_agent
             .as_ref()
@@ -3753,6 +3815,19 @@ impl State {
             Ok(()) => {
                 // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
+                if sent.queued {
+                    // A queued send already cleared the composer; newer input stays.
+                    if showing {
+                        if let Some(view) = self.remote_agent.as_mut()
+                            && view.send_request_id == request_id
+                        {
+                            view.sending = false;
+                            view.send_error = None;
+                        }
+                        self.refresh_remote_agent();
+                    }
+                    return;
+                }
                 let empty =
                     if let Some(attachments) = self.compose.attachments.get_mut(&composer_key) {
                         attachments.retain(|item| !sent.attachments.contains(&item.id));
@@ -3798,6 +3873,9 @@ impl State {
                 }
             }
             Err(message) => {
+                if sent.queued {
+                    self.rollback_remote_queued_send(&server_id, &agent_id, &sent);
+                }
                 if !showing {
                     return;
                 }
@@ -3823,23 +3901,49 @@ impl State {
         }
     }
 
-    fn fail_remote_message_send(&mut self, message: String) {
-        let Some(view) = self.remote_agent.as_mut() else {
-            return;
-        };
-        if !view.sending {
+    /// Undoes a failed queued remote send: removes its optimistic row and puts the message
+    /// back into the remote composer.
+    fn rollback_remote_queued_send(&mut self, server_id: &str, agent_id: &str, sent: &RemoteSend) {
+        if !sent.queued {
             return;
         }
-        view.sending = false;
-        view.send_error = Some(message);
-        let key = (view.server_id.clone(), view.agent_id.clone());
-        let request_id = view.send_request_id;
-        if self
+        let owner = queue_key(Some(server_id), agent_id);
+        if let Some(queue) = self.queues.get_mut(&owner) {
+            queue.rollback_enqueue(&sent.message_id);
+        }
+        let key = ComposerDraftKey::remote(server_id, agent_id);
+        let _ = composer::put_back(
+            self,
+            &key,
+            sent.text.clone(),
+            sent.queued_attachments.clone(),
+            false,
+        );
+    }
+
+    fn fail_remote_message_send(&mut self, message: String) {
+        let (server_id, agent_id, request_id) = {
+            let Some(view) = self.remote_agent.as_mut() else {
+                return;
+            };
+            if !view.sending {
+                return;
+            }
+            view.sending = false;
+            view.send_error = Some(message);
+            (
+                view.server_id.clone(),
+                view.agent_id.clone(),
+                view.send_request_id,
+            )
+        };
+        let key = (server_id.clone(), agent_id.clone());
+        let matches = self
             .remote_sends
             .get(&key)
-            .is_some_and(|pending| pending.request_id == request_id)
-        {
-            self.remote_sends.remove(&key);
+            .is_some_and(|pending| pending.request_id == request_id);
+        if matches && let Some(pending) = self.remote_sends.remove(&key) {
+            self.rollback_remote_queued_send(&server_id, &agent_id, &pending);
         }
     }
 

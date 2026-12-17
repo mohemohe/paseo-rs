@@ -132,8 +132,7 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
         column.push_child(pills);
     }
     if !key.is_draft()
-        && !key.is_remote()
-        && let Some(track) = queue::track(state, &key.agent_id, t)
+        && let Some(track) = queue::track(state, &key, t)
     {
         column.push_child(track);
     }

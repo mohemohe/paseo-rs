@@ -247,6 +247,22 @@ pub fn open_remote_agent(state: &mut State, server_id: &str, agent_id: &str) {
     state.open_remote_agent(server_id, agent_id);
 }
 
+/// The status of the open remote agent view, if any.
+pub fn remote_agent_status(state: &State) -> Option<crate::state::AgentStatus> {
+    state.remote_agent.as_ref().map(|view| view.session.status)
+}
+
+/// The host-held queue rows for an agent on another host.
+pub fn remote_queued_items(
+    state: &State,
+    server_id: &str,
+    agent_id: &str,
+) -> Vec<paseo_protocol::QueuedItem> {
+    state
+        .queued_items(&state::queue_key(Some(server_id), agent_id))
+        .to_vec()
+}
+
 /// Read the open remote agent view, if any.
 pub fn remote_agent(state: &State) -> Option<RemoteAgentTestView> {
     state.remote_agent.as_ref().map(|view| RemoteAgentTestView {

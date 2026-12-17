@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(super) struct QueueRequests {
     lang: LangHandle,
+    /// The peer host whose queue this connection serves; `None` for the displayed session.
+    server_id: Option<String>,
     pending: Option<(String, String, time::Instant)>,
     current: Option<(String, String)>,
     // Keep edits correlated even if the user switches tabs before the reply.
@@ -19,6 +21,15 @@ impl QueueRequests {
     pub(super) fn new(lang: LangHandle) -> Self {
         Self {
             lang,
+            ..Self::default()
+        }
+    }
+
+    /// Queue requests on the dedicated connection to a displayed remote agent's host.
+    pub(super) fn for_host(lang: LangHandle, server_id: String) -> Self {
+        Self {
+            lang,
+            server_id: Some(server_id),
             ..Self::default()
         }
     }
@@ -74,6 +85,7 @@ impl QueueRequests {
                 agent_id,
                 message_id,
                 edit,
+                ..
             } => {
                 let message =
                     paseo_client::agent_queue_withdraw_request(&id, &agent_id, &message_id);
@@ -88,6 +100,7 @@ impl QueueRequests {
                 agent_id,
                 message_id,
                 behavior,
+                ..
             } => paseo_client::agent_queue_promote_request(&id, &agent_id, &message_id, behavior),
             _ => unreachable!("only queue actions"),
         }
@@ -147,6 +160,7 @@ impl QueueRequests {
                 };
                 self.current = Some((agent_id.clone(), id.clone()));
                 Some(BridgeEvent::QueueSnapshot {
+                    server_id: self.server_id.clone(),
                     agent_id,
                     snapshot: snapshot.clone(),
                     cursor: SyncCursor {
@@ -158,6 +172,7 @@ impl QueueRequests {
             SessionOutboundMessage::AgentQueueUpdate { payload } => {
                 let (agent_id, id) = self.current.as_ref()?;
                 (payload.subscription_id.as_ref() == Some(id)).then(|| BridgeEvent::QueueUpdate {
+                    server_id: self.server_id.clone(),
                     agent_id: agent_id.clone(),
                     update: (**payload).clone(),
                 })
@@ -167,6 +182,7 @@ impl QueueRequests {
                 self.dismissals.remove(&payload.request_id);
                 if payload.error.0.is_some() || !payload.withdrawn {
                     return Some(BridgeEvent::QueueWithdrawalFailed {
+                        server_id: self.server_id.clone(),
                         agent_id: payload.agent_id.clone(),
                         message_id: payload.message_id.clone(),
                         error: payload.error.0.clone(),
@@ -174,6 +190,7 @@ impl QueueRequests {
                 }
                 if edit {
                     return Some(BridgeEvent::QueueEdit {
+                        server_id: self.server_id.clone(),
                         agent_id: payload.agent_id.clone(),
                         item: Box::new(payload.item.as_value()?.clone()),
                     });

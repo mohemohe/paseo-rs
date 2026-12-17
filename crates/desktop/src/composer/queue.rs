@@ -1,5 +1,6 @@
 //! Daemon-owned queue. Collection versions and delivery sequence numbers are independent.
 use super::*;
+use crate::state::queue_key;
 use paseo_protocol::{
     ActiveTurnBehavior, AgentQueueSnapshot, AgentQueueUpdatePayload, QueuedItem, SyncCursor,
 };
@@ -41,7 +42,7 @@ impl Queue {
         });
     }
 
-    pub(super) fn enqueue(
+    pub(crate) fn enqueue(
         &mut self,
         id: &str,
         text: &str,
@@ -81,7 +82,7 @@ impl Queue {
         self.refresh();
     }
 
-    pub(super) fn rollback_enqueue(&mut self, id: &str) {
+    pub(crate) fn rollback_enqueue(&mut self, id: &str) {
         self.additions.retain(|i| i.id != id);
         self.refresh();
     }
@@ -105,14 +106,15 @@ impl State {
     // Accepted sends leave pending_sends. Without a subscription we can miss
     // both admission and removal, so only keep uploads still awaiting a reply.
     pub(crate) fn prune_unfocused_additions(&mut self) {
-        let focused = self.focused_queue_agent().map(str::to_owned);
+        let focused = self.focused_queue_key();
+        let local_focused = self.focused_queue_agent().map(str::to_owned);
         for send in self.compose.pending_sends.values_mut() {
-            if send.queued && focused.as_ref() != Some(&send.agent_id) {
+            if send.queued && local_focused.as_ref() != Some(&send.agent_id) {
                 send.queue_subscription_interrupted = true;
             }
         }
         for (agent, queue) in &mut self.queues {
-            if focused.as_ref() == Some(agent) || queue.additions.is_empty() {
+            if focused.as_deref() == Some(agent.as_str()) || queue.additions.is_empty() {
                 continue;
             }
             queue.additions.retain(|item| {
@@ -125,6 +127,14 @@ impl State {
         }
     }
 
+    /// The queue key of the composer the window shows: the remote agent's while one is open.
+    pub(crate) fn focused_queue_key(&self) -> Option<String> {
+        if let Some(view) = &self.remote_agent {
+            return Some(queue_key(Some(&view.server_id), &view.agent_id));
+        }
+        self.focused_queue_agent().map(str::to_owned)
+    }
+
     pub(super) fn reconcile_returned_enqueue(&mut self, agent_id: String, id: &str) {
         if self.focused_queue_agent() != Some(agent_id.as_str()) {
             return;
@@ -134,7 +144,10 @@ impl State {
         if let Some(queue) = self.queues.get_mut(&agent_id) {
             queue.rollback_enqueue(id);
             if !queue.contains(id) && !is_recorded(self, &agent_id, id) {
-                self.queue_command(BridgeCommand::SyncQueue { agent_id });
+                self.queue_command(BridgeCommand::SyncQueue {
+                    server_id: None,
+                    agent_id,
+                });
             }
         }
     }
@@ -143,16 +156,38 @@ impl State {
         self.queue_supported
     }
 
+    /// Whether the host owning a composer advertises the message queue.
+    pub(crate) fn supports_agent_message_queue_for(&self, server_id: Option<&str>) -> bool {
+        match server_id {
+            None => self.queue_supported,
+            Some(id) if Some(id) == crate::state::displayed_host(self) => self.queue_supported,
+            Some(id) => self
+                .remote_host_features
+                .get(id)
+                .map_or(self.queue_supported, |features| {
+                    features.contains(paseo_protocol::AGENT_MESSAGE_QUEUE_FEATURE)
+                }),
+        }
+    }
+
     pub fn queued_items(&self, agent_id: &str) -> &[QueuedItem] {
         self.queues
             .get(agent_id)
             .map_or(&[], |q| q.visible.as_deref().unwrap_or(&q.items))
     }
 
+    pub(crate) fn queued_items_for(&self, key: &ComposerDraftKey) -> &[QueuedItem] {
+        self.queued_items(&key.queue_key())
+    }
+
     pub(crate) fn queue_held(&self, agent_id: &str) -> bool {
         self.queues
             .get(agent_id)
             .is_some_and(|q| q.held && q.additions.is_empty())
+    }
+
+    pub(crate) fn queue_held_for(&self, key: &ComposerDraftKey) -> bool {
+        self.queue_held(&key.queue_key())
     }
 
     pub(crate) fn mock_queue(&mut self, agent_id: String, mut items: Vec<QueuedItem>) {
@@ -169,13 +204,13 @@ impl State {
 
     pub(crate) fn queue_snapshot(
         &mut self,
-        agent_id: String,
+        queue_key: String,
         snapshot: AgentQueueSnapshot,
         cursor: SyncCursor,
     ) {
         let mut items: Vec<_> = snapshot.items.into_iter().map(|v| v.value).collect();
         items.sort_by_key(|item| item.seq);
-        let queue = self.queues.entry(agent_id).or_default();
+        let queue = self.queues.entry(queue_key).or_default();
         queue.items = items;
         queue.cursor = Some(cursor);
         queue.held = snapshot.meta.held;
@@ -183,15 +218,29 @@ impl State {
         forget_recorded_sends(self);
     }
 
+    #[cfg(test)]
     pub(crate) fn queue_update(&mut self, agent_id: String, update: AgentQueueUpdatePayload) {
-        let queue = self.queues.entry(agent_id.clone()).or_default();
+        self.queue_update_host(None, agent_id, update);
+    }
+
+    pub(crate) fn queue_update_host(
+        &mut self,
+        server_id: Option<String>,
+        agent_id: String,
+        update: AgentQueueUpdatePayload,
+    ) {
+        let key = queue_key(server_id.as_deref(), &agent_id);
+        let queue = self.queues.entry(key).or_default();
         // Ignore buffered events after requesting a replacement snapshot.
         let Some(cursor) = &mut queue.cursor else {
             return;
         };
         if cursor.epoch != update.epoch || cursor.after_seq != update.prev_seq {
             queue.cursor = None;
-            self.queue_command(BridgeCommand::SyncQueue { agent_id });
+            self.queue_command(BridgeCommand::SyncQueue {
+                server_id,
+                agent_id,
+            });
             return;
         }
         cursor.after_seq = update.seq;
@@ -231,26 +280,42 @@ impl State {
     }
 
     pub fn withdraw_queued(&mut self, agent_id: &str, id: &str, edit: bool) {
-        if self.queue_item_busy(agent_id, id) {
+        self.withdraw_queued_host(None, agent_id, id, edit);
+    }
+
+    pub(crate) fn withdraw_queued_key(&mut self, key: &ComposerDraftKey, id: &str, edit: bool) {
+        self.withdraw_queued_host(key.server_id.clone(), &key.agent_id, id, edit);
+    }
+
+    fn withdraw_queued_host(
+        &mut self,
+        server_id: Option<String>,
+        agent_id: &str,
+        id: &str,
+        edit: bool,
+    ) {
+        let owner = queue_key(server_id.as_deref(), agent_id);
+        if self.queue_item_busy(&owner, id) {
             return;
         }
         if !self.live_mode {
-            if let Some(queue) = self.queues.get_mut(agent_id)
+            if let Some(queue) = self.queues.get_mut(&owner)
                 && let Some(index) = queue.items.iter().position(|item| item.id == id)
             {
                 let item = queue.items.remove(index);
                 if edit {
-                    self.restore_queued(agent_id, item);
+                    self.restore_queued_host(server_id.as_deref(), agent_id, item);
                 }
             }
             return;
         }
         if self.queue_command(BridgeCommand::WithdrawQueued {
+            server_id,
             agent_id: agent_id.into(),
             message_id: id.into(),
             edit,
         }) && !edit
-            && let Some(queue) = self.queues.get_mut(agent_id)
+            && let Some(queue) = self.queues.get_mut(&owner)
         {
             queue.hidden.insert(id.into());
             queue.refresh();
@@ -258,11 +323,20 @@ impl State {
     }
 
     pub fn promote_queued(&mut self, agent_id: &str, id: &str) {
-        if self.queue_item_busy(agent_id, id) {
+        self.promote_queued_host(None, agent_id, id);
+    }
+
+    pub(crate) fn promote_queued_key(&mut self, key: &ComposerDraftKey, id: &str) {
+        self.promote_queued_host(key.server_id.clone(), &key.agent_id, id);
+    }
+
+    fn promote_queued_host(&mut self, server_id: Option<String>, agent_id: &str, id: &str) {
+        let owner = queue_key(server_id.as_deref(), agent_id);
+        if self.queue_item_busy(&owner, id) {
             return;
         }
         if !self.live_mode {
-            if let Some(queue) = self.queues.get_mut(agent_id)
+            if let Some(queue) = self.queues.get_mut(&owner)
                 && let Some(index) = queue.items.iter().position(|item| item.id == id)
             {
                 queue.items.drain(..=index);
@@ -274,27 +348,45 @@ impl State {
             _ => ActiveTurnBehavior::Steer,
         };
         self.queue_command(BridgeCommand::PromoteQueued {
+            server_id,
             agent_id: agent_id.into(),
             message_id: id.into(),
             behavior,
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_queued(&mut self, agent_id: &str, item: QueuedItem) {
+        self.restore_queued_host(None, agent_id, item);
+    }
+
+    pub(crate) fn restore_queued_host(
+        &mut self,
+        server_id: Option<&str>,
+        agent_id: &str,
+        item: QueuedItem,
+    ) {
         // The user can switch tabs while the host is answering.
-        let Some(workspace) = self
-            .workspaces
-            .iter()
-            .find(|ws| ws.agents.iter().any(|agent| agent.id == agent_id))
-        else {
-            self.visible_error = Some(VisibleError {
-                title: tr(self.settings.lang(), FAILED_TO_SEND).into(),
-                message: item.text,
-            });
-            return;
+        let key = match server_id {
+            Some(server_id) => ComposerDraftKey::remote(server_id, agent_id),
+            None => {
+                let Some(workspace) = self
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.agents.iter().any(|agent| agent.id == agent_id))
+                else {
+                    self.visible_error = Some(VisibleError {
+                        title: tr(self.settings.lang(), FAILED_TO_SEND).into(),
+                        message: item.text,
+                    });
+                    return;
+                };
+                ComposerDraftKey::new(&workspace.id, agent_id)
+            }
         };
-        let key = ComposerDraftKey::new(&workspace.id, agent_id);
-        let server_id = crate::state::displayed_host(self).map(str::to_owned);
+        let server_id = server_id
+            .map(str::to_owned)
+            .or_else(|| crate::state::displayed_host(self).map(str::to_owned));
         let now = Instant::now();
         let attachments = item
             .attachments
