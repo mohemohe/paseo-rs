@@ -3321,6 +3321,17 @@ impl State {
         }
     }
 
+    /// Re-reads the displayed remote agent's latest page, for example when the window returns
+    /// to the front so attention changes from while it was hidden are picked up.
+    pub(crate) fn refresh_remote_agent(&mut self) {
+        if self.live_mode
+            && self.is_connected()
+            && self.remote_agent.as_ref().is_some_and(|view| !view.loading)
+        {
+            self.request_remote_agent(None);
+        }
+    }
+
     pub(crate) fn load_older_remote_agent(&mut self) {
         let Some(view) = &self.remote_agent else {
             return;

@@ -192,15 +192,20 @@ impl ShownAgent<'_> {
 }
 
 fn shown(state: &State) -> Option<ShownAgent<'_>> {
-    if state.page != Page::Workspace || state.active_tab != ActiveTab::Agent {
+    if state.page != Page::Workspace {
         return None;
     }
+    // The workspace view replaces any tab with the remote agent panel whenever one is open
+    // (see view.rs), including when the active tab is an archived agent.
     if let Some(view) = &state.remote_agent {
         return Some(ShownAgent {
             server_id: Some(view.server_id.as_str()),
             agent_id: view.agent_id.as_str(),
             remote: true,
         });
+    }
+    if state.active_tab != ActiveTab::Agent {
+        return None;
     }
     state.selected_agent().map(|a| ShownAgent {
         server_id: host_id(state),
@@ -232,6 +237,11 @@ pub(crate) fn window_focus(state: &mut State, visible: bool, tx: &mut rune::Tx) 
         if visible {
             state.attention.activity();
             state.attention.request_focus();
+            // A remote agent's attention state only changes through its page reply, so
+            // re-read it on return to pick up a turn that finished while hidden (#503).
+            if shown(state).is_some_and(|shown| shown.remote) {
+                state.refresh_remote_agent();
+            }
         }
         state.attention.visibility_changed = iso8601_now();
         state.attention.next = None;
@@ -749,6 +759,72 @@ mod tests {
                     })
                 )
             ]
+        );
+    }
+
+    #[test]
+    fn remote_agent_view_is_shown_while_an_archived_tab_is_active() {
+        let (mut rt, _rx) = live();
+        rt.state.active_tab = ActiveTab::Other(crate::state::WorkspaceTab::ArchivedAgent {
+            agent_id: rt.state.selected_agent.clone(),
+        });
+        assert_eq!(shown(&rt.state), None);
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        assert!(matches!(
+            shown(&rt.state),
+            Some(ShownAgent {
+                server_id: Some("remote"),
+                agent_id: "agent-remote",
+                remote: true
+            })
+        ));
+    }
+
+    #[test]
+    fn refocus_refreshes_remote_agent_and_clears_new_attention() {
+        let (mut rt, rx) = live();
+        let mut view = remote_view("agent-remote", false);
+        view.session.requires_attention = false;
+        rt.state.remote_agent = Some(view);
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        let mut request_id = None;
+        for command in rx.try_iter() {
+            if let BridgeCommand::FetchRemoteAgent {
+                server_id,
+                agent_id,
+                request_id: id,
+                before,
+            } = command
+            {
+                assert_eq!(server_id, "remote");
+                assert_eq!(agent_id, "agent-remote");
+                assert!(before.is_none());
+                request_id = Some(id);
+            }
+        }
+        let request_id = request_id.expect("refocus re-reads the displayed remote agent");
+        assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            request_id,
+            Ok(crate::bridge::RemoteAgentPage {
+                requires_attention: Some(true),
+                attention_reason: Some("finished".into()),
+                ..Default::default()
+            }),
+        );
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            commands.contains(&BridgeCommand::ClearRemoteAgentAttention {
+                server_id: "remote".into(),
+                agent_id: "agent-remote".into(),
+            }),
+            "{commands:?}"
         );
     }
 
