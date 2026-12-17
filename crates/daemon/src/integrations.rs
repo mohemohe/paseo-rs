@@ -476,22 +476,10 @@ impl ClaudeUsageBackend for SystemClaudeUsageBackend {
         );
         let url = format!("https://api.anthropic.com/api/oauth/{path}");
         let max_time = CLAUDE_OAUTH_TIMEOUT.as_secs().to_string();
+        let args = claude_usage_curl_args(&url, &max_time);
         let output = run_bounded(
             Path::new("curl"),
-            &[
-                "--silent",
-                "--show-error",
-                "--max-time",
-                &max_time,
-                "--config",
-                "-",
-                // Through an HTTPS proxy, curl would otherwise print the
-                // proxy's CONNECT response block first.
-                "--suppress-connect-headers",
-                "--dump-header",
-                "-",
-                url.as_str(),
-            ],
+            &args,
             Path::new("/"),
             &[],
             Some(config.as_bytes()),
@@ -507,6 +495,26 @@ impl ClaudeUsageBackend for SystemClaudeUsageBackend {
         parse_http_response(&output.stdout)
             .ok_or_else(|| "Claude usage request returned no HTTP response".to_owned())
     }
+}
+
+/// `curl` arguments for the Claude OAuth API request. `-q` must be argv[0] so curl
+/// ignores the user's `~/.curlrc` (e.g. `--trace` would log the stdin token to a file).
+fn claude_usage_curl_args<'a>(url: &'a str, max_time: &'a str) -> Vec<&'a str> {
+    vec![
+        "-q",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        max_time,
+        "--config",
+        "-",
+        // Through an HTTPS proxy, curl would otherwise print the
+        // proxy's CONNECT response block first.
+        "--suppress-connect-headers",
+        "--dump-header",
+        "-",
+        url,
+    ]
 }
 
 /// Splits `curl --dump-header -` output into the final response's status,
@@ -723,6 +731,13 @@ mod tests {
                 "data":data, "sound":"default", "priority":"high"
             }])
         );
+    }
+
+    #[test]
+    fn claude_usage_curl_disables_curlrc_as_first_argument() {
+        let args = claude_usage_curl_args("https://api.anthropic.com/api/oauth/usage", "30");
+        assert_eq!(args.first().copied(), Some("-q"));
+        assert!(args.windows(2).any(|pair| pair == ["--config", "-"]));
     }
 
     #[test]

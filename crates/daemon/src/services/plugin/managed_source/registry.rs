@@ -193,9 +193,12 @@ struct HttpResponse {
 }
 
 /// curl arguments for a registry request. The Authorization header is read from stdin
-/// (`--header @-`) so the credential never appears in process arguments.
+/// (`--header @-`) so the credential never appears in process arguments. `-q` must be
+/// the first argument so curl ignores the user's `~/.curlrc` (e.g. `--trace` logging
+/// the stdin header to a file).
 fn registry_curl_args(url: &str, has_authorization: bool, install_intent: bool) -> Vec<String> {
     let mut args = vec![
+        "-q".to_owned(),
         "--silent".to_owned(),
         "--show-error".to_owned(),
         "--max-time".to_owned(),
@@ -233,13 +236,22 @@ async fn fetch_registry(
     authorization: Option<&str>,
     install_intent: bool,
 ) -> Result<HttpResponse, ()> {
+    fetch_registry_with_curl(Path::new("curl"), url, authorization, install_intent).await
+}
+
+async fn fetch_registry_with_curl(
+    program: &Path,
+    url: &str,
+    authorization: Option<&str>,
+    install_intent: bool,
+) -> Result<HttpResponse, ()> {
     if authorization.is_some_and(|value| value.contains(['\r', '\n'])) {
         return Err(());
     }
     let args = registry_curl_args(url, authorization.is_some(), install_intent);
     let stdin = registry_curl_stdin(authorization);
     let output = run_process_with_stdin(
-        Path::new("curl"),
+        program,
         &args,
         None,
         &[],
@@ -672,6 +684,81 @@ mod tests {
         let args = registry_curl_args("https://registry.example/index.json", false, false);
         assert!(!args.iter().any(|argument| argument == "@-"));
         assert!(registry_curl_stdin(None).is_none());
+    }
+
+    #[test]
+    fn registry_curl_disables_curlrc_as_first_argument() {
+        for has_authorization in [true, false] {
+            for install_intent in [true, false] {
+                let args = registry_curl_args(
+                    "https://registry.example/plugins/acme/example.json",
+                    has_authorization,
+                    install_intent,
+                );
+                assert_eq!(
+                    args.first().map(String::as_str),
+                    Some("-q"),
+                    "curl must be started with -q as argv[0] (has_authorization={has_authorization})"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_registry_process_boundary_keeps_secret_in_stdin_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let argv_path = dir.path().join("argv.txt");
+        let stdin_path = dir.path().join("stdin.txt");
+        let script_path = dir.path().join("fake-curl.sh");
+        let script = format!(
+            "#!/bin/sh\n: > '{argv}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{argv}'; done\ncat > '{stdin}'\nprintf '{{\"plugins\":[]}}\\n__PASEO_STATUS__200'\n",
+            argv = argv_path.display(),
+            stdin = stdin_path.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let secret = "Bearer boundary-secret-token";
+        let response = fetch_registry_with_curl(
+            &script_path,
+            "https://registry.example/plugins/acme/example.json",
+            Some(secret),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, r#"{"plugins":[]}"#);
+
+        let argv_text = std::fs::read_to_string(&argv_path).unwrap();
+        let argv: Vec<&str> = argv_text.lines().collect();
+        assert_eq!(
+            argv.first().copied(),
+            Some("-q"),
+            "process argv must start with -q: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|argument| argument.contains("boundary-secret-token")),
+            "secret leaked into argv: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|argument| argument.starts_with("Authorization:")),
+            "Authorization header leaked into argv: {argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--header" && pair[1] == "@-")
+        );
+
+        let stdin_text = std::fs::read_to_string(&stdin_path).unwrap();
+        assert_eq!(stdin_text, format!("Authorization: {secret}\n"));
     }
 
     #[tokio::test]
