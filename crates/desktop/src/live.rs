@@ -51,6 +51,12 @@ pub(crate) fn onboarding_store_readable(path: &std::path::Path) -> bool {
     }
 }
 
+/// Only the primary window owns the notification click waker: it lives for the whole app, so a
+/// project window closing later cannot leave a dead waker behind.
+fn registers_click_waker(role: WindowRole) -> bool {
+    role == WindowRole::Primary
+}
+
 /// `AppSpec::setup` hook for the real desktop app. Headless/scene tooling never installs this
 /// hook; the `is_headless` guard is retained as a second line of defense.
 pub(crate) fn setup(state: &mut State, waker: Waker) {
@@ -59,7 +65,14 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     }
     state.enter_live_mode();
     state.attention.enable_os_notifications();
-    crate::notifications::set_click_waker(waker.clone());
+    let role = if state.initial_project.is_some() {
+        WindowRole::Project
+    } else {
+        WindowRole::Primary
+    };
+    if registers_click_waker(role) {
+        crate::notifications::set_click_waker(waker.clone());
+    }
     state.compose.set_waker(waker.clone());
     state.editors.clear();
     state.preferred_editor = None;
@@ -67,11 +80,6 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.support.home = options.home.clone();
     let home = options.home.clone();
     state.editor_detection = Some(background(move || editors::detect_editors(&home)));
-    let role = if state.initial_project.is_some() {
-        WindowRole::Project
-    } else {
-        WindowRole::Primary
-    };
     load_window_stores(state, &options.home, role);
     match bridge::spawn_for_window(options, waker, role, state.bridge_lang.clone()) {
         Ok(handle) => {
@@ -1418,6 +1426,12 @@ mod host_tests {
     use super::*;
     use crate::state::{ServerInfoView, request_daemon_restart, request_host_providers};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn only_the_primary_window_registers_the_click_waker() {
+        assert!(registers_click_waker(WindowRole::Primary));
+        assert!(!registers_click_waker(WindowRole::Project));
+    }
 
     #[test]
     fn sidebar_project_window_cannot_overwrite_primary_files() {
