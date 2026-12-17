@@ -182,7 +182,7 @@ pub(crate) struct GhCli<'a> {
 
 impl GhCli<'_> {
     pub(super) fn run(&self, args: &[&str]) -> Result<String, GhError> {
-        command_result(args, self.output(args)?)
+        command_result(self.output(args)?)
     }
 
     fn output(&self, args: &[&str]) -> Result<CommandOutput, GhError> {
@@ -193,7 +193,7 @@ impl GhCli<'_> {
                 io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => GhError::Missing,
                 _ => GhError::Command {
                     stderr: String::new(),
-                    message: format!("gh {} failed: {error}", args.join(" ")),
+                    message: format!("gh failed: {error}"),
                 },
             }
         })
@@ -389,15 +389,14 @@ impl GhCli<'_> {
     }
 }
 
-fn command_result(args: &[&str], output: CommandOutput) -> Result<String, GhError> {
+fn command_result(output: CommandOutput) -> Result<String, GhError> {
     if output.success {
         return Ok(output.stdout);
     }
     let stderr = output.stderr.trim().to_owned();
     Err(GhError::Command {
         message: format!(
-            "gh {} failed (exit code: {}): {}",
-            args.join(" "),
+            "gh failed (exit code: {}): {}",
             output
                 .code
                 .map_or_else(|| "none".to_owned(), |code| code.to_string()),

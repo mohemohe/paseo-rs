@@ -156,6 +156,7 @@ impl GitRuntimeService {
             .and_then(|f| f.pull_request.as_ref())
             .ok_or_else(|| unknown(NO_NUMBER))?;
         let number = pr.number.ok_or_else(|| unknown(NO_NUMBER))?.to_string();
+        let url = pr.url.clone();
         let status = normalize_pr_status(pr, fresh.forge_id().as_deref());
         let inner = self.inner.clone();
         let path = cwd.to_owned();
@@ -170,7 +171,7 @@ impl GitRuntimeService {
                         program: &inner.gh_program,
                         cwd,
                     };
-                    gh.run(&["pr", "merge", &number, &flag])
+                    gh.run(&["pr", "merge", &url, &flag])
                         .map_err(|e| unknown(e.message()))?;
                 }
                 ForgeTarget::GitLab { web_host } => {
