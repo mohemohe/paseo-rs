@@ -216,7 +216,6 @@ pub(crate) struct PluginRuntimeController {
     shutting_down: watch::Sender<bool>,
     host: Host,
     rpc_timeout: Duration,
-    restart_backoff: Duration,
     inflight_starts: InFlightStartTracker,
 }
 
@@ -243,7 +242,6 @@ impl PluginRuntimeController {
             shutting_down: watch::channel(false).0,
             host: Host::discover(),
             rpc_timeout: PLUGIN_RPC_TIMEOUT,
-            restart_backoff: Duration::from_millis(500),
             inflight_starts: InFlightStartTracker::default(),
         }
     }
@@ -414,7 +412,6 @@ impl PluginRuntimeController {
                 sink,
                 self.shutting_down.subscribe(),
                 self.agent.clone(),
-                self.restart_backoff,
             )
             .await?;
             let changes = process.phase_changes();

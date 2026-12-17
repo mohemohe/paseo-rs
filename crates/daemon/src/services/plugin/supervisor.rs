@@ -1,6 +1,6 @@
 //! One supervisor task per enabled server contribution. It is the sole owner
-//! of the child and reaps it before it can start another generation.
-use std::collections::{BTreeMap, VecDeque};
+//! of the child and reaps it on exit.
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -24,8 +24,6 @@ use super::runtime_controller::WorktreeCall;
 use super::subscriptions::Events;
 use crate::services::agent::AgentService;
 
-const RESTART_WINDOW: Duration = Duration::from_secs(60);
-const MAX_RESTARTS: usize = 3;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -85,7 +83,7 @@ impl Host {
     }
 }
 
-// Shared across fresh supervisors (reload/enable) and automatic child restarts.
+// Shared across fresh supervisors (reload/enable).
 pub(super) fn next_instance() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -125,7 +123,6 @@ struct Request {
 }
 
 enum Cancellation {
-    AgentTool,
     Hook,
     Worktree,
 }
@@ -140,8 +137,6 @@ struct Pending {
 #[derive(Clone)]
 pub(super) struct Process {
     phase: watch::Receiver<Phase>,
-    // Never reuse a subscription id after a restart. A late release must not
-    // address a subscription on the replacement child.
     next_id: Arc<AtomicU64>,
     calls: mpsc::UnboundedSender<Call>,
     stop: watch::Sender<Option<Instant>>,
@@ -155,7 +150,6 @@ impl Process {
         log: PluginLogSink,
         shutting_down: watch::Receiver<bool>,
         agent: Option<AgentService>,
-        backoff: Duration,
     ) -> Result<Self, String> {
         let (phase_tx, phase) = watch::channel(Phase::Starting);
         let (calls, requests) = mpsc::unbounded_channel();
@@ -172,9 +166,9 @@ impl Process {
             shutting_down,
             calls: requests,
             ready: Some(ready),
-            generation: 0,
+            generation: next_instance(),
         };
-        let done = tokio::spawn(supervisor.run(backoff))
+        let done = tokio::spawn(supervisor.run())
             .map(|result| result.map_err(|e| format!("plugin supervisor failed: {e}"))?)
             .boxed()
             .shared();
@@ -191,7 +185,7 @@ impl Process {
         Ok(process)
     }
 
-    /// Observe crash/restart transitions without keeping the process alive.
+    /// Observe worker failure without keeping the process alive.
     /// Initial readiness is announced when the controller publishes the catalog.
     pub(super) fn phase_changes(&self) -> impl futures_util::Stream<Item = ()> + Send + 'static {
         let mut phase = self.phase.clone();
@@ -298,9 +292,7 @@ impl Process {
         match response.await {
             Ok(Reply::Rpc(Ok(PluginOutput::Json(value)))) => Ok(value),
             Ok(Reply::Error(message)) => Err(message),
-            Ok(Reply::Rpc(Err(PluginError::WorkerExited { .. })) | Reply::Stopped) | Err(_) => {
-                Err(unavailable())
-            }
+            Ok(Reply::Stopped) | Err(_) => Err(unavailable()),
             Ok(Reply::Rpc(Err(error))) => Err(error.to_string()),
             Ok(Reply::Rpc(Ok(PluginOutput::Binary(_)))) => {
                 Err("expected JSON lifecycle result".into())
@@ -514,53 +506,35 @@ impl Supervisor {
         self.stop.borrow().is_none() && !*self.shutting_down.borrow() && !self.calls.is_closed()
     }
 
-    async fn run(mut self, backoff: Duration) -> Result<(), String> {
-        let mut attempts = VecDeque::<Instant>::new();
-        while self.desired() {
-            self.generation = next_instance();
-            let mut pending = BTreeMap::new();
-            let result = self.run_child(&mut pending).await;
-            if let Some(ready) = self.ready.take() {
-                // Startup errors (including invalid contributions) are
-                // reported directly to install, never retried as crashes.
-                let _ = ready.send(Err(result
-                    .err()
-                    .unwrap_or_else(|| "plugin start cancelled".into())));
-                return Ok(());
-            }
-            if !self.desired() {
-                self.reject(pending, None);
-                return result;
-            }
-
-            let error = PluginError::WorkerExited {
-                plugin_id: self.bundle.plugin_id.clone(),
-            };
-            let detail = result.err().unwrap_or_else(|| "unexpected shutdown".into());
-            self.log.emit(
-                PluginLogStream::Stderr,
-                format!("[paseo] {error} ({detail})"),
-            );
-            self.phase.send_replace(Phase::Failed(error.to_string()));
-            self.reject(pending, Some(error));
-
-            let now = Instant::now();
-            attempts.retain(|at| now.duration_since(*at) < RESTART_WINDOW);
-            if attempts.len() >= MAX_RESTARTS {
-                self.log.emit(
-                    PluginLogStream::Stderr,
-                    "[paseo] Plugin restart limit reached (3 in 60s)",
-                );
-                break;
-            }
-            let delay = backoff * (1 << attempts.len());
-            tokio::select! {
-                _ = self.stop.changed() => break,
-                _ = self.shutting_down.changed() => break,
-                _ = tokio::time::sleep(delay) => {}
-            }
-            attempts.push_back(Instant::now());
+    async fn run(mut self) -> Result<(), String> {
+        if !self.desired() {
+            return Ok(());
         }
+        let mut pending = BTreeMap::new();
+        let result = self.run_child(&mut pending).await;
+        if let Some(ready) = self.ready.take() {
+            // Startup errors (including invalid contributions) are
+            // reported directly to install, never retried as crashes.
+            let _ = ready.send(Err(result
+                .err()
+                .unwrap_or_else(|| "plugin start cancelled".into())));
+            return Ok(());
+        }
+        if !self.desired() {
+            self.reject(pending, None);
+            return result;
+        }
+
+        let error = PluginError::WorkerExited {
+            plugin_id: self.bundle.plugin_id.clone(),
+        };
+        let detail = result.err().unwrap_or_else(|| "unexpected shutdown".into());
+        self.log.emit(
+            PluginLogStream::Stderr,
+            format!("[paseo] {error} ({detail})"),
+        );
+        self.phase.send_replace(Phase::Failed(error.to_string()));
+        self.reject(pending, Some(error));
         Ok(())
     }
 
@@ -611,11 +585,9 @@ impl Supervisor {
         // Scoped to this generation. EOF on each event stream also notifies
         // the session when the child dies without a subscription.closed.
         // A slow database or subscriber must not stall the child watchdog.
-        // Dropping the set cancels outstanding work on a worker restart.
+        // Dropping the set cancels outstanding work when the worker exits.
         let mut host_calls = tokio::task::JoinSet::new();
         let mut subscriptions = BTreeMap::<u64, Events>::new();
-        // Only a blocked worker needs escalation. The caller never waits for this ack.
-        let mut cancel_deadlines = BTreeMap::<u64, Instant>::new();
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
         loop {
@@ -626,7 +598,6 @@ impl Supervisor {
             let deadline = stopping
                 .or_else(|| (!initialized).then_some(init_deadline))
                 .or_else(|| first.map(|(_, at)| at));
-            let cancel_deadline = cancel_deadlines.values().min().copied();
             tokio::select! {
                 biased;
                 changed = self.stop.changed() => {
@@ -638,10 +609,6 @@ impl Supervisor {
                     stopping = *self.stop.borrow_and_update();
                 }
                 _ = self.shutting_down.changed(), if !initialized && stopping.is_none() => break,
-                _ = sleep_until(cancel_deadline.unwrap_or(init_deadline)), if cancel_deadline.is_some() && stopping.is_none() => {
-                    reason = Some("plugin lifecycle cancellation timed out".into());
-                    break;
-                }
                 _ = sleep_until(deadline.unwrap_or(init_deadline)), if deadline.is_some() => {
                     if stopping.is_some() {
                         reason = Some("plugin shutdown timed out".to_string());
@@ -650,21 +617,17 @@ impl Supervisor {
                         let message = format!("Plugin RPC timed out: {}.{}", self.bundle.plugin_id, call.method);
                         self.log.emit(PluginLogStream::Stderr, format!("[paseo] {message}"));
                         let _ = call.reply.send(Reply::Error(message));
+                        // Cancellation is best effort. Late replies have no pending entry.
+                        if subscriptions.remove(&id).is_some() {
+                            let _ = commands.send(PluginHostCommand::Release { subscription_id: id });
+                        }
                         if let Some(kind) = call.cancellation {
                             let _ = commands.send(match kind {
-                                Cancellation::AgentTool => {
-                                    // An expired tool must not take down the worker, even
-                                    // if its JS handler cannot acknowledge cancellation.
-                                    let _ = commands.send(PluginHostCommand::HookCancel { request_id: id });
-                                    continue;
-                                }
                                 Cancellation::Hook => PluginHostCommand::HookCancel { request_id: id },
                                 Cancellation::Worktree => PluginHostCommand::WorktreeCancel { request_id: id },
                             });
-                            cancel_deadlines.insert(id, Instant::now() + Duration::from_millis(250));
-                            continue;
                         }
-                        reason = Some("RPC deadline exceeded".into());
+                        continue;
                     } else {
                         reason = Some("plugin host initialization timed out".into());
                     }
@@ -704,8 +667,6 @@ impl Supervisor {
                             });
                             if let Some(ready) = self.ready.take() {
                                 let _ = ready.send(Ok(()));
-                            } else {
-                                self.log.emit(PluginLogStream::Stdout, "[paseo] Plugin restarted");
                             }
                         }
                         Some(PluginHostEvent::NotificationSend { request_id, input })
@@ -727,9 +688,7 @@ impl Supervisor {
                                 false
                             });
                         }
-                        Some(PluginHostEvent::LifecycleCanceled { request_id }) => {
-                            cancel_deadlines.remove(&request_id);
-                        }
+                        Some(PluginHostEvent::LifecycleCanceled { .. }) => {}
                         Some(PluginHostEvent::LifecycleResult { request_id, reply }) => {
                             if let Some(call) = pending.remove(&request_id) {
                                 let _ = call.reply.send(match reply {
@@ -814,7 +773,7 @@ impl Supervisor {
                     }
                     let Request { request_id, method, command, events, deadline, reply, .. } = call;
                     let cancellation = match &*command {
-                        PluginHostCommand::AgentToolCall { .. } => Some(Cancellation::AgentTool),
+                        PluginHostCommand::AgentToolCall { .. } |
                         PluginHostCommand::AgentOpen { .. } | PluginHostCommand::AgentToolDetach { .. } |
                         PluginHostCommand::Hook { .. } => Some(Cancellation::Hook),
                         PluginHostCommand::WorktreeCreate { .. }

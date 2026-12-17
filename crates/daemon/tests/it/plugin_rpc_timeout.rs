@@ -1,5 +1,5 @@
 //! A plugin RPC that outlives the daemon's 30 second RPC deadline
-//! (upstream `plugins/runtime.ts:72,1140`) must be visible in the plugin's
+//! (upstream `plugins/runtime.ts:72,1145`) must be visible in the plugin's
 //! log tail, not only in the caller's `rpc_error` and `activity_log`.
 
 use crate::{plugin_activity, test_paths};
@@ -24,8 +24,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The daemon's plugin RPC deadline is 30 seconds; the timed-out response
 /// must arrive well before this bound.
 const RPC_TIMEOUT_BOUND: Duration = Duration::from_secs(45);
-/// A successful follow-up RPC must arrive long before this handler could finish.
-const HANDLER_BUSY_MS: i64 = 90_000;
+/// Leave time for the same worker to finish before the follow-up deadline.
+const HANDLER_BUSY_MS: i64 = 32_000;
 /// Distinctive RPC input that must never reach the plugin log.
 const SECRET_MARKER: &str = "rpc-input-must-not-be-logged";
 
@@ -263,60 +263,44 @@ async fn timed_out_plugin_rpc_is_recorded_in_plugin_log() {
         json!("Error: Plugin RPC timed out: local-example.increment")
     );
 
-    bounded(async {
-        loop {
-            send_session_message(
-                &mut client,
-                json!({
-                    "type": "plugin.logs.get.request",
-                    "requestId": "logs-busy",
-                    "pluginId": "local-example",
-                }),
-            )
-            .await;
-            let SessionOutboundMessage::PluginLogsGetResponse { payload } =
-                receive_session_message(&mut client, TEST_TIMEOUT).await
-            else {
-                panic!("expected plugin logs response");
-            };
-            assert_eq!(payload.request_id, "logs-busy");
-            let entries = payload
-                .entries
-                .iter()
-                .map(|entry| (entry.stream, entry.message.as_str()))
-                .collect::<Vec<_>>();
-            assert!(
-                entries.starts_with(&[
-                    (PluginLogStream::Stdout, "[paseo] Loading plugin"),
-                    (PluginLogStream::Stdout, "[paseo] Plugin ready"),
-                    (
-                        PluginLogStream::Stderr,
-                        "[paseo] Plugin RPC timed out: local-example.increment"
-                    ),
-                ]),
-                "{entries:?}"
-            );
-            assert!(
-                entries
-                    .iter()
-                    .all(|(_, message)| !message.contains(SECRET_MARKER)),
-                "plugin log must not contain RPC input"
-            );
-            if entries.contains(&(PluginLogStream::Stdout, "[paseo] Plugin restarted")) {
-                assert_eq!(entries.len(), 5);
-                assert_eq!(entries[3].0, PluginLogStream::Stderr);
-                assert!(
-                    entries[3]
-                        .1
-                        .contains("Plugin process exited: local-example")
-                );
-                assert!(entries[3].1.contains("RPC deadline exceeded"));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.logs.get.request",
+            "requestId": "logs-busy",
+            "pluginId": "local-example",
+        }),
+    )
     .await;
+    let SessionOutboundMessage::PluginLogsGetResponse { payload } =
+        receive_session_message(&mut client, TEST_TIMEOUT).await
+    else {
+        panic!("expected plugin logs response");
+    };
+    assert_eq!(payload.request_id, "logs-busy");
+    let entries = payload
+        .entries
+        .iter()
+        .map(|entry| (entry.stream, entry.message.as_str()))
+        .collect::<Vec<_>>();
+    assert!(
+        entries.starts_with(&[
+            (PluginLogStream::Stdout, "[paseo] Loading plugin"),
+            (PluginLogStream::Stdout, "[paseo] Plugin ready"),
+            (
+                PluginLogStream::Stderr,
+                "[paseo] Plugin RPC timed out: local-example.increment"
+            ),
+        ]),
+        "{entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|(_, message)| !message.contains(SECRET_MARKER)),
+        "plugin log must not contain RPC input"
+    );
+    assert_eq!(entries.len(), 3);
 
     send_session_message(
         &mut client,
@@ -339,7 +323,7 @@ async fn timed_out_plugin_rpc_is_recorded_in_plugin_log() {
                 }))
             );
         }
-        other => panic!("expected RPC from replacement host, received {other:?}"),
+        other => panic!("expected RPC from original host, received {other:?}"),
     }
 
     timeout(RPC_TIMEOUT_BOUND, handle.shutdown())
