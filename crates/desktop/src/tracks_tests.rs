@@ -385,7 +385,8 @@ fn expanded_unresolved_child_tool_shows_cancellation_without_settling() {
     assert!(
         rt.elements()
             .iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some("ツールの呼び出しがキャンセルされました"))
+            .any(|e| !e.exiting
+                && e.text.as_deref() == Some("ツールの呼び出しがキャンセルされました"))
     );
     let stored = &rt.state.child_timeline().unwrap().entries[0];
     assert_eq!(stored.body, "Tool call running");

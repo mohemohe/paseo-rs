@@ -441,7 +441,9 @@ fn direct_host(endpoint: &str) -> Option<String> {
     if target.local {
         return None;
     }
-    if !authority.ends_with(']') && let Some((host, _)) = authority.rsplit_once(':') {
+    if !authority.ends_with(']')
+        && let Some((host, _)) = authority.rsplit_once(':')
+    {
         return Some(host.to_owned());
     }
     Some(authority)

@@ -267,7 +267,9 @@ async fn palette_selection_opens_counter_tab() {
     let mut state = State::default();
     let workspace = state.selected_workspace().unwrap().clone();
     let poll = bridge::composer_test_channels(&mut state, bridge.commands.clone(), rx);
-    state.connection = ConnectionStatus::Connected { endpoint: "fixture".into() };
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "fixture".into(),
+    };
     state.selected_workspace = workspace.id.clone();
     state.workspaces.push(workspace);
     state.plugin_runtime_snapshots.push(plugin);
@@ -277,7 +279,10 @@ async fn palette_selection_opens_counter_tab() {
     rt.frame(0.016);
     rt.key(KeyEvent {
         key: Key::Command('k'),
-        mods: Mods { cmd: true, ..Mods::default() },
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
     });
     rt.frame(0.016);
     let key = "command-center-action-local-example:open-counter";

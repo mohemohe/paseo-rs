@@ -53,7 +53,12 @@ fn manual_workspace_drag_and_number_badges() {
     let mut state = State::default();
     state.workspaces[0].pinned_at = Some("2026-12-02T00:00:00Z".into());
     let mut rt = runtime(state);
-    drag_sidebar(&mut rt, "workspace-ws-paseo", "workspace-ws-archlinux", true);
+    drag_sidebar(
+        &mut rt,
+        "workspace-ws-paseo",
+        "workspace-ws-archlinux",
+        true,
+    );
     assert_eq!(
         rt.state.prefs.sidebar_order().pinned_workspace_order,
         [":ws-archlinux", ":ws-paseo"]
@@ -197,8 +202,12 @@ fn sidebar_display_choices_control_independent_row_details() {
     settings.sidebar_row_items.change_request = false;
     settings.sidebar_checks_display = SidebarChecksDisplay::Icon;
     rt.frame(0.016);
-    for key in ["workspace-ws-paseo-branch", "workspace-ws-paseo-project",
-                "workspace-ws-paseo-diff", "workspace-ws-awayuki-spec-checks"] {
+    for key in [
+        "workspace-ws-paseo-branch",
+        "workspace-ws-paseo-project",
+        "workspace-ws-paseo-diff",
+        "workspace-ws-awayuki-spec-checks",
+    ] {
         assert!(rt.find(key).is_some(), "{key}");
     }
     assert!(rt.find("workspace-ws-awayuki-spec-pr").is_none());
@@ -2789,7 +2798,11 @@ fn sidebar_archived_preview_is_independent_from_history_search() {
     crate::state::apply_server_info(&mut state, archive_server());
     let next_list = || {
         commands.try_iter().find_map(|command| match command {
-            BridgeCommand::ListArchivedWorkspaces { query, include_background, reply } => Some((query, include_background, reply)),
+            BridgeCommand::ListArchivedWorkspaces {
+                query,
+                include_background,
+                reply,
+            } => Some((query, include_background, reply)),
             _ => None,
         })
     };
@@ -2862,7 +2875,9 @@ fn sidebar_archived_restores_once_and_refreshes_after_each_change() {
             error: None,
         },
     );
-    let Ok(BridgeCommand::ListArchivedWorkspaces { query: None, reply, .. }) = commands.try_recv()
+    let Ok(BridgeCommand::ListArchivedWorkspaces {
+        query: None, reply, ..
+    }) = commands.try_recv()
     else {
         panic!("missing refresh after archive");
     };
@@ -2895,7 +2910,9 @@ fn sidebar_archived_restores_once_and_refreshes_after_each_change() {
 #[test]
 fn sidebar_archived_visibility_language_and_navigation() {
     let mut state = State::default();
-    state.workspaces.retain(|ws| ws.id == state.selected_workspace);
+    state
+        .workspaces
+        .retain(|ws| ws.id == state.selected_workspace);
     let mut rt = runtime(state);
     assert!(rt.find("sidebar-archived-header").is_none());
     assert!(rt.find("sidebar-show-all-archived").is_none());
@@ -2912,9 +2929,8 @@ fn sidebar_archived_visibility_language_and_navigation() {
     });
     rt.frame(0.016);
     assert_eq!(crate::shortcuts::sidebar_workspace_order(&rt.state), order);
-    let [new, middle, old] = ["new", "middle", "old"].map(|id| {
-        rt.presented(&format!("sidebar-archived-{id}")).unwrap().0[1]
-    });
+    let [new, middle, old] = ["new", "middle", "old"]
+        .map(|id| rt.presented(&format!("sidebar-archived-{id}")).unwrap().0[1]);
     assert!(new < middle && middle < old);
     let tree = rt.accessibility_tree();
     for (key, label) in [

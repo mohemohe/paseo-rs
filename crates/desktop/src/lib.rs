@@ -81,24 +81,26 @@ pub use state::State;
 /// sidebar first refusal before the focused composer can interrupt a running agent.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_icons.begin_frame(cx.env().scale);
-    plugin_icons::with_frame(state, || view::view(state, cx)).on_key_preview(|state: &mut State, event, tx| {
-        state.attention.activity();
-        if state.support.dialog.is_some() {
-            return support_key(state, event, tx);
-        }
-        if state.import_session.is_some() {
-            return false;
-        }
-        if shortcuts::preview(state, event, tx) {
-            return true;
-        }
-        if event.key != Key::Escape || !tx.focus_within(view::COMPOSER_INPUT_KEY) {
-            return false;
-        }
-        state.open_menu.take().is_some()
-            || state.command_center.take().is_some()
-            || sidebar_rows::on_key(state, event, tx)
-    })
+    plugin_icons::with_frame(state, || view::view(state, cx)).on_key_preview(
+        |state: &mut State, event, tx| {
+            state.attention.activity();
+            if state.support.dialog.is_some() {
+                return support_key(state, event, tx);
+            }
+            if state.import_session.is_some() {
+                return false;
+            }
+            if shortcuts::preview(state, event, tx) {
+                return true;
+            }
+            if event.key != Key::Escape || !tx.focus_within(view::COMPOSER_INPUT_KEY) {
+                return false;
+            }
+            state.open_menu.take().is_some()
+                || state.command_center.take().is_some()
+                || sidebar_rows::on_key(state, event, tx)
+        },
+    )
 }
 
 /// The sans family stack: the bundled Inter for Latin text, then Hiragino Kaku Gothic ProN for
@@ -129,7 +131,10 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let badges_changed = shortcuts::poll_badges(state, seconds);
     let expired = state.timeline_copy.expire(seconds);
     let math_changed = view::session::math_changed();
-    let images_changed = state.compose.markdown_images.poll(&state.compose.image_cache);
+    let images_changed = state
+        .compose
+        .markdown_images
+        .poll(&state.compose.image_cache);
     workspace_switcher::poll(state, seconds, tx)
         || expired
         || math_changed
@@ -243,13 +248,19 @@ fn fallback_enabled(id: &str, state: &State, tx: &Tx) -> bool {
     use shortcuts::*;
     match id {
         ARCHIVE | UNDO => sidebar_rows::shortcuts_enabled(state, tx),
-        COMPOSER => state.page == state::Page::Workspace
-            && state.command_center.is_none()
-            && state.selected_composer_key().is_some(),
-        INTERRUPT => state.page == state::Page::Workspace
-            && matches!(state.active_tab, state::ActiveTab::Agent)
-            && (composer::can_withdraw(state)
-                || state.selected_agent().is_some_and(|agent| agent.status.can_interrupt())),
+        COMPOSER => {
+            state.page == state::Page::Workspace
+                && state.command_center.is_none()
+                && state.selected_composer_key().is_some()
+        }
+        INTERRUPT => {
+            state.page == state::Page::Workspace
+                && matches!(state.active_tab, state::ActiveTab::Agent)
+                && (composer::can_withdraw(state)
+                    || state
+                        .selected_agent()
+                        .is_some_and(|agent| agent.status.can_interrupt()))
+        }
         NEW_WORKSPACE => state.page != state::Page::Settings && state.command_center.is_none(),
         SIDEBAR => state.page == state::Page::Workspace,
         COMMAND_CENTER => true,
@@ -446,9 +457,11 @@ fn live_app() -> App<State> {
         // Projects can arrive independently, after the initial directory.
         if changed
             && state.projects_loaded
-            && (!loaded || state.projects.iter().any(|p| {
-                !p.view_key.is_empty() && !state.sidebar_order.project_order.contains(&p.view_key)
-            }))
+            && (!loaded
+                || state.projects.iter().any(|p| {
+                    !p.view_key.is_empty()
+                        && !state.sidebar_order.project_order.contains(&p.view_key)
+                }))
         {
             state.sync_sidebar_order();
         }

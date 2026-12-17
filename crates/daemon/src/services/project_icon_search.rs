@@ -109,11 +109,9 @@ impl Search {
                             }
                             None => name == *pattern,
                         })
-                && best
-                    .as_ref()
-                    .is_none_or(|(best_rank, best_name, _)| {
-                        (rank, name) < (*best_rank, best_name.as_str())
-                    })
+                && best.as_ref().is_none_or(|(best_rank, best_name, _)| {
+                    (rank, name) < (*best_rank, best_name.as_str())
+                })
                 && let Ok(target) = entry.path().canonicalize()
                 && self.allowed(&target)
                 && target.is_file()
@@ -193,9 +191,15 @@ mod tests {
             fs::write(root.join(name), b"icon").unwrap();
         }
         let icon = find(home.path(), root).unwrap();
-        assert_eq!(icon.target, root.join("favicon-a.png").canonicalize().unwrap());
+        assert_eq!(
+            icon.target,
+            root.join("favicon-a.png").canonicalize().unwrap()
+        );
         fs::write(root.join("favicon.svg"), b"<svg/>").unwrap();
         let icon = find(home.path(), root).unwrap();
-        assert_eq!(icon.target, root.join("favicon.svg").canonicalize().unwrap());
+        assert_eq!(
+            icon.target,
+            root.join("favicon.svg").canonicalize().unwrap()
+        );
     }
 }

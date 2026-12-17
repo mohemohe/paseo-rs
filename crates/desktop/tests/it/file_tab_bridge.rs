@@ -1,11 +1,11 @@
 //! Exercise the persistent control connection against an isolated, offline host.
 
 use crate::offline_daemon;
-use paseo_daemon::{start_daemon_with_integrations, DaemonConfig};
+use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
 use paseo_desktop::{
     bridge::{
-        spawn, BridgeCommand as Command, BridgeEvent, BridgeOptions, FileBridgeEvent,
-        FileOperation, FileReply, FileRequest, ProjectReply,
+        BridgeCommand as Command, BridgeEvent, BridgeOptions, FileBridgeEvent, FileOperation,
+        FileReply, FileRequest, ProjectReply, spawn,
     },
     state::ConnectionStatus,
 };

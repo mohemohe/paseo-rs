@@ -85,7 +85,11 @@ impl Card<'_> {
         let mut card = col()
             .key(self.id("card"))
             .role("group")
-            .label(trf(self.lang, "{0} の許可リクエストが保留中です", &[&r.tool_name]))
+            .label(trf(
+                self.lang,
+                "{0} の許可リクエストが保留中です",
+                &[&r.tool_name],
+            ))
             .w_full()
             .padding(12.)
             .gap(10.)

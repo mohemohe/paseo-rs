@@ -221,7 +221,10 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     )
     .disabled(creating)
     .help(tr(lang, "新しいワークスペース"))
-    .help_keys(crate::shortcuts::caps(crate::shortcuts::NEW_WORKSPACE, state))
+    .help_keys(crate::shortcuts::caps(
+        crate::shortcuts::NEW_WORKSPACE,
+        state,
+    ))
     .children(checkout)
     .children(
         crate::shortcuts::binding(crate::shortcuts::NEW_WORKSPACE)
@@ -240,7 +243,10 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     .on_press(open_history);
     let search = nav_row("sidebar-search", &icons::SEARCH, tr(lang, "検索"), false, t)
         .help(tr(lang, "検索"))
-        .help_keys(crate::shortcuts::caps(crate::shortcuts::COMMAND_CENTER, state))
+        .help_keys(crate::shortcuts::caps(
+            crate::shortcuts::COMMAND_CENTER,
+            state,
+        ))
         .expanded(state.command_center.is_some())
         .children(
             crate::shortcuts::binding(crate::shortcuts::COMMAND_CENTER)
@@ -288,7 +294,9 @@ pub(super) fn shortcut_chord(mut labels: Vec<String>, t: &Theme) -> El {
     if labels.len() == 1 {
         return shortcut_badge(labels.remove(0), t);
     }
-    row().gap(4.).children(labels.into_iter().map(|label| shortcut_badge(label, t)))
+    row()
+        .gap(4.)
+        .children(labels.into_iter().map(|label| shortcut_badge(label, t)))
 }
 
 fn shortcut_badge(chord: String, t: &Theme) -> El {
@@ -296,11 +304,7 @@ fn shortcut_badge(chord: String, t: &Theme) -> El {
         .py(2.0)
         .radius(6.0)
         .fill(t.surface3.alpha(0.5))
-        .child(
-            text(chord)
-                .font(type_scale::sm())
-                .color(t.foreground_muted),
-        )
+        .child(text(chord).font(type_scale::sm()).color(t.foreground_muted))
 }
 
 fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
@@ -413,14 +417,12 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         .role("listbox")
         .label("Workspaces")
         .w_full();
-    let shortcuts = if state.sidebar_numbers
-        && state.command_center.is_none()
-        && !archive::selecting(state)
-    {
-        crate::shortcuts::sidebar_workspace_order(state)
-    } else {
-        Vec::new()
-    };
+    let shortcuts =
+        if state.sidebar_numbers && state.command_center.is_none() && !archive::selecting(state) {
+            crate::shortcuts::sidebar_workspace_order(state)
+        } else {
+            Vec::new()
+        };
     let cx = ListCx {
         state,
         t,
@@ -1167,8 +1169,12 @@ fn workspace_row(
     };
     let title = match state.settings.workspace_title_source {
         WorkspaceTitleSource::Title => workspace.display_title(),
-        WorkspaceTitleSource::Branch => workspace.branch.as_deref().unwrap_or(workspace.display_title()),
-    }.to_owned();
+        WorkspaceTitleSource::Branch => workspace
+            .branch
+            .as_deref()
+            .unwrap_or(workspace.display_title()),
+    }
+    .to_owned();
     let mut a11y = format!("{title}, {}", workspace.project_name);
     if bucket != StatusBucket::Done {
         a11y.push_str(&format!(", {}", bucket.label(lang)));
@@ -1237,7 +1243,11 @@ fn workspace_row(
             .min_w(0.0)
             .truncate()
     }));
-    let shortcut = cx.shortcuts.iter().take(9).position(|id| id == &workspace.id);
+    let shortcut = cx
+        .shortcuts
+        .iter()
+        .take(9)
+        .position(|id| id == &workspace.id);
     if let Some(index) = shortcut {
         title_row.push_child(
             el().key(format!("workspace-{}-shortcut", workspace.id))
@@ -1253,7 +1263,9 @@ fn workspace_row(
                 ),
         );
     } else if state.settings.sidebar_workspace_trailing == Trailing::Timestamp {
-        if let Some(age) = workspace.status_entered_at.as_deref()
+        if let Some(age) = workspace
+            .status_entered_at
+            .as_deref()
             .and_then(|at| crate::sidebar_model::compact_age(at, state.sidebar_now_ms))
         {
             title_row.push_child(
@@ -1261,12 +1273,17 @@ fn workspace_row(
                     .key(format!("workspace-{}-timestamp", workspace.id))
                     .font(type_scale::sm())
                     .h(20.0)
-                    .color(if selected { t.foreground } else { t.foreground_extra_muted })
+                    .color(if selected {
+                        t.foreground
+                    } else {
+                        t.foreground_extra_muted
+                    })
                     .group_color(t.foreground)
                     .opacity(if busy { 0.0 } else { 1.0 }),
             );
         }
-    } else if let Some(diff) = workspace.diff_stat
+    } else if let Some(diff) = workspace
+        .diff_stat
         .filter(|_| state.settings.sidebar_workspace_trailing == Trailing::Diff)
     {
         title_row.push_child(
@@ -1355,7 +1372,8 @@ fn workspace_row(
             RowGroup::Pins => Some(SidebarDrag::Pin(workspace.id.clone())),
             RowGroup::Project(project)
                 if !workspace.project_id.is_empty()
-                    && state.sidebar_layout.effective_sort() == crate::sidebar_layout::Sort::Manual =>
+                    && state.sidebar_layout.effective_sort()
+                        == crate::sidebar_layout::Sort::Manual =>
             {
                 Some(SidebarDrag::Child(
                     project.avatar_key.clone(),

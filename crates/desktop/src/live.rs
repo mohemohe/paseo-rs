@@ -124,14 +124,20 @@ fn browser_host_availability_is_per_window() {
         state.bridge_commands = Some(commands);
         state.browser_webview_available = true;
         sync_browser_host(&mut state);
-        assert!(matches!(receiver.try_recv(), Ok(BridgeCommand::SetBrowserHost(true))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(BridgeCommand::SetBrowserHost(true))
+        ));
         (state, receiver)
     };
     let (mut first, commands) = window();
     let (_second, other_commands) = window();
     first.browser_webview_available = false;
     sync_browser_host(&mut first);
-    assert!(matches!(commands.try_recv(), Ok(BridgeCommand::SetBrowserHost(false))));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(BridgeCommand::SetBrowserHost(false))
+    ));
     assert!(other_commands.try_recv().is_err());
 }
 
@@ -423,7 +429,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         Ok(plugins) => {
                             let errors: Vec<_> = plugins
                                 .iter()
-                                .filter(|p| p.outcome == paseo_protocol::PluginUpdatePreviewOutcome::Error)
+                                .filter(|p| {
+                                    p.outcome == paseo_protocol::PluginUpdatePreviewOutcome::Error
+                                })
                                 .map(|p| p.error.as_deref().unwrap_or(p.id.as_str()))
                                 .collect();
                             state.remote_settings.plugin_preview_error =
@@ -554,7 +562,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            BridgeEvent::HostProviders { server_id, entries, config } => {
+            BridgeEvent::HostProviders {
+                server_id,
+                entries,
+                config,
+            } => {
                 if state.settings_target_server_id() == Some(&server_id) {
                     // Snapshot reads (including pushes) never complete a write.
                     // HostProviderChange owns the editor until the save settles.
@@ -574,7 +586,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ConnectedHostChange { server_id, result } => {
                 crate::state::apply_connected_host_change(state, server_id, result);
             }
-            BridgeEvent::HostProviderChange { server_id, result, removed } => {
+            BridgeEvent::HostProviderChange {
+                server_id,
+                result,
+                removed,
+            } => {
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.provider_settings;
                     settings.busy = false;
@@ -583,8 +599,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         Ok(config) => {
                             if let Some(config) = config {
                                 if let Some(id) = &settings.selected
-                                    && config[id]["additionalModels"].as_array().is_some_and(|models|
-                                        models.iter().any(|m| m["id"] == settings.model_id.text.trim()))
+                                    && config[id]["additionalModels"].as_array().is_some_and(
+                                        |models| {
+                                            models
+                                                .iter()
+                                                .any(|m| m["id"] == settings.model_id.text.trim())
+                                        },
+                                    )
                                 {
                                     settings.model_id = rune::TextEdit::default();
                                     settings.model_label = rune::TextEdit::default();
@@ -731,9 +752,18 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::WorkspaceCreateFailed { message } => {
                 sidebar_actions::workspace_create_failed(state, message);
             }
-            BridgeEvent::Schedule(id, request, result) => state.schedules_received(&id, request, result),
-            BridgeEvent::PeerFetched { server_id, agent_id, row } => {
-                state.peer_senders.get_mut().insert((server_id, agent_id), row.map(|row| *row));
+            BridgeEvent::Schedule(id, request, result) => {
+                state.schedules_received(&id, request, result)
+            }
+            BridgeEvent::PeerFetched {
+                server_id,
+                agent_id,
+                row,
+            } => {
+                state
+                    .peer_senders
+                    .get_mut()
+                    .insert((server_id, agent_id), row.map(|row| *row));
             }
             BridgeEvent::History {
                 request_id,
@@ -1011,7 +1041,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if state.settings_target_server_id() == Some(&server_id) {
                     crate::state::send_host_command(
                         state,
-                        BridgeCommand::FetchHostProviders { server_id: server_id.clone() },
+                        BridgeCommand::FetchHostProviders {
+                            server_id: server_id.clone(),
+                        },
                     );
                 }
                 composer::catalog_update(state, &server_id, *payload)
@@ -1170,9 +1202,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.turn_overlay.expire(seconds) {
         changed = true;
     }
-    if state.settings.sidebar_workspace_trailing == crate::preferences::SidebarWorkspaceTrailing::Timestamp
+    if state.settings.sidebar_workspace_trailing
+        == crate::preferences::SidebarWorkspaceTrailing::Timestamp
         && state.sidebar_visible()
-        && state.workspaces.iter().any(|w| w.status_entered_at.is_some())
+        && state
+            .workspaces
+            .iter()
+            .any(|w| w.status_entered_at.is_some())
     {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1432,17 +1468,25 @@ mod host_tests {
         state.live_mode = true;
         state.page = crate::state::Page::Settings;
         state.settings_section = crate::state::SettingsSection::Daemon;
-        state.connection = ConnectionStatus::Connecting { endpoint: "local".into() };
+        state.connection = ConnectionStatus::Connecting {
+            endpoint: "local".into(),
+        };
         state.bridge_events = Some(incoming);
         state.bridge_commands = Some(commands);
         let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
-        events.send(BridgeEvent::ServerInfo(ServerInfoView {
-            server_id: "manager".into(),
-            ..Default::default()
-        })).unwrap();
-        events.send(BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
-            endpoint: "local".into(),
-        })).unwrap();
+        events
+            .send(BridgeEvent::ServerInfo(ServerInfoView {
+                server_id: "manager".into(),
+                ..Default::default()
+            }))
+            .unwrap();
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "local".into(),
+                },
+            ))
+            .unwrap();
         rt.update(|state, tx| {
             poll(state, 0.0, tx);
         });
@@ -1461,7 +1505,9 @@ mod host_tests {
         state.live_mode = true;
         state.page = crate::state::Page::Settings;
         state.settings_section = crate::state::SettingsSection::Providers;
-        state.connection = ConnectionStatus::Connecting { endpoint: "local".into() };
+        state.connection = ConnectionStatus::Connecting {
+            endpoint: "local".into(),
+        };
         state.bridge_events = Some(incoming);
         state.bridge_commands = Some(commands);
         state.server_info = Some(ServerInfoView {
@@ -1472,9 +1518,13 @@ mod host_tests {
         state.provider_settings.model_id = rune::TextEdit::new("studio/preview");
         state.provider_settings.model_label = rune::TextEdit::new("Preview");
         let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
-        events.send(BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
-            endpoint: "local".into(),
-        })).unwrap();
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "local".into(),
+                },
+            ))
+            .unwrap();
         rt.update(|state, tx| {
             poll(state, 0.0, tx);
         });
@@ -1523,14 +1573,23 @@ mod host_tests {
             rt.update(|state, _| crate::state::request_daemon_update(state));
             deliver(
                 &mut rt,
-                BridgeEvent::DaemonUpdateProgress { server_id: "server".into(), phase: DaemonUpdatePhase::Installing },
+                BridgeEvent::DaemonUpdateProgress {
+                    server_id: "server".into(),
+                    phase: DaemonUpdatePhase::Installing,
+                },
             );
             deliver(&mut rt, handshake("server", "1"));
             assert_eq!(
                 rt.state.daemon_action,
                 DaemonAction::Updating(DaemonUpdatePhase::Installing)
             );
-            deliver(&mut rt, BridgeEvent::DaemonUpdate { server_id: "server".into(), result: Ok("2".into()) });
+            deliver(
+                &mut rt,
+                BridgeEvent::DaemonUpdate {
+                    server_id: "server".into(),
+                    result: Ok("2".into()),
+                },
+            );
             assert_eq!(
                 rt.state.daemon_action,
                 DaemonAction::AwaitingUpdateRestart("2".into())
@@ -1577,19 +1636,23 @@ mod host_tests {
             ..Default::default()
         });
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
-        events.send(BridgeEvent::ProvidersUpdated {
-            server_id: "server".into(),
-            payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
-                subscription_id: None,
-                cwd: None,
-                entries: vec![],
-                compact_snapshot: None,
-                snapshot_hash: Some("ready".into()),
-                fetched_at: None,
-                generated_at: "now".into(),
-            }),
-        }).unwrap();
-        rt.update(|state, tx| { poll(state, 0.0, tx); });
+        events
+            .send(BridgeEvent::ProvidersUpdated {
+                server_id: "server".into(),
+                payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
+                    subscription_id: None,
+                    cwd: None,
+                    entries: vec![],
+                    compact_snapshot: None,
+                    snapshot_hash: Some("ready".into()),
+                    fetched_at: None,
+                    generated_at: "now".into(),
+                }),
+            })
+            .unwrap();
+        rt.update(|state, tx| {
+            poll(state, 0.0, tx);
+        });
         assert!(requests.try_iter().any(|command| matches!(
             command, BridgeCommand::FetchHostProviders { server_id } if server_id == "server"
         )));
@@ -1625,11 +1688,14 @@ mod host_tests {
         deliver(&mut rt, response("other"));
         assert!(rt.state.host_providers.is_none());
         assert!(rt.state.provider_settings.config.is_none());
-        deliver(&mut rt, BridgeEvent::HostProviderChange {
-            server_id: "other".into(),
-            result: Ok(Some(serde_json::json!({"other":{}}))),
-            removed: true,
-        });
+        deliver(
+            &mut rt,
+            BridgeEvent::HostProviderChange {
+                server_id: "other".into(),
+                result: Ok(Some(serde_json::json!({"other":{}}))),
+                removed: true,
+            },
+        );
         assert!(rt.state.provider_settings.config.is_none());
         deliver(&mut rt, response("server"));
         assert_eq!(rt.state.host_providers, Some(snapshot));
@@ -1639,7 +1705,13 @@ mod host_tests {
             rt.state.daemon_action,
             DaemonAction::Restarting(_)
         ));
-        deliver(&mut rt, BridgeEvent::DaemonRestart { server_id: "server".into(), result: Ok(()) });
+        deliver(
+            &mut rt,
+            BridgeEvent::DaemonRestart {
+                server_id: "server".into(),
+                result: Ok(()),
+            },
+        );
         assert!(matches!(
             rt.state.daemon_action,
             DaemonAction::Restarting(_)

@@ -3014,11 +3014,13 @@ impl DaemonClient {
                                     ClientError::protocol("invalid file transfer frame")
                                 })?;
                             if frame.request_id() == request_id {
-                                if let Some(file) = FileBytes::receive(&mut transfer, frame, limit)? {
+                                if let Some(file) = FileBytes::receive(&mut transfer, frame, limit)?
+                                {
                                     return Ok(Reply::File(file));
                                 }
                                 // Only progress on this download renews the idle timeout.
-                                file_deadline = Some(tokio::time::Instant::now() + self.request_timeout);
+                                file_deadline =
+                                    Some(tokio::time::Instant::now() + self.request_timeout);
                             }
                             continue;
                         }
@@ -3122,7 +3124,9 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
         SessionInboundMessage::PluginSourceInstall(_)
         | SessionInboundMessage::PluginDirectoryInstall(_) => Some(PLUGIN_SOURCE_TIMEOUT),
         // The workspace lane must wait for filesystem work that outlives a socket timeout.
-        SessionInboundMessage::FsEntryDuplicate(_) | SessionInboundMessage::FsEntryDelete(_) => None,
+        SessionInboundMessage::FsEntryDuplicate(_) | SessionInboundMessage::FsEntryDelete(_) => {
+            None
+        }
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
         SessionInboundMessage::FetchRecentProviderSessions(_) => Some(Duration::from_secs(100)),
         SessionInboundMessage::PushUnregister { .. } => Some(Duration::from_secs(2)),

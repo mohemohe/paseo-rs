@@ -1194,7 +1194,10 @@ mod permission_tests {
             let replacement = client();
             lock_control(&replacement.state).observe_mode("plan");
             replacement.inherit_plan_resume_mode(&previous);
-            assert_eq!(lock_control(&replacement.state).plan_resume_mode, Some(prior));
+            assert_eq!(
+                lock_control(&replacement.state).plan_resume_mode,
+                Some(prior)
+            );
         }
     }
 

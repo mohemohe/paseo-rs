@@ -2,10 +2,10 @@ mod input;
 mod rows;
 
 use crate::client::cli_identity;
-use crate::home::{resolve_connection_target, select_daemon_target, GlobalOptions};
+use crate::home::{GlobalOptions, resolve_connection_target, select_daemon_target};
 use crate::output::CliError;
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use paseo_client::{DaemonClient, DaemonTarget, DEFAULT_REQUEST_TIMEOUT};
+use paseo_client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, DaemonTarget};
 use paseo_protocol::{RequiredNullable, ScheduleTarget};
 
 fn flag(name: &'static str, help: &'static str) -> Arg {

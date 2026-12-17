@@ -33,7 +33,10 @@ pub fn client_config() -> io::Result<Arc<ClientConfig>> {
 
 /// Verify servers against exactly the supplied roots.
 pub fn client_config_with_roots(roots: RootCertStore) -> io::Result<Arc<ClientConfig>> {
-    #[allow(deprecated, reason = "The workspace explicitly selects ring without aws-lc")]
+    #[allow(
+        deprecated,
+        reason = "The workspace explicitly selects ring without aws-lc"
+    )]
     let config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()

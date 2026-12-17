@@ -1,7 +1,7 @@
 //! Workspace explorer and its native Files tab.
-use crate::i18n::{Lang, tr, trf};
 use super::{action_button, icon_button};
 use crate::explorer::Action;
+use crate::i18n::{Lang, tr, trf};
 use crate::{
     State,
     explorer::{ExplorerTab, Kind, Listing, Model, ROOT, Row, Sort, visible_rows},
@@ -20,10 +20,14 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             .width(480.)
             .fit()
             .child(
-                text(trf(lang, "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。", &[&pending.path]))
-                    .wrap()
-                    .w_full()
-                    .color(t.foreground),
+                text(trf(
+                    lang,
+                    "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。",
+                    &[&pending.path],
+                ))
+                .wrap()
+                .w_full()
+                .color(t.foreground),
             )
             .footer(
                 row()
@@ -99,7 +103,9 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
     if current == ExplorerTab::Files {
         let empty = Model::default();
         let model = s.explorer_model().unwrap_or(&empty);
-        body = body.child(toolbar(s, model, t)).child(search_field(model, t, kit));
+        body = body
+            .child(toolbar(s, model, t))
+            .child(search_field(model, t, kit));
         if let Some(error) = &model.error {
             body = body.child(
                 row()
@@ -173,19 +179,33 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         }
     }
     if current == ExplorerTab::Changes {
-        body = body.child(
-            row()
-                .w_full()
-                .h(36.)
-                .px(8.)
-                .center_y()
-                .child(text(tr(lang, "未コミット")).font(type_scale::base()).color(t.foreground_muted))
-                .child(spacer())
-                .child(
-                    icon_button("explorer-refresh", &icons::ROTATE_CW, tr(lang, "変更を更新"), 28., 16., t.foreground_muted, t)
+        body = body
+            .child(
+                row()
+                    .w_full()
+                    .h(36.)
+                    .px(8.)
+                    .center_y()
+                    .child(
+                        text(tr(lang, "未コミット"))
+                            .font(type_scale::base())
+                            .color(t.foreground_muted),
+                    )
+                    .child(spacer())
+                    .child(
+                        icon_button(
+                            "explorer-refresh",
+                            &icons::ROTATE_CW,
+                            tr(lang, "変更を更新"),
+                            28.,
+                            16.,
+                            t.foreground_muted,
+                            t,
+                        )
                         .on_press(State::explorer_refresh),
-                ),
-        ).child(changes(s, t, kit, layer, overlay));
+                    ),
+            )
+            .child(changes(s, t, kit, layer, overlay));
     }
     for p in s.explorer_plugin_panels() {
         tabs.push_child(tab(
@@ -200,7 +220,9 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         ));
     }
     for opened @ (plugin, target) in s.open_explorer_agent_tabs() {
-        let Some(agent) = &target.agent_id else { continue };
+        let Some(agent) = &target.agent_id else {
+            continue;
+        };
         let panel_id = &target.panel_id;
         let panel = s.plugin_panel(plugin, panel_id, Some(agent), "explorer");
         let key = format!("{plugin}:{panel_id}:agent:{agent}");
@@ -242,7 +264,11 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
                 .is_none_or(|id| s.plugin_agent_available(id))
         {
             if let Some(error) = &p.error {
-                body.push_child(text(crate::plugin_view::panel_error(lang, error)).color(t.status_danger).wrap());
+                body.push_child(
+                    text(crate::plugin_view::panel_error(lang, error))
+                        .color(t.status_danger)
+                        .wrap(),
+                );
             } else if let Some(tree) = &p.tree {
                 let root = agent_id.as_ref().map_or_else(
                     || "explorer-root".to_owned(),
@@ -267,10 +293,11 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
     let panel = if overlay {
         panel.absolute(0., 0.).w_full().fill(t.surface0)
     } else {
-        panel.w(320.).child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
+        panel
+            .w(320.)
+            .child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
     };
-    panel
-        .child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
+    panel.child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
 }
 
 fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
@@ -283,8 +310,13 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
         .scroll(ScrollSpec::default());
     let too_large = s.explorer_model().is_some_and(|m| m.diff_too_large);
     if too_large {
-        list.push_child(text(tr(lang, "この差分は大きすぎるためプレビューできません"))
-            .px(8.).font(type_scale::base()).color(t.foreground_muted).wrap());
+        list.push_child(
+            text(tr(lang, "この差分は大きすぎるためプレビューできません"))
+                .px(8.)
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+                .wrap(),
+        );
     }
     let message = match s.explorer_model().and_then(|m| m.changes.as_ref()) {
         None => tr(lang, "変更を読み込み中..."),
@@ -294,26 +326,47 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             for file in files {
                 list.push_child(change_row(lang, file, t, overlay));
             }
-            let target = s.explorer_model().and_then(|m| m.menu.as_ref())
-                .filter(|(path, _)| files.iter().any(|file| !file.is_deleted && file.path == *path));
-            let mut menu = context_menu("changes-menu", list, target.map(|v| v.1)).label(tr(lang, "ファイル操作"));
+            let target = s
+                .explorer_model()
+                .and_then(|m| m.menu.as_ref())
+                .filter(|(path, _)| {
+                    files
+                        .iter()
+                        .any(|file| !file.is_deleted && file.path == *path)
+                });
+            let mut menu = context_menu("changes-menu", list, target.map(|v| v.1))
+                .label(tr(lang, "ファイル操作"));
             if let Some((path, _)) = target {
                 let path = path.clone();
-                menu = menu.item(MenuItem::new(tr(lang, "ファイルを開く").to_owned())
-                    .key("changes-open-file")
-                    .on_select_tx(move |s: &mut State, _| {
-                        s.explorer_model_mut().menu = None;
-                        s.open_explorer_target(&path, false, overlay);
-                    }));
+                menu = menu.item(
+                    MenuItem::new(tr(lang, "ファイルを開く").to_owned())
+                        .key("changes-open-file")
+                        .on_select_tx(move |s: &mut State, _| {
+                            s.explorer_model_mut().menu = None;
+                            s.open_explorer_target(&path, false, overlay);
+                        }),
+                );
             }
-            return menu.on_close(|s: &mut State| s.explorer_model_mut().menu = None)
+            return menu
+                .on_close(|s: &mut State| s.explorer_model_mut().menu = None)
                 .build(kit, layer);
         }
     };
-    list.child(text(message.to_owned()).px(8.).font(type_scale::base()).color(t.foreground_muted).wrap())
+    list.child(
+        text(message.to_owned())
+            .px(8.)
+            .font(type_scale::base())
+            .color(t.foreground_muted)
+            .wrap(),
+    )
 }
 
-fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme, overlay: bool) -> El {
+fn change_row(
+    lang: Lang,
+    file: &paseo_protocol::checkout::ParsedDiffFile,
+    t: &Theme,
+    overlay: bool,
+) -> El {
     let path = file.path.clone();
     let (folder, name) = path.rsplit_once('/').unwrap_or((ROOT, &path));
     let title = match &file.old_path {
@@ -336,13 +389,33 @@ fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &T
         .center_y()
         .gap(6.)
         .child(
-            col().grow(1.).min_w(0.)
-                .child(text(title).font(type_scale::base()).color(t.foreground).truncate())
-                .child(text(folder.to_owned()).font(type_scale::sm()).color(t.foreground_muted).truncate()),
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .child(
+                    text(title)
+                        .font(type_scale::base())
+                        .color(t.foreground)
+                        .truncate(),
+                )
+                .child(
+                    text(folder.to_owned())
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted)
+                        .truncate(),
+                ),
         )
         .child(text(status).font(type_scale::sm()).color(color))
-        .child(text(format!("+{}", file.additions)).font(type_scale::sm()).color(t.status_success))
-        .child(text(format!("−{}", file.deletions)).font(type_scale::sm()).color(t.status_danger));
+        .child(
+            text(format!("+{}", file.additions))
+                .font(type_scale::sm())
+                .color(t.status_success),
+        )
+        .child(
+            text(format!("−{}", file.deletions))
+                .font(type_scale::sm())
+                .color(t.status_danger),
+        );
     let item = if file.is_deleted {
         item
     } else {
@@ -351,7 +424,8 @@ fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &T
             s.explorer_model_mut().menu = Some((target.clone(), p));
         })
     };
-    item.role("button").hover_fill(t.surface_hover)
+    item.role("button")
+        .hover_fill(t.surface_hover)
         .on_press_tx(move |s: &mut State, tx| {
             s.open_explorer_target(&path, true, overlay);
             tx.scroll_center(format!("working-diff-header-{path}"));
@@ -400,8 +474,12 @@ fn toolbar(s: &State, m: &Model, t: &Theme) -> El {
                 .on_press(|s: &mut State| s.explorer_begin_create(ROOT, Kind::File)),
         );
         bar.push_child(
-            button("explorer-folder", &icons::FOLDER_PLUS, tr(lang, "新規フォルダ"))
-                .on_press(|s: &mut State| s.explorer_begin_create(ROOT, Kind::Directory)),
+            button(
+                "explorer-folder",
+                &icons::FOLDER_PLUS,
+                tr(lang, "新規フォルダ"),
+            )
+            .on_press(|s: &mut State| s.explorer_begin_create(ROOT, Kind::Directory)),
         );
     }
     let (eye, hint) = if m.show_hidden {
@@ -411,8 +489,12 @@ fn toolbar(s: &State, m: &Model, t: &Theme) -> El {
     };
     bar.child(button("explorer-hidden", eye, hint).on_press(State::explorer_toggle_hidden))
         .child(
-            button("explorer-refresh", &icons::ROTATE_CW, tr(lang, "ファイルを更新"))
-                .on_press(State::explorer_refresh),
+            button(
+                "explorer-refresh",
+                &icons::ROTATE_CW,
+                tr(lang, "ファイルを更新"),
+            )
+            .on_press(State::explorer_refresh),
         )
 }
 
@@ -426,7 +508,8 @@ fn search_field(m: &Model, t: &Theme, kit: &Kit) -> El {
             .text_style(type_scale::base())
             .on_edit(|s: &mut State| &mut s.explorer_model_mut().search)
             .on_change(|s: &mut State, tx| {
-                s.explorer_model_mut().search_changed(std::time::Instant::now());
+                s.explorer_model_mut()
+                    .search_changed(std::time::Instant::now());
                 tx.wake_after(crate::explorer::SEARCH_DELAY);
             })
             .on_key(|s: &mut State, e, _| {
@@ -444,8 +527,16 @@ fn search_field(m: &Model, t: &Theme, kit: &Kit) -> El {
     );
     if !m.search.text.is_empty() {
         field.push_child(
-            icon_button("explorer-clear", &icons::X, "Clear search", 24., 14., t.foreground_muted, t)
-                .on_press(|s: &mut State| s.explorer_model_mut().clear_search()),
+            icon_button(
+                "explorer-clear",
+                &icons::X,
+                "Clear search",
+                24.,
+                14.,
+                t.foreground_muted,
+                t,
+            )
+            .on_press(|s: &mut State| s.explorer_model_mut().clear_search()),
         );
     }
     field
@@ -510,7 +601,8 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
         .menu
         .as_ref()
         .filter(|(path, _)| path == ROOT || m.entry(path).is_some());
-    let mut menu = context_menu("explorer-menu", list, target.map(|v| v.1)).label(tr(lang, "ファイル操作"));
+    let mut menu =
+        context_menu("explorer-menu", list, target.map(|v| v.1)).label(tr(lang, "ファイル操作"));
     if let Some((path, _)) = target {
         let kind = m.entry(path).map(|entry| &entry.kind);
         let directory = kind == Some(&Kind::Directory);
@@ -674,15 +766,13 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: boo
     }
     let path = item.path.clone();
     let filtering = m.filtering();
-    line = line.role("button")
-        .label(item.name.clone())
-        .child(
-            text(item.name)
-                .font(type_scale::base())
-                .color(t.foreground)
-                .shrink()
-                .truncate(),
-        );
+    line = line.role("button").label(item.name.clone()).child(
+        text(item.name)
+            .font(type_scale::base())
+            .color(t.foreground)
+            .shrink()
+            .truncate(),
+    );
     if filtering && let Some((directory, _)) = path.rsplit_once('/') {
         line.push_child(
             text(directory.to_owned())
@@ -693,17 +783,16 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: boo
         );
     }
     line.on_press_tx(move |s: &mut State, tx| {
-            if dir {
-                s.explorer_press_row(&path);
-            } else {
-                s.open_explorer_target(&path, false, overlay);
-            }
-            if filtering && dir {
-                tx.focus_when_shown(format!("explorer-row-{path}"), true);
-            }
-        })
-        .on_secondary_press(move |s: &mut State, p, _| {
-            s.explorer_model_mut().menu = Some((item.path.clone(), p))
-        })
+        if dir {
+            s.explorer_press_row(&path);
+        } else {
+            s.open_explorer_target(&path, false, overlay);
+        }
+        if filtering && dir {
+            tx.focus_when_shown(format!("explorer-row-{path}"), true);
+        }
+    })
+    .on_secondary_press(move |s: &mut State, p, _| {
+        s.explorer_model_mut().menu = Some((item.path.clone(), p))
+    })
 }
-

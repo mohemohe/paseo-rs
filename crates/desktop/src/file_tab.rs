@@ -1,5 +1,5 @@
 //! Workspace-relative file buffers. Only the tab identity goes into the layout.
-use super::{open_workspace_tab, ActiveTab, State, WorkspaceTab, WorkspaceTabSlot};
+use super::{ActiveTab, State, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab};
 use crate::bridge::{BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES};
 use crate::i18n::{LangHandle, tr};
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
@@ -255,7 +255,9 @@ impl State {
     }
 
     pub(crate) fn resolve_file_discard(&mut self, discard: bool) {
-        let Some(pending) = self.file_discard.take() else { return };
+        let Some(pending) = self.file_discard.take() else {
+            return;
+        };
         self.explorer_open = pending.explorer_was_open;
         if pending.workspace != self.selected_workspace {
             return;
@@ -520,7 +522,7 @@ pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
 mod tests {
     use super::*;
     use crate::state::{close_workspace_tab, select_workspace};
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::{Receiver, channel};
 
     const PATH: &str = "src/main.rs";
 
@@ -602,7 +604,9 @@ mod tests {
         let renamed = "src/lib.rs";
         edit(&mut s, "draft");
         s.rename_file_tabs(&workspace, PATH, renamed);
-        let tab = WorkspaceTab::File { path: renamed.into() };
+        let tab = WorkspaceTab::File {
+            path: renamed.into(),
+        };
         assert_eq!(s.active_tab, ActiveTab::Other(tab.clone()));
         let pane = s.workspace_tabs[&workspace].focused();
         let slot = WorkspaceTabSlot::Other(tab);
@@ -654,8 +658,14 @@ mod tests {
         let mut rt = rune::Runtime::new(s, spec.view, spec.size, rune::Env::new(true, 1.0));
         rt.frame(0.);
         rt.click("tab-cancel");
-        assert_eq!(rt.state.file_tab(PATH).unwrap().edit.text, "keep this draft");
-        assert!(!rx.try_iter().any(|cmd| matches!(cmd, BridgeCommand::File(_))));
+        assert_eq!(
+            rt.state.file_tab(PATH).unwrap().edit.text,
+            "keep this draft"
+        );
+        assert!(
+            !rx.try_iter()
+                .any(|cmd| matches!(cmd, BridgeCommand::File(_)))
+        );
 
         assert!(rt.state.close_active_tab());
         rt.frame(0.);
@@ -855,18 +865,23 @@ mod tests {
         assert_eq!(s.workspace_tabs[&s.selected_workspace].panes().count(), 2);
         edit(&mut s, "unsaved text");
         s.flush_layout();
-        assert!(!std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("unsaved text"));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("unsaved text")
+        );
         let restored = layout();
         assert_eq!(s.active_tab, restored.active_tab);
         assert!(restored.file_tab(PATH).is_some());
         assert!(restored.file_tab("second.txt").is_some());
         let mut restored = restored;
         assert!(restored.focus_adjacent_pane(super::super::PaneDirection::Right));
-        assert_eq!(restored.active_tab, ActiveTab::Other(WorkspaceTab::File {
-            path: "second.txt".into(),
-        }));
+        assert_eq!(
+            restored.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "second.txt".into(),
+            })
+        );
         restored.open_file_tab(PATH);
         assert!(restored.focus_adjacent_pane(super::super::PaneDirection::Right));
     }

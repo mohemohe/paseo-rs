@@ -113,7 +113,11 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
     let tree_request = listing(&rx, ROOT);
     let next_changes = || {
         rx.try_iter().find_map(|command| match command {
-            BridgeCommand::ExplorerChanges { workspace, generation, .. } => {
+            BridgeCommand::ExplorerChanges {
+                workspace,
+                generation,
+                ..
+            } => {
                 assert_eq!(workspace, id);
                 Some(generation)
             }
@@ -126,7 +130,16 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
     s.explorer_refresh();
     let second = next_changes().unwrap();
     s.apply_explorer(&id, ROOT, tree_request, Ok(ExplorerReply::Listed(vec![])));
-    s.apply_explorer(&id, ROOT, second, Ok(ExplorerReply::Changes { files: vec![], diff_too_large: false, subscribed: false }));
+    s.apply_explorer(
+        &id,
+        ROOT,
+        second,
+        Ok(ExplorerReply::Changes {
+            files: vec![],
+            diff_too_large: false,
+            subscribed: false,
+        }),
+    );
     s.apply_explorer(&id, ROOT, first, Err("stale".into()));
     let model = s.explorer_model().unwrap();
     assert_eq!(model.changes, Some(Ok(vec![])));
@@ -136,7 +149,10 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
     s.apply_explorer(&id, ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
     let third = next_changes().unwrap();
     s.apply_explorer(&id, ROOT, third, Err("Not a git repository".into()));
-    assert_eq!(s.explorer_model().unwrap().changes, Some(Err("Not a git repository".into())));
+    assert_eq!(
+        s.explorer_model().unwrap().changes,
+        Some(Err("Not a git repository".into()))
+    );
     s.select_explorer_tab(ExplorerTab::Files);
     s.apply_explorer(&id, ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
     assert!(next_changes().is_none());
@@ -152,10 +168,12 @@ fn explorer_f12_page_visibility_releases_and_restores_changes() {
             s.select_explorer_tab(ExplorerTab::Changes);
             s.toggle_explorer();
         }
-        let subscribe = || rx.try_iter().find_map(|cmd| match cmd {
-            BridgeCommand::ExplorerChanges { generation, .. } => Some(generation),
-            _ => None,
-        });
+        let subscribe = || {
+            rx.try_iter().find_map(|cmd| match cmd {
+                BridgeCommand::ExplorerChanges { generation, .. } => Some(generation),
+                _ => None,
+            })
+        };
         let mut generation = subscribe().unwrap();
         for page in [Page::History, Page::Schedules, Page::Settings] {
             s.page = page;
@@ -178,25 +196,30 @@ fn changes_subscription_replaces_snapshots_and_releases_the_last_surface() {
     let (mut s, rx) = fixture();
     let id = s.selected_workspace.clone();
     s.select_explorer_tab(ExplorerTab::Changes);
-    let subscribe = || rx.try_iter().find_map(|command| match command {
-        BridgeCommand::ExplorerChanges { generation, .. } => Some(generation),
-        _ => None,
-    });
+    let subscribe = || {
+        rx.try_iter().find_map(|command| match command {
+            BridgeCommand::ExplorerChanges { generation, .. } => Some(generation),
+            _ => None,
+        })
+    };
     assert_eq!(subscribe(), None);
     s.toggle_explorer();
     let first = subscribe().unwrap();
-    let snapshot = |diff_too_large| Ok(ExplorerReply::Changes {
-        files: vec![],
-        diff_too_large,
-        subscribed: true,
-    });
+    let snapshot = |diff_too_large| {
+        Ok(ExplorerReply::Changes {
+            files: vec![],
+            diff_too_large,
+            subscribed: true,
+        })
+    };
     s.apply_explorer(&id, ROOT, first, snapshot(false));
     s.apply_explorer(&id, ROOT, first, snapshot(true));
     assert!(s.explorer_model().unwrap().diff_too_large);
     s.apply_explorer(&id, ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
     s.open_working_diff("removed");
     s.toggle_explorer();
-    assert!(!rx.try_iter().any(|cmd| matches!(cmd,
+    assert!(!rx.try_iter().any(|cmd| matches!(
+        cmd,
         BridgeCommand::ExplorerChangesUnsubscribe { .. } | BridgeCommand::ExplorerChanges { .. }
     )));
     s.fail_explorer("offline");
@@ -230,17 +253,40 @@ fn changes_click_opens_one_diff_and_reveals_deleted_files() {
     rt.frame(0.);
     rt.click("explorer-change-src/lib.rs");
     rt.frame(0.);
-    assert_eq!(rt.state.active_tab, ActiveTab::Other(WorkspaceTab::WorkingDiff));
+    assert_eq!(
+        rt.state.active_tab,
+        ActiveTab::Other(WorkspaceTab::WorkingDiff)
+    );
     rt.click("working-diff-header-config/dev.env");
     rt.frame(0.);
-    assert!(rt.state.explorer_model().unwrap().collapsed_diffs.contains("config/dev.env"));
+    assert!(
+        rt.state
+            .explorer_model()
+            .unwrap()
+            .collapsed_diffs
+            .contains("config/dev.env")
+    );
     rt.click("explorer-change-config/dev.env");
     rt.frame(0.);
-    assert!(!rt.state.explorer_model().unwrap().collapsed_diffs.contains("config/dev.env"));
-    assert_eq!(rt.state.active_tab, ActiveTab::Other(WorkspaceTab::WorkingDiff));
-    assert_eq!(rt.state.selected_workspace_tabs().iter().filter(|slot| matches!(
-        slot, WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff)
-    )).count(), 1);
+    assert!(
+        !rt.state
+            .explorer_model()
+            .unwrap()
+            .collapsed_diffs
+            .contains("config/dev.env")
+    );
+    assert_eq!(
+        rt.state.active_tab,
+        ActiveTab::Other(WorkspaceTab::WorkingDiff)
+    );
+    assert_eq!(
+        rt.state
+            .selected_workspace_tabs()
+            .iter()
+            .filter(|slot| matches!(slot, WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff)))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -255,9 +301,12 @@ fn changes_row_menu_opens_the_regular_file() {
     rt.secondary_up(x + w / 2., y + h / 2.);
     rt.frame(0.2);
     rt.click("changes-open-file");
-    assert_eq!(rt.state.active_tab, ActiveTab::Other(WorkspaceTab::File {
-        path: "src/lib.rs".into(),
-    }));
+    assert_eq!(
+        rt.state.active_tab,
+        ActiveTab::Other(WorkspaceTab::File {
+            path: "src/lib.rs".into(),
+        })
+    );
 }
 
 #[test]
@@ -266,12 +315,20 @@ fn changes_subscription_follows_workspace_selection_and_removal() {
     let id = s.selected_workspace.clone();
     let other = s.workspaces.iter().find(|w| w.id != id).unwrap().clone();
     s.open_working_diff("example");
-    let subscribed = || rx.try_iter().any(|cmd| matches!(cmd,
-        BridgeCommand::ExplorerChanges { workspace, .. } if workspace == id
-    ));
-    let released = || rx.try_iter().any(|cmd| matches!(cmd,
-        BridgeCommand::ExplorerChangesUnsubscribe { workspace } if workspace == id
-    ));
+    let subscribed = || {
+        rx.try_iter().any(|cmd| {
+            matches!(cmd,
+                BridgeCommand::ExplorerChanges { workspace, .. } if workspace == id
+            )
+        })
+    };
+    let released = || {
+        rx.try_iter().any(|cmd| {
+            matches!(cmd,
+                BridgeCommand::ExplorerChangesUnsubscribe { workspace } if workspace == id
+            )
+        })
+    };
     assert!(subscribed());
     crate::state::select_workspace(&mut s, &other.id);
     assert!(released());
@@ -293,7 +350,10 @@ fn explorer_search_debounces_and_reveals_nested_matches() {
     assert!(!s.poll_explorer_search(now + Duration::from_millis(99)));
     assert!(rx.try_recv().is_err());
     assert!(s.poll_explorer_search(now + SEARCH_DELAY));
-    let BridgeCommand::ExplorerSearch { generation: first, .. } = rx.try_recv().unwrap() else {
+    let BridgeCommand::ExplorerSearch {
+        generation: first, ..
+    } = rx.try_recv().unwrap()
+    else {
         panic!("missing search");
     };
     let m = s.explorer_model_mut();
@@ -304,15 +364,32 @@ fn explorer_search_debounces_and_reveals_nested_matches() {
     assert_eq!(model.empty_search_message(Lang::Ja), "ファイルを検索中…");
     assert_eq!(model.empty_search_message(Lang::En), "Searching files...");
     assert!(s.poll_explorer_search(now + SEARCH_DELAY * 2));
-    let BridgeCommand::ExplorerSearch { query, cwd, generation, .. } = rx.try_recv().unwrap() else {
+    let BridgeCommand::ExplorerSearch {
+        query,
+        cwd,
+        generation,
+        ..
+    } = rx.try_recv().unwrap()
+    else {
         panic!("missing second search");
     };
     assert_eq!(query, "api");
     assert_eq!(cwd, s.selected_workspace().unwrap().path);
-    s.apply_explorer(&id, &query, generation, Ok(ExplorerReply::Matches(vec![
-        DirectorySuggestionEntry { path: "src/api.rs".into(), kind: DirectorySuggestionKind::File },
-        DirectorySuggestionEntry { path: "src/api".into(), kind: DirectorySuggestionKind::Directory },
-    ])));
+    s.apply_explorer(
+        &id,
+        &query,
+        generation,
+        Ok(ExplorerReply::Matches(vec![
+            DirectorySuggestionEntry {
+                path: "src/api.rs".into(),
+                kind: DirectorySuggestionKind::File,
+            },
+            DirectorySuggestionEntry {
+                path: "src/api".into(),
+                kind: DirectorySuggestionKind::Directory,
+            },
+        ])),
+    );
     assert_eq!(names(s.explorer_model().unwrap()), ["api.rs", "api"]);
     s.explorer_press_row("src/api.rs");
     assert!(s.file_tab("src/api.rs").is_some());
@@ -333,7 +410,12 @@ fn explorer_search_escape_restores_tree() {
     m.listings.insert(ROOT.into(), root());
     m.search = rune::TextEdit::new("beta");
     m.search_changed(Instant::now());
-    let mut rt = rune::Runtime::new(state, crate::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
     rt.frame(0.);
     rt.update(|_, tx| tx.focus("explorer-search", false));
     rt.key(rune::Key::Escape.into());
@@ -449,12 +531,22 @@ fn explorer_menu_capabilities() {
         s.explorer_actions(Some(&Kind::Directory), true),
         [File, Folder, External, Copy, Relative, Rename, Delete]
     );
-    s.server_info.as_mut().unwrap().features.insert("fsEntryDuplicate".into());
+    s.server_info
+        .as_mut()
+        .unwrap()
+        .features
+        .insert("fsEntryDuplicate".into());
     assert_eq!(
         s.explorer_actions(Some(&Kind::File), true),
-        [File, Folder, Open, DefaultApp, External, Copy, Relative, Download, AddToChat, Rename, Duplicate, Delete]
+        [
+            File, Folder, Open, DefaultApp, External, Copy, Relative, Download, AddToChat, Rename,
+            Duplicate, Delete
+        ]
     );
-    assert!(s.explorer_actions(Some(&Kind::File), false).contains(&DefaultApp));
+    assert!(
+        s.explorer_actions(Some(&Kind::File), false)
+            .contains(&DefaultApp)
+    );
     s.row_actions.local = false;
     s.active_tab = ActiveTab::Other(WorkspaceTab::File { path: "a".into() });
     s.server_info.as_mut().unwrap().features = ["fsEntryDuplicate".into()].into();
@@ -464,9 +556,15 @@ fn explorer_menu_capabilities() {
         [Open, Copy, Relative, Download, Duplicate]
     );
     s.server_info = None;
-    assert_eq!(s.explorer_actions(Some(&Kind::Directory), false), [Copy, Relative]);
+    assert_eq!(
+        s.explorer_actions(Some(&Kind::Directory), false),
+        [Copy, Relative]
+    );
     s.active_tab = ActiveTab::Other(WorkspaceTab::NewAgent { id: 1 });
-    assert!(s.explorer_actions(Some(&Kind::File), false).contains(&AddToChat));
+    assert!(
+        s.explorer_actions(Some(&Kind::File), false)
+            .contains(&AddToChat)
+    );
 }
 
 #[test]
@@ -495,7 +593,10 @@ fn explorer_external_open_records_only_local_targets() {
     let mut s = State::default();
     let folder = s.explorer_copy_path("src", false);
     let file = s.explorer_copy_path("src/lib.rs", false);
-    assert_eq!(s.explorer_external_label(true).as_deref(), Some("VS Codeで開く"));
+    assert_eq!(
+        s.explorer_external_label(true).as_deref(),
+        Some("VS Codeで開く")
+    );
     s.explorer_open_external("src", true);
     s.explorer_open_external("src/lib.rs", false);
     s.explorer_open_default_app("src/lib.rs");
@@ -671,10 +772,13 @@ fn explorer_plugin_agent_tabs_stay_mounted_until_closed() {
         agent_id: Some(agent.into()),
     };
     let mounted = || {
-        rx.try_iter().filter_map(|cmd| match cmd {
-            BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(open_panels.len()),
-            _ => None,
-        }).last().unwrap()
+        rx.try_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(open_panels.len()),
+                _ => None,
+            })
+            .last()
+            .unwrap()
     };
     for agent in ["a", "b", "a"] {
         s.select_explorer_tab(tab(agent));
@@ -845,7 +949,11 @@ fn explorer_sheet_keeps_files_and_changes_open_at_compact_width() {
             rt.frame(0.016);
             assert!(rt.find("explorer").is_some(), "{key}");
             assert_eq!(rt.find("explorer-sheet").is_some(), width < 600., "{key}");
-            let panel = if changes { "working-diff-header-src/lib.rs" } else { "file-panel" };
+            let panel = if changes {
+                "working-diff-header-src/lib.rs"
+            } else {
+                "file-panel"
+            };
             assert!(rt.find(panel).is_some());
             if width < 600. {
                 rt.click("explorer-sheet-close");
@@ -873,14 +981,19 @@ fn desktop_t1_picker_checks_missing_upstream_base() {
     form.isolation = composer::WorkspaceIsolation::Worktree;
     form.worktree.default_ref = Some("refs/remotes/upstream/main".into());
     let inputs = state.compose.branches.entry(key).or_default();
-    inputs.suggestions.set(Ok(vec!["refs/remotes/origin/main".into()])).unwrap();
+    inputs
+        .suggestions
+        .set(Ok(vec!["refs/remotes/origin/main".into()]))
+        .unwrap();
     state.open_menu = Some(crate::state::ShellMenu::WorkspaceRef);
     let mut rt = Runtime::new(state, crate::spec().view, (1280., 900.), Env::new(true, 1.));
     rt.frame(0.);
     assert!(rt.find("new-workspace-ref-main").is_some());
     let tree = rt.accessibility_tree();
-    let row = tree.nodes.iter().find(|(_, node)| {
-        node.author_id() == Some("new-workspace-ref-main (upstream)")
-    }).unwrap();
+    let row = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("new-workspace-ref-main (upstream)"))
+        .unwrap();
     assert_eq!(row.1.toggled(), Some(Toggled::True));
 }

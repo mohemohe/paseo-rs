@@ -513,7 +513,9 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     [crate::shortcuts::ARCHIVE, crate::shortcuts::UNDO]
         .into_iter()
-        .any(|id| crate::shortcuts::matches(id, state, event, tx) && crate::run_fallback(id, state, tx))
+        .any(|id| {
+            crate::shortcuts::matches(id, state, event, tx) && crate::run_fallback(id, state, tx)
+        })
 }
 
 pub(crate) fn shortcuts_enabled(state: &State, tx: &Tx) -> bool {

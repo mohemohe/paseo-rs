@@ -482,11 +482,13 @@ async fn model_change_disables_fast_in_live_snapshot() {
     let fake = fake_claude::find().expect("build fake Claude");
     let mut fixture = Fixture::start(&fake).await;
     let cwd = fixture.cwd();
-    let agent = fixture.create_agent(json!({
-        "type":"agent.create.request","requestId":"fast",
-        "config":{"provider":"claude","cwd":cwd,"model":"claude-opus-5-5",
-                  "providerOptions":{"fast_mode":true}}
-    })).await;
+    let agent = fixture
+        .create_agent(json!({
+            "type":"agent.create.request","requestId":"fast",
+            "config":{"provider":"claude","cwd":cwd,"model":"claude-opus-5-5",
+                      "providerOptions":{"fast_mode":true}}
+        }))
+        .await;
     assert_eq!(agent["options"]["fast_mode"], true);
     fixture
         .send(json!({"type":"set_agent_model_request","requestId":"model",

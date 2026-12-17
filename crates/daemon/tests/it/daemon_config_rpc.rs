@@ -671,7 +671,10 @@ async fn failed_reload_keeps_snapshot_then_live_reload_notifies_legacy_client() 
     .unwrap();
     let config = get(&mut client).await;
     assert_eq!(config["providers"]["claude"]["env"]["PROJECT"], "reloaded");
-    assert_eq!(config["providers"]["claude"]["paseoTools"]["enabled"], false);
+    assert_eq!(
+        config["providers"]["claude"]["paseoTools"]["enabled"],
+        false
+    );
     reload(
         &mut client,
         &["agents.providers", "daemon.usage.enabled"],
@@ -818,7 +821,11 @@ async fn reload_reports_reordered_extras_and_keeps_their_bindings() {
         )
         .unwrap();
     };
-    fs::write(home.path().join("config.json"), r#"{"daemon":{"listen":"0"}}"#).unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"daemon":{"listen":"0"}}"#,
+    )
+    .unwrap();
     let daemon = start(home.path()).await;
     save(first, second);
     let mut client = Client::connect(&daemon, None).await;

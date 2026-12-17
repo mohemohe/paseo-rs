@@ -177,7 +177,10 @@ mod tests {
     fn response_is_bound_to_the_requesting_socket() {
         let mut host = BrowserHost::default();
         let registration = host.set_enabled(true).unwrap();
-        let request_id = json!(registration)["requestId"].as_str().unwrap().to_owned();
+        let request_id = json!(registration)["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(
             host.registered(BrowserHostRegisterResponsePayload {
                 request_id,

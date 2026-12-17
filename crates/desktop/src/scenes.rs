@@ -350,23 +350,32 @@ fn settings_devices_scene(state: &mut State) {
         .insert("daemonPasswordManagement".into());
     state.remote_settings.password_configured = Some(false);
     let devices = &mut state.remote_settings.devices;
-    devices.tailscale = Some(serde_json::from_value(json!({
-        "state":"on", "ip":"100.64.0.8", "address":"100.64.0.8:6767"
-    })).unwrap());
-    devices.pairing = Some(serde_json::from_value(json!({
-        "requestId":"scene", "url":"https://example.com/pair#demo", "relayEnabled":true
-    })).unwrap());
+    devices.tailscale = Some(
+        serde_json::from_value(json!({
+            "state":"on", "ip":"100.64.0.8", "address":"100.64.0.8:6767"
+        }))
+        .unwrap(),
+    );
+    devices.pairing = Some(
+        serde_json::from_value(json!({
+            "requestId":"scene", "url":"https://example.com/pair#demo", "relayEnabled":true
+        }))
+        .unwrap(),
+    );
     for (name, platform, kind, transport, ip) in [
         ("Studio", "macOS", "browser", "tailscale", "100.64.0.9"),
         ("Phone", "iOS", "mobile", "relay", "192.0.2.7"),
         ("Laptop", "Linux", "cli", "direct", "192.0.2.9"),
     ] {
-        devices.clients.push(serde_json::from_value(json!({
-            "sessionId":name, "principalId":name, "isCurrentSession":name == "Studio",
-            "name":name, "platform":platform, "clientType":kind, "appVersion":"0.20.3",
-            "transport":transport, "remoteIp":ip, "permissions":[],
-            "connectedAt":"2026-05-03T10:20:00Z", "socketCount":1
-        })).unwrap());
+        devices.clients.push(
+            serde_json::from_value(json!({
+                "sessionId":name, "principalId":name, "isCurrentSession":name == "Studio",
+                "name":name, "platform":platform, "clientType":kind, "appVersion":"0.20.3",
+                "transport":transport, "remoteIp":ip, "permissions":[],
+                "connectedAt":"2026-05-03T10:20:00Z", "socketCount":1
+            }))
+            .unwrap(),
+        );
     }
 }
 
@@ -1547,7 +1556,10 @@ pub(crate) fn working_diff_scene(s: &mut State) {
                 hunk(
                     1.,
                     1.,
-                    &[(Remove, "const PORT: u16 = 3000;"), (Add, "use paseo::PORT;")],
+                    &[
+                        (Remove, "const PORT: u16 = 3000;"),
+                        (Add, "use paseo::PORT;"),
+                    ],
                 ),
                 hunk(
                     24.,
@@ -1633,16 +1645,18 @@ pub(crate) static SCENES: SceneTable = &[
         s.explorer_press_row("src/main.rs");
         let key = (s.selected_workspace.clone(), "src/main.rs".into());
         let file = s.files.get_mut(&key).unwrap();
-        file.reply(Ok(crate::bridge::FileReply::Content(paseo_protocol::FileExplorerFile {
-            path: key.1,
-            kind: "text".into(),
-            encoding: "utf-8".into(),
-            content: Some("fn main() {\n    println!(\"Hello!\");\n}\n".into()),
-            mime_type: None,
-            size: 38,
-            modified_at: "2026-01-01T00:00:00Z".into(),
-            revision: Some("1".into()),
-        })));
+        file.reply(Ok(crate::bridge::FileReply::Content(
+            paseo_protocol::FileExplorerFile {
+                path: key.1,
+                kind: "text".into(),
+                encoding: "utf-8".into(),
+                content: Some("fn main() {\n    println!(\"Hello!\");\n}\n".into()),
+                mime_type: None,
+                size: 38,
+                modified_at: "2026-01-01T00:00:00Z".into(),
+                revision: Some("1".into()),
+            },
+        )));
         file.edit = rune::TextEdit::new("fn main() {\n    println!(\"Hello, Paseo!\");\n}\n");
     }),
     ("explorer-rename", |s| {

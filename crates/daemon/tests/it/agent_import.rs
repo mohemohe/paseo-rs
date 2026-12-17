@@ -760,7 +760,10 @@ async fn reimport_retries_failed_workspace_activation() {
     fs::write(&path, changed).unwrap();
     let failed = f.import().await;
     assert_eq!(failed["status"], "agent_create_failed", "{failed}");
-    assert!(failed.to_string().contains("refusing to replace registry"), "{failed}");
+    assert!(
+        failed.to_string().contains("refusing to replace registry"),
+        "{failed}"
+    );
 
     fs::write(path, original).unwrap();
     let retry = f.import().await;

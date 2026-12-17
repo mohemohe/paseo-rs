@@ -76,9 +76,11 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
     for host in model.hosts.values() {
         match &host.list {
             ScheduleList::Loaded(_) => loaded = true,
-            ScheduleList::Failed(_) => {
-                warnings.push(trf(lang, "{0}: スケジュールを読み込めませんでした", &[&host.name]))
-            }
+            ScheduleList::Failed(_) => warnings.push(trf(
+                lang,
+                "{0}: スケジュールを読み込めませんでした",
+                &[&host.name],
+            )),
             ScheduleList::Offline => {}
             ScheduleList::Connecting | ScheduleList::NotLoaded | ScheduleList::Loading => {
                 loading = true;
@@ -108,11 +110,18 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
                 empty
                     .child(heading(tr(lang, "アクティブなスケジュールはありません")))
                     .child(
-                        text(tr(lang, "スケジュールを設定すると、エージェントを定期的に実行できます。"))
-                            .font(type_scale::base())
-                            .color(t.foreground_muted),
+                        text(tr(
+                            lang,
+                            "スケジュールを設定すると、エージェントを定期的に実行できます。",
+                        ))
+                        .font(type_scale::base())
+                        .color(t.foreground_muted),
                     )
-                    .child(new_button("schedules-empty-new", tr(lang, "新しいスケジュール"), t))
+                    .child(new_button(
+                        "schedules-empty-new",
+                        tr(lang, "新しいスケジュール"),
+                        t,
+                    ))
             } else {
                 empty.child(heading(tr(lang, "終了したスケジュールはありません")))
             }
@@ -250,11 +259,13 @@ fn host_filter(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .fill(t.surface1)
         .hover_fill(t.surface_hover)
         .child(
-            text(selected.map_or_else(|| tr(lang, "すべてのホスト").to_owned(), |h| h.name.clone()))
-                .font(type_scale::base())
-                .color(t.foreground)
-                .max_w(150.)
-                .truncate(),
+            text(
+                selected.map_or_else(|| tr(lang, "すべてのホスト").to_owned(), |h| h.name.clone()),
+            )
+            .font(type_scale::base())
+            .color(t.foreground)
+            .max_w(150.)
+            .truncate(),
         )
         .child(icon(&icons::CHEVRON_DOWN, 14.).color(t.foreground_muted))
         .on_press(|s: &mut State| {
@@ -306,8 +317,16 @@ fn schedule_row(
         r.id.clone()
     };
     let (status, ink, fill) = match badge {
-        Badge::Active => (tr(lang, "アクティブ"), t.status_success, t.status_success_tint),
-        Badge::Paused => (tr(lang, "一時停止"), t.status_warning, t.status_warning_tint),
+        Badge::Active => (
+            tr(lang, "アクティブ"),
+            t.status_success,
+            t.status_success_tint,
+        ),
+        Badge::Paused => (
+            tr(lang, "一時停止"),
+            t.status_warning,
+            t.status_warning_tint,
+        ),
         Badge::Finished => (tr(lang, "完了しました"), t.foreground_muted, t.surface3),
         Badge::Expired => (tr(lang, "期限切れ"), t.status_danger, t.status_danger_tint),
         Badge::TargetGone => (tr(lang, "対象なし"), t.status_danger, t.status_danger_tint),
@@ -319,7 +338,11 @@ fn schedule_row(
             target.clone()
         },
         cadence_label(&r.cadence),
-        trf(lang, "作成: {0}", &[&relative_time(lang, &r.created_at, now)]),
+        trf(
+            lang,
+            "作成: {0}",
+            &[&relative_time(lang, &r.created_at, now)],
+        ),
         r.last_run_at.0.as_deref().map_or_else(
             || tr(lang, "未実行").into(),
             |at| trf(lang, "前回の実行: {0}", &[&relative_time(lang, at, now)]),
@@ -328,14 +351,25 @@ fn schedule_row(
     if badge == Badge::Active
         && let Some(at) = &r.next_run_at.0
     {
-        details.push(trf(lang, "次回の実行: {0}", &[&relative_time(lang, at, now)]));
+        details.push(trf(
+            lang,
+            "次回の実行: {0}",
+            &[&relative_time(lang, at, now)],
+        ));
     }
     let id = hosted.key.clone();
     let open = s.schedules.open_row_menu.as_ref() == Some(&id);
     let trigger = icon_button(
         format!("schedule-kebab-{row_key}"),
         &icons::ELLIPSIS,
-        tr(lang, if heartbeat { "ハートビートの操作" } else { "スケジュールの操作" }),
+        tr(
+            lang,
+            if heartbeat {
+                "ハートビートの操作"
+            } else {
+                "スケジュールの操作"
+            },
+        ),
         30.,
         16.,
         t.foreground_muted,
@@ -365,7 +399,15 @@ fn schedule_row(
         }))
         .item(item(
             "edit",
-            tr(lang, if heartbeat { "ハートビートを編集" } else { "スケジュールを編集" }).into(),
+            tr(
+                lang,
+                if heartbeat {
+                    "ハートビートを編集"
+                } else {
+                    "スケジュールを編集"
+                },
+            )
+            .into(),
             State::schedules_open_edit,
         ));
     if matches!(r.target, ScheduleTarget::NewAgent { .. }) {
@@ -398,7 +440,11 @@ fn schedule_row(
         .role("button")
         .label(trf(
             lang,
-            if heartbeat { "ハートビート「{0}」を編集" } else { "スケジュール「{0}」を編集" },
+            if heartbeat {
+                "ハートビート「{0}」を編集"
+            } else {
+                "スケジュール「{0}」を編集"
+            },
             &[row_title_in(lang, r)],
         ))
         .focusable(!busy)
@@ -409,19 +455,14 @@ fn schedule_row(
         .center_y()
         .gap(12.)
         .py(14.)
-        .children(
-            provider
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .map(|p| {
-                    crate::plugin_icons::provider_glyph(
-                        p,
-                        Some(&hosted.key.server_id),
-                        16.,
-                        t.foreground_muted,
-                    )
-                }),
-        )
+        .children(provider.as_deref().filter(|p| !p.is_empty()).map(|p| {
+            crate::plugin_icons::provider_glyph(
+                p,
+                Some(&hosted.key.server_id),
+                16.,
+                t.foreground_muted,
+            )
+        }))
         .child(
             col()
                 .grow(1.)
@@ -809,10 +850,7 @@ fn form_dialog(s: &State, f: &ScheduleForm, t: &Theme, layer: &mut Vec<El>) {
         let provider = (providers.len() > 1).then(|| {
             let options = providers.into_iter().map(|p| (p.clone(), p)).collect();
             let name = tr(lang, "プロバイダー名");
-            field(
-                name,
-                select(FormMenu::Provider, name, &f.provider, options),
-            )
+            field(name, select(FormMenu::Provider, name, &f.provider, options))
         });
         let projects = s
             .schedules_cwd_options()

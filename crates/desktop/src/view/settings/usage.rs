@@ -279,7 +279,11 @@ mod tests {
         state.managed_host = state.connected_hosts[0].server_id.0.clone();
         let manager = state.usage_reports.clone();
         let mut report = manager[0].clone();
-        state.settings.usage.card_visibility.insert(report.id.clone(), false);
+        state
+            .settings
+            .usage
+            .card_visibility
+            .insert(report.id.clone(), false);
         report.windows[0].remaining_pct = Some(37.);
         state.settings.usage.display_as = UsageDisplay::Remaining;
         let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));

@@ -248,7 +248,9 @@ esac"#,
         ),
     );
     DaemonIntegrations {
-        network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+        network_interfaces: std::sync::Arc::new(
+            paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+        ),
         tunnels: Vec::new(),
         gh_program,
         ssh_program: script(

@@ -26,7 +26,9 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 /// External integrations that never reach the real `gh`, Keychain or network.
 fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
     DaemonIntegrations {
-        network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+        network_interfaces: std::sync::Arc::new(
+            paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+        ),
         tunnels: Vec::new(),
         gh_program: home.path().join("missing-gh"),
         ssh_program: "/nonexistent/paseo-tests/ssh".into(),
@@ -49,7 +51,9 @@ async fn update_is_unsupported_and_restart_ack_precedes_owner_shutdown() {
             offline_integrations(&home),
         )
     };
-    let handle = start(crate::ports::reserved_addr().to_string()).await.unwrap();
+    let handle = start(crate::ports::reserved_addr().to_string())
+        .await
+        .unwrap();
     let addr = handle.local_addr();
     let (client, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     let owner = async move {

@@ -949,7 +949,8 @@ fn user_message(
                 .center_y()
                 .gap(4.0)
                 .child(
-                    icon(super::workspace::provider_icon(&provider), 16.0).color(t.foreground_muted),
+                    icon(super::workspace::provider_icon(&provider), 16.0)
+                        .color(t.foreground_muted),
                 )
                 .child(label)
                 .on_press(move |state: &mut State| match &target {

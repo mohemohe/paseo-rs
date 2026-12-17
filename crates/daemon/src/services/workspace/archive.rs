@@ -556,9 +556,7 @@ impl WorkspaceService {
         } else {
             // A failed shutdown must not leave a visible workspace's agents archived.
             if result.is_err() {
-                let _ = agents
-                    .restore_workspace_agents(id, &at, false, false)
-                    .await;
+                let _ = agents.restore_workspace_agents(id, &at, false, false).await;
             }
             publisher.publish_agent_status(id).await;
         }

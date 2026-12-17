@@ -8,8 +8,8 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::persisted_sessions::{records, synthetic, transcript};
 use crate::ClaudeCommandSpec;
+use crate::persisted_sessions::{records, synthetic, transcript};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClaudeRewindCapabilities {

@@ -114,10 +114,13 @@ pub(super) async fn metadata(client: &mut DaemonClient) -> ScheduleReply {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let (catalogs, icons) = match bridge_composer::fetch_providers(client, None, 0, None, None).await {
-        BridgeEvent::ProvidersLoaded { catalogs, icons, .. } => (catalogs, Some(icons)),
-        _ => (Vec::new(), None),
-    };
+    let (catalogs, icons) =
+        match bridge_composer::fetch_providers(client, None, 0, None, None).await {
+            BridgeEvent::ProvidersLoaded {
+                catalogs, icons, ..
+            } => (catalogs, Some(icons)),
+            _ => (Vec::new(), None),
+        };
     ScheduleReply::Metadata(Box::new(ScheduleMetadata {
         agents,
         paths,

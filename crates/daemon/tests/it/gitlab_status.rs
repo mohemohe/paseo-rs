@@ -109,7 +109,9 @@ async fn checkout(host: &str, mode: &str) -> (Value, Value, String) {
             listen: "0".into(),
         },
         DaemonIntegrations {
-            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+            network_interfaces: std::sync::Arc::new(
+                paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+            ),
             tunnels: Vec::new(),
             gh_program: root.path().join("missing-gh"),
             ssh_program: root.path().join("missing-ssh"),
@@ -186,7 +188,10 @@ async fn open_mr_precedes_head_match_and_pipeline_controls_aggregate() {
 async fn merged_mr_uses_tracked_head_on_self_managed_host() {
     let (_, entry, calls) = checkout("lab.test", "merged").await;
     let pr = &entry["githubRuntime"]["pullRequest"];
-    assert!(calls.contains("mr list --all --source-branch feature/one "), "{calls}");
+    assert!(
+        calls.contains("mr list --all --source-branch feature/one "),
+        "{calls}"
+    );
     assert_eq!(pr["number"], 2, "{entry} {calls}");
     assert_eq!(pr["state"], "merged");
     assert_eq!(pr["isMerged"], true);

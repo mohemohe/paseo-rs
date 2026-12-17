@@ -962,7 +962,10 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
     let (compatibility_error, operation) = if state.managed_host.is_some() {
         (None, None)
     } else {
-        (compatibility_error(state, plugin), state.plugin_actions.get(&plugin.id))
+        (
+            compatibility_error(state, plugin),
+            state.plugin_actions.get(&plugin.id),
+        )
     };
     let connected = state.is_connected() && !state.plugin_busy;
     let live_mode = state.live_mode;
@@ -1219,7 +1222,11 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
     let active = state.active_settings_screen()?;
     let screens = state.plugin_settings_screens();
     let lang = state.settings.lang();
-    let mut content = section(format!("plugin-settings-{}", plugin.id), tr(lang, "設定"), t);
+    let mut content = section(
+        format!("plugin-settings-{}", plugin.id),
+        tr(lang, "設定"),
+        t,
+    );
     if screens.len() > 1 {
         let mut tabs = row()
             .key("plugin-settings-tabs")
@@ -1519,7 +1526,11 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
             .get(&plugin.id)
             .and_then(|details| details.cleanup_error.as_deref());
         let message = match error {
-            Some(error) => trf(lang, "前回のランタイムのクリーンアップに失敗しました: {0}", &[error]),
+            Some(error) => trf(
+                lang,
+                "前回のランタイムのクリーンアップに失敗しました: {0}",
+                &[error],
+            ),
             None => tr(lang, "前回のランタイムのクリーンアップが完了しました").to_owned(),
         };
         rows.push(message_row(

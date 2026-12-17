@@ -81,7 +81,10 @@ fn manual_drop_leaves_hoisted_selection_in_the_hidden_order() {
     assert_eq!(ids(&s), ["2", "1", "3", "4", "5", "6", "7"]);
     assert_eq!(
         s.prefs.sidebar_order().workspace_order_by_project["p"],
-        ["host:2", "host:1", "host:3", "host:4", "host:5", "host:6", "host:7", "host:8", "host:9"]
+        [
+            "host:2", "host:1", "host:3", "host:4", "host:5", "host:6", "host:7", "host:8",
+            "host:9"
+        ]
     );
 }
 
@@ -143,14 +146,22 @@ fn display_menu_and_settings_share_preferences() {
     click(&mut rt, "settings-sidebar-branch");
     click(&mut rt, "settings-sidebar-checks-icon");
     click(&mut rt, "settings-sidebar-timestamp");
-    use crate::preferences::{SidebarChecksDisplay, SidebarWorkspaceTrailing, WorkspaceTitleSource};
+    use crate::preferences::{
+        SidebarChecksDisplay, SidebarWorkspaceTrailing, WorkspaceTitleSource,
+    };
     let display = rt.state.prefs.app_settings();
     assert_eq!(display.workspace_title_source, WorkspaceTitleSource::Branch);
     assert!(display.sidebar_row_items.branch);
     assert_eq!(display.sidebar_checks_display, SidebarChecksDisplay::Icon);
-    assert_eq!(display.sidebar_workspace_trailing, SidebarWorkspaceTrailing::None);
+    assert_eq!(
+        display.sidebar_workspace_trailing,
+        SidebarWorkspaceTrailing::None
+    );
     click(&mut rt, "settings-sidebar-diff");
-    assert_eq!(rt.state.prefs.app_settings().sidebar_workspace_trailing, SidebarWorkspaceTrailing::Diff);
+    assert_eq!(
+        rt.state.prefs.app_settings().sidebar_workspace_trailing,
+        SidebarWorkspaceTrailing::Diff
+    );
     click(&mut rt, "sidebar-nav-toggle-usage");
     assert!(!rt.state.settings.usage_in_sidebar());
     let saved = rt.state.prefs.sidebar_layout();

@@ -1,8 +1,8 @@
-use crate::output::{print_output, print_table, CliError, QuietId};
+use crate::output::{CliError, QuietId, print_output, print_table};
 use paseo_protocol::{
     ScheduleCadence, ScheduleRun, ScheduleSummary, ScheduleTarget, StoredSchedule,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const SUMMARY: &[(&str, usize, &str)] = &[
     ("ID", 10, "id"),

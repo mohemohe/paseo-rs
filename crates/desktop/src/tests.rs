@@ -1386,7 +1386,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("explorer").is_some(),
             name.starts_with("explorer-") || matches!(name, "file-tab" | "working-diff")
         );
-        assert_eq!(rt.find("explorer-draft").is_some(), name == "explorer-rename");
+        assert_eq!(
+            rt.find("explorer-draft").is_some(),
+            name == "explorer-rename"
+        );
         match name {
             "composer-queue" => {
                 assert!(rt.find("composer-queue").is_some());

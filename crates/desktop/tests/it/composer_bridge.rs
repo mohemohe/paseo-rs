@@ -764,11 +764,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     // A refusal comes back as the change's error.
     assert!(
         fixture
-            .change(
-                &agent_id,
-                5,
-                ConfigChange::Mode("invalidMode".to_owned())
-            )
+            .change(&agent_id, 5, ConfigChange::Mode("invalidMode".to_owned()))
             .is_some()
     );
 

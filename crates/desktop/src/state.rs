@@ -30,11 +30,11 @@ use crate::timeline;
 mod browser_events;
 mod browser_host;
 mod connected_hosts;
-pub(crate) mod host_remote_data;
 mod host_devices;
+pub(crate) mod host_remote_data;
+pub(crate) use connected_hosts::*;
 pub use host_devices::DevicePart;
 pub(crate) use host_devices::HostDevices;
-pub(crate) use connected_hosts::*;
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
 mod fork;
@@ -309,7 +309,15 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     pub(crate) fn uses_daemon_config(self) -> bool {
-        matches!(self, Self::Daemon | Self::Devices | Self::AgentProfiles | Self::Tools | Self::Workspaces | Self::Terminals)
+        matches!(
+            self,
+            Self::Daemon
+                | Self::Devices
+                | Self::AgentProfiles
+                | Self::Tools
+                | Self::Workspaces
+                | Self::Terminals
+        )
     }
 
     pub(crate) fn slug(self) -> &'static str {
@@ -360,7 +368,9 @@ impl ThemePreference {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
     WorkingDiff,
-    File { path: String },
+    File {
+        path: String,
+    },
     /// The workspace's setup commands and their live output.
     Setup,
     /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
@@ -1553,7 +1563,8 @@ pub struct State {
     pub(crate) history_controls: HistoryControls,
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
     pub(crate) sidebar_archive_background: bool,
-    pub(crate) sidebar_archive_request: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
+    pub(crate) sidebar_archive_request:
+        Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
     /// The 検索 overlay, while open.
     pub command_center: Option<CommandCenter>,
     pub(crate) import_session: Option<crate::import_session::ImportSession>,
@@ -5021,7 +5032,8 @@ fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host
         }
     } else if changed_host && state.daemon_action.busy() {
         state.restart_deadline = None;
-        state.daemon_action = DaemonAction::Error(tr(lang, "再接続先のホストが異なります。").into());
+        state.daemon_action =
+            DaemonAction::Error(tr(lang, "再接続先のホストが異なります。").into());
     } else if let DaemonAction::AwaitingUpdateRestart(expected) = &state.daemon_action {
         state.restart_deadline = None;
         let actual = info.version.clone().unwrap_or_default();
@@ -5047,9 +5059,11 @@ fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host
 pub(crate) fn supports_daemon_update(state: &State) -> bool {
     state.settings_supports("daemonSelfUpdate")
         && (state.managed_host.is_none()
-            || state.remote_settings.info.as_ref().is_some_and(|info| {
-                !info.desktop_managed && info.version_mismatch()
-            }))
+            || state
+                .remote_settings
+                .info
+                .as_ref()
+                .is_some_and(|info| !info.desktop_managed && info.version_mismatch()))
 }
 
 pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
@@ -5092,7 +5106,13 @@ pub(crate) fn request_daemon_update(state: &mut State) {
     state.daemon_action = if send_host_command(state, BridgeCommand::UpdateDaemon { server_id }) {
         DaemonAction::Updating(paseo_protocol::DaemonUpdatePhase::Starting)
     } else {
-        DaemonAction::Error(tr(state.settings.lang(), "更新リクエストの送信に失敗しました。").to_owned())
+        DaemonAction::Error(
+            tr(
+                state.settings.lang(),
+                "更新リクエストの送信に失敗しました。",
+            )
+            .to_owned(),
+        )
     };
 }
 
@@ -5151,7 +5171,9 @@ fn fetch_host_providers(state: &mut State) {
         // Keep the current detail rendered until the new snapshot arrives.
         return;
     } else {
-        Some(Err(tr(state.settings.lang(), "ホストが利用できません").to_owned()))
+        Some(Err(
+            tr(state.settings.lang(), "ホストが利用できません").to_owned()
+        ))
     };
 }
 
@@ -5185,7 +5207,9 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     if section == SettingsSection::Devices {
         state.fetch_host_devices();
     }
-    if section.uses_daemon_config() || (section == SettingsSection::Plugins && state.managed_host.is_some()) {
+    if section.uses_daemon_config()
+        || (section == SettingsSection::Plugins && state.managed_host.is_some())
+    {
         state.request_remote_settings(None);
     } else if section == SettingsSection::Plugins
         && state.is_connected()
@@ -5449,7 +5473,9 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
     state.layout.dirty = true;
     tabs.remove(index);
     if let WorkspaceTab::File { path } = tab
-        && let Some(file) = state.files.remove(&(state.selected_workspace.clone(), path.clone()))
+        && let Some(file) = state
+            .files
+            .remove(&(state.selected_workspace.clone(), path.clone()))
     {
         file.close(state.bridge_commands.as_ref());
         state.quit_guard.publish(&state.files);
@@ -5559,11 +5585,22 @@ fn split_timeline_selection_tracks_visible_tabs_and_focus() {
         }
     );
     assert!(state.close_pane());
-    let mut rt =
-        rune::Runtime::new(state, crate::spec().view, (1280., 800.), rune::Env::default());
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::spec().view,
+        (1280., 800.),
+        rune::Env::default(),
+    );
     rt.frame(0.);
     rt.click("tab-archive");
-    assert_eq!(rt.state.selected_workspace_layout().unwrap().panes().count(), 1);
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .count(),
+        1
+    );
     assert!(
         received
             .try_iter()
@@ -5631,7 +5668,9 @@ mod host_tests {
         assert!(state.host_providers.is_none());
         assert_eq!(
             received.try_recv().unwrap(),
-            BridgeCommand::FetchHostProviders { server_id: "test".into() }
+            BridgeCommand::FetchHostProviders {
+                server_id: "test".into()
+            }
         );
     }
 }

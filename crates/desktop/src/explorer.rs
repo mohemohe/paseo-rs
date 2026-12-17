@@ -4,7 +4,9 @@ use crate::{
     State,
     bridge::{BridgeCommand, ExplorerReply},
     i18n::{Lang, tr, trf},
-    state::{ActiveTab, ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab},
+    state::{
+        ActiveTab, ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab,
+    },
 };
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,7 +166,9 @@ impl Model {
         workspace: &str,
         tx: Option<&std::sync::mpsc::Sender<BridgeCommand>>,
     ) {
-        if self.changes_request.take().is_some() && let Some(tx) = tx {
+        if self.changes_request.take().is_some()
+            && let Some(tx) = tx
+        {
             let _ = tx.send(BridgeCommand::ExplorerChangesUnsubscribe {
                 workspace: workspace.into(),
             });
@@ -424,7 +428,9 @@ impl State {
     }
 
     pub(crate) fn close_explorer_sheet(&mut self) {
-        let Some(sheet) = self.explorer_model_mut().sheet.take() else { return };
+        let Some(sheet) = self.explorer_model_mut().sheet.take() else {
+            return;
+        };
         if sheet.temporary {
             crate::state::close_workspace_tab(self, &sheet.target);
             if self.file_discard.is_some() {
@@ -451,7 +457,10 @@ impl State {
     pub(crate) fn open_explorer_agent_tabs(
         &self,
     ) -> impl Iterator<Item = &(String, crate::state::PluginPanelTarget)> {
-        self.explorer_agent_tabs.get(&self.selected_workspace).into_iter().flatten()
+        self.explorer_agent_tabs
+            .get(&self.selected_workspace)
+            .into_iter()
+            .flatten()
     }
 
     pub(crate) fn close_explorer_agent_tab(
@@ -579,7 +588,11 @@ impl State {
     }
 
     pub(crate) fn poll_explorer_search(&mut self, now: Instant) -> bool {
-        if self.explorer_model().and_then(|m| m.search_due).is_some_and(|due| now >= due) {
+        if self
+            .explorer_model()
+            .and_then(|m| m.search_due)
+            .is_some_and(|due| now >= due)
+        {
             self.search_explorer();
             return true;
         }
@@ -601,7 +614,10 @@ impl State {
             generation,
         };
         self.explorer_generation = generation;
-        let sent = self.bridge_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok());
+        let sent = self
+            .bridge_commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok());
         let lang = self.settings.lang();
         let m = self.explorer_model_mut();
         m.search_due = None;
@@ -660,20 +676,27 @@ impl State {
         if !self.live_mode {
             return;
         }
-        let needed = self.page == Page::Workspace && self.is_connected()
+        let needed = self.page == Page::Workspace
+            && self.is_connected()
             && ((self.explorer_open && self.explorer_tab() == ExplorerTab::Changes)
                 || self.selected_workspace_layout().is_some_and(|layout| {
-                    layout.panes().any(|(pane, _)| matches!(
-                        pane.selected,
-                        Some(WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff))
-                    ))
+                    layout.panes().any(|(pane, _)| {
+                        matches!(
+                            pane.selected,
+                            Some(WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff))
+                        )
+                    })
                 }));
         for (id, model) in &mut self.explorers {
             if !needed || *id != self.selected_workspace {
                 model.stop_changes(id, self.bridge_commands.as_ref());
             }
         }
-        if needed && self.explorer_model().is_none_or(|m| m.changes_request.is_none()) {
+        if needed
+            && self
+                .explorer_model()
+                .is_none_or(|m| m.changes_request.is_none())
+        {
             self.refresh_changes();
         }
     }
@@ -696,7 +719,11 @@ impl State {
             cwd,
             generation,
         };
-        if !self.bridge_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok()) {
+        if !self
+            .bridge_commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok())
+        {
             let error = tr(self.settings.lang(), "デーモンが利用できません");
             self.apply_explorer(&workspace, ROOT, generation, Err(error.into()));
         }
@@ -866,13 +893,15 @@ impl State {
         let Some(destination) = choose(path.rsplit('/').next().unwrap_or(path)) else {
             return;
         };
-        self.mutate_explorer(|workspace, cwd, generation| BridgeCommand::ExplorerDownload {
-            workspace,
-            cwd,
-            generation,
-            path: path.into(),
-            destination,
-        });
+        self.mutate_explorer(
+            |workspace, cwd, generation| BridgeCommand::ExplorerDownload {
+                workspace,
+                cwd,
+                generation,
+                path: path.into(),
+                destination,
+            },
+        );
     }
 
     pub(crate) fn explorer_duplicate(&mut self, path: &str) {
@@ -939,11 +968,13 @@ impl State {
         let editor = crate::sidebar_actions::preferred_editor(self)?;
         let lang = self.settings.lang();
         // The existing file launcher reveals in Finder for non-code targets.
-        Some(if !directory && matches!(editor.id.as_str(), "finder" | "terminal") {
-            tr(lang, "Finderで表示").into()
-        } else {
-            trf(lang, "{0}で開く", &[&editor.label])
-        })
+        Some(
+            if !directory && matches!(editor.id.as_str(), "finder" | "terminal") {
+                tr(lang, "Finderで表示").into()
+            } else {
+                trf(lang, "{0}で開く", &[&editor.label])
+            },
+        )
     }
 
     pub(crate) fn explorer_open_default_app(&mut self, path: &str) {
@@ -952,10 +983,11 @@ impl State {
         }
         let path = self.explorer_copy_path(path, false);
         if !self.live_mode {
-            self.outgoing_actions.push(crate::state::MockOutgoingAction::OpenFileRequested {
-                editor_id: None,
-                path,
-            });
+            self.outgoing_actions
+                .push(crate::state::MockOutgoingAction::OpenFileRequested {
+                    editor_id: None,
+                    path,
+                });
             return;
         }
         // Only this explicit action uses bare macOS open. Timeline links use
@@ -996,10 +1028,8 @@ impl State {
         if !directory {
             crate::sidebar_actions::open_timeline_file(self, path);
         } else if !self.live_mode {
-            self.outgoing_actions.push(crate::state::MockOutgoingAction::OpenInEditorRequested {
-                editor_id,
-                path,
-            });
+            self.outgoing_actions
+                .push(crate::state::MockOutgoingAction::OpenInEditorRequested { editor_id, path });
         } else {
             match crate::editors::launch(self.settings.lang(), &editor_id, &path) {
                 Ok(result) => self.pending_editors.push(result),
@@ -1109,7 +1139,9 @@ impl State {
     ) {
         if matches!(result, Ok(ExplorerReply::CheckoutUpdated)) {
             if id == self.selected_workspace
-                && self.explorer_model().is_some_and(|m| m.changes_request.is_some() && m.changes_fallback)
+                && self
+                    .explorer_model()
+                    .is_some_and(|m| m.changes_request.is_some() && m.changes_fallback)
             {
                 self.refresh_changes();
             }
@@ -1120,7 +1152,11 @@ impl State {
         };
         if m.changes_request == Some(generation) {
             m.changes = Some(match result {
-                Ok(ExplorerReply::Changes { files, diff_too_large, subscribed }) => {
+                Ok(ExplorerReply::Changes {
+                    files,
+                    diff_too_large,
+                    subscribed,
+                }) => {
                     m.changes_fallback = !subscribed;
                     m.diff_too_large = diff_too_large;
                     Ok(files)
@@ -1139,16 +1175,21 @@ impl State {
             m.matches.clear();
             match result {
                 Ok(ExplorerReply::Matches(entries)) => {
-                    m.matches = entries.into_iter().map(|entry| Entry {
-                        name: entry.path.rsplit('/').next().unwrap_or_default().to_owned(),
-                        path: entry.path,
-                        kind: match entry.kind {
-                            paseo_protocol::DirectorySuggestionKind::File => Kind::File,
-                            paseo_protocol::DirectorySuggestionKind::Directory => Kind::Directory,
-                        },
-                        size: 0,
-                        modified_at: String::new(),
-                    }).collect();
+                    m.matches = entries
+                        .into_iter()
+                        .map(|entry| Entry {
+                            name: entry.path.rsplit('/').next().unwrap_or_default().to_owned(),
+                            path: entry.path,
+                            kind: match entry.kind {
+                                paseo_protocol::DirectorySuggestionKind::File => Kind::File,
+                                paseo_protocol::DirectorySuggestionKind::Directory => {
+                                    Kind::Directory
+                                }
+                            },
+                            size: 0,
+                            modified_at: String::new(),
+                        })
+                        .collect();
                 }
                 Err(message) => m.search_error = Some(message),
                 _ => return,

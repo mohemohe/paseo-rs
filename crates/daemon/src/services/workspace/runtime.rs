@@ -25,8 +25,8 @@ use tokio::time::{Instant, sleep_until};
 use super::describe::apply_git_snapshot;
 use super::{WorkspaceService, WorkspaceServiceInner, fan_out_upsert, project_descriptor};
 use crate::router::{SessionContext, iso8601_utc_now};
-use crate::services::git::{GIT_SNAPSHOT_TTL, GitRuntimeService};
 use crate::services::git::watch::CheckoutWatch;
+use crate::services::git::{GIT_SNAPSHOT_TTL, GitRuntimeService};
 
 /// How long a request waits for git reads of checkouts it describes before
 /// answering with what is cached (the rest follows as upserts).

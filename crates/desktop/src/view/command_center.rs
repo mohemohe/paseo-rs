@@ -70,7 +70,9 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
             CommandResult::Action(_) if center.sublist.is_some() => "",
             CommandResult::Action(_) => tr(lang, "アクション"),
         };
-        let section = result.plugin_section().map_or((None, section), |(id, name)| (Some(id), name));
+        let section = result
+            .plugin_section()
+            .map_or((None, section), |(id, name)| (Some(id), name));
         if section != last_section {
             last_section = section;
             list.push_child(
@@ -203,7 +205,12 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
         ),
         CommandResult::Archived {
             title, subtitle, ..
-        } => (symbol(&icons::ARCHIVE), title.as_str(), subtitle.as_str(), None),
+        } => (
+            symbol(&icons::ARCHIVE),
+            title.as_str(),
+            subtitle.as_str(),
+            None,
+        ),
         CommandResult::Action(action) => {
             let builtin = |glyph| (symbol(glyph), "");
             let (glyph, subtitle) = match &action.kind {
@@ -219,7 +226,9 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
                 ActionKind::Settings => builtin(&icons::SETTINGS),
                 ActionKind::Sidebar => builtin(&icons::PANEL_LEFT),
                 ActionKind::Sublist(Sublist::Models) | ActionKind::Model(_) => builtin(&icons::BOT),
-                ActionKind::Sublist(Sublist::Themes) | ActionKind::Theme(_) => builtin(&icons::SETTINGS_2),
+                ActionKind::Sublist(Sublist::Themes) | ActionKind::Theme(_) => {
+                    builtin(&icons::SETTINGS_2)
+                }
                 ActionKind::Sublist(Sublist::Files) => builtin(&icons::SEARCH),
                 ActionKind::File(_) => builtin(&icons::FILE),
                 ActionKind::Workspace(kind) => match kind {
@@ -227,7 +236,9 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
                     WorkspaceAction::Pin(true) => builtin(&icons::PIN),
                     WorkspaceAction::Pin(false) => builtin(&icons::PIN_OFF),
                     WorkspaceAction::Rename => builtin(&icons::PENCIL),
-                    WorkspaceAction::CopyPath | WorkspaceAction::CopyBranch => builtin(&icons::COPY),
+                    WorkspaceAction::CopyPath | WorkspaceAction::CopyBranch => {
+                        builtin(&icons::COPY)
+                    }
                     WorkspaceAction::Label(_) => builtin(&icons::TAG),
                     WorkspaceAction::Archive => builtin(&icons::ARCHIVE),
                     WorkspaceAction::Pane(_) => builtin(&icons::SPLIT),

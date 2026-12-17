@@ -171,7 +171,10 @@ pub fn resolve_target(
                 .and_then(|h| h.agents.as_ref())
                 .and_then(|a| a.get(agent_id))
             else {
-                return (tr(state.settings.lang(), "エージェントが利用できません").into(), None);
+                return (
+                    tr(state.settings.lang(), "エージェントが利用できません").into(),
+                    None,
+                );
             };
             let title = title.trim();
             (
@@ -500,7 +503,12 @@ impl State {
     }
 
     fn send_schedule(&mut self, server_id: &str, request: Request) {
-        if self.schedules.hosts.get(server_id).is_some_and(|h| !h.online()) {
+        if self
+            .schedules
+            .hosts
+            .get(server_id)
+            .is_some_and(|h| !h.online())
+        {
             let error = tr(self.settings.lang(), "ホストがオフラインです");
             self.schedules_received(server_id, request, Err(error.into()));
         } else if !send_host_command(
@@ -724,7 +732,11 @@ impl State {
             if switching || f.cwd.is_empty() {
                 f.cwd = cwd.unwrap_or_default();
             }
-            if switching || (f.provider == composer::PROVIDER_CLAUDE && f.model.is_none() && f.mode_id.is_none()) {
+            if switching
+                || (f.provider == composer::PROVIDER_CLAUDE
+                    && f.model.is_none()
+                    && f.mode_id.is_none())
+            {
                 f.provider = provider;
                 f.model = None;
                 f.mode_id = None;
@@ -758,9 +770,11 @@ impl State {
 
     fn bind_single_schedule_host(&mut self) {
         if self.schedules.hosts.len() == 1
-            && self.schedules.form.as_ref().is_some_and(|f| {
-                matches!(f.mode, FormMode::Create) && f.server_id.is_empty()
-            })
+            && self
+                .schedules
+                .form
+                .as_ref()
+                .is_some_and(|f| matches!(f.mode, FormMode::Create) && f.server_id.is_empty())
             && let Some(id) = self.schedules.hosts.keys().next().cloned()
         {
             self.schedules_set_host(id);
@@ -1529,20 +1543,27 @@ mod tests {
         state.page = Page::Schedules;
         let (tx, rx) = std::sync::mpsc::channel();
         state.bridge_commands = Some(tx);
-        state.schedules.hosts.get_mut("primary").unwrap().list = ScheduleList::Loaded(vec![
-            summary(json!({"type":"new-agent","config":{"provider":"claude","cwd":"/repo"}})),
-        ]);
-        state.connected_hosts.push(serde_json::from_value(json!({
-            "registrationId":"r", "serverId":"remote", "label":"Build",
-            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
-            "status":"offline", "targetDescription":"remote", "lastOnlineAt":null,
-            "nextRetryAt":null, "error":null
-        })).unwrap());
+        state.schedules.hosts.get_mut("primary").unwrap().list =
+            ScheduleList::Loaded(vec![summary(
+                json!({"type":"new-agent","config":{"provider":"claude","cwd":"/repo"}}),
+            )]);
+        state.connected_hosts.push(
+            serde_json::from_value(json!({
+                "registrationId":"r", "serverId":"remote", "label":"Build",
+                "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+                "status":"offline", "targetDescription":"remote", "lastOnlineAt":null,
+                "nextRetryAt":null, "error":null
+            }))
+            .unwrap(),
+        );
         state.schedules.filter = Some("remote".into());
         state.reconcile_schedules(false);
         assert_eq!(state.schedules.hosts.len(), 2);
         assert_eq!(state.schedules.filter.as_deref(), Some("remote"));
-        assert!(matches!(state.schedules.hosts["remote"].list, ScheduleList::Offline));
+        assert!(matches!(
+            state.schedules.hosts["remote"].list,
+            ScheduleList::Offline
+        ));
         state.schedules.filter = None;
         state.connected_hosts[0].status = HostStatus::Connecting;
         state.reconcile_schedules(false);
@@ -1553,7 +1574,9 @@ mod tests {
         assert!(rx.try_recv().is_err());
         state.connected_hosts[0].status = HostStatus::Online;
         state.reconcile_schedules(false);
-        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Schedule(id, Request::List(_))) if id == "remote"));
+        assert!(
+            matches!(rx.try_recv(), Ok(BridgeCommand::Schedule(id, Request::List(_))) if id == "remote")
+        );
         state.connected_hosts[0].enabled = false;
         state.reconcile_schedules(false);
         assert_eq!(state.schedules.hosts.len(), 1);

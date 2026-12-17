@@ -1,7 +1,8 @@
 //! Unified working-tree diff shared with the Changes list.
 use crate::{
-    State, icons,
+    State,
     i18n::{Lang, tr},
+    icons,
     theme::{Theme, type_scale},
 };
 use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLineType, ParsedDiffFile};
@@ -44,10 +45,7 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
                 document.push_child(message(tr(lang, "バイナリファイル"), t));
             }
             Some(DiffFileStatus::TooLarge) => {
-                document.push_child(message(
-                    tr(lang, "差分が大きすぎて表示できません"),
-                    t,
-                ));
+                document.push_child(message(tr(lang, "差分が大きすぎて表示できません"), t));
             }
             Some(DiffFileStatus::Ok) | None => {
                 for hunk in &file.hunks {

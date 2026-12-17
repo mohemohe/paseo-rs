@@ -90,7 +90,9 @@ mod schedule_host;
 #[cfg(test)]
 mod tls_endpoints;
 pub(crate) use host_settings::{RestartEvidence, restart_complete};
-use host_settings::{host_client, manager_client, remote_settings, restart_host, server_info_view, update_host};
+use host_settings::{
+    host_client, manager_client, remote_settings, restart_host, server_info_view, update_host,
+};
 mod queue;
 
 #[cfg(test)]
@@ -640,24 +642,45 @@ pub enum BridgeCommand {
         server_id: String,
         proposals: Vec<serde_json::Value>,
     },
-    FetchHostRemoteData { server_id: String },
-    FetchRemoteSettings { server_id: String },
-    SetHostDaemonConfig { server_id: String, patch: serde_json::Value },
+    FetchHostRemoteData {
+        server_id: String,
+    },
+    FetchRemoteSettings {
+        server_id: String,
+    },
+    SetHostDaemonConfig {
+        server_id: String,
+        patch: serde_json::Value,
+    },
     SetHostDaemonPassword {
         server_id: String,
         password: Option<String>,
         current_password: Option<String>,
     },
-    FetchHostDevices { server_id: String },
-    SetHostTailscale { server_id: String, enabled: bool, confirmed: Option<bool> },
-    SetRemotePluginsEnabled { server_id: String, enabled: bool },
-    FetchHostProviders { server_id: String },
+    FetchHostDevices {
+        server_id: String,
+    },
+    SetHostTailscale {
+        server_id: String,
+        enabled: bool,
+        confirmed: Option<bool>,
+    },
+    SetRemotePluginsEnabled {
+        server_id: String,
+        enabled: bool,
+    },
+    FetchHostProviders {
+        server_id: String,
+    },
     FetchHostProviderControls {
         server_id: String,
         request_id: String,
         draft_config: paseo_protocol::ProviderDraftConfig,
     },
-    RefreshHostProvider { server_id: String, provider: String },
+    RefreshHostProvider {
+        server_id: String,
+        provider: String,
+    },
     PatchHostProviders {
         server_id: String,
         patch: paseo_protocol::MutableDaemonConfigPatch,
@@ -1199,7 +1222,11 @@ pub struct FileRequest {
 
 #[derive(Clone, PartialEq)]
 pub enum FileOperation {
-    Read { cwd: String, path: String, subscribe: bool },
+    Read {
+        cwd: String,
+        path: String,
+        subscribe: bool,
+    },
     Write {
         cwd: String,
         path: String,
@@ -1251,9 +1278,14 @@ impl FileRequest {
     ) -> Result<FileReply, String> {
         use paseo_protocol::{FileVersion, FileVersionKind};
         match &mut self.operation {
-            FileOperation::Read { cwd, path, subscribe } => {
+            FileOperation::Read {
+                cwd,
+                path,
+                subscribe,
+            } => {
                 if *subscribe {
-                    let requested = (!client.owned_subscriptions()).then(|| self.subscription_id.clone());
+                    let requested =
+                        (!client.owned_subscriptions()).then(|| self.subscription_id.clone());
                     let response = client
                         .fs_file_subscribe(cwd, path, requested)
                         .await
@@ -1261,7 +1293,10 @@ impl FileRequest {
                     subscriptions.insert(self.subscription_id.clone(), response.subscription_id);
                     match response.initial {
                         FileVersion::Ready { size, kind, .. } => {
-                            if matches!(kind, Some(FileVersionKind::Binary | FileVersionKind::Image)) {
+                            if matches!(
+                                kind,
+                                Some(FileVersionKind::Binary | FileVersionKind::Image)
+                            ) {
                                 return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                             }
                             if size > MAX_DISPLAY_BYTES {
@@ -1276,7 +1311,10 @@ impl FileRequest {
                         FileVersion::Error { error, .. } => return Err(error),
                     }
                 }
-                let file = match client.read_file_bytes(cwd, path, Some(MAX_DISPLAY_BYTES)).await {
+                let file = match client
+                    .read_file_bytes(cwd, path, Some(MAX_DISPLAY_BYTES))
+                    .await
+                {
                     Ok(file) => file,
                     Err(error) => {
                         return match error.to_string().as_str() {
@@ -1313,10 +1351,18 @@ impl FileRequest {
                 ))
             }
             FileOperation::Write {
-                cwd, path, content, expected_modified_at, expected_revision,
+                cwd,
+                path,
+                content,
+                expected_modified_at,
+                expected_revision,
             } => client
                 .fs_file_write(
-                    cwd, path, std::mem::take(content), None, expected_modified_at,
+                    cwd,
+                    path,
+                    std::mem::take(content),
+                    None,
+                    expected_modified_at,
                     expected_revision.take(),
                 )
                 .await
@@ -1331,7 +1377,10 @@ fn file_content(lang: Lang, file: paseo_protocol::FileExplorerFile) -> FileReply
     if file.kind != "text" || file.encoding != "utf-8" {
         FileReply::ReadOnly(tr(lang, BINARY))
     } else if file.size > MAX_DISPLAY_BYTES
-        || file.content.as_ref().is_none_or(|text| text.len() as u64 != file.size)
+        || file
+            .content
+            .as_ref()
+            .is_none_or(|text| text.len() as u64 != file.size)
     {
         FileReply::ReadOnly(tr(lang, TOO_LARGE))
     } else {
@@ -1394,7 +1443,11 @@ pub enum ExplorerReply {
 }
 fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
     match command {
-        BridgeCommand::ExplorerChanges { workspace, generation, .. } => BridgeEvent::Explorer {
+        BridgeCommand::ExplorerChanges {
+            workspace,
+            generation,
+            ..
+        } => BridgeEvent::Explorer {
             workspace,
             path: crate::explorer::ROOT.into(),
             generation,
@@ -1454,7 +1507,9 @@ fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>)
 pub(crate) const EXPLORER_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn download_transport(endpoint: &str) -> Option<paseo_client::DaemonTransport> {
-    let ws = endpoint.strip_prefix("http://").map(|s| format!("ws://{s}"));
+    let ws = endpoint
+        .strip_prefix("http://")
+        .map(|s| format!("ws://{s}"));
     let target = paseo_client::parse_daemon_endpoint(ws.as_deref().unwrap_or(endpoint)).ok()?;
     match target.transport {
         paseo_client::DaemonTransport::Tcp { .. } => Some(target.transport),
@@ -1675,7 +1730,8 @@ async fn download_errors_follow_the_current_language() {
 #[tokio::test]
 async fn explorer_download_decodes_chunks_and_rejects_failed_or_incomplete_responses() {
     let lang = LangHandle::new(Lang::Ja);
-    let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\0\r\n1\r\nA\r\n0\r\n\r\n";
+    let response =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\0\r\n1\r\nA\r\n0\r\n\r\n";
     let mut bytes = Vec::new();
     assert_eq!(
         read_download_response(&response[..], &mut bytes, &lang)
@@ -1927,7 +1983,12 @@ impl DiffSubscriptions {
         else {
             return Err("差分を取得できませんでした".into());
         };
-        changes_snapshot(false, payload.files, payload.diff_too_large, payload.error.0)
+        changes_snapshot(
+            false,
+            payload.files,
+            payload.diff_too_large,
+            payload.error.0,
+        )
     }
 
     fn update(
@@ -2176,9 +2237,18 @@ pub enum BridgeEvent {
         server_id: String,
         endpoint: String,
     },
-    DaemonRestart { server_id: String, result: Result<(), String> },
-    DaemonUpdateProgress { server_id: String, phase: paseo_protocol::DaemonUpdatePhase },
-    DaemonUpdate { server_id: String, result: Result<String, String> },
+    DaemonRestart {
+        server_id: String,
+        result: Result<(), String>,
+    },
+    DaemonUpdateProgress {
+        server_id: String,
+        phase: paseo_protocol::DaemonUpdatePhase,
+    },
+    DaemonUpdate {
+        server_id: String,
+        result: Result<String, String>,
+    },
     HostProjectChanged {
         server_id: String,
         project_id: String,
@@ -2208,8 +2278,14 @@ pub enum BridgeEvent {
         server_id: String,
         result: Result<(), String>,
     },
-    HostRemoteData { server_id: String, data: Box<crate::state::host_remote_data::HostRemoteData> },
-    HostDaemonConfig { server_id: String, result: Result<Value, String> },
+    HostRemoteData {
+        server_id: String,
+        data: Box<crate::state::host_remote_data::HostRemoteData>,
+    },
+    HostDaemonConfig {
+        server_id: String,
+        result: Result<Value, String>,
+    },
     HostProviderControls {
         server_id: String,
         request_id: String,
@@ -2224,8 +2300,14 @@ pub enum BridgeEvent {
         server_id: String,
         result: Result<(bool, u64), String>,
     },
-    HostDevices { server_id: String, part: crate::state::DevicePart },
-    ManagerConfigChanged { server_id: String, config: Value },
+    HostDevices {
+        server_id: String,
+        part: crate::state::DevicePart,
+    },
+    ManagerConfigChanged {
+        server_id: String,
+        config: Value,
+    },
     RemoteSettings {
         server_id: String,
         info: Option<crate::state::ServerInfoView>,
@@ -4419,14 +4501,8 @@ async fn run_bridge(
             break;
         }
 
-        let established = establish_session(
-            &lang,
-            &options,
-            &mut cache.daemon,
-            &events,
-            &waker,
-        )
-        .await;
+        let established =
+            establish_session(&lang, &options, &mut cache.daemon, &events, &waker).await;
         let session = match established {
             Ok(session) => session,
             Err(failure) => {
@@ -4841,22 +4917,35 @@ fn drain_disconnected_commands(
             ) => {
                 let message = tr(lang, "デーモンに接続されていません").to_owned();
                 let event = match command {
-                    BridgeCommand::RestartDaemon { server_id, .. } =>
-                        BridgeEvent::DaemonRestart { server_id, result: Err(message) },
-                    BridgeCommand::UpdateDaemon { server_id } =>
-                        BridgeEvent::DaemonUpdate { server_id, result: Err(message) },
-                    BridgeCommand::SetHostDaemonConfig { server_id, .. } =>
-                        BridgeEvent::HostDaemonConfig { server_id, result: Err(message) },
-                    BridgeCommand::FetchHostDevices { server_id } =>
-                        host_devices::failed(events, waker, server_id, message),
+                    BridgeCommand::RestartDaemon { server_id, .. } => BridgeEvent::DaemonRestart {
+                        server_id,
+                        result: Err(message),
+                    },
+                    BridgeCommand::UpdateDaemon { server_id } => BridgeEvent::DaemonUpdate {
+                        server_id,
+                        result: Err(message),
+                    },
+                    BridgeCommand::SetHostDaemonConfig { server_id, .. } => {
+                        BridgeEvent::HostDaemonConfig {
+                            server_id,
+                            result: Err(message),
+                        }
+                    }
+                    BridgeCommand::FetchHostDevices { server_id } => {
+                        host_devices::failed(events, waker, server_id, message)
+                    }
                     BridgeCommand::SetHostDaemonPassword { server_id, .. } => {
                         BridgeEvent::HostDaemonPassword {
                             server_id,
                             result: Err(message),
                         }
                     }
-                    BridgeCommand::SetHostTailscale { server_id, enabled, .. } =>
-                        BridgeEvent::HostDevices { server_id, part: crate::state::DevicePart::Changed(enabled, Err(message)) },
+                    BridgeCommand::SetHostTailscale {
+                        server_id, enabled, ..
+                    } => BridgeEvent::HostDevices {
+                        server_id,
+                        part: crate::state::DevicePart::Changed(enabled, Err(message)),
+                    },
                     BridgeCommand::HostProjectRename {
                         server_id,
                         project_id,
@@ -4903,17 +4992,30 @@ fn drain_disconnected_commands(
                             result: Err(message),
                         }
                     }
-                    BridgeCommand::FetchHostRemoteData { server_id } => BridgeEvent::HostRemoteData {
-                        server_id,
-                        data: Box::new(crate::state::host_remote_data::HostRemoteData::failed(message)),
-                    },
+                    BridgeCommand::FetchHostRemoteData { server_id } => {
+                        BridgeEvent::HostRemoteData {
+                            server_id,
+                            data: Box::new(crate::state::host_remote_data::HostRemoteData::failed(
+                                message,
+                            )),
+                        }
+                    }
                     BridgeCommand::FetchRemoteSettings { server_id }
-                    | BridgeCommand::SetRemotePluginsEnabled { server_id, .. } =>
-                        BridgeEvent::RemoteSettings { server_id, info: None, config: Err(message) },
+                    | BridgeCommand::SetRemotePluginsEnabled { server_id, .. } => {
+                        BridgeEvent::RemoteSettings {
+                            server_id,
+                            info: None,
+                            config: Err(message),
+                        }
+                    }
                     BridgeCommand::AddConnectedHost { server_id, .. }
                     | BridgeCommand::UpdateConnectedHost { server_id, .. }
-                    | BridgeCommand::RemoveConnectedHost { server_id, .. } =>
-                        BridgeEvent::ConnectedHostChange { server_id, result: Err(message) },
+                    | BridgeCommand::RemoveConnectedHost { server_id, .. } => {
+                        BridgeEvent::ConnectedHostChange {
+                            server_id,
+                            result: Err(message),
+                        }
+                    }
                     BridgeCommand::FetchHostProviderControls {
                         server_id,
                         request_id,
@@ -4924,11 +5026,18 @@ fn drain_disconnected_commands(
                         result: Err(message),
                     },
                     BridgeCommand::FetchHostProviders { server_id } => BridgeEvent::HostProviders {
-                        server_id, entries: Err(message.clone()), config: Err(message),
+                        server_id,
+                        entries: Err(message.clone()),
+                        config: Err(message),
                     },
                     BridgeCommand::RefreshHostProvider { server_id, .. }
-                    | BridgeCommand::PatchHostProviders { server_id, .. } =>
-                        BridgeEvent::HostProviderChange { server_id, result: Err(message), removed: false },
+                    | BridgeCommand::PatchHostProviders { server_id, .. } => {
+                        BridgeEvent::HostProviderChange {
+                            server_id,
+                            result: Err(message),
+                            removed: false,
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 emit(events, waker, event);
@@ -5197,8 +5306,12 @@ async fn establish_session(
         }),
     );
 
-    let manager_identity =
-        ManagerIdentity::for_window(&DESKTOP_MANAGERS, &options.home, &endpoint, desktop_identity);
+    let manager_identity = ManagerIdentity::for_window(
+        &DESKTOP_MANAGERS,
+        &options.home,
+        &endpoint,
+        desktop_identity,
+    );
     let identity = manager_identity.snapshot();
     let events_connection =
         DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity);
@@ -5318,8 +5431,11 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             password,
             current_password,
         } => host_devices::set_password(connector, server_id, password, current_password).await,
-        BridgeCommand::SetHostTailscale { server_id, enabled, confirmed } =>
-            host_devices::set_tailscale(connector, server_id, enabled, confirmed).await,
+        BridgeCommand::SetHostTailscale {
+            server_id,
+            enabled,
+            confirmed,
+        } => host_devices::set_tailscale(connector, server_id, enabled, confirmed).await,
         BridgeCommand::SetHostDaemonConfig { server_id, patch } => {
             let result = async {
                 let patch = serde_json::from_value(patch).map_err(|e| e.to_string())?;
@@ -5329,7 +5445,8 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                     .await
                     .map_err(|e| connected_host_error(connector.lang.get(), e))?;
                 serde_json::to_value(config).map_err(|e| e.to_string())
-            }.await;
+            }
+            .await;
             BridgeEvent::HostDaemonConfig { server_id, result }
         }
         command @ (BridgeCommand::HostProjectRename { .. }
@@ -5364,16 +5481,25 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             server_id,
             proposals,
         } => host_plugins::apply(connector, server_id, proposals).await,
-        BridgeCommand::FetchHostRemoteData { server_id } => host_remote_data::fetch(connector, server_id).await,
+        BridgeCommand::FetchHostRemoteData { server_id } => {
+            host_remote_data::fetch(connector, server_id).await
+        }
         BridgeCommand::FetchRemoteSettings { server_id } => {
             remote_settings(connector, server_id, None).await
         }
         BridgeCommand::SetRemotePluginsEnabled { server_id, enabled } => {
             remote_settings(connector, server_id, Some(enabled)).await
         }
-        BridgeCommand::AddConnectedHost { server_id, connection, label } => {
+        BridgeCommand::AddConnectedHost {
+            server_id,
+            connection,
+            label,
+        } => {
             let input = paseo_protocol::HostsAddInput {
-                connection, label, metadata: None, source_key: None,
+                connection,
+                label,
+                metadata: None,
+                source_key: None,
             };
             let result = async {
                 manager_client(connector, &server_id)
@@ -5386,10 +5512,17 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             .await;
             BridgeEvent::ConnectedHostChange { server_id, result }
         }
-        BridgeCommand::UpdateConnectedHost { server_id, registration_id, enabled, label } => {
+        BridgeCommand::UpdateConnectedHost {
+            server_id,
+            registration_id,
+            enabled,
+            label,
+        } => {
             let patch = paseo_protocol::HostsUpdatePatch {
                 enabled,
-                label: label.map(paseo_protocol::OptionalNullable::Value).unwrap_or_default(),
+                label: label
+                    .map(paseo_protocol::OptionalNullable::Value)
+                    .unwrap_or_default(),
                 ..Default::default()
             };
             let result = async {
@@ -5403,7 +5536,10 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             .await;
             BridgeEvent::ConnectedHostChange { server_id, result }
         }
-        BridgeCommand::RemoveConnectedHost { server_id, registration_id } => {
+        BridgeCommand::RemoveConnectedHost {
+            server_id,
+            registration_id,
+        } => {
             let result = async {
                 manager_client(connector, &server_id)
                     .await?
@@ -5424,28 +5560,55 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             let (entries, config) = match host_client(connector, &server_id).await {
                 Ok(mut client) => {
                     let entries = host_providers(&connector.lang, &mut client).await;
-                    let config = client.get_daemon_config().await.map(provider_config)
+                    let config = client
+                        .get_daemon_config()
+                        .await
+                        .map(provider_config)
                         .map_err(|error| error.to_string());
                     (entries, config)
                 }
                 Err(error) => (Err(error.clone()), Err(error)),
             };
-            BridgeEvent::HostProviders { server_id, entries, config }
+            BridgeEvent::HostProviders {
+                server_id,
+                entries,
+                config,
+            }
         }
         BridgeCommand::PatchHostProviders { server_id, patch } => {
             let removed = patch.extra.contains_key("removeProviders");
             let result = async {
-                host_client(connector, &server_id).await?.set_daemon_config(patch).await
-                    .map(|config| Some(provider_config(config))).map_err(|error| error.to_string())
-            }.await;
-            BridgeEvent::HostProviderChange { server_id, result, removed }
+                host_client(connector, &server_id)
+                    .await?
+                    .set_daemon_config(patch)
+                    .await
+                    .map(|config| Some(provider_config(config)))
+                    .map_err(|error| error.to_string())
+            }
+            .await;
+            BridgeEvent::HostProviderChange {
+                server_id,
+                result,
+                removed,
+            }
         }
-        BridgeCommand::RefreshHostProvider { server_id, provider } => {
+        BridgeCommand::RefreshHostProvider {
+            server_id,
+            provider,
+        } => {
             let result = async {
                 let id = new_request_id();
-                let request = paseo_client::refresh_providers_snapshot_request(&id, None, Some(vec![provider]));
-                match host_client(connector, &server_id).await?.request(request, &id).await
-                    .map_err(|error| error.to_string())? {
+                let request = paseo_client::refresh_providers_snapshot_request(
+                    &id,
+                    None,
+                    Some(vec![provider]),
+                );
+                match host_client(connector, &server_id)
+                    .await?
+                    .request(request, &id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
                     SessionOutboundMessage::RefreshProvidersSnapshotResponse { payload }
                         if payload.acknowledged =>
                     {
@@ -5455,8 +5618,13 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                         tr(connector.lang.get(), "プロバイダーを更新できませんでした").to_owned(),
                     ),
                 }
-            }.await;
-            BridgeEvent::HostProviderChange { server_id, result, removed: false }
+            }
+            .await;
+            BridgeEvent::HostProviderChange {
+                server_id,
+                result,
+                removed: false,
+            }
         }
         _ => unreachable!(),
     }
@@ -5479,8 +5647,12 @@ async fn host_providers(
                     error: entry.error,
                     model_count: entry.models.as_ref().map_or(0, Vec::len),
                     source: entry.source,
-                    models: entry.models.unwrap_or_default().into_iter()
-                        .map(|model| (model.id, model.label)).collect(),
+                    models: entry
+                        .models
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|model| (model.id, model.label))
+                        .collect(),
                     description: entry.description,
                 })
                 .collect()
@@ -5668,7 +5840,9 @@ async fn run_connected(
     let queue_supported = events_client.supports_agent_message_queue();
     let browser_host = &mut cache.browser_host;
     let initial_requests = [
-        hosts_request.as_deref().map(|id| paseo_client::hosts_list_request(id, true)),
+        hosts_request
+            .as_deref()
+            .map(|id| paseo_client::hosts_list_request(id, true)),
         live.events_request(&events_client),
         live.plugin_notifications_request(&events_client),
         viewed
@@ -5715,7 +5889,9 @@ async fn run_connected(
             {
                 let connector = checkout_connector.clone();
                 schedule_pages.spawn(async move {
-                    let mut client = manager_client(&connector, &connector.manager_id).await.ok()?;
+                    let mut client = manager_client(&connector, &connector.manager_id)
+                        .await
+                        .ok()?;
                     schedule_host::agent_pages(&mut client, Some(cursor)).await
                 });
             }
@@ -7771,7 +7947,9 @@ fn command_activity(
     use paseo_client::ClientError;
     let event = match message {
         Ok(SessionOutboundMessage::FsFileUpdate { payload }) => {
-            return Ok(Some(ControlEvent::File(Box::new(FileBridgeEvent::Update(payload)))));
+            return Ok(Some(ControlEvent::File(Box::new(FileBridgeEvent::Update(
+                payload,
+            )))));
         }
         Ok(SessionOutboundMessage::ActivityLog { payload }) => BridgeEvent::ActivityLog {
             server_id: server_id.to_owned(),
@@ -8233,7 +8411,9 @@ async fn execute_schedule(
             client.schedule_delete(id).await?;
         }
         ScheduleRequest::RunNow(id) => {
-            client.schedule_run_once(id, Duration::from_secs(3600)).await?;
+            client
+                .schedule_run_once(id, Duration::from_secs(3600))
+                .await?;
         }
         ScheduleRequest::Metadata(_) => return Ok(schedule_host::metadata(client).await),
         ScheduleRequest::AgentDirectory => unreachable!("directory updates are pushed"),
@@ -8257,7 +8437,11 @@ fn spawn_entry_worker(
                 Err(error) => Err(error.to_string()),
             };
             let event = explorer_event(*command, result);
-            if events.send(ControlEvent::Emit(Box::new(event))).await.is_err() {
+            if events
+                .send(ControlEvent::Emit(Box::new(event)))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -8458,15 +8642,19 @@ async fn control_loop(
                 | BridgeCommand::ExplorerCreate { workspace, .. }
                 | BridgeCommand::ExplorerRename { workspace, .. } = &*command
                 {
-                    let worker = entry_workers.entry(workspace.clone()).or_insert_with(|| {
-                        spawn_entry_worker(connector.clone(), events.clone())
-                    });
+                    let worker = entry_workers
+                        .entry(workspace.clone())
+                        .or_insert_with(|| spawn_entry_worker(connector.clone(), events.clone()));
                     if let Err(error) = worker.try_send(command) {
                         let event = explorer_event(
                             *error.into_inner(),
                             Err(tr(lang.get(), "ファイル操作に失敗しました").into()),
                         );
-                        if events.send(ControlEvent::Emit(Box::new(event))).await.is_err() {
+                        if events
+                            .send(ControlEvent::Emit(Box::new(event)))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -10436,7 +10624,10 @@ fn process_session_message(
                 })
                 .collect();
             directory.schedule_agent_tail = (!payload.page_info.has_more).then(AgentDirectory::new);
-            directory.schedule_agent_cursor = payload.page_info.next_cursor.into_option()
+            directory.schedule_agent_cursor = payload
+                .page_info
+                .next_cursor
+                .into_option()
                 .and_then(|cursor| paseo_protocol::NonEmptyString::new(cursor).ok());
             directory.agents_loaded = true;
             directory.schedule_agents_changed = true;
@@ -10464,9 +10655,11 @@ fn process_session_message(
                         return true;
                     }
                     let agent_id = agent.id.clone();
-                    directory.schedule_agents_changed |= directory.agents.get(&agent_id).is_none_or(|old| {
-                        old.snapshot.title != agent.title || old.snapshot.provider != agent.provider
-                    });
+                    directory.schedule_agents_changed |=
+                        directory.agents.get(&agent_id).is_none_or(|old| {
+                            old.snapshot.title != agent.title
+                                || old.snapshot.provider != agent.provider
+                        });
                     upsert_agent(directory, *agent, project.into_option());
                     if !directory.ready() {
                         return true;
@@ -10487,7 +10680,8 @@ fn process_session_message(
                     {
                         return true;
                     }
-                    directory.schedule_agents_changed |= directory.agents.remove(&agent_id).is_some();
+                    directory.schedule_agents_changed |=
+                        directory.agents.remove(&agent_id).is_some();
                     if let Some(tail) = &mut directory.schedule_agent_tail {
                         directory.schedule_agents_changed |= tail.remove(&agent_id).is_some();
                     }
@@ -10906,7 +11100,10 @@ fn emit_schedule_agents(
     }
     let mut agents = tail.clone();
     agents.extend(
-        directory.agents.values().map(|record| schedule_host::agent_entry(&record.snapshot)),
+        directory
+            .agents
+            .values()
+            .map(|record| schedule_host::agent_entry(&record.snapshot)),
     );
     emit(
         events,
@@ -10930,9 +11127,7 @@ fn projected_git(
     git
 }
 
-fn directory_members(
-    directory: &DirectoryState,
-) -> impl Iterator<Item = (String, &AgentSnapshot)> {
+fn directory_members(directory: &DirectoryState) -> impl Iterator<Item = (String, &AgentSnapshot)> {
     directory.agents.values().filter_map(|record| {
         if record.snapshot.archived_at.as_value().is_some() {
             return None;
@@ -12584,15 +12779,18 @@ mod directory_subscription_tests {
     fn schedules_wait_for_all_primary_agent_pages_before_reporting_readiness() {
         let mut directory = modern_directory();
         directory.server_id = "primary".into();
-        process(&mut directory, serde_json::json!({
-            "type": "fetch_agents_response",
-            "payload": {
-                "requestId": AGENT_REQUEST,
-                "subscriptionId": "agent-subscription",
-                "entries": [],
-                "pageInfo": { "nextCursor": "next", "prevCursor": null, "hasMore": true },
-            }
-        }));
+        process(
+            &mut directory,
+            serde_json::json!({
+                "type": "fetch_agents_response",
+                "payload": {
+                    "requestId": AGENT_REQUEST,
+                    "subscriptionId": "agent-subscription",
+                    "entries": [],
+                    "pageInfo": { "nextCursor": "next", "prevCursor": null, "hasMore": true },
+                }
+            }),
+        );
         let (events, received) = std::sync::mpsc::channel();
         let waker: BridgeWaker = Arc::new(|| {});
         assert!(emit_schedule_agents(&mut directory, &events, &waker));
@@ -12687,7 +12885,7 @@ mod directory_subscription_tests {
                     message:
                         "デーモンがfetch_workspaces_requestを拒否しました: handler_error: Request \
                               failed: Subscription IDs are assigned by the host"
-                        .to_owned(),
+                            .to_owned(),
                 }),
                 subscription: Some(DirectoryKind::Workspaces),
             }

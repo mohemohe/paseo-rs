@@ -94,7 +94,9 @@ async fn commit(
             listen: "0".into(),
         },
         DaemonIntegrations {
-            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+            network_interfaces: std::sync::Arc::new(
+                paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+            ),
             tunnels: Vec::new(),
             gh_program: home.path().join("nonexistent-gh"),
             ssh_program: home.path().join("nonexistent-ssh"),

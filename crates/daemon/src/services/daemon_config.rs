@@ -617,7 +617,9 @@ impl Snapshots {
         // Compare persisted mains even when the launcher bound an ephemeral port.
         if !listen_override
             && paseo_core::get_main_listen_address(&resolve_managed_listen_address(&doc.persisted))
-                != paseo_core::get_main_listen_address(&resolve_managed_listen_address(&self.startup))
+                != paseo_core::get_main_listen_address(&resolve_managed_listen_address(
+                    &self.startup,
+                ))
         {
             restart.insert("daemon.listen".to_owned());
         }

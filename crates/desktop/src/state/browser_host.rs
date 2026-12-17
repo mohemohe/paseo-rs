@@ -837,7 +837,8 @@ mod tests {
             state.apply_browser_event(
                 &id,
                 WebviewEvent::Ipc(
-                    json!({"paseoAutomation":1,"callId":"upload","ok":true,"result":{}}).to_string(),
+                    json!({"paseoAutomation":1,"callId":"upload","ok":true,"result":{}})
+                        .to_string(),
                 ),
             );
             assert_eq!(

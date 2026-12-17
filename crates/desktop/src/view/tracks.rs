@@ -188,7 +188,14 @@ fn child_row(state: &State, child: ChildRow, t: &Theme) -> El {
     }
     let pending = state.track_pending(&id, false);
     let error = state.track_error(&id, false);
-    let label = tr(lang, if pending { "切り離し中…" } else { "切り離す" });
+    let label = tr(
+        lang,
+        if pending {
+            "切り離し中…"
+        } else {
+            "切り離す"
+        },
+    );
     line.push_child(action_button(
         format!("detach-{id}"),
         label,
@@ -272,7 +279,10 @@ fn work_row(state: &State, item: &AgentBackgroundWorkItem, now: i64, t: &Theme) 
     let mut line = row().w_full().center_y().gap(8.0).child(details);
     if state.tracks.features.stop && item.can_stop == Some(true) && item.stop_token.is_some() {
         let pending = state.track_pending(&item.id, true);
-        let label = tr(state.settings.lang(), if pending { "停止中…" } else { "停止" });
+        let label = tr(
+            state.settings.lang(),
+            if pending { "停止中…" } else { "停止" },
+        );
         let task = item.clone();
         line.push_child(action_button(
             format!("stop-{}", item.id),

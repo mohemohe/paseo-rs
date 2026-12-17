@@ -66,7 +66,9 @@ pub(super) fn main_pane(
         ));
     };
     let overlay = chrome.window_width < 600.0;
-    if show_tabs && state.explorer_open && overlay
+    if show_tabs
+        && state.explorer_open
+        && overlay
         && let Some(target) = state.explorer_sheet()
     {
         let body = match target {
@@ -82,13 +84,22 @@ pub(super) fn main_pane(
             metrics::ICON_MD,
             t.foreground_muted,
             t,
-        ).on_press(State::close_explorer_sheet);
+        )
+        .on_press(State::close_explorer_sheet);
         return pane.child(
-            col().grow(1.).min_h(0.).w_full()
+            col()
+                .grow(1.)
+                .min_h(0.)
+                .w_full()
                 .child(super::explorer::panel(state, t, kit, layer, true).inert())
                 .child(
-                    col().key("explorer-sheet").role("dialog")
-                        .absolute(0., 0.).w_full().h_full().fill(t.surface0)
+                    col()
+                        .key("explorer-sheet")
+                        .role("dialog")
+                        .absolute(0., 0.)
+                        .w_full()
+                        .h_full()
+                        .fill(t.surface0)
                         .child(row().w_full().px(8.).child(spacer()).child(close))
                         .child(body),
                 ),
@@ -1019,15 +1030,22 @@ fn ref_picker(
     let selected_pr = form.worktree.pull_request.as_ref().map(|pr| pr.0);
     // Branch suggestions can represent a different remote with the same short name.
     let missing_base = resolved.as_ref().filter(|base| {
-        !checkout && selected_pr.is_none() && inputs.search.text.is_empty()
+        !checkout
+            && selected_pr.is_none()
+            && inputs.search.text.is_empty()
             && matches!(inputs.suggestions.get(), Some(Ok(names)) if !names.contains(base))
     });
     let mut current_label = composer::branch_label(current).to_owned();
     if let Some(base) = missing_base
         && let Some(Ok(names)) = inputs.suggestions.get()
-        && names.iter().any(|name| composer::branch_label(name) == current_label)
+        && names
+            .iter()
+            .any(|name| composer::branch_label(name) == current_label)
     {
-        if let Some((remote, _)) = base.strip_prefix("refs/remotes/").and_then(|r| r.split_once('/')) {
+        if let Some((remote, _)) = base
+            .strip_prefix("refs/remotes/")
+            .and_then(|r| r.split_once('/'))
+        {
             current_label = format!("{current_label} ({remote})");
         } else if base.starts_with("refs/heads/") {
             current_label = trf(lang, "{0}（ローカル）", &[&current_label]);

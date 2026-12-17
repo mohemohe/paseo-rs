@@ -184,7 +184,12 @@ fn collect_files(
         } else if !untracked(
             git,
             &mut file,
-            snapshot.then(|| (&mut remaining, options.get_or_init(|| PatchOptions::read(git)))),
+            snapshot.then(|| {
+                (
+                    &mut remaining,
+                    options.get_or_init(|| PatchOptions::read(git)),
+                )
+            }),
         )
         .map_err(|e| format!("{}: {e}", file.path))?
         {
@@ -329,7 +334,9 @@ struct PatchOptions {
 impl PatchOptions {
     fn read(git: &GitCli) -> Self {
         Self {
-            quote_path: git.stdout(&["config", "--bool", "core.quotePath"]).as_deref()
+            quote_path: git
+                .stdout(&["config", "--bool", "core.quotePath"])
+                .as_deref()
                 != Some("false"),
             abbrev: git
                 .stdout(&["config", "--get", "core.abbrev"])

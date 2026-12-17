@@ -24,7 +24,10 @@ impl TlsProxy {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(names).unwrap();
         let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-        #[allow(deprecated, reason = "The workspace explicitly selects ring without aws-lc")]
+        #[allow(
+            deprecated,
+            reason = "The workspace explicitly selects ring without aws-lc"
+        )]
         let config =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()

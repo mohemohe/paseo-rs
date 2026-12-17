@@ -1578,7 +1578,10 @@ mod tests {
         let mut state = crate::State::default();
         let (commands, received) = std::sync::mpsc::channel();
         state.bridge_commands = Some(commands);
-        for result in [Ok(vec!["refs/heads/main".to_owned()]), Err("offline".to_owned())] {
+        for result in [
+            Ok(vec!["refs/heads/main".to_owned()]),
+            Err("offline".to_owned()),
+        ] {
             state.base_refs = Default::default();
             query_base_refs(&mut state);
             let BridgeCommand::Branch(BranchQuery::ExactRefs { reply, .. }) =

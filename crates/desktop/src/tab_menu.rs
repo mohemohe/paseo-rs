@@ -7,12 +7,12 @@ use crate::state::{
 };
 use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
+use rune::{Color, El, Key, PointerPress, TextEdit, Tx, row, text};
+use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use rune::{Color, El, Key, PointerPress, TextEdit, Tx, row, text};
-use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
 
 #[derive(Default)]
 pub(crate) struct TabActions {
@@ -482,7 +482,8 @@ fn confirm_quit(s: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn quit_dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
-    if let Some(QuitConfirmation::App(count) | QuitConfirmation::Window(count)) = s.quit_confirmation
+    if let Some(QuitConfirmation::App(count) | QuitConfirmation::Window(count)) =
+        s.quit_confirmation
     {
         let lang = s.settings.lang();
         let warning = CloseWarning {
@@ -740,7 +741,9 @@ mod tests {
             "proj-awayuki".into(),
             None,
         );
-        let mut rt = window.app.headless_runtime((1280., 800.), rune::Env::default());
+        let mut rt = window
+            .app
+            .headless_runtime((1280., 800.), rune::Env::default());
         let project = &mut rt.state;
         open_dirty_file(project, "project.txt");
         assert_eq!(request_window_close(&mut primary), Defer);
@@ -757,7 +760,10 @@ mod tests {
         assert_eq!(project.quit_confirmation, Some(QuitConfirmation::App(2)));
         cancel_confirmation(project, true);
         assert_eq!(rt.request_close(), rune::CloseResponse::Defer);
-        assert_eq!(rt.state.quit_confirmation, Some(QuitConfirmation::Window(1)));
+        assert_eq!(
+            rt.state.quit_confirmation,
+            Some(QuitConfirmation::Window(1))
+        );
         rt.click("tab-archive");
         assert!(!rt.quitted());
         assert!(rt.state.quit_confirmation.is_none());
@@ -1058,7 +1064,12 @@ mod tests {
         crate::state::open_new_agent_tab(&mut s);
         let anchor = s.selected_workspace_tabs().last().unwrap().clone();
         let tabs = targets(s.selected_workspace_tabs(), &anchor, Scope::Left);
-        assert!(close_warning(&s, &tabs, false).unwrap().message.contains("下書き"));
+        assert!(
+            close_warning(&s, &tabs, false)
+                .unwrap()
+                .message
+                .contains("下書き")
+        );
         s.workspaces[0].agents[0].turn_open = true;
         assert!(request_close(&mut s, tabs.clone()));
         let (_, confirmed, warning) = s.tab_actions.confirm.take().unwrap();

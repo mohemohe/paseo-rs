@@ -34,7 +34,9 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                     .labels(&state.prefs)
                     .unwrap_or_else(|| vec![tr(lang, "未設定").to_owned()]);
                 let chord = if let [single] = labels.as_slice() {
-                    text(single.clone()).font(type_scale::sm()).color(t.foreground)
+                    text(single.clone())
+                        .font(type_scale::sm())
+                        .color(t.foreground)
                 } else {
                     super::sidebar::shortcut_chord(labels, t)
                 };

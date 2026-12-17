@@ -1,18 +1,22 @@
 //! The source panel for an open workspace file.
 use crate::i18n::{Lang, tr};
 use crate::{
-    icons,
+    State, icons,
     state::file_tab::{Conflict, Model},
-    theme::{type_scale, Theme},
+    theme::{Theme, type_scale},
     view::{action_button, pane_key},
-    State,
 };
-use rune::{col, icon, row, text, El, ScrollSpec};
+use rune::{El, ScrollSpec, col, icon, row, text};
 use rune_kit::{Kit, TextArea, TextAreaMetrics};
 
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
     let lang = state.settings.lang();
-    let mut body = col().key(pane_key(id, "file-panel")).grow(1.).shrink().min_h(0.).w_full();
+    let mut body = col()
+        .key(pane_key(id, "file-panel"))
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .w_full();
     let Some(file) = state.file_tab(path) else {
         return body;
     };
@@ -47,7 +51,11 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
                     .color(t.foreground_muted),
             );
         } else if file.dirty() {
-            toolbar.push_child(text("●").label(tr(lang, "未保存の変更")).color(t.status_warning));
+            toolbar.push_child(
+                text("●")
+                    .label(tr(lang, "未保存の変更"))
+                    .color(t.status_warning),
+            );
         }
         toolbar.push_child(action_button(
             pane_key(id, "file-save"),
@@ -114,7 +122,14 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     )
 }
 
-fn alert(lang: Lang, file: &Model, conflict: &Conflict, connected: bool, t: &Theme, id: Option<u64>) -> El {
+fn alert(
+    lang: Lang,
+    file: &Model,
+    conflict: &Conflict,
+    connected: bool,
+    t: &Theme,
+    id: Option<u64>,
+) -> El {
     let (title, description) = match conflict {
         Conflict::Deleted => (
             tr(lang, "ファイルはディスク上から削除されました"),
@@ -122,9 +137,12 @@ fn alert(lang: Lang, file: &Model, conflict: &Conflict, connected: bool, t: &The
         ),
         Conflict::Changed(stamp) => (
             tr(lang, "ディスク上で変更されました"),
-            stamp
-                .as_ref()
-                .map(|_| tr(lang, "ローカルの内容は保持されています。残すバージョンを選択してください。")),
+            stamp.as_ref().map(|_| {
+                tr(
+                    lang,
+                    "ローカルの内容は保持されています。残すバージョンを選択してください。",
+                )
+            }),
         ),
     };
     let mut message = col().grow(1.).shrink().min_w(0.).gap(4.).child(

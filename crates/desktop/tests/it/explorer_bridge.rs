@@ -214,25 +214,34 @@ async fn explorer_round_trip() {
             std::fs::write(source.join(i.to_string()), b"data").unwrap();
         }
         let cwd = tree.path().to_string_lossy().into_owned();
-        bridge.commands.send(Command::ExplorerDuplicate {
-            workspace: "test".into(),
-            cwd: cwd.clone(),
-            path: "source".into(),
-            generation: 100,
-        }).unwrap();
-        bridge.commands.send(Command::ExplorerDelete {
-            workspace: "test".into(),
-            cwd: cwd.clone(),
-            path: "source".into(),
-            generation: 101,
-        }).unwrap();
+        bridge
+            .commands
+            .send(Command::ExplorerDuplicate {
+                workspace: "test".into(),
+                cwd: cwd.clone(),
+                path: "source".into(),
+                generation: 100,
+            })
+            .unwrap();
+        bridge
+            .commands
+            .send(Command::ExplorerDelete {
+                workspace: "test".into(),
+                cwd: cwd.clone(),
+                path: "source".into(),
+                generation: 101,
+            })
+            .unwrap();
         let list_deadline = Instant::now() + Duration::from_secs(5);
-        bridge.commands.send(Command::ExplorerList {
-            workspace: "test".into(),
-            cwd,
-            path: ".".into(),
-            generation: 102,
-        }).unwrap();
+        bridge
+            .commands
+            .send(Command::ExplorerList {
+                workspace: "test".into(),
+                cwd,
+                path: ".".into(),
+                generation: 102,
+            })
+            .unwrap();
         let mut listed = false;
         let mut copy = None;
         let mut deleted = false;
@@ -274,12 +283,26 @@ async fn explorer_round_trip() {
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
             .current_dir(repo.path())
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"])
-            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     };
     git(&["init"]);
     let tracked = repo.path().join("tracked.txt");
@@ -299,14 +322,20 @@ async fn explorer_round_trip() {
             generation: 100,
         },
         100,
-    ) else {
+    )
+    else {
         panic!("expected uncommitted changes")
     };
     assert_eq!(files.len(), 2);
     let modified = files.iter().find(|f| f.path == "tracked.txt").unwrap();
     assert!(!modified.is_new && !modified.is_deleted);
     assert_eq!((modified.additions, modified.deletions), (1., 1.));
-    assert!(modified.hunks[0].lines.iter().any(|line| line.content == "after"));
+    assert!(
+        modified.hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.content == "after")
+    );
     assert!(files.iter().any(|f| f.is_new && f.path == "new.txt"));
 
     // Restore the tracked file without requesting a refresh. The unsolicited snapshot

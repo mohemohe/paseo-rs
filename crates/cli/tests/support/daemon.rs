@@ -9,7 +9,10 @@ pub async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
     start_with(home, offline_daemon::integrations_for(home.path())).await
 }
 
-pub async fn start_with(home: &TempDir, integrations: paseo_daemon::DaemonIntegrations) -> DaemonHandle {
+pub async fn start_with(
+    home: &TempDir,
+    integrations: paseo_daemon::DaemonIntegrations,
+) -> DaemonHandle {
     timeout(
         DAEMON_TIMEOUT,
         start_daemon_with_integrations(

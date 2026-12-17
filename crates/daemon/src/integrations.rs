@@ -820,12 +820,20 @@ impl NetworkInterfaces for SystemNetworkInterfaces {
     fn list(&self) -> Vec<NetworkInterface> {
         // Both tools print interface headers followed by indented inet/inet6 rows.
         let commands: &[(&str, &[&str])] = if cfg!(target_os = "linux") {
-            &[("/usr/sbin/ip", &["addr"]), ("/sbin/ip", &["addr"]), ("/usr/bin/ip", &["addr"])]
+            &[
+                ("/usr/sbin/ip", &["addr"]),
+                ("/sbin/ip", &["addr"]),
+                ("/usr/bin/ip", &["addr"]),
+            ]
         } else {
             &[("/sbin/ifconfig", &["-a"])]
         };
         let Some(output) = commands.iter().find_map(|(path, args)| {
-            std::process::Command::new(path).args(*args).output().ok().filter(|o| o.status.success())
+            std::process::Command::new(path)
+                .args(*args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
         }) else {
             return Vec::new();
         };

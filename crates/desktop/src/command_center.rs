@@ -642,9 +642,12 @@ pub(crate) enum CommandResult {
 impl CommandResult {
     pub(crate) fn plugin_section(&self) -> Option<(&str, &str)> {
         match self {
-            Self::Action(CommandAction { kind: ActionKind::Plugin { plugin_id, name, .. }, .. }) => {
-                Some((plugin_id, name))
-            }
+            Self::Action(CommandAction {
+                kind: ActionKind::Plugin {
+                    plugin_id, name, ..
+                },
+                ..
+            }) => Some((plugin_id, name)),
             _ => None,
         }
     }
@@ -706,14 +709,17 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         }
         CommandResult::Action(action) => match &action.kind {
             ActionKind::Sublist(_) => unreachable!(),
-            ActionKind::Plugin { plugin_id, item_id, .. } => {
-                let sent = state.is_connected() && state.bridge_commands.as_ref().is_some_and(|tx| {
-                    tx.send(crate::bridge::BridgeCommand::SelectPluginCommand {
-                        plugin_id: plugin_id.clone(),
-                        item_id: item_id.clone(),
-                    })
-                    .is_ok()
-                });
+            ActionKind::Plugin {
+                plugin_id, item_id, ..
+            } => {
+                let sent = state.is_connected()
+                    && state.bridge_commands.as_ref().is_some_and(|tx| {
+                        tx.send(crate::bridge::BridgeCommand::SelectPluginCommand {
+                            plugin_id: plugin_id.clone(),
+                            item_id: item_id.clone(),
+                        })
+                        .is_ok()
+                    });
                 if !sent {
                     state.visible_error = Some(crate::state::VisibleError {
                         title: tr(
@@ -880,7 +886,11 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
         let mut groups = std::collections::BTreeMap::new();
         for (rank, result) in matches {
             let group = result.plugin_section().map(|(id, _)| id.to_owned());
-            groups.entry(group).or_insert_with(|| (rank, Vec::new())).1.push(result);
+            groups
+                .entry(group)
+                .or_insert_with(|| (rank, Vec::new()))
+                .1
+                .push(result);
         }
         let mut sections: Vec<_> = groups.into_values().collect();
         sections.sort_by_key(|(rank, _)| *rank);
@@ -1288,27 +1298,29 @@ mod tests {
         let mut state = State::default();
         state.plugins[0].title = "Acme Tools".into();
         let plugin_id = state.plugins[0].id.clone();
-        state.plugin_runtime_snapshots.push(crate::state::PluginRuntimeSnapshot {
-            plugin_id: plugin_id.clone(),
-            error: None,
-            last_shutdown_cleanup_invoked: false,
-            panels: vec![],
-            diagnostics: vec![],
-            command_center_items: vec![paseo_plugin_ui::CommandCenterItemContribution {
-                id: "inspect".into(),
-                title: "Inspect counter".into(),
-                icon: None,
-                context: "workspace".into(),
-            }],
-            attachment_sources: vec![],
-            composer_pills: vec![],
-            timeline: Default::default(),
-        });
+        state
+            .plugin_runtime_snapshots
+            .push(crate::state::PluginRuntimeSnapshot {
+                plugin_id: plugin_id.clone(),
+                error: None,
+                last_shutdown_cleanup_invoked: false,
+                panels: vec![],
+                diagnostics: vec![],
+                command_center_items: vec![paseo_plugin_ui::CommandCenterItemContribution {
+                    id: "inspect".into(),
+                    title: "Inspect counter".into(),
+                    icon: None,
+                    context: "workspace".into(),
+                }],
+                attachment_sources: vec![],
+                composer_pills: vec![],
+                timeline: Default::default(),
+            });
         toggle_command_center(&mut state);
         let listed = |state: &State| {
-            command_results(state).iter().any(|result| {
-                result.key() == format!("command-center-action-{plugin_id}:inspect")
-            })
+            command_results(state)
+                .iter()
+                .any(|result| result.key() == format!("command-center-action-{plugin_id}:inspect"))
         };
         assert!(listed(&state));
         let mut other = state.plugin_runtime_snapshots[0].clone();
@@ -1321,12 +1333,21 @@ mod tests {
         other.command_center_items.push(extra);
         state.plugin_runtime_snapshots.insert(0, other);
         let results = command_results(&state);
-        let first = results.iter().position(|r| r.plugin_section().is_some()).unwrap();
+        let first = results
+            .iter()
+            .position(|r| r.plugin_section().is_some())
+            .unwrap();
         assert!(matches!(results[first - 1], CommandResult::Action(_)));
-        assert_eq!(results[first].plugin_section(), Some((plugin_id.as_str(), "Acme Tools")));
+        assert_eq!(
+            results[first].plugin_section(),
+            Some((plugin_id.as_str(), "Acme Tools"))
+        );
         state.command_center.as_mut().unwrap().query.text = "inspect".into();
         let results = command_results(&state);
-        let ids: Vec<_> = results.iter().filter_map(|r| r.plugin_section().map(|s| s.0)).collect();
+        let ids: Vec<_> = results
+            .iter()
+            .filter_map(|r| r.plugin_section().map(|s| s.0))
+            .collect();
         assert_eq!(ids, ["zz-other", "zz-other", plugin_id.as_str()]);
         state.command_center.as_mut().unwrap().query.text = "ACME counter".into();
         assert!(listed(&state));

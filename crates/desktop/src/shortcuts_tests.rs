@@ -540,10 +540,11 @@ fn modal_dialogs_guard_workspace_shortcuts() {
     press(&mut rt, cmd('1'));
     assert_eq!(rt.state.page, Page::Schedules);
     rt.state.schedules_form_cancel();
-    rt.state.schedules_request_delete(&crate::schedules::ScheduleKey {
-        server_id: String::new(),
-        id: "s1".into(),
-    });
+    rt.state
+        .schedules_request_delete(&crate::schedules::ScheduleKey {
+            server_id: String::new(),
+            id: "s1".into(),
+        });
     press(&mut rt, cmd('1'));
     assert_eq!(rt.state.page, Page::Schedules);
     rt.state.schedules_cancel_delete();
@@ -596,21 +597,27 @@ fn shift_tab_passes_through_without_an_alternate_mode() {
 fn printable_overrides_yield_to_text_fields() {
     use crate::shortcuts::COMMAND_CENTER;
     let mut rt = runtime(State::default());
-    rt.state.prefs.set_shortcut(COMMAND_CENTER, Some("J".into()));
+    rt.state
+        .prefs
+        .set_shortcut(COMMAND_CENTER, Some("J".into()));
     press(&mut rt, KeyEvent::from(Key::Text("j".into())));
     assert!(rt.state.command_center.is_some());
 
     let mut rt = runtime(State::default());
     rt.click(crate::view::COMPOSER_INPUT_KEY);
     for (spec, text, shift) in [("J", "j", false), ("Shift+J", "J", true)] {
-        rt.state.prefs.set_shortcut(COMMAND_CENTER, Some(spec.into()));
+        rt.state
+            .prefs
+            .set_shortcut(COMMAND_CENTER, Some(spec.into()));
         let mut event = KeyEvent::from(Key::Text(text.into()));
         event.mods.shift = shift;
         press(&mut rt, event);
         assert!(rt.state.command_center.is_none());
     }
     assert_eq!(rt.state.composer.text, "jJ");
-    rt.state.prefs.set_shortcut(COMMAND_CENTER, Some("Mod+J".into()));
+    rt.state
+        .prefs
+        .set_shortcut(COMMAND_CENTER, Some("Mod+J".into()));
     press(&mut rt, cmd('j'));
     assert!(rt.state.command_center.is_some());
 }
@@ -892,10 +899,9 @@ fn sequence_selects_index_only_on_final_digit_and_respects_text_guard() {
 #[test]
 fn sequence_prefix_requires_an_active_action_and_expires_without_opening_search() {
     let mut rt = runtime(State::default());
-    rt.state.prefs.set_shortcut(
-        "message-input-mode-cycle-shift-tab",
-        Some("Mod+K M".into()),
-    );
+    rt.state
+        .prefs
+        .set_shortcut("message-input-mode-cycle-shift-tab", Some("Mod+K M".into()));
     press(&mut rt, cmd('k'));
     assert!(rt.state.command_center.is_some());
     assert!(rt.state.shortcut_pending.is_none());

@@ -860,19 +860,22 @@ mod tests {
         let manager_count = rt.state.visible_workspaces().count();
         rt.click("settings-host-header");
         rt.click("settings-host-option-reg-online");
-        assert!(rx.try_iter().any(|cmd| cmd == BridgeCommand::FetchHostRemoteData {
-            server_id: id.clone()
-        }));
+        assert!(rx.try_iter().any(|cmd| cmd
+            == BridgeCommand::FetchHostRemoteData {
+                server_id: id.clone()
+            }));
         let deliver = |rt: &mut rune::Runtime<State>| {
-            events.send(BridgeEvent::HostRemoteData {
-                server_id: id.clone(),
-                data: Box::new(HostRemoteData {
-                    workspaces: Some(Ok(324)),
-                    agents: Some(Err("agent snapshot failed".into())),
-                    plugins: Some(Ok(vec![])),
-                    ..Default::default()
-                }),
-            }).unwrap();
+            events
+                .send(BridgeEvent::HostRemoteData {
+                    server_id: id.clone(),
+                    data: Box::new(HostRemoteData {
+                        workspaces: Some(Ok(324)),
+                        agents: Some(Err("agent snapshot failed".into())),
+                        plugins: Some(Ok(vec![])),
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
             rt.update(|s, tx| {
                 crate::live::poll(s, 0., tx);
             });
@@ -880,7 +883,11 @@ mod tests {
         };
         deliver(&mut rt);
         for value in ["324", "agent snapshot failed", "0"] {
-            assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some(value)));
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|el| el.text.as_deref() == Some(value))
+            );
         }
         assert_eq!(rt.state.plugins, manager_plugins);
         assert_eq!(rt.state.visible_workspaces().count(), manager_count);

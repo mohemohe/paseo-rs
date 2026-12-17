@@ -142,7 +142,10 @@ fn fork_uses_runtime_fallbacks_without_a_catalogue() {
         paseo_protocol::RequiredNullable::value("bypassPermissions".to_owned());
     let config = crate::bridge_composer::agent_config(&snapshot);
     open_fork_draft(&mut state, &source, config, fork_history(), false);
-    assert_eq!(view_of(&state).mode_id.as_deref(), Some("bypassPermissions"));
+    assert_eq!(
+        view_of(&state).mode_id.as_deref(),
+        Some("bypassPermissions")
+    );
 }
 
 #[test]

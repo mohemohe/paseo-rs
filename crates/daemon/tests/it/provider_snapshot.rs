@@ -353,7 +353,12 @@ async fn scoped_refresh_and_config_changes_rebuild_both_targets() {
     let local = json!({"type":"get_providers_snapshot_request","cwd":home});
     let response = "get_providers_snapshot_response";
     let before = client.request(global.clone(), response).await;
-    assert!(!before["entries"][0]["models"].as_array().unwrap().is_empty());
+    assert!(
+        !before["entries"][0]["models"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(before["entries"][0]["status"], "ready");
     let workspace = client.request(local.clone(), response).await;
     assert_eq!(count(home, "versions.log"), 1);

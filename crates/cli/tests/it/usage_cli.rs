@@ -33,7 +33,9 @@ async fn setup(login: Login) -> (TempDir, DaemonHandle) {
                 listen: "0".into(),
             },
             DaemonIntegrations {
-                network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+                network_interfaces: std::sync::Arc::new(
+                    paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+                ),
                 tunnels: Vec::new(),
                 claude_usage: Arc::new(FakeClaude { login }),
                 commit_message_generator: Arc::new(

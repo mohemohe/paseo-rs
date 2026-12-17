@@ -39,7 +39,7 @@ fn every(raw: &str) -> Result<String, CliError> {
             1..=59 if 60 % minutes == 0 => return Ok(format!("*/{minutes} * * * *")),
             60 => return Ok("0 * * * *".into()),
             120..=1439 if minutes % 60 == 0 && 1440 % minutes == 0 => {
-                return Ok(format!("0 */{} * * *", minutes / 60))
+                return Ok(format!("0 */{} * * *", minutes / 60));
             }
             1440 => return Ok("0 0 * * *".into()),
             _ => {}
@@ -167,7 +167,10 @@ pub(super) fn create(m: &ArgMatches, remote: bool) -> Result<Create, CliError> {
     })?;
     let cwd = trimmed(m, "cwd");
     if remote && cwd.unwrap_or_default().is_empty() {
-        return Err(CliError::new("MISSING_CWD","--cwd is required when --host is specified (the local working directory will not exist on the remote daemon)"));
+        return Err(CliError::new(
+            "MISSING_CWD",
+            "--cwd is required when --host is specified (the local working directory will not exist on the remote daemon)",
+        ));
     }
     let thinking = trimmed(m, "thinking");
     if thinking == Some("") {
@@ -246,7 +249,7 @@ pub(super) fn update(m: &ArgMatches, id: &str) -> Result<SchedulePatch, CliError
             return Err(CliError::new(
                 "CONFLICTING_MAX_RUNS",
                 "Use either --max-runs <n> or --no-max-runs, not both",
-            ))
+            ));
         }
         (Some(v), false) => Field::Value(positive(v)?),
         (None, true) => Field::Null,
@@ -257,7 +260,7 @@ pub(super) fn update(m: &ArgMatches, id: &str) -> Result<SchedulePatch, CliError
             return Err(CliError::new(
                 "CONFLICTING_EXPIRES",
                 "Use either --expires-in <duration> or --no-expires-in, not both",
-            ))
+            ));
         }
         (Some(v), false) => Field::Value(expiration(v)?),
         (None, true) => Field::Null,

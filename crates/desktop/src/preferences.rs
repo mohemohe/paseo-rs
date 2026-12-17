@@ -531,7 +531,10 @@ impl SidebarRowItems {
             project: v["project"].as_bool().unwrap_or(false),
             host: v["host"].as_bool().unwrap_or(true),
             change_request: v["changeRequest"].as_bool().unwrap_or(true),
-            services: v["services"].as_bool().or_else(|| v["scripts"].as_bool()).unwrap_or(true),
+            services: v["services"]
+                .as_bool()
+                .or_else(|| v["scripts"].as_bool())
+                .unwrap_or(true),
             labels: v["labels"].as_bool().unwrap_or(true),
         }
     }
@@ -858,7 +861,9 @@ impl AppSettings {
             usage: UsagePrefs::parse(&v["usage"]),
             workspace_title_source: WorkspaceTitleSource::parse(&v["workspaceTitleSource"]),
             sidebar_checks_display: SidebarChecksDisplay::parse(&v["sidebarChecksDisplay"]),
-            sidebar_workspace_trailing: SidebarWorkspaceTrailing::parse(&v["sidebarWorkspaceTrailing"]),
+            sidebar_workspace_trailing: SidebarWorkspaceTrailing::parse(
+                &v["sidebarWorkspaceTrailing"],
+            ),
             sidebar_row_items: SidebarRowItems::parse(&v["sidebarRowItems"]),
             sidebar_footer_items: v["sidebarFooterItems"]
                 .as_array()
@@ -969,22 +974,41 @@ mod tests {
     fn sidebar_display_defaults_and_partial_settings_round_trip() {
         let mut store = PreferenceStore::in_memory();
         let s = store.app_settings();
-        assert_eq!(s.sidebar_row_items, SidebarRowItems {
-            branch: false, project: false, host: true, change_request: true, services: true, labels: true,
-        });
+        assert_eq!(
+            s.sidebar_row_items,
+            SidebarRowItems {
+                branch: false,
+                project: false,
+                host: true,
+                change_request: true,
+                services: true,
+                labels: true,
+            }
+        );
         assert_eq!(s.sidebar_checks_display, SidebarChecksDisplay::IconAndText);
         assert_eq!(s.workspace_title_source, WorkspaceTitleSource::Title);
-        assert_eq!(s.sidebar_workspace_trailing, SidebarWorkspaceTrailing::Timestamp);
-        store.set(APP_SETTINGS_KEY, json!({
-            "sidebarRowItems": {"branch": true, "host": false, "labels": 0, "extra": 42},
-            "sidebarChecksDisplay": "icon", "workspaceTitleSource": "branch",
-            "sidebarWorkspaceTrailing": "invalid", "future": true
-        }));
+        assert_eq!(
+            s.sidebar_workspace_trailing,
+            SidebarWorkspaceTrailing::Timestamp
+        );
+        store.set(
+            APP_SETTINGS_KEY,
+            json!({
+                "sidebarRowItems": {"branch": true, "host": false, "labels": 0, "extra": 42},
+                "sidebarChecksDisplay": "icon", "workspaceTitleSource": "branch",
+                "sidebarWorkspaceTrailing": "invalid", "future": true
+            }),
+        );
         let mut s = store.app_settings();
-        assert!(s.sidebar_row_items.branch && !s.sidebar_row_items.host && s.sidebar_row_items.labels);
+        assert!(
+            s.sidebar_row_items.branch && !s.sidebar_row_items.host && s.sidebar_row_items.labels
+        );
         assert_eq!(s.sidebar_checks_display, SidebarChecksDisplay::Icon);
         assert_eq!(s.workspace_title_source, WorkspaceTitleSource::Branch);
-        assert_eq!(s.sidebar_workspace_trailing, SidebarWorkspaceTrailing::Timestamp);
+        assert_eq!(
+            s.sidebar_workspace_trailing,
+            SidebarWorkspaceTrailing::Timestamp
+        );
         s.sidebar_workspace_trailing = SidebarWorkspaceTrailing::Diff;
         store.set_app_settings(&s);
         assert_eq!(store.app_settings(), s);
@@ -1002,8 +1026,10 @@ mod tests {
         store.set_shortcut("unknown", Some("Cmd+Y".into()));
         store.set_shortcut("agent-interrupt", None);
         let mut loaded = PreferenceStore::load(path.clone());
-        assert_eq!(loaded.get("@paseo:keyboard-shortcut-overrides"),
-            Some(&json!({"unknown":"Cmd+Y","agent-interrupt":null})));
+        assert_eq!(
+            loaded.get("@paseo:keyboard-shortcut-overrides"),
+            Some(&json!({"unknown":"Cmd+Y","agent-interrupt":null}))
+        );
         loaded.reset_shortcut(Some("agent-interrupt"));
         let mut loaded = PreferenceStore::load(path.clone());
         assert_eq!(loaded.get(SHORTCUTS_KEY), Some(&json!({"unknown":"Cmd+Y"})));
@@ -1298,7 +1324,10 @@ mod tests {
             let mut settings = store.app_settings();
             settings.service_url_behavior = choice;
             store.set_app_settings(&settings);
-            assert_eq!(store.get(APP_SETTINGS_KEY).unwrap()["serviceUrlBehavior"], key);
+            assert_eq!(
+                store.get(APP_SETTINGS_KEY).unwrap()["serviceUrlBehavior"],
+                key
+            );
             assert_eq!(store.app_settings().service_url_behavior, choice);
         }
     }

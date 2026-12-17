@@ -1336,7 +1336,10 @@ mod tests {
         )
         .expect("batch PR");
         let mut single = to_pull_request_status(&node, "topic", 0).expect("single PR");
-        apply_merge_response(&mut single, &json!({"data":{"repository":{"pullRequest":null}}}));
+        apply_merge_response(
+            &mut single,
+            &json!({"data":{"repository":{"pullRequest":null}}}),
+        );
         assert!(!single.extra.contains_key("forgeSpecific"));
         let mut single_repo = repo.clone();
         single_repo["pullRequest"] = node;
