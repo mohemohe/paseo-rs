@@ -1114,6 +1114,7 @@ struct PendingSend {
     reused_id: bool,
     /// A queue request stays recoverable until admission, but has no optimistic timeline row.
     queued: bool,
+    queue_subscription_interrupted: bool,
     /// The daemon accepted it: only its pending row is left, until the timeline shows it.
     accepted: bool,
 }
@@ -3869,6 +3870,7 @@ fn send_message(
                     attachments,
                     reused_id,
                     queued: behavior == SendBehavior::Queue,
+                    queue_subscription_interrupted: false,
                     accepted: false,
                 },
             );
@@ -4344,6 +4346,11 @@ pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: b
     if accepted {
         if let Some(pending) = state.compose.pending_sends.get_mut(&send_id) {
             pending.accepted = true;
+            if pending.queue_subscription_interrupted {
+                let agent_id = pending.agent_id.clone();
+                let sent_id = pending.sent_id.clone();
+                state.reconcile_returned_enqueue(agent_id, &sent_id);
+            }
         }
         forget_recorded_sends(state);
         state.prune_unfocused_additions();

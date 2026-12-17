@@ -1608,6 +1608,8 @@ pub struct State {
     pub live_mode: bool,
     /// A new window's one-shot target, resolved against its own directory.
     pub(crate) initial_project: Option<ProjectWindowTarget>,
+    pub(crate) pending_agent_link: Option<crate::internal_link::AgentLink>,
+    pub(crate) directory_loaded: bool,
     pub(crate) attention: crate::notifications::Attention,
     /// UI → bridge command channel required by the live desktop bridge.
     pub(crate) bridge_commands: Option<Sender<BridgeCommand>>,
@@ -2017,6 +2019,8 @@ impl Default for State {
             mock_clock: 0,
             live_mode: false,
             initial_project: None,
+            pending_agent_link: None,
+            directory_loaded: false,
             attention: Default::default(),
             tracks: Default::default(),
             forge_search: false,
@@ -2159,6 +2163,20 @@ impl State {
                 "デーモンとの接続が切れました: {0}",
                 &[reason],
             ));
+        }
+        if let Some((workspace_id, _)) = &self.base_pending {
+            let workspace_id = workspace_id.clone();
+            let message = trf(
+                self.settings.lang(),
+                "デーモンとの接続が切れました: {0}",
+                &[reason],
+            );
+            crate::sidebar_actions::finish_git_action(
+                self,
+                &workspace_id,
+                GitAction::SetBase,
+                Some(message),
+            );
         }
         let mut lost_git_action = None;
         self.git_actions.retain(|_, entry| {
@@ -2989,6 +3007,7 @@ impl State {
                 .any(|agent| agent.id == *id && agent.status.can_interrupt())
         });
         self.workspaces = workspaces;
+        self.directory_loaded = true;
         if self.projects_loaded {
             self.sync_sidebar_order();
         }

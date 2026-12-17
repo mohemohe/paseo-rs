@@ -6094,6 +6094,44 @@ fn optimistic_queue_actions_wait_for_admission() {
 }
 
 #[test]
+fn optimistic_queue_ack_after_return_resyncs_missing_row() {
+    let (mut state, received) = live_state();
+    let agent = state.selected_agent.clone();
+    state.mock_queue(agent.clone(), vec![]);
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(|s, tx| {
+        s.selected_composer_mut()
+            .replace_text("delivered while away");
+        submit(s, tx);
+    });
+    let send_id = match drain(&received).as_slice() {
+        [BridgeCommand::SendMessage(message)] => message.send_id.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    select_agent(&mut rt.state, "ws-paseo", "agent-review");
+    select_agent(&mut rt.state, "ws-paseo", &agent);
+    rt.state.queue_snapshot(
+        agent.clone(),
+        Default::default(),
+        paseo_protocol::SyncCursor {
+            epoch: "a".into(),
+            after_seq: 2,
+        },
+    );
+    assert_eq!(rt.state.queued_items(&agent).len(), 1);
+    drain(&received);
+    message_send_finished(&mut rt.state, send_id, true);
+    assert!(rt.state.queued_items(&agent).is_empty());
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::SyncQueue { agent_id }] if agent_id == &agent
+    ));
+}
+
+#[test]
 fn optimistic_queue_switch_drops_only_committed_additions() {
     let (mut state, received) = live_state();
     let agent = state.selected_agent.clone();

@@ -462,14 +462,31 @@ fn effort_shortcut_accepts_shifted_and_unshifted_slash_and_wraps() {
 
 #[test]
 fn shift_tab_cycles_only_in_the_composer_and_keeps_focus() {
-    let mut rt = runtime(State::default());
+    assert_shift_tab_cycle(State::default());
+}
+
+#[test]
+fn shift_tab_cycles_through_bypass_permissions_in_a_draft() {
+    let mut state = State::default();
+    crate::state::open_new_agent_tab(&mut state);
+    assert_shift_tab_cycle(state);
+}
+
+fn assert_shift_tab_cycle(state: State) {
+    let mut rt = runtime(state);
     let mut event = tab(true);
     event.mods.ctrl = false;
     rt.update(|s, tx| {
         assert!(!crate::shortcuts::on_key(s, &event, tx));
     });
     rt.click(crate::view::COMPOSER_INPUT_KEY);
-    for expected in ["plan", "default", "acceptEdits", "auto"] {
+    for expected in [
+        "bypassPermissions",
+        "plan",
+        "default",
+        "acceptEdits",
+        "auto",
+    ] {
         press(&mut rt, event.clone());
         rt.repeat_key(event.clone());
         rt.frame(0.);

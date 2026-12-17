@@ -1232,8 +1232,7 @@ fn git_split_button_runs_the_primary_action_and_menu_actions() {
     assert!(!rt.state.git_actions.contains_key("ws-paseo"));
 }
 
-#[test]
-fn git_base_picker_retries_in_place_after_failure() {
+fn open_git_base_picker() -> (Runtime<State>, std::sync::mpsc::Receiver<BridgeCommand>) {
     let (mut state, received) = live_state();
     state.server_info = Some(crate::state::ServerInfoView {
         features: ["workspaceBaseBranch".into()].into(),
@@ -1254,6 +1253,59 @@ fn git_base_picker_retries_in_place_after_failure() {
         s.base_search.text = "dev".into();
         s.base_refs.set(Ok(vec![branch.into()])).unwrap();
     });
+    (rt, received)
+}
+
+#[test]
+fn git_base_picker_retries_after_disconnect() {
+    use crate::bridge::BridgeEvent;
+
+    let (mut rt, received) = open_git_base_picker();
+    let connected = rt.state.connection.clone();
+    let (events, incoming) = std::sync::mpsc::channel();
+    rt.update(|s, _| s.bridge_events = Some(incoming));
+    let select = |rt: &mut Runtime<State>| {
+        rt.frame(0.016);
+        rt.click("git-base-refs/heads/dev");
+        assert!(received.try_iter().any(|cmd| matches!(
+            cmd,
+            BridgeCommand::GitAction { request: GitRequest::SetBase(branch), .. }
+                if branch == "refs/heads/dev"
+        )));
+    };
+    select(&mut rt);
+    assert!(rt.state.base_pending.is_some());
+    events
+        .send(BridgeEvent::ConnectionChanged(
+            ConnectionStatus::Disconnected {
+                reason: "lost".into(),
+            },
+        ))
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0.0, tx);
+    });
+    assert!(rt.state.base_pending.is_none());
+    events
+        .send(BridgeEvent::ConnectionChanged(connected))
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0.0, tx);
+    });
+    rt.frame(0.016);
+    assert!(rt.find("git-base-pending").is_none());
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("git-base-error")
+            && e.text.as_deref().is_some_and(|text| text.contains("lost"))
+    }));
+    select(&mut rt);
+    assert!(rt.state.base_error.is_none());
+}
+
+#[test]
+fn git_base_picker_retries_in_place_after_failure() {
+    let (mut rt, received) = open_git_base_picker();
+    let branch = "refs/heads/dev";
     for error in [Some("denied"), None] {
         rt.frame(0.016);
         rt.click("git-base-refs/heads/dev");
@@ -3607,4 +3659,64 @@ fn peer_reconnect_retries_only_pending_once() {
     });
     rt.frame(0.1);
     assert!(reads().is_empty());
+}
+
+#[test]
+fn pending_agent_link_waits_for_directory() {
+    let (mut state, _commands) = live_state();
+    let workspaces = std::mem::take(&mut state.workspaces);
+    state.server_info = Some(archive_server());
+    state.pending_agent_link =
+        crate::internal_link::parse_agent_link("paseo://h/host/agent/agent-review");
+    crate::internal_link::resolve(&mut state);
+    assert!(state.pending_agent_link.is_some());
+    state.replace_live_workspaces(workspaces);
+    crate::internal_link::resolve(&mut state);
+    assert_eq!(state.selected_workspace, "ws-paseo");
+    assert_eq!(state.selected_agent, "agent-review");
+    assert!(state.pending_agent_link.is_none());
+}
+
+#[test]
+fn archived_agent_link_notifies_without_restoring() {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    state.directory_loaded = true;
+    state.history = HistoryState::Loaded(vec![history_fixture("old")]);
+    state.pending_agent_link = crate::internal_link::parse_agent_link("paseo://h/host/agent/old");
+
+    crate::internal_link::resolve(&mut state);
+
+    assert!(commands.try_recv().is_err());
+    assert!(state.pending_agent_link.is_none());
+    assert!(state.history_controls.reopening.is_none());
+    assert!(matches!(&state.history, HistoryState::Loaded(rows) if rows[0].archived));
+    let message = crate::i18n::tr(
+        state.settings.lang(),
+        "このエージェントはアーカイブされています",
+    );
+    let rt = runtime(state);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("sidebar-toast")
+            && node.label().is_some_and(|label| label.contains(message))
+    }));
+}
+
+#[test]
+fn foreign_agent_link_notifies_without_selecting_local_namesake() {
+    let (mut state, _commands) = live_state();
+    state.server_info = Some(archive_server());
+    state.directory_loaded = true;
+    state.selected_agent.clear();
+    state.pending_agent_link =
+        crate::internal_link::parse_agent_link("paseo://h/other/agent/agent-review");
+    crate::internal_link::resolve(&mut state);
+    assert!(state.selected_agent.is_empty());
+    assert!(state.pending_agent_link.is_none());
+    let message = crate::i18n::tr(state.settings.lang(), "ホストが接続されていません");
+    let rt = runtime(state);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("sidebar-toast")
+            && node.label().is_some_and(|label| label.contains(message))
+    }));
 }

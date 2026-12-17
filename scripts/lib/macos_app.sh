@@ -140,6 +140,17 @@ paseo_app_write_info_plist() {
 	<string>${version}</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Paseo agent link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>paseo</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>${version}</string>
 	<key>LSMinimumSystemVersion</key>
