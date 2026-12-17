@@ -3103,6 +3103,18 @@ fn deserialize_activity_timestamp<'de, D: Deserializer<'de>>(
             ));
         }
     };
+    if timestamp.starts_with(['+', '-']) {
+        let bytes = timestamp.as_bytes();
+        if !matches!(bytes.len(), 23 | 27)
+            || !bytes[1..7].iter().all(u8::is_ascii_digit)
+            || timestamp.starts_with("-000000")
+        {
+            return Err(D::Error::custom("invalid extended ISO timestamp"));
+        }
+        // The last four digits preserve the Gregorian 400-year leap cycle for either sign.
+        crate::validated::IsoDateTimeString::new(&timestamp[3..]).map_err(D::Error::custom)?;
+        return Ok(timestamp);
+    }
     crate::validated::IsoDateTimeString::new(timestamp)
         .map(String::from)
         .map_err(D::Error::custom)
@@ -6279,7 +6291,13 @@ mod activity_log {
             (253_402_300_800_000, "+010000-01-01T00:00:00.000Z"),
             (limit, "+275760-09-13T00:00:00.000Z"),
         ] {
-            assert_eq!(to_value(decode(ms).unwrap()).unwrap()["timestamp"], iso);
+            let payload = decode(ms).unwrap();
+            let serialized = to_value(&payload).unwrap();
+            assert_eq!(serialized["timestamp"], iso);
+            assert_eq!(
+                from_value::<ActivityLogPayload>(serialized).unwrap(),
+                payload
+            );
         }
         assert!(decode(-limit - 1).is_err());
         assert!(decode(limit + 1).is_err());
