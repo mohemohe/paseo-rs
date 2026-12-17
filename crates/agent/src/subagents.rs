@@ -109,8 +109,12 @@ fn legacy_label(value: &str) -> String {
 
 fn workflow_result(path: &str) -> Option<String> {
     const LIMIT: u64 = 1024 * 1024;
+    let path = path.trim();
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path.trim())
+    std::fs::File::open(path)
         .ok()?
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
@@ -751,6 +755,7 @@ impl Tracker {
             } else if result.is_some_and(|r| r["status"] == "async_launched")
                 || self.launches.get(&id).is_some_and(|l| l.background)
             {
+                child.backgrounded = true;
                 if let Some(task) = result.and_then(|r| r["agentId"].as_str()) {
                     self.aliases.entry(task.into()).or_insert(id);
                 }
@@ -868,11 +873,8 @@ impl Tracker {
         self.children
             .values_mut()
             .filter(|c| {
-                let backgrounded = if c.legacy {
-                    self.launches.get(&c.state.id).is_some_and(|l| l.background)
-                } else {
-                    c.backgrounded
-                };
+                let backgrounded = c.backgrounded
+                    || (c.legacy && self.launches.get(&c.state.id).is_some_and(|l| l.background));
                 c.state.status == Status::Running && !backgrounded
             })
             .filter_map(|c| c.update(Status::Canceled))
@@ -1164,6 +1166,28 @@ mod tests {
             t,
             json!({"type":"system","subtype":"task_started","task_id":"job",
             "tool_use_id":"call","task_type":kind}),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_output_skips_fifo_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(workflow_result(path.to_str().unwrap()));
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            None
         );
     }
 
@@ -1491,6 +1515,20 @@ mod tests {
             assert!(send(&mut t, update).is_empty());
             assert!(t.finish_subagents().is_empty());
         }
+    }
+
+    #[test]
+    fn interrupt_preserves_legacy_child_after_async_launch() {
+        let mut tracker = Tracker::default();
+        let decode =
+            |value: Value| crate::ClaudeWireCodec::decode_line(&value.to_string()).unwrap();
+        tracker.sidechain("call", &decode(assistant(Some("call"), json!([]))), None);
+        let result = decode(json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"call","content":"ok"}]},
+            "tool_use_result":{"status":"async_launched","agentId":"job"}}));
+        tracker.observe(&result, None, &[], &HashMap::new());
+        assert!(tracker.interrupt().is_empty());
+        assert_eq!(tracker.children["call"].state.status, Status::Running);
     }
 
     #[test]

@@ -1596,7 +1596,25 @@ async fn run_actor(
                     {
                         lock_control(&shared.control).notify_stop(task_id, status);
                     }
-                    let translated = translator.translate_frame(&frame);
+                    // Keep workflow file I/O off the runtime worker while preserving frame order.
+                    let translated = if matches!(
+                        &frame,
+                        ClaudeInboundFrame::Task(crate::wire::ClaudeTaskEvent::TaskNotification {
+                            output_file: Some(_),
+                            ..
+                        })
+                    ) {
+                        let (next, translated) = tokio::task::spawn_blocking(move || {
+                            let translated = translator.translate_frame(&frame);
+                            (translator, translated)
+                        })
+                        .await
+                        .expect("task notification translation failed");
+                        translator = next;
+                        translated
+                    } else {
+                        translator.translate_frame(&frame)
+                    };
                     let result_cleanup_tool_ids = translator.take_result_cleanup_tool_ids();
                     resolve_permissions_for_tool_use_ids(
                         &shared,
