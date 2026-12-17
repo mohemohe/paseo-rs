@@ -22,6 +22,7 @@ pub mod workspace;
 
 pub fn root_command() -> Command {
     Command::new("paseo-rs")
+        .color(clap::ColorChoice::Never)
         .version(env!("CARGO_PKG_VERSION"))
         .about("Native Rust Paseo MVP command line")
         .subcommand_required(true)
@@ -64,6 +65,13 @@ pub fn root_command() -> Command {
                 .short('q')
                 .long("quiet")
                 .help("Print only IDs")
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("no-color")
+                .long("no-color")
+                .help("Disable colored output")
                 .global(true)
                 .action(ArgAction::SetTrue),
         )

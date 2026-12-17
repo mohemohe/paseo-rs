@@ -196,6 +196,39 @@ fn yaml_error_goes_to_stderr() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_colors() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start_test_daemon(&home).await;
+    let run = |args: &[&str], force: bool| {
+        let mut command = cli_command(home.path());
+        command
+            .args(args)
+            .env_remove("FORCE_COLOR")
+            .env_remove("NO_COLOR");
+        if force {
+            command.env("FORCE_COLOR", "1");
+        }
+        let output = run_to_completion(command, "provider colors");
+        assert!(output.status.success(), "{output:?}");
+        stdout_text(&output)
+    };
+    let plain = run(&["provider", "ls"], false);
+    assert!(!plain.contains('\x1b'));
+    let colored = run(&["provider", "ls"], true);
+    assert!(colored.starts_with("\x1b[1mPROVIDER"), "{colored:?}");
+    for args in [
+        &["--no-color", "provider", "ls"][..],
+        &["provider", "ls", "--no-color"],
+        &["provider", "ls", "--json"],
+        &["provider", "ls", "--format", "yaml"],
+        &["provider", "ls", "--quiet"],
+    ] {
+        assert!(!run(args, true).contains('\x1b'), "{args:?}");
+    }
+    shutdown_test_daemon(daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_status_formats() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start_test_daemon(&home).await;

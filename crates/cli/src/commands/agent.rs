@@ -26,7 +26,7 @@ use crate::home::{
     DaemonConnectionTarget, GlobalOptions, expand_user_path, resolve_connection_target,
     select_daemon_target,
 };
-use crate::output::{CliError, QuietId, print_output, print_table};
+use crate::output::{CliError, QuietId, TableStyle, print_output, print_styled_table, print_table};
 
 #[path = "agent_manage.rs"]
 pub mod agent_manage;
@@ -934,7 +934,7 @@ fn print_agent_table(items: &[AgentListItem], inclusive: bool) {
     if inclusive {
         columns.push(("BACKGROUND", 10));
     }
-    print_table(&columns, &rows);
+    print_styled_table(&columns, &rows, TableStyle::AgentList);
 }
 
 fn agent_status_name(status: AgentStatus) -> &'static str {

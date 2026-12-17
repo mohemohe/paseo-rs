@@ -29,6 +29,7 @@ fn main() -> ExitCode {
     let output = match resolve_output(&matches) {
         Ok(output) => output,
         Err(error) => {
+            set_output_options(output_flags(&matches));
             print_error(&error, OutputFormat::Table);
             return ExitCode::FAILURE;
         }
@@ -93,9 +94,17 @@ fn resolve_output(matches: &ArgMatches) -> Result<OutputOptions, CliError> {
     };
     Ok(OutputOptions {
         format,
+        ..output_flags(matches)
+    })
+}
+
+fn output_flags(matches: &ArgMatches) -> OutputOptions {
+    OutputOptions {
+        format: OutputFormat::Table,
+        no_color: flag_at_any_level(matches, "no-color"),
         quiet: flag_at_any_level(matches, "quiet"),
         no_headers: flag_at_any_level(matches, "no-headers"),
-    })
+    }
 }
 
 fn global_options(matches: &ArgMatches, output: OutputOptions) -> Result<GlobalOptions, CliError> {
@@ -160,6 +169,7 @@ mod tests {
             OutputOptions {
                 format: OutputFormat::Yaml,
                 quiet: true,
+                no_color: false,
                 no_headers: true
             }
         );
