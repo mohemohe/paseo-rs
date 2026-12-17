@@ -332,7 +332,7 @@ pub(super) fn models(
     keys: Keys,
 ) -> El {
     let lang = state.settings.lang();
-    let mut list = List::new(state, t, keys);
+    let mut list = List::new(state, t, keys.clone());
     let p = &state.compose.picker;
     let query = p.query.text.trim();
     let profiles = model_browser::profile_rows(state, view, query);
@@ -452,11 +452,13 @@ pub(super) fn models(
                     Some(star),
                     move |s| match &target {
                         ControlTarget::Draft(_) => composer::select_draft_model(s, &provider, &id),
-                        ControlTarget::Agent { .. } => composer::apply_change_target(
-                            s,
-                            &target,
-                            ConfigChange::Model(Some(id.clone())),
-                        ),
+                        ControlTarget::Agent { .. } | ControlTarget::Remote { .. } => {
+                            composer::apply_change_target(
+                                s,
+                                &target,
+                                ConfigChange::Model(Some(id.clone())),
+                            )
+                        }
                     },
                 );
             }
@@ -505,7 +507,7 @@ pub(super) fn resources(
 ) -> El {
     use composer::search::{Items, Source, select};
     let lang = state.settings.lang();
-    let mut list = List::new(state, t, keys);
+    let mut list = List::new(state, t, keys.clone());
     let placeholder = match &resources.source {
         Source::Forge(_) => tr(lang, "イシューとPRを検索..."),
         Source::Plugin(_, source) => source.search_placeholder.as_str(),

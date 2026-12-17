@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::{QuitCleanup, Tx, Waker};
 
-use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
+use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions, RemoteAgentLiveEvent};
 use crate::i18n::{tr, trf};
 use crate::preferences::PreferenceStore;
 use crate::state::{
@@ -253,6 +253,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_explorer(stopped);
                 state.schedules_disconnected(stopped);
                 state.permission_responses.clear();
+                state.remote_permission_responses.clear();
                 state.clear_tracks();
                 state.bridge_events = None;
                 composer::fail_in_flight(state, stopped);
@@ -749,10 +750,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     _ => None,
                 };
                 state.permission_responses.clear();
+                state.remote_permission_responses.clear();
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
                     state.remote_settings = Default::default();
+                    state.remote_agent_disconnected();
                     crate::import_session::disconnected(state);
                     state.attention.disconnected();
                     state.support.disconnected();
@@ -788,6 +791,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     *state.plugin_navigation.get_mut() = (true, None);
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
+                    state.resume_remote_agent_live();
+                    state.resume_remote_agent_refresh();
                 } else if let Some(reason) = disconnected_reason {
                     state.fail_pending_fork();
                     state.fail_pending_rewinds();
@@ -821,6 +826,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::InterruptFailed { agent_id } => {
                 state.compose.cancelling.remove(&agent_id);
+            }
+            BridgeEvent::RemoteInterruptFinished {
+                server_id,
+                agent_id,
+                result,
+            } => {
+                composer::finish_remote_interrupt(state, &server_id, &agent_id, result);
             }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
                 state.finish_tab_archive(&agent_id, error);
@@ -899,7 +911,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if applies && let Ok(page) = &result {
                     composer::load_message_thumbnails(state, Some(&server_id), &page.entries);
                 }
+                let key = (server_id.clone(), agent_id.clone());
                 state.apply_remote_agent(server_id, agent_id, request_id, result);
+                if applies
+                    && state
+                        .remote_agent
+                        .as_ref()
+                        .is_some_and(|view| !view.session.status.can_interrupt())
+                {
+                    state.compose.cancelling_remote.remove(&key);
+                }
+                composer::ensure_draft_controls(state);
             }
             BridgeEvent::RemoteMessageSent {
                 server_id,
@@ -907,6 +929,64 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 request_id,
                 result,
             } => state.apply_remote_message_sent(server_id, agent_id, request_id, result),
+            BridgeEvent::RemotePermissionResponded {
+                server_id,
+                agent_id,
+                permission_id,
+                result,
+            } => {
+                state.apply_remote_permission_responded(server_id, agent_id, permission_id, result)
+            }
+            BridgeEvent::RemoteRewindFinished {
+                server_id,
+                agent_id,
+                result,
+            } => state.apply_remote_rewind_finished(&server_id, &agent_id, result, tx),
+            BridgeEvent::RemoteAgentLive {
+                server_id,
+                agent_id,
+                event,
+            } => {
+                let applies = state
+                    .remote_agent
+                    .as_ref()
+                    .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id);
+                if applies {
+                    match &event {
+                        RemoteAgentLiveEvent::Page(page) => composer::load_message_thumbnails(
+                            state,
+                            Some(&server_id),
+                            &page.entries,
+                        ),
+                        RemoteAgentLiveEvent::Entry(entry) => {
+                            composer::load_message_thumbnails(
+                                state,
+                                Some(&server_id),
+                                std::slice::from_ref(entry),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                state.apply_remote_agent_live(&server_id, &agent_id, event);
+                if applies
+                    && state
+                        .remote_agent
+                        .as_ref()
+                        .is_some_and(|view| !view.session.status.can_interrupt())
+                {
+                    state
+                        .compose
+                        .cancelling_remote
+                        .remove(&(server_id, agent_id));
+                }
+                composer::ensure_draft_controls(state);
+            }
+            BridgeEvent::RemoteAgentLiveEnded {
+                server_id,
+                agent_id,
+                error,
+            } => state.apply_remote_agent_live_ended(&server_id, &agent_id, error),
             BridgeEvent::History {
                 request_id,
                 entries,
@@ -1264,6 +1344,30 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 composer::finish_config_change(state, &agent_id, seq, error, notice);
             }
+            BridgeEvent::RemoteAgentControlsLoaded {
+                server_id,
+                agent_id,
+                provider,
+                model,
+                toggles,
+            } => composer::remote_controls_loaded(
+                state, &server_id, &agent_id, &provider, model, toggles,
+            ),
+            BridgeEvent::RemoteAgentControlsFailed {
+                server_id,
+                agent_id,
+                provider,
+                model,
+            } => composer::remote_controls_failed(state, &server_id, &agent_id, &provider, model),
+            BridgeEvent::RemoteAgentConfigFinished {
+                server_id,
+                agent_id,
+                seq,
+                error,
+                notice,
+            } => composer::finish_remote_config_change(
+                state, &server_id, &agent_id, seq, error, notice,
+            ),
             BridgeEvent::MessageImageLoaded {
                 server_id,
                 path,

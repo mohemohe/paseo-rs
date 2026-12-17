@@ -13,7 +13,6 @@ use crate::autocomplete::{self, Kind, Token};
 use crate::bridge::BridgeCommand;
 use crate::composer::controls_view;
 use crate::state::{ComposerDraftKey, State};
-use crate::view::COMPOSER_INPUT_KEY;
 
 #[derive(PartialEq)]
 struct Search {
@@ -34,6 +33,25 @@ fn search(state: &State) -> Option<Search> {
     }
     let token = autocomplete::token(&edit.text, edit.focus)?;
     let owner = state.selected_composer_key()?;
+    if owner.is_remote() {
+        let remote = state.remote_agent.as_ref()?;
+        if Some(remote.server_id.as_str()) != owner.server_id.as_deref()
+            || remote.agent_id != owner.agent_id
+        {
+            return None;
+        }
+        let cwd = remote.session.config.cwd.clone();
+        if cwd.trim().is_empty() {
+            return None;
+        }
+        return Some(Search {
+            lang: state.settings.lang(),
+            owner,
+            cwd,
+            draft: None,
+            token,
+        });
+    }
     let config = state.compose.drafts.get(&owner);
     let fork = config.and_then(|c| c.fork.as_deref());
     let cwd = fork
@@ -154,7 +172,7 @@ fn filter(active: &mut Active, commands: &[AgentSlashCommand]) {
     let merged;
     let commands = if query.token.start == 0 {
         let mut root = Vec::new();
-        if !query.owner.is_draft() {
+        if !query.owner.is_draft() && !query.owner.is_remote() {
             for &(name, command) in CLIENT_COMMANDS {
                 let description = match command {
                     ClientCommand::Exit => "現在のエージェントをアーカイブ",
@@ -245,14 +263,20 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             filter(&mut active, &cached.commands);
         } else if state.live_mode {
             let request_id = new_request_id();
-            if send(
-                state,
-                BridgeCommand::ListCommands(ListCommandsRequest {
-                    request_id: request_id.clone(),
-                    agent_id: q.owner.agent_id.clone(),
-                    draft_config: q.draft.clone(),
-                }),
-            ) {
+            let request = ListCommandsRequest {
+                request_id: request_id.clone(),
+                agent_id: q.owner.agent_id.clone(),
+                draft_config: q.draft.clone(),
+            };
+            let command = if let Some(server_id) = &q.owner.server_id {
+                BridgeCommand::ListRemoteCommands {
+                    server_id: server_id.clone(),
+                    request,
+                }
+            } else {
+                BridgeCommand::ListCommands(request)
+            };
+            if send(state, command) {
                 active.pending = Some(request_id);
             } else {
                 filter(&mut active, &[]);
@@ -280,7 +304,8 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
-    if !tx.focus_within(COMPOSER_INPUT_KEY) || !state.is_connected() {
+    let input_key = state.composer_input_key();
+    if !tx.focus_within(&input_key) || !state.is_connected() {
         let changed = state.compose.completion.active.is_some();
         state.compose.completion.close();
         return changed;
@@ -314,7 +339,15 @@ pub(crate) fn tick(state: &mut State, tx: &mut Tx, now: Instant) -> bool {
             match_mode: None,
         };
         active.pending = Some(request_id.clone());
-        if !send(state, BridgeCommand::DirectorySuggestions(request)) {
+        let command = if let Some(server_id) = &active.search.owner.server_id {
+            BridgeCommand::RemoteDirectorySuggestions {
+                server_id: server_id.clone(),
+                request,
+            }
+        } else {
+            BridgeCommand::DirectorySuggestions(request)
+        };
+        if !send(state, command) {
             files_loaded(state, &request_id, vec![]);
         }
     }
@@ -388,7 +421,8 @@ pub(crate) fn accept(state: &mut State, index: usize, tx: &mut Tx) {
     state.composer.set_selection(caret, caret);
     state.compose.completion.close();
     state.composer_changed(tx);
-    tx.focus(COMPOSER_INPUT_KEY, false);
+    let input_key = state.composer_input_key();
+    tx.focus(&input_key, false);
 }
 
 pub(crate) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -416,7 +450,8 @@ pub(crate) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 (index + 1) % count
             };
             active.popup.selected = next;
-            tx.scroll_into_view(format!("composer-autocomplete-{next}"));
+            let key = state.composer_key(&format!("composer-autocomplete-{next}"));
+            tx.scroll_into_view(key);
         }
         Key::Enter | Key::Tab if count > 0 => accept(state, index, tx),
         _ => return false,

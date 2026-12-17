@@ -3587,22 +3587,45 @@ fn t3_peer_links_resolve_host_and_archive() {
             && node.label().is_some_and(|label| label.contains(message))
     }));
     let bridge = commands;
-    let BridgeCommand::FetchRemoteAgent {
-        server_id,
-        agent_id,
-        before,
-        ..
-    } = bridge.try_recv().expect("remote agent fetch")
-    else {
-        panic!("expected a remote agent fetch");
-    };
-    assert_eq!(server_id, "remote");
-    assert_eq!(agent_id, "agent-review");
-    assert!(before.is_none());
+    let commands: Vec<_> = bridge.try_iter().collect();
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            BridgeCommand::WatchRemoteAgent { server_id, agent_id }
+                if server_id == "remote" && agent_id == "agent-review"
+        )),
+        "{commands:?}"
+    );
+    let fetch = commands
+        .iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchRemoteAgent {
+                server_id,
+                agent_id,
+                before,
+                ..
+            } => Some((server_id, agent_id, before)),
+            _ => None,
+        })
+        .expect("remote agent fetch");
+    assert_eq!(fetch.0.as_str(), "remote");
+    assert_eq!(fetch.1.as_str(), "agent-review");
+    assert!(fetch.2.is_none());
     assert!(rt.find("remote-agent-view").is_some());
     assert!(bridge.try_recv().is_err());
     rt.state.close_remote_agent();
     rt.frame(0.016);
+    assert!(matches!(
+        bridge.try_recv(),
+        Ok(BridgeCommand::UnwatchRemoteAgent)
+    ));
+    // Leaving the remote view returns the composer to the local agent, whose catalogue key
+    // differs from the remote host's, so it revalidates the local provider catalogue.
+    assert!(matches!(
+        bridge.try_recv(),
+        Ok(BridgeCommand::FetchProviders { .. })
+    ));
+    assert!(bridge.try_recv().is_err());
     rt.click(&archived);
     assert!(matches!(
         bridge.try_recv(),

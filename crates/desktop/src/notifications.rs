@@ -241,8 +241,9 @@ pub(crate) fn window_focus(state: &mut State, visible: bool, tx: &mut rune::Tx) 
         if visible {
             state.attention.activity();
             state.attention.request_focus();
-            // A remote agent's attention state only changes through its page reply, so
-            // re-read it on return to pick up a turn that finished while hidden (#503).
+            // Without a live subscription a remote agent's attention state only changes
+            // through its page reply, so re-read it on return to pick up a turn that
+            // finished while hidden (#503). An active live stream already delivered it.
             if shown(state).is_some_and(|shown| shown.remote) {
                 state.refresh_remote_agent();
             }
@@ -367,16 +368,16 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
             acknowledge(state);
         }
     }
-    // A remote agent has no live stream on this connection, so re-read its page on the
-    // heartbeat's interval while it is on screen and the window is in front. Once older
-    // pages were loaded, a tail read would discard them; leave the view alone until it is
-    // reopened or refreshed explicitly.
+    // A remote agent's live subscription delivers changes while it is established (#533).
+    // Only fall back to reading its page on the heartbeat's interval when the stream is not
+    // active (a host without live subscriptions or while it reconnects), the window is in
+    // front and older pages were not loaded (a tail read would discard them).
     if due
         && state.attention.visible
         && state
             .remote_agent
             .as_ref()
-            .is_some_and(|view| !view.loaded_older)
+            .is_some_and(|view| !view.loaded_older && !view.live)
         && shown(state).is_some_and(|shown| shown.remote)
     {
         state.refresh_remote_agent();
@@ -716,7 +717,17 @@ mod tests {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
-            draft: rune::TextEdit::new(""),
+            epoch: None,
+            retirements: Default::default(),
+            active_segment_start_seq: None,
+            live: false,
+            pending_permissions: Default::default(),
+            supports_rewind: false,
+            rewind_applies_live: false,
+            pending_rewind: None,
+            controls_provider: None,
+            controls_model: None,
+            controls_loaded: None,
             sending: false,
             send_request_id: 0,
             send_error: None,
@@ -1093,6 +1104,54 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_poll_skips_refresh_while_live_and_falls_back_when_ended() {
+        let (mut rt, rx) = live();
+        let mut view = remote_view("agent-remote", false);
+        view.live = true;
+        rt.state.remote_agent = Some(view);
+        rt.update(poll);
+        while rx.try_recv().is_ok() {}
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "a live remote agent is not polled: {commands:?}"
+        );
+        // Returning to the window also leaves a live view to its subscription.
+        rt.update(|s, tx| window_focus(s, false, tx));
+        rt.update(|s, tx| window_focus(s, true, tx));
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "refocus does not re-read a live remote agent: {commands:?}"
+        );
+        // Once the live subscription ends, the periodic page read is the fallback.
+        rt.state
+            .apply_remote_agent_live_ended("remote", "agent-remote", "offline".into());
+        assert!(!rt.state.remote_agent.as_ref().unwrap().live);
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let fetches: Vec<_> = rx
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent {
+                    server_id,
+                    agent_id,
+                    before,
+                    ..
+                } => Some((server_id, agent_id, before)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fetches, [("remote".into(), "agent-remote".into(), None)]);
+    }
+
+    #[test]
     fn refocus_tail_refresh_after_older_pages_keeps_older_rows() {
         use crate::bridge::RemoteAgentPage;
         use crate::state::{TimelineEntry, TimelineKind, TimelinePosition};
@@ -1364,6 +1423,69 @@ mod tests {
         assert_eq!(pending_fetches.len(), 1, "{pending_fetches:?}");
         assert!(pending_fetches[0].1.is_none());
         assert_eq!(ids(&rt), ["old", "new", "newest"]);
+    }
+
+    #[test]
+    fn remote_refresh_queued_before_disconnect_runs_once_on_reconnect() {
+        use crate::bridge::BridgeEvent;
+        let (mut rt, rx) = live();
+        let (events, events_rx) = channel();
+        rt.state.bridge_events = Some(events_rx);
+        rt.state.remote_agent = Some(remote_view("agent-remote", true));
+        // Returning to the window while an older page is loading queues one refresh (#528).
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        let fetches = |rx: &Receiver<BridgeCommand>| -> Vec<u64> {
+            rx.try_iter()
+                .filter_map(|command| match command {
+                    BridgeCommand::FetchRemoteAgent { request_id, .. } => Some(request_id),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(
+            fetches(&rx).is_empty(),
+            "no immediate re-read while loading"
+        );
+
+        // The connection drops before the read is answered; the reservation survives (#547).
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Disconnected {
+                    reason: "lost".into(),
+                },
+            ))
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert!(!rt.state.remote_agent.as_ref().unwrap().loading);
+
+        // The reconnect runs the reserved refresh exactly once.
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "test".into(),
+                },
+            ))
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert_eq!(fetches(&rx).len(), 1);
+        assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "test".into(),
+                },
+            ))
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert!(fetches(&rx).is_empty(), "the refresh is reserved only once");
     }
 
     #[test]

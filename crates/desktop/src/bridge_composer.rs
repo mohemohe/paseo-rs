@@ -24,7 +24,7 @@ use paseo_protocol::{
 };
 use serde_json::Value;
 
-use crate::bridge::BridgeEvent;
+use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT};
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
@@ -38,6 +38,17 @@ use crate::timeline::NoticeLevel;
 /// agent) before it answers, so the connection's short default would give up on a change the
 /// daemon still applies.
 pub(crate) const COMPOSER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a composer request may take to be answered: a message send allows the daemon's
+/// 120-second wait for the run to start (upstream `SEND_AGENT_MESSAGE_TIMEOUT_MS`), so a send
+/// that is merely slow to start is not reported as failed; every other request keeps
+/// `COMPOSER_REQUEST_TIMEOUT`.
+pub(crate) fn request_timeout(message: &SessionInboundMessage) -> Duration {
+    match message {
+        SessionInboundMessage::SendAgentMessage(_) => SEND_AGENT_MESSAGE_TIMEOUT,
+        _ => COMPOSER_REQUEST_TIMEOUT,
+    }
+}
 
 /// How long a model change may take to be answered: the daemon can wait on three of Claude's
 /// control responses for it (`set_model`, then the Ultracode and fast-mode flag settings), each
@@ -218,6 +229,29 @@ async fn read_file(path: PathBuf, lang: &LangHandle) -> Result<Vec<u8>, String> 
     .await
     .map_err(|error| trf(lang.get(), "{0}：{1}", &[&shown, &error.to_string()]))?
     .map_err(|error| trf(lang.get(), "{0}：{1}", &[&shown, &error]))
+}
+
+/// Prepares a message's images for a host (uploads or inlines them), keeping uploaded
+/// references for retries of the same message id.
+pub(crate) async fn prepare_send_images(
+    client: &mut DaemonClient,
+    message_id: &str,
+    images: Vec<ComposerImage>,
+    prepared: &Mutex<PreparedSends>,
+    lang: &LangHandle,
+) -> Result<(Vec<ImageAttachment>, Vec<AgentAttachment>), String> {
+    let lock = || prepared.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cached = take_prepared(&mut lock().by_message, message_id).unwrap_or_default();
+    let result = prepare_images(client, images, &mut cached, None, lang).await;
+    if !cached.uploaded.is_empty() {
+        keep_prepared(
+            &mut lock().by_message,
+            message_id.to_owned(),
+            cached.clone(),
+        );
+    }
+    result?;
+    Ok((cached.inline, cached.uploaded))
 }
 
 /// The `send_agent_message_request` for a composer message, its images uploaded first when the
@@ -1370,22 +1404,13 @@ fn split_legacy_options(config: &mut AgentSessionConfig, features: Vec<AgentFeat
     }
 }
 
-/// `provider.controls.list.request` for a draft.
-pub(crate) async fn fetch_draft_controls(
+/// The toggle controls a host lists for `draft` (`provider.controls.list.request`).
+pub(crate) async fn list_controls(
     lang: &LangHandle,
     client: &mut DaemonClient,
-    query: DraftControlsQuery,
-) -> BridgeEvent {
-    let draft = ProviderDraftConfig {
-        provider: query.provider.clone(),
-        cwd: query.cwd,
-        mode_id: query.mode_id,
-        model: query.model.clone(),
-        thinking_option_id: query.thinking_option_id,
-        feature_values: None,
-        provider_options: None,
-    };
-    let listed = if uses_legacy_options(client) {
+    draft: ProviderDraftConfig,
+) -> Option<Vec<ToggleControl>> {
+    if uses_legacy_options(client) {
         legacy_features(lang, client, draft)
             .await
             .ok()
@@ -1425,7 +1450,25 @@ pub(crate) async fn fetch_draft_controls(
             }
             _ => None,
         }
+    }
+}
+
+/// `provider.controls.list.request` for a draft.
+pub(crate) async fn fetch_draft_controls(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    query: DraftControlsQuery,
+) -> BridgeEvent {
+    let draft = ProviderDraftConfig {
+        provider: query.provider.clone(),
+        cwd: query.cwd,
+        mode_id: query.mode_id,
+        model: query.model.clone(),
+        thinking_option_id: query.thinking_option_id,
+        feature_values: None,
+        provider_options: None,
     };
+    let listed = list_controls(lang, client, draft).await;
     match listed {
         Some(toggles) => BridgeEvent::DraftControlsLoaded {
             provider: query.provider,
@@ -1441,6 +1484,30 @@ pub(crate) async fn fetch_draft_controls(
             model: query.model,
         },
     }
+}
+
+/// Lists an existing agent's controls for its current model through a routed host.
+pub(crate) async fn remote_agent_controls(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    query: DraftControlsQuery,
+) -> Result<Vec<ToggleControl>, String> {
+    let draft = ProviderDraftConfig {
+        provider: query.provider.clone(),
+        cwd: query.cwd,
+        mode_id: query.mode_id,
+        model: query.model,
+        thinking_option_id: query.thinking_option_id,
+        feature_values: None,
+        provider_options: None,
+    };
+    list_controls(lang, client, draft).await.ok_or_else(|| {
+        tr(
+            lang.get(),
+            "プロバイダーのコントロールを取得できませんでした",
+        )
+        .to_owned()
+    })
 }
 
 /// The composer's view of an agent snapshot's controls.
@@ -1488,6 +1555,32 @@ mod tests {
     use super::*;
     use crate::composer::{ForkProject, NewWorkspaceForm, WorkspaceIsolation};
     use serde_json::json;
+
+    #[test]
+    fn message_sends_wait_the_send_timeout_and_other_requests_stay_short() {
+        let send =
+            SessionInboundMessage::SendAgentMessage(Box::new(SendAgentMessageRequestPayload {
+                request_id: "request".into(),
+                agent_id: "agent".into(),
+                text: "hello".into(),
+                source_agent_id: None,
+                source_agent_server_id: None,
+                session_mode: None,
+                message_id: Some("message".into()),
+                active_turn_behavior: None,
+                images: None,
+                attachments: None,
+            }));
+        assert_eq!(request_timeout(&send), SEND_AGENT_MESSAGE_TIMEOUT);
+        assert_eq!(request_timeout(&send), Duration::from_secs(150));
+
+        let other = SessionInboundMessage::FetchAgent {
+            request_id: "request".into(),
+            agent_id: "agent".into(),
+        };
+        assert_eq!(request_timeout(&other), COMPOSER_REQUEST_TIMEOUT);
+        assert_eq!(request_timeout(&other), Duration::from_secs(60));
+    }
 
     #[test]
     fn provider_condition_requires_matching_icons() {

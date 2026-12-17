@@ -31,7 +31,7 @@ pub(crate) enum ModelRow {
 
 pub(crate) fn can_switch(state: &State, view: &ControlsView) -> bool {
     match &view.target {
-        ControlTarget::Agent { .. } => false,
+        ControlTarget::Agent { .. } | ControlTarget::Remote { .. } => false,
         ControlTarget::Draft(key) => state
             .compose
             .drafts

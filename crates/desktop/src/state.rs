@@ -16,7 +16,10 @@ use paseo_plugin_ui::{
 };
 use rune::{PointerPress, TextEdit};
 
-use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate, ViewedAgents};
+use crate::bridge::{
+    BridgeCommand, BridgeEvent, PluginGalleryUpdate, RemoteAgentLiveEvent, RemoteAgentPage,
+    ViewedAgents,
+};
 pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
 use crate::i18n::{Lang, tr, trf};
@@ -800,8 +803,14 @@ pub(crate) struct ArchivedTab {
     pub error: Option<String>,
 }
 
-/// A read-only agent conversation opened from a peer link on another host. It is kept apart
-/// from the local workspace tabs, history list and timeline caches.
+/// A pending rewind requested from the remote view, cleared by its reply.
+pub(crate) struct RemotePendingRewind {
+    pub(crate) mode: paseo_protocol::AgentRewindMode,
+    pub(crate) text: String,
+}
+
+/// An agent conversation opened from a peer link on another host. It is kept apart from the
+/// local workspace tabs, history list and timeline caches.
 pub(crate) struct RemoteAgentView {
     pub server_id: String,
     pub agent_id: String,
@@ -816,18 +825,46 @@ pub(crate) struct RemoteAgentView {
     /// Older history beyond the latest page is part of `session.timeline`, so a periodic
     /// tail re-read must not replace it.
     pub loaded_older: bool,
-    /// The message being composed for this remote agent.
-    pub draft: TextEdit,
+    /// The wire epoch of the shown timeline; a page read in another epoch replaces it.
+    pub epoch: Option<String>,
+    /// Rewinds observed in `epoch`, keyed like `TimelinePage`'s `retirements`.
+    pub retirements: BTreeMap<(String, u64), u64>,
+    /// The oldest prompt of the active rewind segment, when the host reports it.
+    pub active_segment_start_seq: Option<u64>,
+    /// Whether the bridge's live subscription to this remote agent is established.
+    pub live: bool,
+    /// Pending permission requests reported by the live stream or page read.
+    pub pending_permissions: PendingPermissions,
+    /// The host advertises the `rewind` feature (upstream `hostSupportsFeature`).
+    pub supports_rewind: bool,
+    /// The host delivers rewinds on the live timeline (`timelineRewindOperations`).
+    pub rewind_applies_live: bool,
+    /// A rewind sent to the host whose reply is still awaited.
+    pub pending_rewind: Option<RemotePendingRewind>,
     pub sending: bool,
     pub send_request_id: u64,
     pub send_error: Option<String>,
+    /// The provider whose model controls were last requested for this remote agent.
+    pub(crate) controls_provider: Option<String>,
+    /// The model the controls request was last sent for.
+    pub(crate) controls_model: Option<Option<String>>,
+    /// The model `session.config.toggles` belong to, once listed.
+    pub(crate) controls_loaded: Option<Option<String>>,
 }
 
 /// A failed remote send: retrying the same content reuses its message id so the daemon
 /// answers from its receipt instead of delivering the prompt twice (#525).
 struct RemoteResend {
     text: String,
+    attachments: Vec<u64>,
     message_id: String,
+}
+
+/// A remote send whose reply is still awaited, with the trimmed text that was sent (#544).
+struct RemoteSend {
+    request_id: u64,
+    text: String,
+    attachments: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -909,6 +946,19 @@ pub(crate) const MOCK_COUNTER_PANEL_ID: &str = "counter";
 pub(crate) const MOCK_COUNTER_PANEL_TITLE: &str = "Plugin counter";
 
 pub(crate) type PermissionKey = (String, String);
+/// A remote permission request on a host, kept apart from local keys and widget state.
+pub(crate) type RemotePermissionKey = (String, String, String);
+
+/// Which permission request a card edits and answers: a local agent's or the remote view's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PermissionTarget {
+    Local(PermissionKey),
+    Remote {
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+    },
+}
 
 #[derive(Default)]
 pub(crate) struct PermissionDraft {
@@ -1342,6 +1392,9 @@ pub enum PluginEvent {
 pub struct ComposerDraftKey {
     pub workspace_id: String,
     pub agent_id: String,
+    /// Set for an agent shown from another host; its composer never shares state with a
+    /// local agent of the same id.
+    pub server_id: Option<String>,
 }
 
 impl ComposerDraftKey {
@@ -1351,6 +1404,16 @@ impl ComposerDraftKey {
         Self {
             workspace_id: workspace_id.to_owned(),
             agent_id: agent_id.to_owned(),
+            server_id: None,
+        }
+    }
+
+    /// The composer of an agent on another host.
+    pub fn remote(server_id: &str, agent_id: &str) -> Self {
+        Self {
+            workspace_id: String::new(),
+            agent_id: agent_id.to_owned(),
+            server_id: Some(server_id.to_owned()),
         }
     }
 
@@ -1364,13 +1427,21 @@ impl ComposerDraftKey {
         Self::new(workspace_id, &format!("{}empty", Self::DRAFT_PREFIX))
     }
 
+    /// Whether this composer belongs to an agent on another host.
+    pub fn is_remote(&self) -> bool {
+        self.server_id.is_some()
+    }
+
     /// Whether sending creates an agent rather than messaging one.
     pub fn is_draft(&self) -> bool {
-        self.agent_id.starts_with(Self::DRAFT_PREFIX)
+        self.server_id.is_none() && self.agent_id.starts_with(Self::DRAFT_PREFIX)
     }
 
     /// The draft tab this composer belongs to.
     pub fn draft_tab_id(&self) -> Option<u32> {
+        if self.is_remote() {
+            return None;
+        }
         self.agent_id
             .strip_prefix(Self::DRAFT_PREFIX)
             .and_then(|id| id.parse().ok())
@@ -1425,6 +1496,159 @@ impl TimelineViewport {
     }
 }
 
+/// Whether a recorded rewind retired `entry` in its epoch (`retire_from_seq..seq`).
+fn entry_retired(retirements: &BTreeMap<(String, u64), u64>, entry: &TimelineEntry) -> bool {
+    entry.position.as_ref().is_some_and(|at| {
+        retirements
+            .iter()
+            .any(|((epoch, seq), from)| at.retired_by(epoch, *seq, *from))
+    })
+}
+
+/// Whether incoming tail rows continue the rows already shown: the oldest positioned incoming
+/// row overlaps or is adjacent to the newest positioned shown row. A tail starting past the
+/// shown end leaves a gap that a merge cannot bridge, so it must replace the shown window.
+fn remote_tail_continues(rows: &[TimelineEntry], entries: &[TimelineEntry]) -> bool {
+    let Some(oldest) = entries.iter().find_map(|entry| entry.position.as_deref()) else {
+        return true;
+    };
+    let Some(newest) = rows
+        .iter()
+        .rev()
+        .find_map(|entry| entry.position.as_deref())
+    else {
+        return true;
+    };
+    if oldest.epoch != newest.epoch {
+        return false;
+    }
+    let lowest = oldest
+        .covers
+        .iter()
+        .map(|&(start, end)| start.min(end))
+        .min()
+        .map_or(oldest.seq, |cover| cover.min(oldest.seq));
+    let highest = newest
+        .covers
+        .iter()
+        .map(|&(start, end)| start.max(end))
+        .max()
+        .map_or(newest.seq_end, |cover| cover.max(newest.seq_end))
+        .max(newest.seq);
+    lowest <= highest.saturating_add(1)
+}
+
+/// Applies a live tail or replacement page to the remote view, keeping loaded older pages on
+/// an ordinary tail read and replacing the timeline on an epoch change or reset (#545).
+fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPage) {
+    let epoch_changed = match (&view.epoch, page.epoch.as_deref()) {
+        (Some(previous), Some(epoch)) => previous != epoch,
+        _ => false,
+    };
+    if epoch_changed {
+        view.retirements.clear();
+        view.loaded_older = false;
+    }
+    if let Some(epoch) = page.epoch.as_deref() {
+        view.epoch = Some(epoch.to_owned());
+        for cut in &page.retirements {
+            view.retirements
+                .entry((epoch.to_owned(), cut.seq))
+                .or_insert(cut.retire_from_seq);
+        }
+    }
+    if epoch_changed || page.reset {
+        view.active_segment_start_seq = page.active_segment_start_seq;
+    } else {
+        view.active_segment_start_seq = view
+            .active_segment_start_seq
+            .max(page.active_segment_start_seq);
+    }
+    let mut entries = page.entries;
+    {
+        let retirements = &view.retirements;
+        entries.retain(|entry| !entry_retired(retirements, entry));
+        view.session
+            .timeline
+            .retain(|entry| !entry_retired(retirements, entry));
+    }
+    if epoch_changed || page.reset {
+        view.session.timeline = entries;
+        view.loaded_older = false;
+        view.start_cursor = page.start_cursor;
+        view.has_older = page.has_older && view.start_cursor.is_some();
+    } else if remote_tail_continues(&view.session.timeline, &entries) {
+        timeline::Retention::default().merge_history(&mut view.session.timeline, entries, false);
+        if !view.loaded_older {
+            view.start_cursor = page.start_cursor;
+            view.has_older = page.has_older && view.start_cursor.is_some();
+        }
+    } else {
+        // The reconnect tail cannot reach the rows still shown (including loaded older pages),
+        // so replace them and let "load older" start from this page (#F1-b).
+        view.session.timeline = entries;
+        view.loaded_older = false;
+        view.start_cursor = page.start_cursor;
+        view.has_older = page.has_older && view.start_cursor.is_some();
+    }
+    view.error = None;
+    if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
+        view.session.title = title;
+    }
+    if let Some(provider) = page.provider.filter(|provider| !provider.trim().is_empty()) {
+        view.session.provider = provider;
+    }
+    if let Some(status) = page.status {
+        view.session.status = status;
+    }
+    if let Some(config) = page.config {
+        view.session.config = config;
+    }
+    if let Some(cwd) = page.cwd {
+        view.session.config.cwd = cwd;
+    }
+    if let Some(requires_attention) = page.requires_attention {
+        view.session.requires_attention = requires_attention;
+        view.session.attention_reason = page.attention_reason;
+    }
+    if let Some(pending) = page.pending_permissions {
+        view.pending_permissions = pending.into_iter().collect();
+    }
+    apply_remote_page_capabilities(
+        view,
+        page.supports_rewind,
+        page.rewind_applies_live,
+        page.supports_rewind_conversation,
+        page.supports_rewind_files,
+        page.supports_rewind_both,
+    );
+}
+
+fn apply_remote_page_capabilities(
+    view: &mut RemoteAgentView,
+    supports_rewind: Option<bool>,
+    rewind_applies_live: Option<bool>,
+    conversation: Option<bool>,
+    files: Option<bool>,
+    both: Option<bool>,
+) {
+    if let Some(supports_rewind) = supports_rewind {
+        view.supports_rewind = supports_rewind;
+    }
+    if let Some(rewind_applies_live) = rewind_applies_live {
+        view.rewind_applies_live = rewind_applies_live;
+    }
+    if let Some(conversation) = conversation {
+        view.session.supports_rewind_conversation = conversation;
+    }
+    if let Some(files) = files {
+        view.session.supports_rewind_files = files;
+    }
+    if let Some(both) = both {
+        view.session.supports_rewind_both = both;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TimelinePage {
     pub(crate) active_segment_start_seq: Option<u64>,
@@ -1464,11 +1688,7 @@ impl TimelinePage {
     }
 
     fn retired(&self, entry: &TimelineEntry) -> bool {
-        entry.position.as_ref().is_some_and(|at| {
-            self.retirements
-                .iter()
-                .any(|((epoch, seq), from)| at.retired_by(epoch, *seq, *from))
-        })
+        entry_retired(&self.retirements, entry)
     }
 
     fn trimmed(&mut self, cursor: Option<AgentTimelineCursor>) {
@@ -1734,6 +1954,13 @@ pub struct State {
     remote_drafts: BTreeMap<(String, String), String>,
     /// The text and message id of the last failed remote send, by `(server_id, agent_id)`.
     remote_resends: BTreeMap<(String, String), RemoteResend>,
+    /// Remote sends in flight, by `(server_id, agent_id)`, cleared by their reply even when
+    /// the view has moved to another agent (#544).
+    remote_sends: BTreeMap<(String, String), RemoteSend>,
+    /// Remote permission responses in flight, keyed by `(server_id, agent_id, permission_id)`.
+    pub(crate) remote_permission_responses: BTreeSet<RemotePermissionKey>,
+    /// Remote permission card state, keyed apart from local permission drafts.
+    remote_permission_drafts: BTreeMap<RemotePermissionKey, PermissionDraft>,
     next_remote_request: u64,
     /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
     remote_agent_refresh_pending: bool,
@@ -2169,6 +2396,9 @@ impl Default for State {
             remote_agent: None,
             remote_drafts: BTreeMap::new(),
             remote_resends: BTreeMap::new(),
+            remote_sends: BTreeMap::new(),
+            remote_permission_responses: BTreeSet::new(),
+            remote_permission_drafts: BTreeMap::new(),
             next_remote_request: 0,
             remote_agent_refresh_pending: false,
             sidebar_archived: Vec::new(),
@@ -2249,6 +2479,9 @@ impl State {
         self.composer_owner = None;
         self.remote_drafts.clear();
         self.remote_resends.clear();
+        self.remote_sends.clear();
+        self.remote_permission_responses.clear();
+        self.remote_permission_drafts.clear();
         self.pending_permission = None;
         self.permission_responses.clear();
         self.permission_drafts.clear();
@@ -2298,8 +2531,11 @@ impl State {
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
         let message = tr(self.settings.lang(), "ホストとの接続が切れました").to_owned();
-        self.fail_remote_agent_read(message.clone());
+        // A disconnect keeps a queued remote refresh so it can run once the host is back (#547).
+        self.fail_remote_agent_read(message.clone(), true);
         self.fail_remote_message_send(message);
+        self.remote_permission_responses.clear();
+        self.remote_agent_disconnected();
         self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
@@ -3276,27 +3512,10 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
-    fn store_remote_draft(&mut self, server_id: &str, agent_id: &str, draft: &TextEdit) {
-        let key = (server_id.to_owned(), agent_id.to_owned());
-        if draft.text.is_empty() {
-            self.remote_drafts.remove(&key);
-        } else {
-            self.remote_drafts.insert(key, draft.text.clone());
-        }
-    }
-
-    /// Opens a read-only view of an agent on another host, keeping the local workspace
-    /// selection and timeline caches untouched. The composer draft of the view being replaced
-    /// is kept for its own `(server_id, agent_id)` and the target's draft is restored (#526).
+    /// Opens a view of an agent on another host, keeping the local workspace selection and
+    /// timeline caches untouched. The composer draft of the view being replaced is kept for its
+    /// own `(server_id, agent_id)` and the target's draft is restored (#526).
     pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
-        if let Some(previous) = self.remote_agent.take() {
-            self.store_remote_draft(&previous.server_id, &previous.agent_id, &previous.draft);
-        }
-        let restored_draft = self
-            .remote_drafts
-            .get(&(server_id.to_owned(), agent_id.to_owned()))
-            .cloned()
-            .unwrap_or_default();
         let host_label = self
             .connected_hosts
             .iter()
@@ -3338,29 +3557,67 @@ impl State {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
-            draft: TextEdit::new(restored_draft),
+            epoch: None,
+            retirements: BTreeMap::new(),
+            active_segment_start_seq: None,
+            live: false,
+            pending_permissions: PendingPermissions::default(),
+            supports_rewind: false,
+            rewind_applies_live: false,
+            pending_rewind: None,
             sending: false,
             send_request_id: 0,
             send_error: None,
+            controls_provider: None,
+            controls_model: None,
+            controls_loaded: None,
         });
         self.remote_agent_refresh_pending = false;
+        self.sync_composer_owner();
+        self.send_watch_remote_agent(server_id, agent_id);
         self.request_remote_agent(None);
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
-        if let Some(view) = self.remote_agent.take() {
-            self.store_remote_draft(&view.server_id, &view.agent_id, &view.draft);
+        if self.remote_agent.take().is_some() {
+            self.send_unwatch_remote_agent();
+            self.remote_agent_refresh_pending = false;
+            self.sync_composer_owner();
         }
-        self.remote_agent_refresh_pending = false;
     }
 
-    /// The remote view's message input, for its text area's edit handler.
-    pub(crate) fn remote_draft_mut(&mut self) -> &mut TextEdit {
-        &mut self
-            .remote_agent
-            .as_mut()
-            .expect("the remote agent view is mounted")
-            .draft
+    fn send_watch_remote_agent(&self, server_id: &str, agent_id: &str) {
+        if let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(BridgeCommand::WatchRemoteAgent {
+                server_id: server_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+            });
+        }
+    }
+
+    fn send_unwatch_remote_agent(&self) {
+        if let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(BridgeCommand::UnwatchRemoteAgent);
+        }
+    }
+
+    /// Re-requests the live subscription for the displayed remote agent after reconnecting.
+    pub(crate) fn resume_remote_agent_live(&mut self) {
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
+        if self.live_mode && self.is_connected() {
+            self.send_watch_remote_agent(&server_id, &agent_id);
+        }
+    }
+
+    /// The bridge connection dropped, ending any live subscription it held.
+    pub(crate) fn remote_agent_disconnected(&mut self) {
+        if let Some(view) = self.remote_agent.as_mut() {
+            view.live = false;
+        }
+        self.fail_remote_rewind();
     }
 
     /// Sends the remote view's input to the displayed agent on its host. The input stays in
@@ -3372,12 +3629,20 @@ impl State {
         if view.sending {
             return;
         }
-        let text = view.draft.text.trim().to_owned();
-        if text.is_empty() {
+        let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
+        let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
+        let text = self.composer_text(&composer_key).trim().to_owned();
+        let attachments = self
+            .compose
+            .attachments
+            .get(&composer_key)
+            .cloned()
+            .unwrap_or_default();
+        let attachment_ids: Vec<u64> = attachments.iter().map(|item| item.id).collect();
+        let (images, ready) = composer::outgoing_attachments(&attachments);
+        if text.is_empty() && images.is_empty() && ready.is_empty() {
             return;
         }
-        let server_id = view.server_id.clone();
-        let agent_id = view.agent_id.clone();
         let disconnected = tr(self.settings.lang(), "ホストが接続されていません").to_owned();
         if !self.is_connected() {
             if let Some(view) = self.remote_agent.as_mut() {
@@ -3389,13 +3654,16 @@ impl State {
         let request_id = self.next_remote_request;
         let key = (server_id.clone(), agent_id.clone());
         let message_id = match self.remote_resends.get(&key) {
-            Some(resend) if resend.text == text => resend.message_id.clone(),
+            Some(resend) if resend.text == text && resend.attachments == attachment_ids => {
+                resend.message_id.clone()
+            }
             _ => composer::client_message_id(),
         };
         self.remote_resends.insert(
-            key,
+            key.clone(),
             RemoteResend {
                 text: text.clone(),
+                attachments: attachment_ids.clone(),
                 message_id: message_id.clone(),
             },
         );
@@ -3404,12 +3672,24 @@ impl State {
                 .send(crate::bridge::BridgeCommand::SendRemoteMessage {
                     server_id,
                     agent_id,
-                    text,
+                    text: text.clone(),
                     request_id,
                     message_id,
+                    images,
+                    attachments: ready,
                 })
                 .is_ok()
         });
+        if sent {
+            self.remote_sends.insert(
+                key,
+                RemoteSend {
+                    request_id,
+                    text: text.clone(),
+                    attachments: attachment_ids,
+                },
+            );
+        }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
         };
@@ -3423,6 +3703,8 @@ impl State {
     }
 
     /// Applies a remote message send, ignoring replies for a superseded send or another view.
+    /// The sent agent's stored draft and message id are cleared even when its view is no
+    /// longer shown (#544).
     pub(crate) fn apply_remote_message_sent(
         &mut self,
         server_id: String,
@@ -3430,38 +3712,88 @@ impl State {
         request_id: u64,
         result: Result<(), String>,
     ) {
-        let failed_draft = {
-            let Some(view) = self.remote_agent.as_mut() else {
-                return;
-            };
-            if view.send_request_id != request_id
-                || view.server_id != server_id
-                || view.agent_id != agent_id
-            {
-                return;
-            }
-            view.sending = false;
-            match result {
-                Ok(()) => {
-                    view.draft.clear();
-                    view.send_error = None;
-                    None
-                }
-                Err(message) => {
-                    view.send_error = Some(message);
-                    Some(view.draft.text.clone())
-                }
-            }
+        let key = (server_id.clone(), agent_id.clone());
+        let Some(pending) = self.remote_sends.get(&key) else {
+            return;
         };
-        let key = (server_id, agent_id);
-        match failed_draft {
-            None => {
-                // Only an accepted send clears the stored draft (#526) and message id.
-                self.remote_drafts.remove(&key);
+        if pending.request_id != request_id {
+            return;
+        }
+        let sent = self
+            .remote_sends
+            .remove(&key)
+            .expect("the pending send was found");
+        let sent_text = sent.text;
+        let showing = self
+            .remote_agent
+            .as_ref()
+            .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id);
+        let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
+        match result {
+            Ok(()) => {
+                // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
-                self.refresh_remote_agent();
+                let empty =
+                    if let Some(attachments) = self.compose.attachments.get_mut(&composer_key) {
+                        attachments.retain(|item| !sent.attachments.contains(&item.id));
+                        attachments.is_empty()
+                    } else {
+                        false
+                    };
+                if empty {
+                    self.compose.attachments.remove(&composer_key);
+                }
+                if showing {
+                    let active = self.composer_owner.as_ref() == Some(&composer_key);
+                    let mut draft = self.remote_drafts.get(&key).cloned().unwrap_or_default();
+                    if active {
+                        if self.composer.text.trim() == sent_text {
+                            self.composer.clear();
+                            draft.clear();
+                        } else {
+                            // An edit made while the send was in flight is newer than the reply.
+                            draft = self.composer.text.clone();
+                        }
+                    } else if draft.trim() == sent_text {
+                        draft.clear();
+                    }
+                    if let Some(view) = self.remote_agent.as_mut()
+                        && view.send_request_id == request_id
+                    {
+                        view.sending = false;
+                        view.send_error = None;
+                    }
+                    if draft.is_empty() {
+                        self.remote_drafts.remove(&key);
+                    } else {
+                        self.remote_drafts.insert(key, draft);
+                    }
+                    self.refresh_remote_agent();
+                } else if self
+                    .remote_drafts
+                    .get(&key)
+                    .is_some_and(|draft| draft.trim() == sent_text)
+                {
+                    self.remote_drafts.remove(&key);
+                }
             }
-            Some(draft) => {
+            Err(message) => {
+                if !showing {
+                    return;
+                }
+                let Some(view) = self.remote_agent.as_mut() else {
+                    return;
+                };
+                if view.send_request_id != request_id {
+                    return;
+                }
+                view.sending = false;
+                view.send_error = Some(message);
+                let draft = if self.composer_owner.as_ref() == Some(&composer_key) {
+                    self.composer.text.clone()
+                } else {
+                    self.remote_drafts.get(&key).cloned().unwrap_or_default()
+                };
                 if draft.is_empty() {
                     self.remote_drafts.remove(&key);
                 } else {
@@ -3472,11 +3804,22 @@ impl State {
     }
 
     fn fail_remote_message_send(&mut self, message: String) {
-        if let Some(view) = self.remote_agent.as_mut()
-            && view.sending
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if !view.sending {
+            return;
+        }
+        view.sending = false;
+        view.send_error = Some(message);
+        let key = (view.server_id.clone(), view.agent_id.clone());
+        let request_id = view.send_request_id;
+        if self
+            .remote_sends
+            .get(&key)
+            .is_some_and(|pending| pending.request_id == request_id)
         {
-            view.sending = false;
-            view.send_error = Some(message);
+            self.remote_sends.remove(&key);
         }
     }
 
@@ -3522,6 +3865,11 @@ impl State {
         let Some(view) = self.remote_agent.as_ref() else {
             return;
         };
+        if view.live {
+            // The live subscription already delivers changes; a page read is the fallback
+            // for a host without live subscriptions or while the stream is reconnecting (#533).
+            return;
+        }
         if view.loading {
             // The in-flight read may predate an attention change made while hidden, so
             // re-read once it ends (#528).
@@ -3530,6 +3878,22 @@ impl State {
             self.remote_agent_refresh_pending = false;
             self.request_remote_agent(None);
         }
+    }
+
+    /// Runs a refresh queued before a disconnect once the host is connected again (#547).
+    pub(crate) fn resume_remote_agent_refresh(&mut self) {
+        if !self.remote_agent_refresh_pending || !self.live_mode || !self.is_connected() {
+            return;
+        }
+        let Some(view) = self.remote_agent.as_ref() else {
+            self.remote_agent_refresh_pending = false;
+            return;
+        };
+        if view.loading {
+            return;
+        }
+        self.remote_agent_refresh_pending = false;
+        self.request_remote_agent(None);
     }
 
     pub(crate) fn load_older_remote_agent(&mut self) {
@@ -3560,14 +3924,20 @@ impl State {
     /// pending read would stay loading forever. Supersede it and show a retryable error.
     pub(crate) fn fail_remote_agent_request(&mut self) {
         let message = tr(self.settings.lang(), "接続先のホストが変更されました").to_owned();
-        self.fail_remote_agent_read(message.clone());
+        // A different host is no longer the view's host, so its queued refresh is dropped (#547).
+        self.fail_remote_agent_read(message.clone(), false);
         self.fail_remote_message_send(message);
+        self.remote_permission_responses.clear();
+        self.remote_agent_disconnected();
     }
 
     /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
     /// reply cannot revive it and the loading state cannot stick.
-    fn fail_remote_agent_read(&mut self, message: String) {
-        self.remote_agent_refresh_pending = false;
+    fn fail_remote_agent_read(&mut self, message: String, keep_refresh_pending: bool) {
+        // A closed view, or one replaced by another agent or host, has nothing left to refresh.
+        if !keep_refresh_pending || self.remote_agent.is_none() {
+            self.remote_agent_refresh_pending = false;
+        }
         if self.remote_agent.as_ref().is_none_or(|view| !view.loading) {
             return;
         }
@@ -3596,28 +3966,88 @@ impl State {
             return;
         }
         view.loading = false;
+        let mut pending_permissions_updated = false;
         let read_ok = match result {
             Ok(page) => {
                 let older = view.pending_before.take().is_some();
-                if older && !page.reset {
+                let epoch_changed = match (&view.epoch, page.epoch.as_deref()) {
+                    (Some(previous), Some(epoch)) => previous != epoch,
+                    _ => false,
+                };
+                if epoch_changed {
+                    // Rows of the previous epoch, including loaded older pages, are stale; the
+                    // new epoch's page replaces them even when it does not reset (#545).
+                    view.retirements.clear();
+                    view.loaded_older = false;
+                }
+                if let Some(epoch) = page.epoch.as_deref() {
+                    view.epoch = Some(epoch.to_owned());
+                    for cut in &page.retirements {
+                        view.retirements
+                            .entry((epoch.to_owned(), cut.seq))
+                            .or_insert(cut.retire_from_seq);
+                    }
+                }
+                if epoch_changed || page.reset {
+                    view.active_segment_start_seq = page.active_segment_start_seq;
+                } else {
+                    view.active_segment_start_seq = view
+                        .active_segment_start_seq
+                        .max(page.active_segment_start_seq);
+                }
+                let mut entries = page.entries;
+                {
+                    let retirements = &view.retirements;
+                    entries.retain(|entry| !entry_retired(retirements, entry));
+                    view.session
+                        .timeline
+                        .retain(|entry| !entry_retired(retirements, entry));
+                }
+                if epoch_changed || page.reset {
+                    view.session.timeline = entries;
+                    view.loaded_older = false;
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
+                } else if older {
                     timeline::Retention::default().merge_history(
                         &mut view.session.timeline,
-                        page.entries,
+                        entries,
                         true,
                     );
                     view.loaded_older = true;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
-                } else if view.loaded_older && !page.reset {
+                } else if view.loaded_older {
                     // The timeline holds older pages that a tail read cannot reproduce, so
                     // merge the latest page into them instead of replacing them (#523).
-                    timeline::Retention::default().merge_history(
-                        &mut view.session.timeline,
-                        page.entries,
-                        true,
-                    );
+                    if remote_tail_continues(&view.session.timeline, &entries) {
+                        timeline::Retention::default().merge_history(
+                            &mut view.session.timeline,
+                            entries,
+                            true,
+                        );
+                    } else {
+                        view.session.timeline = entries;
+                        view.loaded_older = false;
+                        view.start_cursor = page.start_cursor;
+                        view.has_older = page.has_older && view.start_cursor.is_some();
+                    }
+                } else if view.live {
+                    // The live stream may already have delivered rows newer than this page;
+                    // merge them instead of dropping them (#546).
+                    if remote_tail_continues(&view.session.timeline, &entries) {
+                        timeline::Retention::default().merge_history(
+                            &mut view.session.timeline,
+                            entries,
+                            false,
+                        );
+                    } else {
+                        view.session.timeline = entries;
+                    }
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
                 } else {
-                    view.session.timeline = page.entries;
+                    view.session.timeline = entries;
                     view.loaded_older = false;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
@@ -3633,6 +4063,9 @@ impl State {
                 if let Some(status) = page.status {
                     view.session.status = status;
                 }
+                if let Some(config) = page.config {
+                    view.session.config = config;
+                }
                 if let Some(cwd) = page.cwd {
                     view.session.config.cwd = cwd;
                 }
@@ -3640,6 +4073,18 @@ impl State {
                     view.session.requires_attention = requires_attention;
                     view.session.attention_reason = page.attention_reason;
                 }
+                if let Some(pending) = page.pending_permissions {
+                    view.pending_permissions = pending.into_iter().collect();
+                    pending_permissions_updated = true;
+                }
+                apply_remote_page_capabilities(
+                    view,
+                    page.supports_rewind,
+                    page.rewind_applies_live,
+                    page.supports_rewind_conversation,
+                    page.supports_rewind_files,
+                    page.supports_rewind_both,
+                );
                 true
             }
             Err(message) => {
@@ -3647,6 +4092,9 @@ impl State {
                 false
             }
         };
+        if pending_permissions_updated {
+            self.prune_remote_permission_state(&server_id, &agent_id);
+        }
         if read_ok {
             // A read of the displayed agent that finds new attention clears it even when the
             // focus that opened the view was already acknowledged (#524).
@@ -3656,6 +4104,110 @@ impl State {
             self.remote_agent_refresh_pending = false;
             self.request_remote_agent(None);
         }
+    }
+
+    /// Applies one live event for the displayed remote agent; events for another view are
+    /// dropped. Rows, resets and rewinds use the same timeline rules as the local agent.
+    pub(crate) fn apply_remote_agent_live(
+        &mut self,
+        server_id: &str,
+        agent_id: &str,
+        event: RemoteAgentLiveEvent,
+    ) {
+        let mut prune_permissions = false;
+        {
+            let Some(view) = self.remote_agent.as_mut() else {
+                return;
+            };
+            if view.server_id != server_id || view.agent_id != agent_id {
+                return;
+            }
+            view.live = true;
+            match event {
+                RemoteAgentLiveEvent::Page(page) => {
+                    apply_remote_agent_live_page(view, page);
+                    prune_permissions = true;
+                }
+                RemoteAgentLiveEvent::Entry(entry) => {
+                    if entry_retired(&view.retirements, &entry) {
+                        return;
+                    }
+                    let trimmed = timeline::Retention::default()
+                        .apply_live_row(&mut view.session.timeline, entry);
+                    if let Some(cursor) = trimmed {
+                        view.start_cursor = Some(cursor);
+                        view.has_older = true;
+                    }
+                }
+                RemoteAgentLiveEvent::Rewind {
+                    epoch,
+                    seq,
+                    retire_from_seq,
+                } => {
+                    if view
+                        .epoch
+                        .as_deref()
+                        .is_some_and(|current| current != epoch)
+                    {
+                        return;
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        view.retirements.entry((epoch.clone(), seq))
+                    {
+                        slot.insert(retire_from_seq);
+                        timeline::apply_rewind(
+                            &mut view.session.timeline,
+                            &epoch,
+                            seq,
+                            retire_from_seq,
+                        );
+                    }
+                }
+                RemoteAgentLiveEvent::PermissionRequested(request) => {
+                    view.pending_permissions.push(request);
+                    view.session.status = AgentStatus::WaitingForPermission;
+                }
+                RemoteAgentLiveEvent::PermissionResolved(permission_id) => {
+                    view.pending_permissions
+                        .0
+                        .retain(|request| request.id != permission_id);
+                    prune_permissions = true;
+                }
+                RemoteAgentLiveEvent::Status { status, turn_open } => {
+                    view.session.status = status;
+                    if let Some(turn_open) = turn_open {
+                        view.session.turn_open = turn_open;
+                    }
+                    timeline::finalize_active_thought(&mut view.session.timeline);
+                }
+                RemoteAgentLiveEvent::Attention {
+                    requires_attention,
+                    attention_reason,
+                } => {
+                    view.session.requires_attention = requires_attention;
+                    view.session.attention_reason = attention_reason;
+                }
+            }
+        }
+        if prune_permissions {
+            self.prune_remote_permission_state(server_id, agent_id);
+        }
+    }
+
+    /// The live subscription ended; periodic page reads take over until it reconnects.
+    pub(crate) fn apply_remote_agent_live_ended(
+        &mut self,
+        server_id: &str,
+        agent_id: &str,
+        _error: String,
+    ) {
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if view.server_id != server_id || view.agent_id != agent_id {
+            return;
+        }
+        view.live = false;
     }
 
     pub(crate) fn request_archived_timeline(
@@ -4388,9 +4940,12 @@ impl State {
         })
     }
 
-    /// The composer the main pane shows: a draft tab's, the selected agent's, or a workspace
-    /// without agents' draft.
+    /// The composer the main pane shows: the remote agent's, a draft tab's, the selected
+    /// agent's, or a workspace without agents' draft.
     pub(crate) fn selected_composer_key(&self) -> Option<ComposerDraftKey> {
+        if let Some(view) = &self.remote_agent {
+            return Some(ComposerDraftKey::remote(&view.server_id, &view.agent_id));
+        }
         let workspace = self.selected_workspace()?;
         if self.compose.pending_selection.is_some() {
             return None;
@@ -4410,6 +4965,23 @@ impl State {
                 Some(ComposerDraftKey::empty_workspace(&workspace.id))
             }
             None => None,
+        }
+    }
+
+    /// The focused composer's text input key. A remote composer includes its host so it never
+    /// shares focus with a local composer.
+    pub(crate) fn composer_input_key(&self) -> String {
+        match &self.remote_agent {
+            Some(view) => format!("remote-composer-{}", view.server_id),
+            None => "composer".to_owned(),
+        }
+    }
+
+    /// A composer element key, prefixed with the remote host while one is shown.
+    pub(crate) fn composer_key(&self, key: &str) -> String {
+        match &self.remote_agent {
+            Some(view) => format!("remote-composer-{}-{}", view.server_id, key),
+            None => key.to_owned(),
         }
     }
 
@@ -4439,7 +5011,7 @@ impl State {
     }
 
     fn storage_key(&self, key: &ComposerDraftKey) -> Option<String> {
-        if key.is_draft() {
+        if key.is_draft() || key.is_remote() {
             return None;
         }
         Some(format!(
@@ -4500,6 +5072,15 @@ impl State {
 
     /// Clears a sent composer's text and attachments.
     pub(crate) fn clear_composer_draft(&mut self, key: &ComposerDraftKey) {
+        if let Some(server_id) = &key.server_id {
+            let remote_key = (server_id.clone(), key.agent_id.clone());
+            if self.composer_owner.as_ref() == Some(key) {
+                self.composer.clear();
+            }
+            self.remote_drafts.remove(&remote_key);
+            self.compose.drop_attachments(key);
+            return;
+        }
         self.persist_composer_replacement(key, "");
         self.composer_drafts.remove(key);
         if self.composer_owner.as_ref() == Some(key) {
@@ -4511,10 +5092,15 @@ impl State {
     /// `key`'s composer text, shown or stored.
     pub(crate) fn composer_text(&self, key: &ComposerDraftKey) -> &str {
         if self.composer_owner.as_ref() == Some(key) {
-            self.composer.text.as_str()
-        } else {
-            self.composer_drafts.get(key).map_or("", String::as_str)
+            return self.composer.text.as_str();
         }
+        if let Some(server_id) = &key.server_id {
+            return self
+                .remote_drafts
+                .get(&(server_id.clone(), key.agent_id.clone()))
+                .map_or("", String::as_str);
+        }
+        self.composer_drafts.get(key).map_or("", String::as_str)
     }
 
     /// Whether `key`'s composer has neither text nor attachments.
@@ -4529,6 +5115,18 @@ impl State {
 
     /// Replaces `key`'s composer text, shown or stored.
     pub(crate) fn set_composer_text(&mut self, key: &ComposerDraftKey, text: String) {
+        if let Some(server_id) = &key.server_id {
+            let remote_key = (server_id.clone(), key.agent_id.clone());
+            if self.composer_owner.as_ref() == Some(key) {
+                self.composer.replace_text(text.clone());
+            }
+            if text.is_empty() {
+                self.remote_drafts.remove(&remote_key);
+            } else {
+                self.remote_drafts.insert(remote_key, text);
+            }
+            return;
+        }
         self.persist_composer_replacement(key, &text);
         if self.composer_owner.as_ref() == Some(key) {
             self.composer.replace_text(text);
@@ -4551,6 +5149,16 @@ impl State {
         let Some(owner) = self.composer_owner.clone() else {
             return;
         };
+        if let Some(server_id) = &owner.server_id {
+            let remote_key = (server_id.clone(), owner.agent_id.clone());
+            if self.composer.text.is_empty() {
+                self.remote_drafts.remove(&remote_key);
+            } else {
+                self.remote_drafts
+                    .insert(remote_key, self.composer.text.clone());
+            }
+            return;
+        }
         if self.composer.text.is_empty() {
             self.composer_drafts.remove(&owner);
         } else {
@@ -4580,6 +5188,11 @@ impl State {
         let restored = selected
             .as_ref()
             .and_then(|key| {
+                if let Some(server_id) = &key.server_id {
+                    return self
+                        .remote_drafts
+                        .remove(&(server_id.clone(), key.agent_id.clone()));
+                }
                 self.composer_drafts
                     .remove(key)
                     .or_else(|| self.prefs.agent_draft(&self.storage_key(key)?))
@@ -5195,8 +5808,13 @@ pub(crate) fn toggle_standalone_tool_row(state: &mut State, key: &str, group: &s
     }
 }
 
-/// Sends a user interrupt through the live bridge, or records one for an active mock session.
+/// Sends a user interrupt to the displayed agent: the remote view's agent on its host while one
+/// is shown, otherwise the selected local agent through the live bridge or as a mock action.
 pub(crate) fn interrupt_selected_agent(state: &mut State) {
+    if state.remote_agent.is_some() {
+        interrupt_remote_agent(state);
+        return;
+    }
     let selected = state.selected_agent().map(|agent| {
         (
             state.selected_workspace.clone(),
@@ -5266,6 +5884,49 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     }
 }
 
+/// Sends an interrupt for the remote agent shown in the remote view to its host, never to a
+/// local agent that happens to be selected behind the view.
+fn interrupt_remote_agent(state: &mut State) {
+    let Some(view) = state.remote_agent.as_ref() else {
+        return;
+    };
+    let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
+    let key = (server_id.clone(), agent_id.clone());
+    if state.compose.cancelling_remote.contains(&key) || !view.session.status.can_interrupt() {
+        return;
+    }
+    if !state.live_mode {
+        return;
+    }
+    if !state.is_connected() {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+            message: tr(
+                state.settings.lang(),
+                "デスクトップアプリがデーモンに接続されていません",
+            )
+            .to_owned(),
+        });
+        return;
+    }
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::InterruptRemoteAgent {
+                server_id: server_id.clone(),
+                agent_id: agent_id.clone(),
+            })
+            .is_ok()
+    });
+    if sent {
+        state.compose.cancelling_remote.insert(key);
+    } else {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+            message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
+        });
+    }
+}
+
 fn pending_permission_for(state: &State, key: &PermissionKey) -> Option<PendingPermission> {
     if state.live_mode {
         state
@@ -5302,6 +5963,201 @@ pub(crate) fn respond_to_permission(
         return;
     }
     respond_to_permission_for(state, key, button, response);
+}
+
+impl State {
+    pub(crate) fn permission_draft(&self, target: &PermissionTarget) -> Option<&PermissionDraft> {
+        match target {
+            PermissionTarget::Local(key) => self.permission_drafts.get(key),
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self.remote_permission_drafts.get(&(
+                server_id.clone(),
+                agent_id.clone(),
+                permission_id.clone(),
+            )),
+        }
+    }
+
+    pub(crate) fn permission_draft_mut(
+        &mut self,
+        target: &PermissionTarget,
+    ) -> &mut PermissionDraft {
+        match target {
+            PermissionTarget::Local(key) => self.permission_drafts.entry(key.clone()).or_default(),
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self
+                .remote_permission_drafts
+                .entry((server_id.clone(), agent_id.clone(), permission_id.clone()))
+                .or_default(),
+        }
+    }
+
+    pub(crate) fn permission_busy(&self, target: &PermissionTarget) -> bool {
+        match target {
+            PermissionTarget::Local(key) => self.permission_responses.contains(key),
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self.remote_permission_responses.contains(&(
+                server_id.clone(),
+                agent_id.clone(),
+                permission_id.clone(),
+            )),
+        }
+    }
+
+    pub(crate) fn respond_to_permission_target(
+        &mut self,
+        target: &PermissionTarget,
+        button: &str,
+        response: AgentPermissionResponse,
+    ) {
+        match target {
+            PermissionTarget::Local(key) => {
+                respond_to_permission_for(self, key, button, response);
+            }
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self.respond_to_remote_permission(
+                server_id,
+                agent_id,
+                permission_id,
+                button,
+                response,
+            ),
+        }
+    }
+
+    fn respond_to_remote_permission(
+        &mut self,
+        server_id: &str,
+        agent_id: &str,
+        permission_id: &str,
+        button: &str,
+        response: AgentPermissionResponse,
+    ) {
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        if view.server_id != server_id || view.agent_id != agent_id {
+            return;
+        }
+        if !view
+            .pending_permissions
+            .iter()
+            .any(|request| request.agent_id == agent_id && request.id == permission_id)
+        {
+            return;
+        }
+        let key = (
+            server_id.to_owned(),
+            agent_id.to_owned(),
+            permission_id.to_owned(),
+        );
+        if !self.live_mode {
+            self.remote_permission_drafts.remove(&key);
+            return;
+        }
+        if self.remote_permission_responses.contains(&key) {
+            return;
+        }
+        let connected = self.is_connected();
+        let lang = self.settings.lang();
+        let sent = connected
+            && self.bridge_commands.as_ref().is_some_and(|commands| {
+                commands
+                    .send(BridgeCommand::RespondRemotePermission {
+                        server_id: server_id.to_owned(),
+                        agent_id: agent_id.to_owned(),
+                        permission_id: permission_id.to_owned(),
+                        response,
+                    })
+                    .is_ok()
+            });
+        if sent {
+            self.remote_permission_responses.insert(key.clone());
+            let draft = self.remote_permission_drafts.entry(key).or_default();
+            draft.submitted = Some(button.to_owned());
+            draft.error = None;
+        } else {
+            let message = if connected {
+                tr(lang, "デーモンブリッジを利用できません")
+            } else {
+                tr(lang, "デスクトップアプリがデーモンに接続されていません")
+            };
+            let draft = self.remote_permission_drafts.entry(key).or_default();
+            draft.error = Some(message.to_owned());
+        }
+    }
+
+    /// Applies the host's answer to a remote permission response. The pending card is settled
+    /// by the live subscription's permission-resolved event, or by a page read on a host
+    /// without a live stream.
+    pub(crate) fn apply_remote_permission_responded(
+        &mut self,
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+        result: Result<(), String>,
+    ) {
+        let key = (server_id.clone(), agent_id.clone(), permission_id.clone());
+        match result {
+            Ok(()) => {
+                let live = self.remote_agent.as_ref().is_some_and(|view| {
+                    view.live && view.server_id == server_id && view.agent_id == agent_id
+                });
+                if live {
+                    return;
+                }
+                self.remote_permission_responses.remove(&key);
+                self.remote_permission_drafts.remove(&key);
+                if let Some(view) = self.remote_agent.as_mut()
+                    && view.server_id == server_id
+                    && view.agent_id == agent_id
+                {
+                    view.pending_permissions
+                        .0
+                        .retain(|request| request.id != permission_id);
+                }
+                self.refresh_remote_agent();
+            }
+            Err(message) => {
+                self.remote_permission_responses.remove(&key);
+                let draft = self.remote_permission_drafts.entry(key).or_default();
+                draft.error = Some(message);
+            }
+        }
+    }
+
+    fn prune_remote_permission_state(&mut self, server_id: &str, agent_id: &str) {
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        if view.server_id != server_id || view.agent_id != agent_id {
+            return;
+        }
+        let pending: BTreeSet<String> = view
+            .pending_permissions
+            .iter()
+            .map(|request| request.id.clone())
+            .collect();
+        let stale = |(server, agent, permission): &RemotePermissionKey| {
+            server.as_str() == server_id
+                && agent.as_str() == agent_id
+                && !pending.contains(permission)
+        };
+        self.remote_permission_responses.retain(|key| !stale(key));
+        self.remote_permission_drafts.retain(|key, _| !stale(key));
+    }
 }
 
 /// Answers `key` for the pane agent `key.0` even when another agent is selected.

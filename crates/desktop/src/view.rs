@@ -8,7 +8,7 @@
 
 pub(crate) mod add_project;
 mod command_center;
-mod composer;
+pub(crate) mod composer;
 mod diagnostics;
 mod diff;
 mod explorer;
@@ -86,24 +86,23 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let kit = theme::kit(t.dark);
     let insets = cx.chrome_insets();
     let line = theme::type_scale::content().line_height;
+    let input_key = state.composer_input_key();
+    let text_key = state.composer_key("composer-text");
+    let toolbar_key = state.composer_key("composer-toolbar");
     let chrome = Chrome {
         window_width: cx.window_size().0,
         // Rune's plain TextArea has zero padding and auto-grows with wrapped lines.
         composer_lines: cx
-            .layout_with(COMPOSER_INPUT_KEY, move |rect| {
-                (rect[3] / line).round() as usize
-            })
+            .layout_with(&input_key, move |rect| (rect[3] / line).round() as usize)
             .unwrap_or(1),
         editor_rows: state.compose.fullscreen.then(|| {
-            cx.layout_with("composer-text", move |rect| {
-                (rect[3] / line).floor() as usize
-            })
-            .unwrap_or(1)
-            .max(1)
+            cx.layout_with(&text_key, move |rect| (rect[3] / line).floor() as usize)
+                .unwrap_or(1)
+                .max(1)
         }),
         leading: insets.leading,
         // Rounded, so the view re-runs only when the width changes by a point.
-        composer_toolbar: cx.layout_with("composer-toolbar", |rect| rect[2].round()),
+        composer_toolbar: cx.layout_with(&toolbar_key, |rect| rect[2].round()),
     };
     let mut layer = Vec::new();
     let body = match state.page {
@@ -146,19 +145,26 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     if state.page == Page::Workspace
         && state.open_menu.is_none()
-        && state.remote_agent.is_none()
         && let Some(popup) = crate::completion::popup(state)
-        && let Some(width) = cx.layout_with("composer-box", |rect| rect[2].round())
+        && let Some(width) =
+            cx.layout_with(&state.composer_key("composer-box"), |rect| rect[2].round())
     {
         let compact = cx
             .layout_with("paseo-root", |rect| is_compact(rect[2]))
             .unwrap_or(false);
+        let box_key = state.composer_key("composer-box");
+        let prefix = match &state.remote_agent {
+            Some(view) => format!("remote-composer-{}-", view.server_id),
+            None => String::new(),
+        };
         layer.push(composer::autocomplete(
             state.settings.lang(),
             popup,
             width,
             compact,
             t,
+            &box_key,
+            &prefix,
         ));
     }
     command_center::command_center(state, t, &kit, &mut layer);

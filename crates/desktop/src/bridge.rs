@@ -29,8 +29,8 @@ use paseo_plugin_ui::{
 };
 use paseo_protocol::workspace::{WorkspaceDescriptor, WorkspaceProjectDescriptor};
 use paseo_protocol::{
-    AgentMetric, AgentPermissionResponse, AgentRewindMode, AgentSnapshot, AgentStreamEvent,
-    AgentTimelineCursor, AgentTimelineDirection, AgentTimelineItem,
+    AgentAttachment, AgentMetric, AgentPermissionResponse, AgentRewindMode, AgentSnapshot,
+    AgentStreamEvent, AgentTimelineCursor, AgentTimelineDirection, AgentTimelineItem,
     AgentTimelineListPromptsResponsePayload, AgentTimelineRetirement, AgentTimelineRewindPayload,
     AgentTimelineSearchResponsePayload, AgentUpdatePayload, FetchAgentTimelineResponsePayload,
     FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, PluginCatalogCachedClientBundle,
@@ -54,8 +54,8 @@ use tokio::time;
 use crate::bridge_composer;
 use crate::bridge_sidebar::{CheckoutFacts, SidebarRequests, descriptor_facts, project_infos};
 use crate::composer::{
-    ConfigChange, DraftControlsQuery, ForkSetup, NewAgentRequest, OutgoingMessage, ProviderCatalog,
-    ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
+    ComposerImage, ConfigChange, DraftControlsQuery, ForkSetup, NewAgentRequest, OutgoingMessage,
+    ProviderCatalog, ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
@@ -86,6 +86,7 @@ pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
 mod host_settings;
+mod remote_agent_live;
 mod remote_heartbeat;
 mod schedule_host;
 #[cfg(test)]
@@ -861,6 +862,13 @@ pub enum BridgeCommand {
         request_id: u64,
         before: Option<AgentTimelineCursor>,
     },
+    /// Keep a live timeline and session-event subscription open for the displayed remote agent.
+    WatchRemoteAgent {
+        server_id: String,
+        agent_id: String,
+    },
+    /// Stop the live subscription for the displayed remote agent.
+    UnwatchRemoteAgent,
     /// Send a message to the displayed agent on another host.
     SendRemoteMessage {
         server_id: String,
@@ -868,6 +876,66 @@ pub enum BridgeCommand {
         text: String,
         request_id: u64,
         message_id: String,
+        images: Vec<ComposerImage>,
+        attachments: Vec<AgentAttachment>,
+    },
+    /// Cancel the displayed remote agent's active turn on its host.
+    InterruptRemoteAgent {
+        server_id: String,
+        agent_id: String,
+    },
+    /// Read the provider catalogue from the displayed remote agent's host.
+    FetchRemoteProviders {
+        server_id: String,
+        generation: u64,
+        if_none_match: Option<String>,
+        cwd: Option<String>,
+    },
+    /// List the remote agent's toggle controls for its current model.
+    FetchRemoteAgentControls {
+        server_id: String,
+        agent_id: String,
+        query: DraftControlsQuery,
+    },
+    /// Upload a composer attachment to the remote agent's host.
+    UploadRemoteFile {
+        server_id: String,
+        attachment_id: u64,
+        path: PathBuf,
+        file_name: String,
+        mime_type: String,
+    },
+    /// List slash commands for the remote agent's host.
+    ListRemoteCommands {
+        server_id: String,
+        request: ListCommandsRequest,
+    },
+    /// Ask the remote agent's host for @file completions.
+    RemoteDirectorySuggestions {
+        server_id: String,
+        request: DirectorySuggestionsRequest,
+    },
+    /// Change a control of the remote agent through its host.
+    SetRemoteAgentConfig {
+        server_id: String,
+        agent_id: String,
+        provider: String,
+        seq: u64,
+        change: ConfigChange,
+    },
+    /// Answer one pending permission request on another host.
+    RespondRemotePermission {
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+        response: AgentPermissionResponse,
+    },
+    /// Rewind the displayed agent on another host to a user prompt.
+    RewindRemoteAgent {
+        server_id: String,
+        agent_id: String,
+        message_id: String,
+        mode: AgentRewindMode,
     },
     /// Read the agent history, archived agents included.
     FetchHistory,
@@ -1138,11 +1206,22 @@ impl std::fmt::Debug for BridgeCommand {
             Self::PatchHostProviders { .. } => formatter.write_str("PatchHostProviders"),
             Self::FetchPeer { .. } => formatter.write_str("FetchPeer"),
             Self::FetchRemoteAgent { .. } => formatter.write_str("FetchRemoteAgent"),
+            Self::WatchRemoteAgent {
+                server_id,
+                agent_id,
+            } => formatter
+                .debug_struct("WatchRemoteAgent")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .finish(),
+            Self::UnwatchRemoteAgent => formatter.write_str("UnwatchRemoteAgent"),
             Self::SendRemoteMessage {
                 server_id,
                 agent_id,
                 request_id,
                 message_id,
+                images,
+                attachments,
                 ..
             } => formatter
                 .debug_struct("SendRemoteMessage")
@@ -1150,7 +1229,88 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("agent_id", agent_id)
                 .field("request_id", request_id)
                 .field("message_id", message_id)
+                .field("images", &images.len())
+                .field("attachments", &attachments.len())
                 .finish_non_exhaustive(),
+            Self::InterruptRemoteAgent {
+                server_id,
+                agent_id,
+            } => formatter
+                .debug_struct("InterruptRemoteAgent")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .finish(),
+            Self::FetchRemoteProviders {
+                server_id,
+                generation,
+                ..
+            } => formatter
+                .debug_struct("FetchRemoteProviders")
+                .field("server_id", server_id)
+                .field("generation", generation)
+                .finish_non_exhaustive(),
+            Self::FetchRemoteAgentControls {
+                server_id,
+                agent_id,
+                ..
+            } => formatter
+                .debug_struct("FetchRemoteAgentControls")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .finish_non_exhaustive(),
+            Self::UploadRemoteFile {
+                server_id,
+                attachment_id,
+                ..
+            } => formatter
+                .debug_struct("UploadRemoteFile")
+                .field("server_id", server_id)
+                .field("attachment_id", attachment_id)
+                .finish_non_exhaustive(),
+            Self::ListRemoteCommands { server_id, .. } => formatter
+                .debug_struct("ListRemoteCommands")
+                .field("server_id", server_id)
+                .finish_non_exhaustive(),
+            Self::RemoteDirectorySuggestions { server_id, .. } => formatter
+                .debug_struct("RemoteDirectorySuggestions")
+                .field("server_id", server_id)
+                .finish_non_exhaustive(),
+            Self::SetRemoteAgentConfig {
+                server_id,
+                agent_id,
+                seq,
+                change,
+                ..
+            } => formatter
+                .debug_struct("SetRemoteAgentConfig")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .field("seq", seq)
+                .field("change", change)
+                .finish_non_exhaustive(),
+            Self::RespondRemotePermission {
+                server_id,
+                agent_id,
+                permission_id,
+                ..
+            } => formatter
+                .debug_struct("RespondRemotePermission")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .field("permission_id", permission_id)
+                .finish_non_exhaustive(),
+            Self::RewindRemoteAgent {
+                server_id,
+                agent_id,
+                message_id,
+                mode,
+            } => formatter
+                .debug_struct("RewindRemoteAgent")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .field("message_id", message_id)
+                .field("mode", mode)
+                .finish(),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
@@ -2622,10 +2782,64 @@ pub enum BridgeEvent {
         request_id: u64,
         result: Result<(), String>,
     },
+    /// The host answered a permission response sent from the remote view.
+    RemotePermissionResponded {
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+        result: Result<(), String>,
+    },
+    /// The host answered a rewind requested from the remote view.
+    RemoteRewindFinished {
+        server_id: String,
+        agent_id: String,
+        result: Result<(), String>,
+    },
+    /// The host answered an interrupt requested from the remote view.
+    RemoteInterruptFinished {
+        server_id: String,
+        agent_id: String,
+        result: Result<(), String>,
+    },
+    /// A live timeline, permission or status change from the watched remote agent.
+    RemoteAgentLive {
+        server_id: String,
+        agent_id: String,
+        event: RemoteAgentLiveEvent,
+    },
+    /// The live subscription to the watched remote agent ended; the view falls back to polling.
+    RemoteAgentLiveEnded {
+        server_id: String,
+        agent_id: String,
+        error: String,
+    },
     RemoteAttentionCleared {
         server_id: String,
         agent_id: String,
         result: Result<AttentionClear, String>,
+    },
+    /// The remote host listed the displayed agent's toggle controls for `model`.
+    RemoteAgentControlsLoaded {
+        server_id: String,
+        agent_id: String,
+        provider: String,
+        model: Option<String>,
+        toggles: Vec<ToggleControl>,
+    },
+    /// The remote host could not list the displayed agent's toggle controls.
+    RemoteAgentControlsFailed {
+        server_id: String,
+        agent_id: String,
+        provider: String,
+        model: Option<String>,
+    },
+    /// The remote host answered a control change on the displayed agent.
+    RemoteAgentConfigFinished {
+        server_id: String,
+        agent_id: String,
+        seq: u64,
+        error: Option<String>,
+        notice: Option<ProviderNotice>,
     },
     /// The agent history, newest first.
     History {
@@ -3765,13 +3979,61 @@ pub struct RemoteAgentPage {
     pub provider: Option<String>,
     pub status: Option<crate::state::AgentStatus>,
     pub cwd: Option<String>,
+    /// The composer controls from the agent snapshot, when the read included it.
+    pub config: Option<crate::composer::AgentConfig>,
     /// Set on the read that included the agent snapshot.
     pub requires_attention: Option<bool>,
     pub attention_reason: Option<String>,
+    /// Pending permissions on the snapshot, when the read included it.
+    pub pending_permissions: Option<Vec<PendingPermission>>,
     pub reset: bool,
+    /// The wire epoch of the page; a page read in another epoch replaces the shown rows.
+    pub epoch: Option<String>,
+    /// Rewinds in `epoch`: rows anchored in `retire_from_seq..seq` are gone.
+    pub retirements: Vec<AgentTimelineRetirement>,
+    /// The oldest prompt of the active rewind segment, when the host reports it.
+    pub active_segment_start_seq: Option<u64>,
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
+    /// The host advertises the `rewind` feature (upstream `hostSupportsFeature`).
+    pub supports_rewind: Option<bool>,
+    /// The host delivers rewinds on the live timeline (`timelineRewindOperations`).
+    pub rewind_applies_live: Option<bool>,
+    /// The agent snapshot's rewind capabilities, when the read included it.
+    pub supports_rewind_conversation: Option<bool>,
+    pub supports_rewind_files: Option<bool>,
+    pub supports_rewind_both: Option<bool>,
+}
+
+/// A live update for the displayed remote agent, using the same UI-ready types as the local
+/// timeline, permission and status events.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteAgentLiveEvent {
+    /// A tail or replacement page read on (re)subscribe.
+    Page(RemoteAgentPage),
+    /// One live timeline row.
+    Entry(TimelineEntry),
+    /// Rows in `retire_from_seq..seq` of `epoch` were rewound away.
+    Rewind {
+        epoch: String,
+        seq: u64,
+        retire_from_seq: u64,
+    },
+    /// A pending permission request from the host.
+    PermissionRequested(PendingPermission),
+    /// A permission was resolved on the host.
+    PermissionResolved(String),
+    /// The agent's lifecycle status changed.
+    Status {
+        status: crate::state::AgentStatus,
+        turn_open: Option<bool>,
+    },
+    /// An attention notification for the watched agent.
+    Attention {
+        requires_attention: bool,
+        attention_reason: Option<String>,
+    },
 }
 
 /// The tail of an agent's timeline and the wire epoch it was read in. An empty page still
@@ -4261,6 +4523,26 @@ enum ComposerCommand {
         seq: u64,
         change: ConfigChange,
     },
+    RemoteSendMessage {
+        server_id: String,
+        agent_id: String,
+        text: String,
+        request_id: u64,
+        message_id: String,
+        images: Vec<ComposerImage>,
+        attachments: Vec<AgentAttachment>,
+    },
+    RemoteSetAgentConfig {
+        server_id: String,
+        agent_id: String,
+        provider: String,
+        seq: u64,
+        change: ConfigChange,
+    },
+    RemoteInterrupt {
+        server_id: String,
+        agent_id: String,
+    },
     UploadFile {
         attachment_id: u64,
         path: PathBuf,
@@ -4278,6 +4560,10 @@ enum ComposerCommand {
 enum ComposerLane {
     Fork,
     Agent(String),
+    RemoteAgent {
+        server_id: String,
+        agent_id: String,
+    },
     Draft {
         workspace_id: String,
         draft_id: String,
@@ -4306,6 +4592,23 @@ impl ComposerCommand {
             Self::SearchAttachments(_) => ComposerLane::AttachmentSearch,
             Self::ListCommands(_) => ComposerLane::ListCommands,
             Self::FetchMessageImage { .. } | Self::FetchMarkdownImage(..) => ComposerLane::Images,
+            Self::RemoteSendMessage {
+                server_id,
+                agent_id,
+                ..
+            }
+            | Self::RemoteSetAgentConfig {
+                server_id,
+                agent_id,
+                ..
+            }
+            | Self::RemoteInterrupt {
+                server_id,
+                agent_id,
+            } => ComposerLane::RemoteAgent {
+                server_id: server_id.clone(),
+                agent_id: agent_id.clone(),
+            },
             Self::UploadFile { .. } => ComposerLane::Uploads,
         }
     }
@@ -4867,6 +5170,50 @@ fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<Br
             draft_id: query.draft_id,
             model: query.model,
         }],
+        BridgeCommand::FetchRemoteProviders { generation, .. } => {
+            vec![BridgeEvent::ProvidersFailed {
+                generation,
+                message: disconnected.to_owned(),
+            }]
+        }
+        BridgeCommand::FetchRemoteAgentControls {
+            server_id,
+            agent_id,
+            query,
+        } => vec![BridgeEvent::RemoteAgentControlsFailed {
+            server_id,
+            agent_id,
+            provider: query.provider,
+            model: query.model,
+        }],
+        BridgeCommand::UploadRemoteFile { attachment_id, .. } => {
+            vec![BridgeEvent::FileUploadFinished {
+                attachment_id,
+                result: Err(disconnected.to_owned()),
+            }]
+        }
+        BridgeCommand::ListRemoteCommands { request, .. } => vec![BridgeEvent::ListCommands {
+            request_id: request.request_id,
+            commands: None,
+        }],
+        BridgeCommand::RemoteDirectorySuggestions { request, .. } => {
+            vec![BridgeEvent::DirectorySuggestions {
+                request_id: request.request_id,
+                entries: Vec::new(),
+            }]
+        }
+        BridgeCommand::SetRemoteAgentConfig {
+            server_id,
+            agent_id,
+            seq,
+            ..
+        } => vec![BridgeEvent::RemoteAgentConfigFinished {
+            server_id,
+            agent_id,
+            seq,
+            error: Some(disconnected.to_owned()),
+            notice: None,
+        }],
         _ => Vec::new(),
     }
 }
@@ -5007,7 +5354,13 @@ fn drain_disconnected_commands(
                 | BridgeCommand::FetchMessageImage { .. }
                 | BridgeCommand::UploadFile { .. }
                 | BridgeCommand::FetchProviders { .. }
-                | BridgeCommand::FetchDraftControls(_)),
+                | BridgeCommand::FetchDraftControls(_)
+                | BridgeCommand::FetchRemoteProviders { .. }
+                | BridgeCommand::FetchRemoteAgentControls { .. }
+                | BridgeCommand::UploadRemoteFile { .. }
+                | BridgeCommand::ListRemoteCommands { .. }
+                | BridgeCommand::RemoteDirectorySuggestions { .. }
+                | BridgeCommand::SetRemoteAgentConfig { .. }),
             ) => {
                 for event in dropped_composer_command_events(lang, command) {
                     let _ = emit(events, waker, event);
@@ -5076,6 +5429,20 @@ fn drain_disconnected_commands(
                     },
                 );
             }
+            Ok(BridgeCommand::InterruptRemoteAgent {
+                server_id,
+                agent_id,
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemoteInterruptFinished {
+                        server_id,
+                        agent_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
+                );
+            }
             Ok(BridgeCommand::ClearRemoteAgentAttention {
                 server_id,
                 agent_id,
@@ -5084,6 +5451,38 @@ fn drain_disconnected_commands(
                     events,
                     waker,
                     BridgeEvent::RemoteAttentionCleared {
+                        server_id,
+                        agent_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::RespondRemotePermission {
+                server_id,
+                agent_id,
+                permission_id,
+                ..
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemotePermissionResponded {
+                        server_id,
+                        agent_id,
+                        permission_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::RewindRemoteAgent {
+                server_id,
+                agent_id,
+                ..
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemoteRewindFinished {
                         server_id,
                         agent_id,
                         result: Err(tr(lang, "デーモンに接続されていません").into()),
@@ -5327,6 +5726,8 @@ fn drain_disconnected_commands(
             }
             Ok(BridgeCommand::Heartbeat(_))
             | Ok(BridgeCommand::RemoteHeartbeat { .. })
+            | Ok(BridgeCommand::WatchRemoteAgent { .. })
+            | Ok(BridgeCommand::UnwatchRemoteAgent)
             | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
             | Ok(BridgeCommand::SyncQueue { .. })
             | Ok(BridgeCommand::WithdrawQueued { .. })
@@ -6105,6 +6506,11 @@ async fn run_connected(
 
     directory.provider_icon_hash = cache.provider_icon_hashes.remove(&directory.server_id);
     let mut remote_heartbeats = remote_heartbeat::RemoteHeartbeats::new(
+        checkout_connector.clone(),
+        events.clone(),
+        waker.clone(),
+    );
+    let mut remote_agent_live = remote_agent_live::RemoteAgentLive::new(
         checkout_connector.clone(),
         events.clone(),
         waker.clone(),
@@ -7672,26 +8078,208 @@ async fn run_connected(
                             text,
                             request_id,
                             message_id,
+                            images,
+                            attachments,
+                        }) => {
+                            queue_composer_command(
+                                lang.get(),
+                                &composer_commands,
+                                ComposerCommand::RemoteSendMessage {
+                                    server_id,
+                                    agent_id,
+                                    text,
+                                    request_id,
+                                    message_id,
+                                    images,
+                                    attachments,
+                                },
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::InterruptRemoteAgent {
+                            server_id,
+                            agent_id,
+                        }) => {
+                            queue_composer_command(
+                                lang.get(),
+                                &composer_commands,
+                                ComposerCommand::RemoteInterrupt {
+                                    server_id,
+                                    agent_id,
+                                },
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::FetchRemoteProviders {
+                            server_id,
+                            generation,
+                            if_none_match,
+                            cwd,
                         }) => {
                             let connector = checkout_connector.clone();
                             let events = events.clone();
                             let waker = waker.clone();
                             cache.host_tasks.spawn(async move {
-                                let result = remote_send_message(
-                                    &connector, &server_id, &agent_id, &text, &message_id,
-                                )
-                                .await;
-                                emit(
-                                    &events,
-                                    &waker,
-                                    BridgeEvent::RemoteMessageSent {
+                                let event = match host_client(&connector, &server_id).await {
+                                    Ok(mut client) => {
+                                        bridge_composer::fetch_providers(
+                                            &mut client,
+                                            cwd,
+                                            generation,
+                                            if_none_match,
+                                            None,
+                                        )
+                                        .await
+                                    }
+                                    Err(message) => BridgeEvent::ProvidersFailed {
+                                        generation,
+                                        message,
+                                    },
+                                };
+                                emit(&events, &waker, event);
+                            });
+                        }
+                        Ok(BridgeCommand::FetchRemoteAgentControls {
+                            server_id,
+                            agent_id,
+                            query,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let provider = query.provider.clone();
+                                let model = query.model.clone();
+                                let event = match host_client(&connector, &server_id).await {
+                                    Ok(mut client) => {
+                                        match bridge_composer::remote_agent_controls(
+                                            &connector.lang,
+                                            &mut client,
+                                            query,
+                                        )
+                                        .await
+                                        {
+                                            Ok(toggles) => {
+                                                BridgeEvent::RemoteAgentControlsLoaded {
+                                                    server_id,
+                                                    agent_id,
+                                                    provider,
+                                                    model,
+                                                    toggles,
+                                                }
+                                            }
+                                            Err(_) => BridgeEvent::RemoteAgentControlsFailed {
+                                                server_id,
+                                                agent_id,
+                                                provider,
+                                                model,
+                                            },
+                                        }
+                                    }
+                                    Err(_) => BridgeEvent::RemoteAgentControlsFailed {
                                         server_id,
                                         agent_id,
-                                        request_id,
-                                        result,
+                                        provider,
+                                        model,
                                     },
-                                );
+                                };
+                                emit(&events, &waker, event);
                             });
+                        }
+                        Ok(BridgeCommand::UploadRemoteFile {
+                            server_id,
+                            attachment_id,
+                            path,
+                            file_name,
+                            mime_type,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let event = match host_client(&connector, &server_id).await {
+                                    Ok(mut client) => {
+                                        bridge_composer::upload_file(
+                                            &mut client,
+                                            attachment_id,
+                                            path,
+                                            file_name,
+                                            mime_type,
+                                            &connector.lang,
+                                        )
+                                        .await
+                                    }
+                                    Err(message) => BridgeEvent::FileUploadFinished {
+                                        attachment_id,
+                                        result: Err(message),
+                                    },
+                                };
+                                emit(&events, &waker, event);
+                            });
+                        }
+                        Ok(BridgeCommand::ListRemoteCommands { server_id, request }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let event = match host_client(&connector, &server_id).await {
+                                    Ok(mut client) => {
+                                        bridge_composer::list_commands(&mut client, request).await
+                                    }
+                                    Err(_) => BridgeEvent::ListCommands {
+                                        request_id: request.request_id,
+                                        commands: None,
+                                    },
+                                };
+                                emit(&events, &waker, event);
+                            });
+                        }
+                        Ok(BridgeCommand::RemoteDirectorySuggestions { server_id, request }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let event = match host_client(&connector, &server_id).await {
+                                    Ok(mut client) => {
+                                        bridge_composer::directory_suggestions(&mut client, request)
+                                            .await
+                                    }
+                                    Err(_) => BridgeEvent::DirectorySuggestions {
+                                        request_id: request.request_id,
+                                        entries: Vec::new(),
+                                    },
+                                };
+                                emit(&events, &waker, event);
+                            });
+                        }
+                        Ok(BridgeCommand::SetRemoteAgentConfig {
+                            server_id,
+                            agent_id,
+                            provider,
+                            seq,
+                            change,
+                        }) => {
+                            queue_composer_command(
+                                lang.get(),
+                                &composer_commands,
+                                ComposerCommand::RemoteSetAgentConfig {
+                                    server_id,
+                                    agent_id,
+                                    provider,
+                                    seq,
+                                    change,
+                                },
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::WatchRemoteAgent { server_id, agent_id }) => {
+                            remote_agent_live.watch(server_id, agent_id);
+                        }
+                        Ok(BridgeCommand::UnwatchRemoteAgent) => {
+                            remote_agent_live.unwatch();
                         }
                         Ok(BridgeCommand::ClearRemoteAgentAttention { server_id, agent_id }) => {
                             let connector = checkout_connector.clone();
@@ -7705,6 +8293,65 @@ async fn run_connected(
                                     &events,
                                     &waker,
                                     BridgeEvent::RemoteAttentionCleared {
+                                        server_id,
+                                        agent_id,
+                                        result,
+                                    },
+                                );
+                            });
+                        }
+                        Ok(BridgeCommand::RespondRemotePermission {
+                            server_id,
+                            agent_id,
+                            permission_id,
+                            response,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result = remote_respond_permission(
+                                    &connector,
+                                    &server_id,
+                                    &agent_id,
+                                    &permission_id,
+                                    response,
+                                )
+                                .await;
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::RemotePermissionResponded {
+                                        server_id,
+                                        agent_id,
+                                        permission_id,
+                                        result,
+                                    },
+                                );
+                            });
+                        }
+                        Ok(BridgeCommand::RewindRemoteAgent {
+                            server_id,
+                            agent_id,
+                            message_id,
+                            mode,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result = remote_rewind_agent(
+                                    &connector,
+                                    &server_id,
+                                    &agent_id,
+                                    &message_id,
+                                    mode,
+                                )
+                                .await;
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::RemoteRewindFinished {
                                         server_id,
                                         agent_id,
                                         result,
@@ -7958,6 +8605,37 @@ fn failed_composer_command_events(
                 notice: None,
             }]
         }
+        ComposerCommand::RemoteSendMessage {
+            server_id,
+            agent_id,
+            request_id,
+            ..
+        } => vec![BridgeEvent::RemoteMessageSent {
+            server_id,
+            agent_id,
+            request_id,
+            result: Err(message.to_owned()),
+        }],
+        ComposerCommand::RemoteSetAgentConfig {
+            server_id,
+            agent_id,
+            seq,
+            ..
+        } => vec![BridgeEvent::RemoteAgentConfigFinished {
+            server_id,
+            agent_id,
+            seq,
+            error: Some(message.to_owned()),
+            notice: None,
+        }],
+        ComposerCommand::RemoteInterrupt {
+            server_id,
+            agent_id,
+        } => vec![BridgeEvent::RemoteInterruptFinished {
+            server_id,
+            agent_id,
+            result: Err(message.to_owned()),
+        }],
         ComposerCommand::DirectorySuggestions(request) => vec![BridgeEvent::DirectorySuggestions {
             request_id: request.request_id,
             entries: Vec::new(),
@@ -8577,6 +9255,98 @@ async fn run_composer_command(
         } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::apply_config(&mut client, agent_id, provider, seq, change, lang).await,
         ))],
+        ComposerCommand::RemoteSendMessage {
+            server_id,
+            agent_id,
+            text,
+            request_id,
+            message_id,
+            images,
+            attachments,
+        } => {
+            let result = remote_send_message(
+                &connector,
+                &server_id,
+                &agent_id,
+                &text,
+                &message_id,
+                images,
+                attachments,
+                &prepared_sends,
+            )
+            .await;
+            vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::RemoteMessageSent {
+                    server_id,
+                    agent_id,
+                    request_id,
+                    result,
+                },
+            ))]
+        }
+        ComposerCommand::RemoteSetAgentConfig {
+            server_id,
+            agent_id,
+            provider,
+            seq,
+            change,
+        } => {
+            let event = match host_client(&connector, &server_id).await {
+                Ok(mut peer) => {
+                    let answer = bridge_composer::apply_config(
+                        &mut peer,
+                        agent_id.clone(),
+                        provider,
+                        seq,
+                        change,
+                        lang,
+                    )
+                    .await;
+                    match answer {
+                        BridgeEvent::AgentConfigFinished { error, notice, .. } => {
+                            BridgeEvent::RemoteAgentConfigFinished {
+                                server_id,
+                                agent_id,
+                                seq,
+                                error,
+                                notice,
+                            }
+                        }
+                        _ => BridgeEvent::RemoteAgentConfigFinished {
+                            server_id,
+                            agent_id,
+                            seq,
+                            error: Some(
+                                tr(lang.get(), "設定の変更要求に対するデーモンの応答が不正です")
+                                    .to_owned(),
+                            ),
+                            notice: None,
+                        },
+                    }
+                }
+                Err(message) => BridgeEvent::RemoteAgentConfigFinished {
+                    server_id,
+                    agent_id,
+                    seq,
+                    error: Some(message),
+                    notice: None,
+                },
+            };
+            vec![ControlEvent::Emit(Box::new(event))]
+        }
+        ComposerCommand::RemoteInterrupt {
+            server_id,
+            agent_id,
+        } => {
+            let result = remote_cancel_agent(&connector, &server_id, &agent_id).await;
+            vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::RemoteInterruptFinished {
+                    server_id,
+                    agent_id,
+                    result,
+                },
+            ))]
+        }
         ComposerCommand::DirectorySuggestions(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::directory_suggestions(&mut client, request).await,
         ))],
@@ -10424,12 +11194,9 @@ async fn send_message_control_events(
                 // The daemon answers once the message is dispatched, which can first relaunch
                 // Claude for a config change: the connection's short default would give up on a
                 // send that still goes through.
+                let timeout = bridge_composer::request_timeout(&request);
                 let response = client
-                    .request_with_timeout(
-                        request,
-                        &request_id,
-                        bridge_composer::COMPOSER_REQUEST_TIMEOUT,
-                    )
+                    .request_with_timeout(request, &request_id, timeout)
                     .await;
                 let failure = send_prompt_response_event(lang.get(), agent_id, response);
                 if failure.is_none() {
@@ -12181,6 +12948,19 @@ async fn remote_agent_page(
     if client.server_info().server_id.as_str() != server_id {
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
+    let mut directory = remote_projection_directory(lang);
+    remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory).await
+}
+
+/// Reads one page on an existing client and projects it through `directory`, which keeps the
+/// agent snapshot for path stripping on subsequent live rows.
+async fn remote_agent_page_on(
+    client: &mut DaemonClient,
+    lang: Lang,
+    agent_id: &str,
+    before: Option<AgentTimelineCursor>,
+    directory: &mut DirectoryState,
+) -> Result<RemoteAgentPage, String> {
     let mut snapshot = None;
     if before.is_none() {
         let request_id = new_request_id();
@@ -12215,7 +12995,7 @@ async fn remote_agent_page(
     } else {
         AgentTimelineDirection::Tail
     };
-    let mut page = fetch_timeline_page(&mut client, agent_id, direction, before)
+    let mut page = fetch_timeline_page(client, agent_id, direction, before)
         .await?
         .ok_or_else(|| tr(lang, "このデーモンはタイムライン取得に対応していません").to_owned())?;
     if snapshot.is_none() {
@@ -12223,7 +13003,6 @@ async fn remote_agent_page(
             .into_option();
     }
     let history = timeline_page_history(page, TimelineHistory::default());
-    let mut directory = remote_projection_directory(lang);
     if let Some(agent) = &snapshot {
         directory.agents.insert(
             agent.id.clone(),
@@ -12236,7 +13015,7 @@ async fn remote_agent_page(
     let entries = history
         .rows
         .into_iter()
-        .map(|row| projected_timeline_entry(&mut directory, agent_id, row))
+        .map(|row| projected_timeline_entry(directory, agent_id, row))
         .collect();
     let requires_attention = snapshot
         .as_ref()
@@ -12251,6 +13030,23 @@ async fn remote_agent_page(
             .to_owned()
         })
     });
+    let pending_permissions = snapshot.as_ref().map(|agent| {
+        let workspace_id = agent.workspace_id.as_deref().unwrap_or_default();
+        agent
+            .pending_permissions
+            .iter()
+            .map(|request| localized_permission(lang, &agent.id, workspace_id, request))
+            .collect()
+    });
+    let supports_rewind_conversation = snapshot
+        .as_ref()
+        .map(|agent| agent.capabilities.supports_rewind_conversation);
+    let supports_rewind_files = snapshot
+        .as_ref()
+        .map(|agent| agent.capabilities.supports_rewind_files);
+    let supports_rewind_both = snapshot
+        .as_ref()
+        .map(|agent| agent.capabilities.supports_rewind_both);
     Ok(RemoteAgentPage {
         title: snapshot
             .as_ref()
@@ -12260,12 +13056,22 @@ async fn remote_agent_page(
             .map(|agent| provider_label(&agent.provider)),
         status: snapshot.as_deref().map(agent_status),
         cwd: snapshot.as_ref().map(|agent| agent.cwd.clone()),
+        config: snapshot.as_deref().map(bridge_composer::agent_config),
         requires_attention,
         attention_reason,
+        pending_permissions,
         reset: history.reset,
+        epoch: history.epoch,
+        retirements: history.retirements,
+        active_segment_start_seq: history.active_segment_start_seq,
         entries,
         start_cursor: history.start_cursor,
         has_older: history.has_older,
+        supports_rewind: Some(client.supports_rewind()),
+        rewind_applies_live: Some(client.supports_timeline_rewind_operations()),
+        supports_rewind_conversation,
+        supports_rewind_files,
+        supports_rewind_both,
     })
 }
 
@@ -12277,17 +13083,19 @@ const AGENT_RUN_START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upstream `SEND_AGENT_MESSAGE_TIMEOUT_MS`
 /// (`packages/client/src/daemon-client-core.ts`): allow the daemon's 120-second run-start wait
 /// to finish and return its result.
-const SEND_AGENT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(150);
+pub(crate) const SEND_AGENT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(150);
 
 const _: () = assert!(SEND_AGENT_MESSAGE_TIMEOUT.as_secs() > AGENT_RUN_START_TIMEOUT.as_secs());
 
-/// The wire request for the remote view's plain-text message (`send_agent_message_request`,
-/// upstream 0.20.3): no images, attachments or active-turn override.
+/// The wire request for the remote view's message (`send_agent_message_request`, upstream
+/// 0.20.3): images and uploaded files when the composer has them, no active-turn override.
 fn remote_message_request(
     agent_id: &str,
     text: &str,
     request_id: &str,
     message_id: &str,
+    images: Vec<paseo_protocol::ImageAttachment>,
+    attachments: Vec<paseo_protocol::AgentAttachment>,
 ) -> SessionInboundMessage {
     SessionInboundMessage::SendAgentMessage(Box::new(
         paseo_protocol::SendAgentMessageRequestPayload {
@@ -12299,18 +13107,19 @@ fn remote_message_request(
             session_mode: None,
             message_id: Some(message_id.to_owned()),
             active_turn_behavior: None,
-            images: None,
-            attachments: None,
+            images: (!images.is_empty()).then_some(images),
+            attachments: (!attachments.is_empty())
+                .then_some(paseo_protocol::NormalizedAttachments(attachments)),
         },
     ))
 }
 
-async fn remote_send_message(
+/// Sends `cancel_agent_request` for the remote view's agent on its host, mirroring the local
+/// interrupt's `CancelAgent` request on a routed connection.
+async fn remote_cancel_agent(
     connector: &ComposerConnector,
     server_id: &str,
     agent_id: &str,
-    text: &str,
-    message_id: &str,
 ) -> Result<(), String> {
     let lang = connector.lang.get();
     let mut client = host_client(connector, server_id).await?;
@@ -12318,12 +13127,68 @@ async fn remote_send_message(
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
     let request_id = new_request_id();
-    let message = remote_message_request(agent_id, text, &request_id, message_id);
+    let response = client
+        .request(
+            SessionInboundMessage::CancelAgent {
+                request_id: Some(request_id.clone()),
+                agent_id: agent_id.to_owned(),
+            },
+            &request_id,
+        )
+        .await
+        .map_err(|error| connected_host_error(lang, error))?;
+    match response {
+        SessionOutboundMessage::CancelAgentResponse { payload } => {
+            match payload.error.into_option() {
+                Some(error) => Err(trf(
+                    lang,
+                    "デーモンが中断要求を受け付けませんでした: {0}",
+                    &[&error],
+                )),
+                None => Ok(()),
+            }
+        }
+        _ => Err(tr(
+            lang,
+            "中断要求に対してデーモンから予期しない応答がありました",
+        )
+        .into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remote_send_message(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+    text: &str,
+    message_id: &str,
+    images: Vec<ComposerImage>,
+    attachments: Vec<AgentAttachment>,
+    prepared: &Mutex<bridge_composer::PreparedSends>,
+) -> Result<(), String> {
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    let (inline, uploaded) = bridge_composer::prepare_send_images(
+        &mut client,
+        message_id,
+        images,
+        prepared,
+        &connector.lang,
+    )
+    .await?;
+    let attachments: Vec<AgentAttachment> = attachments.into_iter().chain(uploaded).collect();
+    let request_id = new_request_id();
+    let message =
+        remote_message_request(agent_id, text, &request_id, message_id, inline, attachments);
     let response = client
         .request_with_timeout(message, &request_id, SEND_AGENT_MESSAGE_TIMEOUT)
         .await
         .map_err(|error| connected_host_error(lang, error))?;
-    match response {
+    let result = match response {
         SessionOutboundMessage::SendAgentMessageResponse { payload } => {
             let payload = *payload;
             let error = payload.error.into_option();
@@ -12344,7 +13209,77 @@ async fn remote_send_message(
             "プロンプトに対してデーモンから予期しない応答がありました",
         )
         .into()),
+    };
+    if result.is_ok() {
+        prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget(message_id);
     }
+    result
+}
+
+async fn remote_respond_permission(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+    permission_id: &str,
+    response: AgentPermissionResponse,
+) -> Result<(), String> {
+    const WAIT: Duration = Duration::from_secs(15);
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    let message = SessionInboundMessage::AgentPermissionResponse {
+        agent_id: agent_id.to_owned(),
+        request_id: permission_id.to_owned(),
+        response,
+    };
+    if !client.owned_subscriptions() {
+        // A legacy host resolves the permission on its session events and need not answer this
+        // connection (upstream `respondToPermission`); the live subscription reflects it.
+        return client
+            .send(message)
+            .await
+            .map_err(|error| connected_host_error(lang, error));
+    }
+    match client
+        .request_with_timeout(message, permission_id, WAIT)
+        .await
+        .map_err(|error| connected_host_error(lang, error))?
+    {
+        SessionOutboundMessage::AgentPermissionResolved { payload }
+            if payload.agent_id == agent_id && payload.request_id == permission_id =>
+        {
+            Ok(())
+        }
+        _ => Err(tr(
+            lang,
+            "許可リクエストへの応答を確認できませんでした。もう一度お試しください。",
+        )
+        .into()),
+    }
+}
+
+async fn remote_rewind_agent(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    mode: AgentRewindMode,
+) -> Result<(), String> {
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    client
+        .rewind_agent(agent_id, message_id, mode)
+        .await
+        .map(|_| ())
+        .map_err(|error| client_error_parts(lang, error).1)
 }
 
 async fn remote_agent_attention_clear(
@@ -15344,6 +16279,62 @@ mod composer_withdrawal_tests {
         }
         assert!(received.is_empty());
     }
+
+    #[tokio::test]
+    async fn remote_config_change_and_the_following_send_share_one_target_lane() {
+        let change = ComposerCommand::RemoteSetAgentConfig {
+            server_id: "remote".to_owned(),
+            agent_id: "agent-review".to_owned(),
+            provider: "claude".to_owned(),
+            seq: 5,
+            change: ConfigChange::Mode("plan".to_owned()),
+        };
+        let send =
+            |server_id: &str, agent_id: &str, request_id| ComposerCommand::RemoteSendMessage {
+                server_id: server_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                text: "hello".to_owned(),
+                request_id,
+                message_id: format!("msg_{request_id}"),
+                images: Vec::new(),
+                attachments: Vec::new(),
+            };
+        let interrupt = ComposerCommand::RemoteInterrupt {
+            server_id: "remote".to_owned(),
+            agent_id: "agent-review".to_owned(),
+        };
+        let lane = ComposerLane::RemoteAgent {
+            server_id: "remote".to_owned(),
+            agent_id: "agent-review".to_owned(),
+        };
+        assert_eq!(change.lane(), lane);
+        assert_eq!(send("remote", "agent-review", 1).lane(), lane);
+        assert_eq!(interrupt.lane(), lane);
+        assert_ne!(
+            send("remote", "agent-other", 1).lane(),
+            lane,
+            "another agent on the same host runs in its own lane"
+        );
+        assert_ne!(
+            send("other-host", "agent-review", 1).lane(),
+            lane,
+            "the same agent id on another host runs in its own lane"
+        );
+
+        // Within a lane the config change is taken first and only then the send.
+        let mut queue = VecDeque::from([change, send("remote", "agent-review", 1)]);
+        let (events, mut received) = tokio_mpsc::channel(4);
+        assert!(matches!(
+            next_composer_command(&mut queue, &events).await,
+            Some(ComposerCommand::RemoteSetAgentConfig { seq: 5, .. })
+        ));
+        assert!(matches!(
+            next_composer_command(&mut queue, &events).await,
+            Some(ComposerCommand::RemoteSendMessage { request_id: 1, .. })
+        ));
+        assert!(next_composer_command(&mut queue, &events).await.is_none());
+        assert!(received.try_recv().is_err());
+    }
 }
 
 #[cfg(test)]
@@ -15493,7 +16484,14 @@ mod remote_agent_tests {
 
     #[test]
     fn remote_message_request_is_a_plain_send_agent_message() {
-        let message = remote_message_request("agent-review", "hello remote", "request-1", "msg-1");
+        let message = remote_message_request(
+            "agent-review",
+            "hello remote",
+            "request-1",
+            "msg-1",
+            Vec::new(),
+            Vec::new(),
+        );
         let value = serde_json::to_value(message).unwrap();
         assert_eq!(value["type"], "send_agent_message_request");
         assert_eq!(value["requestId"], "request-1");
@@ -15533,6 +16531,8 @@ mod remote_agent_tests {
                 text: "hello".into(),
                 request_id: 7,
                 message_id: "msg-7".into(),
+                images: Vec::new(),
+                attachments: Vec::new(),
             })
             .unwrap();
         assert!(!drain_disconnected_commands(
