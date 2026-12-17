@@ -2608,6 +2608,7 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
     state.remote_agent = Some(crate::state::RemoteAgentView {
         server_id: "peer".into(),
         agent_id: "agent-remote".into(),
+        workspace_id: None,
         host_label: "Peer".into(),
         request_id: 1,
         loading: false,
@@ -2670,6 +2671,7 @@ fn remote_markdown_image_resolves_against_the_displayed_server() {
     state.remote_agent = Some(crate::state::RemoteAgentView {
         server_id: "peer".into(),
         agent_id: "agent-remote".into(),
+        workspace_id: None,
         host_label: "Peer".into(),
         request_id: 1,
         loading: false,
@@ -6926,6 +6928,7 @@ fn remote_view(agent_id: &str, status: AgentStatus) -> crate::state::RemoteAgent
     crate::state::RemoteAgentView {
         server_id: "remote".into(),
         agent_id: agent_id.to_owned(),
+        workspace_id: None,
         host_label: "Build".into(),
         request_id: 1,
         loading: false,

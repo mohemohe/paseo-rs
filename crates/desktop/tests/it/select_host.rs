@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
 use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions, ExplorerReply};
-use paseo_desktop::state::{ConnectionStatus, ServerInfoRole, State};
+use paseo_desktop::state::{ActiveTab, ConnectionStatus, ServerInfoRole, State, WorkspaceTab};
 use paseo_desktop::test_support as support;
 use paseo_desktop::view;
 use paseo_protocol::{
@@ -665,6 +665,122 @@ fn selecting_a_host_switches_the_session_and_returns_to_the_manager() {
         Some(manager_server_id.as_str())
     );
     assert_eq!(support::host_error(&rt.state), None);
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .expect("remote shutdown timed out")
+            .expect("remote daemon should shut down");
+    });
+}
+
+/// A reply link from another host's agent routes its suggestion lookup to that host and opens
+/// the file in that host's workspace file tab (upstream `openInlineFile`).
+#[test]
+fn another_hosts_reply_link_opens_in_that_hosts_workspace_file_tab() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+    let remote_workspace_root = tempfile::tempdir().expect("remote workspace root");
+    let workspace_id = tokio.block_on(create_workspace_at(
+        &remote_address,
+        remote_workspace_root.path(),
+        "remote-link-workspace",
+    ));
+    let workspace_path = remote_workspace_root.path().join("remote-link-workspace");
+    std::fs::create_dir_all(workspace_path.join("docs")).expect("create docs directory");
+    std::fs::write(workspace_path.join("docs/note.md"), "remote note\n")
+        .expect("write remote note");
+
+    let handle = bridge::spawn(
+        BridgeOptions {
+            daemon_launcher: offline_daemon::launcher(),
+            usage_reports: false,
+            ..BridgeOptions::for_home(manager_home.path(), true)
+        },
+        Arc::new(|| {}),
+    )
+    .expect("bridge thread should start");
+    let mut state = State::default();
+    support::enter_live_mode(&mut state);
+    support::attach_bridge(&mut state, handle.commands.clone(), handle.events);
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    let started = Instant::now();
+    pump_until(&mut rt, started, "connected hosts support", |rt| {
+        rt.state.is_connected() && support::host_supports(&rt.state, "connectedHosts")
+    });
+    let manager_server_id = rt
+        .state
+        .server_info
+        .as_ref()
+        .expect("manager handshake")
+        .server_id
+        .clone();
+
+    rt.update(|state, _| {
+        support::add_host(state, remote_address.clone(), "Second daemon");
+    });
+    pump_until(&mut rt, started, "second daemon online", |rt| {
+        assert_eq!(support::host_error(&rt.state), None);
+        !support::adding_host(&rt.state)
+            && rt.state.connected_hosts.iter().any(|host| {
+                host.label.0.as_deref() == Some("Second daemon")
+                    && host.server_id.0.is_some()
+                    && host.status == paseo_protocol::HostStatus::Online
+            })
+    });
+    let remote_server_id = rt
+        .state
+        .connected_hosts
+        .iter()
+        .find(|host| host.label.0.as_deref() == Some("Second daemon"))
+        .and_then(|host| host.server_id.0.clone())
+        .expect("the peer server id");
+
+    // Load the peer's directory while it is displayed, then return to the manager so the link
+    // originates from another host and the peer's workspace is in the sidebar directory.
+    rt.update(|state, _| support::select_host(state, &remote_server_id));
+    pump_until(&mut rt, started, "the peer's directory", |rt| {
+        support::displayed_host_id(&rt.state) == remote_server_id
+            && support::directory_loaded(&rt.state)
+            && rt.state.workspaces.iter().any(|ws| ws.id == workspace_id)
+    });
+    rt.update(|state, _| support::select_host(state, &manager_server_id));
+    pump_until(&mut rt, started, "the manager's directory", |rt| {
+        support::displayed_host_id(&rt.state) == manager_server_id
+            && support::directory_loaded(&rt.state)
+            && rt.state.workspaces.iter().all(|ws| ws.id != workspace_id)
+    });
+
+    rt.update(|state, _| {
+        support::open_timeline_link_at(
+            state,
+            Some(&remote_server_id),
+            "docs/note.md:1",
+            Some(workspace_path.as_path()),
+        );
+    });
+    pump_until(&mut rt, started, "the peer workspace file tab", |rt| {
+        support::displayed_host_id(&rt.state) == remote_server_id
+            && rt.state.selected_workspace == workspace_id
+            && rt.state.active_tab
+                == ActiveTab::Other(WorkspaceTab::File {
+                    path: "docs/note.md".into(),
+                })
+            && support::file_tab_text(&rt.state, "docs/note.md").as_deref() == Some("remote note\n")
+    });
+    assert!(rt.state.visible_error.is_none());
 
     handle
         .commands

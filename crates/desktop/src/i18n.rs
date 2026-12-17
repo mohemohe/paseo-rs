@@ -1217,7 +1217,6 @@ static EN: &[(&str, &str)] = &[
     ("別のエージェントのタイムラインが返されました", "timeline response for another agent"),
     ("別のエージェントの検索結果が返されました", "search response for another agent"),
     ("別のプロセスがデーモンを起動中です。まだ接続できません", "daemon startup raced, and the winning daemon is not ready yet"),
-    ("別のホストのファイルはここでは開けません", "Cannot open files on another host here"),
     ("別のホストの会話は開けません", "Cannot open conversations on another host"),
     ("利用不可", "Unavailable"),
     ("利用可能", "Available"),

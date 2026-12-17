@@ -4169,6 +4169,8 @@ pub struct ArchivedTimelinePage {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteAgentPage {
     pub title: Option<String>,
+    /// The workspace owning the agent on its host (upstream `context.workspaceId`).
+    pub workspace_id: Option<String>,
     pub provider: Option<String>,
     pub status: Option<crate::state::AgentStatus>,
     pub cwd: Option<String>,
@@ -14299,6 +14301,9 @@ async fn remote_agent_page_on(
         title: snapshot
             .as_ref()
             .and_then(|agent| agent.title.as_option().cloned()),
+        workspace_id: snapshot
+            .as_ref()
+            .and_then(|agent| agent.workspace_id.clone()),
         provider: snapshot
             .as_ref()
             .map(|agent| provider_label(&agent.provider)),

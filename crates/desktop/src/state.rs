@@ -829,6 +829,8 @@ pub(crate) struct RemotePendingRewind {
 pub(crate) struct RemoteAgentView {
     pub server_id: String,
     pub agent_id: String,
+    /// The workspace that owns the agent on its host (upstream `context.workspaceId`).
+    pub workspace_id: Option<String>,
     pub host_label: String,
     pub request_id: u64,
     pub loading: bool,
@@ -1658,6 +1660,9 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
     if let Some(cwd) = page.cwd {
         view.session.config.cwd = cwd;
     }
+    if let Some(workspace_id) = page.workspace_id.filter(|id| !id.trim().is_empty()) {
+        view.workspace_id = Some(workspace_id);
+    }
     if let Some(requires_attention) = page.requires_attention {
         view.session.requires_attention = requires_attention;
         view.session.attention_reason = page.attention_reason;
@@ -1817,6 +1822,25 @@ pub(crate) struct PendingHostSwitch {
     pub(crate) previous_selected_workspace: String,
     pub(crate) previous_projects_loaded: bool,
     pub(crate) saved_directory: bool,
+}
+
+/// A workspace to select once the host switched to for it delivers its directory, and a reply
+/// link file to open in that workspace's file tab once it is selected.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingHostWorkspace {
+    pub(crate) server_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) file: Option<PendingHostFile>,
+}
+
+/// A file tab target opened on another host after navigating to its workspace (upstream
+/// `openInlineFile` + `navigateToWorkspace`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingHostFile {
+    pub(crate) path: String,
+    pub(crate) resolved_path: Option<String>,
+    pub(crate) base: Option<String>,
+    pub(crate) lines: Option<(u64, u64)>,
 }
 
 /// Complete native UI state for the deterministic desktop MVP.
@@ -1997,7 +2021,7 @@ pub struct State {
     /// Sidebar directories of hosts that are not currently displayed, by server id.
     pub(crate) host_directories: BTreeMap<String, HostWorkspaceDirectory>,
     /// A workspace to select once the host switched to for it delivers its directory.
-    pub(crate) pending_host_workspace: Option<(String, String)>,
+    pub(crate) pending_host_workspace: Option<PendingHostWorkspace>,
     pub(crate) pending_host_switch: Option<PendingHostSwitch>,
     next_host_switch: u64,
     pub(crate) support: crate::diagnostics::Support,
@@ -3668,6 +3692,7 @@ impl State {
         self.remote_agent = Some(RemoteAgentView {
             server_id: server_id.to_owned(),
             agent_id: agent_id.to_owned(),
+            workspace_id: None,
             host_label,
             request_id: 0,
             loading: false,
@@ -4284,6 +4309,9 @@ impl State {
                 }
                 if let Some(cwd) = page.cwd {
                     view.session.config.cwd = cwd;
+                }
+                if let Some(workspace_id) = page.workspace_id.filter(|id| !id.trim().is_empty()) {
+                    view.workspace_id = Some(workspace_id);
                 }
                 if let Some(requires_attention) = page.requires_attention {
                     view.session.requires_attention = requires_attention;
@@ -7240,8 +7268,9 @@ pub(crate) fn finish_host_switch(
     if state
         .pending_host_workspace
         .as_ref()
-        .is_some_and(|(server_id, _)| {
-            *server_id == pending.requested || Some(server_id.as_str()) == pending.target.as_deref()
+        .is_some_and(|pending_workspace| {
+            pending_workspace.server_id == pending.requested
+                || Some(pending_workspace.server_id.as_str()) == pending.target.as_deref()
         })
     {
         state.pending_host_workspace = None;
