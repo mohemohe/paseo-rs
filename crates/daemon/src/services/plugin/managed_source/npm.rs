@@ -402,12 +402,26 @@ pub(crate) fn require_npm(npm_override: Option<&Path>) -> Result<PathBuf, String
         return Err(NPM_REQUIRED_MESSAGE.to_owned());
     };
     for directory in std::env::split_paths(&path_var) {
-        let candidate = directory.join("npm");
-        if is_executable_file(&candidate) {
-            return Ok(candidate);
+        for name in npm_executable_names() {
+            let candidate = directory.join(name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
         }
     }
     Err(NPM_REQUIRED_MESSAGE.to_owned())
+}
+
+fn npm_executable_names() -> &'static [&'static str] {
+    npm_executable_names_for(cfg!(windows))
+}
+
+fn npm_executable_names_for(windows: bool) -> &'static [&'static str] {
+    if windows {
+        &["npm.cmd", "npm.exe", "npm"]
+    } else {
+        &["npm"]
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -425,5 +439,23 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_npm_candidates_include_cmd_and_unix_stays_unchanged() {
+        let windows = npm_executable_names_for(true);
+        assert_eq!(windows.first(), Some(&"npm.cmd"));
+        assert!(windows.contains(&"npm.exe"));
+        assert!(windows.contains(&"npm"));
+        assert_eq!(npm_executable_names_for(false), &["npm"]);
+        #[cfg(windows)]
+        assert_eq!(npm_executable_names(), npm_executable_names_for(true));
+        #[cfg(not(windows))]
+        assert_eq!(npm_executable_names(), &["npm"]);
     }
 }
