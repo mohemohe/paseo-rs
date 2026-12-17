@@ -812,21 +812,81 @@ fn selecting_an_unknown_host_reports_a_failed_result_for_the_request() {
                     .expect("request the missing host");
                 requested = true;
             }
-            Ok(BridgeEvent::SelectHostFinished { request_id, result }) => {
-                finished = Some((request_id, result))
-            }
+            Ok(BridgeEvent::SelectHostFinished {
+                request_id,
+                result,
+                active_host,
+            }) => finished = Some((request_id, result, active_host)),
             Ok(_) => {}
             Err(_) => {}
         }
     }
-    let (request_id, result) = finished.expect("the rejected switch should be answered");
+    let (request_id, result, active_host) =
+        finished.expect("the rejected switch should be answered");
     assert_eq!(request_id, 42);
     assert!(result.is_err());
+    assert_eq!(
+        active_host, None,
+        "the bridge stayed on the manager after the rejected switch"
+    );
     handle
         .commands
         .send(BridgeCommand::Shutdown)
         .expect("shut down the bridge");
     handle.done.recv_timeout(WAIT).expect("bridge should stop");
+}
+
+#[test]
+fn rejected_switch_while_routed_reports_the_routed_host_as_active() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+    let handle = spawn_test_bridge(manager_home.path());
+    let (_, remote_id) = select_routed_peer(&handle, &remote_address);
+
+    handle
+        .commands
+        .send(BridgeCommand::SelectHost {
+            server_id: "missing-host".into(),
+            request_id: 7,
+        })
+        .expect("request the missing host");
+    let event = wait_for_event(&handle, "the rejected host switch", |event| {
+        matches!(event, BridgeEvent::SelectHostFinished { request_id: 7, .. })
+    });
+    let BridgeEvent::SelectHostFinished {
+        request_id,
+        result,
+        active_host,
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(request_id, 7);
+    assert!(result.is_err());
+    assert_eq!(
+        active_host.as_deref(),
+        Some(remote_id.as_str()),
+        "the bridge reports the routed host it stayed on"
+    );
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .expect("remote shutdown timed out")
+            .expect("remote daemon should shut down");
+    });
 }
 
 #[test]

@@ -5850,6 +5850,7 @@ fn failed_host_switch_reverts_selection_directory_and_pending_link() {
         .send(BridgeEvent::SelectHostFinished {
             request_id,
             result: Err("offline".into()),
+            active_host: None,
         })
         .unwrap();
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
@@ -5953,6 +5954,7 @@ fn failed_host_switch_after_another_pending_switch_restores_the_last_confirmed_h
         .send(BridgeEvent::SelectHostFinished {
             request_id,
             result: Err("offline".into()),
+            active_host: None,
         })
         .unwrap();
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
@@ -5974,6 +5976,127 @@ fn failed_host_switch_after_another_pending_switch_restores_the_last_confirmed_h
     assert_eq!(rt.state.selected_workspace, "ws-local");
     assert!(rt.state.pending_host_switch.is_none());
     assert!(!rt.state.host_directories.contains_key("manager"));
+}
+
+#[test]
+fn failed_host_switch_after_confirmed_pending_switch_aligns_with_bridge_host() {
+    use crate::state::{ConnectionStatus, ServerInfoRole, ServerInfoView, select_host};
+    let (commands, received) = std::sync::mpsc::channel();
+    let (events, event_rx) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(event_rx);
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        features: ["connectedHosts".into()].into(),
+        ..Default::default()
+    });
+    state.replace_live_workspaces(vec![Workspace {
+        id: "ws-local".into(),
+        name: "local".into(),
+        project_id: "local-project".into(),
+        project_name: "Local".into(),
+        server_id: "manager".into(),
+        ..Default::default()
+    }]);
+    state.selected_workspace = "ws-local".into();
+
+    // A -> B: the bridge confirms B while the UI has not handled that answer yet.
+    select_host(&mut state, "slow-b");
+    let _: Vec<_> = received.try_iter().collect();
+    assert!(
+        state
+            .pending_host_switch
+            .as_ref()
+            .is_some_and(|pending| pending.saved_directory)
+    );
+    assert!(state.host_directories.contains_key("manager"));
+
+    // B -> C before B's answer: choosing offline C still inherits A's snapshot.
+    select_host(&mut state, "offline-c");
+    let request_id = received
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SelectHost {
+                request_id,
+                server_id,
+            } if server_id == "offline-c" => Some(request_id),
+            _ => None,
+        })
+        .expect("select command for C");
+    assert_eq!(state.active_host.as_deref(), Some("offline-c"));
+
+    // C fails; the bridge reports it stayed on the already confirmed host B.
+    events
+        .send(BridgeEvent::SelectHostFinished {
+            request_id,
+            result: Err("offline".into()),
+            active_host: Some("slow-b".into()),
+        })
+        .unwrap();
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+
+    assert_eq!(rt.state.active_host.as_deref(), Some("slow-b"));
+    assert_eq!(crate::state::displayed_host_id(&rt.state), "slow-b");
+    assert!(
+        !rt.state.directory_loaded,
+        "the directory must come from B after the bridge reconnects to it"
+    );
+    assert!(rt.state.workspaces.is_empty());
+    assert!(rt.state.pending_host_switch.is_none());
+    assert!(
+        !rt.state.host_directories.contains_key("manager"),
+        "the snapshot saved for the host the bridge did not stay on is discarded"
+    );
+
+    // B's ServerInfo and Directory are accepted for the aligned selection.
+    events
+        .send(BridgeEvent::ServerInfo(
+            ServerInfoView {
+                server_id: "slow-b".into(),
+                ..Default::default()
+            },
+            ServerInfoRole::Routed("slow-b".into()),
+        ))
+        .unwrap();
+    events
+        .send(BridgeEvent::Directory {
+            workspaces: vec![Workspace {
+                id: "ws-b".into(),
+                name: "b".into(),
+                project_id: "proj-b".into(),
+                project_name: "B".into(),
+                server_id: "slow-b".into(),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    assert_eq!(
+        rt.state
+            .server_info
+            .as_ref()
+            .map(|info| info.server_id.as_str()),
+        Some("slow-b")
+    );
+    assert!(rt.state.directory_loaded);
+    assert_eq!(
+        rt.state
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-b"]
+    );
 }
 
 #[test]

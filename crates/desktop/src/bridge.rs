@@ -2893,10 +2893,12 @@ pub enum BridgeEvent {
         title: String,
         message: String,
     },
-    /// The result of a `SelectHost` request; a failure asks the UI to revert its selection.
+    /// The result of a `SelectHost` request; a failure asks the UI to revert its selection
+    /// to `active_host`, the host the bridge is actually connected to (`None` is the manager).
     SelectHostFinished {
         request_id: u64,
         result: Result<(), String>,
+        active_host: Option<String>,
     },
     /// Projects the daemon listed, including those without workspaces.
     Projects {
@@ -5170,12 +5172,14 @@ async fn run_bridge(
                 if let Some(pending) = cache.pending_select.take() {
                     // The requested host is unreachable: return to the host the UI restores.
                     cache.active_host = pending.previous_host;
+                    let active_host = cache.active_host.clone();
                     let _ = emit(
                         &events,
                         &waker,
                         BridgeEvent::SelectHostFinished {
                             request_id: pending.request_id,
                             result: Err(reason.clone()),
+                            active_host,
                         },
                     );
                     let _ = emit(
@@ -5231,12 +5235,14 @@ async fn run_bridge(
         backoff = options.reconnect_initial;
         cache.active_host = session.host.clone();
         if let Some(pending) = cache.pending_select.take() {
+            let active_host = cache.active_host.clone();
             let _ = emit(
                 &events,
                 &waker,
                 BridgeEvent::SelectHostFinished {
                     request_id: pending.request_id,
                     result: Ok(()),
+                    active_host,
                 },
             );
         }
@@ -8076,12 +8082,14 @@ async fn run_connected(
                                 Some(checkout_connector.manager_id.as_str()),
                             );
                             if target == cache.active_host {
+                                let active_host = cache.active_host.clone();
                                 let _ = emit(
                                     events,
                                     waker,
                                     BridgeEvent::SelectHostFinished {
                                         request_id,
                                         result: Ok(()),
+                                        active_host,
                                     },
                                 );
                                 continue;
@@ -8118,6 +8126,7 @@ async fn run_connected(
                                         BridgeEvent::SelectHostFinished {
                                             request_id,
                                             result: Err(message),
+                                            active_host: cache.active_host.clone(),
                                         },
                                     );
                                     continue;

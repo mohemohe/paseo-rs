@@ -1938,6 +1938,8 @@ pub struct State {
     pub(crate) remote_host_features: BTreeMap<String, BTreeSet<String>>,
     /// Hosts whose restored browser tabs still need a proxy once features or connection state arrive (#652).
     pub(crate) pending_browser_proxy_hosts: BTreeSet<String>,
+    /// Pending hosts whose handshake features were requested from the bridge (#652).
+    pub(crate) pending_browser_proxy_feature_requests: BTreeSet<String>,
     pub(crate) browser_proxy_connect_listen: Option<crate::bridge::ConnectListen>,
     pub(crate) browser_proxy_server_id: Option<String>,
     pub(crate) browser_proxy_home: Option<std::path::PathBuf>,
@@ -2454,6 +2456,7 @@ impl Default for State {
             host_directories: BTreeMap::new(),
             remote_host_features: BTreeMap::new(),
             pending_browser_proxy_hosts: BTreeSet::new(),
+            pending_browser_proxy_feature_requests: BTreeSet::new(),
             pending_host_workspace: None,
             pending_host_switch: None,
             next_host_switch: 1,
@@ -7065,7 +7068,12 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
 }
 
 /// Reverts an optimistic host switch when the bridge reports that the switch failed.
-pub(crate) fn finish_host_switch(state: &mut State, request_id: u64, success: bool) {
+pub(crate) fn finish_host_switch(
+    state: &mut State,
+    request_id: u64,
+    success: bool,
+    active_host: Option<String>,
+) {
     let Some(pending) = state.pending_host_switch.as_ref() else {
         return;
     };
@@ -7094,6 +7102,25 @@ pub(crate) fn finish_host_switch(state: &mut State, request_id: u64, success: bo
         })
     {
         state.pending_host_workspace = None;
+    }
+    // The bridge reports the host it is actually connected to. It stays on (or returns to) the
+    // last host whose switch it confirmed, which can be newer than the host the UI would
+    // restore when an intermediate switch was still pending (#651).
+    if active_host != pending.previous_active_host {
+        let saved_host = pending
+            .previous_active_host
+            .clone()
+            .or_else(|| host_id(state).map(str::to_owned));
+        state.active_host = active_host;
+        state.close_remote_agent();
+        // The confirmed host's own ServerInfo and directory arrive next; drop the snapshot
+        // saved for the host the bridge did not stay on.
+        if pending.saved_directory
+            && let Some(saved_host) = saved_host
+        {
+            state.host_directories.remove(&saved_host);
+        }
+        return;
     }
     state.active_host = pending.previous_active_host;
     state.close_remote_agent();
