@@ -283,7 +283,8 @@ fn reorder(state: &mut State, from: usize, to: usize) {
 fn drag_handle(index: usize, bottoms: std::rc::Rc<Vec<(usize, f32)>>, t: &Theme) -> El {
     let key = format!("agent-profile-drag-{index}");
     // Drag coordinates are local to the handle. Row heights vary with wrapped actions.
-    let origin = rune::memo::layout(&key).map_or(0., |r| r[1]);
+    let [origin_x, origin_y, _, _] = rune::memo::layout(&key).unwrap_or_default();
+    let bounds = rune::memo::layout("agent-profile-list");
     row()
         .key(key)
         .size(24., 24.)
@@ -298,7 +299,7 @@ fn drag_handle(index: usize, bottoms: std::rc::Rc<Vec<(usize, f32)>>, t: &Theme)
                     if let Some((_, target)) = active
                         && let Some(&(index, _)) = bottoms
                             .iter()
-                            .find(|(_, bottom)| origin + drag.y < *bottom)
+                            .find(|(_, bottom)| origin_y + drag.y < *bottom)
                             .or_else(|| bottoms.last())
                     {
                         *target = index;
@@ -307,6 +308,9 @@ fn drag_handle(index: usize, bottoms: std::rc::Rc<Vec<(usize, f32)>>, t: &Theme)
                 rune::Phase::Up => {
                     if let Some((from, to)) = active.take()
                         && !drag.cancelled()
+                        && let Some([x, y, w, h]) = bounds
+                        && (x..x + w).contains(&(origin_x + drag.x))
+                        && (y..y + h).contains(&(origin_y + drag.y))
                     {
                         reorder(s, from, to);
                     }
@@ -1008,6 +1012,26 @@ mod tests {
             rt.click(&format!("agent-profile-{key}"));
             assert_eq!(patch(&rx), json!({"agentProfiles":expected}));
         }
+    }
+
+    #[test]
+    fn t7_release_outside_profile_list_cancels_preview() {
+        let (mut rt, rx) = config_runtime(
+            SettingsSection::AgentProfiles,
+            json!({"agentProfiles":[{"id":"a","name":"A"},{"id":"b","name":"B"}]}),
+        );
+        rt.frame(0.);
+        let ([x, y, _, _], _) = rt.presented("agent-profile-drag-0").unwrap();
+        let ([_, end, _, _], _) = rt.presented("agent-profile-drag-1").unwrap();
+        let ([left, _, _, _], _) = rt.presented("agent-profile-list").unwrap();
+        rt.pointer_down(x + 12., y + 12.);
+        rt.pointer_move(x + 12., end + 12.);
+        rt.frame(0.016);
+        assert!(rt.find("agent-profile-drop-indicator").is_some());
+        rt.pointer_up(left - 1., end + 12.);
+        rt.frame(0.016);
+        assert!(rt.find("agent-profile-drop-indicator").is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
