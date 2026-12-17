@@ -162,14 +162,7 @@ fn collect_files(
             entries.push((new_file(path), None));
         }
     }
-    entries.sort_by(|(a, _), (b, _)| {
-        if snapshot {
-            super::super::collation::compare_strings(&a.path, &b.path)
-                .then_with(|| a.path.cmp(&b.path))
-        } else {
-            a.path.cmp(&b.path)
-        }
-    });
+    sort_entries(&mut entries, snapshot);
     entries.dedup_by(|a, b| a.0.path == b.0.path);
     // The stream omits every text body above 10,000 entries.
     let mut remaining = if entries.len() > 10_000 {
@@ -177,6 +170,7 @@ fn collect_files(
     } else {
         TOTAL_LIMIT
     };
+    let options = std::cell::OnceCell::new();
     let mut files = Vec::with_capacity(entries.len());
     for (mut file, section) in entries {
         if let Some(section) = section {
@@ -187,14 +181,29 @@ fn collect_files(
                     file.status = Some(DiffFileStatus::TooLarge);
                 }
             }
-        } else if !untracked(git, &mut file, snapshot.then_some(&mut remaining))
-            .map_err(|e| format!("{}: {e}", file.path))?
+        } else if !untracked(
+            git,
+            &mut file,
+            snapshot.then(|| (&mut remaining, options.get_or_init(|| PatchOptions::read(git)))),
+        )
+        .map_err(|e| format!("{}: {e}", file.path))?
         {
             continue;
         }
         files.push(file);
     }
     Ok(files)
+}
+
+fn sort_entries(entries: &mut [(ParsedDiffFile, Option<&str>)], snapshot: bool) {
+    // Stable sorting keeps tracked entries first when localeCompare ties.
+    entries.sort_by(|(a, _), (b, _)| {
+        if snapshot {
+            super::super::collation::compare_strings(&a.path, &b.path)
+        } else {
+            a.path.cmp(&b.path)
+        }
+    });
 }
 
 fn reserve(remaining: &mut usize, bytes: usize) -> bool {
@@ -312,22 +321,40 @@ fn new_file(path: &str) -> ParsedDiffFile {
     }
 }
 
-// Count Git's default --no-index output without reading the file again.
-// All new-file modes have six digits and the default abbreviated IDs have seven.
-fn untracked_patch_size(path: &str, text: &str, count: usize) -> usize {
+struct PatchOptions {
+    quote_path: bool,
+    abbrev: usize,
+}
+
+impl PatchOptions {
+    fn read(git: &GitCli) -> Self {
+        Self {
+            quote_path: git.stdout(&["config", "--bool", "core.quotePath"]).as_deref()
+                != Some("false"),
+            abbrev: git
+                .stdout(&["config", "--get", "core.abbrev"])
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(7),
+        }
+    }
+}
+
+// Count Git's --no-index output without reading the file again.
+fn untracked_patch_size(path: &str, text: &str, count: usize, options: &PatchOptions) -> usize {
     // Git C-quotes the whole prefixed path if any byte needs escaping.
     let escaped: usize = path
         .bytes()
         .map(|byte| match byte {
             b'"' | b'\\' | 7..=13 => 2,
             32..=126 => 1,
+            128..=255 if !options.quote_path => 1,
             _ => 4,
         })
         .sum();
     let quoted = escaped != path.len();
     let name = escaped + 2 * usize::from(quoted);
     let header =
-        "diff --git a/ b/\nnew file mode 100644\nindex 0000000..0000000\n".len() + 2 * name;
+        "diff --git a/ b/\nnew file mode 100644\nindex ..\n".len() + 2 * (name + options.abbrev);
     if text.is_empty() {
         return header;
     }
@@ -355,7 +382,7 @@ fn untracked_patch_size(path: &str, text: &str, count: usize) -> usize {
 fn untracked(
     git: &GitCli,
     file: &mut ParsedDiffFile,
-    budget: Option<&mut usize>,
+    budget: Option<(&mut usize, &PatchOptions)>,
 ) -> std::io::Result<bool> {
     let full = git.cwd().join(&file.path);
     let metadata = fs::symlink_metadata(&full)?;
@@ -375,9 +402,12 @@ fn untracked(
         let text = String::from_utf8_lossy(&bytes);
         let count = text.lines().count();
         file.additions = count as f64;
-        if let Some(remaining) = budget
+        if let Some((remaining, options)) = budget
             && (*remaining == 0
-                || !reserve(remaining, untracked_patch_size(&file.path, &text, count)))
+                || !reserve(
+                    remaining,
+                    untracked_patch_size(&file.path, &text, count, options),
+                ))
         {
             file.status = Some(DiffFileStatus::TooLarge);
             return Ok(true);
@@ -405,6 +435,11 @@ fn untracked(
 mod tests {
     use super::*;
 
+    const DEFAULT_OPTIONS: PatchOptions = PatchOptions {
+        quote_path: true,
+        abbrev: 7,
+    };
+
     #[test]
     fn untracked_budget_without_git() {
         let dir = tempfile::tempdir().unwrap();
@@ -421,7 +456,12 @@ mod tests {
         fs::write(dir.path().join("small"), "hello\n").unwrap();
         let mut file = new_file("small");
         let mut remaining = TOTAL_LIMIT;
-        untracked(&GitCli::new(dir.path()), &mut file, Some(&mut remaining)).unwrap();
+        untracked(
+            &GitCli::new(dir.path()),
+            &mut file,
+            Some((&mut remaining, &DEFAULT_OPTIONS)),
+        )
+        .unwrap();
         assert_eq!(file.hunks.len(), 1);
         assert!(remaining < TOTAL_LIMIT);
     }
@@ -455,9 +495,40 @@ mod tests {
             assert_eq!(patch.code, Some(1));
             let mut remaining = patch.stdout.len();
             let mut file = new_file(path);
-            untracked(&git, &mut file, Some(&mut remaining)).unwrap();
+            untracked(&git, &mut file, Some((&mut remaining, &DEFAULT_OPTIONS))).unwrap();
             assert_eq!(remaining, 0, "{path}");
         }
+    }
+
+    #[test]
+    fn untracked_budget_respects_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.quotePath", "false"]).unwrap();
+        read(&git, &["config", "core.abbrev", "12"]).unwrap();
+        let path = "é.txt";
+        fs::write(dir.path().join(path), "hello\n").unwrap();
+        let patch = git
+            .run(&["diff", "--no-index", "--no-color", "--", "/dev/null", path])
+            .unwrap();
+        assert_eq!(patch.code, Some(1));
+        let mut remaining = patch.stdout.len();
+        let mut file = new_file(path);
+        let options = PatchOptions::read(&git);
+        untracked(&git, &mut file, Some((&mut remaining, &options))).unwrap();
+        assert_eq!(file.hunks.len(), 1);
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn snapshot_keeps_tracked_first_on_collation_ties() {
+        let mut entries = [
+            (new_file("é"), Some("tracked patch")),
+            (new_file("e\u{301}"), None),
+        ];
+        sort_entries(&mut entries, true);
+        assert_eq!(entries[0].1, Some("tracked patch"));
     }
 
     #[test]
