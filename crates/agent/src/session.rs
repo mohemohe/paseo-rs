@@ -397,6 +397,8 @@ fn uses_daemon_login(
 }
 
 struct Relaunch {
+    // Runtime credentials stay out of the command spec and stored session options.
+    http_mcp: Option<Value>,
     image_store: Option<crate::ProviderImageStore>,
     spec: ClaudeCommandSpec,
     initialize_timeout: Duration,
@@ -431,27 +433,44 @@ impl ClaudeAgentSession {
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
-        Self::start_inner(spec, initialize_timeout, None).await
+        Self::start_inner(spec, initialize_timeout, None, None).await
     }
 
     pub async fn start_with_sdk_mcp(
         spec: ClaudeCommandSpec,
         handler: Option<Arc<dyn SdkMcpHandler>>,
     ) -> Result<Self, ClaudeError> {
-        Self::start_inner(spec, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, handler).await
+        Self::start_inner(spec, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, handler, None).await
+    }
+
+    pub async fn start_with_http_mcp(
+        spec: ClaudeCommandSpec,
+        servers: Value,
+    ) -> Result<Self, ClaudeError> {
+        Self::start_inner(
+            spec,
+            DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT,
+            None,
+            Some(servers),
+        )
+        .await
     }
 
     async fn start_inner(
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
         handler: Option<Arc<dyn SdkMcpHandler>>,
+        http_mcp: Option<Value>,
     ) -> Result<Self, ClaudeError> {
         let program = spec.program.display().to_string();
-        let mut session = Self::spawn_uninitialized(handler, spec, initialize_timeout).await?;
+        let mut session =
+            Self::spawn_uninitialized(handler, http_mcp, spec, initialize_timeout).await?;
         let server = session.shared.sdk_mcp.as_ref().map(|h| h.server_name());
         match timeout(
             initialize_timeout,
-            session.control.initialize_with_sdk(server),
+            session
+                .control
+                .initialize_with_mcp(server, session.launch.http_mcp.as_ref()),
         )
         .await
         {
@@ -480,6 +499,7 @@ impl ClaudeAgentSession {
 
     async fn spawn_uninitialized(
         sdk_mcp: Option<Arc<dyn SdkMcpHandler>>,
+        http_mcp: Option<Value>,
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
@@ -581,6 +601,7 @@ impl ClaudeAgentSession {
                     crate::login_shell::var(key).and_then(|v| v.into_string().ok())
                 }),
             launch: Box::new(Relaunch {
+                http_mcp,
                 image_store: None,
                 spec,
                 initialize_timeout,
@@ -763,6 +784,7 @@ impl ClaudeAgentSession {
                 self.launch.spec.clone(),
                 self.launch.initialize_timeout,
                 self.shared.sdk_mcp.clone(),
+                self.launch.http_mcp.clone(),
             ))
             .await?;
             next.control.inherit_plan_resume_mode(&self.control);
@@ -2551,8 +2573,40 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn http_mcp_survives_relaunch() {
+        // Only acknowledge initialize if this child received the runtime header.
+        let script = r#"
+            IFS= read -r request
+            case "$request" in
+                *'"mcpServers"'*'"Authorization":"Bearer test-only"'*) ;;
+                *) exit 1 ;;
+            esac
+            echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-init-0001","response":{"commands":[],"agents":[],"output_style":"","available_output_styles":[],"models":[],"account":{}}}}'
+            read -r next
+        "#;
+        let spec = ClaudeCommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::current_dir().unwrap(),
+            env: Default::default(),
+        };
+        let servers = serde_json::json!({
+            "paseo": {"type":"http", "headers":{"Authorization":"Bearer test-only"}}
+        });
+        let mut session = ClaudeAgentSession::start_with_http_mcp(spec, servers)
+            .await
+            .unwrap();
+        session.force_close().await;
+        session.launch.pending = true;
+        session.ensure_running().await.unwrap();
+        session.force_close().await;
+    }
+
     fn test_launch() -> Box<Relaunch> {
         Box::new(Relaunch {
+            http_mcp: None,
             image_store: None,
             spec: crate::ClaudeCliLauncher::new("test")
                 .build_spec(&Default::default())

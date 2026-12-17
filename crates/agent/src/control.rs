@@ -16,21 +16,6 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-// Scope secrets to the initialize future. They never enter argv, the child
-// environment, or the persisted session options.
-tokio::task_local! {
-    static HTTP_MCP_SERVERS: Value;
-}
-
-impl crate::ClaudeAgentSession {
-    pub async fn start_with_http_mcp(
-        spec: crate::ClaudeCommandSpec,
-        servers: Value,
-    ) -> Result<Self, ClaudeError> {
-        HTTP_MCP_SERVERS.scope(servers, Self::start(spec)).await
-    }
-}
-
 pub(crate) const OBSERVATION_HOOKS: [(&str, &str); 4] = [
     ("PreToolUse", "hook_0"),
     ("PostToolUse", "hook_1"),
@@ -991,12 +976,13 @@ impl ClaudeControlClient {
     }
 
     pub async fn initialize(&self) -> Result<ClaudeInitializeResponse, ClaudeError> {
-        self.initialize_with_sdk(None).await
+        self.initialize_with_mcp(None, None).await
     }
 
-    pub(crate) async fn initialize_with_sdk(
+    pub(crate) async fn initialize_with_mcp(
         &self,
         server: Option<&str>,
+        http_servers: Option<&Value>,
     ) -> Result<ClaudeInitializeResponse, ClaudeError> {
         let mut extra = Map::from_iter([
             (
@@ -1010,8 +996,8 @@ impl ClaudeControlClient {
         ]);
         if let Some(name) = server {
             extra.insert("sdkMcpServers".into(), serde_json::json!([name]));
-        } else if let Ok(servers) = HTTP_MCP_SERVERS.try_with(Clone::clone) {
-            extra.insert("mcpServers".into(), servers);
+        } else if let Some(servers) = http_servers {
+            extra.insert("mcpServers".into(), servers.clone());
         }
         let success = self
             .send_request(

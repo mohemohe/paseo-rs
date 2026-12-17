@@ -22,6 +22,7 @@ pub(super) async fn start(
     spec: ClaudeCommandSpec,
     record: &StoredAgentRecord,
     reason: &'static str,
+    version: Option<&str>,
 ) -> Result<ClaudeAgentSession, ClaudeError> {
     let Some(mcp) = inner.paseo_mcp.get() else {
         return ClaudeAgentSession::start(spec).await;
@@ -30,6 +31,10 @@ pub(super) async fn start(
     if mcp.config().should_start_claude_paseo_mcp().await {
         let password = &mcp.config().password;
         if password.configured()
+            // Like upstream, allow wrappers that report no version.
+            && version
+                .and_then(paseo_agent::parse_claude_code_version)
+                .is_none_or(|v| v >= [2, 1, 326])
             && let Some(servers) = password.runtime_mcp_servers(&record.id)
         {
             return ClaudeAgentSession::start_with_http_mcp(spec, servers).await;
