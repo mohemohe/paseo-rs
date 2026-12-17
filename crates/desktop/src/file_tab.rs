@@ -82,14 +82,24 @@ pub(crate) fn resolve_file_preview_read_target(
         }
         return Some((workspace_root.to_owned(), preview_path.to_owned()));
     }
-    if !workspace_root.is_empty()
-        && crate::file_links::is_absolute_link_path(workspace_root)
-        && is_path_within_root(preview_path, workspace_root)
+    // Directory probes run on the lexically collapsed path; compare and read the same path.
+    let preview_path = collapsed_absolute(preview_path);
+    let workspace_root = (!workspace_root.is_empty()
+        && crate::file_links::is_absolute_link_path(workspace_root))
+    .then(|| collapsed_absolute(workspace_root));
+    if let Some(root) = workspace_root.as_deref()
+        && is_path_within_root(&preview_path, root)
     {
-        return Some((workspace_root.to_owned(), preview_path.to_owned()));
+        return Some((root.to_owned(), preview_path));
     }
-    crate::sidebar_actions::filesystem_root(preview_path)
-        .map(|root| (root, preview_path.to_owned()))
+    crate::sidebar_actions::filesystem_root(&preview_path).map(|root| (root, preview_path))
+}
+
+/// `value` with `.` and `..` folded lexically, using `/` separators.
+fn collapsed_absolute(value: &str) -> String {
+    crate::file_links::collapse_path(std::path::Path::new(value))
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 /// Lines of context kept above a line link's target line.

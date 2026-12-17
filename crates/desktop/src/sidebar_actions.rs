@@ -1973,11 +1973,11 @@ pub(crate) fn open_timeline_link_at(
         }
         return;
     }
-    let inferred = file_links::is_inferred_path_target(target);
+    let inline_code = file_links::is_inline_code_path_target(target);
     let Some((path, lines)) = file_links::file_link_location(target) else {
         return;
     };
-    open_timeline_path(state, server_id, path, lines, cwd, inferred, true);
+    open_timeline_path(state, server_id, path, lines, cwd, inline_code, true);
 }
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
@@ -2047,7 +2047,7 @@ struct TimelineLink {
     resolved: Option<std::path::PathBuf>,
     relative: Option<String>,
     same_host: bool,
-    inferred: bool,
+    inline_code: bool,
     /// A reply link opens paths outside the workspace in the file tab (upstream `openInlineFile`).
     outside_file_tab: bool,
 }
@@ -2074,7 +2074,7 @@ fn open_timeline_path(
     path: String,
     lines: Option<(u64, u64)>,
     cwd: Option<&std::path::Path>,
-    inferred: bool,
+    inline_code: bool,
     outside_file_tab: bool,
 ) {
     state.pending_timeline_link = None;
@@ -2116,7 +2116,7 @@ fn open_timeline_path(
         resolved,
         relative,
         same_host,
-        inferred,
+        inline_code,
         outside_file_tab,
     };
     begin_timeline_link(state, link);
@@ -2259,7 +2259,7 @@ pub(crate) fn filesystem_root(path: &str) -> Option<String> {
         && bytes[1] == b':'
         && matches!(bytes[2], b'/' | b'\\')
     {
-        return Some(format!("{}/", &path[..1]));
+        return Some(format!("{}/", &path[..2]));
     }
     let rest = path.strip_prefix("\\\\")?;
     let mut parts = rest.splitn(3, '\\');
@@ -2298,7 +2298,7 @@ fn finish_timeline_file(state: &mut State, link: TimelineLink) {
                 let query = file_links::relative_lookup_query(
                     &resolved.to_string_lossy().replace('\\', "/"),
                     base,
-                    link.inferred,
+                    link.inline_code,
                 )?;
                 Some((base.to_owned(), query))
             })
@@ -3422,5 +3422,115 @@ mod timeline_link_tests {
             })
             .expect("suffix lookup");
         assert_eq!(request.query, "./Cargo.toml");
+    }
+
+    #[test]
+    fn prose_bare_file_names_open_directly_without_a_suffix_lookup() {
+        let (mut state, commands, _events) = live_link_state();
+        let target = file_links::prose_path_target("Cargo.toml:120");
+        open_timeline_link(&mut state, None, &target);
+        assert!(
+            commands
+                .try_iter()
+                .all(|command| !matches!(command, BridgeCommand::DirectorySuggestions(_)))
+        );
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "Cargo.toml".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn absolute_links_with_dotdot_read_from_the_collapsed_filesystem_root() {
+        let (mut state, commands, _events) = live_link_state();
+        state.workspaces[0].path = "/repo".into();
+        open_timeline_link(&mut state, None, "/repo/../other/notes.md");
+        let read = file_request(&commands);
+        assert!(matches!(
+            &read.operation,
+            crate::bridge::FileOperation::Read {
+                cwd,
+                path,
+                subscribe: true,
+            } if cwd == "/" && path == "/other/notes.md"
+        ));
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "/repo/../other/notes.md".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn filesystem_roots_keep_windows_drive_colons() {
+        assert_eq!(
+            filesystem_root("C:/Users/dev/notes.md").as_deref(),
+            Some("C:/")
+        );
+        assert_eq!(
+            filesystem_root(r"C:\Users\dev\notes.md").as_deref(),
+            Some("C:/")
+        );
+        assert_eq!(filesystem_root("/opt/notes.md").as_deref(), Some("/"));
+        assert_eq!(
+            filesystem_root(r"\\server\share\dir\notes.md").as_deref(),
+            Some(r"\\server\share")
+        );
+        assert_eq!(filesystem_root("relative/notes.md"), None);
+    }
+
+    #[test]
+    fn closing_the_remote_agent_detail_discards_a_pending_timeline_link() {
+        let (mut state, commands, events) = live_link_state();
+        state.row_actions.local = false;
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "manager".into(),
+            ..Default::default()
+        });
+        state.open_remote_agent("peer", "agent-review");
+        assert!(state.remote_agent.is_some());
+        // Drop the watch and page requests sent when opening the detail.
+        let _ = commands.try_iter().count();
+
+        open_timeline_link_at(
+            &mut state,
+            Some("peer"),
+            "docs/api.v2",
+            Some(std::path::Path::new("/remote/ws")),
+        );
+        let (workspace, path, generation) = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::RemoteExplorerList {
+                    workspace,
+                    path,
+                    generation,
+                    ..
+                } => Some((workspace, path, generation)),
+                _ => None,
+            })
+            .expect("remote list directory probe");
+        assert!(state.pending_timeline_link.is_some());
+
+        // Escape, Back and Close all leave the detail through close_remote_agent.
+        state.close_remote_agent();
+        assert!(state.pending_timeline_link.is_none());
+
+        events
+            .send(BridgeEvent::Explorer {
+                workspace,
+                path,
+                generation,
+                result: Err("Requested path is not a directory".into()),
+            })
+            .unwrap();
+        poll(&mut state);
+        assert!(state.file_tab("docs/api.v2").is_none());
+        assert!(!state.explorer_open);
+        assert_eq!(state.active_tab, ActiveTab::Agent);
+        assert!(state.visible_error.is_none());
     }
 }

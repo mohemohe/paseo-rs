@@ -175,26 +175,34 @@ fn prose_path_ranges(run: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// The scheme of a link to a path found in prose or inline code, which opens the path as
-/// written; an authored Markdown link's destination is percent-decoded instead.
-const RAW_PATH_SCHEME: &str = "paseo-path:";
+/// The schemes of links to paths found as written in prose or inline code, which open the path
+/// as written; an authored Markdown link's destination is percent-decoded instead.
+const PROSE_PATH_SCHEME: &str = "paseo-prose:";
+const INLINE_CODE_PATH_SCHEME: &str = "paseo-path:";
 
 /// The link target of a path found as written in the reply's text.
-fn raw_path_target(path: &str) -> String {
-    format!("{RAW_PATH_SCHEME}{path}")
+fn raw_path_target(scheme: &str, path: &str) -> String {
+    format!("{scheme}{path}")
 }
 
-/// Whether a link target was found in prose or inline code, rather than authored as a Markdown
+/// The link target of a path found in prose. Upstream's
+/// `shouldResolveDirectFileThroughSuggestions` runs the daemon's bare-name suffix lookup only for
+/// inline code, not for linkified prose.
+pub(crate) fn prose_path_target(path: &str) -> String {
+    raw_path_target(PROSE_PATH_SCHEME, path)
+}
+
+/// Whether a link target was found in inline code, rather than in prose or an authored Markdown
 /// link destination.
-pub(crate) fn is_inferred_path_target(target: &str) -> bool {
-    target.starts_with(RAW_PATH_SCHEME)
+pub(crate) fn is_inline_code_path_target(target: &str) -> bool {
+    target.starts_with(INLINE_CODE_PATH_SCHEME)
 }
 
 /// The file paths in a run of prose, as links whose target is the path as written.
 pub(crate) fn prose_links(run: &str) -> Vec<TextLink> {
     prose_path_ranges(run)
         .into_iter()
-        .map(|range| TextLink::new(range.clone(), raw_path_target(&run[range])))
+        .map(|range| TextLink::new(range.clone(), prose_path_target(&run[range])))
         .collect()
 }
 
@@ -207,7 +215,7 @@ pub(crate) fn inline_code_target(code: &str) -> Option<String> {
     if is_web_link(code) {
         return crate::browser::validated_url(code);
     }
-    is_path(code).then(|| raw_path_target(code))
+    is_path(code).then(|| raw_path_target(INLINE_CODE_PATH_SCHEME, code))
 }
 
 /// Source ranges let Rune paint the same highlight on plain code, auto-linked
@@ -294,7 +302,10 @@ fn has_scheme(target: &str) -> bool {
 }
 
 fn file_location(target: &str) -> Option<(String, &str)> {
-    if let Some(raw) = target.strip_prefix(RAW_PATH_SCHEME) {
+    if let Some(raw) = target
+        .strip_prefix(INLINE_CODE_PATH_SCHEME)
+        .or_else(|| target.strip_prefix(PROSE_PATH_SCHEME))
+    {
         let (path, suffix) = split_line_suffix(raw.trim());
         return (!path.is_empty()).then(|| (path.to_owned(), suffix));
     }
@@ -536,9 +547,9 @@ fn is_file_looking_assistant_token(value: &str) -> bool {
 /// Upstream `nestedRelativeLookupQuery`: the base-relative query for a path that needs the
 /// daemon's suffix lookup, or `None` when the path escapes the base or is not file-looking.
 /// Authored Markdown links only look up nested relative paths (upstream
-/// `resolveMissingNestedRelativeFile`); `allow_bare` also admits a bare file name, which inferred
-/// inline-code and prose paths look up without a directory separator (upstream
-/// `shouldResolveDirectFileThroughSuggestions` and `isAmbiguousWorkspaceCandidate`).
+/// `resolveMissingNestedRelativeFile`); `allow_bare` also admits a bare file name, which inline
+/// code looks up without a directory separator (upstream `shouldResolveDirectFileThroughSuggestions`
+/// and `isAmbiguousWorkspaceCandidate`). Prose paths stay on the nested-only rule.
 pub(crate) fn relative_lookup_query(
     target_path: &str,
     root: &str,
@@ -726,10 +737,17 @@ pub(crate) fn file_link_help_at(
         .map(str::trim)
         .filter(|base| !base.is_empty())
         .or(workspace);
-    let resolved = resolve_path(base, &path).unwrap_or_else(|| PathBuf::from(&path));
-    let mut help = workspace
-        .and_then(|root| relative_path_to_workspace(root, base, &path))
-        .unwrap_or_else(|| resolved.display().to_string());
+    let home_relative = path == "~" || path.starts_with("~/") || path.starts_with("~\\");
+    let mut help = if home_relative {
+        // Upstream `formatFileLinkTooltipPath` shows `~` paths as written; expanding them with
+        // the local HOME would show a remote host's file under this machine's home.
+        path
+    } else {
+        let resolved = resolve_path(base, &path).unwrap_or_else(|| PathBuf::from(&path));
+        workspace
+            .and_then(|root| relative_path_to_workspace(root, base, &path))
+            .unwrap_or_else(|| resolved.display().to_string())
+    };
     if let Some((start, end)) = line_range(suffix) {
         help.push_str(&format!(":{start}"));
         if end != start {
@@ -778,10 +796,28 @@ mod tests {
             assert_eq!(help(target).as_deref(), Some(expected), "{target}");
         }
         assert_eq!(help("https://example.com"), None);
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         assert_eq!(
-            file_link_help_at(None, None, "~/a.rs").unwrap(),
-            home.join("a.rs").display().to_string()
+            file_link_help_at(None, None, "~/a.rs").as_deref(),
+            Some("~/a.rs")
+        );
+    }
+
+    #[test]
+    fn home_relative_link_help_keeps_the_tilde_for_remote_workspaces() {
+        for target in [
+            "~/notes.md:3",
+            "paseo-path:~/notes.md:3",
+            "paseo-prose:~/notes.md:3",
+        ] {
+            assert_eq!(
+                file_link_help_at(Some("/srv/repo"), Some("/srv/ws"), target).as_deref(),
+                Some("~/notes.md:3"),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            file_link_help_at(Some("/repo"), None, "~").as_deref(),
+            Some("~")
         );
     }
 
@@ -929,7 +965,7 @@ mod tests {
                 Some("schema/x.md")
             );
         }
-        // Bare names only search when the caller admits inferred link text.
+        // Bare names only search when the caller admits inline-code link text.
         assert_eq!(
             relative_lookup_query("/Users/test/project/file.ts", root, false),
             None

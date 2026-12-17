@@ -3701,6 +3701,7 @@ impl State {
 
     pub(crate) fn close_remote_agent(&mut self) {
         if self.remote_agent.take().is_some() {
+            self.pending_timeline_link = None;
             self.send_unwatch_remote_agent();
             self.remote_agent_refresh_pending = false;
             self.sync_composer_owner();
