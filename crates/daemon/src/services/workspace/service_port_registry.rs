@@ -152,20 +152,29 @@ impl Registry {
 mod tests {
     use super::*;
     use paseo_core::config::ServicePortAllocation;
-    #[tokio::test]
-    async fn dynamic_ownership_and_rollback() {
-        let registry = Registry::default();
-        let p = super::super::scripts::free_port().unwrap();
-        let policy = ServicePortAllocation {
-            range: Some(format!("{p}-{p}")),
-            port_script: None,
-        };
-        let a = Allocator {
-            policy: Some(&policy),
+
+    fn single_port_allocator(policy: &ServicePortAllocation) -> Allocator<'_> {
+        Allocator {
+            available_port: Some(12345),
+            policy: Some(policy),
             cwd: ".",
             workspace_id: "one",
             branch: "",
-        };
+        }
+    }
+
+    fn single_port_policy() -> ServicePortAllocation {
+        ServicePortAllocation {
+            range: Some("12345-12345".into()),
+            port_script: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_ownership_and_rollback() {
+        let registry = Registry::default();
+        let policy = single_port_policy();
+        let a = single_port_allocator(&policy);
         let other = Allocator {
             workspace_id: "two",
             ..a
@@ -184,9 +193,27 @@ mod tests {
         drop(lease);
         assert_eq!(
             registry.reserve(&a, "b", &HashSet::new()).await.unwrap().0,
-            p
+            12345
         );
     }
+
+    #[tokio::test]
+    async fn cloned_plan_keeps_port_reserved_until_last_release() {
+        let registry = Registry::default();
+        let policy = single_port_policy();
+        let a = single_port_allocator(&policy);
+        let local = HashSet::new();
+        let (port, lease) = registry.reserve(&a, "a", &local).await.unwrap();
+        let mut plan = Plan::default();
+        plan.ports.insert("a".into(), port);
+        plan.leases.insert("a".into(), lease);
+        let copy = plan.clone();
+        plan.release("a");
+        assert!(registry.reserve(&a, "b", &local).await.is_err());
+        drop(copy);
+        assert_eq!(registry.reserve(&a, "b", &local).await.unwrap().0, port);
+    }
+
     #[test]
     fn service_env_names() {
         assert_eq!(env_name("--api... v2_"), "API_V2");
