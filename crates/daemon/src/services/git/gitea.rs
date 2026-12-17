@@ -53,7 +53,7 @@ fn http_status(output: &CommandOutput) -> Option<u16> {
 }
 
 fn retry_delay(value: &str, now: u64) -> Option<u64> {
-    use paseo_core::home::time::{OffsetDateTime, PrimitiveDateTime, format_description};
+    use paseo_core::home::time::{Date, OffsetDateTime, PrimitiveDateTime, format_description};
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds);
     }
@@ -77,19 +77,34 @@ fn retry_delay(value: &str, now: u64) -> Option<u64> {
         if year.len() != 2 || !year.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let current_year: i32 = i64::try_from(now)
+        let two_digit: i32 = year.parse().ok()?;
+        let now_date = i64::try_from(now)
             .ok()
             .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
-            .map_or(1970, |date| date.year());
-        let two_digit: i32 = year.parse().ok()?;
-        let mut resolved = current_year.div_euclid(100) * 100 + two_digit;
-        if resolved > current_year + 50 {
-            resolved -= 100;
-        }
-        parse(
-            &format!("{prefix}-{resolved:04} {clock}"),
-            "[weekday repr:long], [day]-[month repr:short]-[year] [hour]:[minute]:[second] GMT",
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let century = now_date.year().div_euclid(100) * 100;
+        // RFC 9110 5.6.7: pick the latest candidate (century - 100, century,
+        // century + 100 + yy) not more than 50 years after now, compared by instant.
+        let cutoff_date = Date::from_calendar_date(
+            now_date.year() + 50,
+            now_date.month(),
+            now_date.day(),
         )
+        .or_else(|_| Date::from_calendar_date(now_date.year() + 50, now_date.month(), 28))
+        .ok()?;
+        let cutoff = PrimitiveDateTime::new(cutoff_date, now_date.time())
+            .assume_utc()
+            .unix_timestamp();
+        let pattern =
+            "[weekday repr:long], [day]-[month repr:short]-[year] [hour]:[minute]:[second] GMT";
+        [century - 100, century, century + 100]
+            .into_iter()
+            .filter_map(|base| {
+                let candidate = base + two_digit;
+                let date = parse(&format!("{prefix}-{candidate:04} {clock}"), pattern)?;
+                (date.assume_utc().unix_timestamp() <= cutoff).then_some(date)
+            })
+            .max_by_key(|date| date.assume_utc().unix_timestamp())
     })?;
     Some((date.assume_utc().unix_timestamp().max(0) as u64).saturating_sub(now))
 }
@@ -156,6 +171,11 @@ impl OriginPause {
 }
 
 // Reserve a whole poll, including all of its individual tea requests.
+enum StatusLoginError {
+    Auth(ForgeAuthState),
+    Paused(String),
+}
+
 pub(super) struct StatusPoll {
     origin: String,
     probe: bool,
@@ -291,6 +311,18 @@ impl Tea<'_> {
         self.login_with(host, base.as_deref(), project.as_deref())
     }
 
+    // Background status polls must not probe a paused installation. Explicit
+    // operations keep using `login_with_remote` without pause checks.
+    fn login_with_remote_status(
+        &self,
+        host: &str,
+        remote: Option<&str>,
+    ) -> Result<(String, Option<String>), StatusLoginError> {
+        let base = remote.and_then(remote_base);
+        let project = remote.and_then(super::forge::gitea_repo);
+        self.login_with_selection_paused(host, base.as_deref(), project.as_deref(), false, true)
+    }
+
     // PR writes only pin a login when the installation is unambiguous, matching
     // upstream's reliance on tea's inference otherwise.
     fn login_with_remote_write(
@@ -319,24 +351,65 @@ impl Tea<'_> {
         project: Option<&str>,
         write: bool,
     ) -> Result<(String, Option<String>), ForgeAuthState> {
+        self.login_with_selection_paused(host, preferred_origin, project, write, false)
+            .map_err(|error| match error {
+                StatusLoginError::Auth(state) => state,
+                StatusLoginError::Paused(_) => ForgeAuthState::Unauthenticated,
+            })
+    }
+
+    fn login_with_selection_paused(
+        &self,
+        host: &str,
+        preferred_origin: Option<&str>,
+        project: Option<&str>,
+        write: bool,
+        pause_aware: bool,
+    ) -> Result<(String, Option<String>), StatusLoginError> {
         use ForgeAuthState::{CliMissing, Unauthenticated};
         let out = self
             .run(&["login", "list", "-o", "json"])
             .map_err(|err| match err.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => CliMissing,
-                _ => Unauthenticated,
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                    StatusLoginError::Auth(CliMissing)
+                }
+                _ => StatusLoginError::Auth(Unauthenticated),
             })?;
         if !out.success {
-            return Err(Unauthenticated);
+            return Err(StatusLoginError::Auth(Unauthenticated));
         }
-        let logins: Vec<Value> = serde_json::from_str(&out.stdout).map_err(|_| Unauthenticated)?;
+        let logins: Vec<Value> = serde_json::from_str(&out.stdout)
+            .map_err(|_| StatusLoginError::Auth(Unauthenticated))?;
+        if pause_aware && preferred_origin.is_none() {
+            // SSH login discovery probes each candidate installation. Skip the
+            // whole discovery while any candidate origin is paused.
+            let host = normalized(host);
+            let paused = logins.iter().find_map(|login| {
+                let name = login["name"].as_str().filter(|s| !s.is_empty())?;
+                let origin = login["url"].as_str().and_then(installation_base)?;
+                let url_host = login["url"]
+                    .as_str()
+                    .and_then(|url| parse_git_remote_location(&format!("{url}/repo")))
+                    .map(|url| url.host);
+                let matches = [Some(name), login["ssh_host"].as_str(), url_host.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| normalized(s) == host);
+                (matches && StatusPoll::deferred_until(&origin).is_some()).then_some(origin)
+            });
+            if let Some(origin) = paused {
+                return Err(StatusLoginError::Paused(format!(
+                    "Gitea rate limit reached for {origin}."
+                )));
+            }
+        }
         let probe = |name: &str, project: &str| self.probe_repo(name, project);
         let selected = if write {
             Self::select_login_for_write_with(logins, host, preferred_origin, project, probe)
         } else {
             Self::select_login_with(logins, host, preferred_origin, project, probe)
         };
-        selected.ok_or(Unauthenticated)
+        selected.ok_or(StatusLoginError::Auth(Unauthenticated))
     }
 
     fn probe_repo(&self, login: &str, project: &str) -> bool {
@@ -458,6 +531,9 @@ impl TeaRead<'_> {
         if let Some(error) = http_error(&out) {
             if let Some(origin) = self.status_origin.filter(|_| error.rate_limited) {
                 pause_status_origin(origin, error.retry_after);
+            }
+            if error.rate_limited {
+                return Err("Gitea API returned HTTP 429".into());
             }
             if let Some(code) = error.status {
                 return Err(format!("Gitea API returned HTTP {code}"));
@@ -1138,10 +1214,17 @@ pub(super) fn poll_status(
     let tea = Tea { program, cwd };
     let mut snapshot = ForgeSnapshot::new(ForgeAuthState::Authenticated, Some(brand.into()));
     let remote_origin = facts.remote_url.as_deref().and_then(remote_base);
-    let (login, login_origin) = match tea.login_with_remote(host, facts.remote_url.as_deref()) {
-        Ok(login) => login,
-        Err(auth) => return (ForgeSnapshot::new(auth, Some(brand.into())), None),
-    };
+    let (login, login_origin) =
+        match tea.login_with_remote_status(host, facts.remote_url.as_deref()) {
+            Ok(login) => login,
+            Err(StatusLoginError::Auth(auth)) => {
+                return (ForgeSnapshot::new(auth, Some(brand.into())), None);
+            }
+            Err(StatusLoginError::Paused(error)) => {
+                snapshot.error = Some(error);
+                return (snapshot, None);
+            }
+        };
     // The selected tea endpoint also identifies the HTTP origin for SSH remotes.
     let base = login_origin
         .or(remote_origin)
@@ -1593,6 +1676,60 @@ esac
     }
 
     #[test]
+    #[cfg(unix)]
+    fn paused_origin_skips_login_probe_during_status_poll() {
+        use crate::services::git::snapshot::UpstreamStatus;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let host = "paused-probe-498.example";
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"g","url":"https://paused-probe-498.example/gitea","ssh_host":"paused-probe-498.example"},{"name":"f","url":"https://paused-probe-498.example/forgejo","ssh_host":"paused-probe-498.example"}]\n';;
+  "api --login g -i repos/o/r") printf 'HTTP/1.1 200 OK\r\n\r\n{}';;
+  "api --login f -i repos/o/r") printf 'HTTP/1.1 200 OK\r\n\r\n{}';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let paused = installation_base(&format!("https://{host}/gitea")).unwrap();
+        pause_status_origin(&paused, Some(60));
+        let facts = GitFacts {
+            repo_root: "/repo".to_owned(),
+            main_repo_root: None,
+            current_branch: Some("main".to_owned()),
+            remote_url: Some(format!("git@{host}:o/r.git")),
+            is_paseo_owned_worktree: false,
+            is_dirty: Some(false),
+            base_ref: None,
+            base_ref_exact: None,
+            has_stored_base_ref: false,
+            comparison_base_ref: None,
+            default_base_ref: None,
+            base_ref_branch: None,
+            ahead_behind: None,
+            upstream: UpstreamStatus::None,
+            pull_remote: None,
+            push_remote: None,
+            diff_stat: None,
+            head_sha: None,
+            pull_request_target: None,
+            git_dirs: None,
+        };
+        let (snapshot, _) = poll_status(&program, dir.path(), host, "gitea", &facts);
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        assert!(!calls.contains("repos/o/r"), "{calls}");
+        let expected = format!("Gitea rate limit reached for {paused}.");
+        assert_eq!(snapshot.error.as_deref(), Some(expected.as_str()));
+        STATUS_PAUSES.lock().unwrap().remove(&paused);
+    }
+
+    #[test]
     fn retry_after_accepts_http_date_and_seconds() {
         let date = "Wed, 21 Oct 2015 07:28:00 GMT";
         assert_eq!(retry_delay(date, 1_445_412_420), Some(60));
@@ -1637,6 +1774,27 @@ esac
             Some(1_387_615_777)
         );
         assert_eq!(retry_delay("Tuesday, 06-Dec-77 08:49:37 GMT", now), Some(0));
+    }
+
+    #[test]
+    fn rfc850_two_digit_year_uses_timestamp_boundary() {
+        let now = 1_797_465_600; // 2026-12-17T00:00:00Z
+        // 2076-12-18 is more than 50 years after now, so it resolves to 1976.
+        assert_eq!(
+            retry_delay("Saturday, 18-Dec-76 08:49:37 GMT", now),
+            Some(0)
+        );
+        // Exactly 50 years after now is still within range and remains future.
+        assert_eq!(
+            retry_delay("Thursday, 17-Dec-76 00:00:00 GMT", now),
+            Some(1_577_923_200)
+        );
+        // Cross-century candidate: in 2090, 05 resolves to 2105, not 2005.
+        let now_2090 = 3_786_912_000; // 2090-01-01T00:00:00Z
+        assert_eq!(
+            retry_delay("Saturday, 05-Dec-05 08:49:37 GMT", now_2090),
+            Some(502_534_177)
+        );
     }
 
     #[test]
