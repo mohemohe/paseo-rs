@@ -1280,6 +1280,83 @@ async fn workspaces_create_initial_agent_uses_cwd_parent_and_selected_ids() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_create_initial_agent_inherits_same_host_parent_background() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_plugin_source(home.path(), source.path(), "paseo-api", EXTENDED_SOURCE);
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let parent = client
+        .request(
+            json!({
+                "type": "agent.create.request",
+                "config": {
+                    "provider": "claude",
+                    "cwd": dir.path(),
+                    "model": "claude-sonnet-4-5",
+                },
+                "background": true,
+                "env": {"PASEO_FAKE_CLAUDE_SCRIPT": "permission-allow"},
+            }),
+            "agent.create.response",
+        )
+        .await;
+    assert!(parent["agent"]["id"].is_string(), "{parent}");
+    assert_eq!(parent["agent"]["background"], true, "{parent}");
+    let parent_id = parent["agent"]["id"].as_str().unwrap();
+    install_plugin(&mut client, source.path()).await;
+
+    let agent_id = uuid::Uuid::new_v4().to_string();
+    let reply = invoke(
+        &mut client,
+        "create_workspace",
+        json!({
+            "source": {"kind": "directory", "path": dir.path()},
+            "agent": {
+                "agentId": agent_id,
+                "cwd": dir.path().to_string_lossy(),
+                "config": {"provider": "claude/claude-sonnet-4-5"},
+                "parent": parent_id,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert!(reply["id"].is_string(), "{reply}");
+
+    let fetched = client
+        .request(
+            json!({"type": "fetch_agent_request", "agentId": agent_id}),
+            "fetch_agent_response",
+        )
+        .await;
+    let agent = &fetched["agent"];
+    assert_eq!(agent["id"], agent_id, "{fetched}");
+    assert_eq!(agent["background"], true, "{fetched}");
+    assert_eq!(
+        agent["labels"]["paseo.parent-agent-id"], parent_id,
+        "{fetched}"
+    );
+
+    let visible = client
+        .request(
+            json!({"type": "fetch_agents_request"}),
+            "fetch_agents_response",
+        )
+        .await;
+    assert!(
+        !visible["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["agent"]["id"] == agent_id.as_str()),
+        "background child must stay out of the default list: {visible}"
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspaces_create_generates_idempotency_key_independently_of_request_id() {
     let home = tempfile::tempdir().unwrap();
     let first_dir = tempfile::tempdir().unwrap();

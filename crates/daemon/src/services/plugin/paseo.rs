@@ -938,21 +938,6 @@ async fn workspaces_create(
         );
     }
     options.remove("onEvent");
-    if let Some(agent) = options.get_mut("agent").and_then(Value::as_object_mut) {
-        // The embedded workspace-agent creation path rejects callerAgentId,
-        // so keep the parent relationship as the label upstream records.
-        if let Some(caller) = agent.remove("callerAgentId")
-            && let Some(caller) = caller.as_str().filter(|id| !id.is_empty())
-            && let Some(labels) = agent
-                .entry("labels")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-        {
-            labels
-                .entry("paseo.parent-agent-id")
-                .or_insert_with(|| json!(caller));
-        }
-    }
     let request_id = take_request_id(&mut options)?;
     if !options.get("idempotencyKey").is_some_and(Value::is_string) {
         options.insert(

@@ -44,7 +44,7 @@ impl AgentService {
         workspace: &WorkspaceDescriptor,
         agent_id: &str,
         request_id: &str,
-        prepared: WorkspacePrompt,
+        mut prepared: WorkspacePrompt,
     ) -> Result<AgentLaunch, String> {
         if workspace.workspace_directory.is_empty() {
             return Err("Created workspace has no directory".to_owned());
@@ -66,7 +66,7 @@ impl AgentService {
         if fields.config.provider != "claude" {
             return Err("provider not supported by paseo-rs MVP".to_owned());
         }
-        let request = AgentCreateRequest {
+        let mut request = AgentCreateRequest {
             fields,
             agent_id: Some(UuidString::new(agent_id)?),
             request_id: request_id.to_owned(),
@@ -78,7 +78,29 @@ impl AgentService {
             attachments: agent.attachments,
             subscribe: None,
         };
-        validate_create_request_supported(&request)?;
+        validate_public_create(&request)?;
+        if let Some(id) = request
+            .fields
+            .caller_agent_id
+            .clone()
+            .filter(|id| !id.is_empty())
+        {
+            let live = self.has_live_agent(&id).await;
+            let caller = self
+                .inner
+                .workspace_updates
+                .agent_caller(id.clone(), live)
+                .await?;
+            request
+                .fields
+                .labels
+                .insert("paseo.parent-agent-id".into(), id.clone());
+            request.fields.background = request
+                .fields
+                .background
+                .or(caller.background.filter(|value| *value));
+            prepared.prompt.set_caller(NonEmptyString::new(id)?);
+        }
         self.start_creation(request, Some(prepared), None).await
     }
 }
