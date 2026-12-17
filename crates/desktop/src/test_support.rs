@@ -274,6 +274,24 @@ pub fn open_remote_agent(state: &mut State, server_id: &str, agent_id: &str) {
     state.open_remote_agent(server_id, agent_id);
 }
 
+/// Open a timeline reply link from an agent on `server_id` with its `cwd`.
+pub fn open_timeline_link_at(
+    state: &mut State,
+    server_id: Option<&str>,
+    target: &str,
+    cwd: Option<&std::path::Path>,
+) {
+    crate::sidebar_actions::open_timeline_link_at(state, server_id, target, cwd);
+}
+
+/// The loaded text of the selected workspace's open file tab, when it has loaded.
+pub fn file_tab_text(state: &State, path: &str) -> Option<String> {
+    state
+        .file_tab(path)
+        .filter(|file| file.loaded())
+        .map(|file| file.edit.text.clone())
+}
+
 /// The status of the open remote agent view, if any.
 pub fn remote_agent_status(state: &State) -> Option<crate::state::AgentStatus> {
     state.remote_agent.as_ref().map(|view| view.session.status)

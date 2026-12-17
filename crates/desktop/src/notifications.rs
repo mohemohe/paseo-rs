@@ -713,6 +713,7 @@ mod tests {
         crate::state::RemoteAgentView {
             server_id: "remote".into(),
             agent_id: agent_id.into(),
+            workspace_id: None,
             host_label: "Remote".into(),
             request_id: 0,
             loading,

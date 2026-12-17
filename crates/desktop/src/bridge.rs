@@ -93,7 +93,8 @@ mod schedule_host;
 mod tls_endpoints;
 pub(crate) use host_settings::{RestartEvidence, restart_complete};
 use host_settings::{
-    host_client, manager_client, remote_settings, restart_host, server_info_view, update_host,
+    host_client, host_dedicated_client, manager_client, remote_settings, restart_host,
+    server_info_view, update_host,
 };
 mod queue;
 
@@ -537,6 +538,7 @@ async fn probe_diagnostics_host(
         request_id,
         result: report,
     });
+    client.completed();
     events
 }
 
@@ -1610,9 +1612,20 @@ pub enum FileOperation {
     Close,
 }
 
+/// Bytes of a daemon-classified image file, shown read-only by the file tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFile {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub size: u64,
+    pub modified_at: String,
+    pub revision: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileReply {
     Content(paseo_protocol::FileExplorerFile),
+    Image(ImageFile),
     ReadOnly(&'static str),
     Written(paseo_protocol::FileWriteResult),
 }
@@ -1666,10 +1679,8 @@ impl FileRequest {
                     subscriptions.insert(self.subscription_id.clone(), response.subscription_id);
                     match response.initial {
                         FileVersion::Ready { size, kind, .. } => {
-                            if matches!(
-                                kind,
-                                Some(FileVersionKind::Binary | FileVersionKind::Image)
-                            ) {
+                            // A daemon-classified image is read as bytes and previewed by the tab.
+                            if matches!(kind, Some(FileVersionKind::Binary)) {
                                 return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                             }
                             if size > MAX_DISPLAY_BYTES {
@@ -1703,6 +1714,15 @@ impl FileRequest {
                         };
                     }
                 };
+                if file.mime.starts_with("image/") {
+                    return Ok(FileReply::Image(ImageFile {
+                        bytes: file.bytes,
+                        mime_type: file.mime,
+                        size: file.size,
+                        modified_at: file.modified_at,
+                        revision: file.revision,
+                    }));
+                }
                 if file.encoding != paseo_protocol::FileTransferEncoding::Utf8 {
                     return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                 }
@@ -4150,6 +4170,8 @@ pub struct ArchivedTimelinePage {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteAgentPage {
     pub title: Option<String>,
+    /// The workspace owning the agent on its host (upstream `context.workspaceId`).
+    pub workspace_id: Option<String>,
     pub provider: Option<String>,
     pub status: Option<crate::state::AgentStatus>,
     pub cwd: Option<String>,
@@ -4842,6 +4864,8 @@ struct ComposerConnector {
     timeout: Duration,
     /// Live workspace subscriptions for the other hosts' sidebar directories.
     host_directories: host_remote_data::HostDirectories,
+    /// Idle routed connections to other hosts, reused across requests (#587).
+    host_clients: host_settings::HostClientPool,
 }
 
 impl ComposerConnector {
@@ -6373,6 +6397,7 @@ async fn establish_session(
             home: options.home.clone(),
             timeout: options.connect_timeout,
             host_directories: host_remote_data::HostDirectories::new(events.clone(), waker.clone()),
+            host_clients: host_settings::host_client_pool(),
         },
         connect_listen: ConnectListen::new(endpoint),
         local_daemon: local_daemon && host.is_none(),
@@ -6472,11 +6497,12 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         BridgeCommand::SetHostDaemonConfig { server_id, patch } => {
             let result = async {
                 let patch = serde_json::from_value(patch).map_err(|e| e.to_string())?;
-                let config = host_client(connector, &server_id)
-                    .await?
+                let mut client = host_client(connector, &server_id).await?;
+                let config = client
                     .set_daemon_config(patch)
                     .await
                     .map_err(|e| connected_host_error(connector.lang.get(), e))?;
+                client.completed();
                 serde_json::to_value(config).map_err(|e| e.to_string())
             }
             .await;
@@ -6604,6 +6630,7 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                         .await
                         .map(provider_config)
                         .map_err(|error| error.to_string());
+                    client.completed();
                     (entries, config)
                 }
                 Err(error) => (Err(error.clone()), Err(error)),
@@ -6618,12 +6645,14 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         BridgeCommand::PatchHostProviders { server_id, patch } => {
             let removed = patch.extra.contains_key("removeProviders");
             let result = async {
-                host_client(connector, &server_id)
-                    .await?
+                let mut client = host_client(connector, &server_id).await?;
+                let result = client
                     .set_daemon_config(patch)
                     .await
                     .map(|config| Some(provider_config(config)))
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string());
+                client.completed();
+                result
             }
             .await;
             BridgeEvent::HostProviderChange {
@@ -9077,14 +9106,16 @@ async fn run_connected(
                             cache.host_tasks.spawn(async move {
                                 let event = match host_client(&connector, &server_id).await {
                                     Ok(mut client) => {
-                                        bridge_composer::fetch_providers(
+                                        let event = bridge_composer::fetch_providers(
                                             &mut client,
                                             cwd,
                                             generation,
                                             if_none_match,
                                             None,
                                         )
-                                        .await
+                                        .await;
+                                        client.completed();
+                                        event
                                     }
                                     Err(message) => BridgeEvent::ProvidersFailed {
                                         generation,
@@ -9108,14 +9139,15 @@ async fn run_connected(
                                 let model = query.model.clone();
                                 let event = match host_client(&connector, &server_id).await {
                                     Ok(mut client) => {
-                                        match bridge_composer::remote_agent_controls(
+                                        let controls = bridge_composer::remote_agent_controls(
                                             &connector.lang,
                                             &mut client,
                                             query,
                                             options,
                                         )
-                                        .await
-                                        {
+                                        .await;
+                                        client.completed();
+                                        match controls {
                                             Ok(toggles) => {
                                                 BridgeEvent::RemoteAgentControlsLoaded {
                                                     server_id,
@@ -9156,7 +9188,7 @@ async fn run_connected(
                             cache.host_tasks.spawn(async move {
                                 let event = match host_client(&connector, &server_id).await {
                                     Ok(mut client) => {
-                                        bridge_composer::upload_file(
+                                        let event = bridge_composer::upload_file(
                                             &mut client,
                                             attachment_id,
                                             path,
@@ -9164,7 +9196,9 @@ async fn run_connected(
                                             mime_type,
                                             &connector.lang,
                                         )
-                                        .await
+                                        .await;
+                                        client.completed();
+                                        event
                                     }
                                     Err(message) => BridgeEvent::FileUploadFinished {
                                         attachment_id,
@@ -9181,7 +9215,11 @@ async fn run_connected(
                             cache.host_tasks.spawn(async move {
                                 let event = match host_client(&connector, &server_id).await {
                                     Ok(mut client) => {
-                                        bridge_composer::list_commands(&mut client, request).await
+                                        let event =
+                                            bridge_composer::list_commands(&mut client, request)
+                                                .await;
+                                        client.completed();
+                                        event
                                     }
                                     Err(_) => BridgeEvent::ListCommands {
                                         request_id: request.request_id,
@@ -9198,8 +9236,12 @@ async fn run_connected(
                             cache.host_tasks.spawn(async move {
                                 let event = match host_client(&connector, &server_id).await {
                                     Ok(mut client) => {
-                                        bridge_composer::directory_suggestions(&mut client, request)
-                                            .await
+                                        let event = bridge_composer::directory_suggestions(
+                                            &mut client, request,
+                                        )
+                                        .await;
+                                        client.completed();
+                                        event
                                     }
                                     Err(_) => BridgeEvent::DirectorySuggestions {
                                         request_id: request.request_id,
@@ -9228,8 +9270,14 @@ async fn run_connected(
                                             path: path.clone(),
                                             generation,
                                         };
-                                        execute_explorer(&mut client, &command, &connector.lang)
-                                            .await
+                                        let result = execute_explorer(
+                                            &mut client,
+                                            &command,
+                                            &connector.lang,
+                                        )
+                                        .await;
+                                        client.completed();
+                                        result
                                     }
                                     Err(message) => Err(message),
                                 };
@@ -10318,6 +10366,7 @@ async fn run_composer_command(
                         lang,
                     )
                     .await;
+                    peer.completed();
                     match answer {
                         BridgeEvent::AgentConfigFinished { error, notice, .. } => {
                             BridgeEvent::RemoteAgentConfigFinished {
@@ -10390,14 +10439,17 @@ async fn run_composer_command(
             } else {
                 match host_client(&connector, &request.server_id).await {
                     Ok(mut peer) if peer.server_info().server_id.as_str() == request.server_id => {
-                        peer.read_file_bytes(
-                            &request.cwd,
-                            &request.path,
-                            Some(bridge_composer::MAX_MESSAGE_IMAGE_BYTES),
-                        )
-                        .await
-                        .ok()
-                        .map(|file| file.bytes)
+                        let bytes = peer
+                            .read_file_bytes(
+                                &request.cwd,
+                                &request.path,
+                                Some(bridge_composer::MAX_MESSAGE_IMAGE_BYTES),
+                            )
+                            .await
+                            .ok()
+                            .map(|file| file.bytes);
+                        peer.completed();
+                        bytes
                     }
                     _ => None,
                 }
@@ -10416,7 +10468,10 @@ async fn run_composer_command(
                 let server = server_id.as_deref().unwrap_or_default();
                 match host_client(&connector, server).await {
                     Ok(mut peer) if peer.server_info().server_id.as_str() == server => {
-                        bridge_composer::fetch_message_image(&mut peer, server_id, path).await
+                        let event =
+                            bridge_composer::fetch_message_image(&mut peer, server_id, path).await;
+                        peer.completed();
+                        event
                     }
                     _ => BridgeEvent::MessageImageFailed { server_id, path },
                 }
@@ -14177,9 +14232,9 @@ async fn remote_agent_page(
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
     let mut directory = remote_projection_directory(lang);
-    remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory)
-        .await
-        .map_err(RemoteAgentPageError::message)
+    let page = remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory).await;
+    client.completed();
+    page.map_err(RemoteAgentPageError::message)
 }
 
 /// Reads one page on an existing client and projects it through `directory`, which keeps the
@@ -14277,6 +14332,9 @@ async fn remote_agent_page_on(
         title: snapshot
             .as_ref()
             .and_then(|agent| agent.title.as_option().cloned()),
+        workspace_id: snapshot
+            .as_ref()
+            .and_then(|agent| agent.workspace_id.clone()),
         provider: snapshot
             .as_ref()
             .map(|agent| provider_label(&agent.provider)),
@@ -14423,8 +14481,9 @@ async fn remote_send_message(
     let response = client
         .request_with_timeout(message, &request_id, SEND_AGENT_MESSAGE_TIMEOUT)
         .await
-        .map_err(|error| connected_host_error(lang, error))?;
-    let result = match response {
+        .map_err(|error| connected_host_error(lang, error));
+    client.completed();
+    let result = match response? {
         SessionOutboundMessage::SendAgentMessageResponse { payload } => {
             let payload = *payload;
             let error = payload.error.into_option();
@@ -14476,10 +14535,12 @@ async fn remote_respond_permission(
     if !client.owned_subscriptions() {
         // A legacy host resolves the permission on its session events and need not answer this
         // connection (upstream `respondToPermission`); the live subscription reflects it.
-        return client
+        let result = client
             .send(message)
             .await
             .map_err(|error| connected_host_error(lang, error));
+        client.completed();
+        return result;
     }
     match client
         .request_with_timeout(message, permission_id, WAIT)
@@ -14511,11 +14572,13 @@ async fn remote_rewind_agent(
     if client.server_info().server_id.as_str() != server_id {
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
-    client
+    let result = client
         .rewind_agent(agent_id, message_id, mode)
         .await
         .map(|_| ())
-        .map_err(|error| client_error_parts(lang, error).1)
+        .map_err(|error| client_error_parts(lang, error).1);
+    client.completed();
+    result
 }
 
 async fn remote_agent_attention_clear(
@@ -14531,8 +14594,9 @@ async fn remote_agent_attention_clear(
     let response = client
         .clear_agent_attention(paseo_protocol::AgentIds::One(agent_id.to_owned()))
         .await
-        .map_err(|error| client_error_parts(lang, error).1)?;
-    attention_clear_result(agent_id, response)
+        .map_err(|error| client_error_parts(lang, error).1);
+    client.completed();
+    attention_clear_result(agent_id, response?)
 }
 
 fn agent_status(snapshot: &AgentSnapshot) -> AgentStatus {

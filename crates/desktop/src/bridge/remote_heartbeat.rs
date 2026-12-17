@@ -126,7 +126,7 @@ async fn run(
     updates: tokio_mpsc::UnboundedReceiver<RemoteHeartbeat>,
     emit: Emit,
 ) {
-    let Ok(client) = host_client(&connector, &server_id).await else {
+    let Ok(client) = host_dedicated_client(&connector, &server_id).await else {
         return;
     };
     if client.server_info().server_id.as_str() != server_id {

@@ -3599,6 +3599,7 @@ mod tests {
         state.remote_agent = Some(crate::state::RemoteAgentView {
             server_id: "remote".into(),
             agent_id: "agent-remote".into(),
+            workspace_id: None,
             host_label: "Build".into(),
             request_id: 1,
             loading: false,

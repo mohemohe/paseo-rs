@@ -4198,6 +4198,140 @@ async fn stop_withdraws_queued_prompt_before_starting_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_interrupts_running_turn_while_withdrawing_queued_prompt() {
+    let Some(_) =
+        require_fake_claude("stop_interrupts_running_turn_while_withdrawing_queued_prompt")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record = workdir.path().join("fake-claude-record");
+    let mut create = create_agent_message(
+        "create-stop-interrupt-withdraw",
+        &cwd,
+        "interrupt-late-queued-starts",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "create-stop-interrupt-withdraw", create).await;
+
+    send_prompt(&mut client, "send-first", &id, "first prompt").await;
+    let first_response = receive_send_response(&mut client, "send-first").await;
+    assert_eq!(
+        first_response["payload"]["accepted"], true,
+        "{first_response}"
+    );
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut client, &id, "running").await;
+
+    // The interrupting send leaves the second prompt queued unstarted in Claude.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-pending",
+        &id,
+        "pending prompt",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 2).await;
+    let pending_uuid = recorded_user_frames(&record)[1]["uuid"]
+        .as_str()
+        .expect("pending prompt uuid")
+        .to_owned();
+
+    // A steer keeps a turn bound to the live session, so Stop still has to interrupt
+    // Claude after withdrawing the queued prompt.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-steer",
+        &id,
+        "steer prompt",
+        None,
+        Some("steer"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 3).await;
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"cancel_agent_request","requestId":"stop-interrupt","agentId":id.as_str()
+        }),
+    )
+    .await;
+    let mut pending_response = None;
+    let cancel = bounded(async {
+        loop {
+            let message = receive_session_message(&mut client).await;
+            if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("stop-interrupt")
+            {
+                return message;
+            }
+            if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("send-pending")
+            {
+                pending_response = Some(message);
+            }
+        }
+    })
+    .await;
+    assert!(
+        cancel.pointer("/payload/error").is_some_and(Value::is_null),
+        "{cancel}"
+    );
+    let pending_response = match pending_response {
+        Some(response) => response,
+        None => receive_send_response(&mut client, "send-pending").await,
+    };
+    assert_eq!(
+        pending_response
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(false),
+        "the withdrawn prompt must fail its start wait: {pending_response}"
+    );
+    assert_eq!(
+        pending_response
+            .pointer("/payload/error")
+            .and_then(Value::as_str),
+        Some(format!("Agent {id} run was canceled before starting").as_str()),
+        "{pending_response}"
+    );
+    let frames = recorded_frames(&record);
+    let withdraw_at = frames
+        .iter()
+        .position(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str)
+                    == Some("cancel_async_message")
+                && frame
+                    .pointer("/request/message_uuid")
+                    .and_then(Value::as_str)
+                    == Some(pending_uuid.as_str())
+        })
+        .expect("Stop must withdraw the queued prompt with cancel_async_message");
+    assert!(
+        frames.iter().skip(withdraw_at + 1).any(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("control_request")
+                && frame.pointer("/request/subtype").and_then(Value::as_str) == Some("interrupt")
+        }),
+        "Stop must interrupt the running turn even when it withdraws a queued prompt: {frames:?}"
+    );
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_before_first_turn_start_auto_archives_agent() {
     let Some(_) = require_fake_claude("stop_before_first_turn_start_auto_archives_agent") else {
         return;

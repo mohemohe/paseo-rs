@@ -146,11 +146,13 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         .compose
         .markdown_images
         .poll(&state.compose.image_cache);
+    let file_images = state.poll_file_images();
     let file_scroll = state.poll_file_scroll(tx);
     workspace_switcher::poll(state, seconds, tx)
         || expired
         || math_changed
         || images_changed
+        || file_images
         || badges_changed
         || file_scroll
 }

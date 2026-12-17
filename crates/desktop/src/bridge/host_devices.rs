@@ -104,10 +104,9 @@ pub(super) async fn fetch(
         event(&server_id, DevicePart::Clients(sessions)),
     );
 
-    event(
-        &server_id,
-        DevicePart::Pairing(pairing(&connector.lang, &mut client).await),
-    )
+    let pairing = pairing(&connector.lang, &mut client).await;
+    client.completed();
+    event(&server_id, DevicePart::Pairing(pairing))
 }
 
 pub(super) async fn set_tailscale(
@@ -117,11 +116,13 @@ pub(super) async fn set_tailscale(
     confirmed: Option<bool>,
 ) -> BridgeEvent {
     let result = async {
-        host_client(connector, &server_id)
-            .await?
+        let mut client = host_client(connector, &server_id).await?;
+        let result = client
             .daemon_tailscale_set(enabled, confirmed)
             .await
-            .map_err(|e| connected_host_error(connector.lang.get(), e))
+            .map_err(|e| connected_host_error(connector.lang.get(), e));
+        client.completed();
+        result
     }
     .await;
     event(&server_id, DevicePart::Changed(enabled, result))
@@ -146,6 +147,7 @@ pub(super) async fn set_password(
                 )
             })
             .map_err(|e| connected_host_error(connector.lang.get(), e));
+        client.completed();
         sync_password(
             &connector.identity,
             &connector.manager_id,

@@ -55,16 +55,19 @@ impl State {
 
     /// Selects a workspace requested before its host's directory arrived.
     pub(crate) fn resolve_pending_host_workspace(&mut self) {
-        let Some((server_id, workspace_id)) = self.pending_host_workspace.clone() else {
+        let Some(pending) = self.pending_host_workspace.clone() else {
             return;
         };
-        if displayed_host_id(self) != server_id || !self.directory_loaded {
+        if displayed_host_id(self) != pending.server_id || !self.directory_loaded {
             return;
         }
         self.pending_host_workspace = None;
-        if self.workspaces.iter().any(|w| w.id == workspace_id) {
+        if self.workspaces.iter().any(|w| w.id == pending.workspace_id) {
             self.page = Page::Workspace;
-            select_workspace(self, &workspace_id);
+            select_workspace(self, &pending.workspace_id);
+            if let Some(file) = pending.file {
+                crate::sidebar_actions::open_pending_host_file(self, &file);
+            }
         }
     }
 }

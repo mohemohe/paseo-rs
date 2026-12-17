@@ -6676,28 +6676,38 @@ async fn handle_session_command(
             }
             let withdrawn = withdraw_unstarted_prompts(&inner, agent_id, session).await;
             if !withdrawn.is_empty() {
-                let mut state = inner.state.lock().await;
-                if let Some(live) = state.live.get_mut(agent_id) {
-                    drop_withdrawn_turns(live, &withdrawn);
-                    live.run_start_waiters.cancel_turns(&withdrawn);
+                {
+                    let mut state = inner.state.lock().await;
+                    if let Some(live) = state.live.get_mut(agent_id) {
+                        drop_withdrawn_turns(live, &withdrawn);
+                        live.run_start_waiters.cancel_turns(&withdrawn);
+                    }
+                    // The withdrawn queued rows are handed back for a later dispatch; keep their
+                    // finish subscriptions pending so the cancellation below does not consume them.
+                    // Only the in-flight batch rows are handed back: a steer that joined the
+                    // withdrawn turn has no queue row left to re-dispatch, so its watch is
+                    // reported canceled below instead.
+                    let handed_back: HashSet<String> = state
+                        .queued_dispatches_in_flight
+                        .get(agent_id)
+                        .filter(|in_flight| withdrawn.iter().any(|id| id == &in_flight.turn_id))
+                        .map(|in_flight| in_flight.message_ids.iter().cloned().collect())
+                        .unwrap_or_default();
+                    state.finish_subscriptions.suspend_withdrawn_turns(
+                        agent_id,
+                        &withdrawn,
+                        &handed_back,
+                    );
                 }
-                // The withdrawn queued rows are handed back for a later dispatch; keep their
-                // finish subscriptions pending so the cancellation below does not consume them.
-                // Only the in-flight batch rows are handed back: a steer that joined the
-                // withdrawn turn has no queue row left to re-dispatch, so its watch stays active.
-                let handed_back: HashSet<String> = state
-                    .queued_dispatches_in_flight
-                    .get(agent_id)
-                    .filter(|in_flight| withdrawn.iter().any(|id| id == &in_flight.turn_id))
-                    .map(|in_flight| in_flight.message_ids.iter().cloned().collect())
-                    .unwrap_or_default();
-                state.finish_subscriptions.suspend_withdrawn_turns(
-                    agent_id,
-                    &withdrawn,
-                    &handed_back,
-                );
             }
             let result = interrupt_active_turn(session).await;
+            if !withdrawn.is_empty() {
+                // A withdrawn prompt never starts, so its remaining watches need the
+                // cancellation report a terminal event would otherwise produce. Report them
+                // after the interrupt, as upstream does: waiting on their persistence first
+                // could let the running turn finish naturally and skip the interrupt.
+                messaging::cancel_withdrawn_turns(&inner, agent_id, &withdrawn).await;
+            }
             if matches!(result, Ok(None))
                 && !withdrawn.is_empty()
                 && matches!(session.process_state(), ClaudeProcessState::Ready { .. })

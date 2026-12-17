@@ -175,26 +175,34 @@ fn prose_path_ranges(run: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// The scheme of a link to a path found in prose or inline code, which opens the path as
-/// written; an authored Markdown link's destination is percent-decoded instead.
-const RAW_PATH_SCHEME: &str = "paseo-path:";
+/// The schemes of links to paths found as written in prose or inline code, which open the path
+/// as written; an authored Markdown link's destination is percent-decoded instead.
+const PROSE_PATH_SCHEME: &str = "paseo-prose:";
+const INLINE_CODE_PATH_SCHEME: &str = "paseo-path:";
 
 /// The link target of a path found as written in the reply's text.
-fn raw_path_target(path: &str) -> String {
-    format!("{RAW_PATH_SCHEME}{path}")
+fn raw_path_target(scheme: &str, path: &str) -> String {
+    format!("{scheme}{path}")
 }
 
-/// Whether a link target was found in prose or inline code, rather than authored as a Markdown
+/// The link target of a path found in prose. Upstream's
+/// `shouldResolveDirectFileThroughSuggestions` runs the daemon's bare-name suffix lookup only for
+/// inline code, not for linkified prose.
+pub(crate) fn prose_path_target(path: &str) -> String {
+    raw_path_target(PROSE_PATH_SCHEME, path)
+}
+
+/// Whether a link target was found in inline code, rather than in prose or an authored Markdown
 /// link destination.
-pub(crate) fn is_inferred_path_target(target: &str) -> bool {
-    target.starts_with(RAW_PATH_SCHEME)
+pub(crate) fn is_inline_code_path_target(target: &str) -> bool {
+    target.starts_with(INLINE_CODE_PATH_SCHEME)
 }
 
 /// The file paths in a run of prose, as links whose target is the path as written.
 pub(crate) fn prose_links(run: &str) -> Vec<TextLink> {
     prose_path_ranges(run)
         .into_iter()
-        .map(|range| TextLink::new(range.clone(), raw_path_target(&run[range])))
+        .map(|range| TextLink::new(range.clone(), prose_path_target(&run[range])))
         .collect()
 }
 
@@ -207,7 +215,7 @@ pub(crate) fn inline_code_target(code: &str) -> Option<String> {
     if is_web_link(code) {
         return crate::browser::validated_url(code);
     }
-    is_path(code).then(|| raw_path_target(code))
+    is_path(code).then(|| raw_path_target(INLINE_CODE_PATH_SCHEME, code))
 }
 
 /// Source ranges let Rune paint the same highlight on plain code, auto-linked
@@ -294,7 +302,10 @@ fn has_scheme(target: &str) -> bool {
 }
 
 fn file_location(target: &str) -> Option<(String, &str)> {
-    if let Some(raw) = target.strip_prefix(RAW_PATH_SCHEME) {
+    if let Some(raw) = target
+        .strip_prefix(INLINE_CODE_PATH_SCHEME)
+        .or_else(|| target.strip_prefix(PROSE_PATH_SCHEME))
+    {
         let (path, suffix) = split_line_suffix(raw.trim());
         return (!path.is_empty()).then(|| (path.to_owned(), suffix));
     }
@@ -395,9 +406,13 @@ fn normalize_token(value: &str) -> Option<String> {
 }
 
 pub(crate) fn is_absolute_link_path(value: &str) -> bool {
+    value.starts_with('/') || is_windows_absolute_path(value)
+}
+
+/// Windows host path syntax: a drive-letter (`C:/...`, `C:\...`) or UNC (`\\server\share`) path.
+fn is_windows_absolute_path(value: &str) -> bool {
     let bytes = value.as_bytes();
-    value.starts_with('/')
-        || value.starts_with("\\\\")
+    value.starts_with("\\\\")
         || (bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
@@ -536,9 +551,9 @@ fn is_file_looking_assistant_token(value: &str) -> bool {
 /// Upstream `nestedRelativeLookupQuery`: the base-relative query for a path that needs the
 /// daemon's suffix lookup, or `None` when the path escapes the base or is not file-looking.
 /// Authored Markdown links only look up nested relative paths (upstream
-/// `resolveMissingNestedRelativeFile`); `allow_bare` also admits a bare file name, which inferred
-/// inline-code and prose paths look up without a directory separator (upstream
-/// `shouldResolveDirectFileThroughSuggestions` and `isAmbiguousWorkspaceCandidate`).
+/// `resolveMissingNestedRelativeFile`); `allow_bare` also admits a bare file name, which inline
+/// code looks up without a directory separator (upstream `shouldResolveDirectFileThroughSuggestions`
+/// and `isAmbiguousWorkspaceCandidate`). Prose paths stay on the nested-only rule.
 pub(crate) fn relative_lookup_query(
     target_path: &str,
     root: &str,
@@ -561,23 +576,14 @@ pub(crate) fn relative_lookup_query(
     Some(relative.to_owned())
 }
 
+/// Image extensions the file tab previews (upstream `builtin:image`).
+fn is_image_extension(extension: &str) -> bool {
+    matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
+}
+
 /// Binary extensions the daemon never serves as text (upstream `binary_mime`).
 fn is_binary_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "svg"
-            | "pdf"
-            | "zip"
-            | "gz"
-            | "mp3"
-            | "mp4"
-            | "woff2"
-    )
+    matches!(extension, "pdf" | "zip" | "gz" | "mp3" | "mp4" | "woff2")
 }
 
 /// The daemon's binary sniff: control bytes or a NUL.
@@ -589,8 +595,9 @@ fn looks_binary(bytes: &[u8]) -> bool {
     controls * 10 > bytes.len() * 3 || bytes.contains(&0)
 }
 
-/// Whether the workspace file tab cannot display this existing local file (image, binary or
-/// larger than the daemon's display budget), matching the daemon's file classification.
+/// Whether the workspace file tab cannot display this existing local file (binary or larger
+/// than the daemon's display budget), matching the daemon's file classification. Images are
+/// previewed by the tab instead.
 pub(crate) fn unreadable_for_file_tab(path: &Path, max_display_bytes: u64) -> bool {
     use std::io::Read;
     let Ok(metadata) = std::fs::metadata(path) else {
@@ -607,6 +614,9 @@ pub(crate) fn unreadable_for_file_tab(path: &Path, max_display_bytes: u64) -> bo
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if is_image_extension(&extension) {
+        return false;
+    }
     if is_binary_extension(&extension) {
         return true;
     }
@@ -658,15 +668,120 @@ pub(crate) fn collapse_path(path: &Path) -> PathBuf {
     collapsed
 }
 
+/// Splits a normalized (`/`-separated) Windows absolute path into its root (`C:/` or
+/// `//server/share`) and the remaining `/`-separated path.
+fn split_windows_root(value: &str) -> Option<(String, &str)> {
+    if let Some(after) = value.strip_prefix("//") {
+        let mut parts = after.splitn(3, '/');
+        let server = parts.next().filter(|part| !part.is_empty())?;
+        let share = parts.next().filter(|part| !part.is_empty())?;
+        let prefix_len = server.len() + 1 + share.len();
+        let rest = after.get(prefix_len..).unwrap_or("");
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        Some((format!("//{server}/{share}"), rest))
+    } else {
+        let bytes = value.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+        {
+            Some((format!("{}/", &value[..2]), &value[3..]))
+        } else {
+            None
+        }
+    }
+}
+
+/// Collapses `.` and `..` in a `/`-separated Windows absolute path, keeping its root
+/// (`C:/` or `//server/share`) intact.
+fn collapse_windows_path(value: &str) -> Option<String> {
+    let (root, rest) = split_windows_root(value)?;
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(if segments.is_empty() {
+        root
+    } else if root.ends_with('/') {
+        format!("{root}{}", segments.join("/"))
+    } else {
+        format!("{root}/{}", segments.join("/"))
+    })
+}
+
+/// Resolves `path` under Windows host rules even when the client runs on another OS: drive and
+/// UNC paths are absolute, and relative paths join `workspace` with `/` separators.
+fn resolve_windows_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return None;
+    }
+    let workspace = workspace.map(str::trim).filter(|value| !value.is_empty());
+    let path_windows = is_windows_absolute_path(trimmed);
+    let workspace_windows = workspace.is_some_and(is_windows_absolute_path);
+    if !path_windows && !workspace_windows {
+        return None;
+    }
+    if path_windows {
+        let normalized = trimmed.replace('\\', "/");
+        return collapse_windows_path(&normalized).map(PathBuf::from);
+    }
+    let workspace = workspace?.replace('\\', "/");
+    // A Windows root-relative path (`\repo\...`, or `/repo/...` for a Windows cwd) resolves from
+    // the cwd's drive or share root rather than joining the cwd itself.
+    if (trimmed.starts_with('\\') && !trimmed.starts_with("\\\\"))
+        || (trimmed.starts_with('/') && !trimmed.starts_with("//"))
+    {
+        let (root, _) = split_windows_root(&workspace)?;
+        let rest = trimmed[1..].replace('\\', "/");
+        let combined = if root.ends_with('/') {
+            format!("{root}{rest}")
+        } else {
+            format!("{root}/{rest}")
+        };
+        return collapse_windows_path(&combined).map(PathBuf::from);
+    }
+    if trimmed.starts_with('/') {
+        // A POSIX absolute path stays under POSIX rules.
+        return None;
+    }
+    let combined = format!(
+        "{}/{}",
+        workspace.trim_end_matches('/'),
+        trimmed.replace('\\', "/")
+    );
+    collapse_windows_path(&combined).map(PathBuf::from)
+}
+
 /// The absolute path a link or tool path names, collapsed and independent of the filesystem.
 pub(crate) fn resolve_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
+    if let Some(resolved) = resolve_windows_path(workspace, path) {
+        return Some(resolved);
+    }
     expand_path(workspace, path).map(|resolved| collapse_path(&resolved))
 }
 
 /// `resolved` relative to the workspace root, with `.` for the root itself and `/` separators;
 /// `None` when it escapes the workspace (or the root is not absolute).
 pub(crate) fn relative_to(root: &str, resolved: &Path) -> Option<String> {
-    let root = collapse_path(Path::new(root));
+    let resolved_text = resolved.to_string_lossy();
+    let (root_path, resolved_path);
+    let (root, resolved) =
+        if is_windows_absolute_path(root) || is_windows_absolute_path(&resolved_text) {
+            root_path = PathBuf::from(root.replace('\\', "/"));
+            resolved_path = PathBuf::from(resolved_text.replace('\\', "/"));
+            (root_path.as_path(), resolved_path.as_path())
+        } else {
+            (Path::new(root), resolved)
+        };
+    let root = collapse_path(root);
     let relative = resolved.strip_prefix(&root).ok()?;
     if relative.as_os_str().is_empty() {
         return Some(".".into());
@@ -726,10 +841,17 @@ pub(crate) fn file_link_help_at(
         .map(str::trim)
         .filter(|base| !base.is_empty())
         .or(workspace);
-    let resolved = resolve_path(base, &path).unwrap_or_else(|| PathBuf::from(&path));
-    let mut help = workspace
-        .and_then(|root| relative_path_to_workspace(root, base, &path))
-        .unwrap_or_else(|| resolved.display().to_string());
+    let home_relative = path == "~" || path.starts_with("~/") || path.starts_with("~\\");
+    let mut help = if home_relative {
+        // Upstream `formatFileLinkTooltipPath` shows `~` paths as written; expanding them with
+        // the local HOME would show a remote host's file under this machine's home.
+        path
+    } else {
+        let resolved = resolve_path(base, &path).unwrap_or_else(|| PathBuf::from(&path));
+        workspace
+            .and_then(|root| relative_path_to_workspace(root, base, &path))
+            .unwrap_or_else(|| resolved.display().to_string())
+    };
     if let Some((start, end)) = line_range(suffix) {
         help.push_str(&format!(":{start}"));
         if end != start {
@@ -778,10 +900,28 @@ mod tests {
             assert_eq!(help(target).as_deref(), Some(expected), "{target}");
         }
         assert_eq!(help("https://example.com"), None);
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         assert_eq!(
-            file_link_help_at(None, None, "~/a.rs").unwrap(),
-            home.join("a.rs").display().to_string()
+            file_link_help_at(None, None, "~/a.rs").as_deref(),
+            Some("~/a.rs")
+        );
+    }
+
+    #[test]
+    fn home_relative_link_help_keeps_the_tilde_for_remote_workspaces() {
+        for target in [
+            "~/notes.md:3",
+            "paseo-path:~/notes.md:3",
+            "paseo-prose:~/notes.md:3",
+        ] {
+            assert_eq!(
+                file_link_help_at(Some("/srv/repo"), Some("/srv/ws"), target).as_deref(),
+                Some("~/notes.md:3"),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            file_link_help_at(Some("/repo"), None, "~").as_deref(),
+            Some("~")
         );
     }
 
@@ -929,7 +1069,7 @@ mod tests {
                 Some("schema/x.md")
             );
         }
-        // Bare names only search when the caller admits inferred link text.
+        // Bare names only search when the caller admits inline-code link text.
         assert_eq!(
             relative_lookup_query("/Users/test/project/file.ts", root, false),
             None
@@ -953,6 +1093,60 @@ mod tests {
             }
         }
         assert_eq!(relative_lookup_query("/repo/schema/x.md", "  ", true), None);
+    }
+
+    #[test]
+    fn windows_host_paths_resolve_on_any_client() {
+        assert_eq!(
+            resolve_path(Some("C:/repo"), "Cargo.toml"),
+            Some(PathBuf::from("C:/repo/Cargo.toml"))
+        );
+        assert_eq!(
+            resolve_path(Some(r"C:\repo"), r"src\main.rs"),
+            Some(PathBuf::from("C:/repo/src/main.rs"))
+        );
+        assert_eq!(
+            resolve_path(Some(r"\\server\share\repo"), "Cargo.toml"),
+            Some(PathBuf::from("//server/share/repo/Cargo.toml"))
+        );
+        assert_eq!(
+            resolve_path(None, r"\\server\share\notes.md"),
+            Some(PathBuf::from("//server/share/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some("C:/repo"), "../shared/notes.md"),
+            Some(PathBuf::from("C:/shared/notes.md"))
+        );
+        // POSIX paths keep their existing resolution.
+        assert_eq!(
+            resolve_path(Some("/repo"), "src/main.rs"),
+            Some(PathBuf::from("/repo/src/main.rs"))
+        );
+        assert_eq!(
+            relative_path_to_workspace("C:\\repo", Some("C:\\repo\\pkg"), "src/main.rs"),
+            Some("pkg/src/main.rs".into())
+        );
+    }
+
+    #[test]
+    fn windows_root_relative_paths_resolve_from_the_cwd_drive_root() {
+        assert_eq!(
+            resolve_path(Some("C:/repo/pkg"), r"\repo\docs\notes.md"),
+            Some(PathBuf::from("C:/repo/docs/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some("C:/repo/pkg"), "/repo/docs/notes.md"),
+            Some(PathBuf::from("C:/repo/docs/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some(r"\\nas\share\repo\pkg"), r"\repo\docs\notes.md"),
+            Some(PathBuf::from("//nas/share/repo/docs/notes.md"))
+        );
+        // A POSIX cwd keeps `/...` as a POSIX absolute path.
+        assert_eq!(
+            resolve_path(Some("/repo/pkg"), "/repo/docs/notes.md"),
+            Some(PathBuf::from("/repo/docs/notes.md"))
+        );
     }
 
     #[test]
@@ -980,7 +1174,7 @@ mod tests {
         assert!(!unreadable_for_file_tab(&text, 1024));
         let image = dir.path().join("logo.png");
         std::fs::write(&image, "not really an image").unwrap();
-        assert!(unreadable_for_file_tab(&image, 1024));
+        assert!(!unreadable_for_file_tab(&image, 1024));
         let binary = dir.path().join("data.dat");
         std::fs::write(&binary, [0_u8, 1, 2, 3]).unwrap();
         assert!(unreadable_for_file_tab(&binary, 1024));
