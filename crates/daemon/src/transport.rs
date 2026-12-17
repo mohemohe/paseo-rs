@@ -1287,6 +1287,18 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("daemonStatusRpc".to_owned(), Value::Bool(true)),
                 ("daemonConfigReload".to_owned(), Value::Bool(true)),
                 ("plugins".to_owned(), Value::Bool(true)),
+                ("pluginManagement".to_owned(), Value::Bool(true)),
+                ("pluginGitManagement".to_owned(), Value::Bool(true)),
+                ("pluginSourceInstallation".to_owned(), Value::Bool(true)),
+                ("pluginSourceUpdates".to_owned(), Value::Bool(true)),
+                (
+                    paseo_protocol::PLUGIN_REGISTRY_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                (
+                    paseo_protocol::PLUGIN_REGISTRY_SCORECARDS_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
                 ("pluginNotifications".to_owned(), Value::Bool(true)),
                 ("pluginSubscriptions".to_owned(), Value::Bool(true)),
                 ("projectSuggestions".to_owned(), Value::Bool(true)),

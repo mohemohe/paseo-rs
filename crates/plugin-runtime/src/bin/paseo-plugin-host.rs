@@ -299,6 +299,33 @@ fn run() -> i32 {
                     break;
                 }
             }
+            PluginHostCommand::PaseoSubscribeResult {
+                subscription_id,
+                result,
+            } => {
+                if let Err(error) = runtime.paseo_subscribe_result(subscription_id, result) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
+            PluginHostCommand::PaseoEvent {
+                subscription_id,
+                event,
+            } => {
+                if let Err(error) = runtime.paseo_event(subscription_id, event) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
+            PluginHostCommand::PaseoSubscriptionClosed {
+                subscription_id,
+                error,
+            } => {
+                if let Err(error) = runtime.paseo_subscription_closed(subscription_id, error) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
             PluginHostCommand::Release { subscription_id } => {
                 if let Err(error) = runtime.release(subscription_id) {
                     write_event(

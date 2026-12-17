@@ -142,6 +142,18 @@ pub enum PluginHostCommand {
         request_id: u64,
         result: Result<Value, String>,
     },
+    PaseoSubscribeResult {
+        subscription_id: u64,
+        result: Result<Value, String>,
+    },
+    PaseoEvent {
+        subscription_id: u64,
+        event: Value,
+    },
+    PaseoSubscriptionClosed {
+        subscription_id: u64,
+        error: Option<String>,
+    },
     Release {
         subscription_id: u64,
     },
@@ -288,6 +300,14 @@ pub enum PluginHostEvent {
         request_id: u64,
         method: String,
         payload: Value,
+    },
+    PaseoSubscribe {
+        request_id: u64,
+        method: String,
+        payload: Value,
+    },
+    PaseoRelease {
+        subscription_id: u64,
     },
     SubscriptionEvent {
         subscription_id: u64,

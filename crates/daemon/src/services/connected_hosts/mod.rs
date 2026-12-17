@@ -123,6 +123,15 @@ fn load(path: &Path) -> Result<Vec<Saved>, ()> {
     Ok(rows)
 }
 
+fn connection_target(connection: &str) -> Result<target::Target, Error> {
+    let target = target::parse(connection)?;
+    #[cfg(not(windows))]
+    if target.pipe {
+        return Err(link::pipe_unsupported());
+    }
+    Ok(target)
+}
+
 impl ConnectedHostsService {
     // DaemonServices is constructed on the startup blocking worker.
     pub(crate) fn new(
@@ -363,11 +372,7 @@ impl ConnectedHostsService {
         input: HostsAddInput,
     ) -> Result<ConnectedHost, Error> {
         let mut state = self.writable().await?;
-        let target = target::parse(&input.connection)?;
-        #[cfg(not(windows))]
-        if target.pipe {
-            return Err(link::pipe_unsupported());
-        }
+        let target = connection_target(&input.connection)?;
         let source = HostSource {
             id: source_id.to_owned(),
             key: input
@@ -470,7 +475,8 @@ impl ConnectedHostsService {
             ));
         }
         if let Some(connection) = p.connection {
-            row.host.target_description = target::parse(&connection)?.origin;
+            let target = connection_target(&connection)?;
+            row.host.target_description = target.origin;
             row.connection = connection;
         }
         if replace {
