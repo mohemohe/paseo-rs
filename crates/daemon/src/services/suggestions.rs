@@ -1231,7 +1231,7 @@ mod tests {
             (Reservation(path.clone()), result)
         };
         let start = Instant::now();
-        let mut waiter = tokio::spawn({
+        let waiter = tokio::spawn({
             let fs = fs.clone();
             let path = path.clone();
             async move {

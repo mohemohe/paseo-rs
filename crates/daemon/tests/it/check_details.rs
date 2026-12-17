@@ -37,8 +37,10 @@ case "$*" in
  "login list -o json") echo '[{"name":"gitea.com"}]';;
  "api --login gitea.com -i repos/acme/widgets/pulls?state=open&limit=50&page=1")
    echo '[{"number":43,"html_url":"https://gitea.com/acme/widgets/pulls/43","title":"Widgets","state":"open","head":{"ref":"main"},"base":{"ref":"stable"}}]';;
- "pr 43 -o json") echo '{"index":43,"headSha":"def"}';;
- "pr 42 -o json") echo '{"index":42,"headSha":"abc"}';;
+ "api --login gitea.com -i repos/acme/widgets/pulls/42")
+   echo '{"number":42,"head":{"sha":"abc"}}';;
+ "api --login gitea.com -i repos/acme/widgets/pulls/43")
+   echo '{"number":43,"head":{"sha":"def"}}';;
  "api --login gitea.com -i repos/acme/widgets/commits/abc/status")
    echo '{"statuses":[{"id":7,"context":"CI","status":"warning","description":"Review"}]}';;
  "api --login gitea.com -i repos/acme/widgets/actions/tasks?limit=50&page=1")
