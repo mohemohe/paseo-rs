@@ -263,13 +263,15 @@ fn neutralize_element(
             PropertyKey::Index(index) => index.get().to_string(),
             PropertyKey::Symbol(_) => continue,
         };
-        if component == HostComponentKind::SidebarRow && !matches!(name.as_str(), "id" | "onPress")
+        if component == HostComponentKind::SidebarRow
+            && !matches!(name.as_str(), "id" | "onPress" | "trailing")
         {
             continue;
         }
         let value = props_object.get(key_name, context)?;
         match name.as_str() {
             "children" => children_values.push(value),
+            "trailing" if component == HostComponentKind::SidebarRow => children_values.push(value),
             "style" => merge_style(&value, context, &mut style, 0)?,
             "accessibilityRole" => {
                 accessibility_role = value.as_string().map(|value| value.to_std_string_escaped());
