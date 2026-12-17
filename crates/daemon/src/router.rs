@@ -26,7 +26,22 @@ use crate::services::workspace::{ArchiveAction, WorkspaceRequest};
 /// Upstream `FrameTransport` byte limit for the logical outbound queue
 /// (`MAX_WEBSOCKET_MESSAGE_BYTES`: `100 * 1024 * 1024`).
 pub(crate) const MAX_OUTBOUND_QUEUE_BYTES: usize = 100 * 1024 * 1024;
+/// Matches upstream `MAX_PHYSICAL_SOCKET_BUFFERED_BYTES` (`64 * 1024 * 1024`):
+/// OOM backstop for a socket whose client stopped draining.
+pub(crate) const MAX_PHYSICAL_SOCKET_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Matches upstream `physicalSocketHasCapacity`: a physical frame fits when the
+/// buffered bytes plus its size stay at or below the high-water mark.
+pub(crate) fn physical_socket_has_capacity(
+    buffered_bytes: usize,
+    frame_bytes: usize,
+    limit: usize,
+) -> bool {
+    buffered_bytes
+        .checked_add(frame_bytes)
+        .is_some_and(|total| total <= limit)
+}
 
 /// Frames are serialized by one writer task so socket writes never share a
 /// `SplitSink`. Connection queues are limited by queued bytes like upstream
@@ -110,34 +125,51 @@ enum OutboundQueue {
 pub(crate) struct OutboundQueueState {
     queued_bytes: AtomicUsize,
     limit: usize,
+    physical_limit: usize,
     failed: AtomicBool,
     abort: watch::Sender<bool>,
 }
 
+#[derive(Debug)]
+enum ReserveFailure {
+    Failed,
+    LogicalLimit,
+    PhysicalHighWater { buffered_bytes: usize },
+}
+
 impl OutboundQueueState {
-    fn new(limit: usize, abort: watch::Sender<bool>) -> Self {
+    fn new(limit: usize, physical_limit: usize, abort: watch::Sender<bool>) -> Self {
         Self {
             queued_bytes: AtomicUsize::new(0),
             limit,
+            physical_limit,
             failed: AtomicBool::new(false),
             abort,
         }
     }
 
-    fn try_reserve(&self, bytes: usize) -> bool {
+    fn try_reserve(&self, bytes: usize) -> Result<(), ReserveFailure> {
         if self.is_failed() {
-            return false;
+            return Err(ReserveFailure::Failed);
         }
         let mut current = self.queued_bytes.load(Ordering::Acquire);
         loop {
             if self.is_failed() {
-                return false;
+                return Err(ReserveFailure::Failed);
+            }
+            // `current` covers both frames still waiting in the channel and the
+            // frame the writer is currently writing (it is only released once the
+            // socket write completes), matching upstream `socketBufferedAmount`.
+            if !physical_socket_has_capacity(current, bytes, self.physical_limit) {
+                return Err(ReserveFailure::PhysicalHighWater {
+                    buffered_bytes: current,
+                });
             }
             let Some(next) = current.checked_add(bytes) else {
-                return false;
+                return Err(ReserveFailure::LogicalLimit);
             };
             if next > self.limit {
-                return false;
+                return Err(ReserveFailure::LogicalLimit);
             }
             match self.queued_bytes.compare_exchange_weak(
                 current,
@@ -145,7 +177,7 @@ impl OutboundQueueState {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return Ok(()),
                 Err(actual) => current = actual,
             }
         }
@@ -336,9 +368,23 @@ impl OutboundSender {
         }
         let bytes = frame.byte_len();
         let send = |frame| {
-            if !state.try_reserve(bytes) {
-                state.fail();
-                return false;
+            match state.try_reserve(bytes) {
+                Ok(()) => {}
+                Err(ReserveFailure::Failed) => return false,
+                Err(ReserveFailure::LogicalLimit) => {
+                    state.fail();
+                    return false;
+                }
+                Err(ReserveFailure::PhysicalHighWater { buffered_bytes }) => {
+                    tracing::warn!(
+                        buffered_amount = buffered_bytes,
+                        frame_bytes = bytes,
+                        max_buffered_bytes = state.physical_limit,
+                        "Closing physical WebSocket at outbound high-water mark"
+                    );
+                    state.fail();
+                    return false;
+                }
             }
             if frames.send(frame).is_err() {
                 state.release(bytes);
@@ -388,9 +434,21 @@ pub(crate) fn outbound_connection_channel(
     byte_limit: usize,
     cancellation: watch::Receiver<bool>,
 ) -> (OutboundSender, OutboundConnectionReceiver) {
+    outbound_connection_channel_with_physical_limit(
+        byte_limit,
+        MAX_PHYSICAL_SOCKET_BUFFERED_BYTES,
+        cancellation,
+    )
+}
+
+pub(crate) fn outbound_connection_channel_with_physical_limit(
+    byte_limit: usize,
+    physical_limit: usize,
+    cancellation: watch::Receiver<bool>,
+) -> (OutboundSender, OutboundConnectionReceiver) {
     let (frames, receiver) = mpsc::unbounded_channel();
     let (abort, _) = watch::channel(false);
-    let state = Arc::new(OutboundQueueState::new(byte_limit, abort));
+    let state = Arc::new(OutboundQueueState::new(byte_limit, physical_limit, abort));
     (
         OutboundSender {
             frames: OutboundQueue::ByteLimited {
