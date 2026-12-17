@@ -3077,6 +3077,35 @@ mod tests {
         }
 
         #[test]
+        fn disconnect_releases_pending_switch_and_restore_prompt() {
+            for prompt in [false, true] {
+                let mut h = Harness::new();
+                if prompt {
+                    h.clean_switch(json!([{
+                        "index":4,"message":"paseo-auto-stash: topic",
+                        "branch":"topic","isPaseo":true
+                    }]));
+                    assert!(h.state.branch_switch.as_ref().unwrap().prompt.is_some());
+                } else {
+                    switch_branch(&mut h.state, "topic");
+                    assert!(matches!(
+                        h.request(),
+                        SessionInboundMessage::CheckoutSwitchBranch(_)
+                    ));
+                    assert!(h.state.branch_switch.is_some());
+                }
+                h.state.fail_in_flight_sidebar_requests("offline");
+                assert!(h.state.branch_switch.is_none());
+                assert!(h.commands.try_recv().is_err());
+                switch_branch(&mut h.state, "other");
+                let SessionInboundMessage::CheckoutSwitchBranch(request) = h.request() else {
+                    panic!()
+                };
+                assert_eq!(request.branch, "other");
+            }
+        }
+
+        #[test]
         fn clean_switch_filters_out_other_branches_and_manual_stashes() {
             let mut h = Harness::new();
             open_branches(&mut h.state);

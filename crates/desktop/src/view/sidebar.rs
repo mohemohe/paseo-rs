@@ -324,6 +324,7 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         .hover_fill(t.interaction_highlight)
         .child(icon(&icons::SETTINGS_2, 15.).color(t.foreground_muted))
         .on_press(move |s: &mut State| {
+            s.labels.set_page_open(false);
             set_open_menu(s, (!open).then_some(ShellMenu::SidebarDisplay))
         });
     let mut menu = Menu::new("sidebar-display-menu")
@@ -357,6 +358,15 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                     }),
             );
         }
+    }
+    if state.labels.has_catalog() {
+        menu = menu.separator().item(
+            MenuItem::new(tr(lang, "ラベル"))
+                .key("sidebar-display-labels")
+                .submenu(sidebar_labels::labels_page(state), state.labels.page_open())
+                .on_select(|s: &mut State| s.labels.set_page_open(true))
+                .on_submenu(|s: &mut State, open| s.labels.set_page_open(open)),
+        );
     }
     menu.separator()
         .item(

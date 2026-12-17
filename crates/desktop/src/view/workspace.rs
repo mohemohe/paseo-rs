@@ -244,9 +244,15 @@ impl WorkspaceView<'_> {
                 }
                 ActiveTab::Agent => {
                     return match state.selected_agent() {
-                        Some(agent) => {
-                            session::session_content(state, agent, t, chrome, layer, true, id)
-                        }
+                        Some(agent) => session::session_content(
+                            state,
+                            agent,
+                            t,
+                            chrome,
+                            layer,
+                            session::SessionAccess::Focused,
+                            id,
+                        ),
                         None => draft_pane(
                             state,
                             id,
@@ -264,7 +270,18 @@ impl WorkspaceView<'_> {
             match selected {
                 Some(WorkspaceTabSlot::Agent(agent_id)) => {
                     if let Some(agent) = workspace.agents.iter().find(|a| a.id == *agent_id) {
-                        return session::session_content(state, agent, t, chrome, layer, false, id);
+                        let composer = ComposerDraftKey::new(&workspace.id, &agent.id);
+                        return session::session_content(
+                            state,
+                            agent,
+                            t,
+                            chrome,
+                            layer,
+                            session::SessionAccess::Unfocused {
+                                composer: &composer,
+                            },
+                            id,
+                        );
                     }
                     return empty_state(id, "pending-agent", tr(lang, CREATING_AGENT), t);
                 }
@@ -278,8 +295,17 @@ impl WorkspaceView<'_> {
         match other {
             WorkspaceTab::ArchivedAgent { agent_id } => {
                 let agent = &state.history_controls.archived_tabs[agent_id].session;
-                // Use the passive pane to suppress the composer, permissions and turn actions.
-                session::session_content(state, agent, t, chrome, layer, false, id).child(
+                // Archived panes stay passive: no composer, permissions or turn actions.
+                session::session_content(
+                    state,
+                    agent,
+                    t,
+                    chrome,
+                    layer,
+                    session::SessionAccess::ReadOnly,
+                    id,
+                )
+                .child(
                     text(tr(lang, "このエージェントはアーカイブされています"))
                         .key(pane_key(id, "archived-agent-indicator"))
                         .color(t.foreground_muted),
