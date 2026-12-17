@@ -170,6 +170,11 @@ fn shown(state: &State) -> Option<&str> {
     if state.page != Page::Workspace || state.active_tab != ActiveTab::Agent {
         return None;
     }
+    // A remote agent view replaces the local conversation, so the selected local agent is
+    // not on screen while it is open.
+    if state.remote_agent.is_some() {
+        return None;
+    }
     state.selected_agent().map(|a| a.id.as_str())
 }
 
@@ -505,6 +510,30 @@ mod tests {
         assert!(!hidden.app_visible);
         assert!(hidden.app_visibility_changed_at.is_some());
         assert_eq!(hidden.last_activity_at, first.last_activity_at);
+    }
+
+    #[test]
+    fn remote_agent_view_hides_local_agent_from_attention() {
+        let (mut rt, rx) = live();
+        let local = rt.state.selected_agent.clone();
+        assert_eq!(shown(&rt.state), Some(local.as_str()));
+        rt.state.remote_agent = Some(crate::state::RemoteAgentView {
+            server_id: "remote".into(),
+            agent_id: "agent-remote".into(),
+            host_label: "Remote".into(),
+            request_id: 0,
+            loading: false,
+            pending_before: None,
+            error: None,
+            session: crate::state::AgentSession::default(),
+            start_cursor: None,
+            has_older: false,
+        });
+        assert_eq!(shown(&rt.state), None);
+        rt.update(poll);
+        assert_eq!(heartbeat(&rx).focused_agent_id.0, None);
+        rt.state.remote_agent = None;
+        assert_eq!(shown(&rt.state), Some(local.as_str()));
     }
 
     #[test]
