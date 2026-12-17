@@ -14,12 +14,16 @@ fn host_locale() -> Locale {
 }
 
 pub fn compare_names(a: &str, b: &str) -> Ordering {
+    compare_strings(&a.to_lowercase(), &b.to_lowercase())
+}
+
+pub fn compare_strings(a: &str, b: &str) -> Ordering {
     static COLLATOR: OnceLock<CollatorBorrowed<'static>> = OnceLock::new();
     let collator = COLLATOR.get_or_init(|| {
         Collator::try_new(host_locale().into(), Default::default())
             .expect("compiled ICU collation data")
     });
-    collator.compare(&a.to_lowercase(), &b.to_lowercase())
+    collator.compare(a, b)
 }
 
 #[cfg(test)]
