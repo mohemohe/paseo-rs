@@ -129,6 +129,77 @@ fn remote_shutdown_acknowledged_before_exit() {
 }
 
 #[test]
+fn stop_keep_terminals_requests_shutdown_over_rpc() {
+    let home = Home::new();
+    let (pid, _) = home.start();
+    let result = home.json(&["stop", "--keep-terminals"]);
+    assert_eq!(result["action"], "stopped");
+    assert_eq!(result["usedLifecycleRpc"], true);
+    assert!(!process_exists(pid));
+}
+
+#[test]
+fn stop_rejects_force_with_keep_terminals() {
+    let home = Home::new();
+    let output = home.run(&["stop", "--force", "--keep-terminals", "--json"]);
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "INVALID_OPTIONS");
+    assert_eq!(
+        error["error"]["message"],
+        "--force kills terminals; it cannot be combined with --keep-terminals."
+    );
+}
+
+async fn mock_stop(keep_terminals: bool) -> Output {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let home = Home::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap().to_string();
+    let endpoint = listen.clone();
+    let child = tokio::task::spawn_blocking(move || {
+        let mut args = vec!["stop", "--host", &endpoint, "--json"];
+        if keep_terminals {
+            args.push("--keep-terminals");
+        }
+        home.run(&args)
+    });
+    let serve = async {
+        let frame =
+            |message: Value| Message::text(json!({"type":"session","message":message}).to_string());
+        let read = |msg: Message| serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_eq!(read(ws.next().await.unwrap().unwrap())["type"], "hello");
+        ws.send(frame(json!({"type":"status","payload":{"status":"server_info","serverId":"fake","hostname":"fake","version":"0.20.3"}}))).await.unwrap();
+        let request = &read(ws.next().await.unwrap().unwrap())["message"];
+        assert_eq!(request["type"], "shutdown_server_request");
+        if keep_terminals {
+            assert_eq!(request["keepTerminals"], json!(true), "{request}");
+        } else {
+            assert!(request.get("keepTerminals").is_none(), "{request}");
+        }
+        ws.send(frame(json!({"type":"status","payload":{"status":"shutdown_requested","requestId":request["requestId"],"clientId":"fake"}}))).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(8), serve)
+        .await
+        .unwrap();
+    child.await.unwrap()
+}
+
+#[tokio::test]
+async fn stop_sends_keep_terminals_only_when_requested() {
+    for keep in [true, false] {
+        let output = mock_stop(keep).await;
+        assert!(output.status.success(), "{output:?}");
+        let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["action"], "shutdown_requested");
+    }
+}
+
+#[test]
 fn removed_launch_options_and_stopped_restart() {
     let home = Home::new();
     for command in ["start", "restart"] {
