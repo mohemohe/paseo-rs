@@ -14,6 +14,24 @@ use std::{
 
 const INVALID: &str = "Enter a Gitea, Forgejo, or Codeberg pull request URL.";
 
+impl super::ResolvedChangeRequest {
+    pub(crate) fn gitea_paused_until(&self) -> Option<tokio::time::Instant> {
+        match self.forge.as_str() {
+            "gitea" | "forgejo" | "codeberg" => {
+                StatusPoll::deferred_until(&self.url).map(Into::into)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn gitea_deferred(&self, error: &str) -> bool {
+        matches!(self.forge.as_str(), "gitea" | "forgejo" | "codeberg")
+            && (error.starts_with("Gitea rate limit reached for ")
+                || error == "Gitea API returned HTTP 429"
+                || self.gitea_paused_until().is_some())
+    }
+}
+
 struct Pull {
     base: String,
     owner: String,

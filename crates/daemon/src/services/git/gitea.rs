@@ -57,14 +57,33 @@ fn retry_delay(value: &str, now: u64) -> Option<u64> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds);
     }
-    let format = format_description::parse_borrowed::<2>(
+    let parse = |input: &str, pattern: &str| {
+        let format = format_description::parse_borrowed::<2>(pattern).ok()?;
+        PrimitiveDateTime::parse(input, &format).ok()
+    };
+    let date = parse(
+        value,
         "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT",
-    );
-
-    let date = PrimitiveDateTime::parse(value, &format.ok()?)
-        .ok()?
-        .assume_utc();
-    Some((date.unix_timestamp().max(0) as u64).saturating_sub(now))
+    )
+    .or_else(|| {
+        parse(
+            value,
+            "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]",
+        )
+    })
+    .or_else(|| {
+        let (prefix, rest) = value.rsplit_once('-')?;
+        let (year, clock) = rest.split_once(' ')?;
+        if year.len() != 2 || !year.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let century = if year < "70" { "20" } else { "19" };
+        parse(
+            &format!("{prefix}-{century}{year} {clock}"),
+            "[weekday repr:long], [day]-[month repr:short]-[year] [hour]:[minute]:[second] GMT",
+        )
+    })?;
+    Some((date.assume_utc().unix_timestamp().max(0) as u64).saturating_sub(now))
 }
 
 fn http_error(output: &CommandOutput) -> Option<HttpError> {
@@ -108,9 +127,24 @@ fn http_error(output: &CommandOutput) -> Option<HttpError> {
     })
 }
 
+#[derive(Default)]
 struct OriginPause {
-    until: Instant,
+    until: Option<Instant>,
+    in_flight: usize,
     probing: bool,
+}
+
+impl OriginPause {
+    fn deferred_until(&self) -> Option<Instant> {
+        let until = self.until?;
+        let now = Instant::now();
+        if until > now {
+            Some(until)
+        } else {
+            // Wait for older reads or the single recovery probe to drain.
+            (self.in_flight != 0).then(|| now + Duration::from_millis(250))
+        }
+    }
 }
 
 // Reserve a whole poll, including all of its individual tea requests.
@@ -124,20 +158,26 @@ impl StatusPoll {
     pub(super) fn begin(base: &str) -> Result<Self, String> {
         let origin = http_origin(base).ok_or("Invalid Gitea origin")?;
         let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
-        let probe = if let Some(pause) = pauses.get_mut(&origin) {
-            if pause.until > Instant::now() || pause.probing {
-                return Err(format!("Gitea rate limit reached for {origin}."));
-            }
-            pause.probing = true;
-            true
-        } else {
-            false
-        };
+        let pause = pauses.entry(origin.clone()).or_default();
+        if pause.deferred_until().is_some() {
+            return Err(format!("Gitea rate limit reached for {origin}."));
+        }
+        let probe = pause.until.is_some();
+        pause.probing = probe;
+        pause.in_flight += 1;
         Ok(Self {
             origin,
             probe,
             succeeded: false,
         })
+    }
+
+    pub(super) fn deferred_until(url: &str) -> Option<Instant> {
+        STATUS_PAUSES
+            .lock()
+            .expect("Gitea status pauses")
+            .get(&http_origin(url)?)?
+            .deferred_until()
     }
 
     pub(super) fn success(mut self) {
@@ -147,15 +187,17 @@ impl StatusPoll {
 
 impl Drop for StatusPoll {
     fn drop(&mut self) {
-        if !self.probe {
-            return;
-        }
         let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
-        if let Some(pause) = pauses.get_mut(&self.origin) {
+        let pause = pauses.get_mut(&self.origin).expect("reserved Gitea poll");
+        pause.in_flight -= 1;
+        if self.probe && pause.probing {
             pause.probing = false;
-            if self.succeeded && pause.until <= Instant::now() {
-                pauses.remove(&self.origin);
+            if self.succeeded {
+                pause.until = None;
             }
+        }
+        if pause.in_flight == 0 && pause.until.is_none() {
+            pauses.remove(&self.origin);
         }
     }
 }
@@ -164,7 +206,7 @@ fn assert_status_origin_available(origin: &str) -> Result<(), String> {
     let pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
     if pauses
         .get(origin)
-        .is_some_and(|pause| pause.until > Instant::now())
+        .is_some_and(|pause| pause.until.is_some() && !pause.probing)
     {
         return Err(format!("Gitea rate limit reached for {origin}."));
     }
@@ -173,15 +215,11 @@ fn assert_status_origin_available(origin: &str) -> Result<(), String> {
 
 fn pause_status_origin(origin: &str, retry_after: Option<u64>) {
     let until = Instant::now() + Duration::from_secs(retry_after.unwrap_or(60).clamp(1, 900));
-    STATUS_PAUSES
-        .lock()
-        .expect("Gitea status pauses")
-        .entry(origin.to_owned())
-        .and_modify(|current| current.until = current.until.max(until))
-        .or_insert(OriginPause {
-            until,
-            probing: false,
-        });
+    let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
+    let pause = pauses.entry(origin.to_owned()).or_default();
+    pause.until = pause.until.max(Some(until));
+    // A new 429 invalidates even a running probe.
+    pause.probing = false;
 }
 
 // Only background status reads share pauses. Explicit CLI operations stay independent.
@@ -1092,12 +1130,45 @@ mod tests {
             .unwrap()
             .get_mut(&poll.origin)
             .unwrap()
-            .until = Instant::now();
+            .until = Some(Instant::now());
+        drop(poll);
         let probe = StatusPoll::begin(same).unwrap();
         assert!(StatusPoll::begin(base).is_err());
         assert!(StatusPoll::begin(other).is_ok());
         probe.success();
         assert!(StatusPoll::begin(base).is_ok());
+    }
+
+    #[test]
+    fn retry_after_accepts_all_http_dates() {
+        for date in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(retry_delay(date, 0), Some(784_111_777), "{date}");
+        }
+    }
+
+    #[test]
+    fn recovery_waits_for_pre_pause_polls() {
+        let base = "https://drain-437.example";
+        let old = StatusPoll::begin(base).unwrap();
+        let limited = StatusPoll::begin(base).unwrap();
+        pause_status_origin(&limited.origin, Some(1));
+        drop(limited);
+        STATUS_PAUSES
+            .lock()
+            .unwrap()
+            .get_mut(&old.origin)
+            .unwrap()
+            .until = Some(Instant::now());
+        assert!(StatusPoll::begin(base).is_err());
+        assert!(assert_status_origin_available(&old.origin).is_err());
+        drop(old);
+        let probe = StatusPoll::begin(base).unwrap();
+        assert!(probe.probe);
+        probe.success();
     }
 
     #[test]
@@ -1110,7 +1181,7 @@ mod tests {
                 .unwrap()
                 .get_mut(&origin)
                 .unwrap()
-                .until = Instant::now()
+                .until = Some(Instant::now())
         };
         pause_status_origin(&origin, Some(60));
         assert!(StatusPoll::begin(base).is_err());
@@ -1150,7 +1221,7 @@ mod tests {
                 .unwrap_err()
                 .contains("429")
         );
-        let until = STATUS_PAUSES.lock().unwrap()[&poll.origin].until;
+        let until = STATUS_PAUSES.lock().unwrap()[&poll.origin].until.unwrap();
         assert!(until >= start + Duration::from_secs(123));
         assert!(until <= Instant::now() + Duration::from_secs(123));
         assert!(

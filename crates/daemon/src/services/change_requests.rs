@@ -506,7 +506,7 @@ impl ChangeRequestWatches {
             let group = state.groups.get(&cr.url);
             let registering = !state.workers[&cr.url].registrations.is_empty();
             let active = group.filter(|g| !g.watchers.is_empty());
-            let seen = active.map(|g| g.seen_activity.iter().cloned().collect());
+            let seen = active.map(|g| Arc::new(g.seen_activity.iter().cloned().collect()));
             let delay = if initial || registering {
                 this.timing.initial_delay
             } else if cr.forge == "github" {
@@ -534,16 +534,28 @@ impl ChangeRequestWatches {
                         .acquire_owned()
                         .await
                         .expect("poll semaphore stays open");
-                    if !registering && let Some(until) = fetcher.paused_until(&cr) {
+                    if !registering
+                        && let Some(until) = fetcher
+                            .paused_until(&cr)
+                            .or_else(|| cr.gitea_paused_until())
+                    {
                         drop(permit);
                         sleep_until(until).await;
                         continue;
                     }
-                    return POLL_SLOT
+                    let result = POLL_SLOT
                         .scope(Arc::new(permit), async {
-                            fetcher.fetch_known(&cr, seen.map(Arc::new)).await
+                            fetcher.fetch_known(&cr, seen.clone()).await
                         })
                         .await;
+                    // Admission can race another poll receiving a 429.
+                    if !registering
+                        && let Err(error) = &result
+                        && cr.gitea_deferred(error)
+                    {
+                        continue;
+                    }
+                    return result;
                 }
             };
             tokio::pin!(read);
