@@ -2756,7 +2756,7 @@ mod timeline_link_tests {
     }
 
     #[test]
-    fn timeline_links_open_image_binary_and_oversized_files_in_the_editor() {
+    fn timeline_links_open_images_in_the_file_tab_and_binary_files_in_the_editor() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("logo.png"), "png").unwrap();
         std::fs::write(dir.path().join("data.dat"), [0_u8, 1, 2, 3]).unwrap();
@@ -2764,21 +2764,20 @@ mod timeline_link_tests {
         let mut state = State::default();
         state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
         open_timeline_link(&mut state, None, "logo.png");
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "logo.png".into(),
+            })
+        );
         open_timeline_link(&mut state, None, "data.dat");
         assert_eq!(
             state.outgoing_actions,
-            [
-                MockOutgoingAction::OpenFileRequested {
-                    editor_id: Some("vscode".to_owned()),
-                    path: "logo.png".to_owned(),
-                },
-                MockOutgoingAction::OpenFileRequested {
-                    editor_id: Some("vscode".to_owned()),
-                    path: "data.dat".to_owned(),
-                },
-            ]
+            [MockOutgoingAction::OpenFileRequested {
+                editor_id: Some("vscode".to_owned()),
+                path: "data.dat".to_owned(),
+            }]
         );
-        assert_eq!(state.active_tab, ActiveTab::Agent);
         // Displayable text still opens in the file tab.
         open_timeline_link(&mut state, None, "notes.txt");
         assert_eq!(

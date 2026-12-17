@@ -3,7 +3,7 @@ use super::{ActiveTab, Page, State, WorkspaceTab, WorkspaceTabSlot, open_workspa
 use crate::bridge::{BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES};
 use crate::i18n::{LangHandle, tr};
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
-use rune::{TextEdit, Tx};
+use rune::{Image, ImageCache, ImageLimits, TextEdit, Tx};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc::Sender};
 
 pub(crate) type Files = BTreeMap<(String, String), Model>;
@@ -144,6 +144,12 @@ pub(crate) enum Conflict {
     Deleted,
 }
 
+/// A decoded image file shown read-only in place of the source editor.
+pub(crate) struct ImageState {
+    pub(crate) image: Image,
+    settled: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Model {
     lang: LangHandle,
@@ -154,6 +160,8 @@ pub(crate) struct Model {
     pub(crate) edit: TextEdit,
     // The last acknowledged text, never the contents of a dirty editor.
     base: Option<(Stamp, String)>,
+    /// The image when the daemon classified the file as an image.
+    pub(crate) image: Option<ImageState>,
     saving: Option<String>,
     refresh_after_save: bool,
     pub(crate) reloading: bool,
@@ -172,14 +180,16 @@ pub(crate) struct Model {
 
 impl Model {
     pub(crate) fn loaded(&self) -> bool {
-        self.base.is_some()
+        self.base.is_some() || self.image.is_some()
     }
 
     // Use the disk size so a draft that grows too large can still be trimmed.
     pub(crate) fn read_only(&self) -> bool {
-        self.base
-            .as_ref()
-            .is_some_and(|(_, text)| text.len() as u64 > MAX_EDITABLE_BYTES)
+        self.image.is_some()
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|(_, text)| text.len() as u64 > MAX_EDITABLE_BYTES)
     }
 
     pub(crate) fn dirty(&self) -> bool {
@@ -341,11 +351,12 @@ impl Model {
         }
     }
 
-    pub(crate) fn reply(&mut self, result: Result<FileReply, String>) {
+    pub(crate) fn reply(&mut self, result: Result<FileReply, String>, cache: Option<&ImageCache>) {
         self.notice = None;
         match result {
             Ok(FileReply::Content(file)) => {
                 self.unreadable = false;
+                self.image = None;
                 self.load(
                     Stamp {
                         modified_at: file.modified_at,
@@ -354,12 +365,36 @@ impl Model {
                     file.content.expect("bridge validated complete UTF-8 text"),
                 );
             }
+            Ok(FileReply::Image(file)) => {
+                self.unreadable = false;
+                self.base = None;
+                self.edit = TextEdit::default();
+                self.conflict = None;
+                self.pending_line = None;
+                self.scroll_target = None;
+                self.reloading = false;
+                self.saving = None;
+                self.refresh_after_save = false;
+                match cache {
+                    Some(cache) => {
+                        self.image = Some(ImageState {
+                            image: decode_image(cache, file.bytes, &file.mime_type),
+                            settled: false,
+                        });
+                    }
+                    None => {
+                        self.image = None;
+                        self.notice = Some("画像を読み込めません".into());
+                    }
+                }
+            }
             Ok(FileReply::ReadOnly(message)) => {
                 self.unreadable = true;
                 if self.dirty() && !self.reloading {
                     self.conflict = Some(Conflict::Changed(None));
                 } else {
                     self.base = None;
+                    self.image = None;
                     self.edit = TextEdit::default();
                     self.conflict = None;
                 }
@@ -699,6 +734,7 @@ impl State {
         let read_only = matches!(&result, Ok(FileReply::ReadOnly(_)));
         // The external editor opens files on this machine; a remote host's path must stay in the tab.
         let local = self.row_actions.local;
+        let cache = self.compose.image_cache.clone();
         let mut external = None;
         if let Some(((workspace, _), file)) = self
             .files
@@ -707,7 +743,7 @@ impl State {
         {
             let workspace = workspace.clone();
             file.generation += 1;
-            file.reply(result);
+            file.reply(result, Some(&cache));
             if std::mem::take(&mut file.refresh_after_save) {
                 file.read(self.bridge_commands.as_ref(), false);
             }
@@ -775,6 +811,37 @@ impl State {
             file.reloading = true;
             file.read(tx, false);
         }
+    }
+
+    /// Marks file images whose decode finished; a failed decode becomes the tab's notice.
+    pub(crate) fn poll_file_images(&mut self) -> bool {
+        let lang = self.settings.lang();
+        let mut changed = false;
+        for file in self.files.values_mut() {
+            let Some(state) = &mut file.image else {
+                continue;
+            };
+            if state.settled || !state.image.is_ready() {
+                continue;
+            }
+            state.settled = true;
+            if state.image.error().is_some() {
+                file.notice = Some(tr(lang, "画像を読み込めません").into());
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Decodes daemon image bytes off the UI thread, fitting rasters to a timeline-size preview and
+/// rasterizing SVGs at the same scale.
+fn decode_image(cache: &ImageCache, bytes: Vec<u8>, mime_type: &str) -> Image {
+    if mime_type.eq_ignore_ascii_case("image/svg+xml") {
+        cache.svg(bytes, 960.0, 2.0)
+    } else {
+        let limits = ImageLimits::new().with_max_source_side(32_768);
+        cache.load_scaled_with_limits(bytes, 960.0, 2.0, limits)
     }
 }
 
@@ -1266,6 +1333,61 @@ mod tests {
                 .iter()
                 .any(|element| { element.text.as_deref() == Some(message) })
         );
+    }
+
+    #[test]
+    fn image_reply_shows_a_read_only_image_preview() {
+        let (tx, rx) = channel();
+        let mut state = State {
+            live_mode: true,
+            bridge_commands: Some(tx),
+            ..Default::default()
+        };
+        state.open_file_tab("pixel.png");
+        let req = request(&rx);
+        assert!(matches!(
+            req.operation,
+            FileOperation::Read {
+                subscribe: true,
+                ..
+            }
+        ));
+        let png = rune::FramePixels {
+            width: 2,
+            height: 2,
+            scale: 1.0,
+            rgba: vec![255; 2 * 2 * 4].into(),
+        }
+        .to_png()
+        .unwrap();
+        state.apply_file(
+            &req.subscription_id,
+            req.generation,
+            Ok(FileReply::Image(crate::bridge::ImageFile {
+                bytes: png.clone(),
+                mime_type: "image/png".into(),
+                size: png.len() as u64,
+                modified_at: "1".into(),
+                revision: Some("r1".into()),
+            })),
+        );
+        {
+            let file = state.file_tab("pixel.png").unwrap();
+            assert!(file.loaded());
+            assert!(file.read_only());
+            assert!(!file.dirty());
+            assert!(!file.can_save(false) && !file.can_save(true));
+            let image = file.image.as_ref().expect("image state");
+            assert!(image.image.wait().is_ok());
+        }
+        assert!(state.poll_file_images());
+        assert!(!state.poll_file_images());
+        let spec = crate::spec();
+        let mut rt = rune::Runtime::new(state, spec.view, spec.size, rune::Env::new(true, 1.0));
+        rt.frame(0.);
+        assert!(rt.find("file-image").is_some());
+        assert!(rt.find("file-editor").is_none());
+        assert!(rt.find("file-save").is_none());
     }
 
     #[test]

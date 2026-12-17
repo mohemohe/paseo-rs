@@ -572,23 +572,14 @@ pub(crate) fn relative_lookup_query(
     Some(relative.to_owned())
 }
 
+/// Image extensions the file tab previews (upstream `builtin:image`).
+fn is_image_extension(extension: &str) -> bool {
+    matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
+}
+
 /// Binary extensions the daemon never serves as text (upstream `binary_mime`).
 fn is_binary_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "svg"
-            | "pdf"
-            | "zip"
-            | "gz"
-            | "mp3"
-            | "mp4"
-            | "woff2"
-    )
+    matches!(extension, "pdf" | "zip" | "gz" | "mp3" | "mp4" | "woff2")
 }
 
 /// The daemon's binary sniff: control bytes or a NUL.
@@ -600,8 +591,9 @@ fn looks_binary(bytes: &[u8]) -> bool {
     controls * 10 > bytes.len() * 3 || bytes.contains(&0)
 }
 
-/// Whether the workspace file tab cannot display this existing local file (image, binary or
-/// larger than the daemon's display budget), matching the daemon's file classification.
+/// Whether the workspace file tab cannot display this existing local file (binary or larger
+/// than the daemon's display budget), matching the daemon's file classification. Images are
+/// previewed by the tab instead.
 pub(crate) fn unreadable_for_file_tab(path: &Path, max_display_bytes: u64) -> bool {
     use std::io::Read;
     let Ok(metadata) = std::fs::metadata(path) else {
@@ -618,6 +610,9 @@ pub(crate) fn unreadable_for_file_tab(path: &Path, max_display_bytes: u64) -> bo
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if is_image_extension(&extension) {
+        return false;
+    }
     if is_binary_extension(&extension) {
         return true;
     }
@@ -1016,7 +1011,7 @@ mod tests {
         assert!(!unreadable_for_file_tab(&text, 1024));
         let image = dir.path().join("logo.png");
         std::fs::write(&image, "not really an image").unwrap();
-        assert!(unreadable_for_file_tab(&image, 1024));
+        assert!(!unreadable_for_file_tab(&image, 1024));
         let binary = dir.path().join("data.dat");
         std::fs::write(&binary, [0_u8, 1, 2, 3]).unwrap();
         assert!(unreadable_for_file_tab(&binary, 1024));

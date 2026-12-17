@@ -4541,6 +4541,7 @@ impl State {
         });
         changed
             | self.poll_files()
+            | self.poll_file_images()
             | self.poll_explorer_search(std::time::Instant::now())
             | self.poll_agent_viewport()
     }

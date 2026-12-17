@@ -6,7 +6,7 @@ use crate::{
     theme::{Theme, type_scale},
     view::{action_button, pane_key},
 };
-use rune::{El, ScrollSpec, col, icon, row, text};
+use rune::{El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{Kit, TextArea, TextAreaMetrics};
 
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
@@ -79,6 +79,26 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
                 .color(t.foreground_muted)
                 .wrap(),
         );
+    }
+    if let Some(image) = &file.image {
+        if image.image.size().is_some() {
+            body.push_child(
+                el().key(pane_key(id, "file-image"))
+                    .grow(1.)
+                    .shrink()
+                    .min_h(0.)
+                    .w_full()
+                    .pixels_fit(image.image.pixels(), SurfaceFit::Fit),
+            );
+        } else if file.notice.is_none() {
+            body.push_child(
+                text(tr(lang, "読み込み中..."))
+                    .padding(16.)
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+            );
+        }
+        return body;
     }
     if !file.loaded() {
         if file.notice.is_none() && file.conflict.is_none() {

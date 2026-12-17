@@ -1645,19 +1645,23 @@ pub(crate) static SCENES: SceneTable = &[
         explorer_files(s);
         s.explorer_press_row("src/main.rs");
         let key = (s.selected_workspace.clone(), "src/main.rs".into());
+        let cache = s.compose.image_cache.clone();
         let file = s.files.get_mut(&key).unwrap();
-        file.reply(Ok(crate::bridge::FileReply::Content(
-            paseo_protocol::FileExplorerFile {
-                path: key.1,
-                kind: "text".into(),
-                encoding: "utf-8".into(),
-                content: Some("fn main() {\n    println!(\"Hello!\");\n}\n".into()),
-                mime_type: None,
-                size: 38,
-                modified_at: "2026-01-01T00:00:00Z".into(),
-                revision: Some("1".into()),
-            },
-        )));
+        file.reply(
+            Ok(crate::bridge::FileReply::Content(
+                paseo_protocol::FileExplorerFile {
+                    path: key.1,
+                    kind: "text".into(),
+                    encoding: "utf-8".into(),
+                    content: Some("fn main() {\n    println!(\"Hello!\");\n}\n".into()),
+                    mime_type: None,
+                    size: 38,
+                    modified_at: "2026-01-01T00:00:00Z".into(),
+                    revision: Some("1".into()),
+                },
+            )),
+            Some(&cache),
+        );
         file.edit = rune::TextEdit::new("fn main() {\n    println!(\"Hello, Paseo!\");\n}\n");
     }),
     ("explorer-rename", |s| {

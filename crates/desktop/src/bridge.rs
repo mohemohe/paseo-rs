@@ -1611,9 +1611,20 @@ pub enum FileOperation {
     Close,
 }
 
+/// Bytes of a daemon-classified image file, shown read-only by the file tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFile {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub size: u64,
+    pub modified_at: String,
+    pub revision: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileReply {
     Content(paseo_protocol::FileExplorerFile),
+    Image(ImageFile),
     ReadOnly(&'static str),
     Written(paseo_protocol::FileWriteResult),
 }
@@ -1667,10 +1678,8 @@ impl FileRequest {
                     subscriptions.insert(self.subscription_id.clone(), response.subscription_id);
                     match response.initial {
                         FileVersion::Ready { size, kind, .. } => {
-                            if matches!(
-                                kind,
-                                Some(FileVersionKind::Binary | FileVersionKind::Image)
-                            ) {
+                            // A daemon-classified image is read as bytes and previewed by the tab.
+                            if matches!(kind, Some(FileVersionKind::Binary)) {
                                 return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                             }
                             if size > MAX_DISPLAY_BYTES {
@@ -1704,6 +1713,15 @@ impl FileRequest {
                         };
                     }
                 };
+                if file.mime.starts_with("image/") {
+                    return Ok(FileReply::Image(ImageFile {
+                        bytes: file.bytes,
+                        mime_type: file.mime,
+                        size: file.size,
+                        modified_at: file.modified_at,
+                        revision: file.revision,
+                    }));
+                }
                 if file.encoding != paseo_protocol::FileTransferEncoding::Utf8 {
                     return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                 }
