@@ -122,6 +122,14 @@ impl RunStartWaiters {
         self.waiters.clear();
     }
 
+    #[cfg(test)]
+    pub(super) fn pending_turns(&self) -> Vec<&str> {
+        self.waiters
+            .iter()
+            .map(|waiter| waiter.turn_id.as_str())
+            .collect()
+    }
+
     /// Settles the failed turn's waiter with the provider's reason, then closes the rest.
     pub(super) fn fail(&mut self, turn_id: Option<&str>, error: String) {
         if let Some(id) = turn_id {

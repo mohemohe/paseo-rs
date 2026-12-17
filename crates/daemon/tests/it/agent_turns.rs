@@ -1787,6 +1787,139 @@ async fn fast_queued_successor_keeps_lifecycle_running_until_own_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_queued_result_only_successor_dispatches_next_before_idle() {
+    let Some(_) =
+        require_fake_claude("fast_queued_result_only_successor_dispatches_next_before_idle")
+    else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let agent_id = create_agent(
+        &mut client,
+        "create-result-only-successor",
+        &cwd,
+        "result-only-successor",
+    )
+    .await;
+
+    send_prompt(
+        &mut client,
+        "send-result-only-initial",
+        &agent_id,
+        "hold a turn open",
+    )
+    .await;
+    let initial = receive_send_response(&mut client, "send-result-only-initial").await;
+    assert_eq!(
+        initial
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "initial send should be accepted: {initial}"
+    );
+    let permission = receive_session_type(&mut client, "agent_permission_request").await;
+    let permission_request_id = permission
+        .pointer("/payload/request/id")
+        .and_then(Value::as_str)
+        .expect("initial permission request id")
+        .to_owned();
+
+    for (request_id, message_id, text, mode) in [
+        (
+            "send-result-only-first",
+            "result-only-first",
+            "first queued follow-up",
+            None,
+        ),
+        (
+            "send-result-only-second",
+            "result-only-second",
+            "second queued follow-up",
+            Some("plan"),
+        ),
+    ] {
+        let mut message = json!({
+            "type":"send_agent_message_request",
+            "agentId":agent_id.as_str(),
+            "requestId":request_id,
+            "messageId":message_id,
+            "text":text,
+            "activeTurnBehavior":"queue",
+        });
+        if let Some(mode) = mode {
+            message["sessionMode"] = Value::String(mode.to_owned());
+        }
+        send_session_message(&mut client, message).await;
+        let response = receive_send_response(&mut client, request_id).await;
+        assert_eq!(
+            response
+                .pointer("/payload/accepted")
+                .and_then(Value::as_bool),
+            Some(true),
+            "queued send should be accepted: {response}"
+        );
+        assert_eq!(
+            response
+                .pointer("/payload/deliveryStatus")
+                .and_then(Value::as_str),
+            Some("queued"),
+            "follow-up should wait in the queue: {response}"
+        );
+    }
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"agent_permission_response",
+            "agentId":agent_id.as_str(),
+            "requestId":permission_request_id.as_str(),
+            "response":{"behavior":"allow"},
+        }),
+    )
+    .await;
+
+    let mut completed_turns = 0_u32;
+    let mut next_started = false;
+    let mut saw_final_idle = false;
+    for _ in 0..192 {
+        let message = receive_session_message(&mut client).await;
+        if is_stream_event(&message, "turn_completed") {
+            completed_turns += 1;
+        }
+        if completed_turns >= 2 && is_stream_event(&message, "turn_started") {
+            next_started = true;
+        }
+        if completed_turns >= 2 && !next_started {
+            assert!(
+                !is_status(&message, "idle"),
+                "daemon reported idle before the next queued follow-up started: {message}"
+            );
+        }
+        if next_started && completed_turns >= 3 && is_status(&message, "idle") {
+            saw_final_idle = true;
+            break;
+        }
+    }
+
+    assert_eq!(
+        completed_turns, 3,
+        "initial turn, result-only follow-up and next follow-up should complete"
+    );
+    assert!(
+        next_started,
+        "the next queued follow-up did not start after the result-only one"
+    );
+    assert!(
+        saw_final_idle,
+        "agent did not become idle after the last queued follow-up completed"
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_restores_held_senders_and_provider_switch() {
     let Some(_) = require_fake_claude("queue_restores_held_senders_and_provider_switch") else {
         return;

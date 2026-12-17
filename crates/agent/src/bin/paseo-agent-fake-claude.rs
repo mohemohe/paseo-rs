@@ -751,6 +751,34 @@ fn run() -> Result<(), String> {
                         emit_system_init(user_uuid, true)?;
                     }
                     "result-only" => emit_result(user_uuid, true, false)?,
+                    "result-only-successor" => match user_turn_sequence {
+                        1 => {
+                            // Hold the first turn on a permission so the test can queue
+                            // two follow-ups before it completes.
+                            emit_system_init(user_uuid, true)?;
+                            let input = json!({"command":"true"});
+                            emit(
+                                json!({
+                                    "type":"assistant","message":{"id":"msg-perm","role":"assistant","model":session_model(),"content":[{"type":"tool_use","id":"toolu_fake000000000000000001","name":"Bash","input":input.clone()}],"stop_reason":null,"stop_sequence":null},"parent_tool_use_id":null,"uuid":"assistant-perm","session_id":SESSION_ID,"user_message_uuid":user_uuid
+                                }),
+                                false,
+                            )?;
+                            emit(
+                                json!({
+                                    "type":"control_request","request_id":"req-perm-0001","request":{"subtype":"can_use_tool","tool_name":"Bash","input":input,"tool_use_id":"toolu_fake000000000000000001"}
+                                }),
+                                false,
+                            )?;
+                        }
+                        2 => {
+                            // The first queued follow-up completes without TurnStarted.
+                            emit_result(user_uuid, true, false)?;
+                        }
+                        _ => {
+                            emit_stream_reply(user_uuid, true, turn_sequence)?;
+                            emit_result(user_uuid, true, false)?;
+                        }
+                    },
                     "reject-first-turn" => {
                         if first_user_uuid.as_deref() == Some(user_uuid) {
                             // Refuse the run before it starts (no system init / TurnStarted).

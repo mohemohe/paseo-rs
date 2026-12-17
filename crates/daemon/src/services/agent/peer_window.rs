@@ -74,6 +74,37 @@ impl PeerWindows {
     pub(super) fn cancel(&mut self, id: &str) {
         self.active.remove(id);
     }
+
+    /// Whether the recipient's rows may dispatch now. Releases a window that
+    /// has reached its deadline so a later poll cannot fire it again.
+    fn ready(
+        &mut self,
+        id: &str,
+        rows: &[PersistedQueuedMessage],
+        running: bool,
+        now: Instant,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some(window) = self.active.get(id) else {
+            return true;
+        };
+        // A peer arriving behind a waiting human must not delay turn-end
+        // delivery. A promoted row also bypasses notification batching.
+        let immediate = rows.iter().any(|row| {
+            !row.held
+                && row.state == QueuedMessageState::Queued
+                && ((!running && row.source.is_none())
+                    || (row.urgency.is_some()
+                        && !window.arrivals.iter().any(|(seq, _)| *seq == row.seq)))
+        });
+        if !immediate && now < *window.deadline.borrow() {
+            return false;
+        }
+        self.cancel(id);
+        true
+    }
 }
 
 impl AgentService {
@@ -128,26 +159,9 @@ pub(super) async fn ready_rows(
     let rows = list_agent_queue(inner.clone(), id).await?;
     {
         let mut state = inner.state.lock().await;
-        let windows = &mut state.peer_windows;
-        if windows.closed {
+        if !state.peer_windows.ready(id, &rows, running, Instant::now()) {
             return Ok(Vec::new());
         }
-        let Some(window) = windows.active.get(id) else {
-            return Ok(rows);
-        };
-        // A peer arriving behind a waiting human must not delay turn-end
-        // delivery. A promoted row also bypasses notification batching.
-        let immediate = rows.iter().any(|row| {
-            !row.held
-                && row.state == QueuedMessageState::Queued
-                && ((!running && row.source.is_none())
-                    || (row.urgency.is_some()
-                        && !window.arrivals.iter().any(|(seq, _)| *seq == row.seq)))
-        });
-        if !immediate && Instant::now() < *window.deadline.borrow() {
-            return Ok(Vec::new());
-        }
-        windows.cancel(id);
     }
     // A deleted or archived recipient cannot be brought back by a wakeup.
     if lookup_agent_record(inner, id)
@@ -188,5 +202,29 @@ mod tests {
         row.urgency = Some(QueuedMessageUrgency::Steer);
         windows.admit(&row);
         assert!(windows.active.is_empty());
+    }
+
+    #[test]
+    fn expired_window_is_released_once_its_rows_are_ready() {
+        let mut windows = PeerWindows::default();
+        let row: PersistedQueuedMessage = serde_json::from_value(json!({
+            "id":"a", "recipientId":"one", "seq":1, "enqueuedAt":"2026-01-01T00:00:00Z",
+            "text":"finished", "attachments":[], "unarchive":false, "clearPendingPermissions":false,
+            "source":{"kind":"agent-notification","agentId":"child","event":"finished"},
+            "held":false, "state":"queued"
+        }))
+        .unwrap();
+        windows.admit(&row);
+        let window = windows.active.get("one").expect("admitted window");
+        window
+            .deadline
+            .send_replace(Instant::now() - Duration::from_secs(1));
+        let rows = vec![row];
+        assert!(windows.ready("one", &rows, true, Instant::now()));
+        assert!(
+            !windows.active.contains_key("one"),
+            "a window that released its rows must not be polled for expiry again"
+        );
+        assert!(windows.ready("one", &rows, true, Instant::now()));
     }
 }

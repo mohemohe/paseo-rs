@@ -453,7 +453,7 @@ struct AgentServiceState {
     /// Agents whose submitted queue batch is awaiting the provider's run start. Upstream
     /// `delivery.ts` serializes dispatches per recipient: the next flush waits until the
     /// outcome of the in-flight batch is known.
-    queued_dispatches_in_flight: HashSet<String>,
+    queued_dispatches_in_flight: HashMap<String, QueuedDispatchInFlight>,
 }
 
 /// What a queued message's hand-off settled as: accepted once a live session took the queue.
@@ -6324,15 +6324,28 @@ async fn process_session_event(
             return SessionEventOutcome::Continue;
         }
     }
+    let mut settled = messaging::SettledTerminal::default();
     if terminal {
         // Dispatch can activate a new watch and keep the agent running.
         let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-        messaging::settle_turn(&inner, agent_id, &event, in_turn).await;
+        settled = messaging::settle_turn(&inner, agent_id, &event, in_turn).await;
+        if matches!(event, AgentStreamEvent::TurnCompleted { .. }) {
+            // Settle the in-flight queued delivery before the flush so the successor
+            // it releases is dispatched before the lifecycle can publish idle.
+            complete_in_flight_queued_dispatch(&inner, agent_id, &settled.completed_waiters).await;
+        }
         flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
     }
     let terminal_provider_in_turn =
         terminal && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-    publish_session_event(inner, agent_id, event, terminal_provider_in_turn).await;
+    publish_session_event(
+        inner,
+        agent_id,
+        event,
+        terminal_provider_in_turn,
+        settled.turn.as_deref(),
+    )
+    .await;
     SessionEventOutcome::Continue
 }
 
@@ -7032,8 +7045,15 @@ async fn handle_session_event(
     event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
 ) {
-    messaging::settle_turn(&inner, agent_id, &event, terminal_provider_in_turn).await;
-    publish_session_event(inner, agent_id, event, terminal_provider_in_turn).await;
+    let settled = messaging::settle_turn(&inner, agent_id, &event, terminal_provider_in_turn).await;
+    publish_session_event(
+        inner,
+        agent_id,
+        event,
+        terminal_provider_in_turn,
+        settled.turn.as_deref(),
+    )
+    .await;
 }
 
 async fn publish_session_event(
@@ -7041,6 +7061,7 @@ async fn publish_session_event(
     agent_id: &str,
     mut event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
+    resolved_turn: Option<&str>,
 ) {
     if event.is_internal_provider_event() {
         provider_work::consume(inner, agent_id, event).await;
@@ -7061,8 +7082,14 @@ async fn publish_session_event(
     }
 
     let timestamp = iso8601_utc_now();
-    let first_permission =
-        update_live_agent_state(inner.clone(), agent_id, &mut event, &timestamp).await;
+    let first_permission = update_live_agent_state(
+        inner.clone(),
+        agent_id,
+        &mut event,
+        &timestamp,
+        resolved_turn,
+    )
+    .await;
     let footer = turn_metrics::stamp(&inner, agent_id, &mut event).await;
     let queued_successor_pending = inner
         .state
@@ -7268,6 +7295,7 @@ async fn update_live_agent_state(
     agent_id: &str,
     event: &mut AgentStreamEvent,
     timestamp: &str,
+    resolved_turn: Option<&str>,
 ) -> bool {
     let mut state = inner.state.lock().await;
     state.finish_subscriptions.observe(agent_id, event);
@@ -7347,7 +7375,8 @@ async fn update_live_agent_state(
             live.first_turn_canceled.get_or_insert(false);
             // A completed turn proves the provider accepted and ran the prompt even
             // when it never sent TurnStarted (a success `result` without init).
-            live.run_start_waiters.completed(turn_id.as_deref());
+            live.run_start_waiters
+                .completed(resolved_turn.or(turn_id.as_deref()));
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {
@@ -7986,7 +8015,7 @@ async fn flush_agent_queue(
                 .lock()
                 .await
                 .queued_dispatches_in_flight
-                .contains(agent_id)
+                .contains_key(agent_id)
         {
             return QueueFlushOutcome::Owned;
         }
@@ -8101,16 +8130,10 @@ async fn flush_agent_queue(
                 };
                 let started = if matches!(disposition, PromptDisposition::TurnStarted) {
                     let mut state = inner.state.lock().await;
-                    let started = state.live.get_mut(agent_id).map(|live| {
+                    state.live.get_mut(agent_id).map(|live| {
                         live.run_start_waiters
                             .register_queued(turn_id.clone(), stop_generation)
-                    });
-                    if started.is_some() {
-                        state
-                            .queued_dispatches_in_flight
-                            .insert(agent_id.to_owned());
-                    }
-                    started
+                    })
                 } else {
                     None
                 };
@@ -8138,10 +8161,19 @@ async fn flush_agent_queue(
                     Some(started) => {
                         // The actor must keep processing events for the start wait to settle;
                         // delivery is recorded only when the provider admits the turn.
+                        let batch = Arc::new(Mutex::new(Some(batch)));
+                        inner.state.lock().await.queued_dispatches_in_flight.insert(
+                            agent_id.to_owned(),
+                            QueuedDispatchInFlight {
+                                turn_id: turn_id.clone(),
+                                batch: batch.clone(),
+                            },
+                        );
                         let agent_id = agent_id.to_owned();
                         let inner = Arc::downgrade(&inner);
                         tokio::spawn(async move {
-                            settle_queued_dispatch_start(inner, &agent_id, batch, started).await;
+                            settle_queued_dispatch_start(inner, &agent_id, turn_id, batch, started)
+                                .await;
                         });
                     }
                     None => {
@@ -8174,6 +8206,61 @@ struct QueuedDispatchDelivery {
     /// Queue stop generation captured before the batch was submitted, so an explicit
     /// Stop that canceled the start is handed back without reporting a delivery failure.
     stop_generation: u64,
+}
+
+/// A queued batch awaiting its run start. The session actor and the spawned start
+/// watcher share the batch so whoever settles the delivery first records it once.
+struct QueuedDispatchInFlight {
+    turn_id: String,
+    batch: Arc<Mutex<Option<QueuedDispatchDelivery>>>,
+}
+
+/// Settles the in-flight queued delivery whose run start this terminal event resolved.
+/// Completion runs before the turn-end flush so a successor the queue holds is dispatched
+/// before the lifecycle can publish idle.
+async fn complete_in_flight_queued_dispatch(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    completed_waiters: &[String],
+) {
+    let Some((turn_id, batch)) = inner
+        .state
+        .lock()
+        .await
+        .queued_dispatches_in_flight
+        .get(agent_id)
+        .filter(|in_flight| completed_waiters.contains(&in_flight.turn_id))
+        .map(|in_flight| (in_flight.turn_id.clone(), in_flight.batch.clone()))
+    else {
+        return;
+    };
+    // A watcher that already claimed the batch finishes recording it while holding
+    // this lock; waiting for it here keeps the flush behind its settlement.
+    let mut guard = batch.lock().await;
+    let Some(delivery) = guard.take() else {
+        return;
+    };
+    complete_queued_dispatch(inner.clone(), agent_id, delivery).await;
+    remove_queued_dispatch_in_flight(inner, agent_id, &turn_id, &batch).await;
+    drop(guard);
+}
+
+async fn remove_queued_dispatch_in_flight(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    turn_id: &str,
+    batch: &Arc<Mutex<Option<QueuedDispatchDelivery>>>,
+) {
+    let mut state = inner.state.lock().await;
+    let current = state
+        .queued_dispatches_in_flight
+        .get(agent_id)
+        .is_some_and(|in_flight| {
+            in_flight.turn_id == turn_id && Arc::ptr_eq(&in_flight.batch, batch)
+        });
+    if current {
+        state.queued_dispatches_in_flight.remove(agent_id);
+    }
 }
 
 /// Activates the queued finish watch when the provider accepts the prompt (upstream
@@ -8235,7 +8322,8 @@ async fn complete_queued_dispatch(
 async fn settle_queued_dispatch_start(
     inner: Weak<AgentServiceInner>,
     agent_id: &str,
-    batch: QueuedDispatchDelivery,
+    turn_id: String,
+    batch: Arc<Mutex<Option<QueuedDispatchDelivery>>>,
     started: run_start::RunStart,
 ) {
     let failure = run_start::wait_for_run_start_detailed(
@@ -8249,38 +8337,41 @@ async fn settle_queued_dispatch_start(
     let Some(inner) = inner.upgrade() else {
         return;
     };
+    // Keep the batch lock until the delivery is recorded and the in-flight marker is
+    // released: a turn-end flush waits on this lock before dispatching its successor.
+    let mut guard = batch.lock().await;
+    let Some(delivery) = guard.take() else {
+        // The session actor settled this delivery at the turn's terminal event.
+        return;
+    };
     let canceled_by_stop = matches!(failure, Err(run_start::RunStartFailure::Canceled))
-        && current_queue_stop_generation(inner.clone(), agent_id).await != batch.stop_generation;
+        && current_queue_stop_generation(inner.clone(), agent_id).await != delivery.stop_generation;
     match failure {
-        Ok(()) => complete_queued_dispatch(inner.clone(), agent_id, batch).await,
+        Ok(()) => complete_queued_dispatch(inner.clone(), agent_id, delivery).await,
         Err(run_start::RunStartFailure::Canceled) if canceled_by_stop => {
             // Upstream `handleDispatchError` when a Stop reached the recipient first: the
             // Stop already held the queue, so only hand the rows back to queued.
-            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            let ids = delivery.items.iter().map(|item| item.id.clone()).collect();
             if let Err(error) = revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await {
                 eprintln!("queued message hand-back failed: agent_id={agent_id} error={error}");
             }
         }
         Err(run_start::RunStartFailure::Canceled) => {
             eprintln!("Agent message delivery canceled: agent_id={agent_id}");
-            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            let ids = delivery.items.iter().map(|item| item.id.clone()).collect();
             settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
         }
         Err(run_start::RunStartFailure::Rejected(error))
         | Err(run_start::RunStartFailure::TimedOut(error)) => {
             eprintln!("Agent message delivery failed: agent_id={agent_id} error={error}");
-            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            let ids = delivery.items.iter().map(|item| item.id.clone()).collect();
             settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
         }
     }
     // The outcome is settled: release the recipient's dispatch and let a waiting batch
     // proceed now that a failure has already held the queue (upstream clears `releasing`).
-    inner
-        .state
-        .lock()
-        .await
-        .queued_dispatches_in_flight
-        .remove(agent_id);
+    remove_queued_dispatch_in_flight(&inner, agent_id, &turn_id, &batch).await;
+    drop(guard);
     if let Some(commands) = session_command_sender(inner, agent_id).await {
         let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
     }
@@ -8993,6 +9084,7 @@ mod tests {
             agent_id,
             &mut event,
             "2026-01-01T00:00:00.000Z",
+            None,
         )
         .await;
         assert_eq!(
@@ -9043,6 +9135,132 @@ mod tests {
             .await,
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_completion_settles_in_flight_queue_delivery_once() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        enqueue_test_message(&inner, "queued-successor").await;
+        let ids = vec![Utf16Text::from("queued-successor")];
+        let rows = mark_agent_queue_dispatching(inner.clone(), LIFECYCLE_AGENT, ids)
+            .await
+            .expect("mark the queued row dispatching");
+        let started = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(LIFECYCLE_AGENT.to_owned()).or_default();
+            live.run_start_waiters
+                .register_queued("turn-a".to_owned(), 0)
+        };
+        let batch = Arc::new(Mutex::new(Some(QueuedDispatchDelivery {
+            items: rows,
+            disposition: PromptDisposition::TurnStarted,
+            stop_generation: 0,
+        })));
+        {
+            let mut state = inner.state.lock().await;
+            state.queued_dispatches_in_flight.insert(
+                LIFECYCLE_AGENT.to_owned(),
+                QueuedDispatchInFlight {
+                    turn_id: "turn-a".to_owned(),
+                    batch: batch.clone(),
+                },
+            );
+            state
+                .live
+                .get_mut(LIFECYCLE_AGENT)
+                .expect("live agent")
+                .run_start_waiters
+                .completed(Some("turn-a"));
+        }
+
+        complete_in_flight_queued_dispatch(&inner, LIFECYCLE_AGENT, &["turn-a".to_owned()]).await;
+        assert!(
+            batch.lock().await.is_none(),
+            "the actor takes the delivery on the terminal event"
+        );
+        assert!(
+            inner
+                .state
+                .lock()
+                .await
+                .queued_dispatches_in_flight
+                .is_empty(),
+            "the terminal event releases the recipient's dispatch"
+        );
+        assert!(
+            queued_message_ids(&inner).await.is_empty(),
+            "the delivered row leaves the queue before the turn-end flush"
+        );
+
+        // The spawned start watcher waking after the actor settled the delivery must not
+        // record it or release the dispatch again.
+        settle_queued_dispatch_start(
+            Arc::downgrade(&inner),
+            LIFECYCLE_AGENT,
+            "turn-a".to_owned(),
+            batch,
+            started,
+        )
+        .await;
+        assert!(queued_message_ids(&inner).await.is_empty());
+        assert!(
+            inner
+                .state
+                .lock()
+                .await
+                .queued_dispatches_in_flight
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn unnamed_turn_completion_resolves_only_its_own_start_waiter() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let agent_id = LIFECYCLE_AGENT;
+        let (first, second) = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.push_back("turn-a".to_owned());
+            live.pending_turn_ids.push_back("turn-b".to_owned());
+            (
+                live.run_start_waiters.register("turn-a".to_owned()),
+                live.run_start_waiters.register("turn-b".to_owned()),
+            )
+        };
+        handle_session_event(
+            inner.clone(),
+            agent_id,
+            AgentStreamEvent::TurnCompleted {
+                provider: "claude".to_owned(),
+                turn_id: None,
+                usage: None,
+                metrics: None,
+            },
+            false,
+        )
+        .await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                first,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
+        {
+            let state = inner.state.lock().await;
+            let live = state.live.get(agent_id).expect("live agent");
+            assert_eq!(
+                live.run_start_waiters.pending_turns(),
+                ["turn-b"],
+                "a second waiter must stay unresolved for the same completed event"
+            );
+        }
+        drop(second);
     }
 
     #[tokio::test]
@@ -9114,6 +9332,7 @@ mod tests {
             agent_id,
             &mut event,
             "2026-01-01T00:00:00.000Z",
+            None,
         )
         .await;
         assert_eq!(
@@ -10077,11 +10296,12 @@ mod tests {
         settle_queued_dispatch_start(
             Arc::downgrade(&inner),
             LIFECYCLE_AGENT,
-            QueuedDispatchDelivery {
+            "turn-rejected".to_owned(),
+            Arc::new(Mutex::new(Some(QueuedDispatchDelivery {
                 items,
                 disposition: PromptDisposition::TurnStarted,
                 stop_generation: 0,
-            },
+            }))),
             started,
         )
         .await;
