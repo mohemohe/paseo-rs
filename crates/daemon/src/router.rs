@@ -41,6 +41,12 @@ pub(crate) enum OutboundFrame {
     ServerInfo(String, FrameTransportConfig),
     Text(String),
     Binary(Vec<u8>),
+    /// Binary frame whose sender waits until the writer has written it to the
+    /// socket and released its queue bytes (upstream `emitBinary` wait).
+    BinaryWritten {
+        bytes: Vec<u8>,
+        written: tokio::sync::oneshot::Sender<()>,
+    },
     Host {
         message: tokio_tungstenite::tungstenite::Message,
         written: tokio::sync::oneshot::Sender<()>,
@@ -58,7 +64,7 @@ impl OutboundFrame {
     pub(crate) fn byte_len(&self) -> usize {
         match self {
             Self::ServerInfo(text, _) | Self::Text(text) => text.len(),
-            Self::Binary(bytes) => bytes.len(),
+            Self::Binary(bytes) | Self::BinaryWritten { bytes, .. } => bytes.len(),
             Self::Host { message, .. } => message.len(),
             // Acknowledgements are serialized by the writer with their payload fields.
             Self::RestartAck(ack) => {
@@ -196,6 +202,31 @@ impl OutboundSender {
 
     pub(crate) async fn send_binary(&self, bytes: Vec<u8>) -> bool {
         self.send_frame(OutboundFrame::Binary(bytes), false).await
+    }
+
+    /// Sends a binary frame and waits until the writer has finished writing it
+    /// (and released its queue bytes), matching upstream `emitBinary`. Chunked
+    /// producers such as file transfers use this for backpressure so a slow
+    /// but reading client never fills the connection queue.
+    pub(crate) async fn send_binary_and_wait(&self, bytes: Vec<u8>) -> bool {
+        if matches!(self.frames, OutboundQueue::Counted(_)) {
+            // In-process test channels have no writer to release a frame.
+            return self.send_binary(bytes).await;
+        }
+        let (written, done) = tokio::sync::oneshot::channel();
+        if !self
+            .send_frame(OutboundFrame::BinaryWritten { bytes, written }, false)
+            .await
+        {
+            return false;
+        }
+        // Writer failure or connection teardown drops the completion sender;
+        // the cancellation watch covers a connection that closed first.
+        let mut cancellation = self.cancellation.clone();
+        tokio::select! {
+            result = done => result.is_ok(),
+            _ = cancellation.wait_for(|cancelled| *cancelled) => false,
+        }
     }
 
     // Host link acknowledgements cover the socket write, including the writer queue.

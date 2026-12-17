@@ -1764,6 +1764,7 @@ async fn outbound_writer(
             },
         };
         let bytes = frame.byte_len();
+        let mut written = None;
         let keep_going = tokio::select! {
             biased;
             _ = abort.wait_for(|aborted| *aborted) => false,
@@ -1773,9 +1774,13 @@ async fn outbound_writer(
                 frame,
                 &restart,
                 &shutdown_request,
+                &mut written,
             ) => keep_going,
         };
         frames.release(bytes);
+        if let Some(written) = written {
+            let _ = written.send(());
+        }
         if !keep_going {
             break;
         }
@@ -1789,6 +1794,7 @@ async fn write_outbound_frame(
     frame: OutboundFrame,
     restart: &watch::Sender<Option<RestartRequest>>,
     shutdown_request: &watch::Sender<bool>,
+    completion: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> bool {
     match frame {
         // One queue item makes the plain hello response and encoder switch atomic.
@@ -1817,6 +1823,13 @@ async fn write_outbound_frame(
             if !write_message(writer, encoder, LogicalMessage::Binary(bytes)).await {
                 return false;
             }
+        }
+        OutboundFrame::BinaryWritten { bytes, written } => {
+            if !write_message(writer, encoder, LogicalMessage::Binary(bytes)).await {
+                return false;
+            }
+            // Signalled by the writer loop after the frame's bytes are released.
+            *completion = Some(written);
         }
         OutboundFrame::Text(text) => {
             if !write_message(writer, encoder, LogicalMessage::Text(text)).await {
@@ -2844,6 +2857,112 @@ mod tests {
         time::timeout(Duration::from_secs(1), task)
             .await
             .expect("writer exits after the channel closes")
+            .expect("writer task completed");
+    }
+
+    #[tokio::test]
+    async fn send_binary_and_wait_resolves_after_the_frame_is_written_and_released() {
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, receiver) = crate::router::outbound_connection_channel(1024, disconnect_rx);
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let write_gate = Arc::new(tokio::sync::Notify::new());
+        let sink = Box::pin({
+            let write_started = Arc::clone(&write_started);
+            let write_gate = Arc::clone(&write_gate);
+            futures_util::sink::unfold((), move |(), message: Message| {
+                let write_started = Arc::clone(&write_started);
+                let write_gate = Arc::clone(&write_gate);
+                Box::pin(async move {
+                    let _ = message;
+                    write_started.notify_one();
+                    write_gate.notified().await;
+                    Ok::<_, io::Error>(())
+                })
+            })
+        });
+        let (restart, _) = watch::channel(None);
+        let (shutdown_request, _) = watch::channel(false);
+        let task = tokio::spawn(outbound_writer(
+            sink,
+            receiver,
+            restart,
+            shutdown_request,
+            disconnect_tx,
+        ));
+
+        let sender = tokio::spawn({
+            let outbound = outbound.clone();
+            async move { outbound.send_binary_and_wait(vec![1, 2, 3, 4]).await }
+        });
+        write_started.notified().await;
+        assert!(!sender.is_finished(), "must wait for the socket write");
+        assert_eq!(outbound.queued_bytes(), 4);
+        write_gate.notify_one();
+        let sent = time::timeout(Duration::from_secs(1), sender)
+            .await
+            .expect("send completes after the write")
+            .expect("sender task completed");
+        assert!(sent);
+        assert_eq!(
+            outbound.queued_bytes(),
+            0,
+            "bytes are released before waking"
+        );
+
+        drop(outbound);
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("writer exits after the channel closes")
+            .expect("writer task completed");
+    }
+
+    #[tokio::test]
+    async fn send_binary_and_wait_returns_false_when_the_connection_fails_mid_write() {
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (outbound, receiver) = crate::router::outbound_connection_channel(10, disconnect_rx);
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let write_gate = Arc::new(tokio::sync::Notify::new());
+        let sink = Box::pin({
+            let write_started = Arc::clone(&write_started);
+            let write_gate = Arc::clone(&write_gate);
+            futures_util::sink::unfold((), move |(), message: Message| {
+                let write_started = Arc::clone(&write_started);
+                let write_gate = Arc::clone(&write_gate);
+                Box::pin(async move {
+                    let _ = message;
+                    write_started.notify_one();
+                    write_gate.notified().await;
+                    Ok::<_, io::Error>(())
+                })
+            })
+        });
+        let (restart, _) = watch::channel(None);
+        let (shutdown_request, _) = watch::channel(false);
+        let task = tokio::spawn(outbound_writer(
+            sink,
+            receiver,
+            restart,
+            shutdown_request,
+            disconnect_tx,
+        ));
+
+        let sender = tokio::spawn({
+            let outbound = outbound.clone();
+            async move { outbound.send_binary_and_wait(vec![0; 10]).await }
+        });
+        write_started.notified().await;
+        assert!(!sender.is_finished(), "must wait for the socket write");
+        // Over the limit while the in-flight frame still owns the budget:
+        // the connection fails and the waiting sender unblocks with false.
+        assert!(!outbound.send_text("x".into()).await);
+        let sent = time::timeout(Duration::from_secs(1), sender)
+            .await
+            .expect("connection failure unblocks the waiter")
+            .expect("sender task completed");
+        assert!(!sent);
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("failed writer exits")
             .expect("writer task completed");
     }
 }
