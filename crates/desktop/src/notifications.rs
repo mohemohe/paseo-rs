@@ -374,8 +374,9 @@ pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload
     a.sink.send(title, body, target.as_ref());
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
+#[cfg_attr(test, allow(dead_code))]
 mod macos;
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -392,7 +393,8 @@ fn post(title: &str, body: &str, target: Option<&NotificationTarget>) {
         });
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 fn post_osascript(title: &str, body: &str) {
     let title = title.to_owned();
     let body = body.to_owned();
