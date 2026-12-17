@@ -182,6 +182,56 @@ fn root_lock_dir(home: &Path) -> io::Result<PathBuf> {
     }
 }
 
+fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+// Lock then verify: the path may be cleaned up or replaced while we wait for
+// the lock. Re-check that the opened inode is still the one at the path, and
+// refresh its timestamps so periodic /tmp cleanup leaves held locks alone.
+fn lock_file(file: fs::File, path: &Path) -> io::Result<fs::File> {
+    let mut file = file;
+    loop {
+        file.lock()?;
+        #[cfg(unix)]
+        let current = {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata()?;
+            match fs::metadata(path) {
+                Ok(meta) => (meta.dev(), meta.ino()) == (opened.dev(), opened.ino()),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    false
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        #[cfg(not(unix))]
+        let current = true;
+        if current {
+            let now = std::time::SystemTime::now();
+            let _ = file.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now));
+            return Ok(file);
+        }
+        drop(file);
+        file = open_lock_file(path)?;
+    }
+}
+
+fn lock(path: &Path) -> io::Result<fs::File> {
+    let file = open_lock_file(path)?;
+    lock_file(file, path)
+}
+
 #[cfg(unix)]
 fn move_noreplace(stage: &Path, live: &Path) -> io::Result<()> {
     let kind = fs::symlink_metadata(stage)?.file_type();
@@ -209,6 +259,24 @@ fn move_noreplace(stage: &Path, live: &Path) -> io::Result<()> {
     fs::rename(stage, live)
 }
 
+// A crash between create_dir(live) and rename in move_noreplace leaves an
+// empty directory at live. Only that leftover is cleared; any non-empty live
+// stays as an existing entry.
+fn restore_staged_move(stage: &Path, live: &Path) -> io::Result<()> {
+    match move_noreplace(stage, live) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let empty_dir =
+                metadata(live)?.is_some_and(|m| m.is_dir()) && fs::read_dir(live)?.next().is_none();
+            if !empty_dir || metadata(stage)?.is_none() {
+                return Err(err);
+            }
+            fs::remove_dir(live)?;
+            move_noreplace(stage, live)
+        }
+        result => result,
+    }
+}
+
 impl Targets {
     // Keep the pre-Gemini journal index for Codex.
     pub(super) fn roots(&self) -> [&Path; 4] {
@@ -221,19 +289,9 @@ impl Targets {
     }
 
     pub(super) fn lock_roots(&self, home: &Path) -> io::Result<Vec<fs::File>> {
-        fn lock(path: PathBuf) -> io::Result<fs::File> {
-            let file = fs::File::options()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?;
-            file.lock()?;
-            Ok(file)
-        }
         // Serialize creation of missing roots without creating skill directories
         // during status/import. Existing roots may be shared via symlinks.
-        let mut locks = vec![lock(home.join(".paseo-skills-home.lock"))?];
+        let mut locks = vec![lock(&home.join(".paseo-skills-home.lock"))?];
         let dir = root_lock_dir(home)?;
         let mut keys = std::collections::BTreeSet::new();
         for root in self.roots() {
@@ -245,7 +303,7 @@ impl Targets {
             };
         }
         for key in keys {
-            locks.push(lock(dir.join(format!("{key}.lock")))?);
+            locks.push(lock(&dir.join(format!("{key}.lock")))?);
         }
         Ok(locks)
     }
@@ -347,10 +405,15 @@ impl Targets {
             }
             let mut names: HashSet<_> = plan.ops.iter().map(|op| op.name.as_str()).collect();
             if previous != &plan.selection {
+                let current: HashSet<_> = catalog()
+                    .into_iter()
+                    .filter_map(|(name, data)| data.is_some().then_some(name))
+                    .collect();
                 names.extend(
                     selected(previous)
                         .symmetric_difference(&selected(&plan.selection))
-                        .copied(),
+                        .copied()
+                        .filter(|name| current.contains(name)),
                 );
             }
             self.check_foreign_transactions(&names)?;
@@ -434,7 +497,7 @@ impl Transaction {
                 && let Some(stage) = &entry.backup_path
                 && stage.is_absolute()
                 && metadata(stage)?.is_some()
-                && let Err(err) = move_noreplace(stage, &entry.live_path)
+                && let Err(err) = restore_staged_move(stage, &entry.live_path)
                 && err.kind() != io::ErrorKind::AlreadyExists
             {
                 return Err(err);
@@ -857,6 +920,31 @@ mod tests {
     }
 
     #[test]
+    fn v1_recovery_restores_staged_delete_over_empty_leftover_directory() {
+        let (_home, targets, next) = fixture();
+        let id = format!("{PREFIX}{}", Uuid::new_v4());
+        let dir = targets.active[0].parent().unwrap().join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let live = targets.active[0].join("paseo-help");
+        // Simulates a crash after create_dir(live) and before rename.
+        fs::create_dir_all(&live).unwrap();
+        let stage = targets.active[0].join(&id).join("paseo-help");
+        seed(&stage, "old");
+        let journal = serde_json::json!({
+            "owner": OWNER, "version": 1, "phase": "converging",
+            "previousSelection": Selection::All, "nextSelection": next,
+            "entries": [{
+                "kind": Kind::Delete, "livePath": live, "backupPath": stage
+            }]
+        });
+        fs::write(dir.join(JOURNAL), journal.to_string()).unwrap();
+        targets.recover(&next).unwrap();
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+        assert!(!stage.exists());
+        assert!(dir.join("transaction.v1-recovered.json").is_file());
+    }
+
+    #[test]
     fn foreign_staged_delete_blocks_overlapping_save_only() {
         let (home, targets, _) = fixture();
         let other = Targets::new(home.path(), &home.path().join("other")).unwrap();
@@ -1063,6 +1151,71 @@ mod tests {
     fn probe_lock(home: &Path, root: &Path) -> fs::File {
         let key = root_lock_key(root).unwrap();
         fs::File::open(root_lock_dir(home).unwrap().join(format!("{key}.lock"))).unwrap()
+    }
+
+    #[test]
+    fn retired_skill_selection_change_ignores_staged_retired_delete() {
+        let (home, targets, _) = fixture();
+        let other = Targets::new(home.path(), &home.path().join("other")).unwrap();
+        for root in &targets.active {
+            for (name, bytes) in BUNDLE {
+                sync(&root.join(name), Some(bytes)).unwrap();
+            }
+        }
+        let retired = &RETIRED[0];
+        let live = targets.active[0].join(retired);
+        seed(&live, "old");
+        let current = Selection::Custom {
+            skills: BUNDLE.iter().map(|(name, _)| (*name).to_owned()).collect(),
+        };
+        let plan = targets.scan(String::new(), current.clone()).unwrap();
+        assert_eq!(plan.ops.len(), 1);
+        assert_eq!(plan.ops[0].name, *retired);
+        assert_eq!(plan.ops[0].kind, Kind::Delete);
+        let mut tx = Transaction::capture(&targets, &current, &plan).unwrap();
+        tx.write(Phase::Converging).unwrap();
+        tx.stage_deletes().unwrap();
+        assert!(!live.exists());
+
+        let plan = other.plan(String::new(), current.clone()).unwrap();
+        assert!(plan.status.ops.is_empty());
+        let mut persisted = false;
+        let result = other.save(Selection::All, plan, &[], |_| {
+            persisted = true;
+            Ok(())
+        });
+        let (_, confirmation) = result.unwrap();
+        assert!(persisted);
+        assert!(confirmation.is_none());
+        targets.recover(&current).unwrap();
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_lock_path_reacquires_instead_of_holding_stale_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root.lock");
+        let held = lock(&path).unwrap();
+        let stale = open_lock_file(&path).unwrap();
+        let contender = {
+            let path = path.clone();
+            std::thread::spawn(move || lock_file(stale, &path).unwrap())
+        };
+        // Replace the path with a new inode while the contender is locked out
+        // of the old one, then release the old lock.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"").unwrap();
+        drop(held);
+        let locked = contender.join().unwrap();
+
+        let probe = open_lock_file(&path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(locked);
+        assert!(probe.try_lock().is_ok());
     }
 
     #[cfg(unix)]

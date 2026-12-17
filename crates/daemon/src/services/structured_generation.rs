@@ -92,11 +92,13 @@ pub(crate) fn resolve_generation_candidates(
                     let definition = select_default_model(models);
                     candidates.push(GenerationCandidate {
                         model: definition.map(|model| model.id.clone()),
-                        thinking_option_id: match definition {
-                            Some(definition) => {
-                                resolve_thinking_option(Some(definition), preferred)
-                            }
-                            None => preferred.map(ToOwned::to_owned),
+                        // An explicit thinking option is kept verbatim so
+                        // launch-time normalization and validation see it;
+                        // only an omitted option takes the default model's
+                        // default (upstream `resolveThinkingConfig`).
+                        thinking_option_id: match preferred {
+                            Some(preferred) => Some(preferred.to_owned()),
+                            None => resolve_thinking_option(definition, None),
                         },
                     });
                 }
@@ -304,6 +306,23 @@ mod tests {
         assert_eq!(
             resolve(&agents, None),
             vec![candidate(Some("claude-opus-5-5"), Some("high"))]
+        );
+    }
+
+    #[test]
+    fn manual_without_model_keeps_explicit_thinking_option_verbatim() {
+        let agents = manual(vec![
+            ("claude", None, Some("off")),
+            ("claude", None, Some("bogus")),
+            ("claude", None, None),
+        ]);
+        assert_eq!(
+            resolve(&agents, None),
+            vec![
+                candidate(Some("claude-opus-5-5"), Some("off")),
+                candidate(Some("claude-opus-5-5"), Some("bogus")),
+                candidate(Some("claude-opus-5-5"), Some("medium")),
+            ]
         );
     }
 
