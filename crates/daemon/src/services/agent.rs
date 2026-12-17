@@ -4603,6 +4603,7 @@ async fn invalidate_missing_resumed_conversation(
     let AgentStreamEvent::TurnFailed {
         error,
         code: Some(code),
+        turn_id,
         ..
     } = event
     else {
@@ -4615,6 +4616,8 @@ async fn invalidate_missing_resumed_conversation(
     let storage = inner.storage.clone();
     let update_agent_id = agent_id.to_owned();
     let error = error.to_owned();
+    let waiter_error = error.clone();
+    let turn_id = turn_id.clone();
     let invalidated = tokio::task::spawn_blocking(move || {
         let names_stored_session = |record: &StoredAgentRecord| {
             stored_resume_session_id(record).is_some_and(|session_id| {
@@ -4642,7 +4645,8 @@ async fn invalidate_missing_resumed_conversation(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
-            live.run_start_waiters.clear();
+            live.run_start_waiters
+                .fail(turn_id.as_deref(), waiter_error);
             live.steer_origins.clear();
             live.reply_turns.clear();
         }
@@ -6436,8 +6440,6 @@ async fn handle_session_command(
             };
             let reopens_held_queue = !matches!(delivery, DirectDelivery::RestartRecovery)
                 && !is_command_prompt(&prompt.text);
-            let awaits_run_start =
-                opens_turn && !matches!(delivery, DirectDelivery::RestartRecovery);
             let result = dispatch_direct_prompt(
                 inner.clone(),
                 agent_id,
@@ -6449,13 +6451,14 @@ async fn handle_session_command(
             )
             .await;
             let response = match result {
-                Ok((message_id, steered_turn)) => {
+                Ok(dispatched) => {
+                    let message_id = dispatched.message_id;
                     record_submitted_prompt(
                         inner.clone(),
                         agent_id,
                         &prompt,
                         &message_id,
-                        steered_turn.as_deref(),
+                        dispatched.steered_turn.as_deref(),
                     )
                     .await;
                     let current_stop_generation =
@@ -6470,7 +6473,7 @@ async fn handle_session_command(
                     }
                     // Register before the actor takes any event or answers, so the TurnStarted
                     // this dispatch triggers cannot be missed.
-                    let started = if awaits_run_start && steered_turn.is_none() {
+                    let started = if awaits_run_start(delivery, dispatched.disposition) {
                         let mut state = inner.state.lock().await;
                         let live = state.live.entry(agent_id.to_owned()).or_default();
                         Some(live.run_start_waiters.register(message_id))
@@ -6598,6 +6601,27 @@ async fn steering_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<Stri
         .or_else(|| live.pending_turn_ids.front().cloned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectPromptDisposition {
+    /// The provider accepted the prompt as a new turn.
+    TurnStarted,
+    /// The provider accepted the prompt into its running turn.
+    Steered,
+}
+
+struct DispatchedDirectPrompt {
+    message_id: String,
+    steered_turn: Option<String>,
+    disposition: DirectPromptDisposition,
+}
+
+/// Upstream `startAgentRun` waits for the provider run start only when the dispatch opened a
+/// new turn (`disposition === "turn_started"`); restart recovery runs are not awaited.
+fn awaits_run_start(delivery: DirectDelivery, disposition: DirectPromptDisposition) -> bool {
+    disposition == DirectPromptDisposition::TurnStarted
+        && !matches!(delivery, DirectDelivery::RestartRecovery)
+}
+
 async fn dispatch_direct_prompt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
@@ -6606,7 +6630,7 @@ async fn dispatch_direct_prompt(
     delivery: DirectDelivery,
     session_mode: Option<&str>,
     mut before_dispatch: Option<DispatchBoundary>,
-) -> Result<(String, Option<String>), String> {
+) -> Result<DispatchedDirectPrompt, String> {
     let DirectDelivery::Client(behavior) = delivery else {
         // Check again inside the actor. Another send may have won admission.
         if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
@@ -6617,7 +6641,11 @@ async fn dispatch_direct_prompt(
         let content = paseo_agent::ClaudePromptInput::Text(prompt.text.clone());
         return submit_turn(&inner, agent_id, session, content)
             .await
-            .map(|id| (id, None));
+            .map(|message_id| DispatchedDirectPrompt {
+                message_id,
+                steered_turn: None,
+                disposition: DirectPromptDisposition::TurnStarted,
+            });
     };
     if behavior == AgentActiveTurnBehavior::Queue {
         return Err("queue behavior must be admitted through the durable message queue".to_owned());
@@ -6631,7 +6659,11 @@ async fn dispatch_direct_prompt(
         return session
             .steer(content)
             .await
-            .map(|id| (id, turn))
+            .map(|message_id| DispatchedDirectPrompt {
+                message_id,
+                steered_turn: turn,
+                disposition: DirectPromptDisposition::Steered,
+            })
             .map_err(|error| error.to_string());
     }
     let id = match behavior {
@@ -6653,7 +6685,11 @@ async fn dispatch_direct_prompt(
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
     }?;
-    Ok((id, None))
+    Ok(DispatchedDirectPrompt {
+        message_id: id,
+        steered_turn: None,
+        disposition: DirectPromptDisposition::TurnStarted,
+    })
 }
 
 /// How long an interrupt-and-replace waits for the interrupted turn to end before it relaunches
@@ -7113,7 +7149,7 @@ async fn update_live_agent_state(
                 turn_id: id.clone(),
                 started_at: RequiredNullable::value(timestamp.to_owned()),
             });
-            live.run_start_waiters.started(id);
+            live.run_start_waiters.started(Some(id.as_str()));
         }
         AgentStreamEvent::Timeline {
             turn_id: Some(id),
@@ -8626,6 +8662,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn steer_awaits_run_start_only_when_dispatch_opens_a_turn() {
+        let steer = DirectDelivery::Client(AgentActiveTurnBehavior::Steer);
+        assert!(awaits_run_start(
+            steer,
+            DirectPromptDisposition::TurnStarted
+        ));
+        assert!(!awaits_run_start(steer, DirectPromptDisposition::Steered));
+        assert!(!awaits_run_start(
+            DirectDelivery::RestartRecovery,
+            DirectPromptDisposition::TurnStarted
+        ));
+        assert!(awaits_run_start(
+            DirectDelivery::Background,
+            DirectPromptDisposition::TurnStarted
+        ));
+    }
+
     #[tokio::test]
     async fn missing_conversation_ends_submitted_successors_and_wakes_finish_waiters() {
         let home = tempfile::tempdir().unwrap();
@@ -8654,6 +8708,42 @@ mod tests {
         let changes = inner.agent_changes.subscribe();
         actor.stop(&inner, id).await;
         assert!(changes.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn missing_conversation_fails_run_start_waiter_with_provider_error() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let id = "agent-resume-test";
+        inner
+            .storage
+            .upsert(record_with_persistence(Some(SESSION_ID)))
+            .unwrap();
+        let (_, actor) = register_fake_session(&inner, id).await;
+        let started = {
+            let mut state = inner.state.lock().await;
+            state
+                .live
+                .get_mut(id)
+                .unwrap()
+                .run_start_waiters
+                .register("first".to_owned())
+        };
+        let error = format!("No conversation found with session ID: {SESSION_ID}");
+        let event = AgentStreamEvent::TurnFailed {
+            provider: "claude".to_owned(),
+            turn_id: Some("first".to_owned()),
+            error: error.clone(),
+            code: Some("error_during_execution".to_owned()),
+            diagnostic: None,
+        };
+        assert!(invalidate_missing_resumed_conversation(inner.clone(), id, &event).await);
+        assert_eq!(
+            run_start::wait_for_run_start(started, "claude", id, std::time::Duration::from_secs(1))
+                .await,
+            Err(error)
+        );
+        actor.stop(&inner, id).await;
     }
 
     #[test]

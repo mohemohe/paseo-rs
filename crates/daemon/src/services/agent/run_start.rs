@@ -24,14 +24,13 @@ impl RunStartWaiters {
         receiver
     }
 
-    pub(super) fn started(&mut self, turn_id: &str) {
-        // Claude's turn id usually matches the submitted prompt id, but when the provider omits
-        // it the oldest waiter owns the start.
-        let index = self
-            .waiters
-            .iter()
-            .position(|(id, _)| id == turn_id)
-            .or_else(|| (!self.waiters.is_empty()).then_some(0));
+    pub(super) fn started(&mut self, turn_id: Option<&str>) {
+        // A start that names its turn owns only that turn's waiter: a different turn's
+        // event must not settle a later waiter. An unnamed start belongs to the oldest waiter.
+        let index = match turn_id {
+            Some(id) => self.waiters.iter().position(|(waiter, _)| waiter == id),
+            None => (!self.waiters.is_empty()).then_some(0),
+        };
         if let Some(index) = index
             && let Some((_, sender)) = self.waiters.remove(index)
         {
@@ -65,6 +64,14 @@ impl RunStartWaiters {
 
     pub(super) fn clear(&mut self) {
         self.waiters.clear();
+    }
+
+    /// Settles the failed turn's waiter with the provider's reason, then closes the rest.
+    pub(super) fn fail(&mut self, turn_id: Option<&str>, error: String) {
+        if let Some(id) = turn_id {
+            self.rejected(id, error);
+        }
+        self.clear();
     }
 }
 
@@ -113,7 +120,7 @@ mod tests {
     async fn started_with_matching_id_resolves_waiter() {
         let mut waiters = RunStartWaiters::default();
         let started = waiters.register("turn-1".to_owned());
-        waiters.started("turn-1");
+        waiters.started(Some("turn-1"));
         assert_eq!(
             wait_for_run_start(started, "claude", "a1", AGENT_RUN_START_TIMEOUT).await,
             Ok(())
@@ -121,11 +128,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn started_with_unknown_id_resolves_oldest_waiter() {
+    async fn started_for_another_turn_does_not_resolve_later_waiter() {
+        let mut waiters = RunStartWaiters::default();
+        let later = waiters.register("turn-2".to_owned());
+        waiters.started(Some("turn-1"));
+        assert_eq!(waiters.waiters.len(), 1);
+        assert_eq!(
+            waiters.waiters.front().map(|(id, _)| id.as_str()),
+            Some("turn-2")
+        );
+        waiters.started(Some("turn-2"));
+        assert_eq!(
+            wait_for_run_start(later, "claude", "a1", AGENT_RUN_START_TIMEOUT).await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn started_without_id_resolves_oldest_waiter() {
         let mut waiters = RunStartWaiters::default();
         let first = waiters.register("turn-1".to_owned());
         let _second = waiters.register("turn-2".to_owned());
-        waiters.started("other-id");
+        waiters.started(None);
         assert_eq!(
             wait_for_run_start(first, "claude", "a1", Duration::from_secs(1)).await,
             Ok(())
@@ -187,6 +211,23 @@ mod tests {
         waiters.clear();
         assert_eq!(
             wait_for_run_start(started, "claude", "a1", Duration::from_secs(1)).await,
+            Err("Agent a1 run finished before starting".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_reports_provider_error_to_matching_waiter_and_closes_rest() {
+        let mut waiters = RunStartWaiters::default();
+        let failed = waiters.register("turn-1".to_owned());
+        let rest = waiters.register("turn-2".to_owned());
+        let error = "No conversation found with session ID: session-1".to_owned();
+        waiters.fail(Some("turn-1"), error.clone());
+        assert_eq!(
+            wait_for_run_start(failed, "claude", "a1", Duration::from_secs(1)).await,
+            Err(error)
+        );
+        assert_eq!(
+            wait_for_run_start(rest, "claude", "a1", Duration::from_secs(1)).await,
             Err("Agent a1 run finished before starting".to_owned())
         );
     }
