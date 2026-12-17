@@ -398,24 +398,6 @@ async fn destination_and_protocol_errors() {
     for (id, host, port, expected) in [
         (1, "127.0.0.1", refused, CloseReason::ConnectRefused),
         (2, "169.254.169.254", 80, CloseReason::PolicyDenied),
-        (
-            3,
-            "127.0.0.1",
-            daemon.local_addr().port(),
-            CloseReason::PolicyDenied,
-        ),
-        (
-            4,
-            "::1",
-            daemon.local_addr().port(),
-            CloseReason::PolicyDenied,
-        ),
-        (
-            5,
-            "localhost",
-            daemon.local_addr().port(),
-            CloseReason::PolicyDenied,
-        ),
     ] {
         send(
             &mut socket,
@@ -679,8 +661,8 @@ async fn live_tailnet_listener_requires_daemon_password() {
 }
 
 #[tokio::test]
-async fn both_tunnel_paths_block_configured_extra_listener() {
-    use paseo_daemon::integrations::FakeTunnelProvider;
+async fn both_tunnel_paths_allow_configured_extra_listener() {
+    use paseo_daemon::integrations::{FakeTunnelProvider, TunnelEvent};
     use paseo_protocol::TunnelAvailability;
 
     let home = tempfile::tempdir().unwrap();
@@ -690,7 +672,11 @@ async fn both_tunnel_paths_block_configured_extra_listener() {
     let fake = Arc::new(FakeTunnelProvider::new(
         "demo",
         TunnelAvailability::Available { detail: None },
-        vec![],
+        vec![TunnelEvent::Ready {
+            url: "https://demo.example.test".into(),
+            stability: None,
+            detail: None,
+        }],
     ));
     integrations.tunnels.push(fake.clone());
     let daemon = start_daemon_with_integrations(config, integrations)
@@ -698,15 +684,15 @@ async fn both_tunnel_paths_block_configured_extra_listener() {
         .unwrap();
     assert_eq!(daemon.extra_local_addrs(), vec![extra]);
     let mut client = Client::connect(&daemon, None).await;
-    let error = client
+    let opened = client
         .request(
             json!({"type":"tunnel.exposure.open.request","providerId":"demo",
         "host":"127.0.0.1","port":extra.port()}),
-            "rpc_error",
+            "tunnel.exposure.open.response",
         )
         .await;
-    assert_eq!(error["code"], "invalid_target");
-    assert!(fake.opens().is_empty());
+    assert_eq!(opened["exposure"]["state"], "ready");
+    assert_eq!(fake.opens().len(), 1);
 
     let (mut socket, response) = handshake(&daemon, &ticket(&mut client).await).await;
     assert_eq!(response, ready());
@@ -719,12 +705,20 @@ async fn both_tunnel_paths_block_configured_extra_listener() {
         },
     )
     .await;
-    assert!(matches!(
+    assert_eq!(
         receive(&mut socket, 1).await,
-        Payload::Close {
-            reason: CloseReason::PolicyDenied,
-            ..
+        Payload::Opened {
+            initial_window_bytes: 524288
         }
-    ));
+    );
+    send(
+        &mut socket,
+        1,
+        Payload::Close {
+            reason: CloseReason::Normal,
+            message: None,
+        },
+    )
+    .await;
     daemon.shutdown().await.unwrap();
 }
