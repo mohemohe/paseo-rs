@@ -3958,6 +3958,43 @@ fn archived_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
 }
 
 #[test]
+fn archived_reset_replaces_rows_and_resumes_from_new_cursor() {
+    let (mut state, commands) = archived_state();
+    let mut expected = None;
+    for (epoch, seq, reset) in [("obsolete", 8, false), ("fresh", 4, true)] {
+        let BridgeCommand::FetchArchivedTimeline { before, reply, .. } =
+            commands.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(before, expected);
+        expected = Some(paseo_protocol::AgentTimelineCursor {
+            epoch: epoch.into(),
+            seq,
+        });
+        reply.send(Ok(crate::bridge::ArchivedTimelinePage {
+            entries: vec![crate::state::TimelineEntry {
+                id: epoch.into(),
+                ..Default::default()
+            }],
+            start_cursor: expected.clone(),
+            has_older: true,
+            reset,
+        }));
+        assert!(state.poll_timeline_viewport());
+        let tab = &state.history_controls.archived_tabs["old"];
+        assert_eq!(tab.session.timeline.len(), 1);
+        assert_eq!(tab.session.timeline[0].id, epoch);
+        assert!(tab.has_older);
+        state.request_archived_timeline("old", tab.start_cursor.clone());
+    }
+    let BridgeCommand::FetchArchivedTimeline { before, .. } = commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(before, expected);
+}
+
+#[test]
 fn archived_pages_retry_before_cursor_and_stop_at_exhaustion() {
     let (state, commands) = archived_state();
     let mut rt = runtime(state);
@@ -3990,6 +4027,7 @@ fn archived_pages_retry_before_cursor_and_stop_at_exhaustion() {
                 seq,
             }),
             has_older: seq > 1,
+            reset: false,
         }));
         rt.update(|state, _| assert!(state.poll_timeline_viewport()));
         rt.frame(0.016);

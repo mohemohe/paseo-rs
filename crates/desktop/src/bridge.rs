@@ -3650,6 +3650,7 @@ enum HistoryReplacement {
 
 #[derive(Clone, Debug, Default)]
 pub struct ArchivedTimelinePage {
+    pub reset: bool,
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
@@ -6381,6 +6382,7 @@ async fn run_connected(
                     Some(ControlEvent::ArchivedTimeline(agent_id, reply, result)) => {
                         // Project the snapshot without recording live subscription cursors.
                         reply.send(result.map(|history| ArchivedTimelinePage {
+                            reset: history.reset,
                             entries: history.rows.into_iter()
                                 .map(|row| projected_timeline_entry(&mut directory, &agent_id, row))
                                 .collect(),
@@ -9989,10 +9991,17 @@ async fn fetch_timeline_page(
 ) -> Result<Option<FetchAgentTimelineResponsePayload>, String> {
     let (limit, whole_turns) =
         timeline_page_options(direction, client.supports_whole_turn_timeline());
-    match client
+    let result = client
         .fetch_agent_timeline(agent_id, Some(direction), cursor, Some(limit), whole_turns)
-        .await
-    {
+        .await;
+    timeline_page_result(agent_id, result)
+}
+
+fn timeline_page_result(
+    agent_id: &str,
+    result: Result<FetchAgentTimelineResponsePayload, paseo_client::ClientError>,
+) -> Result<Option<FetchAgentTimelineResponsePayload>, String> {
+    match result {
         Ok(payload) if payload.agent_id != agent_id => {
             Err("timeline response for another agent".to_owned())
         }
@@ -10000,7 +10009,7 @@ async fn fetch_timeline_page(
             Some(error) => Err(error),
             None => Ok(Some(payload)),
         },
-        Err(paseo_client::ClientError::Rpc { .. }) => Ok(None),
+        Err(error) if navigation::unsupported_request(&error) => Ok(None),
         Err(error) => Err(client_error_parts(Lang::En, error).1),
     }
 }

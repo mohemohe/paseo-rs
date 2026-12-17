@@ -2219,6 +2219,7 @@ impl State {
         self.usage_reports.clear();
         self.usage_error = None;
         self.git_actions.clear();
+        self.branch_switch = None;
         self.history = HistoryState::NotLoaded;
         self.timeline_pages.clear();
         self.find = Default::default();
@@ -2231,6 +2232,7 @@ impl State {
 
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
+        self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
         for page in self.timeline_pages.values_mut() {
@@ -3257,7 +3259,7 @@ impl State {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return true,
                 Ok(Ok(page)) => {
-                    if tab.start_cursor.is_some() {
+                    if tab.start_cursor.is_some() && !page.reset {
                         // Pin manually requested history beyond the rolling live row cap.
                         timeline::Retention::default().merge_history(
                             &mut tab.session.timeline,
