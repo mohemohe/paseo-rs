@@ -4166,8 +4166,8 @@ fn label_manager_update_error_and_inspected_delete() {
     let (tx, rx) = std::sync::mpsc::channel();
     rt.state.live_mode = true;
     rt.state.bridge_commands = Some(tx);
-    rt.click("workspace-ws-paseo-menu-button");
-    rt.click("workspace-menu-labels-ws-paseo");
+    rt.click("sidebar-display");
+    rt.click("sidebar-display-labels");
     rt.click("sidebar-label-manage");
     rt.click("workspace-label-manager-edit-test");
     rt.key(command('a'));
@@ -4247,4 +4247,29 @@ fn label_manager_update_error_and_inspected_delete() {
     assert_eq!(delete["name"], "test");
     apply(&mut rt, reply(&mut requests, "delete", &delete));
     assert!(rt.find("workspace-label-manager-search").is_some());
+}
+
+#[test]
+fn row_menu_has_no_label_manager_and_display_menu_opens_modal() {
+    let mut state = State::default();
+    crate::sidebar_labels::scene(&mut state, "ws-paseo", false);
+    let mut rt = runtime(state);
+    rt.click("workspace-ws-paseo-menu-button");
+    rt.click("workspace-menu-labels-ws-paseo");
+    assert!(rt.find("sidebar-label-manage").is_none());
+    assert!(rt.find("workspace-label-picker-row-test").is_some());
+
+    let mut state = State::default();
+    crate::sidebar_labels::scene(&mut state, "ws-paseo", false);
+    let mut rt = runtime(state);
+    rt.click("sidebar-display");
+    rt.click("sidebar-display-labels");
+    rt.click("sidebar-label-manage");
+    assert!(rt.state.open_menu.is_none());
+    assert!(rt.find("workspace-label-manager-search").is_some());
+    assert!(rt.find("workspace-label-manager-edit-test").is_some());
+    // Closing sidebar menus does not reset the manager modal.
+    rt.update(|state, _| crate::sidebar_actions::close_row_menu(state));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("workspace-label-manager-edit-test").is_some());
 }

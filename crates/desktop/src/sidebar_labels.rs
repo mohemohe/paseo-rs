@@ -8,15 +8,18 @@ use paseo_protocol::{
     WORKSPACE_LABEL_COLORS, WorkspaceLabelColor, WorkspaceLabelDefinition,
     normalize_workspace_label_name, workspace_label_key,
 };
-use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, color::hex, el, row, text};
-use rune_kit::{Kit, Loader, MenuEntry, MenuItem, TextInput};
+use rune::{
+    Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, color::hex, el, icon, row, spacer,
+    text,
+};
+use rune_kit::{Dialog, Kit, Loader, MenuEntry, MenuItem, TextInput};
 
 use crate::bridge::{CatalogEvent, LabelOperation, WorkspaceAction};
-use crate::i18n::{tr, trf};
+use crate::i18n::{Lang, tr, trf};
 use crate::sidebar_actions::send_workspace_action;
-use crate::state::{State, Workspace};
+use crate::state::{State, Workspace, set_open_menu};
 use crate::theme::{Theme, type_scale};
-use crate::view::action_button;
+use crate::view::{action_button, icon_button};
 use crate::{icons, sidebar_archive};
 
 const CREATE: &str = "workspace-label-picker-create";
@@ -29,20 +32,45 @@ pub(crate) struct Labels {
     // Per workspace and normalized name, even if the menu is dismissed mid-request.
     pending: BTreeSet<(String, String)>,
     picker: Picker,
+    // Independent of the row menu: closing the menu never resets the manager modal.
+    manager: Manager,
+    page_open: bool,
+}
+
+impl Labels {
+    pub(crate) fn has_catalog(&self) -> bool {
+        !self.catalog.is_empty()
+    }
+
+    pub(crate) fn page_open(&self) -> bool {
+        self.page_open
+    }
+
+    pub(crate) fn set_page_open(&mut self, open: bool) {
+        self.page_open = open;
+    }
 }
 
 #[derive(Default)]
 struct Picker {
     open: bool,
     creating: bool,
-    managing: bool,
+    name: TextEdit,
+    color: Option<WorkspaceLabelColor>,
+    submitted: Option<String>,
+    error: Option<String>,
+}
+
+/// The label manager modal: a view over the catalog, plus one draft at a time.
+#[derive(Default)]
+struct Manager {
+    open: bool,
     search: TextEdit,
     editing: Option<WorkspaceLabelDefinition>,
     operation: Option<LabelOperation>,
     affected: Option<u64>,
     name: TextEdit,
     color: Option<WorkspaceLabelColor>,
-    submitted: Option<String>,
     error: Option<String>,
 }
 
@@ -54,21 +82,26 @@ pub(crate) fn catalog(state: &mut State, event: CatalogEvent) {
             operation,
             result,
         } => {
-            let picker = &mut state.labels.picker;
-            if picker
+            let manager = &mut state.labels.manager;
+            if manager
                 .editing
                 .as_ref()
                 .is_none_or(|label| label.name != name)
-                || picker.operation.as_ref() != Some(&operation)
+                || manager.operation.as_ref() != Some(&operation)
             {
                 return;
             }
-            picker.operation = None;
+            manager.operation = None;
             match result {
-                Ok(count) if operation == LabelOperation::Inspect => picker.affected = Some(count),
-                Ok(_) => picker.editing = None,
+                Ok(count) if operation == LabelOperation::Inspect => {
+                    manager.affected = Some(count);
+                }
+                Ok(_) => {
+                    manager.editing = None;
+                    manager.affected = None;
+                }
                 Err(error) => {
-                    picker.error = Some(if error.trim().is_empty() {
+                    manager.error = Some(if error.trim().is_empty() {
                         tr(state.settings.lang(), "ラベルを更新できません").into()
                     } else {
                         error
@@ -90,8 +123,12 @@ fn replace_catalog(state: &mut State, labels: Vec<WorkspaceLabelDefinition>) {
 /// supplies its own server-specific catalog, or resets it for an unsupported host.
 pub(crate) fn disconnect(state: &mut State) {
     state.labels.pending.clear();
+    let manager = &mut state.labels.manager;
+    manager.operation = None;
+    manager.affected = None;
 }
 
+/// Resets only the row-menu picker. The manager modal owns its own lifecycle.
 pub(crate) fn close(state: &mut State) {
     state.labels.picker = Picker::default();
 }
@@ -188,12 +225,6 @@ pub(crate) fn assign_workspace(
 
 fn submit(state: &mut State, _: &mut Tx) {
     let picker = &state.labels.picker;
-    if picker.managing {
-        if let Some(operation) = update(picker) {
-            manage(state, operation);
-        }
-        return;
-    }
     if !picker.creating || picker.submitted.is_some() {
         return;
     }
@@ -204,10 +235,13 @@ fn submit(state: &mut State, _: &mut Tx) {
     assign(state, label, true, true);
 }
 
-fn update(picker: &Picker) -> Option<LabelOperation> {
-    let original = picker.editing.as_ref()?;
-    let name = normalize_workspace_label_name(&picker.name.text);
-    let color = picker.color.filter(|&color| color != original.color);
+fn update(
+    original: &WorkspaceLabelDefinition,
+    name_text: &str,
+    color: Option<WorkspaceLabelColor>,
+) -> Option<LabelOperation> {
+    let name = normalize_workspace_label_name(name_text);
+    let color = color.filter(|&color| color != original.color);
     let changed = name != original.name;
     (!name.is_empty() && (changed || color.is_some())).then_some(LabelOperation::Update {
         new_name: changed.then_some(name),
@@ -215,14 +249,24 @@ fn update(picker: &Picker) -> Option<LabelOperation> {
     })
 }
 
+fn manager_save(state: &mut State) {
+    let manager = &state.labels.manager;
+    let Some(original) = &manager.editing else {
+        return;
+    };
+    if let Some(operation) = update(original, &manager.name.text, manager.color) {
+        manage(state, operation);
+    }
+}
+
 fn manage(state: &mut State, operation: LabelOperation) {
-    let picker = &state.labels.picker;
-    let Some(original) = &picker.editing else {
+    let manager = &state.labels.manager;
+    let Some(original) = &manager.editing else {
         return;
     };
     if !online(state)
-        || picker.operation.is_some()
-        || (operation == LabelOperation::Delete) != picker.affected.is_some()
+        || manager.operation.is_some()
+        || (operation == LabelOperation::Delete) != manager.affected.is_some()
     {
         return;
     }
@@ -230,14 +274,15 @@ fn manage(state: &mut State, operation: LabelOperation) {
         name: original.name.clone(),
         operation: operation.clone(),
     };
-    let picker = &mut state.labels.picker;
-    picker.operation = Some(operation);
-    picker.affected = None;
-    picker.error = None;
+    let manager = &mut state.labels.manager;
+    manager.operation = Some(operation);
+    manager.affected = None;
+    manager.error = None;
     if !send_workspace_action(state, action) {
-        state.labels.picker.operation = None;
-        state.labels.picker.error =
-            Some(tr(state.settings.lang(), "デーモンブリッジを利用できません").into());
+        let error = tr(state.settings.lang(), "デーモンブリッジを利用できません").into();
+        let manager = &mut state.labels.manager;
+        manager.operation = None;
+        manager.error = Some(error);
     }
 }
 
@@ -372,7 +417,7 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
                     .checked(checked)
                     .disabled(!online(state) || pending)
                     .on_select(move |state: &mut State| {
-                        if state.labels.picker.creating || state.labels.picker.managing {
+                        if state.labels.picker.creating {
                             open(state, false);
                         }
                         assign(state, label.clone(), !checked, false);
@@ -401,25 +446,6 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
                     tx.focus_when_shown(INPUT, false);
                 }),
         ));
-        if picker.managing || !state.labels.catalog.is_empty() {
-            let page = if picker.managing {
-                manager_page(state, t, kit)
-            } else {
-                Vec::new()
-            };
-            entries.push(MenuEntry::Separator);
-            entries.push(MenuEntry::item(
-                MenuItem::new(tr(lang, "ラベルを管理…"))
-                    .key("sidebar-label-manage")
-                    .disabled(!online(state))
-                    .submenu(page, picker.managing)
-                    .submenu_min_width(356.0)
-                    .on_select(|s: &mut State| {
-                        open(s, false);
-                        s.labels.picker.managing = true;
-                    }),
-            ));
-        }
         if !state.is_connected() {
             entries.push(MenuEntry::Label(
                 tr(lang, "このホストはオフラインです。").into(),
@@ -429,7 +455,6 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
                 tr(lang, "ラベルを使用するにはホストを更新してください。").into(),
             ));
         } else if !picker.creating
-            && !picker.managing
             && let Some(error) = &picker.error
         {
             entries.push(error_hint(error, t));
@@ -442,7 +467,7 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
         .submenu_min_width(180.0)
         .on_select(|state: &mut State| open(state, false))
         .on_submenu(|state: &mut State, visible| {
-            if state.labels.picker.creating || state.labels.picker.managing {
+            if state.labels.picker.creating {
                 return;
             }
             if visible {
@@ -453,143 +478,426 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
         })
 }
 
-fn manager_back(state: &mut State) {
-    let picker = &mut state.labels.picker;
-    if picker.operation.is_some() || picker.affected.take().is_some() {
+/// The sidebar display menu's Labels page. There is no label filter in paseo-rs, so the
+/// page holds only the manager entry.
+pub(crate) fn labels_page(state: &State) -> Vec<MenuEntry> {
+    let lang = state.settings.lang();
+    vec![MenuEntry::item(
+        MenuItem::new(tr(lang, "ラベルを管理…"))
+            .key("sidebar-label-manage")
+            .on_select(|state: &mut State| {
+                set_open_menu(state, None);
+                open_manager(state);
+            }),
+    )]
+}
+
+fn open_manager(state: &mut State) {
+    state.labels.page_open = false;
+    state.labels.manager = Manager {
+        open: true,
+        ..Manager::default()
+    };
+}
+
+fn close_manager(state: &mut State) {
+    state.labels.manager = Manager::default();
+}
+
+fn manager_edit(state: &mut State, label: WorkspaceLabelDefinition) {
+    let manager = &mut state.labels.manager;
+    if manager.operation.is_some() {
         return;
     }
-    picker.error = None;
-    if picker.editing.take().is_none() {
-        open(state, false);
+    manager.name = TextEdit::new(&label.name);
+    manager.color = Some(label.color);
+    manager.editing = Some(label);
+    manager.error = None;
+    manager.affected = None;
+}
+
+fn manager_back(state: &mut State) {
+    let manager = &mut state.labels.manager;
+    if manager.operation.is_some() || manager.affected.take().is_some() {
+        return;
+    }
+    manager.error = None;
+    manager.editing = None;
+    manager.name = TextEdit::default();
+    manager.color = None;
+}
+
+/// The manager modal, mounted at the root layer so no sidebar menu owns its lifetime.
+pub(crate) fn manager_overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let manager = &state.labels.manager;
+    if !manager.open {
+        return;
+    }
+    let lang = state.settings.lang();
+    let enabled = online(state) && manager.operation.is_none();
+    let busy = manager.operation.is_some();
+    let editing = manager.editing.as_ref();
+    let confirming = editing.is_some() && manager.affected.is_some();
+    let title = match editing {
+        Some(original) if confirming => trf(lang, "{0}を削除しますか？", &[&original.name]),
+        Some(_) => tr(lang, "ラベルを編集").to_owned(),
+        None => tr(lang, "ラベルを管理").to_owned(),
+    };
+    let mut header = row().w_full().center_y().gap(6.0).px(14.0).py(10.0);
+    if editing.is_some() && !confirming {
+        header = header.child(
+            icon_button(
+                "workspace-label-manager-back",
+                &icons::ARROW_LEFT,
+                tr(lang, "戻る"),
+                28.0,
+                16.0,
+                t.foreground_muted,
+                t,
+            )
+            .disabled(busy)
+            .on_press(manager_back),
+        );
+    }
+    header = header
+        .child(
+            text(title.clone())
+                .font(type_scale::lg())
+                .color(t.foreground)
+                .shrink()
+                .truncate(),
+        )
+        .child(spacer())
+        .child(
+            icon_button(
+                "workspace-label-manager-close",
+                &icons::X,
+                tr(lang, "閉じる"),
+                28.0,
+                16.0,
+                t.foreground_muted,
+                t,
+            )
+            .disabled(busy)
+            .on_press(close_manager),
+        );
+    let mut body = col()
+        .key("workspace-label-manager-body")
+        .w_full()
+        .child(header);
+    let mut footer = None;
+    if confirming {
+        let count = manager.affected.unwrap_or_default();
+        let message = delete_message(lang, count);
+        body.push_child(
+            el().key("workspace-label-manager-count")
+                .role("note")
+                .label(message.clone())
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .child(
+                    text(message)
+                        .w_full()
+                        .wrap()
+                        .color(t.foreground)
+                        .font(type_scale::base()),
+                ),
+        );
+        if let Some(error) = &manager.error {
+            body.push_child(manager_error(error, t));
+        }
+        let cancel = tr(lang, "キャンセル");
+        let delete = tr(lang, "削除する");
+        footer = Some(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(action_button(
+                    "workspace-label-manager-cancel",
+                    cancel,
+                    cancel,
+                    !busy,
+                    t.surface3,
+                    t.foreground,
+                    |s, _| manager_back(s),
+                ))
+                .child(spacer())
+                .child(action_button(
+                    "workspace-label-manager-confirm",
+                    delete,
+                    delete,
+                    enabled,
+                    t.destructive,
+                    Color::WHITE,
+                    |s, _| manage(s, LabelOperation::Delete),
+                )),
+        );
+    } else if let Some(original) = editing {
+        let field_label = tr(lang, "名前");
+        let dirty = update(original, &manager.name.text, manager.color).is_some();
+        let name_input = TextInput::new(&manager.name)
+            .label(field_label)
+            .placeholder(field_label)
+            .width(None)
+            .read_only(!enabled)
+            .on_edit(|state: &mut State| &mut state.labels.manager.name)
+            .on_submit(|state: &mut State, _| manager_save(state))
+            .build(kit)
+            .key("workspace-label-manager-name");
+        let mut form = col()
+            .key("workspace-label-manager-edit")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(12.0)
+            .child(
+                col()
+                    .gap(6.0)
+                    .child(
+                        text(field_label)
+                            .font(type_scale::sm())
+                            .color(t.foreground_muted),
+                    )
+                    .child(name_input),
+            )
+            .child(
+                col()
+                    .gap(6.0)
+                    .child(
+                        text(tr(lang, "色"))
+                            .font(type_scale::sm())
+                            .color(t.foreground_muted),
+                    )
+                    .child(manager_swatches(state, t)),
+            );
+        if let Some(error) = &manager.error {
+            form = form.child(manager_error(error, t));
+        }
+        body.push_child(form);
+        let delete = tr(lang, "削除する");
+        let save = tr(lang, "保存");
+        footer = Some(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(action_button(
+                    "workspace-label-manager-delete",
+                    delete,
+                    delete,
+                    enabled,
+                    t.destructive,
+                    Color::WHITE,
+                    |s, _| manage(s, LabelOperation::Inspect),
+                ))
+                .child(spacer())
+                .child(action_button(
+                    "workspace-label-manager-save",
+                    save,
+                    save,
+                    enabled && dirty,
+                    t.surface3,
+                    t.foreground,
+                    |s, _| manager_save(s),
+                )),
+        );
+    } else {
+        let search = tr(lang, "ラベルを検索");
+        body.push_child(
+            row()
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+                .child(
+                    TextInput::new(&manager.search)
+                        .label(search)
+                        .placeholder(search)
+                        .leading_icon(&icons::SEARCH)
+                        .plain()
+                        .width(None)
+                        .read_only(busy)
+                        .on_edit(|state: &mut State| &mut state.labels.manager.search)
+                        .build(kit)
+                        .key("workspace-label-manager-search"),
+                ),
+        );
+        let query = manager.search.text.trim().to_lowercase();
+        let mut list = col()
+            .key("workspace-label-manager-list")
+            .role("list")
+            .label(tr(lang, "ラベルを管理"))
+            .w_full()
+            .gap(2.0);
+        let mut shown = 0;
+        for label in state.labels.catalog.values() {
+            if !query.is_empty() && !label.name.to_lowercase().contains(&query) {
+                continue;
+            }
+            shown += 1;
+            list.push_child(manager_row(label, enabled, t));
+        }
+        if shown == 0 {
+            list.push_child(
+                text(tr(lang, "このホストにラベルはありません。"))
+                    .role("status")
+                    .w_full()
+                    .wrap()
+                    .px(10.0)
+                    .py(10.0)
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+            );
+        }
+        body.push_child(
+            col()
+                .key("workspace-label-manager-scroll")
+                .w_full()
+                .max_h(320.0)
+                .padding(6.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        );
+        if !state.is_connected() {
+            body.push_child(manager_hint(tr(lang, "このホストはオフラインです。"), t));
+        } else if !state.row_actions.labels {
+            body.push_child(manager_hint(
+                tr(lang, "ラベルを使用するにはホストを更新してください。"),
+                t,
+            ));
+        }
+        if let Some(error) = &manager.error {
+            body.push_child(manager_error(error, t));
+        }
+    }
+    let mut dialog = Dialog::new("workspace-label-manager", title)
+        .open(true)
+        .header(false)
+        .width(480.0)
+        .fit()
+        .click_outside(!busy)
+        .close_disabled(busy)
+        .child(body)
+        .on_close(close_manager);
+    if let Some(footer) = footer {
+        dialog = dialog.footer(footer);
+    }
+    dialog.build(kit, layer);
+}
+
+fn delete_message(lang: Lang, count: u64) -> String {
+    if count == 1 {
+        tr(
+            lang,
+            "このホストの1個のワークスペースからラベルを削除します。",
+        )
+        .to_owned()
+    } else {
+        trf(
+            lang,
+            "このホストの{0}個のワークスペースからラベルを削除します。",
+            &[&count.to_string()],
+        )
     }
 }
 
-fn manager_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
-    let lang = state.settings.lang();
-    let picker = &state.labels.picker;
-    let mut entries = Vec::new();
-    if let Some(original) = &picker.editing {
-        if let Some(count) = picker.affected {
-            let title = trf(lang, "{0}を削除しますか？", &[&original.name]);
-            let message = if count == 1 {
-                tr(
-                    lang,
-                    "このホストの1個のワークスペースからラベルを削除します。",
-                )
-                .to_owned()
-            } else {
-                trf(
-                    lang,
-                    "このホストの{0}個のワークスペースからラベルを削除します。",
-                    &[&count.to_string()],
-                )
-            };
-            entries.push(MenuEntry::Label(title));
-            entries.push(MenuEntry::Custom(
-                el().key("workspace-label-manager-count")
-                    .role("note")
-                    .label(message.clone())
-                    .child(
-                        text(message)
-                            .max_w(320.0)
-                            .wrap()
-                            .color(t.foreground)
-                            .font(type_scale::base()),
-                    ),
-            ));
-            let cancel = tr(lang, "キャンセル");
-            let delete = tr(lang, "削除する");
-            entries.push(MenuEntry::Custom(
-                row()
-                    .gap(8.0)
-                    .child(action_button(
-                        "workspace-label-manager-cancel",
-                        cancel,
-                        cancel,
-                        true,
-                        t.surface3,
-                        t.foreground,
-                        |s, _| manager_back(s),
-                    ))
-                    .child(action_button(
-                        "workspace-label-manager-confirm",
-                        delete,
-                        delete,
-                        online(state),
-                        t.destructive,
-                        Color::WHITE,
-                        |s, _| manage(s, LabelOperation::Delete),
-                    )),
-            ));
-            return entries;
-        }
-        entries.push(MenuEntry::Label(tr(lang, "ラベルを編集").into()));
-        entries.extend(form_page(state, t, kit));
+fn manager_row(label: &WorkspaceLabelDefinition, enabled: bool, t: &Theme) -> El {
+    let (_, _, ink) = swatch(label.color, t.dark);
+    let label = label.clone();
+    let row_el = row()
+        .key(format!("workspace-label-manager-edit-{}", label.name))
+        .role("button")
+        .label(label.name.clone())
+        .disabled(!enabled)
+        .focusable(enabled)
+        .w_full()
+        .min_h(32.0)
+        .gap(8.0)
+        .px(10.0)
+        .center_y()
+        .radius(6.0)
+        .child(el().size(10.0, 10.0).radius(5.0).fill(ink))
+        .child(
+            text(label.name.clone())
+                .font(type_scale::base())
+                .color(t.foreground)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(icon(&icons::PENCIL, 14.0).color(t.foreground_muted));
+    if enabled {
+        row_el
+            .hover_fill(t.interaction_highlight)
+            .on_press_tx(move |state: &mut State, tx| {
+                manager_edit(state, label.clone());
+                tx.focus_when_shown("workspace-label-manager-name", false);
+            })
     } else {
-        entries.push(MenuEntry::Label(tr(lang, "ラベルを管理").into()));
-        entries.push(MenuEntry::Custom(
-            TextInput::new(&picker.search)
-                .placeholder(tr(lang, "ラベルを検索"))
-                .width(None)
-                .height(28.0)
-                .on_edit(|s: &mut State| &mut s.labels.picker.search)
-                .on_key(back)
-                .build(kit)
-                .key("workspace-label-manager-search"),
-        ));
-        let query = workspace_label_key(&picker.search.text);
-        for (key, label) in &state.labels.catalog {
-            if !key.contains(&query) {
-                continue;
-            }
-            let label = label.clone();
-            let (_, _, ink) = swatch(label.color, t.dark);
-            entries.push(MenuEntry::Custom(
-                row()
-                    .key(format!("workspace-label-manager-edit-{}", label.name))
-                    .role("button")
-                    .label(label.name.clone())
-                    .focusable(true)
-                    .h(32.0)
-                    .gap(8.0)
-                    .center_y()
-                    .hover_fill(t.interaction_highlight)
-                    .child(el().size(10.0, 10.0).radius(5.0).fill(ink))
-                    .child(
-                        text(label.name.clone())
-                            .font(type_scale::base())
-                            .color(t.foreground)
-                            .truncate(),
-                    )
-                    .on_press_tx(move |s: &mut State, tx| {
-                        let picker = &mut s.labels.picker;
-                        picker.name = TextEdit::new(&label.name);
-                        picker.color = Some(label.color);
-                        picker.editing = Some(label.clone());
-                        tx.focus_when_shown("workspace-label-manager-name", false);
-                    }),
-            ));
-        }
-        if state.labels.catalog.is_empty() {
-            entries.push(MenuEntry::Label(
-                tr(lang, "このホストにラベルはありません。").into(),
-            ));
-        }
+        row_el
     }
-    if let Some(error) = &picker.error {
-        entries.push(error_hint(error, t));
+}
+
+fn manager_swatches(state: &State, t: &Theme) -> El {
+    let manager = &state.labels.manager;
+    let lang = state.settings.lang();
+    let enabled = online(state) && manager.operation.is_none();
+    let mut colors = row()
+        .key("workspace-label-manager-colors")
+        .gap(12.0)
+        .py(8.0)
+        .center();
+    for color in WORKSPACE_LABEL_COLORS {
+        let (slug, name, ink) = swatch(color, t.dark);
+        let selected = manager.color.unwrap_or(WorkspaceLabelColor::Violet) == color;
+        let dot = el()
+            .key(format!("workspace-label-swatch-{slug}"))
+            .role("radio")
+            .label(tr(lang, name))
+            .checked(selected)
+            .focusable(enabled)
+            .size(20.0, 20.0)
+            .radius(10.0)
+            .fill(ink)
+            .disabled(!enabled)
+            .on_press(move |state: &mut State| {
+                state.labels.manager.color = Some(color);
+            });
+        colors.push_child(if selected {
+            dot.border(2.0, t.foreground)
+        } else {
+            dot
+        });
     }
-    let back = tr(lang, "戻る");
-    entries.push(MenuEntry::Custom(action_button(
-        "workspace-label-manager-back",
-        back,
-        back,
-        picker.operation.is_none(),
-        t.surface3,
-        t.foreground,
-        |s, _| manager_back(s),
-    )));
-    entries
+    colors
+}
+
+fn manager_error(message: &str, t: &Theme) -> El {
+    el().key("workspace-label-manager-error")
+        .role("alert")
+        .label(message.to_owned())
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .child(
+            text(message.to_owned())
+                .w_full()
+                .wrap()
+                .font(type_scale::sm())
+                .color(t.status_danger),
+        )
+}
+
+fn manager_hint(message: &str, t: &Theme) -> El {
+    text(message.to_owned())
+        .role("status")
+        .w_full()
+        .wrap()
+        .px(16.0)
+        .py(10.0)
+        .font(type_scale::sm())
+        .color(t.foreground_muted)
 }
 
 fn error_hint(message: &str, t: &Theme) -> MenuEntry {
@@ -612,10 +920,6 @@ fn back(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key != Key::Escape {
         return false;
     }
-    if state.labels.picker.managing {
-        manager_back(state);
-        return true;
-    }
     open(state, false);
     tx.focus(CREATE, true);
     true
@@ -624,17 +928,10 @@ fn back(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn form_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
     let lang = state.settings.lang();
     let picker = &state.labels.picker;
-    let pending = picker.submitted.is_some() || picker.operation.is_some();
+    let pending = picker.submitted.is_some();
     let disabled = pending || !online(state);
     let field = TextInput::new(&picker.name)
-        .placeholder(tr(
-            lang,
-            if picker.managing {
-                "名前"
-            } else {
-                "ラベル名"
-            },
-        ))
+        .placeholder(tr(lang, "ラベル名"))
         .width(None)
         .height(28.0)
         .autofocus()
@@ -643,11 +940,7 @@ fn form_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
         .on_key(back)
         .on_submit(submit)
         .build(kit)
-        .key(if picker.managing {
-            "workspace-label-manager-name"
-        } else {
-            INPUT
-        });
+        .key(INPUT);
     let mut colors = row()
         .key("workspace-label-picker-create-colors")
         .gap(12.0)
@@ -673,37 +966,6 @@ fn form_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
         } else {
             dot
         });
-    }
-    if picker.managing {
-        let delete = tr(lang, "削除する");
-        let save = tr(lang, "保存");
-        return vec![
-            MenuEntry::Custom(field),
-            MenuEntry::Label(tr(lang, "色").into()),
-            MenuEntry::Custom(colors),
-            MenuEntry::Custom(
-                row()
-                    .gap(8.0)
-                    .child(action_button(
-                        "workspace-label-manager-delete",
-                        delete,
-                        delete,
-                        !disabled,
-                        t.destructive,
-                        Color::WHITE,
-                        |s, _| manage(s, LabelOperation::Inspect),
-                    ))
-                    .child(action_button(
-                        "workspace-label-manager-save",
-                        save,
-                        save,
-                        !disabled && update(picker).is_some(),
-                        t.surface3,
-                        t.foreground,
-                        submit,
-                    )),
-            ),
-        ];
     }
     let key = workspace_label_key(&picker.name.text);
     let can_submit = !disabled
@@ -881,6 +1143,58 @@ mod tests {
         rt.state.row_actions.labels = false;
         assign(&mut rt.state, label, false, false);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn manager_modal_searches_and_back_returns_to_list() {
+        let mut state = State::default();
+        scene(&mut state, ID, false);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("sidebar-display");
+        rt.click("sidebar-display-labels");
+        rt.click("sidebar-label-manage");
+        assert!(rt.find("workspace-label-manager-search").is_some());
+        rt.click("workspace-label-manager-search");
+        key(&mut rt, Key::Text("nomatch".into()));
+        assert!(rt.find("workspace-label-manager-edit-test").is_none());
+        let empty = tr(rt.state.settings.lang(), "このホストにラベルはありません。");
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(empty))
+        );
+        rt.state.labels.manager.search = TextEdit::new("");
+        rt.frame(1.0 / 60.0);
+        rt.click("workspace-label-manager-edit-test");
+        assert_eq!(
+            rt.state
+                .labels
+                .manager
+                .editing
+                .as_ref()
+                .map(|label| label.name.as_str()),
+            Some("test")
+        );
+        rt.state.labels.manager.name = TextEdit::new("   ");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(
+                    |(_, node)| node.author_id() == Some("workspace-label-manager-save")
+                        && node.is_disabled()
+                )
+        );
+        rt.click("workspace-label-manager-back");
+        assert!(rt.state.labels.manager.editing.is_none());
+        assert!(rt.find("workspace-label-manager-search").is_some());
+        rt.state.labels.manager.search = TextEdit::new("retained");
+        rt.click("workspace-label-manager-close");
+        assert!(!rt.state.labels.manager.open);
+        assert!(rt.state.labels.manager.search.text.is_empty());
     }
 
     #[test]

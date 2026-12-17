@@ -171,6 +171,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     add_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
+    crate::sidebar_labels::manager_overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
     if let Some((workspace_id, _)) = &state.merge_toast {
         let id = workspace_id.clone();
