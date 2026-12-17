@@ -178,19 +178,27 @@ pub(super) async fn start(args: &ArgMatches, global: &GlobalOptions) -> Result<(
     })
 }
 
+fn process_start(pid: u64) -> Option<String> {
+    let output = Process::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    let start = String::from_utf8(output.stdout).ok()?;
+    (output.status.success() && !start.trim().is_empty()).then(|| start.trim().to_owned())
+}
+
 async fn worker_status(
     client: &mut DaemonClient,
     limit: Duration,
-) -> Result<(u32, Option<String>), CliError> {
+) -> Result<Box<paseo_protocol::DaemonGetStatusResponsePayload>, CliError> {
     let id = paseo_client::new_request_id();
     match client
         .request_with_timeout(paseo_client::daemon_status_request(&id, true), &id, limit)
         .await
         .map_err(ClientError::into_cli_error)?
     {
-        SessionOutboundMessage::DaemonGetStatusResponse { payload } => {
-            Ok((payload.pid, payload.started_at.as_value().cloned()))
-        }
+        SessionOutboundMessage::DaemonGetStatusResponse { payload } => Ok(payload),
         _ => Err(CliError::unknown("Unexpected daemon status response")),
     }
 }
@@ -211,6 +219,8 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
         DaemonTarget::Endpoint { host } => (display_host(host).to_owned(), None),
     };
     let supervisor_pid = supervisor.as_ref().map(|(_, lock)| lock.pid);
+    let supervisor_start = supervisor_pid.and_then(process_start);
+    let kill_terminals = args.get_flag("kill-terminals");
     let supervisor_changed =
         |home: &Path| format!("Supervisor exited or was replaced for {}.", home.display());
     let peer = resolve_connection_target(&target)?;
@@ -239,7 +249,7 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
         let request = paseo_client::restart_server_request(
             &id,
             Some("cli_restart".into()),
-            args.get_flag("kill-terminals").then_some(true),
+            kill_terminals.then_some(true),
         );
         match client
             .request_with_timeout(request, &id, limit)
@@ -285,24 +295,42 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
             };
             match probe.await {
                 // In-process restarts retain the PID. Reject a probe racing the old worker.
-                Ok(current) if current != previous || previous.1.is_none() => {
+                Ok(current)
+                    if current.pid != previous.pid
+                        || current.started_at.as_value() != previous.started_at.as_value()
+                        || previous.started_at.as_value().is_none() =>
+                {
                     if let Some((home, original)) = &supervisor {
                         let retained = live_lock(home)?.is_some_and(|lock| {
                             // paseo-rs renews the lock in-process. Both worker statuses
                             // must identify their respective locks for this exception.
                             is_same_pid_lock(original, &lock)
                                 || (original.pid == lock.pid
-                                    && original.pid == u64::from(previous.0)
-                                    && previous.0 == current.0
-                                    && previous.1.as_ref() == Some(&original.started_at)
-                                    && current.1.as_ref() == Some(&lock.started_at))
+                                    && original.pid == u64::from(previous.pid)
+                                    && previous.pid == current.pid
+                                    && previous.started_at.as_value() == Some(&original.started_at)
+                                    && current.started_at.as_value() == Some(&lock.started_at)
+                                    && supervisor_start.is_some()
+                                    && process_start(lock.pid) == supervisor_start)
                         });
                         if !retained {
                             last = format!("Error: {}", supervisor_changed(home));
                             return Err(unconfirmed(acknowledged, &last));
                         }
+                    } else if kill_terminals
+                        && let Some(serde_json::Value::Array(unconfirmed)) =
+                            &current.terminal_cleanup_unconfirmed
+                        && !unconfirmed.is_empty()
+                    {
+                        return Err(CliError::new(
+                            "TERMINAL_CLEANUP_NOT_CONFIRMED",
+                            format!(
+                                "Terminal cleanup could not be confirmed for {} terminal(s).",
+                                unconfirmed.len()
+                            ),
+                        ));
                     }
-                    return Ok((previous.0, current.0));
+                    return Ok((previous.pid, current.pid));
                 }
                 Ok(_) => (),
                 Err(e)

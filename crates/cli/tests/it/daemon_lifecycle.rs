@@ -32,7 +32,11 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let mut child = Command::new(binary::paseo_rs())
+        let mut command = Command::new(binary::paseo_rs());
+        if self.0.path().join("ps").exists() {
+            command.env("PATH", self.0.path());
+        }
+        let mut child = command
             .env("PASEO_HOME", self.0.path())
             .env_remove("PASEO_HOST")
             .env_remove("PASEO_DESKTOP_MANAGED")
@@ -259,7 +263,15 @@ fn foreground_restart_applies_saved_listener() {
     assert!(exit.join().unwrap().success());
 }
 
-async fn mock_restart(kill: bool, replace_at: Option<u32>) -> Output {
+#[derive(Clone, Copy, PartialEq)]
+enum RestartScenario {
+    Normal,
+    ReplaceAt(u32),
+    ReusedPid,
+    Endpoint(bool),
+}
+
+async fn mock_restart(kill: bool, scenario: RestartScenario) -> Output {
     use futures_util::{SinkExt, StreamExt};
     use paseo_core::pid_lock::{acquire_pid_lock, release_pid_lock};
     use tokio_tungstenite::tungstenite::Message;
@@ -269,8 +281,26 @@ async fn mock_restart(kill: bool, replace_at: Option<u32>) -> Output {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listen = listener.local_addr().unwrap().to_string();
     acquire_pid_lock(&path, Some(&listen), None).unwrap();
+    let reused = scenario == RestartScenario::ReusedPid;
+    #[cfg(unix)]
+    if reused {
+        use std::os::unix::fs::PermissionsExt;
+        let ps = path.join("ps");
+        fs::write(
+            &ps,
+            r#"#!/bin/sh
+if [ -f "$PASEO_HOME/replaced" ]; then echo later; else echo earlier; fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(ps, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let endpoint = listen.clone();
     let child = tokio::task::spawn_blocking(move || {
         let mut args = vec!["restart", "--json", "--timeout", "5"];
+        if matches!(scenario, RestartScenario::Endpoint(_)) {
+            args.extend(["--host", &endpoint]);
+        }
         if kill {
             args.push("--kill-terminals");
         }
@@ -286,8 +316,11 @@ async fn mock_restart(kill: bool, replace_at: Option<u32>) -> Output {
             assert_eq!(read(ws.next().await.unwrap().unwrap())["type"], "hello");
             ws.send(frame(json!({"type":"status","payload":{"status":"server_info","serverId":"fake","hostname":"fake","version":"0.20.3"}}))).await.unwrap();
             let status = read(ws.next().await.unwrap().unwrap());
-            if replace_at == Some(pid) {
+            if scenario == RestartScenario::ReplaceAt(pid) || (reused && pid == 102) {
                 let original = get_pid_lock_info(&path).unwrap().unwrap();
+                if reused {
+                    fs::write(path.join("replaced"), "").unwrap();
+                }
                 release_pid_lock(&path, None, None);
                 thread::sleep(Duration::from_millis(10));
                 acquire_pid_lock(&path, Some(&listen), None).unwrap();
@@ -296,10 +329,23 @@ async fn mock_restart(kill: bool, replace_at: Option<u32>) -> Output {
                     original.started_at
                 );
             }
-            ws.send(frame(json!({"type":"daemon.get_status.response","payload":{
+            let mut payload = json!({
                 "requestId":status["message"]["requestId"],"serverId":"fake","pid":pid,"nodePath":"node","listen":listen,"providers":[]
-            }}))).await.unwrap();
-            if pid == 102 || replace_at == Some(pid) {
+            });
+            if reused {
+                let lock = get_pid_lock_info(&path).unwrap().unwrap();
+                payload["pid"] = json!(lock.pid);
+                payload["startedAt"] = json!(lock.started_at);
+            }
+            if pid == 102 && scenario == RestartScenario::Endpoint(true) {
+                payload["terminalCleanupUnconfirmed"] = json!([{"terminalId":"t1"}]);
+            }
+            ws.send(frame(
+                json!({"type":"daemon.get_status.response","payload":payload}),
+            ))
+            .await
+            .unwrap();
+            if pid == 102 || scenario == RestartScenario::ReplaceAt(pid) {
                 return;
             }
             let request = &read(ws.next().await.unwrap().unwrap())["message"];
@@ -320,7 +366,7 @@ async fn mock_restart(kill: bool, replace_at: Option<u32>) -> Output {
 #[tokio::test]
 async fn restart_sends_kill_terminals_only_when_requested() {
     for kill in [true, false] {
-        let output = mock_restart(kill, None).await;
+        let output = mock_restart(kill, RestartScenario::Normal).await;
         assert!(output.status.success(), "{output:?}");
     }
 }
@@ -328,7 +374,7 @@ async fn restart_sends_kill_terminals_only_when_requested() {
 #[tokio::test]
 async fn restart_rejects_supervisor_replacement_before_send_and_at_completion() {
     for (pid, code) in [(101, "DAEMON_REPLACED"), (102, "RESTART_NOT_CONFIRMED")] {
-        let output = mock_restart(false, Some(pid)).await;
+        let output = mock_restart(false, RestartScenario::ReplaceAt(pid)).await;
         assert!(!output.status.success());
         let error: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["error"]["code"], code, "{error}");
@@ -340,4 +386,33 @@ async fn restart_rejects_supervisor_replacement_before_send_and_at_completion() 
             "{error}"
         );
     }
+}
+
+#[tokio::test]
+async fn endpoint_restart_checks_terminal_cleanup() {
+    let output = mock_restart(true, RestartScenario::Endpoint(true)).await;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "TERMINAL_CLEANUP_NOT_CONFIRMED");
+    assert!(
+        mock_restart(true, RestartScenario::Endpoint(false))
+            .await
+            .status
+            .success()
+    );
+    assert!(
+        mock_restart(false, RestartScenario::Endpoint(true))
+            .await
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_rejects_reused_supervisor_pid() {
+    let output = mock_restart(false, RestartScenario::ReusedPid).await;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "RESTART_NOT_CONFIRMED", "{error}");
 }

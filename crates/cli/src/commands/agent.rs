@@ -1352,18 +1352,21 @@ async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     let mut client = paseo_client::DaemonClient::connect(
         &target.listen,
         &target.client_home,
-        IMPORT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
         &crate::client::cli_identity(),
     )
     .await?;
     let result = client
-        .import_agent(paseo_protocol::ImportAgentOptions {
-            provider: Some(provider.to_owned()),
-            session_id: Some(session_id.to_owned()),
-            cwd: Some(cwd),
-            labels: (!labels.is_empty()).then_some(labels),
-            ..Default::default()
-        })
+        .import_agent_with_timeout(
+            paseo_protocol::ImportAgentOptions {
+                provider: Some(provider.to_owned()),
+                session_id: Some(session_id.to_owned()),
+                cwd: Some(cwd),
+                labels: (!labels.is_empty()).then_some(labels),
+                ..Default::default()
+            },
+            IMPORT_TIMEOUT,
+        )
         .await;
     client.close().await;
     let agent = result.map_err(|error| match error {

@@ -108,3 +108,45 @@ async fn import_and_agent_import() {
         );
     }
 }
+
+#[tokio::test]
+async fn import_uses_normal_hello_timeout() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cmd = Command::new(binary::paseo_rs());
+    cmd.current_dir(home.path())
+        .env("PASEO_HOME", home.path())
+        .env_remove("PASEO_HOST")
+        .args([
+            "--host",
+            &listener.local_addr().unwrap().to_string(),
+            "--json",
+            "agent",
+            "import",
+            "--provider",
+            "claude",
+            "thread",
+        ])
+        .kill_on_drop(true);
+    let stall = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let hello = ws.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["type"],
+            "hello"
+        );
+        let _ = ws.next().await;
+    };
+    let started = tokio::time::Instant::now();
+    let (output, ()) = timeout(Duration::from_secs(40), async {
+        tokio::join!(cmd.output(), stall)
+    })
+    .await
+    .unwrap();
+    let output = output.unwrap();
+    assert!(!output.status.success());
+    assert!(started.elapsed() >= paseo_client::DEFAULT_REQUEST_TIMEOUT);
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["message"], "timed out connecting to daemon");
+}

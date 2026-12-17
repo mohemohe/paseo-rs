@@ -1375,9 +1375,20 @@ impl DaemonClient {
         &mut self,
         options: ImportAgentOptions,
     ) -> Result<AgentSnapshot, ClientError> {
+        self.import_agent_with_timeout(options, self.request_timeout)
+            .await
+    }
+
+    /// Override the import RPC deadline without extending connection setup.
+    pub async fn import_agent_with_timeout(
+        &mut self,
+        options: ImportAgentOptions,
+        timeout: Duration,
+    ) -> Result<AgentSnapshot, ClientError> {
         let id = new_request_id();
         let request = crate::import_agent_request(&id, options);
-        let SessionOutboundMessage::OtherStatus { payload } = self.request(request, &id).await?
+        let SessionOutboundMessage::OtherStatus { payload } =
+            self.request_with_timeout(request, &id, timeout).await?
         else {
             return Err(ClientError::protocol("expected import status"));
         };
