@@ -273,14 +273,15 @@ async fn explicit_reload_after_crash_uses_a_new_supervisor() {
 
 #[tokio::test]
 async fn shutdown_kills_and_reaps_busy_process_before_replacement() {
-    let controller = PluginRuntimeController {
-        shutdown_timeout: Duration::from_millis(200),
-        ..Default::default()
-    };
+    let controller = PluginRuntimeController::default();
     let pid = start_busy(&controller).await;
     let call = busy(&controller).await;
     let old = process(&controller);
-    let error = controller.stop(ID).await.unwrap_err();
+    // Only force the stop to time out. Restart needs its normal deadline to
+    // wait for the supervisor to reap the child after the kill signal.
+    let mut impatient = controller.clone();
+    impatient.shutdown_timeout = Duration::from_millis(200);
+    let error = impatient.stop(ID).await.unwrap_err();
     assert!(error.contains("shutdown timed out"), "{error}");
     assert_eq!(
         call.await.unwrap().unwrap_err(),

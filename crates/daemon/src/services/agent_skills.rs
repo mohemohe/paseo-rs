@@ -125,6 +125,9 @@ impl AgentSkills {
         request: Request,
         drift_only: bool,
     ) -> Result<Response, Box<dyn std::error::Error>> {
+        let home = self.home.as_deref().ok_or("cannot resolve skills home")?;
+        let targets = Targets::new(home, &self.config_home)?;
+        let _locks = targets.lock_roots(home)?;
         let mut config = read_persisted_config(&self.config_home, true)?;
         let saved = config
             .agents
@@ -136,7 +139,6 @@ impl AgentSkills {
             Some(Stored::Custom { skills }) => normalize(Selection::Custom { skills }),
             _ => Selection::All,
         };
-        let targets = Targets::new(self.home.as_deref().ok_or("cannot resolve skills home")?);
         targets.recover(&previous)?;
         let mut persist = |selection: &Selection| {
             let stored = match selection {
@@ -233,17 +235,19 @@ struct Plan {
 }
 
 struct Targets {
+    config_home: PathBuf,
     active: [PathBuf; 3],
     legacy: PathBuf,
 }
 
 impl Targets {
-    fn new(home: &Path) -> Self {
-        Self {
+    fn new(home: &Path, config: &Path) -> io::Result<Self> {
+        Ok(Self {
+            config_home: std::path::absolute(config)?,
             active: [".agents/skills", ".claude/skills", ".gemini/config/skills"]
                 .map(|p| home.join(p)),
             legacy: home.join(".codex/skills"),
-        }
+        })
     }
     fn distinct_legacy(&self, name: &str) -> bool {
         if self.legacy.join(name).is_symlink() {

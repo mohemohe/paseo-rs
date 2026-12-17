@@ -38,6 +38,7 @@ pub mod plugin;
 pub mod provider;
 pub mod schedule;
 pub mod session;
+pub mod structured_response;
 pub mod timeline;
 pub mod tunnels;
 pub mod usage;

@@ -109,8 +109,12 @@ fn legacy_label(value: &str) -> String {
 
 fn workflow_result(path: &str) -> Option<String> {
     const LIMIT: u64 = 1024 * 1024;
+    let path = path.trim();
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path.trim())
+    std::fs::File::open(path)
         .ok()?
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
@@ -374,7 +378,13 @@ impl Tracker {
                 let target = self
                     .resolve(task_id)
                     .or_else(|| tool.and_then(|t| self.resolve(t)));
-                if let Some(child) = target.and_then(|id| self.children.get_mut(&id)) {
+                if let Some(id) = target
+                    && let Some(child) = self.children.get_mut(&id)
+                {
+                    if !task_id.is_empty() {
+                        self.aliases.insert(task_id.clone(), id.clone());
+                    }
+                    child.legacy = false;
                     // Only a structured notification for a declared workflow may read a file.
                     if child.workflow_task.as_ref() == Some(task_id)
                         && let Some(text) = output_file.as_deref().and_then(workflow_result)
@@ -390,7 +400,7 @@ impl Tracker {
                         task_id,
                         tool,
                         status.as_deref(),
-                        summary.as_deref(),
+                        (summary.as_deref(), None),
                         uuid.as_deref(),
                         output_file.as_deref(),
                     ));
@@ -417,7 +427,7 @@ impl Tracker {
         task_id: &str,
         tool_use_id: Option<&str>,
         status: Option<&str>,
-        summary: Option<&str>,
+        (summary, raw): (Option<&str>, Option<&str>),
         uuid: Option<&str>,
         output_file: Option<&str>,
     ) -> Option<Event> {
@@ -466,7 +476,7 @@ impl Tracker {
                         status.unwrap_or("notification")
                     ))
                 }),
-                text: clean(summary),
+                text: clean(raw.or(summary)),
                 icon: Some("wrench".into()),
             },
             metadata: Some(metadata),
@@ -544,31 +554,39 @@ impl Tracker {
             ClaudeInboundFrame::User(u) => (&u.message["content"], u.uuid.as_deref()),
             _ => return None,
         };
-        let mut notices = Vec::new();
-        let mut remove = Vec::new();
-        let mut pending = String::new();
+        const OPEN: &str = "<task-notification>";
+        const CLOSE: &str = "</task-notification>";
         let blocks = content
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(std::slice::from_ref(content));
+        let mut joined = String::new();
+        let mut spans = Vec::new();
         for (index, block) in blocks.iter().enumerate() {
-            let Some(text) = block
-                .as_str()
-                .or_else(|| block["text"].as_str())
-                .or_else(|| block["input"].as_str())
-            else {
+            let (key, text) = if let Some(text) = block.as_str() {
+                (None, text)
+            } else if let Some(text) = block["text"].as_str() {
+                (Some("text"), text)
+            } else if let Some(text) = block["input"].as_str() {
+                (Some("input"), text)
+            } else {
                 continue;
             };
-            if pending.is_empty() && !text.contains("<task-notification>") {
-                continue;
-            }
-            pending.push_str(text);
-            remove.push(index);
-            if pending.contains("</task-notification>") {
-                notices.push(std::mem::take(&mut pending));
-            }
+            let start = joined.len();
+            joined.push_str(text);
+            spans.push((index, key, start, joined.len()));
         }
-        if remove.is_empty() || !pending.is_empty() {
+        let mut notices = Vec::new();
+        let mut cursor = 0;
+        while let Some(offset) = joined[cursor..].find(OPEN) {
+            let start = cursor + offset;
+            let Some(end) = joined[start..].find(CLOSE) else {
+                break;
+            };
+            cursor = start + end + CLOSE.len();
+            notices.push(start..cursor);
+        }
+        if notices.is_empty() {
             return None;
         }
         let mut filtered = frame.clone();
@@ -577,17 +595,51 @@ impl Tracker {
             ClaudeInboundFrame::User(u) => &mut u.message["content"],
             _ => unreachable!(),
         };
-        if let Some(blocks) = content.as_array_mut() {
-            for index in remove.into_iter().rev() {
-                blocks.remove(index);
+        // Work backwards so removals leave the original block and byte offsets valid.
+        for (index, key, start, end) in spans.into_iter().rev() {
+            let mut kept = joined[start..end].to_owned();
+            for range in notices.iter().rev() {
+                if range.start < end && range.end > start {
+                    kept.replace_range(
+                        range.start.max(start) - start..range.end.min(end) - start,
+                        "",
+                    );
+                }
             }
-        } else {
-            *content = json!([]);
+            if kept.len() == end - start {
+                continue;
+            }
+            if kept.is_empty() {
+                if let Some(blocks) = content.as_array_mut() {
+                    blocks.remove(index);
+                } else {
+                    *content = json!([]);
+                }
+            } else {
+                let block = if content.is_array() {
+                    &mut content[index]
+                } else {
+                    &mut *content
+                };
+                let slot = match key {
+                    Some(key) => &mut block[key],
+                    None => block,
+                };
+                *slot = Value::String(kept);
+            }
         }
-        let events = notices
-            .iter()
-            .flat_map(|text| self.text_notification(text, uuid))
-            .collect();
+        let mut events = Vec::new();
+        // A monitor can report repeatedly for one task, even without a frame UUID.
+        let frame_id = clean(uuid).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        for (index, range) in notices.into_iter().enumerate() {
+            let suffix = (index > 0).then(|| format!("{frame_id}_{index}"));
+            events.extend(
+                self.text_notification(
+                    &joined[range],
+                    Some(suffix.as_deref().unwrap_or(&frame_id)),
+                ),
+            );
+        }
         Some((filtered, events))
     }
 
@@ -602,13 +654,15 @@ impl Tracker {
         let tool = field("tool-use-id").or_else(|| field("tool_use_id"));
         let status = field("status");
         let result = field("result");
-        let summary = field("summary").or(result);
+        let summary = field("summary");
         let id = self
             .resolve(task)
             .or_else(|| tool.and_then(|t| self.resolve(t)));
         let mut events = Vec::new();
         if let Some(child) = id.and_then(|id| self.children.get_mut(&id)) {
-            if let Some(status) = task_status(status) {
+            if child.legacy
+                && let Some(status) = task_status(status)
+            {
                 if let Some(text) = result {
                     events.extend(child.result(text.into()));
                 }
@@ -619,7 +673,7 @@ impl Tracker {
                 task,
                 tool,
                 status,
-                summary,
+                (summary, Some(text)),
                 uuid,
                 field("output-file").or_else(|| field("output_file")),
             ));
@@ -701,6 +755,7 @@ impl Tracker {
             } else if result.is_some_and(|r| r["status"] == "async_launched")
                 || self.launches.get(&id).is_some_and(|l| l.background)
             {
+                child.backgrounded = true;
                 if let Some(task) = result.and_then(|r| r["agentId"].as_str()) {
                     self.aliases.entry(task.into()).or_insert(id);
                 }
@@ -818,11 +873,8 @@ impl Tracker {
         self.children
             .values_mut()
             .filter(|c| {
-                let backgrounded = if c.legacy {
-                    self.launches.get(&c.state.id).is_some_and(|l| l.background)
-                } else {
-                    c.backgrounded
-                };
+                let backgrounded = c.backgrounded
+                    || (c.legacy && self.launches.get(&c.state.id).is_some_and(|l| l.background));
                 c.state.status == Status::Running && !backgrounded
             })
             .filter_map(|c| c.update(Status::Canceled))
@@ -928,9 +980,9 @@ mod tests {
                 &mut t,
                 json!({"type":"system","subtype":"task_started","task_id":"job","tool_use_id":"shell","task_type":"local_bash"}),
             );
-            let events = send(&mut t, notification);
+            let events = send(&mut t, notification.clone());
             assert!(
-                matches!(events.as_slice(),[Event::ProviderSubagentTimeline{subagent_id,item:Item::ToolCall{name,status:ToolCallStatus::Completed,detail:paseo_protocol::ToolCallDetail::PlainText{text:Some(text),..},..},..}] if subagent_id=="outer" && name=="task_notification" && text=="done"),
+                matches!(events.as_slice(),[Event::ProviderSubagentTimeline{subagent_id,item:Item::ToolCall{name,status:ToolCallStatus::Completed,detail:paseo_protocol::ToolCallDetail::PlainText{text:Some(text),..},..},..}] if subagent_id=="outer" && name=="task_notification" && text==notification["message"]["content"].as_str().unwrap_or("done")),
                 "{events:?}"
             );
         }
@@ -1117,6 +1169,28 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn workflow_output_skips_fifo_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(workflow_result(path.to_str().unwrap()));
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn workflow_output_precedes_status_and_is_idempotent() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -1148,6 +1222,73 @@ mod tests {
     }
 
     #[test]
+    fn monitor_events_keep_raw_detail_with_shared_label() {
+        let mut t = ClaudeEventTranslator::new();
+        for body in ["first", "second"] {
+            let raw = format!(
+                "<task-notification><task-id>monitor</task-id><summary>tick</summary><event>{body}</event></task-notification>"
+            );
+            let events = send(
+                &mut t,
+                json!({"type":"user","uuid":body,"message":{"content":raw}}),
+            );
+            assert!(events.iter().any(|event| matches!(event, Event::Timeline {item,..}
+                if matches!(&**item, Item::ToolCall {detail:paseo_protocol::ToolCallDetail::PlainText{label:Some(label),text:Some(text),..},..} if label=="tick" && text==&raw))));
+        }
+    }
+
+    #[test]
+    fn mixed_text_keeps_all_fragments_and_both_notifications() {
+        let raw = "<task-notification><task-id>job</task-id></task-notification>";
+        let frame = assistant(
+            None,
+            json!([{"type":"text","text":format!("前{raw}中{raw}後")}]),
+        );
+        let frame = crate::ClaudeWireCodec::decode_line(&frame.to_string()).unwrap();
+        let (ClaudeInboundFrame::Assistant(filtered), events) =
+            Tracker::default().extract_notifications(&frame).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(filtered.message["content"][0]["text"], "前中後");
+        let ids: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                if let Event::Timeline { item, .. } = event
+                    && let Item::ToolCall { call_id, .. } = &**item
+                {
+                    Some(call_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn structured_child_ignores_conflicting_xml_result() {
+        for started in [true, false] {
+            let mut t = ClaudeEventTranslator::new();
+            if started {
+                start_child(&mut t, "local_agent");
+            } else {
+                send(
+                    &mut t,
+                    assistant(Some("call"), json!([{"type":"text","text":"working"}])),
+                );
+            }
+            let events = send(
+                &mut t,
+                json!({"type":"system","subtype":"task_notification","task_id":"job","tool_use_id":"call","status":"completed"}),
+            );
+            assert_eq!(state(&events).status, Status::Completed);
+            assert!(send(&mut t, json!({"type":"user","message":{"content":"<task-notification><task-id>job</task-id><status>failed</status><result>duplicate</result></task-notification>"}})).is_empty());
+        }
+    }
+
+    #[test]
     fn notification_blocks_settle_without_echoing_xml() {
         let content = json!([{"type":"text","text":"<task-notification><task-id>job</task-id>"},
             {"type":"text","text":"<status>failed</status><summary>error</summary><result>details</result></task-notification>"}]);
@@ -1156,7 +1297,10 @@ mod tests {
             json!({"type":"user","message":{"content":content}}),
         ] {
             let mut t = ClaudeEventTranslator::new();
-            start_child(&mut t, "local_agent");
+            send(
+                &mut t,
+                assistant(Some("job"), json!([{"type":"text","text":"working"}])),
+            );
             let events = send(&mut t, frame);
             assert_eq!(state(&events).status, Status::Failed);
             assert!(
@@ -1371,6 +1515,20 @@ mod tests {
             assert!(send(&mut t, update).is_empty());
             assert!(t.finish_subagents().is_empty());
         }
+    }
+
+    #[test]
+    fn interrupt_preserves_legacy_child_after_async_launch() {
+        let mut tracker = Tracker::default();
+        let decode =
+            |value: Value| crate::ClaudeWireCodec::decode_line(&value.to_string()).unwrap();
+        tracker.sidechain("call", &decode(assistant(Some("call"), json!([]))), None);
+        let result = decode(json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"call","content":"ok"}]},
+            "tool_use_result":{"status":"async_launched","agentId":"job"}}));
+        tracker.observe(&result, None, &[], &HashMap::new());
+        assert!(tracker.interrupt().is_empty());
+        assert_eq!(tracker.children["call"].state.status, Status::Running);
     }
 
     #[test]
