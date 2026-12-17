@@ -877,6 +877,20 @@ pub enum BridgeCommand {
         request_id: u64,
         message_id: String,
     },
+    /// Answer one pending permission request on another host.
+    RespondRemotePermission {
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+        response: AgentPermissionResponse,
+    },
+    /// Rewind the displayed agent on another host to a user prompt.
+    RewindRemoteAgent {
+        server_id: String,
+        agent_id: String,
+        message_id: String,
+        mode: AgentRewindMode,
+    },
     /// Read the agent history, archived agents included.
     FetchHistory,
     SearchFiles {
@@ -1168,6 +1182,29 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("request_id", request_id)
                 .field("message_id", message_id)
                 .finish_non_exhaustive(),
+            Self::RespondRemotePermission {
+                server_id,
+                agent_id,
+                permission_id,
+                ..
+            } => formatter
+                .debug_struct("RespondRemotePermission")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .field("permission_id", permission_id)
+                .finish_non_exhaustive(),
+            Self::RewindRemoteAgent {
+                server_id,
+                agent_id,
+                message_id,
+                mode,
+            } => formatter
+                .debug_struct("RewindRemoteAgent")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
+                .field("message_id", message_id)
+                .field("mode", mode)
+                .finish(),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
@@ -2610,6 +2647,19 @@ pub enum BridgeEvent {
         request_id: u64,
         result: Result<(), String>,
     },
+    /// The host answered a permission response sent from the remote view.
+    RemotePermissionResponded {
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+        result: Result<(), String>,
+    },
+    /// The host answered a rewind requested from the remote view.
+    RemoteRewindFinished {
+        server_id: String,
+        agent_id: String,
+        result: Result<(), String>,
+    },
     /// A live timeline, permission or status change from the watched remote agent.
     RemoteAgentLive {
         server_id: String,
@@ -3780,6 +3830,14 @@ pub struct RemoteAgentPage {
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
+    /// The host advertises the `rewind` feature (upstream `hostSupportsFeature`).
+    pub supports_rewind: Option<bool>,
+    /// The host delivers rewinds on the live timeline (`timelineRewindOperations`).
+    pub rewind_applies_live: Option<bool>,
+    /// The agent snapshot's rewind capabilities, when the read included it.
+    pub supports_rewind_conversation: Option<bool>,
+    pub supports_rewind_files: Option<bool>,
+    pub supports_rewind_both: Option<bool>,
 }
 
 /// A live update for the displayed remote agent, using the same UI-ready types as the local
@@ -5120,6 +5178,38 @@ fn drain_disconnected_commands(
                     events,
                     waker,
                     BridgeEvent::RemoteAttentionCleared {
+                        server_id,
+                        agent_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::RespondRemotePermission {
+                server_id,
+                agent_id,
+                permission_id,
+                ..
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemotePermissionResponded {
+                        server_id,
+                        agent_id,
+                        permission_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::RewindRemoteAgent {
+                server_id,
+                agent_id,
+                ..
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemoteRewindFinished {
                         server_id,
                         agent_id,
                         result: Err(tr(lang, "デーモンに接続されていません").into()),
@@ -7742,6 +7832,65 @@ async fn run_connected(
                                     &events,
                                     &waker,
                                     BridgeEvent::RemoteAttentionCleared {
+                                        server_id,
+                                        agent_id,
+                                        result,
+                                    },
+                                );
+                            });
+                        }
+                        Ok(BridgeCommand::RespondRemotePermission {
+                            server_id,
+                            agent_id,
+                            permission_id,
+                            response,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result = remote_respond_permission(
+                                    &connector,
+                                    &server_id,
+                                    &agent_id,
+                                    &permission_id,
+                                    response,
+                                )
+                                .await;
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::RemotePermissionResponded {
+                                        server_id,
+                                        agent_id,
+                                        permission_id,
+                                        result,
+                                    },
+                                );
+                            });
+                        }
+                        Ok(BridgeCommand::RewindRemoteAgent {
+                            server_id,
+                            agent_id,
+                            message_id,
+                            mode,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result = remote_rewind_agent(
+                                    &connector,
+                                    &server_id,
+                                    &agent_id,
+                                    &message_id,
+                                    mode,
+                                )
+                                .await;
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::RemoteRewindFinished {
                                         server_id,
                                         agent_id,
                                         result,
@@ -12305,6 +12454,15 @@ async fn remote_agent_page_on(
             .map(|request| localized_permission(lang, &agent.id, workspace_id, request))
             .collect()
     });
+    let supports_rewind_conversation = snapshot
+        .as_ref()
+        .map(|agent| agent.capabilities.supports_rewind_conversation);
+    let supports_rewind_files = snapshot
+        .as_ref()
+        .map(|agent| agent.capabilities.supports_rewind_files);
+    let supports_rewind_both = snapshot
+        .as_ref()
+        .map(|agent| agent.capabilities.supports_rewind_both);
     Ok(RemoteAgentPage {
         title: snapshot
             .as_ref()
@@ -12324,6 +12482,11 @@ async fn remote_agent_page_on(
         entries,
         start_cursor: history.start_cursor,
         has_older: history.has_older,
+        supports_rewind: Some(client.supports_rewind()),
+        rewind_applies_live: Some(client.supports_timeline_rewind_operations()),
+        supports_rewind_conversation,
+        supports_rewind_files,
+        supports_rewind_both,
     })
 }
 
@@ -12403,6 +12566,69 @@ async fn remote_send_message(
         )
         .into()),
     }
+}
+
+async fn remote_respond_permission(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+    permission_id: &str,
+    response: AgentPermissionResponse,
+) -> Result<(), String> {
+    const WAIT: Duration = Duration::from_secs(15);
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    let message = SessionInboundMessage::AgentPermissionResponse {
+        agent_id: agent_id.to_owned(),
+        request_id: permission_id.to_owned(),
+        response,
+    };
+    if !client.owned_subscriptions() {
+        // A legacy host resolves the permission on its session events and need not answer this
+        // connection (upstream `respondToPermission`); the live subscription reflects it.
+        return client
+            .send(message)
+            .await
+            .map_err(|error| connected_host_error(lang, error));
+    }
+    match client
+        .request_with_timeout(message, permission_id, WAIT)
+        .await
+        .map_err(|error| connected_host_error(lang, error))?
+    {
+        SessionOutboundMessage::AgentPermissionResolved { payload }
+            if payload.agent_id == agent_id && payload.request_id == permission_id =>
+        {
+            Ok(())
+        }
+        _ => Err(tr(
+            lang,
+            "許可リクエストへの応答を確認できませんでした。もう一度お試しください。",
+        )
+        .into()),
+    }
+}
+
+async fn remote_rewind_agent(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    mode: AgentRewindMode,
+) -> Result<(), String> {
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    client
+        .rewind_agent(agent_id, message_id, mode)
+        .await
+        .map(|_| ())
+        .map_err(|error| client_error_parts(lang, error).1)
 }
 
 async fn remote_agent_attention_clear(

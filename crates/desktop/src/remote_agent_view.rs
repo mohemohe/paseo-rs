@@ -1,6 +1,6 @@
-//! Read-only detail view for an agent on another connected host (upstream's
+//! Detail view for an agent on another connected host (upstream's
 //! `/h/{serverId}/agent/{agentId}` route). It shows the fetched timeline with a plain-text
-//! message box; Back returns to the previous workspace view.
+//! message box, permission cards and rewinds; Back returns to the previous workspace view.
 
 use rune::{El, Key, KeyEvent, Tx, col, icon, row, spacer, text};
 use rune_kit::TextArea;
@@ -68,22 +68,13 @@ pub(crate) fn panel(
                     .help(title.clone()),
             )
             .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text(trf(lang, "{0} のエージェント", &[view.host_label.as_str()]))
-                            .key("remote-agent-host")
-                            .font(type_scale::meta())
-                            .color(t.foreground_muted)
-                            .truncate(),
-                    )
-                    .child(
-                        text(tr(lang, "読み取り専用"))
-                            .key("remote-agent-readonly")
-                            .font(type_scale::meta())
-                            .color(t.foreground_muted),
-                    ),
+                row().gap(6.0).center_y().child(
+                    text(trf(lang, "{0} のエージェント", &[view.host_label.as_str()]))
+                        .key("remote-agent-host")
+                        .font(type_scale::meta())
+                        .color(t.foreground_muted)
+                        .truncate(),
+                ),
             ),
     );
     header.push_child(spacer());
@@ -151,6 +142,11 @@ pub(crate) fn panel(
                         .font(type_scale::base())
                         .color(t.foreground_muted),
                 );
+            }
+            if let Some(cards) =
+                session::remote_permission_cards(state, &view.server_id, &view.agent_id, t)
+            {
+                content.push_child(cards);
             }
         } else {
             content.push_child(session::session_content(
@@ -327,6 +323,9 @@ mod tests {
             active_segment_start_seq: None,
             live: false,
             pending_permissions: Default::default(),
+            supports_rewind: false,
+            rewind_applies_live: false,
+            pending_rewind: None,
             draft: rune::TextEdit::new(""),
             sending: false,
             send_request_id: 0,
@@ -947,6 +946,142 @@ mod tests {
             RemoteAgentLiveEvent::Entry(remote_entry("late", "e", 2, "Late")),
         );
         assert_eq!(remote_ids(&state), ["a", "c"]);
+    }
+
+    fn remote_state_with_timeline(
+        rewind: bool,
+    ) -> (State, Receiver<BridgeCommand>, Sender<BridgeEvent>) {
+        let (mut state, received, events) = remote_state(false);
+        let view = state.remote_agent.as_mut().unwrap();
+        view.session.id = "agent-review".into();
+        let mut entry = remote_entry("prompt-1", "e", 1, "Rewind me");
+        entry.message_id = Some("message-1".into());
+        view.session.timeline.push(entry);
+        if rewind {
+            view.session.supports_rewind_conversation = true;
+            view.supports_rewind = true;
+        }
+        (state, received, events)
+    }
+
+    #[test]
+    fn remote_agent_permission_card_answers_through_the_peer_host() {
+        use crate::state::{PendingPermission, PermissionTarget};
+        let (mut state, received, events) = remote_state_with_timeline(false);
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .pending_permissions
+            .push(PendingPermission {
+                kind: paseo_protocol::PermissionRequestKind::Tool,
+                actions: Vec::new(),
+                input: Default::default(),
+                plan: None,
+                preview: None,
+                id: "perm-1".into(),
+                workspace_id: "remote-workspace".into(),
+                agent_id: "agent-review".into(),
+                tool_name: "Bash".into(),
+                summary: "Run a command".into(),
+                detail: "ls".into(),
+            });
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        let approve = "remote-permission-approve-6:remote-12:agent-review-perm-1";
+        assert!(rt.find(approve).is_some(), "remote permission card");
+        rt.click(approve);
+        rt.settle_all();
+        rt.frame(0.016);
+        let command = received
+            .try_iter()
+            .find(|command| matches!(command, BridgeCommand::RespondRemotePermission { .. }))
+            .expect("remote permission response");
+        let BridgeCommand::RespondRemotePermission {
+            server_id,
+            agent_id,
+            permission_id,
+            response,
+        } = command
+        else {
+            unreachable!()
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(agent_id, "agent-review");
+        assert_eq!(permission_id, "perm-1");
+        assert!(matches!(
+            response,
+            paseo_protocol::AgentPermissionResponse::Allow { .. }
+        ));
+        let target = PermissionTarget::Remote {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            permission_id: "perm-1".into(),
+        };
+        assert!(rt.state.permission_busy(&target));
+        events
+            .send(BridgeEvent::RemotePermissionResponded {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+                permission_id: "perm-1".into(),
+                result: Err("offline".into()),
+            })
+            .unwrap();
+        poll(&mut rt);
+        assert!(!rt.state.permission_busy(&target));
+        let error = rt
+            .find("remote-permission-error-6:remote-12:agent-review-perm-1")
+            .expect("permission error on the card");
+        let elements = rt.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some("offline")),
+            "error text should be shown ({error:?})"
+        );
+    }
+
+    #[test]
+    fn remote_agent_rewind_uses_the_host_support() {
+        let (state, received, _events) = remote_state_with_timeline(true);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        let trigger = "remote-agent-timeline-entry-prompt-1-rewind";
+        assert!(rt.find(trigger).is_some(), "remote rewind menu");
+        rt.click(trigger);
+        rt.settle_all();
+        rt.frame(0.016);
+        let item = format!("{trigger}-conversation");
+        assert!(rt.find(&item).is_some(), "conversation rewind item");
+        rt.click(&item);
+        rt.settle_all();
+        rt.frame(0.032);
+        let command = received
+            .try_iter()
+            .find(|command| matches!(command, BridgeCommand::RewindRemoteAgent { .. }))
+            .expect("remote rewind command");
+        let BridgeCommand::RewindRemoteAgent {
+            server_id,
+            agent_id,
+            message_id,
+            mode,
+        } = command
+        else {
+            unreachable!()
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(agent_id, "agent-review");
+        assert_eq!(message_id, "message-1");
+        assert_eq!(mode, paseo_protocol::AgentRewindMode::Conversation);
+
+        // A host without the rewind feature offers no rewind menu.
+        let (state, _received, _events) = remote_state_with_timeline(false);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert!(
+            rt.find("remote-agent-timeline-entry-prompt-1-rewind")
+                .is_none()
+        );
     }
 
     #[test]

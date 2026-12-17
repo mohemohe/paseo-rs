@@ -803,8 +803,14 @@ pub(crate) struct ArchivedTab {
     pub error: Option<String>,
 }
 
-/// A read-only agent conversation opened from a peer link on another host. It is kept apart
-/// from the local workspace tabs, history list and timeline caches.
+/// A pending rewind requested from the remote view, cleared by its reply.
+pub(crate) struct RemotePendingRewind {
+    pub(crate) mode: paseo_protocol::AgentRewindMode,
+    pub(crate) text: String,
+}
+
+/// An agent conversation opened from a peer link on another host. It is kept apart from the
+/// local workspace tabs, history list and timeline caches.
 pub(crate) struct RemoteAgentView {
     pub server_id: String,
     pub agent_id: String,
@@ -827,8 +833,14 @@ pub(crate) struct RemoteAgentView {
     pub active_segment_start_seq: Option<u64>,
     /// Whether the bridge's live subscription to this remote agent is established.
     pub live: bool,
-    /// Pending permission requests reported by the live stream for a later feature.
+    /// Pending permission requests reported by the live stream or page read.
     pub pending_permissions: PendingPermissions,
+    /// The host advertises the `rewind` feature (upstream `hostSupportsFeature`).
+    pub supports_rewind: bool,
+    /// The host delivers rewinds on the live timeline (`timelineRewindOperations`).
+    pub rewind_applies_live: bool,
+    /// A rewind sent to the host whose reply is still awaited.
+    pub pending_rewind: Option<RemotePendingRewind>,
     /// The message being composed for this remote agent.
     pub draft: TextEdit,
     pub sending: bool,
@@ -928,6 +940,19 @@ pub(crate) const MOCK_COUNTER_PANEL_ID: &str = "counter";
 pub(crate) const MOCK_COUNTER_PANEL_TITLE: &str = "Plugin counter";
 
 pub(crate) type PermissionKey = (String, String);
+/// A remote permission request on a host, kept apart from local keys and widget state.
+pub(crate) type RemotePermissionKey = (String, String, String);
+
+/// Which permission request a card edits and answers: a local agent's or the remote view's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PermissionTarget {
+    Local(PermissionKey),
+    Remote {
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+    },
+}
 
 #[derive(Default)]
 pub(crate) struct PermissionDraft {
@@ -1519,6 +1544,39 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
     if let Some(pending) = page.pending_permissions {
         view.pending_permissions = pending.into_iter().collect();
     }
+    apply_remote_page_capabilities(
+        view,
+        page.supports_rewind,
+        page.rewind_applies_live,
+        page.supports_rewind_conversation,
+        page.supports_rewind_files,
+        page.supports_rewind_both,
+    );
+}
+
+fn apply_remote_page_capabilities(
+    view: &mut RemoteAgentView,
+    supports_rewind: Option<bool>,
+    rewind_applies_live: Option<bool>,
+    conversation: Option<bool>,
+    files: Option<bool>,
+    both: Option<bool>,
+) {
+    if let Some(supports_rewind) = supports_rewind {
+        view.supports_rewind = supports_rewind;
+    }
+    if let Some(rewind_applies_live) = rewind_applies_live {
+        view.rewind_applies_live = rewind_applies_live;
+    }
+    if let Some(conversation) = conversation {
+        view.session.supports_rewind_conversation = conversation;
+    }
+    if let Some(files) = files {
+        view.session.supports_rewind_files = files;
+    }
+    if let Some(both) = both {
+        view.session.supports_rewind_both = both;
+    }
 }
 
 #[derive(Default)]
@@ -1824,6 +1882,10 @@ pub struct State {
     /// Remote sends in flight, by `(server_id, agent_id)`, cleared by their reply even when
     /// the view has moved to another agent (#544).
     remote_sends: BTreeMap<(String, String), RemoteSend>,
+    /// Remote permission responses in flight, keyed by `(server_id, agent_id, permission_id)`.
+    pub(crate) remote_permission_responses: BTreeSet<RemotePermissionKey>,
+    /// Remote permission card state, keyed apart from local permission drafts.
+    remote_permission_drafts: BTreeMap<RemotePermissionKey, PermissionDraft>,
     next_remote_request: u64,
     /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
     remote_agent_refresh_pending: bool,
@@ -2255,6 +2317,8 @@ impl Default for State {
             remote_drafts: BTreeMap::new(),
             remote_resends: BTreeMap::new(),
             remote_sends: BTreeMap::new(),
+            remote_permission_responses: BTreeSet::new(),
+            remote_permission_drafts: BTreeMap::new(),
             next_remote_request: 0,
             remote_agent_refresh_pending: false,
             sidebar_archived: Vec::new(),
@@ -2336,6 +2400,8 @@ impl State {
         self.remote_drafts.clear();
         self.remote_resends.clear();
         self.remote_sends.clear();
+        self.remote_permission_responses.clear();
+        self.remote_permission_drafts.clear();
         self.pending_permission = None;
         self.permission_responses.clear();
         self.permission_drafts.clear();
@@ -2388,6 +2454,7 @@ impl State {
         // A disconnect keeps a queued remote refresh so it can run once the host is back (#547).
         self.fail_remote_agent_read(message.clone(), true);
         self.fail_remote_message_send(message);
+        self.remote_permission_responses.clear();
         self.remote_agent_disconnected();
         self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
@@ -3432,6 +3499,9 @@ impl State {
             active_segment_start_seq: None,
             live: false,
             pending_permissions: PendingPermissions::default(),
+            supports_rewind: false,
+            rewind_applies_live: false,
+            pending_rewind: None,
             draft: TextEdit::new(restored_draft),
             sending: false,
             send_request_id: 0,
@@ -3481,6 +3551,7 @@ impl State {
         if let Some(view) = self.remote_agent.as_mut() {
             view.live = false;
         }
+        self.fail_remote_rewind();
     }
 
     /// The remote view's message input, for its text area's edit handler.
@@ -3767,6 +3838,7 @@ impl State {
         // A different host is no longer the view's host, so its queued refresh is dropped (#547).
         self.fail_remote_agent_read(message.clone(), false);
         self.fail_remote_message_send(message);
+        self.remote_permission_responses.clear();
         self.remote_agent_disconnected();
     }
 
@@ -3805,6 +3877,7 @@ impl State {
             return;
         }
         view.loading = false;
+        let mut pending_permissions_updated = false;
         let read_ok = match result {
             Ok(page) => {
                 let older = view.pending_before.take().is_some();
@@ -3899,7 +3972,16 @@ impl State {
                 }
                 if let Some(pending) = page.pending_permissions {
                     view.pending_permissions = pending.into_iter().collect();
+                    pending_permissions_updated = true;
                 }
+                apply_remote_page_capabilities(
+                    view,
+                    page.supports_rewind,
+                    page.rewind_applies_live,
+                    page.supports_rewind_conversation,
+                    page.supports_rewind_files,
+                    page.supports_rewind_both,
+                );
                 true
             }
             Err(message) => {
@@ -3907,6 +3989,9 @@ impl State {
                 false
             }
         };
+        if pending_permissions_updated {
+            self.prune_remote_permission_state(&server_id, &agent_id);
+        }
         if read_ok {
             // A read of the displayed agent that finds new attention clears it even when the
             // focus that opened the view was already acknowledged (#524).
@@ -3926,68 +4011,78 @@ impl State {
         agent_id: &str,
         event: RemoteAgentLiveEvent,
     ) {
-        let Some(view) = self.remote_agent.as_mut() else {
-            return;
-        };
-        if view.server_id != server_id || view.agent_id != agent_id {
-            return;
+        let mut prune_permissions = false;
+        {
+            let Some(view) = self.remote_agent.as_mut() else {
+                return;
+            };
+            if view.server_id != server_id || view.agent_id != agent_id {
+                return;
+            }
+            view.live = true;
+            match event {
+                RemoteAgentLiveEvent::Page(page) => {
+                    apply_remote_agent_live_page(view, page);
+                    prune_permissions = true;
+                }
+                RemoteAgentLiveEvent::Entry(entry) => {
+                    if entry_retired(&view.retirements, &entry) {
+                        return;
+                    }
+                    timeline::apply_live_row(&mut view.session.timeline, entry);
+                }
+                RemoteAgentLiveEvent::Rewind {
+                    epoch,
+                    seq,
+                    retire_from_seq,
+                } => {
+                    if view
+                        .epoch
+                        .as_deref()
+                        .is_some_and(|current| current != epoch)
+                    {
+                        return;
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        view.retirements.entry((epoch.clone(), seq))
+                    {
+                        slot.insert(retire_from_seq);
+                        timeline::apply_rewind(
+                            &mut view.session.timeline,
+                            &epoch,
+                            seq,
+                            retire_from_seq,
+                        );
+                    }
+                }
+                RemoteAgentLiveEvent::PermissionRequested(request) => {
+                    view.pending_permissions.push(request);
+                    view.session.status = AgentStatus::WaitingForPermission;
+                }
+                RemoteAgentLiveEvent::PermissionResolved(permission_id) => {
+                    view.pending_permissions
+                        .0
+                        .retain(|request| request.id != permission_id);
+                    prune_permissions = true;
+                }
+                RemoteAgentLiveEvent::Status { status, turn_open } => {
+                    view.session.status = status;
+                    if let Some(turn_open) = turn_open {
+                        view.session.turn_open = turn_open;
+                    }
+                    timeline::finalize_active_thought(&mut view.session.timeline);
+                }
+                RemoteAgentLiveEvent::Attention {
+                    requires_attention,
+                    attention_reason,
+                } => {
+                    view.session.requires_attention = requires_attention;
+                    view.session.attention_reason = attention_reason;
+                }
+            }
         }
-        view.live = true;
-        match event {
-            RemoteAgentLiveEvent::Page(page) => apply_remote_agent_live_page(view, page),
-            RemoteAgentLiveEvent::Entry(entry) => {
-                if entry_retired(&view.retirements, &entry) {
-                    return;
-                }
-                timeline::apply_live_row(&mut view.session.timeline, entry);
-            }
-            RemoteAgentLiveEvent::Rewind {
-                epoch,
-                seq,
-                retire_from_seq,
-            } => {
-                if view
-                    .epoch
-                    .as_deref()
-                    .is_some_and(|current| current != epoch)
-                {
-                    return;
-                }
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    view.retirements.entry((epoch.clone(), seq))
-                {
-                    slot.insert(retire_from_seq);
-                    timeline::apply_rewind(
-                        &mut view.session.timeline,
-                        &epoch,
-                        seq,
-                        retire_from_seq,
-                    );
-                }
-            }
-            RemoteAgentLiveEvent::PermissionRequested(request) => {
-                view.pending_permissions.push(request);
-                view.session.status = AgentStatus::WaitingForPermission;
-            }
-            RemoteAgentLiveEvent::PermissionResolved(permission_id) => {
-                view.pending_permissions
-                    .0
-                    .retain(|request| request.id != permission_id);
-            }
-            RemoteAgentLiveEvent::Status { status, turn_open } => {
-                view.session.status = status;
-                if let Some(turn_open) = turn_open {
-                    view.session.turn_open = turn_open;
-                }
-                timeline::finalize_active_thought(&mut view.session.timeline);
-            }
-            RemoteAgentLiveEvent::Attention {
-                requires_attention,
-                attention_reason,
-            } => {
-                view.session.requires_attention = requires_attention;
-                view.session.attention_reason = attention_reason;
-            }
+        if prune_permissions {
+            self.prune_remote_permission_state(server_id, agent_id);
         }
     }
 
@@ -5651,6 +5746,201 @@ pub(crate) fn respond_to_permission(
         return;
     }
     respond_to_permission_for(state, key, button, response);
+}
+
+impl State {
+    pub(crate) fn permission_draft(&self, target: &PermissionTarget) -> Option<&PermissionDraft> {
+        match target {
+            PermissionTarget::Local(key) => self.permission_drafts.get(key),
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self.remote_permission_drafts.get(&(
+                server_id.clone(),
+                agent_id.clone(),
+                permission_id.clone(),
+            )),
+        }
+    }
+
+    pub(crate) fn permission_draft_mut(
+        &mut self,
+        target: &PermissionTarget,
+    ) -> &mut PermissionDraft {
+        match target {
+            PermissionTarget::Local(key) => self.permission_drafts.entry(key.clone()).or_default(),
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self
+                .remote_permission_drafts
+                .entry((server_id.clone(), agent_id.clone(), permission_id.clone()))
+                .or_default(),
+        }
+    }
+
+    pub(crate) fn permission_busy(&self, target: &PermissionTarget) -> bool {
+        match target {
+            PermissionTarget::Local(key) => self.permission_responses.contains(key),
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self.remote_permission_responses.contains(&(
+                server_id.clone(),
+                agent_id.clone(),
+                permission_id.clone(),
+            )),
+        }
+    }
+
+    pub(crate) fn respond_to_permission_target(
+        &mut self,
+        target: &PermissionTarget,
+        button: &str,
+        response: AgentPermissionResponse,
+    ) {
+        match target {
+            PermissionTarget::Local(key) => {
+                respond_to_permission_for(self, key, button, response);
+            }
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => self.respond_to_remote_permission(
+                server_id,
+                agent_id,
+                permission_id,
+                button,
+                response,
+            ),
+        }
+    }
+
+    fn respond_to_remote_permission(
+        &mut self,
+        server_id: &str,
+        agent_id: &str,
+        permission_id: &str,
+        button: &str,
+        response: AgentPermissionResponse,
+    ) {
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        if view.server_id != server_id || view.agent_id != agent_id {
+            return;
+        }
+        if !view
+            .pending_permissions
+            .iter()
+            .any(|request| request.agent_id == agent_id && request.id == permission_id)
+        {
+            return;
+        }
+        let key = (
+            server_id.to_owned(),
+            agent_id.to_owned(),
+            permission_id.to_owned(),
+        );
+        if !self.live_mode {
+            self.remote_permission_drafts.remove(&key);
+            return;
+        }
+        if self.remote_permission_responses.contains(&key) {
+            return;
+        }
+        let connected = self.is_connected();
+        let lang = self.settings.lang();
+        let sent = connected
+            && self.bridge_commands.as_ref().is_some_and(|commands| {
+                commands
+                    .send(BridgeCommand::RespondRemotePermission {
+                        server_id: server_id.to_owned(),
+                        agent_id: agent_id.to_owned(),
+                        permission_id: permission_id.to_owned(),
+                        response,
+                    })
+                    .is_ok()
+            });
+        if sent {
+            self.remote_permission_responses.insert(key.clone());
+            let draft = self.remote_permission_drafts.entry(key).or_default();
+            draft.submitted = Some(button.to_owned());
+            draft.error = None;
+        } else {
+            let message = if connected {
+                tr(lang, "デーモンブリッジを利用できません")
+            } else {
+                tr(lang, "デスクトップアプリがデーモンに接続されていません")
+            };
+            let draft = self.remote_permission_drafts.entry(key).or_default();
+            draft.error = Some(message.to_owned());
+        }
+    }
+
+    /// Applies the host's answer to a remote permission response. The pending card is settled
+    /// by the live subscription's permission-resolved event, or by a page read on a host
+    /// without a live stream.
+    pub(crate) fn apply_remote_permission_responded(
+        &mut self,
+        server_id: String,
+        agent_id: String,
+        permission_id: String,
+        result: Result<(), String>,
+    ) {
+        let key = (server_id.clone(), agent_id.clone(), permission_id.clone());
+        match result {
+            Ok(()) => {
+                let live = self.remote_agent.as_ref().is_some_and(|view| {
+                    view.live && view.server_id == server_id && view.agent_id == agent_id
+                });
+                if live {
+                    return;
+                }
+                self.remote_permission_responses.remove(&key);
+                self.remote_permission_drafts.remove(&key);
+                if let Some(view) = self.remote_agent.as_mut()
+                    && view.server_id == server_id
+                    && view.agent_id == agent_id
+                {
+                    view.pending_permissions
+                        .0
+                        .retain(|request| request.id != permission_id);
+                }
+                self.refresh_remote_agent();
+            }
+            Err(message) => {
+                self.remote_permission_responses.remove(&key);
+                let draft = self.remote_permission_drafts.entry(key).or_default();
+                draft.error = Some(message);
+            }
+        }
+    }
+
+    fn prune_remote_permission_state(&mut self, server_id: &str, agent_id: &str) {
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        if view.server_id != server_id || view.agent_id != agent_id {
+            return;
+        }
+        let pending: BTreeSet<String> = view
+            .pending_permissions
+            .iter()
+            .map(|request| request.id.clone())
+            .collect();
+        let stale = |(server, agent, permission): &RemotePermissionKey| {
+            server.as_str() == server_id
+                && agent.as_str() == agent_id
+                && !pending.contains(permission)
+        };
+        self.remote_permission_responses.retain(|key| !stale(key));
+        self.remote_permission_drafts.retain(|key, _| !stale(key));
+    }
 }
 
 /// Answers `key` for the pane agent `key.0` even when another agent is selected.

@@ -210,6 +210,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_explorer(stopped);
                 state.schedules_disconnected(stopped);
                 state.permission_responses.clear();
+                state.remote_permission_responses.clear();
                 state.clear_tracks();
                 state.bridge_events = None;
                 composer::fail_in_flight(state, stopped);
@@ -697,6 +698,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     _ => None,
                 };
                 state.permission_responses.clear();
+                state.remote_permission_responses.clear();
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
@@ -858,6 +860,19 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 request_id,
                 result,
             } => state.apply_remote_message_sent(server_id, agent_id, request_id, result),
+            BridgeEvent::RemotePermissionResponded {
+                server_id,
+                agent_id,
+                permission_id,
+                result,
+            } => {
+                state.apply_remote_permission_responded(server_id, agent_id, permission_id, result)
+            }
+            BridgeEvent::RemoteRewindFinished {
+                server_id,
+                agent_id,
+                result,
+            } => state.apply_remote_rewind_finished(&server_id, &agent_id, result, tx),
             BridgeEvent::RemoteAgentLive {
                 server_id,
                 agent_id,
