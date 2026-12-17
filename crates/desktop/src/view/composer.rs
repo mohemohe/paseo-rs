@@ -1775,6 +1775,7 @@ fn attach_menu(
                 .on_select(|state: &mut State| composer::open_file_picker(state, false)),
         );
     if state.forge_search
+        && !owner.is_remote()
         && let Some(cwd) = composer::forge_cwd(state)
     {
         let cwd = cwd.to_owned();

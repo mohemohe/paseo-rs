@@ -5919,6 +5919,38 @@ fn forge_search_follows_the_active_checkout_and_its_git_status() {
 }
 
 #[test]
+fn remote_composer_hides_and_ignores_forge_search() {
+    let (mut state, received) = live_state();
+    state.forge_search = true;
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Idle));
+    state.sync_composer_owner();
+    drain(&received);
+    assert_eq!(forge_cwd(&state), None);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("remote-composer-remote-composer-attach");
+    rt.frame(0.01);
+    assert!(
+        rt.elements().iter().all(|element| element
+            .key
+            .as_deref()
+            .is_none_or(|key| !key.contains("composer-attach-forge"))),
+        "the remote attach menu hides issue and PR search"
+    );
+    // A forge search command aimed at the remote composer does nothing.
+    rt.update(|state, _| {
+        search::open(state, search::Source::Forge("/checkout".into()));
+    });
+    assert!(rt.state.compose.picker.resources.is_none());
+    rt.frame(0.02);
+    assert!(
+        !drain(&received)
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::SearchAttachments(_)))
+    );
+}
+
+#[test]
 fn plus_menu_opens_forge_search_and_discards_superseded_results() {
     let (mut state, received) = live_state();
     state.forge_search = true;
@@ -6642,6 +6674,49 @@ fn remote_stop_interrupts_the_remote_agent_not_the_selected_local_agent() {
             .iter()
             .any(|command| matches!(command, BridgeCommand::InterruptAgent { .. }))
     );
+}
+
+#[test]
+fn remote_controls_query_carries_snapshot_values_and_keeps_them() {
+    let (mut state, received) = live_state();
+    let mut view = remote_view("agent-review", AgentStatus::Idle);
+    view.session.config = mock_agent_config("high", true, false);
+    view.session.config.cwd = "/remote/repo".into();
+    state.remote_agent = Some(view);
+    state.compose.catalog_key = Some(selected_catalog(&state));
+    state.compose.catalogs = vec![ProviderCatalog::mock_claude()];
+    state.sync_composer_owner();
+    let (query, options) = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchRemoteAgentControls { query, options, .. } => {
+                Some((query, options))
+            }
+            _ => None,
+        })
+        .expect("remote controls query");
+    assert_eq!(query.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(query.mode_id.as_deref(), Some("auto"));
+    assert_eq!(query.thinking_option_id.as_deref(), Some("high"));
+    assert_eq!(options.get("fast_mode"), Some(&serde_json::json!(true)));
+    assert_eq!(options.get("ultracode"), Some(&serde_json::json!(false)));
+
+    // A response carrying provider defaults must not replace the snapshot's actual values.
+    remote_controls_loaded(
+        &mut state,
+        "remote",
+        "agent-review",
+        "claude",
+        Some("claude-opus-5-5".into()),
+        mock_controls(Some("claude-opus-5-5")),
+    );
+    let view = controls_view(&state).expect("remote controls");
+    let fast = view
+        .toggles
+        .iter()
+        .find(|toggle| toggle.key == "fast_mode")
+        .expect("fast_mode toggle");
+    assert!(fast.value, "the snapshot's Fast value is kept");
 }
 
 #[test]

@@ -38,9 +38,9 @@ use paseo_protocol::{
     PluginListItem as DaemonPluginListItem, PluginListRequestPayload,
     PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload,
     PluginRpcInvokeRequestPayload, PluginSourceIdentity, PluginStatus as DaemonPluginStatus,
-    ProjectPlacement, ProjectUpdatePayload, SessionEventSubscription, SessionInboundMessage,
-    SessionOutboundMessage, SubscribeRequest, TextAttachment, TimelineFreshness, ToolCallDetail,
-    ToolCallStatus, WorkspaceUpdateKind,
+    ProjectPlacement, ProjectUpdatePayload, ProviderOptions, SessionEventSubscription,
+    SessionInboundMessage, SessionOutboundMessage, SubscribeRequest, TextAttachment,
+    TimelineFreshness, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
 };
 use paseo_protocol::{
     AgentSlashCommand, DirectorySuggestionEntry, DirectorySuggestionsRequest, ListCommandsRequest,
@@ -896,6 +896,9 @@ pub enum BridgeCommand {
         server_id: String,
         agent_id: String,
         query: DraftControlsQuery,
+        /// The agent's current option values, so the host resolves the controls with them
+        /// instead of the provider's defaults (#582).
+        options: ProviderOptions,
     },
     /// Upload a composer attachment to the remote agent's host.
     UploadRemoteFile {
@@ -5180,6 +5183,7 @@ fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<Br
             server_id,
             agent_id,
             query,
+            ..
         } => vec![BridgeEvent::RemoteAgentControlsFailed {
             server_id,
             agent_id,
@@ -8145,6 +8149,7 @@ async fn run_connected(
                             server_id,
                             agent_id,
                             query,
+                            options,
                         }) => {
                             let connector = checkout_connector.clone();
                             let events = events.clone();
@@ -8158,6 +8163,7 @@ async fn run_connected(
                                             &connector.lang,
                                             &mut client,
                                             query,
+                                            options,
                                         )
                                         .await
                                         {

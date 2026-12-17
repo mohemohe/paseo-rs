@@ -2005,6 +2005,11 @@ fn model_label(lang: Lang, model: Option<&ModelChoice>, id: Option<&str>, loadin
 /// A new workspace searches its source checkout until the new one exists.
 pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
+    // Forge search is not routed to remote hosts yet; never search the local workspace for a
+    // remote agent's composer (#581).
+    if key.is_remote() {
+        return None;
+    }
     let workspace = state.selected_workspace()?;
     let (cwd, is_git) = if key.is_draft() {
         match state
@@ -3041,6 +3046,18 @@ pub(crate) fn ensure_remote_controls(state: &mut State) {
     if cwd.trim().is_empty() {
         return;
     }
+    // Send the agent's current option values (including pending toggles) so the host lists the
+    // controls with those values instead of the provider defaults (#582).
+    let mut options = remote.session.config.options.clone();
+    if let Some(overlay) = state
+        .compose
+        .overlays
+        .get(&remote_overlay_key(&server_id, &agent_id))
+    {
+        for (key, (_, value)) in &overlay.toggles {
+            options.insert(key.clone(), (*value).into());
+        }
+    }
     let query = DraftControlsQuery {
         provider: provider.clone(),
         workspace_id: String::new(),
@@ -3056,6 +3073,7 @@ pub(crate) fn ensure_remote_controls(state: &mut State) {
                 server_id: server_id.clone(),
                 agent_id: agent_id.clone(),
                 query,
+                options,
             })
             .is_ok()
     });
@@ -3092,7 +3110,24 @@ pub(crate) fn remote_controls_loaded(
     {
         return;
     }
-    remote.session.config.toggles = toggles;
+    // Keep the values the snapshot reports (or the user changed) over the host's response so a
+    // provider default never replaces an actual toggle value (#582).
+    let values: BTreeMap<String, bool> = remote
+        .session
+        .config
+        .options
+        .iter()
+        .filter_map(|(key, value)| value.as_bool().map(|value| (key.clone(), value)))
+        .collect();
+    remote.session.config.toggles = toggles
+        .into_iter()
+        .map(|mut toggle| {
+            if let Some(value) = values.get(&toggle.key) {
+                toggle.value = *value;
+            }
+            toggle
+        })
+        .collect();
     remote.controls_loaded = Some(model);
 }
 
