@@ -19,6 +19,7 @@ enum Phase {
 struct Journal {
     owner: String,
     version: u8,
+    config_home: PathBuf,
     phase: Phase,
     previous_selection: Selection,
     next_selection: Selection,
@@ -35,6 +36,48 @@ struct Entry {
     live_path: PathBuf,
     kind: Kind,
     backup_path: Option<PathBuf>,
+    link: Option<DirectoryLink>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DirectoryLink {
+    original: PathBuf,
+    target: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl DirectoryLink {
+    fn capture(live: &Path) -> io::Result<Self> {
+        let target = live.canonicalize()?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let info = target.metadata()?;
+            (info.dev(), info.ino())
+        };
+        Ok(Self {
+            original: fs::read_link(live)?,
+            target,
+            #[cfg(unix)]
+            identity,
+        })
+    }
+
+    fn verified(&self) -> io::Result<&Path> {
+        let info = self.target.symlink_metadata()?;
+        if !info.is_dir() || self.target.canonicalize()? != self.target {
+            return Err(io::Error::other("skill link target replaced"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (info.dev(), info.ino()) != self.identity {
+                return Err(io::Error::other("skill link target identity changed"));
+            }
+        }
+        Ok(&self.target)
+    }
 }
 
 struct Transaction {
@@ -70,6 +113,32 @@ impl Targets {
             &self.legacy,
             &self.active[2],
         ]
+    }
+
+    pub(super) fn lock_roots(&self, home: &Path) -> io::Result<Vec<fs::File>> {
+        fn lock(path: PathBuf) -> io::Result<fs::File> {
+            let file = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)?;
+            file.lock()?;
+            Ok(file)
+        }
+        // Serialize creation of missing roots without creating skill directories
+        // during status/import. Existing roots may be shared via symlinks.
+        let mut locks = vec![lock(home.join(".paseo-skills-home.lock"))?];
+        let mut roots = std::collections::BTreeSet::new();
+        for root in self.roots() {
+            if root.is_dir() {
+                roots.insert(root.canonicalize()?);
+            }
+        }
+        for root in roots {
+            locks.push(lock(root.join(".paseo-skills.lock"))?);
+        }
+        Ok(locks)
     }
 
     pub(super) fn recover(&self, committed: &Selection) -> io::Result<()> {
@@ -136,7 +205,24 @@ impl Targets {
             let names = catalog();
             for op in plan.ops.iter().filter(|op| op.kind != Kind::Delete) {
                 for root in &self.active {
-                    sync(&root.join(&op.name), names[op.name.as_str()])?;
+                    let live = root.join(&op.name);
+                    let data = names[op.name.as_str()];
+                    let link = tx
+                        .journal
+                        .entries
+                        .iter()
+                        .find(|entry| entry.live_path == live)
+                        .and_then(|entry| entry.link.as_ref());
+                    if let (Some(link), Some(_)) = (link, data) {
+                        if fs::read_link(&live)? != link.original
+                            || live.canonicalize()? != link.target
+                        {
+                            return Err(io::Error::other("skill link changed during update"));
+                        }
+                        sync(link.verified()?, data)?;
+                    } else {
+                        sync(&live, data)?;
+                    }
                 }
                 if self.distinct_legacy(&op.name) {
                     sync(&self.legacy.join(&op.name), None)?;
@@ -172,7 +258,10 @@ impl Transaction {
     }
 
     fn valid(&self, targets: &Targets) -> io::Result<bool> {
-        if self.journal.owner != OWNER || self.journal.version != 1 {
+        if self.journal.owner != OWNER
+            || self.journal.version != 2
+            || self.journal.config_home != targets.config_home
+        {
             return Ok(false);
         }
         let names = catalog();
@@ -218,7 +307,8 @@ impl Transaction {
             dir,
             journal: Journal {
                 owner: OWNER.into(),
-                version: 1,
+                version: 2,
+                config_home: targets.config_home.clone(),
                 phase: Phase::Capturing,
                 previous_selection: previous.clone(),
                 next_selection: plan.selection.clone(),
@@ -235,6 +325,7 @@ impl Transaction {
                 }
                 for op in &plan.ops {
                     let live = root.join(&op.name);
+                    let mut link = None;
                     let backup_path = match metadata(&live)? {
                         None => None,
                         Some(_) if op.kind == Kind::Delete => {
@@ -243,7 +334,10 @@ impl Transaction {
                         Some(info) => {
                             let backup = backup_name(index, &op.name);
                             let source = if info.is_symlink() && live.is_dir() {
-                                live.canonicalize()?
+                                let captured = DirectoryLink::capture(&live)?;
+                                let source = captured.target.clone();
+                                link = Some(captured);
+                                source
                             } else {
                                 live.clone()
                             };
@@ -257,6 +351,7 @@ impl Transaction {
                         live_path: live,
                         kind: op.kind,
                         backup_path,
+                        link,
                     });
                 }
             }
@@ -300,6 +395,15 @@ impl Transaction {
         for entry in &self.journal.entries {
             let live = &entry.live_path;
             let name = live.file_name().unwrap().to_str().unwrap();
+            let live = if let Some(link) = &entry.link {
+                // Legacy pruning never follows a directory symlink.
+                if live.parent() == Some(&targets.legacy) || names[name].is_none() {
+                    continue;
+                }
+                link.verified()?
+            } else {
+                live.as_path()
+            };
             let backup = entry.backup_path.as_ref().map(|p| self.dir.join(p));
             let info = metadata(live)?;
             let mut original_dir = false;
@@ -331,10 +435,10 @@ impl Transaction {
 
             // Only undo our own output. A recreated path or edited file belongs
             // to the concurrent writer, even if a staged original also exists.
-            let directory = live.is_dir() && (entry.kind != Kind::Delete || !live.is_symlink());
+            let directory = info.is_some_and(|m| m.is_dir());
             if directory
                 && entry.kind != Kind::Delete
-                && live.parent() != Some(&targets.legacy)
+                && entry.live_path.parent() != Some(&targets.legacy)
                 && let Some(bytes) = names[name]
             {
                 for (rel, expected) in [
@@ -449,7 +553,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, Targets, Selection) {
         let home = tempfile::tempdir().unwrap();
-        let targets = Targets::new(home.path());
+        let targets = Targets::new(home.path(), &home.path().join("config")).unwrap();
         let selection = Selection::Custom {
             skills: vec!["paseo".into()],
         };
@@ -521,6 +625,59 @@ mod tests {
             let expected = if committed { BUNDLE[0].1 } else { b"old" };
             assert_eq!(fs::read(live.join(SKILL)).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn shared_roots_serialize_and_ignore_another_configs_journal() {
+        let (home, targets, next) = fixture();
+        let other = Targets::new(home.path(), &home.path().join("other")).unwrap();
+        let live = targets.active[0].join("paseo");
+        seed(&live, "old");
+        let locks = targets.lock_roots(home.path()).unwrap();
+        let probe = fs::File::open(other.active[0].join(".paseo-skills.lock")).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        let plan = targets.scan(String::new(), next.clone()).unwrap();
+        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+        tx.write(Phase::Converging).unwrap();
+        sync(&live, Some(BUNDLE[0].1)).unwrap();
+        drop(locks);
+        let _locks = other.lock_roots(home.path()).unwrap();
+        other.recover(&Selection::All).unwrap();
+        other.recover(&next).unwrap();
+        assert!(tx.dir.exists());
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), BUNDLE[0].1);
+        targets.recover(&Selection::All).unwrap();
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_after_link_swap_only_restores_original_target() {
+        use std::os::unix::fs::symlink;
+        let (home, targets, next) = fixture();
+        let original = home.path().join("original");
+        let replacement = home.path().join("replacement");
+        seed(&original, "old");
+        sync(&replacement, Some(BUNDLE[0].1)).unwrap();
+        fs::create_dir_all(&targets.active[0]).unwrap();
+        let live = targets.active[0].join("paseo");
+        symlink("../../original", &live).unwrap();
+        let plan = targets.plan(String::new(), next).unwrap();
+        let result = targets.save(Selection::All, plan, &[], |_| {
+            assert_eq!(fs::read(original.join(SKILL))?, BUNDLE[0].1);
+            fs::remove_file(&live)?;
+            symlink(&replacement, &live)?;
+            Err(io::Error::other("save failed"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "save failed");
+        assert_eq!(fs::read_link(live).unwrap(), replacement);
+        assert_eq!(fs::read(original.join(SKILL)).unwrap(), b"old");
+        assert!(!original.join(MANIFEST).exists());
+        assert_eq!(fs::read(replacement.join(SKILL)).unwrap(), BUNDLE[0].1);
+        assert!(replacement.join(MANIFEST).exists());
     }
 
     #[test]
