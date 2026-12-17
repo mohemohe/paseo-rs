@@ -94,6 +94,8 @@ pub(crate) struct GitFacts {
     pub(crate) base_ref: Option<String>,
     /// The base as stored or resolved (`main`, `refs/remotes/upstream/main`).
     pub(crate) base_ref_exact: Option<String>,
+    /// Ownership alone does not imply that metadata supplied the base.
+    pub(crate) has_stored_base_ref: bool,
     /// The fully qualified ref comparisons run against.
     pub(crate) comparison_base_ref: Option<String>,
     pub(crate) default_base_ref: Option<String>,
@@ -482,6 +484,7 @@ pub(crate) fn collect_git_facts(cwd: &Path, paseo_home: &Path) -> Option<GitFact
         is_dirty,
         base_ref,
         base_ref_exact: resolved_base_ref,
+        has_stored_base_ref: stored_base_ref.is_some(),
         comparison_base_ref,
         default_base_ref,
         base_ref_branch,
@@ -1196,6 +1199,84 @@ mod tests {
             .output()
             .expect("git runs");
         assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    #[test]
+    fn diff_display_name_selects_only_a_stored_worktree_base() {
+        use paseo_protocol::{CheckoutDiffCompare, CheckoutDiffMode};
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path();
+        let git = |args: &[&str]| git_in(repo, args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["remote", "add", "origin", "../origin"]);
+        git(&["remote", "add", "upstream", "../upstream"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let stored = "refs/remotes/upstream/main";
+        git(&["update-ref", stored, "HEAD"]);
+        fs::write(repo.join("change"), "added").unwrap();
+        git(&["add", "change"]);
+        git(&["commit", "-m", "change"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let tree = repo.join("worktrees/12345678/topic");
+        let cwd = tree.to_str().unwrap();
+        git(&["worktree", "add", "-b", "topic", cwd]);
+        let diff = |facts: &GitFacts, mode, name: &str| {
+            super::super::diff::get(
+                cwd,
+                CheckoutDiffCompare {
+                    mode,
+                    base_ref: Some(name.to_owned()),
+                    ignore_whitespace: None,
+                },
+                facts,
+            )
+            .map(|(files, _)| files)
+        };
+
+        let inferred = collect_git_facts(&tree, repo).unwrap();
+        assert!(inferred.is_paseo_owned_worktree);
+        assert!(
+            diff(&inferred, CheckoutDiffMode::Base, "main")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            diff(&inferred, CheckoutDiffMode::Base, stored).unwrap()[0].path,
+            "change"
+        );
+
+        let admin = GitCli::new(&tree)
+            .stdout(&["rev-parse", "--absolute-git-dir"])
+            .unwrap();
+        let metadata = Path::new(admin.trim()).join("paseo");
+        fs::create_dir(&metadata).unwrap();
+        fs::write(
+            metadata.join("worktree.json"),
+            serde_json::json!({"baseRef": stored}).to_string(),
+        )
+        .unwrap();
+        let facts = collect_git_facts(&tree, repo).unwrap();
+        for mode in [CheckoutDiffMode::Base, CheckoutDiffMode::All] {
+            let files = diff(&facts, mode, "main").unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "change");
+        }
+        assert_eq!(
+            diff(&facts, CheckoutDiffMode::Base, stored).unwrap()[0].path,
+            "change"
+        );
+        for other in ["origin/main", "refs/remotes/origin/main"] {
+            assert_eq!(
+                diff(&facts, CheckoutDiffMode::Base, other).unwrap_err(),
+                format!("Base ref mismatch: stored {stored}, requested {other}")
+            );
+        }
+        assert!(
+            diff(&facts, CheckoutDiffMode::Uncommitted, "origin/main")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

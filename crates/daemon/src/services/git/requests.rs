@@ -240,8 +240,7 @@ impl GitRuntimeService {
                 .git
                 .as_ref()
                 .ok_or_else(|| mutation::not_git_repo(&resolved))?;
-            diff::get(&resolved, &compare, facts.base_ref_exact.as_deref())
-                .map_err(mutation::unknown)
+            diff::get(&resolved, compare, facts).map_err(mutation::unknown)
         })
         .await;
         let (files, diff_too_large, error) = match outcome {

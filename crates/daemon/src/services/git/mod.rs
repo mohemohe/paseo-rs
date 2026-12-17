@@ -1170,6 +1170,7 @@ mod tests {
             is_dirty: Some(false),
             base_ref: None,
             base_ref_exact: None,
+            has_stored_base_ref: false,
             comparison_base_ref: None,
             default_base_ref: None,
             base_ref_branch: None,

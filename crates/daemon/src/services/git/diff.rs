@@ -8,7 +8,7 @@ use paseo_protocol::{
     ParsedDiffFile,
 };
 
-use super::snapshot::{GitCli, resolve_best_comparison_base_ref};
+use super::snapshot::{GitCli, GitFacts, branch_name_from_ref, resolve_best_comparison_base_ref};
 
 const TOTAL_LIMIT: usize = 2 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = {
@@ -32,15 +32,30 @@ fn read(git: &GitCli, args: &[&str]) -> Result<String, String> {
 
 pub(super) fn get(
     cwd: &str,
-    compare: &CheckoutDiffCompare,
-    snapshot_base: Option<&str>,
+    mut compare: CheckoutDiffCompare,
+    facts: &GitFacts,
 ) -> Result<(Vec<ParsedDiffFile>, Option<bool>), String> {
+    let snapshot_base = facts.base_ref_exact.as_deref();
+    if matches!(compare.mode, CheckoutDiffMode::Base | CheckoutDiffMode::All)
+        && facts.has_stored_base_ref
+        && let Some(stored) = snapshot_base
+        && let Some(requested) = compare.base_ref.as_deref()
+    {
+        // Only the stored side may be shortened. Another remote is a distinct base.
+        if !requested.is_empty() && requested != stored && requested != branch_name_from_ref(stored)
+        {
+            return Err(format!(
+                "Base ref mismatch: stored {stored}, requested {requested}"
+            ));
+        }
+        compare.base_ref = None;
+    }
     let root = read(
         &GitCli::new(Path::new(cwd)),
         &["rev-parse", "--show-toplevel"],
     )?;
     let git = GitCli::new(Path::new(root.trim_end_matches('\n')));
-    let files = collect_files(&git, compare, snapshot_base, true)?;
+    let files = collect_files(&git, &compare, snapshot_base, true)?;
     if fits_response(&files)? {
         Ok((files, None))
     } else {
