@@ -2941,6 +2941,56 @@ mod tests {
     }
 
     #[test]
+    fn unfocused_fullscreen_draft_tab_keeps_its_fullscreen_editor() {
+        use crate::state::PaneDirection::Right;
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        let draft_owner = state.selected_composer_key().unwrap();
+        assert!(draft_owner.is_draft());
+        state.set_composer_text(&draft_owner, "new agent draft".to_owned());
+        state.compose.fullscreen = true;
+        // Pane B (right) is the new-tab draft; pane A (left) takes focus while B stays fullscreen.
+        assert!(state.focus_pane(0));
+        assert!(!state.compose.fullscreen);
+        assert!(state.compose.fullscreen_owners.contains(&draft_owner));
+
+        let text_of = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .and_then(|element| element.text)
+        };
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        // The unfocused new-tab pane shows its fullscreen panel with its draft and collapse toggle.
+        assert!(rt.find("pane-1-composer-collapse").is_some());
+        assert!(rt.find("pane-1-composer-toolbar").is_none());
+        assert!(rt.find("pane-1-draft").is_none());
+        assert_eq!(
+            text_of(&rt, "pane-1-composer-draft").as_deref(),
+            Some("new agent draft")
+        );
+        let inputs: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
+            .collect();
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].path.split('/').any(|segment| segment == "pane-0"));
+
+        // Pressing the draft's fullscreen body focuses the pane and restores the live editor.
+        rt.click("pane-1-composer-text");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_composer_key(), Some(draft_owner));
+        assert!(rt.state.compose.fullscreen);
+        assert_eq!(rt.state.composer.text, "new agent draft");
+        assert!(rt.find("composer-collapse").is_some());
+    }
+
+    #[test]
     fn footer_action_in_unfocused_pane_targets_its_agent() {
         use crate::bridge::BridgeCommand;
         use crate::state::PaneDirection::{Left, Right};

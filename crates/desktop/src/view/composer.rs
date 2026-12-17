@@ -308,6 +308,19 @@ pub(crate) fn inactive_composer(
     column
 }
 
+/// The fullscreen panel of an unfocused pane whose tab has no active composer (a new-tab
+/// draft), when its owner was fullscreen; `None` otherwise.
+pub(crate) fn inactive_fullscreen_editor(
+    state: &State,
+    owner: &ComposerDraftKey,
+    id: Option<u64>,
+    t: &Theme,
+    chrome: super::Chrome,
+) -> Option<El> {
+    (!owner.is_remote() && state.compose.fullscreen_owners.contains(owner))
+        .then(|| fullscreen::inactive_editor(state, owner, id, t, chrome))
+}
+
 /// The inactive composer's trailing send disc: same size and place as the active toolbar's,
 /// without acting on the selected composer.
 fn send_silhouette(t: &Theme) -> El {
