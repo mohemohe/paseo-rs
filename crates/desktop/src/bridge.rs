@@ -564,6 +564,10 @@ pub enum BridgeCommand {
         behavior: paseo_protocol::ActiveTurnBehavior,
     },
     Branch(BranchQuery),
+    FetchArchivedTimeline {
+        agent_id: String,
+        reply: ProjectReply<Result<Vec<TimelineEntry>, String>>,
+    },
     ListArchivedWorkspaces {
         query: Option<String>,
         include_background: Option<bool>,
@@ -1051,6 +1055,7 @@ impl std::fmt::Debug for BridgeCommand {
             | BridgeCommand::ExplorerDuplicate { .. }
             | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
+            Self::FetchArchivedTimeline { .. } => formatter.write_str("FetchArchivedTimeline"),
             Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
             Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
             Self::ListImportSessions { generation, .. } => formatter
@@ -3905,6 +3910,11 @@ enum ControlEvent {
     },
     RefetchTimeline(String),
     Fetched(Box<ControlFetch>),
+    ArchivedTimeline(
+        String,
+        ProjectReply<Result<Vec<TimelineEntry>, String>>,
+        Result<TimelineHistory, String>,
+    ),
     Older(OlderRequest, Result<TimelineHistory, String>),
     Window(OlderRequest, Result<TimelineHistory, String>),
     Failed {
@@ -4026,6 +4036,7 @@ pub(crate) enum ControlCommand {
         events: RpcEventSink,
         cancel: tokio::sync::oneshot::Receiver<()>,
     },
+    FetchArchivedTimeline(String, ProjectReply<Result<Vec<TimelineEntry>, String>>),
     FetchOlder(OlderRequest),
     FetchWindow(OlderRequest),
     SearchTimeline {
@@ -5060,6 +5071,10 @@ fn drain_disconnected_commands(
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
+            Ok(BridgeCommand::FetchArchivedTimeline { reply, .. }) => {
+                reply.send(Err(tr(lang, "ホストが接続されていません").into()));
+                waker();
+            }
             Ok(BridgeCommand::ListArchivedWorkspaces { reply, .. }) => {
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
@@ -5798,6 +5813,10 @@ async fn run_connected(
     let diagnostics_supported = supports("daemonDiagnostics");
     let agent_history_search = supports("agentHistorySearch");
     let archived_agents_filter = supports("archivedAgentsFilter");
+    directory
+        .prs
+        .daemon_version
+        .clone_from(&events_client.server_info().version);
     directory.server_id = events_client.server_info().server_id.as_str().to_owned();
     let _ = emit(
         events,
@@ -6346,6 +6365,13 @@ async fn run_connected(
                             reply.clone().send(*event);
                             waker();
                         }
+                    }
+                    Some(ControlEvent::ArchivedTimeline(agent_id, reply, result)) => {
+                        // Project the snapshot without recording live subscription cursors.
+                        reply.send(result.map(|history| history.rows.into_iter()
+                            .map(|row| projected_timeline_entry(&mut directory, &agent_id, row))
+                            .collect()));
+                        waker();
                     }
                     Some(ControlEvent::Window(request, result)) => {
                         if !request.still_current(&directory.shown) {
@@ -7298,6 +7324,13 @@ async fn run_connected(
                             let message = sidebar.remove_project_request(project_id, reply);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                            }
+                        }
+                        Ok(BridgeCommand::FetchArchivedTimeline { agent_id, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::FetchArchivedTimeline(agent_id, reply))
+                                && let ControlCommand::FetchArchivedTimeline(_, reply) = error.into_inner() {
+                                reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
+                                waker();
                             }
                         }
                         Ok(BridgeCommand::ListArchivedWorkspaces { query, include_background, reply }) => {
@@ -8579,6 +8612,10 @@ async fn control_loop(
                         result,
                     },
                 ))]
+            }
+            ControlCommand::FetchArchivedTimeline(agent_id, reply) => {
+                let result = fetch_timeline_history(&mut client, &home, &agent_id, None).await;
+                vec![ControlEvent::ArchivedTimeline(agent_id, reply, result)]
             }
             ControlCommand::FetchOlder(request) => {
                 let result = fetch_older_history(&mut client, &home, &request).await;

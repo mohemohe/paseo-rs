@@ -971,7 +971,7 @@ fn user_message(
                         crate::state::select_agent(state, workspace, &id)
                     }
                     PeerTarget::Archived(row) => {
-                        crate::sidebar_actions::restore_history_entry(state, row);
+                        crate::internal_link::open_archived(state, row);
                     }
                     PeerTarget::Remote(server) => {
                         crate::sidebar_actions::open_peer_link(state, server, &id)

@@ -172,6 +172,39 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     add_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
+    if let Some((workspace_id, _)) = &state.merge_toast {
+        let id = workspace_id.clone();
+        let lang = state.settings.lang();
+        let message = crate::i18n::tr(lang, "PRがマージされました");
+        let archive = crate::i18n::tr(lang, "アーカイブ");
+        layer.push(
+            col()
+                .pin(Some(12.0), Some(48.0), Some(12.0), None)
+                .items_center()
+                .child(
+                    crate::sidebar_archive::toast_card(t)
+                        .key("git-merge-toast")
+                        .role("alert")
+                        .label(message)
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .child(text(message).font(type_scale::base()).color(t.foreground))
+                        .child(action_button(
+                            "git-merge-toast-archive",
+                            archive,
+                            archive,
+                            true,
+                            t.surface3,
+                            t.foreground,
+                            move |state, _| {
+                                state.merge_toast = None;
+                                crate::sidebar_archive::archive(state, &id);
+                            },
+                        )),
+                ),
+        );
+    }
     if let Some(toast) = &state.compose.provider_toast {
         layer.push(provider_toast(&toast.notice, t));
     }

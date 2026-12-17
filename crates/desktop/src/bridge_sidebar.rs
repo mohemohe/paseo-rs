@@ -917,7 +917,11 @@ impl SidebarRequests {
                         .map(|error| error.message.clone())
                         .unwrap_or_else(|| {
                             let lang = self.lang.get();
-                            trf(lang, "{0}に失敗しました", &[tr(lang, action.label())])
+                            if matches!(action, GitAction::MergePr(_)) {
+                                tr(lang, "PRのマージに失敗しました。").to_owned()
+                            } else {
+                                trf(lang, "{0}に失敗しました", &[tr(lang, action.label())])
+                            }
                         })
                 });
                 if payload.success && action == GitAction::Commit {
@@ -1275,11 +1279,18 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry, lang: Lang) -> UsageRe
 }
 
 impl GitPr {
-    pub(crate) fn from_status(payload: &CheckoutPrStatusPayload) -> Self {
+    // The wire reports authentication, but no PR write capability. Only the
+    // current Rust daemon is known to reject both tea write operations.
+    fn writes_unsupported(forge: &str, version: Option<&str>) -> bool {
+        version == Some("0.1.0") && matches!(forge, "gitea" | "forgejo")
+    }
+
+    pub(crate) fn from_status(payload: &CheckoutPrStatusPayload, version: Option<&str>) -> Self {
         use PrMethod::*;
         use paseo_protocol::forge::{CheckoutPrGithubStatus, PullRequestMergeable};
         let mut pr = Self {
             enabled: payload.github_features_enabled,
+            read_only: Self::writes_unsupported(&payload.forge, version),
             ..Default::default()
         };
         let Some(status) = payload.status.as_option() else {
@@ -1351,6 +1362,7 @@ impl GitPr {
 /// checkout changes. An inline update supersedes any older request for this cwd.
 #[derive(Default)]
 pub(crate) struct SidebarPrs {
+    pub(crate) daemon_version: Option<String>,
     entries: BTreeMap<String, PrEntry>,
     queued: BTreeSet<String>,
 }
@@ -1422,7 +1434,7 @@ impl SidebarPrs {
         let changed = entry.last_update.as_ref() != Some(&status);
         entry.last_update = Some(status);
         if let Some(pr) = update.pr_status.as_ref().filter(|pr| pr.cwd == *cwd) {
-            return entry.apply(pr);
+            return entry.apply(pr, self.daemon_version.as_deref());
         }
         if changed {
             entry.pending = None;
@@ -1437,9 +1449,10 @@ impl SidebarPrs {
     }
 
     pub(crate) fn reply(&mut self, pr: &CheckoutPrStatusPayload) -> bool {
-        self.entries
-            .get_mut(&pr.cwd)
-            .is_some_and(|entry| entry.pending.as_ref() == Some(&pr.request_id) && entry.apply(pr))
+        self.entries.get_mut(&pr.cwd).is_some_and(|entry| {
+            entry.pending.as_ref() == Some(&pr.request_id)
+                && entry.apply(pr, self.daemon_version.as_deref())
+        })
     }
 
     pub(crate) fn project(&self, workspace: &WorkspaceDescriptor, facts: &mut DescriptorFacts) {
@@ -1450,6 +1463,10 @@ impl SidebarPrs {
                 .and_then(|e| e.actions.as_ref())
         {
             git.pr.clone_from(actions);
+        } else if let Some(git) = &mut facts.git
+            && let Some(forge) = workspace.forge.as_deref()
+        {
+            git.pr.read_only = GitPr::writes_unsupported(forge, self.daemon_version.as_deref());
         }
         if descriptor_pr(workspace).is_none() {
             facts.pull_request = self
@@ -1461,11 +1478,11 @@ impl SidebarPrs {
 }
 
 impl PrEntry {
-    fn apply(&mut self, pr: &CheckoutPrStatusPayload) -> bool {
+    fn apply(&mut self, pr: &CheckoutPrStatusPayload, version: Option<&str>) -> bool {
         self.pending = None;
         self.loaded = true;
         let hint = pr.status.as_option().and_then(checkout_pr_hint);
-        let actions = GitPr::from_status(pr);
+        let actions = GitPr::from_status(pr, version);
         let changed = self.hint != hint || self.actions.as_ref() != Some(&actions);
         self.actions = Some(actions);
         self.hint = hint;
