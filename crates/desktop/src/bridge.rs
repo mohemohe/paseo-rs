@@ -538,6 +538,7 @@ async fn probe_diagnostics_host(
         request_id,
         result: report,
     });
+    client.completed();
     events
 }
 

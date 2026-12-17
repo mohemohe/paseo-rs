@@ -95,11 +95,47 @@ pub(crate) fn resolve_file_preview_read_target(
     crate::sidebar_actions::filesystem_root(&preview_path).map(|root| (root, preview_path))
 }
 
-/// `value` with `.` and `..` folded lexically, using `/` separators.
+/// `value` with `.` and `..` folded lexically, using `/` separators. UNC paths keep their
+/// `\\server\share` root, which `filesystem_root` needs to recognise the share.
 fn collapsed_absolute(value: &str) -> String {
+    if let Some(collapsed) = collapsed_unc(value) {
+        return collapsed;
+    }
     crate::file_links::collapse_path(std::path::Path::new(value))
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+/// `value` folded lexically below its `\\server\share` root; `None` when it is not a UNC path
+/// with both a server and a share. Accepts both `\\server\share` and the `//server/share` form
+/// `resolve_path` produces, and returns the canonical backslash form `filesystem_root` reads.
+fn collapsed_unc(value: &str) -> Option<String> {
+    let rest = if let Some(rest) = value.strip_prefix("\\\\") {
+        rest
+    } else if value.starts_with("//") && !value.starts_with("///") {
+        &value[2..]
+    } else {
+        return None;
+    };
+    let mut parts = rest.splitn(3, ['\\', '/']);
+    let server = parts.next().filter(|part| !part.is_empty())?;
+    let share = parts.next().filter(|part| !part.is_empty())?;
+    let root = format!("\\\\{server}\\{share}");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in parts.next().unwrap_or_default().split(['\\', '/']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(if segments.is_empty() {
+        root
+    } else {
+        format!("{root}\\{}", segments.join("\\"))
+    })
 }
 
 /// Lines of context kept above a line link's target line.
@@ -1436,6 +1472,46 @@ mod tests {
         assert!(file.conflict.is_none());
         assert!(!file.dirty());
         assert_eq!(file.edit.text, "");
+    }
+
+    #[test]
+    fn unc_preview_paths_keep_their_share_root() {
+        let (root, path) =
+            resolve_file_preview_read_target(r"\\server\share\notes.md", "").expect("read target");
+        assert_eq!(root, r"\\server\share");
+        assert_eq!(path, r"\\server\share\notes.md");
+        let (root, path) =
+            resolve_file_preview_read_target(r"\\server\share\sub\notes.md", r"\\server\share")
+                .expect("read target");
+        assert_eq!(root, r"\\server\share");
+        assert_eq!(path, r"\\server\share\sub\notes.md");
+        // Existing POSIX and drive-letter behaviour stays unchanged.
+        assert_eq!(
+            resolve_file_preview_read_target("/repo/../other/notes.md", "/repo"),
+            Some(("/".into(), "/other/notes.md".into()))
+        );
+        assert_eq!(
+            resolve_file_preview_read_target("C:/repo/../other/notes.md", ""),
+            Some(("C:/".into(), "C:/other/notes.md".into()))
+        );
+    }
+
+    #[test]
+    fn slash_unc_preview_paths_keep_their_share_root() {
+        let resolved =
+            crate::file_links::resolve_path(Some(r"\\nas\share\repo\src"), "../../shared/notes.md")
+                .expect("resolved path");
+        assert_eq!(resolved.to_string_lossy(), "//nas/share/shared/notes.md");
+        let (root, path) =
+            resolve_file_preview_read_target(&resolved.to_string_lossy(), r"\\nas\share\repo")
+                .expect("read target");
+        assert_eq!(root, r"\\nas\share");
+        assert_eq!(path, r"\\nas\share\shared\notes.md");
+        // A single leading slash stays a POSIX path from the POSIX root.
+        assert_eq!(
+            resolve_file_preview_read_target("/nas/share/shared/notes.md", ""),
+            Some(("/".into(), "/nas/share/shared/notes.md".into()))
+        );
     }
 
     #[test]
