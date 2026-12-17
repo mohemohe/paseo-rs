@@ -819,6 +819,7 @@ pub(crate) struct ArchivedTab {
 
 /// A pending rewind requested from the remote view, cleared by its reply.
 pub(crate) struct RemotePendingRewind {
+    pub(crate) request_id: u64,
     pub(crate) mode: paseo_protocol::AgentRewindMode,
     pub(crate) text: String,
 }
@@ -1793,6 +1794,17 @@ pub(crate) struct ProjectWindowTarget {
     pub workspace_id: Option<String>,
 }
 
+/// The in-flight host switch the UI optimistically applied, kept so a failure can be reverted.
+pub(crate) struct PendingHostSwitch {
+    pub(crate) request_id: u64,
+    pub(crate) requested: String,
+    pub(crate) target: Option<String>,
+    pub(crate) previous_active_host: Option<String>,
+    pub(crate) previous_selected_workspace: String,
+    pub(crate) previous_projects_loaded: bool,
+    pub(crate) saved_directory: bool,
+}
+
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
     pub(crate) forge_search: bool,
@@ -1963,6 +1975,8 @@ pub struct State {
     pub(crate) host_directories: BTreeMap<String, HostWorkspaceDirectory>,
     /// A workspace to select once the host switched to for it delivers its directory.
     pub(crate) pending_host_workspace: Option<(String, String)>,
+    pub(crate) pending_host_switch: Option<PendingHostSwitch>,
+    next_host_switch: u64,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
@@ -2417,6 +2431,8 @@ impl Default for State {
             host_directories: BTreeMap::new(),
             remote_host_features: BTreeMap::new(),
             pending_host_workspace: None,
+            pending_host_switch: None,
+            next_host_switch: 1,
             support: Default::default(),
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
@@ -6860,9 +6876,8 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         state.manager_server_info = state.server_info.clone();
     }
     // Keep the host being left in the sidebar until its directory is fetched again.
-    if state.directory_loaded
-        && let Some(previous) = displayed_host(state).map(str::to_owned)
-    {
+    let saved_directory = state.directory_loaded && displayed_host(state).is_some();
+    if saved_directory && let Some(previous) = displayed_host(state).map(str::to_owned) {
         state.host_directories.insert(
             previous,
             HostWorkspaceDirectory {
@@ -6872,16 +6887,100 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
             },
         );
     }
+    let previous_active_host = state
+        .pending_host_switch
+        .as_ref()
+        .map(|pending| pending.previous_active_host.clone())
+        .unwrap_or_else(|| state.active_host.clone());
+    let previous_selected_workspace = state
+        .pending_host_switch
+        .as_ref()
+        .map(|pending| pending.previous_selected_workspace.clone())
+        .unwrap_or_else(|| state.selected_workspace.clone());
+    let previous_projects_loaded = state
+        .pending_host_switch
+        .as_ref()
+        .map(|pending| pending.previous_projects_loaded)
+        .unwrap_or(state.projects_loaded);
     let requested = target.clone().unwrap_or_default();
-    state.active_host = target;
+    state.active_host = target.clone();
     state.close_remote_agent();
     reset_displayed_host(state);
-    if let Some(commands) = &state.bridge_commands {
-        let _ = commands.send(BridgeCommand::SelectHost {
-            server_id: requested,
+    if state.bridge_commands.is_some() {
+        let request_id = state.next_host_switch;
+        state.next_host_switch = state.next_host_switch.wrapping_add(1);
+        state.pending_host_switch = Some(PendingHostSwitch {
+            request_id,
+            requested: server_id.to_owned(),
+            target: target.clone(),
+            previous_active_host,
+            previous_selected_workspace,
+            previous_projects_loaded,
+            saved_directory,
         });
+        if let Some(commands) = &state.bridge_commands {
+            let _ = commands.send(BridgeCommand::SelectHost {
+                server_id: requested,
+                request_id,
+            });
+        }
     }
     state.fetch_host_workspace_directories();
+}
+
+/// Reverts an optimistic host switch when the bridge reports that the switch failed.
+pub(crate) fn finish_host_switch(state: &mut State, request_id: u64, success: bool) {
+    let Some(pending) = state.pending_host_switch.as_ref() else {
+        return;
+    };
+    if pending.request_id != request_id {
+        return;
+    }
+    let pending = state.pending_host_switch.take().unwrap();
+    if success {
+        return;
+    }
+    if state.active_host != pending.target {
+        return;
+    }
+    // A link-initiated switch must not keep retrying the host that just failed.
+    if state.pending_agent_link.as_ref().is_some_and(|link| {
+        link.server_id == pending.requested
+            || Some(link.server_id.as_str()) == pending.target.as_deref()
+    }) {
+        state.pending_agent_link = None;
+    }
+    if state
+        .pending_host_workspace
+        .as_ref()
+        .is_some_and(|(server_id, _)| {
+            *server_id == pending.requested || Some(server_id.as_str()) == pending.target.as_deref()
+        })
+    {
+        state.pending_host_workspace = None;
+    }
+    state.active_host = pending.previous_active_host;
+    state.close_remote_agent();
+    if !pending.saved_directory {
+        return;
+    }
+    let previous = displayed_host_id(state);
+    let Some(directory) = state.host_directories.remove(&previous) else {
+        return;
+    };
+    state.reset_layout_restore();
+    state.projects = directory.projects;
+    state.projects_loaded = pending.previous_projects_loaded;
+    state.replace_live_workspaces(directory.workspaces);
+    if !pending.previous_selected_workspace.is_empty()
+        && state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == pending.previous_selected_workspace)
+        && state.selected_workspace != pending.previous_selected_workspace
+    {
+        select_workspace(state, &pending.previous_selected_workspace);
+    }
 }
 
 /// Drops the displayed host's directory and selection; the next host's directory replaces them.
@@ -6967,8 +7066,15 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
         state.server_info = Some(info);
     }
     let display_changed = previous_displayed.as_deref() != displayed_host(state);
+    // The first manager handshake confirms the displayed host rather than switching away from
+    // one; a new window's initial project target must survive until its directory arrives.
+    let keep_initial_project = display_changed && previous_displayed.is_none() && !routed;
     if display_changed {
+        let initial_project = keep_initial_project.then(|| state.initial_project.take()).flatten();
         reset_displayed_host(state);
+        if let Some(target) = initial_project {
+            state.initial_project = Some(target);
+        }
     }
     if display_changed || !crate::sidebar_actions::archives_supported(state) {
         state.sidebar_archived.clear();

@@ -338,6 +338,45 @@ fn switching_hosts_restores_the_unanswered_draft() {
 }
 
 #[test]
+fn selecting_an_unknown_host_reports_a_failed_result_for_the_request() {
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let handle = spawn_test_bridge(manager_home.path());
+    let deadline = Instant::now() + WAIT;
+    let mut requested = false;
+    let mut finished = None;
+    while Instant::now() < deadline && finished.is_none() {
+        match handle.events.recv_timeout(Duration::from_millis(200)) {
+            Ok(BridgeEvent::ConnectedHosts { result: Ok(_), .. }) if !requested => {
+                handle
+                    .commands
+                    .send(BridgeCommand::SelectHost {
+                        server_id: "missing-host".into(),
+                        request_id: 42,
+                    })
+                    .expect("request the missing host");
+                requested = true;
+            }
+            Ok(BridgeEvent::SelectHostFinished {
+                request_id,
+                result,
+            }) => finished = Some((request_id, result)),
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    let (request_id, result) = finished.expect("the rejected switch should be answered");
+    assert_eq!(request_id, 42);
+    assert!(result.is_err());
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+}
+
+#[test]
 fn routed_host_config_change_is_not_attributed_to_the_manager() {
     use paseo_protocol::ClientType;
 
@@ -392,6 +431,7 @@ fn routed_host_config_change_is_not_attributed_to_the_manager() {
         .commands
         .send(BridgeCommand::SelectHost {
             server_id: remote_id.clone(),
+            request_id: 1,
         })
         .expect("switch to the peer host");
     loop {

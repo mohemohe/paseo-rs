@@ -261,6 +261,14 @@ impl State {
         }
     }
 
+    /// Allows the next directory replacement to restore the saved layouts again after a failed
+    /// host switch rolled the displayed host back.
+    pub(crate) fn reset_layout_restore(&mut self) {
+        if let Some(store) = &mut self.layout.store {
+            store.restored = false;
+        }
+    }
+
     // The bridge gates Directory on both lists being loaded. Do not consume
     // startup state on an empty placeholder or before connection.
     pub(super) fn restore_layout(&mut self) -> bool {
@@ -423,6 +431,11 @@ impl State {
 
     pub(crate) fn flush_layout(&mut self) {
         if !self.layout.dirty || self.layout.store.is_none() {
+            return;
+        }
+        // A host switch clears the displayed directory before the next host's arrives. Never
+        // overwrite the previous host's saved layouts with that empty placeholder.
+        if !self.directory_loaded {
             return;
         }
         self.layout.dirty = false;
@@ -1131,5 +1144,29 @@ mod tests {
         s.connect_layout("", "local mock endpoint");
         assert!(!s.focus_mode());
         assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+
+    #[test]
+    fn host_switch_before_directory_does_not_erase_previous_host_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        seed(&path);
+        let before = Document::load(&path);
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+
+        select_host(&mut s, "peer");
+        assert!(!s.directory_loaded);
+        s.flush_layout();
+
+        let after = Document::load(&path);
+        assert!(after == before);
+        assert!(
+            after
+                .workspaces
+                .contains_key("local mock endpoint:ws-paseo")
+        );
     }
 }

@@ -311,7 +311,7 @@ mod tests {
 
     fn next_select_host(received: &std::sync::mpsc::Receiver<BridgeCommand>) -> Option<String> {
         received.try_iter().find_map(|command| match command {
-            BridgeCommand::SelectHost { server_id } if !server_id.is_empty() => Some(server_id),
+            BridgeCommand::SelectHost { server_id, .. } if !server_id.is_empty() => Some(server_id),
             _ => None,
         })
     }

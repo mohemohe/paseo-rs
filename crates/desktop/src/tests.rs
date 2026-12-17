@@ -5649,7 +5649,7 @@ fn select_host_switches_the_displayed_host_and_returns_to_the_manager() {
     state.bridge_commands = Some(commands);
     let next_host = |received: &std::sync::mpsc::Receiver<BridgeCommand>| {
         received.try_iter().find_map(|command| match command {
-            BridgeCommand::SelectHost { server_id } => Some(server_id),
+            BridgeCommand::SelectHost { server_id, .. } => Some(server_id),
             _ => None,
         })
     };
@@ -5760,8 +5760,117 @@ fn select_host_keeps_dirty_file_buffers_and_reports_why() {
     select_host(&mut state, "peer");
     assert_eq!(state.active_host.as_deref(), Some("peer"));
     assert!(received.try_iter().any(
-        |command| matches!(command, BridgeCommand::SelectHost { server_id } if server_id == "peer")
+        |command| matches!(command, BridgeCommand::SelectHost { server_id, .. } if server_id == "peer")
     ));
+}
+
+#[test]
+fn first_manager_handshake_keeps_the_initial_project_until_its_directory_arrives() {
+    use crate::state::{ServerInfoRole, ServerInfoView, apply_server_info};
+    let mut state = State::for_project_window("proj-open".into(), Some("ws-open".into()));
+    state.live_mode = true;
+    apply_server_info(
+        &mut state,
+        ServerInfoView {
+            server_id: "manager".into(),
+            features: ["connectedHosts".into()].into(),
+            ..Default::default()
+        },
+        ServerInfoRole::Manager,
+    );
+    assert!(
+        state.initial_project.is_some(),
+        "the first manager handshake confirms the host; it is not a host switch"
+    );
+
+    state.replace_live_workspaces(vec![
+        Workspace {
+            id: "ws-other".into(),
+            name: "other".into(),
+            project_id: "proj-other".into(),
+            project_name: "Other".into(),
+            server_id: "manager".into(),
+            ..Default::default()
+        },
+        Workspace {
+            id: "ws-open".into(),
+            name: "open".into(),
+            project_id: "proj-open".into(),
+            project_name: "Open".into(),
+            server_id: "manager".into(),
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(state.selected_workspace, "ws-open");
+    assert!(state.initial_project.is_none());
+}
+
+#[test]
+fn failed_host_switch_reverts_selection_directory_and_pending_link() {
+    use crate::state::{ConnectionStatus, ServerInfoView, select_host};
+    let (commands, received) = std::sync::mpsc::channel();
+    let (events, event_rx) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(event_rx);
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        features: ["connectedHosts".into()].into(),
+        ..Default::default()
+    });
+    state.replace_live_workspaces(vec![Workspace {
+        id: "ws-local".into(),
+        name: "local".into(),
+        project_id: "local-project".into(),
+        project_name: "Local".into(),
+        server_id: "manager".into(),
+        ..Default::default()
+    }]);
+    state.selected_workspace = "ws-local".into();
+    state.pending_agent_link =
+        crate::internal_link::parse_agent_link("paseo://h/remote/agent/agent-review");
+
+    select_host(&mut state, "remote");
+    let request_id = received
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SelectHost { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("select command");
+    assert_eq!(state.active_host.as_deref(), Some("remote"));
+    assert!(state.workspaces.is_empty());
+    assert!(!state.directory_loaded);
+
+    events
+        .send(BridgeEvent::SelectHostFinished {
+            request_id,
+            result: Err("offline".into()),
+        })
+        .unwrap();
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+
+    assert_eq!(rt.state.active_host, None);
+    assert_eq!(crate::state::displayed_host_id(&rt.state), "manager");
+    assert!(rt.state.directory_loaded);
+    assert_eq!(
+        rt.state
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-local"]
+    );
+    assert_eq!(rt.state.selected_workspace, "ws-local");
+    assert!(rt.state.pending_agent_link.is_none());
+    assert!(rt.state.pending_host_switch.is_none());
 }
 
 #[test]
@@ -5882,14 +5991,14 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
     );
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.click("workspace-ws-remote");
+    rt.click("workspace-remote-ws-remote");
     rt.frame(0.0);
 
     let commands: Vec<_> = received.try_iter().collect();
     assert!(
         commands
             .iter()
-            .any(|command| matches!(command, BridgeCommand::SelectHost { server_id } if server_id == "remote")),
+            .any(|command| matches!(command, BridgeCommand::SelectHost { server_id, .. } if server_id == "remote")),
         "{commands:?}"
     );
     assert_eq!(
@@ -5970,7 +6079,7 @@ fn remote_agent_link_opens_its_workspace_and_falls_back_when_missing() {
     assert!(
         commands
             .iter()
-            .any(|command| matches!(command, BridgeCommand::SelectHost { server_id } if server_id == "remote")),
+            .any(|command| matches!(command, BridgeCommand::SelectHost { server_id, .. } if server_id == "remote")),
         "{commands:?}"
     );
     assert!(state.pending_agent_link.is_some());

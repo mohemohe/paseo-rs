@@ -669,6 +669,7 @@ pub enum BridgeCommand {
     /// to the manager).
     SelectHost {
         server_id: String,
+        request_id: u64,
     },
     FetchHostRemoteData {
         server_id: String,
@@ -955,6 +956,7 @@ pub enum BridgeCommand {
         agent_id: String,
         message_id: String,
         mode: AgentRewindMode,
+        request_id: u64,
     },
     /// Read the agent history, archived agents included.
     FetchHistory,
@@ -1326,12 +1328,14 @@ impl std::fmt::Debug for BridgeCommand {
                 agent_id,
                 message_id,
                 mode,
+                request_id,
             } => formatter
                 .debug_struct("RewindRemoteAgent")
                 .field("server_id", server_id)
                 .field("agent_id", agent_id)
                 .field("message_id", message_id)
                 .field("mode", mode)
+                .field("request_id", request_id)
                 .finish(),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
@@ -2780,6 +2784,11 @@ pub enum BridgeEvent {
         title: String,
         message: String,
     },
+    /// The result of a `SelectHost` request; a failure asks the UI to revert its selection.
+    SelectHostFinished {
+        request_id: u64,
+        result: Result<(), String>,
+    },
     /// Projects the daemon listed, including those without workspaces.
     Projects {
         projects: Vec<ProjectInfo>,
@@ -2828,6 +2837,7 @@ pub enum BridgeEvent {
     RemoteRewindFinished {
         server_id: String,
         agent_id: String,
+        request_id: u64,
         result: Result<(), String>,
     },
     /// The host answered an interrupt requested from the remote view.
@@ -4954,6 +4964,8 @@ struct ReconnectState {
     host_id: String,
     /// The host `SelectHost` selected; `None` shows the manager.
     active_host: Option<String>,
+    /// The UI request whose selection is being connected, answered once it succeeds or fails.
+    pending_select: Option<(u64, Option<String>)>,
     /// The managing daemon's id, learned from its own session handshake.
     manager_id: Option<String>,
     host_tasks: JoinSet<()>,
@@ -5011,6 +5023,7 @@ async fn run_bridge(
             &mut viewed,
             &mut cache.browser_host,
             &mut cache.active_host,
+            &mut cache.pending_select,
             cache.manager_id.as_deref(),
             &events,
             &waker,
@@ -5033,12 +5046,23 @@ async fn run_bridge(
             Err(failure) => {
                 if cache.active_host.take().is_some() {
                     // The selected host is unreachable: return to the manager and report it.
+                    let reason = failure.disconnected_reason(lang.get());
+                    if let Some((request_id, _)) = cache.pending_select.take() {
+                        let _ = emit(
+                            &events,
+                            &waker,
+                            BridgeEvent::SelectHostFinished {
+                                request_id,
+                                result: Err(reason.clone()),
+                            },
+                        );
+                    }
                     let _ = emit(
                         &events,
                         &waker,
                         BridgeEvent::Error {
                             title: tr(lang.get(), "ホストに接続できません").to_owned(),
-                            message: failure.disconnected_reason(lang.get()),
+                            message: reason,
                         },
                     );
                     continue;
@@ -5073,6 +5097,16 @@ async fn run_bridge(
 
         backoff = options.reconnect_initial;
         cache.active_host = session.host.clone();
+        if let Some((request_id, _)) = cache.pending_select.take() {
+            let _ = emit(
+                &events,
+                &waker,
+                BridgeEvent::SelectHostFinished {
+                    request_id,
+                    result: Ok(()),
+                },
+            );
+        }
         if session.host.is_none() {
             cache.manager_id = Some(session.composer_connector.manager_id.clone());
         }
@@ -5344,6 +5378,7 @@ fn drain_disconnected_commands(
     viewed: &mut ViewedAgents,
     browser_host: &mut browser_host::BrowserHost,
     active_host: &mut Option<String>,
+    pending_select: &mut Option<(u64, Option<String>)>,
     manager_id: Option<&str>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -5351,13 +5386,17 @@ fn drain_disconnected_commands(
     loop {
         match commands.try_recv() {
             Ok(BridgeCommand::SetBrowserHost(enabled)) => browser_host.enabled = enabled,
-            Ok(BridgeCommand::SelectHost { server_id }) => {
+            Ok(BridgeCommand::SelectHost {
+                server_id,
+                request_id,
+            }) => {
                 let target = host_selection_target(&server_id, manager_id);
                 if *active_host != target {
                     // The next host has its own agents; never subscribe to the old one's.
                     *viewed = ViewedAgents::default();
-                    *active_host = target;
+                    *active_host = target.clone();
                 }
+                *pending_select = Some((request_id, target));
             }
             Ok(
                 BridgeCommand::BrowserAutomationResponse(_)
@@ -5607,6 +5646,7 @@ fn drain_disconnected_commands(
             Ok(BridgeCommand::RewindRemoteAgent {
                 server_id,
                 agent_id,
+                request_id,
                 ..
             }) => {
                 let _ = emit(
@@ -5615,6 +5655,7 @@ fn drain_disconnected_commands(
                     BridgeEvent::RemoteRewindFinished {
                         server_id,
                         agent_id,
+                        request_id,
                         result: Err(tr(lang, "デーモンに接続されていません").into()),
                     },
                 );
@@ -5926,6 +5967,7 @@ async fn wait_backoff(
                     viewed,
                     &mut cache.browser_host,
                     &mut cache.active_host,
+                    &mut cache.pending_select,
                     cache.manager_id.as_deref(),
                     events,
                     waker,
@@ -7688,12 +7730,20 @@ async fn run_connected(
                                 schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
                             }
                         }
-                        Ok(BridgeCommand::SelectHost { server_id }) => {
+                        Ok(BridgeCommand::SelectHost { server_id, request_id }) => {
                             let target = host_selection_target(
                                 &server_id,
                                 Some(checkout_connector.manager_id.as_str()),
                             );
                             if target == cache.active_host {
+                                let _ = emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::SelectHostFinished {
+                                        request_id,
+                                        result: Ok(()),
+                                    },
+                                );
                                 continue;
                             }
                             if let Some(host) = &target {
@@ -7709,16 +7759,25 @@ async fn run_connected(
                                     })
                                 });
                                 if rejected {
+                                    let message = tr(
+                                        lang.get(),
+                                        "選択したホストに接続できません",
+                                    )
+                                    .to_owned();
                                     let _ = emit(
                                         events,
                                         waker,
                                         BridgeEvent::Error {
                                             title: tr(lang.get(), "ホストに接続できません").to_owned(),
-                                            message: tr(
-                                                lang.get(),
-                                                "選択したホストに接続できません",
-                                            )
-                                            .to_owned(),
+                                            message: message.clone(),
+                                        },
+                                    );
+                                    let _ = emit(
+                                        events,
+                                        waker,
+                                        BridgeEvent::SelectHostFinished {
+                                            request_id,
+                                            result: Err(message),
                                         },
                                     );
                                     if cache.active_host.take().is_some() {
@@ -7732,6 +7791,7 @@ async fn run_connected(
                                 // The next host has its own agents; never subscribe to the old one's.
                                 *viewed = ViewedAgents::default();
                             }
+                            cache.pending_select = Some((request_id, target.clone()));
                             cache.active_host = target;
                             break 'connected LoopExit::SwitchHost;
                         }
@@ -8719,6 +8779,7 @@ async fn run_connected(
                             agent_id,
                             message_id,
                             mode,
+                            request_id,
                         }) => {
                             let connector = checkout_connector.clone();
                             let events = events.clone();
@@ -8738,6 +8799,7 @@ async fn run_connected(
                                     BridgeEvent::RemoteRewindFinished {
                                         server_id,
                                         agent_id,
+                                        request_id,
                                         result,
                                     },
                                 );
@@ -16917,6 +16979,7 @@ mod disconnected_command_tests {
             &mut ViewedAgents::default(),
             &mut Default::default(),
             &mut None,
+            &mut None,
             None,
             &events,
             &waker
@@ -16980,6 +17043,7 @@ mod disconnected_command_tests {
                 model: None,
                 mode_id: None,
                 thinking_option_id: None,
+                options: Default::default(),
             }),
         ];
         for command in sends {
@@ -16991,6 +17055,7 @@ mod disconnected_command_tests {
             &receiver,
             &mut viewed,
             &mut Default::default(),
+            &mut None,
             &mut None,
             None,
             &events,
@@ -17107,6 +17172,7 @@ mod remote_agent_tests {
             &receiver,
             &mut ViewedAgents::default(),
             &mut Default::default(),
+            &mut None,
             &mut None,
             None,
             &events,

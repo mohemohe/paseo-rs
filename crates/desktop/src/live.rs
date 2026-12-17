@@ -978,8 +978,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::RemoteRewindFinished {
                 server_id,
                 agent_id,
+                request_id,
                 result,
-            } => state.apply_remote_rewind_finished(&server_id, &agent_id, result, tx),
+            } => state.apply_remote_rewind_finished(&server_id, &agent_id, request_id, result, tx),
             BridgeEvent::RemoteAgentLive {
                 server_id,
                 agent_id,
@@ -1288,6 +1289,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
+            }
+            BridgeEvent::SelectHostFinished { request_id, result } => {
+                crate::state::finish_host_switch(state, request_id, result.is_ok());
             }
             BridgeEvent::ProvidersUpdated { server_id, payload } => {
                 // A hash-only notification leaves the previous snapshot in place.
