@@ -4260,7 +4260,7 @@ pub(crate) fn submit_modified(state: &mut State, tx: &mut Tx) {
 }
 
 fn send_behavior(state: &State, agent: &AgentSession, alternate: bool) -> SendBehavior {
-    send_behavior_for_host(state, None, agent, alternate)
+    send_behavior_for_host(state, None, agent, &agent.pending_permissions, alternate)
 }
 
 /// The active-turn behavior for a composer on `server_id` (the local host when `None`),
@@ -4269,6 +4269,7 @@ pub(crate) fn send_behavior_for_host(
     state: &State,
     server_id: Option<&str>,
     agent: &AgentSession,
+    pending_permissions: &crate::state::PendingPermissions,
     alternate: bool,
 ) -> SendBehavior {
     use crate::preferences::SendBehavior as Preference;
@@ -4276,7 +4277,7 @@ pub(crate) fn send_behavior_for_host(
     let supported = state.supports_agent_message_queue_for(server_id);
     // resolveActiveSendBehavior: a parked turn needs interrupt even on legacy hosts.
     let active = match state.settings.send_behavior {
-        Preference::Queue if !agent.pending_permissions.is_empty() => Preference::Interrupt,
+        Preference::Queue if !pending_permissions.is_empty() => Preference::Interrupt,
         Preference::Queue if !supported => Preference::Steer,
         behavior => behavior,
     };

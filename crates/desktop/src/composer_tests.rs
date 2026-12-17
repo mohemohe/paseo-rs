@@ -6829,6 +6829,148 @@ fn remote_send_queues_during_a_running_turn_and_failure_restores_the_draft() {
 }
 
 #[test]
+fn remote_send_queue_becomes_interrupt_when_a_permission_is_pending() {
+    for (pending, expected) in [
+        (true, SendBehavior::Interrupt),
+        (false, SendBehavior::Queue),
+    ] {
+        let (mut state, received) = live_state();
+        state.queue_supported = true;
+        state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+        state.remote_host_features.insert(
+            "remote".into(),
+            ["agentMessageQueue".to_owned()].into_iter().collect(),
+        );
+        let permission = crate::state::sample_permission(&state);
+        state.remote_agent = Some(remote_view("agent-review", AgentStatus::Streaming));
+        if pending {
+            state
+                .remote_agent
+                .as_mut()
+                .unwrap()
+                .pending_permissions
+                .push(permission);
+        }
+        state.sync_composer_owner();
+        let key = state.selected_composer_key().expect("remote composer key");
+        state.set_composer_text(&key, "hello".into());
+        state.send_remote_message();
+        let commands = drain(&received);
+        let behaviors: Vec<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                BridgeCommand::SendRemoteMessage { behavior, .. } => Some(*behavior),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(behaviors, [expected], "pending={pending} {commands:?}");
+    }
+}
+
+#[test]
+fn remote_send_failure_keeps_the_new_draft_with_the_queued_text() {
+    let (mut state, received) = live_state();
+    state.queue_supported = true;
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    state.remote_host_features.insert(
+        "remote".into(),
+        ["agentMessageQueue".to_owned()].into_iter().collect(),
+    );
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Streaming));
+    state.sync_composer_owner();
+    let key = state.selected_composer_key().expect("remote composer key");
+    state.set_composer_text(&key, "queued for remote".into());
+    state.send_remote_message();
+    let commands = drain(&received);
+    let request_id = commands
+        .iter()
+        .find_map(|command| match command {
+            BridgeCommand::SendRemoteMessage {
+                request_id,
+                behavior: SendBehavior::Queue,
+                ..
+            } => Some(*request_id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected one queued remote send, got {commands:?}"));
+    assert!(state.composer_text(&key).is_empty());
+    state.set_composer_text(&key, "new draft".into());
+    state.apply_remote_message_sent(
+        "remote".into(),
+        "agent-review".into(),
+        request_id,
+        Err("offline".into()),
+    );
+    assert_eq!(
+        state.composer_text(&key),
+        "queued for remote\n\nnew draft"
+    );
+}
+
+#[test]
+fn remote_send_keeps_a_draft_edit_that_only_adds_whitespace() {
+    let (mut state, received) = live_state();
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Idle));
+    state.sync_composer_owner();
+    let key = state.selected_composer_key().expect("remote composer key");
+    state.set_composer_text(&key, "hello".into());
+    state.send_remote_message();
+    let commands = drain(&received);
+    let request_id = commands
+        .iter()
+        .find_map(|command| match command {
+            BridgeCommand::SendRemoteMessage { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected one remote send, got {commands:?}"));
+    state.set_composer_text(&key, "hello\n".into());
+    state.apply_remote_message_sent("remote".into(), "agent-review".into(), request_id, Ok(()));
+    assert_eq!(state.composer_text(&key), "hello\n");
+}
+
+#[test]
+fn remote_send_success_drops_sent_attachment_thumbnails() {
+    for queued in [false, true] {
+        let (mut state, received) = live_state();
+        if queued {
+            state.queue_supported = true;
+            state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+            state.remote_host_features.insert(
+                "remote".into(),
+                ["agentMessageQueue".to_owned()].into_iter().collect(),
+            );
+        }
+        let status = if queued {
+            AgentStatus::Streaming
+        } else {
+            AgentStatus::Idle
+        };
+        state.remote_agent = Some(remote_view("agent-review", status));
+        state.sync_composer_owner();
+        let key = state.selected_composer_key().expect("remote composer key");
+        add_image_bytes(&mut state, std::sync::Arc::from(tiny_png()));
+        let id = state.compose.attachments[&key][0].id;
+        assert!(state.compose.thumbnails.contains_key(&id));
+        state.set_composer_text(&key, "look".into());
+        state.send_remote_message();
+        let commands = drain(&received);
+        let request_id = commands
+            .iter()
+            .find_map(|command| match command {
+                BridgeCommand::SendRemoteMessage { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected one remote send, got {commands:?}"));
+        state.apply_remote_message_sent("remote".into(), "agent-review".into(), request_id, Ok(()));
+        assert!(!state.compose.attachments.contains_key(&key), "queued={queued}");
+        assert!(
+            !state.compose.thumbnails.contains_key(&id),
+            "queued={queued}"
+        );
+    }
+}
+
+#[test]
 fn remote_stop_interrupts_the_remote_agent_not_the_selected_local_agent() {
     use crate::bridge::BridgeEvent;
     let (mut state, received) = live_state();

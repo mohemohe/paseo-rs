@@ -880,6 +880,9 @@ struct RemoteSend {
     request_id: u64,
     message_id: String,
     text: String,
+    /// The composer text before trimming, compared against edits made while the send is in
+    /// flight (#580).
+    raw_text: String,
     attachments: Vec<u64>,
     /// A queued send clears the composer and shows an optimistic queue row until it fails.
     queued: bool,
@@ -3708,11 +3711,13 @@ impl State {
             self,
             Some(&view.server_id),
             &view.session,
+            &view.pending_permissions,
             alternate,
         );
         let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
         let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
-        let text = self.composer_text(&composer_key).trim().to_owned();
+        let raw_text = self.composer_text(&composer_key).to_owned();
+        let text = raw_text.trim().to_owned();
         let attachments = self
             .compose
             .attachments
@@ -3789,6 +3794,7 @@ impl State {
                     request_id,
                     message_id,
                     text: text.clone(),
+                    raw_text,
                     attachments: attachment_ids,
                     queued,
                     queued_attachments,
@@ -3830,7 +3836,6 @@ impl State {
             .remote_sends
             .remove(&key)
             .expect("the pending send was found");
-        let sent_text = sent.text.clone();
         let showing = self
             .remote_agent
             .as_ref()
@@ -3841,7 +3846,11 @@ impl State {
                 // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
                 if sent.queued {
-                    // A queued send already cleared the composer; newer input stays.
+                    // A queued send already cleared the composer; newer input stays. Its sent
+                    // attachments are gone from the composer too, so drop their thumbnails (#585).
+                    for attachment in &sent.queued_attachments {
+                        self.compose.thumbnails.remove(&attachment.id);
+                    }
                     if showing {
                         if let Some(view) = self.remote_agent.as_mut()
                             && view.send_request_id == request_id
@@ -3863,18 +3872,21 @@ impl State {
                 if empty {
                     self.compose.attachments.remove(&composer_key);
                 }
+                for id in &sent.attachments {
+                    self.compose.thumbnails.remove(id);
+                }
                 if showing {
                     let active = self.composer_owner.as_ref() == Some(&composer_key);
                     let mut draft = self.remote_drafts.get(&key).cloned().unwrap_or_default();
                     if active {
-                        if self.composer.text.trim() == sent_text {
+                        if self.composer.text == sent.raw_text {
                             self.composer.clear();
                             draft.clear();
                         } else {
                             // An edit made while the send was in flight is newer than the reply.
                             draft = self.composer.text.clone();
                         }
-                    } else if draft.trim() == sent_text {
+                    } else if draft == sent.raw_text {
                         draft.clear();
                     }
                     if let Some(view) = self.remote_agent.as_mut()
@@ -3892,7 +3904,7 @@ impl State {
                 } else if self
                     .remote_drafts
                     .get(&key)
-                    .is_some_and(|draft| draft.trim() == sent_text)
+                    .is_some_and(|draft| draft == &sent.raw_text)
                 {
                     self.remote_drafts.remove(&key);
                 }
@@ -3937,12 +3949,14 @@ impl State {
             queue.rollback_enqueue(&sent.message_id);
         }
         let key = ComposerDraftKey::remote(server_id, agent_id);
+        // Forced so a newer draft in the composer joins with the failed message instead of
+        // dropping its text and attachments (#629).
         let _ = composer::put_back(
             self,
             &key,
             sent.text.clone(),
             sent.queued_attachments.clone(),
-            false,
+            true,
         );
     }
 
@@ -7455,6 +7469,8 @@ impl State {
         }
         let host = self.resolve_browser_host(server_id);
         self.insert_browser_tab_on_host(self.selected_workspace.clone(), host, url);
+        // The new tab is the active workspace tab; leave the remote agent view so it shows.
+        self.close_remote_agent();
         true
     }
 
