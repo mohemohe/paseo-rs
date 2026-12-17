@@ -1298,12 +1298,25 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
         _ => return false,
     };
     let text = if let Some(index) = next {
-        let Some(agent) = state.selected_agent() else {
+        let Some(key) = state.selected_composer_key() else {
             return false;
         };
+        let timeline = if key.is_remote() {
+            let Some(view) = state.remote_agent.as_ref().filter(|view| {
+                key.server_id.as_deref() == Some(view.server_id.as_str())
+                    && view.agent_id == key.agent_id
+            }) else {
+                return false;
+            };
+            &view.session.timeline
+        } else {
+            let Some(agent) = state.selected_agent() else {
+                return false;
+            };
+            &agent.timeline
+        };
         let mut previous = None;
-        let Some(prompt) = agent
-            .timeline
+        let Some(prompt) = timeline
             .iter()
             .rev()
             .filter(|row| row.kind == TimelineKind::User && !row.body.trim().is_empty())
@@ -1349,6 +1362,8 @@ pub struct ComposerStore {
     pub(crate) fullscreen: bool,
     /// An accepted interrupt stays pending until the directory reports the agent stopped.
     pub(crate) cancelling: HashSet<String>,
+    /// A remote interrupt stays pending until its host answers or reports the agent stopped.
+    pub(crate) cancelling_remote: HashSet<(String, String)>,
     pub(crate) toolbar_density: Option<Density>,
     /// The composer whose toolbar opened `open_menu`; `None` means the selected composer.
     pub(crate) menu_owner: Option<ComposerDraftKey>,
@@ -1457,6 +1472,7 @@ impl Default for ComposerStore {
             lightbox: None,
             message_thumbnails: HashMap::new(),
             cancelling: HashSet::new(),
+            cancelling_remote: HashSet::new(),
             fetching_images: HashSet::new(),
             retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
@@ -1831,7 +1847,15 @@ fn format_control_label(raw: &str, split_hyphen: bool) -> String {
 /// Whose controls the composer shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ControlTarget {
-    Agent { agent_id: String, provider: String },
+    Agent {
+        agent_id: String,
+        provider: String,
+    },
+    Remote {
+        server_id: String,
+        agent_id: String,
+        provider: String,
+    },
     Draft(ComposerDraftKey),
 }
 
@@ -2019,6 +2043,13 @@ pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
 pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let lang = state.settings.lang();
     let key = state.selected_composer_key()?;
+    if let Some(server_id) = key.server_id.as_deref() {
+        let remote = state.remote_agent.as_ref()?;
+        if remote.server_id != server_id || remote.agent_id != key.agent_id {
+            return None;
+        }
+        return Some(remote_controls(state, remote));
+    }
     let store = &state.compose;
     let loading = |catalog: Option<&ProviderCatalog>| {
         state.live_mode
@@ -2147,6 +2178,47 @@ pub(crate) fn controls_view_for_agent(state: &State, agent_id: &str) -> Option<C
         .flat_map(|workspace| workspace.agents.iter())
         .find(|agent| agent.id == agent_id)?;
     Some(agent_controls(state, agent))
+}
+
+fn remote_overlay_key(server_id: &str, agent_id: &str) -> String {
+    format!("remote:{server_id}:{agent_id}")
+}
+
+/// The controls of the remote agent shown in the remote view.
+pub(crate) fn controls_view_for_remote(
+    state: &State,
+    server_id: &str,
+    agent_id: &str,
+) -> Option<ControlsView> {
+    let remote = state.remote_agent.as_ref()?;
+    if remote.server_id != server_id || remote.agent_id != agent_id {
+        return None;
+    }
+    Some(remote_controls(state, remote))
+}
+
+fn remote_controls(state: &State, remote: &crate::state::RemoteAgentView) -> ControlsView {
+    let lang = state.settings.lang();
+    let store = &state.compose;
+    let catalog = store.catalogue(&remote.session.config.provider);
+    let loading = state.live_mode
+        && state.is_connected()
+        && !store.catalog_disabled
+        && (store.catalogs.is_empty() || catalog.is_some_and(|c| c.loading && c.models.is_empty()));
+    let key = remote_overlay_key(&remote.server_id, &remote.agent_id);
+    let mut view = agent_controls_view(
+        lang,
+        &remote.session,
+        catalog,
+        store.overlays.get(&key),
+        loading,
+    );
+    view.target = ControlTarget::Remote {
+        server_id: remote.server_id.clone(),
+        agent_id: remote.agent_id.clone(),
+        provider: remote.session.config.provider.clone(),
+    };
+    view
 }
 
 fn agent_controls(state: &State, agent: &AgentSession) -> ControlsView {
@@ -2353,6 +2425,11 @@ pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
 pub(crate) fn apply_change_target(state: &mut State, target: &ControlTarget, change: ConfigChange) {
     match target {
         ControlTarget::Agent { agent_id, .. } => apply_change_for(state, agent_id, change),
+        ControlTarget::Remote {
+            server_id,
+            agent_id,
+            provider,
+        } => change_remote_agent_config(state, server_id, agent_id, provider, change),
         ControlTarget::Draft(_) => apply_change(state, change),
     }
 }
@@ -2404,6 +2481,13 @@ fn apply_view_change(state: &mut State, view: ControlsView, change: ConfigChange
                 remember_choice(state, &provider, view.model_id.as_deref(), &change, true);
             }
             change_agent_config(state, &agent_id, &provider, change);
+        }
+        ControlTarget::Remote {
+            server_id,
+            agent_id,
+            provider,
+        } => {
+            change_remote_agent_config(state, &server_id, &agent_id, &provider, change);
         }
     }
 }
@@ -2479,6 +2563,135 @@ fn change_agent_config(state: &mut State, agent_id: &str, provider: &str, change
             Some(tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned()),
             None,
         );
+    }
+}
+
+fn change_remote_agent_config(
+    state: &mut State,
+    server_id: &str,
+    agent_id: &str,
+    provider: &str,
+    change: ConfigChange,
+) {
+    if !state.live_mode {
+        return;
+    }
+    if !state.is_connected() {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
+            message: tr(
+                state.settings.lang(),
+                "デスクトップアプリがデーモンに接続されていません",
+            )
+            .to_owned(),
+        });
+        return;
+    }
+    let seq = state.compose.next_seq();
+    let key = remote_overlay_key(server_id, agent_id);
+    let overlay = state.compose.overlays.entry(key).or_default();
+    match &change {
+        ConfigChange::Model(model) => overlay.model = Some((seq, model.clone())),
+        ConfigChange::Thinking(thinking) => overlay.thinking = Some((seq, thinking.clone())),
+        ConfigChange::Mode(mode) => overlay.mode = Some((seq, mode.clone())),
+        ConfigChange::Toggle { key, value } => {
+            overlay.toggles.insert(key.clone(), (seq, *value));
+        }
+    }
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::SetRemoteAgentConfig {
+                server_id: server_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                provider: provider.to_owned(),
+                seq,
+                change,
+            })
+            .is_ok()
+    });
+    if !sent {
+        finish_remote_config_change(
+            state,
+            server_id,
+            agent_id,
+            seq,
+            Some(tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned()),
+            None,
+        );
+    }
+}
+
+/// The remote host answered an interrupt requested from the remote view: release its stop
+/// button, showing `result`'s error when the stop failed.
+pub(crate) fn finish_remote_interrupt(
+    state: &mut State,
+    server_id: &str,
+    agent_id: &str,
+    result: Result<(), String>,
+) {
+    state
+        .compose
+        .cancelling_remote
+        .remove(&(server_id.to_owned(), agent_id.to_owned()));
+    if let Err(message) = result {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+            message,
+        });
+    }
+}
+
+/// The remote host answered control change `seq`: an accepted change is kept until the next
+/// snapshot reports it; a refused one is reverted with a visible error.
+pub(crate) fn finish_remote_config_change(
+    state: &mut State,
+    server_id: &str,
+    agent_id: &str,
+    seq: u64,
+    error: Option<String>,
+    notice: Option<ProviderNotice>,
+) {
+    let key = remote_overlay_key(server_id, agent_id);
+    let change = state
+        .compose
+        .overlays
+        .get_mut(&key)
+        .and_then(|overlay| overlay.take(seq));
+    if state
+        .compose
+        .overlays
+        .get(&key)
+        .is_some_and(ConfigOverlay::is_empty)
+    {
+        state.compose.overlays.remove(&key);
+    }
+    let accepted = error.is_none();
+    match error {
+        Some(message) => {
+            state.visible_error = Some(VisibleError {
+                title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
+                message,
+            });
+        }
+        None => {
+            if let Some(change) = change
+                && let Some(view) = state.remote_agent.as_mut()
+                && view.server_id == server_id
+                && view.agent_id == agent_id
+            {
+                commit_change(&mut view.session.config, &change);
+            }
+        }
+    }
+    if let Some(notice) = notice.filter(|notice| !notice.message.trim().is_empty()) {
+        state.compose.provider_toast = Some(ProviderToast {
+            seq,
+            notice,
+            shown_until: None,
+        });
+    }
+    if accepted {
+        ensure_remote_controls(state);
     }
 }
 
@@ -2579,7 +2792,7 @@ pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// Queue feedback belongs only to the selected agent.
 pub(crate) fn selected_notice(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
-    if key.is_draft() {
+    if key.is_draft() || key.is_remote() {
         return None;
     }
     state
@@ -2603,6 +2816,11 @@ pub(crate) fn toggle_option(state: &mut State, key: &str) {
 pub(crate) fn toggle_option_target(state: &mut State, target: &ControlTarget, key: &str) {
     let view = match target {
         ControlTarget::Agent { agent_id, .. } => controls_view_for_agent(state, agent_id),
+        ControlTarget::Remote {
+            server_id,
+            agent_id,
+            ..
+        } => controls_view_for_remote(state, server_id, agent_id),
         ControlTarget::Draft(_) => controls_view(state),
     };
     let Some(view) = view else {
@@ -2627,6 +2845,9 @@ pub(crate) fn toggle_option_target(state: &mut State, target: &ControlTarget, ke
 }
 
 fn selected_catalog(state: &State) -> CatalogKey {
+    if let Some(remote) = &state.remote_agent {
+        return CatalogKey::new(&remote.server_id, Some(remote.session.config.cwd.as_str()));
+    }
     CatalogKey::new(
         crate::state::host_id(state).unwrap_or_default(),
         state
@@ -2672,10 +2893,19 @@ pub(crate) fn request_catalog(state: &mut State) {
     state.compose.catalog_revalidate = false;
     state.compose.catalog_generation += 1;
     let generation = state.compose.catalog_generation;
-    let command = BridgeCommand::FetchProviders {
-        generation,
-        cwd: key.cwd.clone(),
-        if_none_match: state.compose.catalog_hash.clone(),
+    let command = if let Some(remote) = &state.remote_agent {
+        BridgeCommand::FetchRemoteProviders {
+            server_id: remote.server_id.clone(),
+            generation,
+            cwd: key.cwd.clone(),
+            if_none_match: state.compose.catalog_hash.clone(),
+        }
+    } else {
+        BridgeCommand::FetchProviders {
+            generation,
+            cwd: key.cwd.clone(),
+            if_none_match: state.compose.catalog_hash.clone(),
+        }
     };
     let sent = state
         .bridge_commands
@@ -2689,6 +2919,13 @@ pub(crate) fn request_catalog(state: &mut State) {
 /// `provider.controls.list.request`).
 pub(crate) fn ensure_draft_controls(state: &mut State) {
     ensure_catalog(state);
+    if state
+        .selected_composer_key()
+        .is_some_and(|key| key.is_remote())
+    {
+        ensure_remote_controls(state);
+        return;
+    }
     let Some(key) = state
         .selected_composer_key()
         .filter(ComposerDraftKey::is_draft)
@@ -2760,6 +2997,123 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
         }
         draft.controls_provider = Some(view.provider);
         draft.controls_model = Some(view.model_id);
+    }
+}
+
+/// Makes sure the remote agent knows the toggle controls of its current model through its
+/// host's routed connection (upstream `provider.controls.list.request`).
+pub(crate) fn ensure_remote_controls(state: &mut State) {
+    if !state.live_mode {
+        return;
+    }
+    let Some(view) = controls_view(state) else {
+        return;
+    };
+    let ControlTarget::Remote {
+        server_id,
+        agent_id,
+        provider,
+    } = view.target.clone()
+    else {
+        return;
+    };
+    if state.compose.catalogue(&provider).is_none() {
+        return;
+    }
+    let Some(remote) = state.remote_agent.as_ref() else {
+        return;
+    };
+    if remote.server_id != server_id || remote.agent_id != agent_id {
+        return;
+    }
+    let requested = if remote.controls_provider.as_deref() == Some(provider.as_str()) {
+        remote.controls_model.clone()
+    } else {
+        None
+    };
+    if requested.as_ref() == Some(&view.model_id) {
+        return;
+    }
+    if !state.is_connected() {
+        return;
+    }
+    let cwd = remote.session.config.cwd.clone();
+    if cwd.trim().is_empty() {
+        return;
+    }
+    let query = DraftControlsQuery {
+        provider: provider.clone(),
+        workspace_id: String::new(),
+        draft_id: agent_id.clone(),
+        cwd,
+        model: view.model_id.clone(),
+        mode_id: view.mode_id.clone(),
+        thinking_option_id: view.thinking_id.clone(),
+    };
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::FetchRemoteAgentControls {
+                server_id: server_id.clone(),
+                agent_id: agent_id.clone(),
+                query,
+            })
+            .is_ok()
+    });
+    if sent
+        && let Some(remote) = state.remote_agent.as_mut()
+        && remote.server_id == server_id
+        && remote.agent_id == agent_id
+    {
+        if remote.controls_provider.as_deref() != Some(provider.as_str()) {
+            remote.controls_loaded = None;
+        }
+        remote.controls_provider = Some(provider);
+        remote.controls_model = Some(view.model_id);
+    }
+}
+
+/// The remote host listed the agent's toggle controls.
+pub(crate) fn remote_controls_loaded(
+    state: &mut State,
+    server_id: &str,
+    agent_id: &str,
+    provider: &str,
+    model: Option<String>,
+    toggles: Vec<ToggleControl>,
+) {
+    let Some(remote) = state.remote_agent.as_mut() else {
+        return;
+    };
+    if remote.server_id != server_id || remote.agent_id != agent_id {
+        return;
+    }
+    if remote.controls_provider.as_deref() != Some(provider)
+        || remote.controls_model.as_ref() != Some(&model)
+    {
+        return;
+    }
+    remote.session.config.toggles = toggles;
+    remote.controls_loaded = Some(model);
+}
+
+/// The remote host could not list the agent's toggle controls.
+pub(crate) fn remote_controls_failed(
+    state: &mut State,
+    server_id: &str,
+    agent_id: &str,
+    provider: &str,
+    model: Option<String>,
+) {
+    let Some(remote) = state.remote_agent.as_mut() else {
+        return;
+    };
+    if remote.server_id != server_id || remote.agent_id != agent_id {
+        return;
+    }
+    if remote.controls_provider.as_deref() == Some(provider)
+        && remote.controls_model.as_ref() == Some(&model)
+    {
+        remote.controls_model = None;
     }
 }
 
@@ -2993,6 +3347,7 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.profiles.clear();
     state.compose.cancelling.clear();
+    state.compose.cancelling_remote.clear();
     state.compose.completion = Default::default();
     state
         .compose
@@ -3293,21 +3648,28 @@ fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: Compos
 fn start_upload(
     lang: Lang,
     commands: Option<&Sender<BridgeCommand>>,
+    server_id: Option<&str>,
     attempt: u64,
     path: &Path,
     name: &str,
     mime_type: &str,
 ) -> UploadStatus {
-    if commands.is_some_and(|commands| {
-        commands
-            .send(BridgeCommand::UploadFile {
-                attachment_id: attempt,
-                path: path.to_path_buf(),
-                file_name: name.to_owned(),
-                mime_type: mime_type.to_owned(),
-            })
-            .is_ok()
-    }) {
+    let command = match server_id {
+        Some(server_id) => BridgeCommand::UploadRemoteFile {
+            server_id: server_id.to_owned(),
+            attachment_id: attempt,
+            path: path.to_path_buf(),
+            file_name: name.to_owned(),
+            mime_type: mime_type.to_owned(),
+        },
+        None => BridgeCommand::UploadFile {
+            attachment_id: attempt,
+            path: path.to_path_buf(),
+            file_name: name.to_owned(),
+            mime_type: mime_type.to_owned(),
+        },
+    };
+    if commands.is_some_and(|commands| commands.send(command).is_ok()) {
         UploadStatus::Uploading(attempt)
     } else {
         UploadStatus::Failed(tr(lang, "デーモンブリッジを利用できません").to_owned())
@@ -3317,20 +3679,31 @@ fn start_upload(
 /// The daemon cannot resume a partial upload. Each retry reopens and validates
 /// the local file and sends it with a new wire request id.
 pub(crate) fn retry_uploads(state: &mut State) {
-    let next = &mut state.compose.next_attachment_id;
-    for attachment in state.compose.attachments.values_mut().flatten() {
-        if let AttachmentKind::File { path, status } = &mut attachment.kind
-            && *status == UploadStatus::Waiting
+    let keys: Vec<ComposerDraftKey> = state.compose.attachments.keys().cloned().collect();
+    for key in keys {
+        let server_id = key.server_id.clone();
+        let next = &mut state.compose.next_attachment_id;
+        for attachment in state
+            .compose
+            .attachments
+            .get_mut(&key)
+            .into_iter()
+            .flatten()
         {
-            *status = start_upload(
-                state.settings.lang(),
-                state.bridge_commands.as_ref(),
-                *next,
-                path,
-                &attachment.name,
-                &attachment.mime_type,
-            );
-            *next += 1;
+            if let AttachmentKind::File { path, status } = &mut attachment.kind
+                && *status == UploadStatus::Waiting
+            {
+                *status = start_upload(
+                    state.settings.lang(),
+                    state.bridge_commands.as_ref(),
+                    server_id.as_deref(),
+                    *next,
+                    path,
+                    &attachment.name,
+                    &attachment.mime_type,
+                );
+                *next += 1;
+            }
         }
     }
 }
@@ -3345,6 +3718,7 @@ fn add_file(state: &mut State, key: &ComposerDraftKey, path: &Path, size: u64, m
         start_upload(
             state.settings.lang(),
             state.bridge_commands.as_ref(),
+            key.server_id.as_deref(),
             id,
             path,
             &name,
@@ -3736,7 +4110,7 @@ impl From<UploadedFile> for AgentAttachment {
 }
 
 /// Both creation and send prepare images separately from wire-ready attachments.
-fn outgoing_attachments(
+pub(crate) fn outgoing_attachments(
     attachments: &[ComposerAttachment],
 ) -> (Vec<ComposerImage>, Vec<AgentAttachment>) {
     let mut images = Vec::new();
@@ -3769,6 +4143,24 @@ pub(crate) fn can_send(state: &State) -> bool {
     };
     if !state.is_connected() || state.compose.creating.contains_key(&key) {
         return false;
+    }
+    if key.is_remote() {
+        let Some(view) = state.remote_agent.as_ref() else {
+            return false;
+        };
+        if view.sending {
+            return false;
+        }
+        let attachments = state.compose.attachments.get(&key);
+        if attachments.is_some_and(|attachments| {
+            attachments
+                .iter()
+                .any(|attachment| attachment.is_uploading() || attachment.failed().is_some())
+        }) {
+            return false;
+        }
+        return !state.composer.text.trim().is_empty()
+            || attachments.is_some_and(|list| !list.is_empty());
     }
     if let Some(form) = state
         .compose
@@ -3851,6 +4243,7 @@ pub(crate) fn run_client_command(
     command: crate::completion::ClientCommand,
 ) -> bool {
     if key.is_draft()
+        || key.is_remote()
         || state
             .compose
             .attachments
@@ -3886,6 +4279,10 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     let Some(key) = state.selected_composer_key() else {
         return;
     };
+    if key.is_remote() {
+        state.send_remote_message();
+        return;
+    }
     if let Some(command) = state
         .composer
         .text
@@ -4443,6 +4840,7 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
 pub(crate) fn can_withdraw(state: &State) -> bool {
     state.selected_composer_key().is_some_and(|key| {
         !key.is_draft()
+            && !key.is_remote()
             && state.compose.pending_sends.values().any(|send| {
                 send.agent_id == key.agent_id
                     && !send.accepted

@@ -307,7 +307,13 @@ pub(crate) fn session_content(
         );
     }
     if !interactive {
-        return pane.child(viewport);
+        let pane = pane.child(viewport);
+        if let Some(server_id) = server_id
+            && let Some(cards) = permission::remote_cards(state, server_id, &agent.id, t)
+        {
+            return pane.child(cards);
+        }
+        return pane;
     }
     if focused {
         viewport = outline::attach(viewport, state, agent, t);
@@ -340,6 +346,17 @@ pub(crate) fn session_content(
     }
     let pane = pane.child(super::composer::composer(state, t, chrome, layer));
     super::composer::file_drop_zone(pane, state, t)
+}
+
+/// Permission cards for the remote view when it has no timeline rows to render through
+/// `session_content`.
+pub(crate) fn remote_permission_cards(
+    state: &State,
+    server_id: &str,
+    agent_id: &str,
+    t: &Theme,
+) -> Option<El> {
+    permission::remote_cards(state, server_id, agent_id, t)
 }
 
 pub(crate) fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
@@ -1156,6 +1173,86 @@ fn pane_rewind_menu(
     Some(menu.build(&theme::kit(t.dark), layer))
 }
 
+/// Rewind menu for the remote agent view: eligibility comes from the peer host's advertised
+/// features and the agent snapshot's capabilities; choosing an item sends
+/// `RewindRemoteAgent` to that host.
+fn remote_rewind_menu(
+    state: &State,
+    entry: &TimelineEntry,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    session: SessionPane<'_>,
+) -> Option<El> {
+    use crate::state::turn_overlay::TurnOverlay;
+    use paseo_protocol::AgentRewindMode;
+    let lang = state.settings.lang();
+    let rewind = tr(lang, "このメッセージに巻き戻す");
+    let modes = state.remote_rewind_modes(entry);
+    if modes.is_empty() {
+        return None;
+    }
+    let key = session.key(&format!("timeline-entry-{}-rewind", entry.id));
+    let open = matches!(&state.turn_overlay, TurnOverlay::Rewind(active) if active == &key);
+    let pending = state
+        .remote_agent
+        .as_ref()
+        .and_then(|view| view.pending_rewind.as_ref())
+        .map(|request| request.mode);
+    let mut button = pane_action_trigger(key.clone(), rewind, &icons::ROTATE_CCW_CLOCK, open, t);
+    if pending.is_some() {
+        button = button.disabled(true).opacity(0.5);
+    } else {
+        let id = key.clone();
+        button = button.on_press(move |state: &mut State| {
+            state.turn_overlay = if open {
+                TurnOverlay::Closed
+            } else {
+                TurnOverlay::Rewind(id.clone())
+            };
+        });
+        if !open {
+            button = button.help(rewind).help_above().help_delay(0.25);
+        }
+    }
+    let mut menu = Menu::new(format!("{key}-menu"))
+        .label(rewind)
+        .trigger(button)
+        .open(open)
+        .min_width(248.0)
+        .placement(Placement::BottomEnd)
+        .on_close(move |state: &mut State| {
+            let pending = state
+                .remote_agent
+                .as_ref()
+                .is_some_and(|view| view.pending_rewind.is_some());
+            if !pending {
+                state.turn_overlay.dismiss();
+            }
+        });
+    if open {
+        menu = menu.item(MenuItem::new(tr(lang, "この操作は元に戻せません")).disabled(true));
+        for mode in modes {
+            let (suffix, label) = match mode {
+                AgentRewindMode::Conversation => ("conversation", tr(lang, "会話を巻き戻す")),
+                AgentRewindMode::Files => ("files", tr(lang, "ファイルを巻き戻す")),
+                AgentRewindMode::Both => ("both", tr(lang, "会話とファイルを巻き戻す")),
+            };
+            let id = entry.id.clone();
+            let mut item = MenuItem::new(label)
+                .key(format!("{key}-{suffix}"))
+                .disabled(pending.is_some())
+                .on_select(move |state: &mut State| {
+                    state.rewind_remote_prompt(&id, mode);
+                });
+            if pending == Some(mode) {
+                item = item.lead(synced_loader(lang, metrics::ICON_SM, t.foreground));
+            }
+            menu = menu.item(item);
+        }
+    }
+    Some(menu.build(&theme::kit(t.dark), layer))
+}
+
 fn pane_action_trigger(
     key: String,
     label: &str,
@@ -1251,10 +1348,13 @@ fn user_message(
         &entry.body,
         t,
     ));
-    if session.interactive {
+    if session.interactive || session.remote {
         // Split panes keep one pane-scoped menu across the focus swap; the unsplit focused
-        // pane keeps the shared menu that targets the selected agent.
-        let menu = if session.focused && session.id.is_none() {
+        // pane keeps the shared menu that targets the selected agent. The remote view uses
+        // the peer host's capabilities and sends its rewind to that host.
+        let menu = if session.remote {
+            remote_rewind_menu(state, entry, t, layer, session)
+        } else if session.focused && session.id.is_none() {
             turn_actions::rewind_menu(state, entry, t, layer)
         } else {
             pane_rewind_menu(state, session.agent, entry, session, t, layer)
@@ -3391,7 +3491,17 @@ mod tests {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
-            draft: rune::TextEdit::new(""),
+            epoch: None,
+            retirements: Default::default(),
+            active_segment_start_seq: None,
+            live: false,
+            pending_permissions: Default::default(),
+            supports_rewind: false,
+            rewind_applies_live: false,
+            pending_rewind: None,
+            controls_provider: None,
+            controls_model: None,
+            controls_loaded: None,
             sending: false,
             send_request_id: 0,
             send_error: None,

@@ -35,6 +35,7 @@ mod plugin_panel_workspace;
 mod plugin_settings;
 mod project_actions;
 mod project_sync;
+mod remote_agent_live;
 mod schedules_bridge;
 mod text_segmentation;
 mod timeline_epochs;

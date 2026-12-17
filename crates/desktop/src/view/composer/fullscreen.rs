@@ -44,6 +44,10 @@ pub(super) fn toggle(lang: Lang, t: &Theme, fullscreen: bool) -> El {
 // Keep the same keyed TextArea and its edit callbacks. Only the presentation changes.
 pub(super) fn editor(state: &State, t: &Theme, chrome: super::super::Chrome) -> El {
     let lang = state.settings.lang();
+    let Some(owner) = state.selected_composer_key() else {
+        return el();
+    };
+    let keys = Keys::active();
     let mut panel = col()
         .key("composer-box")
         .role("form")
@@ -53,7 +57,11 @@ pub(super) fn editor(state: &State, t: &Theme, chrome: super::super::Chrome) -> 
         .padding(16.0)
         .gap(12.0)
         .child(toggle(lang, t, true))
-        .child(text_surface(state, t, false, chrome).h(0.0).grow(1.0));
+        .child(
+            text_surface(state, t, false, chrome, keys.clone(), &owner)
+                .h(0.0)
+                .grow(1.0),
+        );
     if let Some(notice) = composer::selected_notice(state) {
         panel.push_child(
             text(notice)
@@ -62,5 +70,5 @@ pub(super) fn editor(state: &State, t: &Theme, chrome: super::super::Chrome) -> 
                 .color(t.foreground_muted),
         );
     }
-    panel.child(primary_disc(state, t).self_end())
+    panel.child(primary_disc(state, t, keys).self_end())
 }

@@ -271,18 +271,30 @@ mod tests {
         assert_eq!(view.agent_id, "agent-review");
         assert_eq!(view.host_label, "Build");
         assert!(view.loading);
-        let BridgeCommand::FetchRemoteAgent {
-            server_id,
-            agent_id,
-            before,
-            ..
-        } = received.try_recv().unwrap()
-        else {
-            panic!("expected remote agent fetch");
-        };
-        assert_eq!(server_id, "remote");
-        assert_eq!(agent_id, "agent-review");
-        assert!(before.is_none());
+        let commands: Vec<_> = received.try_iter().collect();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                BridgeCommand::WatchRemoteAgent { server_id, agent_id }
+                    if server_id == "remote" && agent_id == "agent-review"
+            )),
+            "{commands:?}"
+        );
+        let fetch = commands
+            .iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent {
+                    server_id,
+                    agent_id,
+                    before,
+                    ..
+                } => Some((server_id, agent_id, before)),
+                _ => None,
+            })
+            .expect("expected remote agent fetch");
+        assert_eq!(fetch.0.as_str(), "remote");
+        assert_eq!(fetch.1.as_str(), "agent-review");
+        assert!(fetch.2.is_none());
     }
 
     #[test]
@@ -345,16 +357,28 @@ mod tests {
         let view = state.remote_agent.as_ref().expect("remote agent view");
         assert_eq!(view.server_id, "remote");
         assert_eq!(view.agent_id, "agent-review");
-        let BridgeCommand::FetchRemoteAgent {
-            server_id,
-            agent_id,
-            ..
-        } = received.try_recv().unwrap()
-        else {
-            panic!("expected remote agent fetch");
-        };
-        assert_eq!(server_id, "remote");
-        assert_eq!(agent_id, "agent-review");
+        let commands: Vec<_> = received.try_iter().collect();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                BridgeCommand::WatchRemoteAgent { server_id, agent_id }
+                    if server_id == "remote" && agent_id == "agent-review"
+            )),
+            "{commands:?}"
+        );
+        let fetch = commands
+            .iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent {
+                    server_id,
+                    agent_id,
+                    ..
+                } => Some((server_id, agent_id)),
+                _ => None,
+            })
+            .expect("expected remote agent fetch");
+        assert_eq!(fetch.0.as_str(), "remote");
+        assert_eq!(fetch.1.as_str(), "agent-review");
 
         // A failed first directory also ends the wait and drops the link.
         let (failed_commands, _failed_received) = std::sync::mpsc::channel();

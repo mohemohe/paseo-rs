@@ -910,7 +910,8 @@ impl Binding {
             ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => true,
             ModelMenu if state.compose.fullscreen => false,
             ModelMenu | CycleThinking | CycleMode => {
-                tx.focus_within(crate::view::COMPOSER_INPUT_KEY) && state.open_menu.is_none()
+                let key = state.composer_input_key();
+                tx.focus_within(&key) && state.open_menu.is_none()
             }
             Find => state.timeline_active() && state.open_menu.is_none(),
             SaveFile => matches!(
@@ -1148,7 +1149,8 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
         ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => {
             if !tx.key_repeat() {
                 state::set_open_menu(state, None);
-                tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+                let key = state.composer_input_key();
+                tx.focus(&key, false);
             }
         }
         ModelMenu | CycleThinking | CycleMode => {

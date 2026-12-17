@@ -9,8 +9,7 @@ use serde_json::json;
 
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{
-    PendingPermission, PermissionDraft, PermissionKey, QuestionAnswer, State, ToolKind,
-    respond_to_permission_for,
+    PendingPermission, PermissionDraft, PermissionTarget, QuestionAnswer, State, ToolKind,
 };
 use crate::theme::{self, Theme, type_scale};
 use crate::view::action_button;
@@ -24,13 +23,59 @@ pub(super) fn cards(state: &State, t: &Theme) -> Option<El> {
         .scroll(ScrollSpec::default())
         .gap(8.);
     for request in requests {
-        let key = (request.agent_id.clone(), request.id.clone());
+        let target = PermissionTarget::Local((request.agent_id.clone(), request.id.clone()));
         let empty = PermissionDraft::default();
         let card = Card {
             lang: state.settings.lang(),
-            draft: state.permission_drafts.get(&key).unwrap_or(&empty),
-            busy: state.permission_responses.contains(&key),
-            key,
+            draft: state.permission_draft(&target).unwrap_or(&empty),
+            busy: state.permission_busy(&target),
+            target,
+            request,
+            t,
+        };
+        list.push_child(card.render());
+    }
+    Some(list)
+}
+
+/// Permission cards for the displayed remote agent, kept apart from local cards' state and
+/// widget keys by `server_id`.
+pub(super) fn remote_cards(
+    state: &State,
+    server_id: &str,
+    agent_id: &str,
+    t: &Theme,
+) -> Option<El> {
+    let view = state.remote_agent.as_ref()?;
+    if view.server_id != server_id || view.agent_id != agent_id {
+        return None;
+    }
+    let mut requests = view.pending_permissions.iter().peekable();
+    requests.peek()?;
+    let mut list = crate::view::content_width(
+        col()
+            .key(format!(
+                "remote-permissions-{}:{}-{agent_id}",
+                server_id.len(),
+                server_id
+            ))
+            .max_h(420.)
+            .shrink()
+            .scroll(ScrollSpec::default())
+            .gap(8.),
+    );
+    for request in requests {
+        let target = PermissionTarget::Remote {
+            server_id: server_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            permission_id: request.id.clone(),
+        };
+        let empty = PermissionDraft::default();
+        let card = Card {
+            lang: state.settings.lang(),
+            draft: state.permission_draft(&target).unwrap_or(&empty),
+            busy: state.permission_busy(&target),
+            target,
             request,
             t,
         };
@@ -43,7 +88,7 @@ struct Card<'a> {
     lang: Lang,
     request: &'a PendingPermission,
     draft: &'a PermissionDraft,
-    key: PermissionKey,
+    target: PermissionTarget,
     busy: bool,
     t: &'a Theme,
 }
@@ -65,12 +110,22 @@ fn markdown(body: &str, t: &Theme) -> El {
 
 impl Card<'_> {
     fn id(&self, part: &str) -> String {
-        format!(
-            "permission-{part}-{}:{}-{}",
-            self.key.0.len(),
-            self.key.0,
-            self.key.1
-        )
+        match &self.target {
+            PermissionTarget::Local((agent_id, permission_id)) => format!(
+                "permission-{part}-{}:{agent_id}-{permission_id}",
+                agent_id.len()
+            ),
+            PermissionTarget::Remote {
+                server_id,
+                agent_id,
+                permission_id,
+            } => format!(
+                "remote-permission-{part}-{}:{}-{}:{agent_id}-{permission_id}",
+                server_id.len(),
+                server_id,
+                agent_id.len()
+            ),
+        }
     }
     fn scroll(&self, part: &str) -> El {
         col()
@@ -107,7 +162,7 @@ impl Card<'_> {
             card.push_child(self.questions(&qs));
         } else {
             if r.kind == Kind::Plan {
-                let key = self.key.clone();
+                let target = self.target.clone();
                 let arrow = if self.draft.collapsed { "▸" } else { "▾" };
                 let title = format!("{arrow} {}", r.summary);
                 card.push_child(action_button(
@@ -118,7 +173,7 @@ impl Card<'_> {
                     t.surface2,
                     t.foreground,
                     move |s, _| {
-                        let d = s.permission_drafts.entry(key.clone()).or_default();
+                        let d = s.permission_draft_mut(&target);
                         d.collapsed = !d.collapsed;
                     },
                 ));
@@ -250,7 +305,7 @@ impl Card<'_> {
     }
 
     fn button(&self, part: &str, label: &str, variant: Variant, response: Option<Response>) -> El {
-        let key = self.key.clone();
+        let target = self.target.clone();
         let id = self.id(part);
         let loading = self.busy && self.draft.submitted.as_ref() == Some(&id);
         let caption = if loading {
@@ -272,7 +327,7 @@ impl Card<'_> {
             ink,
             move |s, _| {
                 if let Some(response) = response.clone() {
-                    respond_to_permission_for(s, &key, &id, response);
+                    s.respond_to_permission_target(&target, &id, response);
                 }
             },
         )
@@ -343,14 +398,12 @@ impl Card<'_> {
                     ),
                 );
             }
-            let key = self.key.clone();
+            let target = self.target.clone();
             let multi = q.multi_select;
             if !self.busy {
                 item = item.on_press_tx(move |s: &mut State, _| {
                     let a = s
-                        .permission_drafts
-                        .entry(key.clone())
-                        .or_default()
+                        .permission_draft_mut(&target)
                         .answers
                         .entry(page)
                         .or_default();
@@ -368,8 +421,8 @@ impl Card<'_> {
             form.push_child(item);
         }
         if q.free_text() {
-            let key = self.key.clone();
-            let change = key.clone();
+            let target = self.target.clone();
+            let change = target.clone();
             let multi = q.multi_select;
             form.push_child(
                 TextArea::new(&answer.other)
@@ -384,9 +437,7 @@ impl Card<'_> {
                     .read_only(self.busy)
                     .on_edit(move |s: &mut State| {
                         &mut s
-                            .permission_drafts
-                            .entry(key.clone())
-                            .or_default()
+                            .permission_draft_mut(&target)
                             .answers
                             .entry(page)
                             .or_default()
@@ -394,9 +445,7 @@ impl Card<'_> {
                     })
                     .on_change(move |s: &mut State, _| {
                         let a = s
-                            .permission_drafts
-                            .entry(change.clone())
-                            .or_default()
+                            .permission_draft_mut(&change)
                             .answers
                             .entry(page)
                             .or_default();
@@ -428,7 +477,7 @@ impl Card<'_> {
     }
 
     fn navigate(&self, label: &str, page: usize, enabled: bool) -> El {
-        let key = self.key.clone();
+        let target = self.target.clone();
         action_button(
             self.id(label),
             label,
@@ -436,7 +485,7 @@ impl Card<'_> {
             enabled && !self.busy,
             self.t.surface2,
             self.t.foreground,
-            move |s, _| s.permission_drafts.entry(key.clone()).or_default().page = page,
+            move |s, _| s.permission_draft_mut(&target).page = page,
         )
     }
 
