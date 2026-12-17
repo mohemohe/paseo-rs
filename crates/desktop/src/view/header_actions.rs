@@ -155,7 +155,7 @@ fn git_icon(action: GitAction) -> &'static Icon {
         GitAction::PullAndPush => &icons::ARROW_DOWN_UP,
         GitAction::MergeLocally => &icons::GIT_MERGE,
         GitAction::UpdateFromBase => &icons::GIT_BRANCH,
-        GitAction::Refresh => &icons::ROTATE_CW,
+        GitAction::SetBase | GitAction::Refresh => &icons::ROTATE_CW,
     }
 }
 
@@ -255,7 +255,11 @@ pub(super) fn git_actions_button(
     {
         let enabled =
             state.host_supports("workspaceBaseBranch") && state.is_connected() && !pending;
-        if picking && enabled {
+        let updating = state
+            .base_pending
+            .as_ref()
+            .is_some_and(|(id, _)| id == &workspace.id);
+        if picking {
             let placeholder = tr(lang, "ブランチを検索");
             let search = rune_kit::TextInput::new(&state.base_search)
                 .label(placeholder)
@@ -286,8 +290,8 @@ pub(super) fn git_actions_button(
                             MenuItem::new(label.to_owned())
                                 .key(format!("git-base-{reference}"))
                                 .checked(reference == base)
+                                .disabled(updating || !enabled)
                                 .on_select(move |s: &mut State| {
-                                    set_open_menu(s, None);
                                     if let Some(ws) = s.selected_workspace() {
                                         let id = ws.id.clone();
                                         let path = ws.path.clone();
@@ -311,6 +315,21 @@ pub(super) fn git_actions_button(
                     menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
                 }
             }
+            if updating {
+                menu = menu.custom(
+                    text(tr(lang, GitAction::SetBase.pending_label()))
+                        .key("git-base-pending")
+                        .color(t.foreground_muted),
+                );
+            } else if let Some((id, message)) = &state.base_error
+                && id == &workspace.id
+            {
+                menu = menu.custom(
+                    text(message.clone())
+                        .key("git-base-error")
+                        .color(t.destructive),
+                );
+            }
             let caret = menu
                 .on_close(|s: &mut State| set_open_menu(s, None))
                 .build(kit, layer)
@@ -327,9 +346,10 @@ pub(super) fn git_actions_button(
                 MenuItem::new(format!("{}  {label}", tr(lang, "ベース")))
                     .key("git-base-picker")
                     .icon(&icons::GIT_BRANCH)
-                    .disabled(!enabled)
+                    .disabled(!enabled || updating)
                     .on_select(|s: &mut State| {
                         set_open_menu(s, Some(ShellMenu::GitBase));
+                        s.base_error = None;
                         s.base_search = Default::default();
                         s.base_refs = Default::default();
                         crate::sidebar_actions::query_base_refs(s);

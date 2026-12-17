@@ -1144,7 +1144,7 @@ pub(crate) fn secondary_git_actions(
 /// actions muted, and choosing one shows the message instead of running it.
 pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Option<&'static str> {
     match action {
-        GitAction::Commit | GitAction::Refresh => None,
+        GitAction::Commit | GitAction::SetBase | GitAction::Refresh => None,
         GitAction::MergeLocally | GitAction::UpdateFromBase => {
             if git.base_ref.is_none() {
                 Some("ベースブランチを取得できません")
@@ -1264,7 +1264,7 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
             }
         }
         GitAction::Refresh if state.host_supports("checkoutRefresh") => GitRequest::Refresh,
-        GitAction::Refresh => return,
+        GitAction::SetBase | GitAction::Refresh => return,
     };
     dispatch_git(state, workspace.id.clone(), workspace.path.clone(), request);
 }
@@ -1308,6 +1308,10 @@ pub(crate) fn dispatch_git(
     request: GitRequest,
 ) {
     let action = request.action();
+    if let GitRequest::SetBase(branch) = &request {
+        state.base_pending = Some((workspace_id.clone(), branch.clone()));
+        state.base_error = None;
+    }
     if state.live_mode {
         if !state.is_connected()
             || !send(
@@ -1319,12 +1323,15 @@ pub(crate) fn dispatch_git(
                 },
             )
         {
-            if action == GitAction::Commit {
+            if matches!(action, GitAction::Commit | GitAction::SetBase) {
                 let message = bridge_error_message(state);
                 finish_git_action(state, &workspace_id, action, Some(message));
             } else {
                 bridge_unavailable(state, action.failure_title());
             }
+            return;
+        }
+        if action == GitAction::SetBase {
             return;
         }
         state.git_actions.insert(
@@ -1357,6 +1364,25 @@ pub(crate) fn finish_git_action(
     action: GitAction,
     error: Option<String>,
 ) {
+    if action == GitAction::SetBase {
+        if state
+            .base_pending
+            .as_ref()
+            .is_some_and(|(id, _)| id == workspace_id)
+        {
+            state.base_pending = None;
+            if state.selected_workspace == workspace_id
+                && state.open_menu == Some(ShellMenu::GitBase)
+            {
+                if let Some(message) = error {
+                    state.base_error = Some((workspace_id.to_owned(), message));
+                } else {
+                    crate::state::set_open_menu(state, None);
+                }
+            }
+        }
+        return;
+    }
     if action == GitAction::Commit {
         let lang = state.settings.lang();
         if let Some(message) = error {

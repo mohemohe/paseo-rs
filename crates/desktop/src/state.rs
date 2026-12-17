@@ -494,6 +494,7 @@ pub enum GitAction {
     Push,
     /// `checkout_pull_request`, then `checkout_push_request` once the pull succeeded.
     PullAndPush,
+    SetBase,
     UpdateFromBase,
     MergeLocally,
     Refresh,
@@ -521,7 +522,8 @@ impl GitRequest {
             Self::PullAndPush => GitAction::PullAndPush,
             Self::UpdateFromBase(_) => GitAction::UpdateFromBase,
             Self::MergeLocally(_) => GitAction::MergeLocally,
-            Self::SetBase(_) | Self::Refresh => GitAction::Refresh,
+            Self::SetBase(_) => GitAction::SetBase,
+            Self::Refresh => GitAction::Refresh,
         }
     }
 }
@@ -535,6 +537,7 @@ impl GitAction {
             Self::PullAndPush => "pull-and-push",
             Self::UpdateFromBase => "update-from-base",
             Self::MergeLocally => "merge-locally",
+            Self::SetBase => "set-base",
             Self::Refresh => "refresh",
         }
     }
@@ -548,7 +551,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュ",
             Self::UpdateFromBase => "ベースから更新",
             Self::MergeLocally => "ローカルでマージ",
-            Self::Refresh => "更新",
+            Self::SetBase | Self::Refresh => "更新",
         }
     }
 
@@ -560,7 +563,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュ中...",
             Self::UpdateFromBase => "更新中...",
             Self::MergeLocally => "マージ中...",
-            Self::Refresh => "更新中...",
+            Self::SetBase | Self::Refresh => "更新中...",
         }
     }
 
@@ -572,7 +575,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュしました",
             Self::UpdateFromBase => "更新しました",
             Self::MergeLocally => "マージしました",
-            Self::Refresh => "更新しました",
+            Self::SetBase | Self::Refresh => "更新しました",
         }
     }
 
@@ -584,7 +587,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュに失敗しました",
             Self::UpdateFromBase => "ベースからの更新に失敗しました",
             Self::MergeLocally => "マージに失敗しました",
-            Self::Refresh => "更新に失敗しました",
+            Self::SetBase | Self::Refresh => "更新に失敗しました",
         }
     }
 }
@@ -1525,6 +1528,8 @@ pub struct State {
     pub(crate) base_search: TextEdit,
     pub(crate) base_due: Option<std::time::Instant>,
     pub(crate) base_refs: crate::bridge::BranchReply<Vec<String>>,
+    pub(crate) base_pending: Option<(String, String)>,
+    pub(crate) base_error: Option<(String, String)>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
     pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
@@ -1944,6 +1949,8 @@ impl Default for State {
             base_search: Default::default(),
             base_due: None,
             base_refs: Default::default(),
+            base_pending: None,
+            base_error: None,
             git_actions: BTreeMap::new(),
             add_project_dialog: None,
             selected_project: None,

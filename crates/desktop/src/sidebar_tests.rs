@@ -1233,6 +1233,76 @@ fn git_split_button_runs_the_primary_action_and_menu_actions() {
 }
 
 #[test]
+fn git_base_picker_retries_in_place_after_failure() {
+    let (mut state, received) = live_state();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceBaseBranch".into()].into(),
+        ..Default::default()
+    });
+    let ws = state
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == "ws-paseo")
+        .unwrap();
+    ws.kind = crate::state::WorkspaceKind::Worktree;
+    ws.git.as_mut().unwrap().base_ref = Some("refs/heads/main".into());
+    let mut rt = runtime(state);
+    rt.click("changes-primary-cta-caret");
+    rt.click("git-base-picker");
+    let branch = "refs/heads/dev";
+    rt.update(|s, _| {
+        s.base_search.text = "dev".into();
+        s.base_refs.set(Ok(vec![branch.into()])).unwrap();
+    });
+    for error in [Some("denied"), None] {
+        rt.frame(0.016);
+        rt.click("git-base-refs/heads/dev");
+        rt.frame(0.016);
+        let request = received
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BridgeCommand::GitAction { request, .. } => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(request, GitRequest::SetBase(branch.into()));
+        assert!(rt.find("git-base-search").is_some());
+        assert!(rt.find("git-base-pending").is_some());
+        rt.click("git-base-refs/heads/dev");
+        assert!(
+            !received
+                .try_iter()
+                .any(|cmd| matches!(cmd, BridgeCommand::GitAction { .. }))
+        );
+        rt.update(|s, _| {
+            sidebar_actions::finish_git_action(s, "ws-paseo", GitAction::Refresh, None);
+            sidebar_actions::finish_git_action(s, "other", request.action(), None);
+        });
+        rt.frame(0.016);
+        assert!(rt.find("git-base-pending").is_some());
+        rt.update(|s, _| {
+            sidebar_actions::finish_git_action(
+                s,
+                "ws-paseo",
+                request.action(),
+                error.map(String::from),
+            );
+        });
+        rt.frame(0.016);
+        assert!(rt.find("git-base-pending").is_none());
+        if error.is_some() {
+            assert!(rt.state.visible_error.is_none());
+            assert_eq!(rt.state.base_search.text, "dev");
+            assert!(rt.find("git-base-search").is_some());
+            assert!(rt.elements().iter().any(|e| {
+                e.key.as_deref() == Some("git-base-error") && e.text.as_deref() == error
+            }));
+        }
+    }
+    assert!(rt.state.open_menu.is_none());
+}
+
+#[test]
 fn git_success_caption_returns_to_the_label_after_a_second() {
     let (state, _received) = live_state();
     let mut rt = runtime(state);
