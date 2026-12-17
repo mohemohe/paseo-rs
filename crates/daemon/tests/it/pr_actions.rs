@@ -24,13 +24,31 @@ set -eu
 dir=$(dirname "$0")
 case "$1 $2" in
   "api --hostname") exit 0 ;;
-  "repo view") echo '{"owner":{"login":"acme"},"name":"widgets","parent":null,"defaultBranchRef":{"name":"main"}}' ;;
+  "repo view")
+    if test -f "$dir/fork"; then
+      echo '{"owner":{"login":"acme"},"name":"widgets","parent":{"owner":{"login":"upstream"},"name":"widgets"}}'
+      exit 0
+    fi
+    echo '{"owner":{"login":"acme"},"name":"widgets","parent":null,"defaultBranchRef":{"name":"main"}}' ;;
   "repo set-default") exit 1 ;;
+  "api repos/upstream/widgets/pulls?"*) echo '[{"number":7}]' ;;
   "api -X")
+    if test -f "$dir/fail-create"; then
+      echo 'creation rejected' >&2
+      exit 1
+    fi
     git --git-dir="$dir/origin.git" show-ref --verify --quiet refs/heads/feature
     printf '%s\n' "$@" >> "$dir/argv"
     echo '{"html_url":"https://github.com/acme/widgets/pull/7","number":7}' ;;
-  "pr view") echo '{"number":7,"title":"Add widgets","url":"https://github.com/acme/widgets/pull/7","state":"OPEN","headRefName":"feature","baseRefName":"main"}' ;;
+  "pr view")
+    if test -f "$dir/fork"; then
+      case "$*" in
+        *"--repo upstream/widgets"*) echo '{"number":7,"title":"Widgets","url":"https://github.com/upstream/widgets/pull/7","state":"OPEN","headRefName":"feature","baseRefName":"main","headRepositoryOwner":{"login":"acme"}}' ;;
+        *) echo 'no pull requests found' >&2; exit 1 ;;
+      esac
+      exit 0
+    fi
+    echo '{"number":7,"title":"Add widgets","url":"https://github.com/acme/widgets/pull/7","state":"OPEN","headRefName":"feature","baseRefName":"main"}' ;;
   "api graphql") cat "$dir/facts" ;;
   "pr merge")
     printf '%s\n' "$@" >> "$dir/argv"
@@ -143,6 +161,24 @@ async fn github_create_pushes_first_and_preserves_arguments() {
 }
 
 #[tokio::test]
+async fn github_create_failure_omits_title_and_body() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fail-create"), "").unwrap();
+    let reply = request(
+        dir.path(),
+        "github.com",
+        json!({"type":"checkout_pr_create_request","title":"private title",
+            "body":"private body","baseRef":"main"}),
+        "checkout_pr_create_response",
+    )
+    .await;
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("creation rejected"));
+    assert!(!message.contains("private title"));
+    assert!(!message.contains("private body"));
+}
+
+#[tokio::test]
 async fn gitlab_create_extracts_url_and_iid() {
     let dir = tempfile::tempdir().unwrap();
     let reply = create(dir.path(), "gitlab.com").await;
@@ -183,7 +219,19 @@ async fn github_merge_uses_current_pr_and_requested_method() {
     assert_eq!(reply.get("error"), Some(&Value::Null));
     assert_eq!(
         fs::read_to_string(dir.path().join("argv")).unwrap(),
-        "pr\nmerge\n7\n--squash\n"
+        "pr\nmerge\nhttps://github.com/acme/widgets/pull/7\n--squash\n"
+    );
+}
+
+#[tokio::test]
+async fn github_merge_targets_verified_parent_pr_url() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fork"), "").unwrap();
+    let reply = merge(dir.path(), "CLEAN").await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("argv")).unwrap(),
+        "pr\nmerge\nhttps://github.com/upstream/widgets/pull/7\n--squash\n"
     );
 }
 

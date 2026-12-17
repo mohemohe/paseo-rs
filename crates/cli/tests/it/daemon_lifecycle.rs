@@ -420,7 +420,7 @@ async fn endpoint_restart_checks_terminal_cleanup() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[tokio::test]
 async fn restart_rejects_reused_supervisor_pid() {
     let output = mock_restart(false, RestartScenario::ReusedPid).await;

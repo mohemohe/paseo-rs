@@ -16,6 +16,13 @@ case "${endpoint%%\?*}" in
         state=opened
         if [ -f "$0.merged" ]; then state=merged; fi
         printf '{"iid":7,"state":"%s","web_url":"https://gitlab.com/org/team/repo/-/merge_requests/7","sha":"abc","head_pipeline":{"id":42,"status":"success"}}\n' "$state" ;;
+    projects/org%2Fteam%2Frepo/merge_requests/8)
+        state=opened
+        if [ -f "$0.merged" ]; then state=merged; fi
+        printf '{"iid":8,"state":"%s","web_url":"https://gitlab.com/org/team/repo/-/merge_requests/8","sha":"abc","head_pipeline":{"id":43,"project_id":99,"status":"failed","web_url":"https://gitlab.com/fork/repo/-/pipelines/43"}}\n' "$state" ;;
+    projects/99/pipelines/43/jobs)
+        printf 'HTTP/1.1 403 Forbidden\r\n\r\n{"message":"Forbidden"}\n'
+        exit 1 ;;
     projects/org%2Fteam%2Frepo/pipelines/42/jobs)
         echo '[{"id":9,"name":"build","status":"success"}]' ;;
     */discussions) echo '[]' ;;
@@ -86,7 +93,10 @@ async fn watch(input: &str, url: &str, check_id: &str, marker: &str) {
         })
     );
 
-    let f = f.restart().await;
+    assert_merge_update(f.restart().await, url, marker).await;
+}
+
+async fn assert_merge_update(f: Fixture, url: &str, marker: &str) {
     fs::write(f.home.path().join(marker), "").unwrap();
     let expected = format!("Paseo change request update for {url}\nChange request merged.");
     timeout(Duration::from_secs(10), async {
@@ -108,6 +118,31 @@ async fn watch(input: &str, url: &str, check_id: &str, marker: &str) {
     .await
     .expect("restored watch delivered merge update");
     f.shutdown().await;
+}
+
+#[tokio::test]
+async fn gitlab_restricted_fork_jobs_preserve_pipeline_and_merge_update() {
+    let url = "https://gitlab.com/org/team/repo/-/merge_requests/8";
+    let mut f = Fixture::with_launch(None, fake_forges).await;
+    let result = f
+        .call_tool(
+            &f.id.clone(),
+            "subscribe_change_request",
+            json!({"url":url}),
+        )
+        .await;
+    assert_eq!(result["isError"], false, "{result}");
+    let snapshot = &result["structuredContent"];
+    assert_eq!(snapshot["subscribed"], true);
+    assert_eq!(snapshot["checksState"], "failed");
+    assert_eq!(
+        snapshot["checks"],
+        json!([{
+            "id":"pipeline:43", "name":"Pipeline #43", "state":"failed",
+            "url":"https://gitlab.com/fork/repo/-/pipelines/43"
+        }])
+    );
+    assert_merge_update(f, url, "glab.merged").await;
 }
 
 #[tokio::test]
