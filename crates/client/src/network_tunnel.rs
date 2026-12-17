@@ -417,11 +417,16 @@ fn pump_routed(shared: &Shared, flow: &mut FlowState) -> Vec<Waker> {
             if let Some(waker) = waker {
                 wakers.push(waker);
             }
-            let _ = shared.send_frame(&Frame {
+            let sent = shared.send_frame(&Frame {
                 stream_id: id,
                 flags: 0,
                 payload: Payload::Data(data),
             });
+            if !sent && let Some(stream) = flow.streams.get(&id) {
+                stream
+                    .routed_pending_discarded
+                    .store(true, Ordering::SeqCst);
+            }
             progressed = true;
         }
         if !progressed {
@@ -616,14 +621,17 @@ impl Shared {
         let _ = self.shutdown.send(true);
         let streams = {
             let mut flow = self.flow.lock().unwrap();
-            std::mem::take(&mut flow.streams)
+            let streams = std::mem::take(&mut flow.streams);
+            for stream in streams.values() {
+                if !stream.routed_pending.is_empty() {
+                    stream
+                        .routed_pending_discarded
+                        .store(true, Ordering::SeqCst);
+                }
+            }
+            streams
         };
         for (_, stream) in streams {
-            if !stream.routed_pending.is_empty() {
-                stream
-                    .routed_pending_discarded
-                    .store(true, Ordering::SeqCst);
-            }
             if let Some(waker) = stream.waker {
                 waker.wake();
             }
@@ -1468,6 +1476,12 @@ impl AsyncWrite for NetworkTunnelStream {
         let (result, wakers) = {
             let mut flow = this.shared.flow.lock().unwrap();
             let has_pending = match flow.streams.get(&this.stream_id) {
+                Some(stream) if stream.routed_pending_discarded.load(Ordering::SeqCst) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "tunnel stream closed with unsent data",
+                    )));
+                }
                 Some(stream) => !stream.routed_pending.is_empty(),
                 None => {
                     return if this.routed_pending_discarded.load(Ordering::SeqCst) {
@@ -1494,6 +1508,12 @@ impl AsyncWrite for NetworkTunnelStream {
                     } else {
                         Poll::Ready(Ok(()))
                     }
+                }
+                Some(stream) if stream.routed_pending_discarded.load(Ordering::SeqCst) => {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "tunnel stream closed with unsent data",
+                    )))
                 }
                 Some(stream) if stream.routed_pending.is_empty() => Poll::Ready(Ok(())),
                 Some(stream) => {
@@ -4563,6 +4583,105 @@ mod tests {
             .shutdown()
             .await
             .expect_err("shutdown must fail when Flush cannot be enqueued");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    fn routed_test_stream(
+        writer: tokio::sync::mpsc::UnboundedSender<WriterMessage>,
+        routed_pending: Vec<u8>,
+    ) -> (Arc<Shared>, NetworkTunnelStream, Arc<AtomicBool>) {
+        let limits = Limits {
+            max_frame_payload: READY_MAX_FRAME as usize,
+            initial_stream_window: READY_STREAM_WINDOW,
+            initial_connection_window: READY_CONN_WINDOW,
+        };
+        let stream_id = 1;
+        let routed_half_close_sent = Arc::new(AtomicBool::new(false));
+        let routed_half_close_failed = Arc::new(AtomicBool::new(false));
+        let routed_pending_discarded = Arc::new(AtomicBool::new(false));
+        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            limits,
+            routed: true,
+            closed: AtomicBool::new(false),
+            writer,
+            shutdown: tokio::sync::watch::channel(false).0,
+            inbound_seq: AtomicU64::new(0),
+            last_inbound: Mutex::new(Instant::now()),
+            flow: Mutex::new(FlowState {
+                conn_send: limits.initial_connection_window,
+                conn_recv_consumed: 0,
+                next_stream_id: 2,
+                streams: HashMap::from([(
+                    stream_id,
+                    StreamFlow {
+                        opened: true,
+                        send_window: OPENED_WINDOW,
+                        recv_pending: 0,
+                        recv_consumed: 0,
+                        local_half_closed: false,
+                        remote_half_closed: false,
+                        inbound_tx,
+                        waker: None,
+                        routed_pending,
+                        routed_sent_bytes: 0,
+                        routed_acked_bytes: 0,
+                        routed_half_close_sent: Arc::clone(&routed_half_close_sent),
+                        routed_half_close_failed: Arc::clone(&routed_half_close_failed),
+                        routed_pending_discarded: Arc::clone(&routed_pending_discarded),
+                    },
+                )]),
+                draining: HashMap::new(),
+                in_flight_frames: VecDeque::new(),
+                route_probe: None,
+                next_probe_id: 1,
+                routed_next_stream: 0,
+            }),
+        });
+        let stream = NetworkTunnelStream::new(
+            Arc::clone(&shared),
+            stream_id,
+            inbound_rx,
+            Arc::clone(&routed_half_close_sent),
+            Arc::clone(&routed_half_close_failed),
+            Arc::clone(&routed_pending_discarded),
+        );
+        (shared, stream, routed_pending_discarded)
+    }
+
+    #[tokio::test]
+    async fn routed_terminate_marks_discarded_pending_before_returning() {
+        let (writer, _writer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shared, mut stream, discarded) = routed_test_stream(writer, b"unsent".to_vec());
+        shared.terminate();
+        assert!(
+            discarded.load(Ordering::SeqCst),
+            "terminate must mark unsent data discarded before returning"
+        );
+        let error = stream
+            .flush()
+            .await
+            .expect_err("flush must fail after terminate discards unsent data");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn routed_flush_fails_when_data_enqueue_fails() {
+        let (writer, writer_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(writer_rx);
+        let (_shared, mut stream, discarded) = routed_test_stream(writer, Vec::new());
+        stream
+            .write_all(b"lost")
+            .await
+            .expect("write buffers data into routed_pending");
+        assert!(
+            discarded.load(Ordering::SeqCst),
+            "failed Data enqueue must mark the stream discarded"
+        );
+        let error = stream
+            .flush()
+            .await
+            .expect_err("flush must fail when Data could not be enqueued");
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }
