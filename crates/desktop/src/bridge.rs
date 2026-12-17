@@ -5064,6 +5064,12 @@ fn event_stream_error(
     }
 }
 
+struct PendingSelect {
+    request_id: u64,
+    /// The host to restore when the requested one cannot be reached.
+    previous_host: Option<String>,
+}
+
 #[derive(Default)]
 struct ReconnectState {
     browser_host: browser_host::BrowserHost,
@@ -5074,7 +5080,7 @@ struct ReconnectState {
     /// The host `SelectHost` selected; `None` shows the manager.
     active_host: Option<String>,
     /// The UI request whose selection is being connected, answered once it succeeds or fails.
-    pending_select: Option<(u64, Option<String>)>,
+    pending_select: Option<PendingSelect>,
     /// The managing daemon's id, learned from its own session handshake.
     manager_id: Option<String>,
     host_tasks: JoinSet<()>,
@@ -5153,19 +5159,30 @@ async fn run_bridge(
         let session = match established {
             Ok(session) => session,
             Err(failure) => {
+                let reason = failure.disconnected_reason(lang.get());
+                if let Some(pending) = cache.pending_select.take() {
+                    // The requested host is unreachable: return to the host the UI restores.
+                    cache.active_host = pending.previous_host;
+                    let _ = emit(
+                        &events,
+                        &waker,
+                        BridgeEvent::SelectHostFinished {
+                            request_id: pending.request_id,
+                            result: Err(reason.clone()),
+                        },
+                    );
+                    let _ = emit(
+                        &events,
+                        &waker,
+                        BridgeEvent::Error {
+                            title: tr(lang.get(), "ホストに接続できません").to_owned(),
+                            message: reason,
+                        },
+                    );
+                    continue;
+                }
                 if cache.active_host.take().is_some() {
                     // The selected host is unreachable: return to the manager and report it.
-                    let reason = failure.disconnected_reason(lang.get());
-                    if let Some((request_id, _)) = cache.pending_select.take() {
-                        let _ = emit(
-                            &events,
-                            &waker,
-                            BridgeEvent::SelectHostFinished {
-                                request_id,
-                                result: Err(reason.clone()),
-                            },
-                        );
-                    }
                     let _ = emit(
                         &events,
                         &waker,
@@ -5206,12 +5223,12 @@ async fn run_bridge(
 
         backoff = options.reconnect_initial;
         cache.active_host = session.host.clone();
-        if let Some((request_id, _)) = cache.pending_select.take() {
+        if let Some(pending) = cache.pending_select.take() {
             let _ = emit(
                 &events,
                 &waker,
                 BridgeEvent::SelectHostFinished {
-                    request_id,
+                    request_id: pending.request_id,
                     result: Ok(()),
                 },
             );
@@ -5487,7 +5504,7 @@ fn drain_disconnected_commands(
     viewed: &mut ViewedAgents,
     browser_host: &mut browser_host::BrowserHost,
     active_host: &mut Option<String>,
-    pending_select: &mut Option<(u64, Option<String>)>,
+    pending_select: &mut Option<PendingSelect>,
     manager_id: Option<&str>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -5500,12 +5517,19 @@ fn drain_disconnected_commands(
                 request_id,
             }) => {
                 let target = host_selection_target(&server_id, manager_id);
+                let previous_host = pending_select
+                    .as_ref()
+                    .map(|pending| pending.previous_host.clone())
+                    .unwrap_or_else(|| active_host.clone());
                 if *active_host != target {
                     // The next host has its own agents; never subscribe to the old one's.
                     *viewed = ViewedAgents::default();
                     *active_host = target.clone();
                 }
-                *pending_select = Some((request_id, target));
+                *pending_select = Some(PendingSelect {
+                    request_id,
+                    previous_host,
+                });
             }
             Ok(
                 BridgeCommand::BrowserAutomationResponse(_)
@@ -7889,10 +7913,6 @@ async fn run_connected(
                                             result: Err(message),
                                         },
                                     );
-                                    if cache.active_host.take().is_some() {
-                                        *viewed = ViewedAgents::default();
-                                        break 'connected LoopExit::SwitchHost;
-                                    }
                                     continue;
                                 }
                             }
@@ -7900,7 +7920,10 @@ async fn run_connected(
                                 // The next host has its own agents; never subscribe to the old one's.
                                 *viewed = ViewedAgents::default();
                             }
-                            cache.pending_select = Some((request_id, target.clone()));
+                            cache.pending_select = Some(PendingSelect {
+                                request_id,
+                                previous_host: cache.active_host.clone(),
+                            });
                             cache.active_host = target;
                             break 'connected LoopExit::SwitchHost;
                         }

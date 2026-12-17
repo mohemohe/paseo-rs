@@ -879,6 +879,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.prune_workspace_browsers(true);
             }
             BridgeEvent::Directory { mut workspaces } => {
+                // A directory from the previous session can still be queued after a host switch
+                // begins. ServerInfo precedes the new host's directory, so a handshake for another
+                // host means this one must not mark the switched host as loaded.
+                if let Some(info) = &state.server_info
+                    && info.server_id != crate::state::displayed_host_id(state)
+                {
+                    continue;
+                }
                 crate::sidebar_archive::filter_directory(state, &mut workspaces);
                 if state.replace_live_workspaces(workspaces) {
                     state.notify_selected_agent();

@@ -224,6 +224,36 @@ fn selecting_a_host_switches_the_session_and_returns_to_the_manager() {
     );
     assert_eq!(support::host_error(&rt.state), None);
 
+    // Rejecting a host while a routed session is shown must keep that routed session.
+    pump_until(&mut rt, started, "the routed host's connected hosts", |rt| {
+        support::connected_hosts_loaded(&rt.state)
+    });
+    rt.update(|state, _| support::select_host(state, "missing-host"));
+    pump_until(&mut rt, started, "the rejected host switch", |rt| {
+        rt.state.visible_error.is_some()
+            && support::displayed_host_id(&rt.state) == remote_server_id
+            && support::directory_loaded(&rt.state)
+            && rt.state.workspaces.iter().any(|ws| ws.id == workspace_id)
+    });
+    assert_eq!(
+        support::displayed_host_id(&rt.state),
+        remote_server_id,
+        "a rejected switch must keep the routed host displayed"
+    );
+    assert_eq!(
+        rt.state
+            .server_info
+            .as_ref()
+            .map(|info| info.server_id.as_str()),
+        Some(remote_server_id.as_str()),
+        "a rejected switch must keep the routed ServerInfo"
+    );
+    assert_eq!(
+        support::host_id(&rt.state),
+        Some(manager_server_id.as_str())
+    );
+    rt.state.visible_error = None;
+
     rt.update(|state, _| support::select_host(state, &manager_server_id));
     pump_until(&mut rt, started, "the manager's directory again", |rt| {
         rt.state.is_connected()

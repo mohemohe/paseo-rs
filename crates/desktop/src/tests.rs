@@ -5874,6 +5874,92 @@ fn failed_host_switch_reverts_selection_directory_and_pending_link() {
 }
 
 #[test]
+fn stale_directory_from_previous_host_is_ignored_after_switch_starts() {
+    use crate::state::{ServerInfoRole, ServerInfoView, select_host};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-layout.json");
+    let (commands, _received) = std::sync::mpsc::channel();
+    let (events, event_rx) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(event_rx);
+    state.server_info = Some(ServerInfoView {
+        server_id: "old".into(),
+        features: ["connectedHosts".into()].into(),
+        ..Default::default()
+    });
+    state.set_layout_store_path(&path);
+    state.connect_layout("old", "old-endpoint");
+    state.replace_live_workspaces(state.workspaces.clone());
+    let old_workspace = state.workspaces[0].id.clone();
+    let old_agent = state.workspaces[0].agents[0].id.clone();
+    crate::state::select_agent(&mut state, &old_workspace, &old_agent);
+    state.flush_layout();
+    let saved_before = std::fs::read(&path).unwrap();
+    assert!(String::from_utf8_lossy(&saved_before).contains("old:"));
+    let old_rows = state.workspaces.clone();
+
+    select_host(&mut state, "peer");
+    assert!(!state.directory_loaded);
+    assert!(state.workspaces.is_empty());
+
+    events
+        .send(BridgeEvent::Directory {
+            workspaces: old_rows,
+        })
+        .unwrap();
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    assert!(
+        !rt.state.directory_loaded,
+        "the previous host's directory must not mark the new host as loaded"
+    );
+    assert!(rt.state.workspaces.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), saved_before);
+
+    rt.update(|state, _| state.connect_layout("peer", "peer-endpoint"));
+    events
+        .send(BridgeEvent::ServerInfo(
+            ServerInfoView {
+                server_id: "peer".into(),
+                ..Default::default()
+            },
+            ServerInfoRole::Routed("peer".into()),
+        ))
+        .unwrap();
+    events
+        .send(BridgeEvent::Directory {
+            workspaces: vec![Workspace {
+                id: "ws-peer".into(),
+                name: "peer".into(),
+                project_id: "peer-project".into(),
+                project_name: "Peer".into(),
+                server_id: "peer".into(),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    assert!(rt.state.directory_loaded);
+    assert_eq!(
+        rt.state
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-peer"]
+    );
+}
+
+#[test]
 fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host() {
     use crate::state::{
         ServerInfoRole, ServerInfoView, apply_server_info, displayed_host_id, host_id, select_host,
@@ -6007,6 +6093,15 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
     );
     assert_eq!(rt.state.selected_workspace, "");
 
+    events
+        .send(BridgeEvent::ServerInfo(
+            crate::state::ServerInfoView {
+                server_id: "remote".into(),
+                ..Default::default()
+            },
+            crate::state::ServerInfoRole::Routed("remote".into()),
+        ))
+        .unwrap();
     events
         .send(BridgeEvent::Directory {
             workspaces: vec![Workspace {
