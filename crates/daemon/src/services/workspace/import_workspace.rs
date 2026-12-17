@@ -71,12 +71,19 @@ pub(crate) async fn resolve<'a>(
             if normalize_path_for_identity(&workspace.cwd) != normalize_path_for_identity(&cwd) {
                 return Err(format!("Import cwd does not match workspace: {id}"));
             }
-            let recovered = workspace.archived_at.as_option().map(|stamp| {
-                (
-                    stamp.clone(),
-                    !workspace.metadata.contains_key(ARCHIVE_MARKER),
-                )
-            });
+            let recovered = if let Some(stamp) = workspace.archived_at.as_option() {
+                // Registration can clear the only exact match before recovery runs.
+                let allow_fallback = !workspace.metadata.contains_key(ARCHIVE_MARKER)
+                    && !inner
+                        .agents
+                        .list_by_workspace(id)
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|agent| agent.archived_at.as_option() == Some(stamp));
+                Some((stamp.clone(), allow_fallback))
+            } else {
+                None
+            };
             return Ok((workspace.workspace_id, cwd, creation, None, recovered));
         }
         if !Path::new(&cwd).is_dir() {
