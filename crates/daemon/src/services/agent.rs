@@ -6699,11 +6699,15 @@ async fn handle_session_command(
                         &handed_back,
                     );
                 }
-                // A withdrawn prompt never starts, so its remaining watches need the
-                // cancellation report a terminal event would otherwise produce.
-                messaging::cancel_withdrawn_turns(&inner, agent_id, &withdrawn).await;
             }
             let result = interrupt_active_turn(session).await;
+            if !withdrawn.is_empty() {
+                // A withdrawn prompt never starts, so its remaining watches need the
+                // cancellation report a terminal event would otherwise produce. Report them
+                // after the interrupt, as upstream does: waiting on their persistence first
+                // could let the running turn finish naturally and skip the interrupt.
+                messaging::cancel_withdrawn_turns(&inner, agent_id, &withdrawn).await;
+            }
             if matches!(result, Ok(None))
                 && !withdrawn.is_empty()
                 && matches!(session.process_state(), ClaudeProcessState::Ready { .. })
