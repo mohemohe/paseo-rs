@@ -70,6 +70,7 @@ pub(crate) enum SessionAccess<'a> {
     /// A read-only conversation from another host, keyed apart from local panes.
     Remote {
         key_prefix: &'a str,
+        server_id: &'a str,
     },
 }
 
@@ -80,6 +81,7 @@ struct SessionPane<'a> {
     focused: bool,
     interactive: bool,
     remote: bool,
+    server_id: Option<&'a str>,
     prefix: Option<&'a str>,
     agent: &'a AgentSession,
     agent_id: &'a str,
@@ -113,8 +115,12 @@ pub(crate) fn session_content(
         SessionAccess::ReadOnly | SessionAccess::Remote { .. }
     );
     let remote = matches!(access, SessionAccess::Remote { .. });
+    let server_id = match access {
+        SessionAccess::Remote { server_id, .. } => Some(server_id),
+        _ => None,
+    };
     let prefix = match access {
-        SessionAccess::Remote { key_prefix } => Some(key_prefix),
+        SessionAccess::Remote { key_prefix, .. } => Some(key_prefix),
         _ => None,
     };
     let composer_owner = match access {
@@ -134,6 +140,7 @@ pub(crate) fn session_content(
         focused,
         interactive,
         remote,
+        server_id,
         prefix,
         child,
     };
@@ -930,17 +937,21 @@ fn lookup_peer(state: &State, server: &str, id: &str) -> Option<crate::state::Hi
 
 #[cfg(test)]
 pub(crate) fn peer_provider_for_test(state: &State, entry: &TimelineEntry) -> Option<String> {
-    Some(peer_sender(state, entry)?.target?.1)
+    Some(peer_sender(state, entry, None)?.target?.1)
 }
 
-fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<PeerSender> {
+fn peer_sender(
+    state: &State,
+    entry: &TimelineEntry,
+    displayed_server: Option<&str>,
+) -> Option<PeerSender> {
     let sender = entry.sender.as_ref()?;
     let id = sender.id.as_str();
     let local = state
         .server_info
         .as_ref()
         .map(|info| info.server_id.as_str());
-    let host = sender.server_id.as_deref().or(local);
+    let host = sender.server_id.as_deref().or(displayed_server).or(local);
     let fetched;
     let mut name = None;
     let target = if host == local {
@@ -1235,7 +1246,7 @@ fn user_message(
             trailing.push_child(button);
         }
     }
-    let sender = peer_sender(state, entry);
+    let sender = peer_sender(state, entry, session.server_id);
     let mut message = col()
         .key(format!("timeline-entry-{}", entry.id))
         .role("article")
@@ -3007,7 +3018,7 @@ mod tests {
         let mut state = State::default();
         state.server_info.get_or_insert_default().server_id = "here".into();
         let mut entry = TimelineEntry::default();
-        assert!(peer_sender(&state, &entry).is_none());
+        assert!(peer_sender(&state, &entry, None).is_none());
         entry.sender = Some(
             serde_json::from_value(serde_json::json!({
                 "id": "agent-review", "title": "Original"
@@ -3016,14 +3027,14 @@ mod tests {
         );
         state.agent_by_id_mut("agent-review").unwrap().title = "Renamed".into();
         assert_eq!(
-            peer_sender(&state, &entry)
+            peer_sender(&state, &entry, None)
                 .map(|peer| peer.label)
                 .as_deref(),
             Some("Renamed から送信")
         );
         entry.sender.as_mut().unwrap().server_id = Some("here".into());
         assert_eq!(
-            peer_sender(&state, &entry)
+            peer_sender(&state, &entry, None)
                 .map(|peer| peer.label)
                 .as_deref(),
             Some("Renamed から送信")
@@ -3033,7 +3044,7 @@ mod tests {
             .unwrap()
             .title_is_placeholder = true;
         assert_eq!(
-            peer_sender(&state, &entry)
+            peer_sender(&state, &entry, None)
                 .map(|peer| peer.label)
                 .as_deref(),
             Some("Original から送信")
@@ -3044,18 +3055,55 @@ mod tests {
             .title_is_placeholder = false;
         entry.sender.as_mut().unwrap().server_id = Some("elsewhere".into());
         assert_eq!(
-            peer_sender(&state, &entry)
+            peer_sender(&state, &entry, None)
                 .map(|peer| peer.label)
                 .as_deref(),
             Some("Original から送信")
         );
         entry.sender.as_mut().unwrap().title = None;
         assert_eq!(
-            peer_sender(&state, &entry)
+            peer_sender(&state, &entry, None)
                 .map(|peer| peer.label)
                 .as_deref(),
             Some("agent-review から送信")
         );
+    }
+
+    #[test]
+    fn peer_sender_defaults_missing_server_id_to_the_displayed_host() {
+        let mut state = State::default();
+        state.server_info.get_or_insert_default().server_id = "here".into();
+        state.agent_by_id_mut("agent-review").unwrap().title = "Local name".into();
+        state.connected_hosts.push(
+            serde_json::from_value(serde_json::json!({
+                "registrationId":"r", "serverId":"remote", "label":"Build",
+                "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+                "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+                "nextRetryAt":null, "error":null
+            }))
+            .unwrap(),
+        );
+        let mut entry = TimelineEntry::default();
+        entry.sender = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": "agent-review", "title": "Remote name"
+            }))
+            .unwrap(),
+        );
+        // The local timeline still resolves the same-host sender to the local agent.
+        let local = peer_sender(&state, &entry, None).unwrap();
+        assert_eq!(local.label, "Local name から送信");
+        assert!(matches!(
+            local.target.as_ref().map(|(t, _)| t),
+            Some(PeerTarget::Workspace(_))
+        ));
+        // A remote timeline defaults the omitted serverId to the host being viewed.
+        let remote = peer_sender(&state, &entry, Some("remote")).unwrap();
+        assert_eq!(remote.label, "Remote name から送信");
+        assert!(matches!(
+            remote.target.as_ref().map(|(t, _)| t),
+            Some(PeerTarget::Remote(server)) if server == "remote"
+        ));
     }
 
     #[test]

@@ -153,6 +153,7 @@ pub(crate) fn panel(
                 layer,
                 session::SessionAccess::Remote {
                     key_prefix: "remote-agent",
+                    server_id: &view.server_id,
                 },
                 None,
             ));
