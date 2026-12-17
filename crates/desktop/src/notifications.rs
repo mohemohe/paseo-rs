@@ -1367,6 +1367,69 @@ mod tests {
     }
 
     #[test]
+    fn remote_refresh_queued_before_disconnect_runs_once_on_reconnect() {
+        use crate::bridge::BridgeEvent;
+        let (mut rt, rx) = live();
+        let (events, events_rx) = channel();
+        rt.state.bridge_events = Some(events_rx);
+        rt.state.remote_agent = Some(remote_view("agent-remote", true));
+        // Returning to the window while an older page is loading queues one refresh (#528).
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        let fetches = |rx: &Receiver<BridgeCommand>| -> Vec<u64> {
+            rx.try_iter()
+                .filter_map(|command| match command {
+                    BridgeCommand::FetchRemoteAgent { request_id, .. } => Some(request_id),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(
+            fetches(&rx).is_empty(),
+            "no immediate re-read while loading"
+        );
+
+        // The connection drops before the read is answered; the reservation survives (#547).
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Disconnected {
+                    reason: "lost".into(),
+                },
+            ))
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert!(!rt.state.remote_agent.as_ref().unwrap().loading);
+
+        // The reconnect runs the reserved refresh exactly once.
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "test".into(),
+                },
+            ))
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert_eq!(fetches(&rx).len(), 1);
+        assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "test".into(),
+                },
+            ))
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert!(fetches(&rx).is_empty(), "the refresh is reserved only once");
+    }
+
+    #[test]
     fn remote_agent_poll_skips_refresh_when_hidden_inactive_or_loading() {
         let (mut rt, rx) = live();
         rt.state.remote_agent = Some(remote_view("agent-remote", false));

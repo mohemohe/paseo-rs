@@ -529,6 +529,43 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_accepted_send_clears_draft_after_switching_away() {
+        let (mut state, received, _events) = remote_state(false);
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("first");
+        state.send_remote_message();
+        let first = remote_sends(&received);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].1, "agent-review");
+        let first_id = first[0].4.clone();
+
+        // Move to another remote agent while the send is still in flight.
+        state.open_remote_agent("remote", "agent-other");
+        state.apply_remote_message_sent("remote".into(), "agent-review".into(), first[0].3, Ok(()));
+
+        // Returning to the sent agent finds no draft, and sending the same text again is a
+        // fresh message rather than a resend of the accepted one (#544).
+        state.open_remote_agent("remote", "agent-review");
+        let view = state.remote_agent.as_ref().unwrap();
+        assert!(view.draft.text.is_empty());
+        assert!(!view.sending);
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("first");
+        state.send_remote_message();
+        let second = remote_sends(&received);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_ne!(second[0].4, first_id);
+    }
+
+    #[test]
     fn remote_agent_composer_retry_reuses_message_id_only_for_unchanged_content() {
         let (mut state, received, _events) = remote_state(false);
         state

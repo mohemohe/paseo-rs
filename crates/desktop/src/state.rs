@@ -830,6 +830,12 @@ struct RemoteResend {
     message_id: String,
 }
 
+/// A remote send whose reply is still awaited, with the trimmed text that was sent (#544).
+struct RemoteSend {
+    request_id: u64,
+    text: String,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
     pub archived_tabs: BTreeMap<String, ArchivedTab>,
@@ -1729,6 +1735,9 @@ pub struct State {
     remote_drafts: BTreeMap<(String, String), String>,
     /// The text and message id of the last failed remote send, by `(server_id, agent_id)`.
     remote_resends: BTreeMap<(String, String), RemoteResend>,
+    /// Remote sends in flight, by `(server_id, agent_id)`, cleared by their reply even when
+    /// the view has moved to another agent (#544).
+    remote_sends: BTreeMap<(String, String), RemoteSend>,
     next_remote_request: u64,
     /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
     remote_agent_refresh_pending: bool,
@@ -2159,6 +2168,7 @@ impl Default for State {
             remote_agent: None,
             remote_drafts: BTreeMap::new(),
             remote_resends: BTreeMap::new(),
+            remote_sends: BTreeMap::new(),
             next_remote_request: 0,
             remote_agent_refresh_pending: false,
             sidebar_archived: Vec::new(),
@@ -2239,6 +2249,7 @@ impl State {
         self.composer_owner = None;
         self.remote_drafts.clear();
         self.remote_resends.clear();
+        self.remote_sends.clear();
         self.pending_permission = None;
         self.permission_responses.clear();
         self.permission_drafts.clear();
@@ -2288,7 +2299,8 @@ impl State {
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
         let message = tr(self.settings.lang(), "ホストとの接続が切れました").to_owned();
-        self.fail_remote_agent_read(message.clone());
+        // A disconnect keeps a queued remote refresh so it can run once the host is back (#547).
+        self.fail_remote_agent_read(message.clone(), true);
         self.fail_remote_message_send(message);
         self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
@@ -3383,7 +3395,7 @@ impl State {
             _ => composer::client_message_id(),
         };
         self.remote_resends.insert(
-            key,
+            key.clone(),
             RemoteResend {
                 text: text.clone(),
                 message_id: message_id.clone(),
@@ -3394,12 +3406,21 @@ impl State {
                 .send(crate::bridge::BridgeCommand::SendRemoteMessage {
                     server_id,
                     agent_id,
-                    text,
+                    text: text.clone(),
                     request_id,
                     message_id,
                 })
                 .is_ok()
         });
+        if sent {
+            self.remote_sends.insert(
+                key,
+                RemoteSend {
+                    request_id,
+                    text: text.clone(),
+                },
+            );
+        }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
         };
@@ -3413,6 +3434,8 @@ impl State {
     }
 
     /// Applies a remote message send, ignoring replies for a superseded send or another view.
+    /// The sent agent's stored draft and message id are cleared even when its view is no
+    /// longer shown (#544).
     pub(crate) fn apply_remote_message_sent(
         &mut self,
         server_id: String,
@@ -3420,53 +3443,96 @@ impl State {
         request_id: u64,
         result: Result<(), String>,
     ) {
-        let failed_draft = {
-            let Some(view) = self.remote_agent.as_mut() else {
-                return;
-            };
-            if view.send_request_id != request_id
-                || view.server_id != server_id
-                || view.agent_id != agent_id
-            {
-                return;
-            }
-            view.sending = false;
-            match result {
-                Ok(()) => {
-                    view.draft.clear();
-                    view.send_error = None;
-                    None
-                }
-                Err(message) => {
-                    view.send_error = Some(message);
-                    Some(view.draft.text.clone())
-                }
-            }
+        let key = (server_id.clone(), agent_id.clone());
+        let Some(pending) = self.remote_sends.get(&key) else {
+            return;
         };
-        let key = (server_id, agent_id);
-        match failed_draft {
-            None => {
-                // Only an accepted send clears the stored draft (#526) and message id.
-                self.remote_drafts.remove(&key);
+        if pending.request_id != request_id {
+            return;
+        }
+        let sent_text = self
+            .remote_sends
+            .remove(&key)
+            .expect("the pending send was found")
+            .text;
+        let showing = self
+            .remote_agent
+            .as_ref()
+            .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id);
+        match result {
+            Ok(()) => {
+                // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
-                self.refresh_remote_agent();
+                if showing {
+                    let draft = self.remote_agent.as_mut().map(|view| {
+                        if view.send_request_id == request_id {
+                            view.sending = false;
+                            view.send_error = None;
+                        }
+                        // An edit made while the send was in flight is newer than the reply.
+                        if view.draft.text.trim() == sent_text {
+                            view.draft.clear();
+                        }
+                        view.draft.text.clone()
+                    });
+                    match draft {
+                        Some(draft) if draft.is_empty() => {
+                            self.remote_drafts.remove(&key);
+                        }
+                        Some(draft) => {
+                            self.remote_drafts.insert(key, draft);
+                        }
+                        None => {
+                            self.remote_drafts.remove(&key);
+                        }
+                    }
+                    self.refresh_remote_agent();
+                } else if self
+                    .remote_drafts
+                    .get(&key)
+                    .is_some_and(|draft| draft.trim() == sent_text)
+                {
+                    self.remote_drafts.remove(&key);
+                }
             }
-            Some(draft) => {
-                if draft.is_empty() {
+            Err(message) => {
+                if !showing {
+                    return;
+                }
+                let Some(view) = self.remote_agent.as_mut() else {
+                    return;
+                };
+                if view.send_request_id != request_id {
+                    return;
+                }
+                view.sending = false;
+                view.send_error = Some(message);
+                if view.draft.text.is_empty() {
                     self.remote_drafts.remove(&key);
                 } else {
-                    self.remote_drafts.insert(key, draft);
+                    self.remote_drafts.insert(key, view.draft.text.clone());
                 }
             }
         }
     }
 
     fn fail_remote_message_send(&mut self, message: String) {
-        if let Some(view) = self.remote_agent.as_mut()
-            && view.sending
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if !view.sending {
+            return;
+        }
+        view.sending = false;
+        view.send_error = Some(message);
+        let key = (view.server_id.clone(), view.agent_id.clone());
+        let request_id = view.send_request_id;
+        if self
+            .remote_sends
+            .get(&key)
+            .is_some_and(|pending| pending.request_id == request_id)
         {
-            view.sending = false;
-            view.send_error = Some(message);
+            self.remote_sends.remove(&key);
         }
     }
 
@@ -3522,6 +3588,22 @@ impl State {
         }
     }
 
+    /// Runs a refresh queued before a disconnect once the host is connected again (#547).
+    pub(crate) fn resume_remote_agent_refresh(&mut self) {
+        if !self.remote_agent_refresh_pending || !self.live_mode || !self.is_connected() {
+            return;
+        }
+        let Some(view) = self.remote_agent.as_ref() else {
+            self.remote_agent_refresh_pending = false;
+            return;
+        };
+        if view.loading {
+            return;
+        }
+        self.remote_agent_refresh_pending = false;
+        self.request_remote_agent(None);
+    }
+
     pub(crate) fn load_older_remote_agent(&mut self) {
         let Some(view) = &self.remote_agent else {
             return;
@@ -3550,14 +3632,18 @@ impl State {
     /// pending read would stay loading forever. Supersede it and show a retryable error.
     pub(crate) fn fail_remote_agent_request(&mut self) {
         let message = tr(self.settings.lang(), "接続先のホストが変更されました").to_owned();
-        self.fail_remote_agent_read(message.clone());
+        // A different host is no longer the view's host, so its queued refresh is dropped (#547).
+        self.fail_remote_agent_read(message.clone(), false);
         self.fail_remote_message_send(message);
     }
 
     /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
     /// reply cannot revive it and the loading state cannot stick.
-    fn fail_remote_agent_read(&mut self, message: String) {
-        self.remote_agent_refresh_pending = false;
+    fn fail_remote_agent_read(&mut self, message: String, keep_refresh_pending: bool) {
+        // A closed view, or one replaced by another agent or host, has nothing left to refresh.
+        if !keep_refresh_pending || self.remote_agent.is_none() {
+            self.remote_agent_refresh_pending = false;
+        }
         if self.remote_agent.as_ref().is_none_or(|view| !view.loading) {
             return;
         }

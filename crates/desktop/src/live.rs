@@ -736,6 +736,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     *state.plugin_navigation.get_mut() = (true, None);
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
+                    state.resume_remote_agent_refresh();
                 } else if let Some(reason) = disconnected_reason {
                     state.fail_pending_fork();
                     state.fail_pending_rewinds();
