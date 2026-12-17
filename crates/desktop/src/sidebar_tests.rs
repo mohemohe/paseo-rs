@@ -270,6 +270,71 @@ fn service_status_follows_preferences_and_prioritizes_unhealthy() {
 }
 
 #[test]
+fn host_label_follows_the_host_row_item_switch() {
+    use crate::sidebar_model::ProjectInfo;
+    use crate::state::{HostWorkspaceDirectory, ServerInfoView, Workspace};
+
+    let multi_host_state = || {
+        let mut state = State::default();
+        state.server_info = Some(ServerInfoView {
+            server_id: "manager".into(),
+            hostname: Some("This Mac".into()),
+            ..Default::default()
+        });
+        state.workspaces = vec![Workspace {
+            id: "ws-local".into(),
+            name: "local".into(),
+            project_id: "local-project".into(),
+            project_name: "Local".into(),
+            project_root_path: "/src/local".into(),
+            server_id: "manager".into(),
+            ..Default::default()
+        }];
+        state.projects = vec![ProjectInfo {
+            id: "local-project".into(),
+            name: "Local".into(),
+            root_path: "/src/local".into(),
+            view_key: "local-view-key".into(),
+        }];
+        state.host_directories.insert(
+            "remote".into(),
+            HostWorkspaceDirectory {
+                workspaces: vec![Workspace {
+                    id: "ws-remote".into(),
+                    name: "remote".into(),
+                    project_id: "remote-project".into(),
+                    project_name: "Remote".into(),
+                    project_root_path: "/src/remote".into(),
+                    server_id: "remote".into(),
+                    ..Default::default()
+                }],
+                projects: vec![ProjectInfo {
+                    id: "remote-project".into(),
+                    name: "Remote".into(),
+                    root_path: "/src/remote".into(),
+                    view_key: "remote-view-key".into(),
+                }],
+                loaded: true,
+            },
+        );
+        state
+    };
+
+    let mut rt = runtime(multi_host_state());
+    assert!(rt.find("workspace-ws-local-host").is_some());
+    assert!(rt.find("workspace-remote-ws-remote-host").is_some());
+    crate::state::update_settings(&mut rt.state, |settings| {
+        settings.sidebar_row_items.host = false;
+    });
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.);
+    assert!(!rt.state.settings.sidebar_row_items.host);
+    assert!(rt.find("workspace-ws-local-host").is_none());
+    assert!(rt.find("workspace-remote-ws-remote-host").is_none());
+}
+
+#[test]
 fn wrapped_usage_keeps_account_values_together() {
     let mut state = State::default();
     state.sidebar_layout.width = 200.;
