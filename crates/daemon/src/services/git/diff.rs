@@ -407,6 +407,28 @@ fn untracked_patch_size(path: &str, text: &str, count: usize, options: &PatchOpt
         + marker
 }
 
+fn budgeted_patch_size(git: &GitCli, path: &str, estimate: usize, remaining: usize) -> usize {
+    // HEAD and the two patch IDs can each require different abbreviations.
+    // Even full SHA-256 IDs can only shift the estimate by 2 * 64 bytes.
+    if estimate.abs_diff(remaining.min(FILE_LIMIT)) <= 2 * 64
+        && let Some(patch) = git.run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-index",
+            "/dev/null",
+            "--",
+            path,
+        ])
+        && matches!(patch.code, Some(0 | 1))
+    {
+        return patch.stdout.len();
+    }
+    estimate
+}
+
 fn untracked(
     git: &GitCli,
     file: &mut ParsedDiffFile,
@@ -434,7 +456,12 @@ fn untracked(
             && (*remaining == 0
                 || !reserve(
                     remaining,
-                    untracked_patch_size(&file.path, &text, count, options),
+                    budgeted_patch_size(
+                        git,
+                        &file.path,
+                        untracked_patch_size(&file.path, &text, count, options),
+                        *remaining,
+                    ),
                 ))
         {
             file.status = Some(DiffFileStatus::TooLarge);
@@ -526,6 +553,38 @@ mod tests {
             untracked(&git, &mut file, Some((&mut remaining, &DEFAULT_OPTIONS))).unwrap();
             assert_eq!(remaining, 0, "{path}");
         }
+    }
+
+    #[test]
+    fn untracked_budget_measures_object_specific_abbreviation() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
+        fs::write(dir.path().join("file"), "hello\n").unwrap();
+        let patch = git
+            .run(&[
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--",
+                "/dev/null",
+                "file",
+            ])
+            .unwrap();
+        assert_eq!(patch.code, Some(1));
+        // Simulate a HEAD that needs one more digit to be unique.
+        let options = PatchOptions {
+            abbrev: 8,
+            ..DEFAULT_OPTIONS
+        };
+        let mut remaining = patch.stdout.len();
+        let mut file = new_file("file");
+        untracked(&git, &mut file, Some((&mut remaining, &options))).unwrap();
+        assert_eq!(file.status, Some(DiffFileStatus::Ok));
+        assert_eq!(remaining, 0);
     }
 
     #[test]

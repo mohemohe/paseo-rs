@@ -94,6 +94,9 @@ pub(super) async fn authenticated(program: &Path, host: &str) -> bool {
     .unwrap_or(false)
 }
 
+const FORBIDDEN: &str = "glab api failed: HTTP 403";
+const NOT_FOUND: &str = "glab api failed: HTTP 404";
+
 struct Api<'a> {
     program: &'a Path,
     host: &'a str,
@@ -116,6 +119,17 @@ impl Api<'_> {
         )
         .map_err(|err| format!("glab api failed: {err}"))?;
         let raw = output.stdout.trim();
+        if raw.starts_with("HTTP/") {
+            match raw
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+            {
+                Some("403") => return Err(FORBIDDEN.into()),
+                Some("404") => return Err(NOT_FOUND.into()),
+                _ => {}
+            }
+        }
         let (headers, body) = if raw.starts_with("HTTP/") {
             raw.split_once("\r\n\r\n")
                 .or_else(|| raw.split_once("\n\n"))
@@ -228,7 +242,12 @@ fn pipeline_checks(
         {
             break;
         }
-        let jobs = api.list::<Job>(&format!("{base}/{kind}s"))?;
+        let jobs = match api.list::<Job>(&format!("{base}/{kind}s")) {
+            Ok(jobs) => jobs,
+            // A fork may expose the pipeline status but restrict jobs and bridges.
+            Err(err) if matches!(err.as_str(), FORBIDDEN | NOT_FOUND) => break,
+            Err(err) => return Err(err),
+        };
         checks.extend(jobs.into_iter().map(|job| Check {
             id: format!("{kind}:{}", job.id),
             name: job.name,

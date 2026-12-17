@@ -17,6 +17,7 @@ pub(crate) struct Target<'a> {
     pub(crate) cwd: String,
     pub(crate) recovered: bool,
     recovery: Option<(AgentService, String, bool)>,
+    exact_agents: Vec<String>,
     publisher: &'a WorkspaceUpdatePublisher,
     _creation: watch::Sender<()>,
     // Keep tentative allocations out of fetch+subscribe until registration or rollback.
@@ -40,99 +41,111 @@ pub(crate) async fn resolve<'a>(
     let inner = publisher.inner.clone();
     let cwd = cwd.to_owned();
     let requested = workspace_id.map(str::to_owned);
-    let (workspace_id, cwd, creation, allocation, recovered) = spawn_blocking(move || {
-        let cwd = resolve_directory_path(&cwd);
-        let existing = if requested.is_none() {
-            find_workspace_for_directory(&inner, &cwd)?
-        } else {
-            None
-        };
-        let selected = requested.as_deref().or_else(|| {
-            existing
-                .as_ref()
-                .filter(|_| !new_workspace)
-                .map(|w| w.workspace_id.as_str())
-        });
-        if let Some(id) = selected {
-            let creation = inner.archives.track_creation(id);
-            let workspace = inner
-                .workspaces
-                .get(id)
-                .map_err(|e| e.to_string())?
-                .filter(|w| requested.is_none() || w.archived_at.as_option().is_none())
-                .ok_or_else(|| format!("Workspace not found: {id}"))?;
-            let project_id = &workspace.project_id;
-            inner
-                .projects
-                .get(project_id)
-                .map_err(|e| e.to_string())?
-                .filter(|p| p.archived_at.as_option().is_none())
-                .ok_or_else(|| format!("Project not found: {project_id}"))?;
-            if normalize_path_for_identity(&workspace.cwd) != normalize_path_for_identity(&cwd) {
-                return Err(format!("Import cwd does not match workspace: {id}"));
-            }
-            let recovered = if let Some(stamp) = workspace.archived_at.as_option() {
-                // Registration and restoration may already have cleared every exact match.
-                let retry = inner
-                    .import_retries
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .filter(|(previous, _)| previous == stamp)
-                    .map(|(_, legacy)| *legacy);
-                let allow_fallback = match retry {
-                    Some(legacy) => legacy,
-                    None => {
-                        !workspace.metadata.contains_key(ARCHIVE_MARKER)
-                            && !inner
-                                .agents
-                                .list_by_workspace(id)
-                                .map_err(|e| e.to_string())?
-                                .iter()
-                                .any(|agent| agent.archived_at.as_option() == Some(stamp))
-                    }
-                };
-                Some((stamp.clone(), allow_fallback))
+    let (workspace_id, cwd, creation, allocation, recovered, exact_agents) =
+        spawn_blocking(move || {
+            let cwd = resolve_directory_path(&cwd);
+            let existing = if requested.is_none() {
+                find_workspace_for_directory(&inner, &cwd)?
             } else {
                 None
             };
-            return Ok((workspace.workspace_id, cwd, creation, None, recovered));
-        }
-        if !Path::new(&cwd).is_dir() {
-            return Err(format!(
-                "Working directory does not exist or is not a directory: {cwd}"
-            ));
-        }
-        let projects = inner.projects.list_all().map_err(|e| e.to_string())?;
-        let id = generate_workspace_id();
-        let creation = inner.archives.track_creation(&id);
-        let (workspace, _) = provision_directory_workspace(
-            &inner,
-            &cwd,
-            existing.as_ref().map(|w| w.project_id.as_str()),
-            None,
-            None,
-            WorkspaceInheritance {
-                inherit_worktree_project: new_workspace,
-                parent: None,
-                background: false,
-            },
-            &id,
-        )
-        .map_err(|e| e.message)?;
-        let allocation = Allocation {
-            previous: projects
-                .into_iter()
-                .find(|p| p.project_id == workspace.project_id),
-            project_id: workspace.project_id,
-        };
-        Ok((id, cwd, creation, Some(allocation), None))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+            let selected = requested.as_deref().or_else(|| {
+                existing
+                    .as_ref()
+                    .filter(|_| !new_workspace)
+                    .map(|w| w.workspace_id.as_str())
+            });
+            if let Some(id) = selected {
+                let creation = inner.archives.track_creation(id);
+                let workspace = inner
+                    .workspaces
+                    .get(id)
+                    .map_err(|e| e.to_string())?
+                    .filter(|w| requested.is_none() || w.archived_at.as_option().is_none())
+                    .ok_or_else(|| format!("Workspace not found: {id}"))?;
+                let project_id = &workspace.project_id;
+                inner
+                    .projects
+                    .get(project_id)
+                    .map_err(|e| e.to_string())?
+                    .filter(|p| p.archived_at.as_option().is_none())
+                    .ok_or_else(|| format!("Project not found: {project_id}"))?;
+                if normalize_path_for_identity(&workspace.cwd) != normalize_path_for_identity(&cwd)
+                {
+                    return Err(format!("Import cwd does not match workspace: {id}"));
+                }
+                let mut exact_agents = Vec::new();
+                let recovered = if let Some(stamp) = workspace.archived_at.as_option() {
+                    // Registration and restoration may already have cleared every exact match.
+                    let retry = inner
+                        .import_retries
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .filter(|(previous, _)| previous == stamp)
+                        .map(|(_, legacy)| *legacy);
+                    let marked = workspace.metadata.contains_key(ARCHIVE_MARKER);
+                    if !marked && retry != Some(true) {
+                        // Capture before registration can clear the last matching stamp.
+                        exact_agents = inner
+                            .agents
+                            .list_by_workspace(id)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .filter(|agent| agent.archived_at.as_option() == Some(stamp))
+                            .map(|agent| agent.id)
+                            .collect();
+                    }
+                    let allow_fallback = retry.unwrap_or(!marked && exact_agents.is_empty());
+                    Some((stamp.clone(), allow_fallback))
+                } else {
+                    None
+                };
+                return Ok((
+                    workspace.workspace_id,
+                    cwd,
+                    creation,
+                    None,
+                    recovered,
+                    exact_agents,
+                ));
+            }
+            if !Path::new(&cwd).is_dir() {
+                return Err(format!(
+                    "Working directory does not exist or is not a directory: {cwd}"
+                ));
+            }
+            let projects = inner.projects.list_all().map_err(|e| e.to_string())?;
+            let id = generate_workspace_id();
+            let creation = inner.archives.track_creation(&id);
+            let (workspace, _) = provision_directory_workspace(
+                &inner,
+                &cwd,
+                existing.as_ref().map(|w| w.project_id.as_str()),
+                None,
+                None,
+                WorkspaceInheritance {
+                    inherit_worktree_project: new_workspace,
+                    parent: None,
+                    background: false,
+                },
+                &id,
+            )
+            .map_err(|e| e.message)?;
+            let allocation = Allocation {
+                previous: projects
+                    .into_iter()
+                    .find(|p| p.project_id == workspace.project_id),
+                project_id: workspace.project_id,
+            };
+            Ok((id, cwd, creation, Some(allocation), None, Vec::new()))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     let recovered_workspace = recovered.is_some();
     Ok(Target {
         recovered: recovered_workspace,
+        exact_agents,
         recovery: recovered.map(|(stamp, legacy)| (agents.clone(), stamp, legacy)),
         workspace_id,
         cwd,
@@ -168,12 +181,30 @@ impl Target<'_> {
             .await?;
         let registry = self.publisher.inner.workspaces.clone();
         let id = workspace_id.to_owned();
+        let storage = self.publisher.agent_storage();
+        let exact_agents = self.exact_agents.clone();
+        let stamp = stamp.to_owned();
         spawn_blocking(move || {
-            registry.update_with(&id, |w| {
+            let activation = registry.update_with(&id, |w| {
                 w.metadata.remove(ARCHIVE_MARKER);
                 w.archived_at = None.into();
                 w.updated_at = iso8601_utc_now();
-            })
+            });
+            if let Err(error) = &activation {
+                // A restarted daemon has no retry cache. Restore only original matches.
+                for agent_id in exact_agents {
+                    storage.update_with(&agent_id, |agent| {
+                        if agent.workspace_id.as_deref() == Some(&id)
+                            && agent.archived_at.as_option().is_none()
+                        {
+                            agent.archived_at = paseo_core::storage_json::OptionalNullable::Value(stamp.clone());
+                        }
+                    }).map_err(|rollback| io::Error::other(format!(
+                        "{error}; failed to restore archive stamp for {agent_id}: {rollback}"
+                    )))?;
+                }
+            }
+            activation
         })
         .await
         .map_err(|e| e.to_string())?

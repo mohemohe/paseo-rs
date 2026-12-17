@@ -39,20 +39,58 @@ const SKIP: &[&str] = &[
     ".git",
 ];
 
+type Children = Vec<(String, fs::FileType)>;
+
+struct SearchFs {
+    timeout: Duration,
+    read: fn(&Path) -> Option<Children>,
+}
+
+const SEARCH_FS: SearchFs = SearchFs {
+    timeout: Duration::from_secs(2),
+    read: read_children,
+};
+
+impl SearchFs {
+    async fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        tokio::time::timeout(self.timeout, tokio::fs::canonicalize(path))
+            .await
+            .ok()?
+            .ok()
+    }
+
+    async fn metadata(&self, path: &Path) -> Option<fs::Metadata> {
+        tokio::time::timeout(self.timeout, tokio::fs::metadata(path))
+            .await
+            .ok()?
+            .ok()
+    }
+}
+
 pub(crate) async fn handle(
     home: PathBuf,
     request: DirectorySuggestionsRequest,
 ) -> DirectorySuggestionsResponse {
+    handle_with_fs(home, request, SEARCH_FS).await
+}
+
+async fn handle_with_fs(
+    home: PathBuf,
+    request: DirectorySuggestionsRequest,
+    filesystem: SearchFs,
+) -> DirectorySuggestionsResponse {
     let progress = Arc::new(Mutex::new(Some(Progress::default())));
     let worker_progress = Arc::clone(&progress);
     let worker_request = request.clone();
-    let worker = tokio::task::spawn_blocking(move || {
+    let worker = tokio::spawn(async move {
         search(
             &worker_request,
             &home,
             std::env::home_dir(),
             &worker_progress,
+            filesystem,
         )
+        .await
     });
     finish_search(request, &progress, worker, Duration::from_secs(5)).await
 }
@@ -207,6 +245,7 @@ fn collator() -> &'static CollatorBorrowed<'static> {
 }
 
 struct Search {
+    fs: SearchFs,
     configured: PathBuf,
     root: PathBuf,
     protected: PathBuf,
@@ -238,20 +277,25 @@ impl Search {
     }
 
     // Suffix retrieval of an explicitly named path bypasses discovery filters.
-    fn exact(&self, relative: &Path) -> Option<Entry> {
-        let resolved = self.root.join(relative).canonicalize().ok()?;
-        if !self.allowed(&resolved) || (!resolved.is_dir() && !resolved.is_file()) {
+    async fn exact(&self, relative: &Path) -> Option<Entry> {
+        let resolved = self.fs.resolve(&self.root.join(relative)).await?;
+        if !self.allowed(&resolved) {
             return None;
         }
-        self.entry(relative, resolved.is_dir())
+        let meta = self.fs.metadata(&resolved).await?;
+        if !meta.is_dir() && !meta.is_file() {
+            return None;
+        }
+        self.entry(relative, meta.is_dir())
     }
 }
 
-fn search(
+async fn search(
     req: &DirectorySuggestionsRequest,
     daemon_home: &Path,
     user_home: Option<PathBuf>,
     progress: &SharedProgress,
+    filesystem: SearchFs,
 ) -> Option<()> {
     let cwd = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let workspace = cwd.is_some();
@@ -261,11 +305,14 @@ fn search(
     } else {
         configured.to_owned()
     };
-    let root = configured.canonicalize().ok()?;
-    let protected = daemon_home.canonicalize().ok()?;
+    let root = filesystem.resolve(&configured).await?;
+    let protected = filesystem.resolve(daemon_home).await?;
     let files = req.include_files.unwrap_or(false);
     let dirs = req.include_directories.unwrap_or(true);
-    if !readable_path(&protected, &root) || !root.is_dir() || (!files && !dirs) {
+    if !readable_path(&protected, &root)
+        || !filesystem.metadata(&root).await?.is_dir()
+        || (!files && !dirs)
+    {
         return None;
     }
     let typed = req.query.trim().replace('\\', "/");
@@ -307,6 +354,7 @@ fn search(
     let suffix = matches!(req.match_mode, Some(DirectoryMatchMode::Suffix));
     let limit = usize::from(req.limit.unwrap_or(30).clamp(1, 100));
     let mut search = Search {
+        fs: filesystem,
         configured,
         root,
         protected,
@@ -320,7 +368,7 @@ fn search(
     let mut exact_entry = None;
     if !query.is_empty()
         && (browse_absolute || path_query && (suffix || !workspace))
-        && let Some(exact) = search.exact(Path::new(query.trim_end_matches('/')))
+        && let Some(exact) = search.exact(Path::new(query.trim_end_matches('/'))).await
     {
         progress.lock().unwrap().as_mut()?.exact = Some(exact.clone());
         exact_entry = Some(exact);
@@ -334,9 +382,9 @@ fn search(
     } else if !workspace
         && rooted
         && let Some((parent, _)) = query.rsplit_once('/')
-        && let Ok(real) = search.root.join(parent).canonicalize()
+        && let Some(real) = search.fs.resolve(&search.root.join(parent)).await
         && search.allowed(&real)
-        && real.is_dir()
+        && search.fs.metadata(&real).await.is_some_and(|m| m.is_dir())
     {
         start.push(parent);
         if cfg!(target_os = "macos") && real.starts_with(search.root.join("Library")) {
@@ -344,14 +392,17 @@ fn search(
         }
     }
     if workspace {
-        search.ignored = ignored_paths(&search.root);
+        let root = search.root.clone();
+        search.ignored = tokio::task::spawn_blocking(move || ignored_paths(&root))
+            .await
+            .ok()?;
     }
     let mut tree = Branch::new(start, 0);
     let query = query.to_lowercase();
     let mut confident = false;
     let mut scanned = 0;
     let confidence_threshold = query.encode_utf16().count() * 2;
-    while let Some((relative, dir)) = tree.next(&mut search, progress) {
+    while let Some((relative, dir)) = tree.next(&mut search, progress).await {
         scanned += 1;
         if let Some(name) = relative.file_name().and_then(|n| n.to_str())
             && !name.starts_with('.')
@@ -385,18 +436,18 @@ fn search(
 struct Listing {
     #[cfg(unix)]
     stamp: (i64, i64, i64, i64),
-    children: Vec<(String, fs::FileType)>,
+    children: Children,
 }
 
 #[cfg(unix)]
 static LISTINGS: LazyLock<Mutex<Cache<Listing>>> = LazyLock::new(|| Mutex::new(Cache::new()));
 
-fn listing(parent: &Path) -> Option<Arc<Listing>> {
+async fn listing(parent: &Path, filesystem: &SearchFs) -> Option<Arc<Listing>> {
     // Windows directory timestamps cannot reliably validate child changes.
     #[cfg(unix)]
     let stamp = {
         use std::os::unix::fs::MetadataExt;
-        let meta = parent.metadata().ok()?;
+        let meta = filesystem.metadata(parent).await?;
         let stamp = (
             meta.mtime(),
             meta.mtime_nsec(),
@@ -410,15 +461,14 @@ fn listing(parent: &Path) -> Option<Arc<Listing>> {
         }
         stamp
     };
-    let mut children = Vec::new();
-    for entry in fs::read_dir(parent).ok()? {
-        let entry = entry.ok()?;
-        if let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type())
-            && (kind.is_dir() || kind.is_file() || kind.is_symlink())
-        {
-            children.push((name, kind));
-        }
-    }
+    let path = parent.to_owned();
+    let read = filesystem.read;
+    // Like upstream readdir with file types, bound the entire directory enumeration.
+    let task = tokio::task::spawn_blocking(move || read(&path));
+    let mut children = tokio::time::timeout(filesystem.timeout, task)
+        .await
+        .ok()?
+        .ok()??;
     children.sort_by(|a, b| collator().compare(&a.0, &b.0));
     let listing = Arc::new(Listing {
         #[cfg(unix)]
@@ -431,6 +481,19 @@ fn listing(parent: &Path) -> Option<Arc<Listing>> {
         .unwrap()
         .insert(parent, listing.clone(), 4_000, false);
     Some(listing)
+}
+
+fn read_children(parent: &Path) -> Option<Children> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(parent).ok()? {
+        let entry = entry.ok()?;
+        if let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type())
+            && (kind.is_dir() || kind.is_file() || kind.is_symlink())
+        {
+            children.push((name, kind));
+        }
+    }
+    Some(children)
 }
 
 // Give each sibling subtree one turn per round, recursively, so a large
@@ -450,14 +513,18 @@ impl Branch {
             branches: VecDeque::new(),
         }
     }
-    fn next(&mut self, search: &mut Search, progress: &SharedProgress) -> Option<(PathBuf, bool)> {
+    async fn next(
+        &mut self,
+        search: &mut Search,
+        progress: &SharedProgress,
+    ) -> Option<(PathBuf, bool)> {
         progress.lock().unwrap().as_ref()?;
         if self.children.is_none() {
-            let parent = search.root.join(&self.relative).canonicalize().ok()?;
+            let parent = search.fs.resolve(&search.root.join(&self.relative)).await?;
             if !search.allowed(&parent) || !search.visited.insert(parent.clone()) {
                 return None;
             }
-            let entries = listing(&parent)?;
+            let entries = listing(&parent, &search.fs).await?;
             self.children = Some((parent, entries, 0));
         }
         let (parent, entries, index) = self.children.as_mut()?;
@@ -465,7 +532,7 @@ impl Branch {
             *index += 1;
             let path = parent.join(name);
             let dir = if meta.is_symlink() {
-                let Ok(real) = path.canonicalize() else {
+                let Some(real) = search.fs.resolve(&path).await else {
                     continue;
                 };
                 if !search.allowed(&real)
@@ -474,11 +541,16 @@ impl Branch {
                         && cfg!(target_os = "macos")
                         && !search.children_only
                         && real.starts_with(search.root.join("Library")))
-                    || (!real.is_dir() && !real.is_file())
                 {
                     continue;
                 }
-                real.is_dir()
+                let Some(kind) = search.fs.metadata(&real).await else {
+                    continue;
+                };
+                if !kind.is_dir() && !kind.is_file() {
+                    continue;
+                }
+                kind.is_dir()
             } else {
                 if !search.allowed(&path)
                     || search.ignored.contains(&path)
@@ -510,7 +582,7 @@ impl Branch {
         }
         while let Some(mut child) = self.branches.pop_front() {
             progress.lock().unwrap().as_ref()?;
-            if let Some(entry) = child.next(search, progress) {
+            if let Some(entry) = Box::pin(child.next(search, progress)).await {
                 self.branches.push_back(child);
                 return Some(entry);
             }
@@ -799,6 +871,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_read_skips_to_healthy_sibling() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        for name in ["a-stalled", "b-healthy"] {
+            let folder = root.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("needle.txt"), "").unwrap();
+        }
+        let filesystem = SearchFs {
+            timeout: Duration::from_millis(100),
+            read: |path| {
+                if path.ends_with("a-stalled") {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                read_children(path)
+            },
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            handle_with_fs(
+                state.path().to_owned(),
+                request(root.path(), "needle"),
+                filesystem,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "b-healthy/needle.txt");
+    }
+
+    #[tokio::test]
     async fn deadline_returns_ranked_partial_results() {
         let root = tempdir().unwrap();
         let state = tempdir().unwrap();
@@ -808,7 +912,9 @@ mod tests {
         let mut req = request(root.path(), "foo");
         req.limit = Some(1);
         let progress = Mutex::new(Some(Progress::default()));
-        search(&req, state.path(), None, &progress).unwrap();
+        search(&req, state.path(), None, &progress, SEARCH_FS)
+            .await
+            .unwrap();
         // Model a walk stalled on the next read after publishing two matches.
         let worker = tokio::spawn(std::future::pending());
         let result = finish_search(req, &progress, worker, Duration::ZERO).await;
@@ -822,7 +928,11 @@ mod tests {
         home: Option<PathBuf>,
     ) -> DirectorySuggestionsResponse {
         let progress = Mutex::new(Some(Progress::default()));
-        search(&req, state, home, &progress);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(search(&req, state, home, &progress, SEARCH_FS));
         response(req, progress.into_inner().unwrap().unwrap())
     }
 

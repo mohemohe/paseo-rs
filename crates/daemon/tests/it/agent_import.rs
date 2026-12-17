@@ -812,6 +812,15 @@ async fn stamped_restore_publishes_agent_once_after_workspace() {
 
 #[tokio::test]
 async fn activation_retry_keeps_exact_archive_matching() {
+    check_exact_activation_retry(false).await;
+}
+
+#[tokio::test]
+async fn activation_retry_after_restart_keeps_exact_archive_matching() {
+    check_exact_activation_retry(true).await;
+}
+
+async fn check_exact_activation_retry(restart: bool) {
     let mut f = Fixture::new().await;
     let dir = claude_project_dir(&f.home.path().join("claude"), &f.cwd);
     let separate = "bb7fe0ac-e4f1-4134-b346-a55767090013";
@@ -865,7 +874,15 @@ async fn activation_retry_keeps_exact_archive_matching() {
         failed.to_string().contains("refusing to replace registry"),
         "{failed}"
     );
-    fs::write(path, original).unwrap();
+    if restart {
+        drop(f.client);
+        f.daemon.shutdown().await.unwrap();
+        // Keep the registry (including harmless trailing whitespace) as it was on failure.
+        f.daemon = start(f.home.path()).await;
+        f.client = Client::connect(&f.daemon, None).await;
+    } else {
+        fs::write(path, original).unwrap();
+    }
     let retry = f.import().await;
     assert_eq!(retry["agentId"], first["agentId"], "{retry}");
     let history = f
