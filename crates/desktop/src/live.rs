@@ -775,6 +775,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::InterruptFailed { agent_id } => {
                 state.compose.cancelling.remove(&agent_id);
             }
+            BridgeEvent::RemoteInterruptFinished {
+                server_id,
+                agent_id,
+                result,
+            } => {
+                composer::finish_remote_interrupt(state, &server_id, &agent_id, result);
+            }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
                 state.finish_tab_archive(&agent_id, error);
             }
@@ -852,7 +859,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if applies && let Ok(page) = &result {
                     composer::load_message_thumbnails(state, Some(&server_id), &page.entries);
                 }
+                let key = (server_id.clone(), agent_id.clone());
                 state.apply_remote_agent(server_id, agent_id, request_id, result);
+                if applies
+                    && state
+                        .remote_agent
+                        .as_ref()
+                        .is_some_and(|view| !view.session.status.can_interrupt())
+                {
+                    state.compose.cancelling_remote.remove(&key);
+                }
                 composer::ensure_draft_controls(state);
             }
             BridgeEvent::RemoteMessageSent {
@@ -901,6 +917,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 state.apply_remote_agent_live(&server_id, &agent_id, event);
+                if applies
+                    && state
+                        .remote_agent
+                        .as_ref()
+                        .is_some_and(|view| !view.session.status.can_interrupt())
+                {
+                    state
+                        .compose
+                        .cancelling_remote
+                        .remove(&(server_id, agent_id));
+                }
                 composer::ensure_draft_controls(state);
             }
             BridgeEvent::RemoteAgentLiveEnded {

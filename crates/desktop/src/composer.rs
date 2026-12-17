@@ -1298,12 +1298,25 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
         _ => return false,
     };
     let text = if let Some(index) = next {
-        let Some(agent) = state.selected_agent() else {
+        let Some(key) = state.selected_composer_key() else {
             return false;
         };
+        let timeline = if key.is_remote() {
+            let Some(view) = state.remote_agent.as_ref().filter(|view| {
+                key.server_id.as_deref() == Some(view.server_id.as_str())
+                    && view.agent_id == key.agent_id
+            }) else {
+                return false;
+            };
+            &view.session.timeline
+        } else {
+            let Some(agent) = state.selected_agent() else {
+                return false;
+            };
+            &agent.timeline
+        };
         let mut previous = None;
-        let Some(prompt) = agent
-            .timeline
+        let Some(prompt) = timeline
             .iter()
             .rev()
             .filter(|row| row.kind == TimelineKind::User && !row.body.trim().is_empty())
@@ -1349,6 +1362,8 @@ pub struct ComposerStore {
     pub(crate) fullscreen: bool,
     /// An accepted interrupt stays pending until the directory reports the agent stopped.
     pub(crate) cancelling: HashSet<String>,
+    /// A remote interrupt stays pending until its host answers or reports the agent stopped.
+    pub(crate) cancelling_remote: HashSet<(String, String)>,
     pub(crate) toolbar_density: Option<Density>,
     /// The composer whose toolbar opened `open_menu`; `None` means the selected composer.
     pub(crate) menu_owner: Option<ComposerDraftKey>,
@@ -1457,6 +1472,7 @@ impl Default for ComposerStore {
             lightbox: None,
             message_thumbnails: HashMap::new(),
             cancelling: HashSet::new(),
+            cancelling_remote: HashSet::new(),
             fetching_images: HashSet::new(),
             retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
@@ -2605,6 +2621,26 @@ fn change_remote_agent_config(
     }
 }
 
+/// The remote host answered an interrupt requested from the remote view: release its stop
+/// button, showing `result`'s error when the stop failed.
+pub(crate) fn finish_remote_interrupt(
+    state: &mut State,
+    server_id: &str,
+    agent_id: &str,
+    result: Result<(), String>,
+) {
+    state
+        .compose
+        .cancelling_remote
+        .remove(&(server_id.to_owned(), agent_id.to_owned()));
+    if let Err(message) = result {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+            message,
+        });
+    }
+}
+
 /// The remote host answered control change `seq`: an accepted change is kept until the next
 /// snapshot reports it; a refused one is reverted with a visible error.
 pub(crate) fn finish_remote_config_change(
@@ -3311,6 +3347,7 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.profiles.clear();
     state.compose.cancelling.clear();
+    state.compose.cancelling_remote.clear();
     state.compose.completion = Default::default();
     state
         .compose
@@ -4803,6 +4840,7 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
 pub(crate) fn can_withdraw(state: &State) -> bool {
     state.selected_composer_key().is_some_and(|key| {
         !key.is_draft()
+            && !key.is_remote()
             && state.compose.pending_sends.values().any(|send| {
                 send.agent_id == key.agent_id
                     && !send.accepted

@@ -6543,3 +6543,142 @@ fn optimistic_queue_switch_drops_only_committed_additions() {
     rt.state.queue_update(agent.clone(), update);
     assert!(rt.state.queued_items(&agent).is_empty());
 }
+
+/// A displayed remote agent with `status` and an empty timeline, for composer tests.
+fn remote_view(agent_id: &str, status: AgentStatus) -> crate::state::RemoteAgentView {
+    let mut session = crate::state::AgentSession {
+        id: agent_id.to_owned(),
+        title: agent_id.to_owned(),
+        ..Default::default()
+    };
+    session.status = status;
+    crate::state::RemoteAgentView {
+        server_id: "remote".into(),
+        agent_id: agent_id.to_owned(),
+        host_label: "Build".into(),
+        request_id: 1,
+        loading: false,
+        pending_before: None,
+        error: None,
+        session,
+        start_cursor: None,
+        has_older: false,
+        loaded_older: false,
+        epoch: None,
+        retirements: Default::default(),
+        active_segment_start_seq: None,
+        live: false,
+        pending_permissions: Default::default(),
+        supports_rewind: false,
+        rewind_applies_live: false,
+        pending_rewind: None,
+        sending: false,
+        send_request_id: 0,
+        send_error: None,
+        controls_provider: None,
+        controls_model: None,
+        controls_loaded: None,
+    }
+}
+
+#[test]
+fn remote_stop_interrupts_the_remote_agent_not_the_selected_local_agent() {
+    use crate::bridge::BridgeEvent;
+    let (mut state, received) = live_state();
+    let (feed, events) = channel();
+    state.bridge_events = Some(events);
+    // The local agent selected behind the remote view is also running.
+    stream_selected(&mut state);
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Streaming));
+    state.sync_composer_owner();
+    drain(&received);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("remote-composer-remote-interrupt").is_some());
+
+    // Escape in the remote composer stops its agent on its host.
+    rt.update(|_, tx| tx.focus("remote-composer-remote", false));
+    rt.frame(0.01);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.02);
+    let commands = drain(&received);
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            BridgeCommand::InterruptRemoteAgent { server_id, agent_id }
+                if server_id == "remote" && agent_id == "agent-review"
+        )),
+        "{commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::InterruptAgent { .. }))
+    );
+
+    feed.send(BridgeEvent::RemoteInterruptFinished {
+        server_id: "remote".into(),
+        agent_id: "agent-review".into(),
+        result: Ok(()),
+    })
+    .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.02);
+    // The stop disc stops the same remote agent, never the local one.
+    rt.click("remote-composer-remote-interrupt");
+    let commands = drain(&received);
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            BridgeCommand::InterruptRemoteAgent { server_id, agent_id }
+                if server_id == "remote" && agent_id == "agent-review"
+        )),
+        "{commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::InterruptAgent { .. }))
+    );
+}
+
+#[test]
+fn remote_recall_uses_the_remote_timeline_not_the_selected_local_agent() {
+    let (mut state, _received) = live_state();
+    let local_agent = state.selected_agent.clone();
+    state
+        .agent_by_id_mut(&local_agent)
+        .unwrap()
+        .timeline
+        .push(crate::state::TimelineEntry {
+            kind: TimelineKind::User,
+            body: "local secret".into(),
+            ..Default::default()
+        });
+    let mut view = remote_view("agent-review", AgentStatus::Idle);
+    view.session.timeline.push(crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        body: "remote prompt".into(),
+        ..Default::default()
+    });
+    state.remote_agent = Some(view);
+    state.sync_composer_owner();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("remote-composer-remote", false));
+    rt.frame(0.01);
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.02);
+    assert_eq!(rt.state.composer.text, "remote prompt");
+
+    // An empty remote timeline recalls nothing rather than falling back to the local agent.
+    rt.update(|state, _| {
+        state.remote_agent = Some(remote_view("agent-review", AgentStatus::Idle));
+        state.composer.clear();
+    });
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.03);
+    assert!(rt.state.composer.text.is_empty());
+}

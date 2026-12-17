@@ -1306,6 +1306,9 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
 }
 
 fn agent_running(state: &State) -> bool {
+    if let Some(view) = &state.remote_agent {
+        return view.session.status.can_interrupt();
+    }
     state
         .selected_composer_key()
         .is_some_and(|key| !key.is_draft())
@@ -2272,7 +2275,16 @@ fn primary_disc(state: &State, t: &Theme, keys: Keys) -> El {
             .is_some_and(|attachments| !attachments.is_empty());
     let running = agent_running(state);
     if !has_content && running && !state.compose.fullscreen {
-        let cancelling = state.compose.cancelling.contains(&state.selected_agent);
+        let cancelling = match state.selected_composer_key().filter(|key| key.is_remote()) {
+            Some(key) => {
+                let server_id = key.server_id.as_deref().unwrap_or_default();
+                state
+                    .compose
+                    .cancelling_remote
+                    .contains(&(server_id.to_owned(), key.agent_id.clone()))
+            }
+            None => state.compose.cancelling.contains(&state.selected_agent),
+        };
         let enabled = state.is_connected() && !cancelling;
         let (label, glyph) = if cancelling {
             (

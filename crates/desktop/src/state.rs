@@ -5798,8 +5798,13 @@ pub(crate) fn toggle_standalone_tool_row(state: &mut State, key: &str, group: &s
     }
 }
 
-/// Sends a user interrupt through the live bridge, or records one for an active mock session.
+/// Sends a user interrupt to the displayed agent: the remote view's agent on its host while one
+/// is shown, otherwise the selected local agent through the live bridge or as a mock action.
 pub(crate) fn interrupt_selected_agent(state: &mut State) {
+    if state.remote_agent.is_some() {
+        interrupt_remote_agent(state);
+        return;
+    }
     let selected = state.selected_agent().map(|agent| {
         (
             state.selected_workspace.clone(),
@@ -5866,6 +5871,49 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
         .is_some_and(|request| request.belongs_to(&workspace_id, &agent_id))
     {
         state.pending_permission = None;
+    }
+}
+
+/// Sends an interrupt for the remote agent shown in the remote view to its host, never to a
+/// local agent that happens to be selected behind the view.
+fn interrupt_remote_agent(state: &mut State) {
+    let Some(view) = state.remote_agent.as_ref() else {
+        return;
+    };
+    let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
+    let key = (server_id.clone(), agent_id.clone());
+    if state.compose.cancelling_remote.contains(&key) || !view.session.status.can_interrupt() {
+        return;
+    }
+    if !state.live_mode {
+        return;
+    }
+    if !state.is_connected() {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+            message: tr(
+                state.settings.lang(),
+                "デスクトップアプリがデーモンに接続されていません",
+            )
+            .to_owned(),
+        });
+        return;
+    }
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::InterruptRemoteAgent {
+                server_id: server_id.clone(),
+                agent_id: agent_id.clone(),
+            })
+            .is_ok()
+    });
+    if sent {
+        state.compose.cancelling_remote.insert(key);
+    } else {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+            message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
+        });
     }
 }
 
