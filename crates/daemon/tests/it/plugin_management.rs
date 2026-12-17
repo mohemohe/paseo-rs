@@ -7,8 +7,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
 use paseo_protocol::{
-    PluginLogStream, PluginSourceIdentity, PluginSourceKind, PluginStatus, RpcErrorPayload,
-    SessionOutboundMessage, WSOutboundMessage, decode_ws_outbound,
+    PluginLogStream, PluginSourceIdentity, PluginSourceKind, PluginStatus,
+    PluginUpdateApplyOutcome, PluginUpdatePreviewOutcome, RpcErrorPayload, SessionOutboundMessage,
+    WSOutboundMessage, decode_ws_outbound,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -453,19 +454,63 @@ async fn global_toggle_reconciles_running_plugins_and_persists_config() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registry_requests_return_unsupported_rpc_errors() {
+async fn registry_requests_report_validation_and_transport_errors_without_network() {
     let home = tempfile::tempdir().unwrap();
+    let registry_base = std::env::var("PASEO_PLUGIN_REGISTRY")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://plugins.paseo.sh".to_owned())
+        .trim_end_matches('/')
+        .to_owned();
+    let registry_host = registry_base
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .filter(|host| !host.is_empty())
+        .unwrap_or("plugins.paseo.sh")
+        .to_owned();
+    let mut registries = serde_json::Map::new();
+    registries.insert(
+        registry_host,
+        json!({"authorization": "Bearer invalid\nheader"}),
+    );
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginRegistries": registries,
+        }),
+    );
     let handle = start_test_daemon(&home).await;
     let mut client = connect_client(&handle).await;
-    let mut get = plugin_request("plugin.registry.get.request", "get");
-    get["id"] = json!("example/plugin");
-    for request in [plugin_request("plugin.registry.list.request", "list"), get] {
+    let mut invalid_get = plugin_request("plugin.registry.get.request", "get-invalid");
+    invalid_get["id"] = json!("INVALID");
+    let mut valid_get = plugin_request("plugin.registry.get.request", "get-valid");
+    valid_get["id"] = json!("acme/example");
+    let cases = [
+        (
+            plugin_request("plugin.registry.list.request", "list"),
+            format!(
+                "Request failed: Could not reach plugin registry {registry_base}/index.json. Retry later."
+            ),
+        ),
+        (
+            invalid_get,
+            "Request failed: Invalid plugin registry ID: INVALID".to_owned(),
+        ),
+        (
+            valid_get,
+            format!(
+                "Request failed: Could not reach plugin registry {registry_base}/plugins/acme/example.json. Retry later."
+            ),
+        ),
+    ];
+    for (request, expected_error) in cases {
         send_session_message(&mut client, request.clone()).await;
         let error = receive_rpc_error_and_activity(&mut client).await;
         assert_eq!(error.request_id, request["requestId"]);
         assert_eq!(error.request_type.as_deref(), request["type"].as_str());
         assert_eq!(error.code.as_deref(), Some("handler_error"));
-        assert_eq!(error.error, "Request failed: not supported by paseo-rs MVP");
+        assert_eq!(error.error, expected_error);
     }
     shutdown_cleanly(handle).await;
 }
@@ -1161,6 +1206,208 @@ async fn source_install_git_repository_tracks_installation_and_removes() {
     )
     .expect("records should be valid JSON");
     assert!(records.get("managed-git").is_none());
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_update_preview_and_apply_replaces_git_installation() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+        }),
+    );
+    let repo_root = tempfile::tempdir().expect("temp git repository root");
+    let repo = repo_root.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repository directory");
+    run_git_in(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(
+        repo.join("paseo-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "managed-git",
+            "requirements": {"paseo": ">=0.8.0"},
+        }))
+        .unwrap(),
+    )
+    .expect("write plugin manifest");
+    fs::write(
+        repo.join("index.server.ts"),
+        "export default function contribute() { return () => {}; }\n",
+    )
+    .expect("write plugin entry");
+    run_git_in(&repo, &["add", "-A"]);
+    run_git_in(&repo, &["commit", "-qm", "initial"]);
+    let initial_commit = run_git_in(&repo, &["rev-parse", "HEAD"]);
+    let remote = format!("file://{}", repo.to_string_lossy());
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.install.request",
+            "requestId": "git-install",
+            "source": remote,
+            "id": "managed-git",
+        }),
+    )
+    .await;
+    assert!(matches!(
+        receive_session_message(&mut client).await,
+        SessionOutboundMessage::PluginSourceInstallResponse { .. }
+    ));
+    let installed_config = read_config(&home);
+    let old_path = installed_config["plugins"]["managed-git"]["path"]
+        .as_str()
+        .expect("installed plugin path")
+        .to_owned();
+
+    fs::write(
+        repo.join("index.server.ts"),
+        "export default function contribute() { return () => 'updated'; }\n",
+    )
+    .expect("update plugin entry");
+    run_git_in(&repo, &["add", "-A"]);
+    run_git_in(&repo, &["commit", "-qm", "update"]);
+    let new_commit = run_git_in(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(new_commit, initial_commit);
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.update.preview.request",
+            "requestId": "preview-1",
+            "pluginId": "managed-git",
+        }),
+    )
+    .await;
+    let proposal = match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginUpdatePreviewResponse { payload } => {
+            assert_eq!(payload.request_id, "preview-1");
+            assert_eq!(payload.plugins.len(), 1);
+            let preview = &payload.plugins[0];
+            assert_eq!(preview.id.as_str(), "managed-git");
+            assert_eq!(preview.outcome, PluginUpdatePreviewOutcome::Update);
+            let current = preview.current.as_ref().expect("current installation");
+            assert_eq!(current["currentRevision"], json!(initial_commit));
+            assert_eq!(current["identity"]["kind"], json!("git"));
+            assert_eq!(current["identity"]["remote"], json!(remote));
+            assert_eq!(
+                preview.target,
+                Some(json!({"kind": "git", "commit": new_commit}))
+            );
+            assert_eq!(preview.links, json!([]));
+            let proposal = preview.proposal.clone().expect("update proposal");
+            assert_eq!(proposal["id"], json!("managed-git"));
+            assert_eq!(proposal["expected"]["revision"], json!(initial_commit));
+            let old_version_root = Path::new(&old_path)
+                .parent()
+                .expect("git checkout lives under its version root")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                proposal["expected"]["installationRoot"],
+                json!(old_version_root)
+            );
+            assert_eq!(
+                proposal["target"],
+                json!({"kind": "git", "commit": new_commit})
+            );
+            proposal
+        }
+        other => panic!("expected update preview response, received {other:?}"),
+    };
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.update.apply.request",
+            "requestId": "apply-1",
+            "proposals": [proposal],
+        }),
+    )
+    .await;
+    let new_path = match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginUpdateApplyResponse { payload } => {
+            assert_eq!(payload.request_id, "apply-1");
+            assert_eq!(payload.plugins.len(), 1);
+            let result = &payload.plugins[0];
+            assert_eq!(result.id.as_str(), "managed-git");
+            assert_eq!(result.outcome, PluginUpdateApplyOutcome::Updated);
+            assert!(result.error.is_none());
+            assert!(
+                result.warning.is_none(),
+                "unexpected warning: {:?}",
+                result.warning
+            );
+            let updated_config = read_config(&home);
+            let new_path = updated_config["plugins"]["managed-git"]["path"]
+                .as_str()
+                .expect("updated plugin path")
+                .to_owned();
+            let plugin: paseo_protocol::PluginListItem =
+                serde_json::from_value(result.plugin.clone().expect("updated plugin item"))
+                    .expect("updated plugin item decodes");
+            assert_eq!(plugin.status, PluginStatus::Running);
+            assert_eq!(plugin.source, Some(PluginSourceKind::Git));
+            assert_eq!(plugin.remote.as_deref(), Some(remote.as_str()));
+            assert_eq!(plugin.commit.as_deref(), Some(new_commit.as_str()));
+            assert_eq!(plugin.path, new_path);
+            let installation = plugin.installation.expect("installation identity");
+            assert_eq!(
+                installation.current_revision.as_deref(),
+                Some(new_commit.as_str())
+            );
+            new_path
+        }
+        other => panic!("expected update apply response, received {other:?}"),
+    };
+    assert_ne!(new_path, old_path);
+    assert!(
+        new_path.starts_with(&format!("{}/plugins/managed-git/", home.path().display())),
+        "unexpected updated installation path: {new_path}"
+    );
+    assert!(!Path::new(&old_path).exists());
+    assert!(Path::new(&new_path).join("paseo-plugin.json").is_file());
+    assert_eq!(
+        fs::read_to_string(Path::new(&new_path).join("index.server.ts")).unwrap(),
+        "export default function contribute() { return () => 'updated'; }\n"
+    );
+    let records: Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("plugins/sources.json"))
+            .expect("read managed source records"),
+    )
+    .expect("records should be valid JSON");
+    assert_eq!(
+        records["managed-git"],
+        json!({"kind": "git", "remote": remote})
+    );
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.update.preview.request",
+            "requestId": "preview-2",
+            "pluginId": "managed-git",
+        }),
+    )
+    .await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginUpdatePreviewResponse { payload } => {
+            assert_eq!(payload.request_id, "preview-2");
+            let preview = &payload.plugins[0];
+            assert_eq!(preview.outcome, PluginUpdatePreviewOutcome::Current);
+            assert!(preview.proposal.is_none());
+            assert_eq!(
+                preview.current.as_ref().unwrap()["currentRevision"],
+                json!(new_commit)
+            );
+        }
+        other => panic!("expected second update preview response, received {other:?}"),
+    }
 
     shutdown_cleanly(handle).await;
 }

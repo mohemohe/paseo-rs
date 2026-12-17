@@ -1337,6 +1337,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginDirectoryInstall(_)
         | SessionInboundMessage::PluginDirectoryInspect(_)
         | SessionInboundMessage::PluginSourceInstall(_)
+        | SessionInboundMessage::PluginSourceUpdatePreview(_)
+        | SessionInboundMessage::PluginSourceUpdateApply(_)
         | SessionInboundMessage::PluginRpcInvoke(_)
         | SessionInboundMessage::PluginRpcSubscribe(_)
         | SessionInboundMessage::PluginReload(_)
@@ -1597,6 +1599,10 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PluginDirectoryInstall(_) => "plugin.directory.install.request",
         SessionInboundMessage::PluginDirectoryInspect(_) => "plugin.directory.inspect.request",
         SessionInboundMessage::PluginSourceInstall(_) => "plugin.source.install.request",
+        SessionInboundMessage::PluginSourceUpdatePreview(_) => {
+            "plugin.source.update.preview.request"
+        }
+        SessionInboundMessage::PluginSourceUpdateApply(_) => "plugin.source.update.apply.request",
         SessionInboundMessage::PluginRpcInvoke(_) => "plugin.rpc.invoke.request",
         SessionInboundMessage::PluginRpcSubscribe(_) => "plugin.rpc.subscribe.request",
         SessionInboundMessage::PluginReload(_) => "plugin.reload.request",
@@ -1825,6 +1831,12 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::PluginDirectoryInstall(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginDirectoryInspect(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginSourceInstall(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginSourceUpdatePreview(payload) => {
+            Some(payload.request_id.as_str())
+        }
+        SessionInboundMessage::PluginSourceUpdateApply(payload) => {
+            Some(payload.request_id.as_str())
+        }
         SessionInboundMessage::PluginRpcInvoke(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginRpcSubscribe(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginReload(payload) => Some(payload.request_id.as_str()),
@@ -2288,25 +2300,13 @@ fn request_handler(
         SessionInboundMessage::PluginRegistryList(payload) => {
             services
                 .plugin
-                .handle(
-                    &ctx,
-                    PluginRequest::UnsupportedRegistry(
-                        "plugin.registry.list.request",
-                        payload.request_id,
-                    ),
-                )
+                .handle(&ctx, PluginRequest::RegistryList(payload))
                 .await;
         }
         SessionInboundMessage::PluginRegistryGet(payload) => {
             services
                 .plugin
-                .handle(
-                    &ctx,
-                    PluginRequest::UnsupportedRegistry(
-                        "plugin.registry.get.request",
-                        payload.request_id,
-                    ),
-                )
+                .handle(&ctx, PluginRequest::RegistryGet(payload))
                 .await;
         }
         SessionInboundMessage::PluginCatalogGet(payload) => {
@@ -2343,6 +2343,18 @@ fn request_handler(
             services
                 .plugin
                 .handle(&ctx, PluginRequest::SourceInstall(payload))
+                .await;
+        }
+        SessionInboundMessage::PluginSourceUpdatePreview(payload) => {
+            services
+                .plugin
+                .handle(&ctx, PluginRequest::UpdatePreview(payload))
+                .await;
+        }
+        SessionInboundMessage::PluginSourceUpdateApply(payload) => {
+            services
+                .plugin
+                .handle(&ctx, PluginRequest::UpdateApply(payload))
                 .await;
         }
         SessionInboundMessage::PluginRpcInvoke(payload) => {

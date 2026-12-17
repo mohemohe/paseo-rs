@@ -28,7 +28,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Client-only request for upstream hosts. The Rust daemon does not accept this RPC.
+/// Wire request types for plugin source update RPCs. The daemon accepts the same
+/// shapes through `SessionInboundMessage::PluginSourceUpdatePreview/Apply`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum PluginUpdateRequest {
@@ -1596,6 +1597,10 @@ pub enum SessionInboundMessage {
     PluginDirectoryInspect(Box<PluginDirectoryInspectRequestPayload>),
     #[serde(rename = "plugin.source.install.request")]
     PluginSourceInstall(Box<PluginSourceInstallRequestPayload>),
+    #[serde(rename = "plugin.source.update.preview.request")]
+    PluginSourceUpdatePreview(Box<PluginSourceUpdatePreviewRequestPayload>),
+    #[serde(rename = "plugin.source.update.apply.request")]
+    PluginSourceUpdateApply(Box<PluginSourceUpdateApplyRequestPayload>),
     #[serde(rename = "plugin.rpc.invoke.request")]
     PluginRpcInvoke(Box<PluginRpcInvokeRequestPayload>),
     #[serde(rename = "plugin.rpc.subscribe.request")]
@@ -5287,6 +5292,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "plugin.directory.install.request"
                         | "plugin.directory.inspect.request"
                         | "plugin.source.install.request"
+                        | "plugin.source.update.preview.request"
+                        | "plugin.source.update.apply.request"
                         | "plugin.rpc.invoke.request"
                         | "plugin.rpc.subscribe.request"
                         | "plugin.reload.request"
@@ -6019,6 +6026,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::PluginDirectoryInstall(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginDirectoryInspect(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginSourceInstall(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginSourceUpdatePreview(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginSourceUpdateApply(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginRpcInvoke(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginRpcSubscribe(payload) => Some(&payload.request_id),
         SessionInboundMessage::PluginReload(payload)
