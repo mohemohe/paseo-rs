@@ -189,6 +189,24 @@ pub(crate) fn open_folder(s: &mut State, path: String, tx: &mut Tx) {
     }
 }
 
+/// Opens a folder in the system file manager when this host has one; no wake callback, for
+/// callers that do not hold a `Tx`. Returns whether opening was attempted.
+pub(crate) fn open_folder_now(s: &mut State, path: String) -> bool {
+    if !(s.live_mode && s.row_actions.local && s.is_connected()) {
+        return false;
+    }
+    match editors::open_folder(path) {
+        Ok(result) => {
+            s.row_actions.finder.push(result);
+        }
+        Err(_) => {
+            let msg = tr(s.settings.lang(), "Couldn't open folder");
+            toast(s, msg);
+        }
+    }
+    true
+}
+
 pub(crate) fn poll_finder(state: &mut State, tx: &mut Tx) -> bool {
     use std::sync::mpsc::TryRecvError;
     let changed = crate::sidebar_project_menu::poll(state, tx);
