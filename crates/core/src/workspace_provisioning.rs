@@ -1737,6 +1737,25 @@ fn fetch_verified_change_request_ref<R: ProcessRunner>(
     if !commit.eq_ignore_ascii_case(expected) {
         return delete_temp_ref(None);
     }
+    // Older Git releases may treat a dangling symbolic destination as absent in
+    // `create` under `no-deref` and overwrite the symref, so reject it up front.
+    match git.git_output(cwd, &["symbolic-ref", "--quiet", destination]) {
+        Ok(output) if output.status.success() => {
+            let error = io::Error::other(format!(
+                "destination ref {destination} is an existing symbolic ref"
+            ));
+            return delete_temp_ref(Some(error));
+        }
+        Ok(output) if output.status.code() == Some(1) => {}
+        Ok(output) => {
+            let error = io::Error::other(format!(
+                "failed to inspect destination ref {destination}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+            return delete_temp_ref(Some(error));
+        }
+        Err(error) => return delete_temp_ref(Some(error)),
+    }
     let update_command = if destination.starts_with("refs/heads/") {
         "create"
     } else {
@@ -3032,6 +3051,13 @@ mod tests {
                         stderr: Vec::new(),
                     });
                 }
+                if args.first().copied() == Some("symbolic-ref") {
+                    return Ok(Output {
+                        status: ExitStatus::from_raw(1 << 8),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
                 assert_eq!(args.first().copied(), Some("rev-parse"), "{args:?}");
                 let sha = self.fetched.lock().unwrap().pop_front().flatten();
                 Ok(Output {
@@ -3176,6 +3202,11 @@ mod tests {
                             stderr: Vec::new(),
                         })
                     }
+                    Some("symbolic-ref") => Ok(Output {
+                        status: ExitStatus::from_raw(1 << 8),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    }),
                     Some("update-ref") => {
                         self.ref_updates.lock().unwrap().push(args.join(" "));
                         Ok(Output {
