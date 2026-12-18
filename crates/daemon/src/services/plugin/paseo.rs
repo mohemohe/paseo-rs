@@ -1339,14 +1339,14 @@ impl HostScope {
         }
     }
 
-    fn complete_reconnect(self: &Arc<Self>, opened: OpenedRoute) -> Result<(), OpenedRoute> {
+    fn complete_reconnect(self: &Arc<Self>, opened: OpenedRoute) -> Result<(), Box<OpenedRoute>> {
         let mut actions: Vec<(PaseoDeliver, PaseoDelivery)> = Vec::new();
         let mut restore_wires = Vec::new();
         let outbound = opened.outbound.clone();
         {
             let mut state = self.lock_state();
             if state.closed {
-                return Err(opened);
+                return Err(Box::new(opened));
             }
             state.reconnecting = false;
             self.install_route(opened);
@@ -1715,7 +1715,7 @@ async fn reconnect_host_scope(scope: Arc<HostScope>) {
             Ok(opened) => match scope.complete_reconnect(opened) {
                 Ok(()) => return,
                 Err(opened) => {
-                    close_opened_route(opened).await;
+                    close_opened_route(*opened).await;
                     return;
                 }
             },
@@ -4096,12 +4096,13 @@ mod tests {
                 "serverId": "server-b",
             })
         );
-        let hosts = host
-            .hosts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(hosts.len(), 1, "remote open must not register a new scope");
-        drop(hosts);
+        {
+            let hosts = host
+                .hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(hosts.len(), 1, "remote open must not register a new scope");
+        }
 
         let open_host = Arc::clone(&host);
         let open_services = Arc::clone(&services);
