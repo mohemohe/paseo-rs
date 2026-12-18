@@ -715,8 +715,9 @@ impl WorkspaceService {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         let port = match worktree_port(Path::new(root)) {
             Some(p) => p,
             None => free_port()?,
@@ -781,6 +782,7 @@ impl WorkspaceService {
             });
         }
         let entries = state.workspaces.entry(id.into()).or_default();
+        #[cfg(unix)]
         let pid = child.id().expect("just spawned");
         let (cancel, mut stop) = watch::channel(false);
         let r = entries.entry(name.into()).or_default();
@@ -800,6 +802,7 @@ impl WorkspaceService {
                 }
             };
             // A shell can exit with background jobs still in its process group.
+            #[cfg(unix)]
             let _ = Command::new("/bin/kill")
                 .arg("-KILL")
                 .arg(format!("-{pid}"))

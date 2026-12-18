@@ -736,8 +736,9 @@ async fn execute(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
             .kill_on_drop(true);
+        #[cfg(unix)]
+        shell.process_group(0);
         snapshot.detail.commands.push(WorktreeSetupCommandSnapshot {
             index: index as u64 + 1,
             command,
@@ -776,6 +777,7 @@ async fn run_command(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<i32, String> {
     let mut child = shell.spawn().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let pid = child.id().expect("new child");
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -785,6 +787,7 @@ async fn run_command(
         let bytes = tokio::select! {
             _ = stop.changed() => {
                 // The shell and its descendants share a dedicated process group.
+                #[cfg(unix)]
                 let _ = Command::new("/bin/kill")
                     .arg("-KILL").arg(format!("-{pid}")).status().await;
                 let _ = child.kill().await;

@@ -3,6 +3,7 @@ use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -377,13 +378,13 @@ fn load_ignored_paths(
 ) -> HashSet<PathBuf> {
     let deadline = Instant::now() + Duration::from_secs(10);
     super::process::strip_daemon_password(&mut command);
-    let Ok(mut child) = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    let Ok(mut child) = command.spawn() else {
         return HashSet::new();
     };
     // Drain large listings concurrently. Keep the group leader unreaped until EOF
@@ -413,6 +414,7 @@ fn load_ignored_paths(
             Err(_) => break,
         }
     }
+    #[cfg(unix)]
     let _ = Command::new("/bin/kill")
         .arg("-KILL")
         .arg(format!("-{}", child.id()))
