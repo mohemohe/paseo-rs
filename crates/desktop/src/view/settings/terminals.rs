@@ -14,27 +14,7 @@ pub(crate) struct TerminalProfileEdit {
 
 fn profiles(state: &State) -> Vec<Value> {
     // As in host-page.tsx, an absent list uses the built-ins, while [] stays empty.
-    state
-        .remote_settings
-        .daemon_config
-        .as_ref()
-        .and_then(|c| c["terminalProfiles"].as_array())
-        .cloned()
-        .unwrap_or_else(|| {
-            [
-                ("claude", "Claude Code", "{{{prompt}}}"),
-                ("codex", "Codex", "{{{prompt}}}"),
-                ("opencode", "OpenCode", "--prompt={{{prompt}}}"),
-                ("pi", "Pi", "{{{prompt}}}"),
-            ]
-            .into_iter()
-            .map(|(id, name, arg)| {
-                json!({
-                    "id":id, "name":name, "command":id, "args":[arg], "icon":id
-                })
-            })
-            .collect()
-        })
+    crate::terminal::profile_values(state.remote_settings.daemon_config.as_ref())
 }
 
 fn args_line(profile: &Value) -> String {

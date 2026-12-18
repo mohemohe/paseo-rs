@@ -9,6 +9,11 @@ mod file_bytes;
 pub use file_bytes::FileBytes;
 mod shared;
 pub use shared::SharedDaemonConnection;
+mod terminals;
+pub use terminals::{
+    CreateTerminalOptions, ObservedTerminals, TerminalStreamChunk, TerminalStreamEvent,
+    TerminalStreamRouter,
+};
 mod transport;
 use crate::transport::DaemonWebSocket;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -856,6 +861,9 @@ impl DaemonClient {
         bytes: &[u8],
         pending: Option<&str>,
     ) -> Result<Option<Vec<u8>>, ClientError> {
+        if self.queue_terminal_frame(bytes) {
+            return Ok(None);
+        }
         match decode_plugin_frame(bytes) {
             Ok(PluginFrame::Output {
                 request_id,
@@ -917,6 +925,8 @@ pub struct DaemonClient {
     server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
     unrecognized_frames: u64,
+    /// Terminal stream frames, queued once a terminal subscription was requested.
+    terminal_frames: Option<VecDeque<terminals::TerminalStreamChunk>>,
     route: Option<Box<Route>>,
     shared: Option<shared::SharedHandle>,
 }
@@ -1134,6 +1144,7 @@ impl DaemonClient {
                                 plugin_subscriptions: BTreeMap::new(),
                                 plugin_sequence: 0,
                                 unrecognized_frames: 0,
+                                terminal_frames: None,
                                 route: None,
                                 shared: None,
                             });
@@ -3666,6 +3677,8 @@ fn default_capabilities(identity: &ClientIdentity, codecs: &[String]) -> HelloCa
     for key in [
         "plugin_binary_payloads",
         "agent_active_turn_behaviors",
+        // Replays are routed by `TerminalStreamRouter` (upstream `CLIENT_CAPS.terminalChunkedReplay`).
+        "terminal_chunked_replay",
         OWNED_SUBSCRIPTIONS_CAPABILITY,
         "projected_subagent_timeline",
         "workspace_setup_blocked",
@@ -4422,11 +4435,7 @@ mod tests {
         let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
         let capabilities = hello_json(&identity)["capabilities"].clone();
         assert_eq!(capabilities["binary_chunking_v1"], true);
-        for absent in [
-            "frame_codecs",
-            "terminal_chunked_replay",
-            "timeline_rewind_operations",
-        ] {
+        for absent in ["frame_codecs", "timeline_rewind_operations"] {
             assert!(
                 capabilities.get(absent).is_none(),
                 "{absent} must not be advertised: {capabilities}"
@@ -4434,6 +4443,7 @@ mod tests {
         }
         for present in [
             "plugin_binary_payloads",
+            "terminal_chunked_replay",
             "provider_subagents",
             "projected_subagent_timeline",
             "owned_subscriptions",
@@ -4765,6 +4775,96 @@ mod tests {
                 PluginRpcOutput::Json(input)
             );
         }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_frames_queue_after_subscribe_and_route_by_slot() {
+        use paseo_protocol::TerminalClientMessage;
+        use paseo_protocol::binary_frames::{TerminalStreamOpcode, encode_terminal_stream_frame};
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_frames(OWNED_SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            let frame = |opcode, slot, payload: &[u8]| {
+                Message::binary(encode_terminal_stream_frame(opcode, slot, payload))
+            };
+            match kind {
+                "subscribe_terminal_request" => {
+                    assert_eq!(request["message"]["terminalId"], "term-1");
+                    vec![
+                        Message::text(session_frame(json!({
+                            "type":"subscribe_terminal_response",
+                            "payload":{"terminalId":"term-1","slot":2,"subscriptionId":"sub-t","error":null,"requestId":id}
+                        }))),
+                        frame(TerminalStreamOpcode::Restore, 2, b"$ "),
+                        frame(TerminalStreamOpcode::Output, 7, b"other"),
+                    ]
+                }
+                "terminal_input" => {
+                    assert_eq!(
+                        request["message"]["message"],
+                        json!({"type":"resize","rows":24,"cols":80,"intent":"claim"})
+                    );
+                    vec![frame(TerminalStreamOpcode::Output, 2, b"ls")]
+                }
+                "subscription.release.request" => vec![Message::text(session_frame(json!({
+                    "type":"subscription.release.response","payload":{"requestId":id,"subscriptionId":"sub-t"}
+                })))],
+                _ => panic!("unexpected {kind}"),
+            }
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        assert!(client.take_terminal_frames().is_empty());
+        let paseo_protocol::SubscribeTerminalResponsePayload::Success(success) =
+            client.subscribe_terminal("term-1", None).await.unwrap()
+        else {
+            panic!("expected a slot")
+        };
+        assert_eq!(success.slot, 2);
+        let mut router = TerminalStreamRouter::default();
+        router.attach(success.slot, "term-1");
+        client
+            .send_terminal_input(
+                "term-1",
+                TerminalClientMessage::Resize {
+                    rows: 24,
+                    cols: 80,
+                    intent: Some(paseo_protocol::TerminalSizeIntent::Claim),
+                },
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while events.len() < 4 {
+            let _ = tokio::time::timeout(TEST_TIMEOUT, client.next_frame())
+                .await
+                .expect("terminal output");
+            for chunk in client.take_terminal_frames() {
+                events.extend(router.route(chunk));
+            }
+        }
+        assert_eq!(
+            events,
+            [
+                ("term-1".to_owned(), TerminalStreamEvent::ReplayBegin(None)),
+                (
+                    "term-1".to_owned(),
+                    TerminalStreamEvent::ReplayData(b"$ ".to_vec())
+                ),
+                ("term-1".to_owned(), TerminalStreamEvent::ReplayEnd),
+                (
+                    "term-1".to_owned(),
+                    TerminalStreamEvent::Output(b"ls".to_vec())
+                ),
+            ]
+        );
+        client
+            .unsubscribe_terminal("term-1", success.subscription_id.as_deref())
+            .await
+            .unwrap();
         client.close().await;
         server.await.unwrap();
     }

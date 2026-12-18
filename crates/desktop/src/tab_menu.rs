@@ -137,6 +137,15 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
         })
         .count();
     let agents = tabs.iter().filter_map(|tab| archive_id(s, tab)).count();
+    let terminals = tabs
+        .iter()
+        .filter(|tab| matches!(tab, Slot::Other(WorkspaceTab::Terminal { .. })))
+        .count();
+    // Upstream `closeTerminalMessage`.
+    let terminal_notice = tr(
+        lang,
+        "このターミナルで実行中のプロセスはすぐに停止されます。",
+    );
     if pane {
         let others = tabs.len() - agents;
         let mut message = match (agents, others) {
@@ -161,6 +170,10 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
                 &[&unsaved.to_string()],
             ));
         }
+        if terminals > 0 {
+            message.push_str("\n\n");
+            message.push_str(terminal_notice);
+        }
         return Some(CloseWarning {
             title: tr(lang, "ペインを閉じますか？"),
             message,
@@ -173,7 +186,12 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
             .is_some_and(AgentSession::turn_running)
     });
     if modified == 0 && !running && dirty_files.is_empty() {
-        return None;
+        // Upstream confirms closing a terminal tab: its process is killed.
+        return (terminals > 0).then(|| CloseWarning {
+            title: tr(lang, "ターミナルを閉じますか？"),
+            message: terminal_notice.to_owned(),
+            action: tr(lang, "閉じる"),
+        });
     }
     let mut message = String::new();
     let mut append = |part: &str| {
@@ -221,6 +239,9 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
                 &dirty_files.join(tr(lang, "、")),
             ],
         ));
+    }
+    if terminals > 0 {
+        append(terminal_notice);
     }
     Some(CloseWarning {
         title: if running {
@@ -293,6 +314,14 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
     if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents)) {
         tabs.retain(|tab| archive_id(s, tab).is_none());
     }
+    let terminals: Vec<String> = tabs
+        .iter()
+        .filter_map(|tab| match tab {
+            Slot::Other(WorkspaceTab::Terminal { terminal_id }) => Some(terminal_id.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::terminal::closed(s, &terminals);
     finish_close(s, tabs, false);
 }
 

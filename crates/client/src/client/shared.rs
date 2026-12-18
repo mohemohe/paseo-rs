@@ -309,6 +309,7 @@ impl SharedDaemonConnection {
             server_info: self.inner.server_info.clone(),
             request_timeout: self.inner.request_timeout,
             unrecognized_frames: 0,
+            terminal_frames: None,
             route: None,
             shared: Some(SharedHandle {
                 inner: self.inner.clone(),

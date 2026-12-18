@@ -385,6 +385,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::Track(event) => state.apply_track(event),
+            BridgeEvent::Terminal(event) => crate::terminal::apply(state, event, seconds, tx),
             BridgeEvent::ServerIdentity {
                 supports_rewind,
                 agent_history_search,
@@ -494,6 +495,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::ManagerConfigChanged { server_id, config } => {
                 composer::update_profiles(state, &server_id, &config);
+                crate::terminal::remember_config(state, &server_id, &config);
                 if state.managed_host.is_none()
                     && state.settings_target_server_id() == Some(&server_id)
                 {
@@ -619,6 +621,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::HostDaemonConfig { server_id, result } => {
                 if let Ok(config) = &result {
                     composer::update_profiles(state, &server_id, config);
+                    crate::terminal::remember_config(state, &server_id, config);
                 }
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
@@ -656,6 +659,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 if let Ok(config) = &config {
                     composer::update_profiles(state, &server_id, config);
+                    crate::terminal::remember_config(state, &server_id, config);
                 }
                 if let Some(info) = &info
                     && info.server_id == server_id
@@ -810,6 +814,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.permission_responses.clear();
                 state.remote_permission_responses.clear();
                 state.clear_tracks();
+                // A new session opens its own terminal connection.
+                crate::terminal::disconnected(state);
                 state.connection = status;
                 if !connected {
                     state.remote_settings = Default::default();
@@ -1563,6 +1569,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::sidebar_archive::tick(state, tx);
     crate::notifications::poll(state, tx);
+    changed |= crate::terminal::poll(state, seconds, tx);
     state.flush_layout();
     changed
 }

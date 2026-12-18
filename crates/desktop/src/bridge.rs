@@ -110,6 +110,8 @@ mod navigation;
 mod project_sync;
 mod setup;
 pub use setup::{SetupCommand, SetupUpdate};
+mod terminals;
+pub use terminals::{TerminalCommand, TerminalEvent};
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
 mod recovery;
@@ -719,6 +721,7 @@ pub enum BridgeCommand {
         supported: bool,
     },
     Track(TrackCommand),
+    Terminal(TerminalCommand),
     ArchiveAgents(Vec<String>),
     RenameAgent {
         agent_id: String,
@@ -1270,6 +1273,8 @@ impl std::fmt::Debug for BridgeCommand {
             Self::Setup(_) => formatter.write_str("Setup"),
             Self::WatchSetup(_) => formatter.write_str("WatchSetup"),
             Self::Track(_) => formatter.write_str("Track"),
+            // Terminal input is what the user types: keep it out of logs.
+            Self::Terminal(_) => formatter.write_str("Terminal"),
             Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
@@ -2635,6 +2640,7 @@ pub enum BridgeEvent {
         agent_id: String,
     },
     Track(TrackEvent),
+    Terminal(TerminalEvent),
     AgentArchiveFinished {
         agent_id: String,
         error: Option<String>,
@@ -5734,6 +5740,11 @@ fn drain_disconnected_commands(
                     let _ = emit(events, waker, event);
                 }
             }
+            Ok(BridgeCommand::Terminal(command)) => {
+                if let Some(event) = terminals::disconnected_event(lang, command) {
+                    let _ = emit(events, waker, BridgeEvent::Terminal(event));
+                }
+            }
             Ok(BridgeCommand::Track(command)) => {
                 let _ = emit(
                     events,
@@ -7345,6 +7356,8 @@ async fn run_connected(
         events.clone(),
         waker.clone(),
     );
+    let mut terminals =
+        terminals::Terminals::new(checkout_connector.clone(), events.clone(), waker.clone());
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     // Wait for capacity without blocking delivery of control replies or directory updates.
@@ -8415,6 +8428,7 @@ async fn run_connected(
                                 emit(&events, &waker, event);
                             });
                         }
+                        Ok(BridgeCommand::Terminal(command)) => terminals.command(command),
                         Ok(BridgeCommand::Track(command)) => {
                             if matches!(command, TrackCommand::Detach { .. })
                                 && !tracks::supports_detach(&events_client)
