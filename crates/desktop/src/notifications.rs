@@ -21,9 +21,12 @@ pub(crate) struct NotificationTarget {
     pub agent_id: String,
 }
 
+#[cfg(any(target_os = "macos", test))]
 const SERVER_ID_KEY: &str = "serverId";
+#[cfg(any(target_os = "macos", test))]
 const AGENT_ID_KEY: &str = "agentId";
 
+#[cfg(any(target_os = "macos", test))]
 fn user_info_field<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
     pairs
         .iter()
@@ -33,6 +36,7 @@ fn user_info_field<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a s
 }
 
 /// Parses the `userInfo` dictionary of a clicked notification into its navigation target.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_target_user_info(pairs: &[(String, String)]) -> Option<NotificationTarget> {
     Some(NotificationTarget {
         server_id: user_info_field(pairs, SERVER_ID_KEY)?.to_owned(),
@@ -49,6 +53,7 @@ pub(crate) fn set_click_waker(waker: rune::Waker) {
 }
 
 /// Records a click on the notification delegate's queue and wakes the UI thread.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn clicked_pairs(pairs: &[(String, String)]) {
     let Some(target) = parse_target_user_info(pairs) else {
         return;
