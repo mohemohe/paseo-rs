@@ -1,0 +1,397 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag, or commit SHA to build'
+        required: false
+        default: 'main'
+        type: string
+      draft:
+        description: 'Create as draft release (non-tag refs always create a draft release)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.ref || 'main') || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      version: ${{ steps.metadata.outputs.version }}
+      app_version: ${{ steps.metadata.outputs.app_version }}
+      release_name: ${{ steps.metadata.outputs.release_name }}
+      draft: ${{ steps.metadata.outputs.draft }}
+      prerelease: ${{ steps.metadata.outputs.prerelease }}
+      commit: ${{ steps.metadata.outputs.commit }}
+      rust_toolchain: ${{ steps.metadata.outputs.rust_toolchain }}
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref || 'main') || github.ref }}
+          persist-credentials: false
+
+      - name: Resolve version and toolchain
+        id: metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          GITHUB_REF_NAME_VALUE: ${{ github.ref_name }}
+          DISPATCH_REF: ${{ inputs.ref }}
+          DISPATCH_DRAFT: ${{ inputs.draft }}
+        run: |
+          NUMERIC='(0|[1-9][0-9]*)'
+          PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          TAG_PATTERN="^v${NUMERIC}\\.${NUMERIC}\\.${NUMERIC}(-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)?$"
+
+          WORKSPACE_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          WORKSPACE_APP_VERSION="${WORKSPACE_VERSION%%[-+]*}"
+          RUST_TOOLCHAIN="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+
+          if [[ -z "$RUST_TOOLCHAIN" ]]; then
+            echo '::error::Could not read toolchain.channel from rust-toolchain.toml.'
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == 'push' && "$GITHUB_REF_VALUE" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME_VALUE"
+            if [[ ! "$TAG" =~ $TAG_PATTERN ]]; then
+              echo '::error::Use a SemVer tag such as v0.1.0 or v0.1.0-rc.1.'
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            APP_VERSION="${VERSION%%-*}"
+            RELEASE_NAME="Paseo.rs ${TAG}"
+            DRAFT='false'
+            PRERELEASE='false'
+            if [[ "$VERSION" == *-* ]]; then
+              PRERELEASE='true'
+            fi
+          elif [[ "$EVENT_NAME" == 'workflow_dispatch' && "$DISPATCH_REF" =~ $TAG_PATTERN ]]; then
+            TAG="$DISPATCH_REF"
+            VERSION="${TAG#v}"
+            APP_VERSION="${VERSION%%-*}"
+            RELEASE_NAME="Paseo.rs ${TAG}"
+            DRAFT='true'
+            if [[ "$DISPATCH_DRAFT" == 'false' ]]; then
+              DRAFT='false'
+            fi
+            PRERELEASE='false'
+            if [[ "$VERSION" == *-* ]]; then
+              PRERELEASE='true'
+            fi
+          else
+            TIMESTAMP="$(TZ=Asia/Tokyo date +'%Y%m%d%H%M%S')"
+            TAG="$TIMESTAMP"
+            VERSION="$TIMESTAMP"
+            APP_VERSION="$WORKSPACE_APP_VERSION"
+            RELEASE_NAME="Paseo.rs ${TIMESTAMP}"
+            DRAFT='true'
+            PRERELEASE='false'
+          fi
+
+          COMMIT="$(git rev-parse HEAD)"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "app_version=${APP_VERSION}"
+            echo "release_name=${RELEASE_NAME}"
+            echo "draft=${DRAFT}"
+            echo "prerelease=${PRERELEASE}"
+            echo "commit=${COMMIT}"
+            echo "rust_toolchain=${RUST_TOOLCHAIN}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release metadata:"
+          echo "  tag=${TAG}"
+          echo "  version=${VERSION}"
+          echo "  app_version=${APP_VERSION}"
+          echo "  release_name=${RELEASE_NAME}"
+          echo "  draft=${DRAFT}"
+          echo "  prerelease=${PRERELEASE}"
+          echo "  commit=${COMMIT}"
+          echo "  rust_toolchain=${RUST_TOOLCHAIN}"
+
+  build-macos:
+    name: Build, sign, and notarize macOS (arm64)
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      NOTARY_PROFILE: paseo-release
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_toolchain }}
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          shared-key: release-macos-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Import signing certificate and notarization credentials
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          MACOS_CERTIFICATE_NAME: ${{ secrets.MACOS_CERTIFICATE_NAME }}
+          KEYCHAIN_PWD: ${{ secrets.KEYCHAIN_PWD }}
+          NOTARIZATION_APPLE_ID: ${{ secrets.NOTARIZATION_APPLE_ID }}
+          NOTARIZATION_TEAM_ID: ${{ secrets.NOTARIZATION_TEAM_ID }}
+          NOTARIZATION_PASSWORD: ${{ secrets.NOTARIZATION_PASSWORD }}
+        run: |
+          for NAME in MACOS_CERTIFICATE MACOS_CERTIFICATE_PWD MACOS_CERTIFICATE_NAME KEYCHAIN_PWD NOTARIZATION_APPLE_ID NOTARIZATION_TEAM_ID NOTARIZATION_PASSWORD; do
+            if [[ -z "${!NAME}" ]]; then
+              echo "::error::Missing required secret: $NAME"
+              exit 1
+            fi
+          done
+          if [[ "$MACOS_CERTIFICATE_NAME" != 'Developer ID Application: '* ]]; then
+            echo '::error::MACOS_CERTIFICATE_NAME must be a Developer ID Application identity.'
+            exit 1
+          fi
+          umask 077
+          KEYCHAIN_PATH="$RUNNER_TEMP/paseo-release.keychain-db"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          CERTIFICATE_PATH="$RUNNER_TEMP/paseo-certificate.p12"
+          trap 'rm -f "$CERTIFICATE_PATH"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$CERTIFICATE_PATH"
+          security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security import "$CERTIFICATE_PATH" -k "$KEYCHAIN_PATH" \
+            -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "$HOME/Library/Keychains/login.keychain-db"
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+            --keychain "$KEYCHAIN_PATH" \
+            --apple-id "$NOTARIZATION_APPLE_ID" \
+            --team-id "$NOTARIZATION_TEAM_ID" \
+            --password "$NOTARIZATION_PASSWORD"
+
+      - name: Build, sign, notarize, and package macOS DMG
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_CERTIFICATE_NAME }}
+        run: bash scripts/build-macos-release.sh --signed
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-release
+          path: |
+            dist/release/macos/Paseo.rs-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
+            dist/release/macos/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Cleanup signing credentials
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/paseo-release.keychain-db"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH"
+          fi
+          rm -f "$RUNNER_TEMP/paseo-certificate.p12"
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libvulkan-dev libdbus-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_toolchain }}
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          shared-key: release-linux-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and package Linux archive
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/build-linux-release.sh
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-release
+          path: |
+            dist/release/linux/Paseo.rs-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz
+            dist/release/linux/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_toolchain }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          shared-key: release-windows-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and package Windows archive
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: pwsh -NoProfile -File scripts/build-windows-release.ps1
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-release
+          path: |
+            dist/release/windows/Paseo.rs-${{ needs.prepare.outputs.version }}-windows-x86_64.zip
+            dist/release/windows/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Create GitHub Release
+    needs: [prepare, build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos-release
+          path: artifacts/macos
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-release
+          path: artifacts/linux
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-release
+          path: artifacts/windows
+
+      - name: Verify and collect release assets
+        working-directory: artifacts
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          (cd macos && sha256sum --check SHA256SUMS.txt)
+          (cd linux && sha256sum --check SHA256SUMS.txt)
+          (cd windows && sha256sum --check SHA256SUMS.txt)
+          cp "macos/Paseo.rs-${VERSION}-macos-arm64.dmg" .
+          cp "linux/Paseo.rs-${VERSION}-linux-x86_64.tar.gz" .
+          cp "windows/Paseo.rs-${VERSION}-windows-x86_64.zip" .
+          cat macos/SHA256SUMS.txt linux/SHA256SUMS.txt windows/SHA256SUMS.txt > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ needs.prepare.outputs.commit }}
+          name: ${{ needs.prepare.outputs.release_name }}
+          draft: ${{ needs.prepare.outputs.draft == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            - macOS (Apple Silicon): `Paseo.rs-${{ needs.prepare.outputs.version }}-macos-arm64.dmg` を開き、`Paseo.rs.app` を Applications にドラッグしてください（署名・公証済み、`Contents/MacOS/paseo-rs` CLI 同梱）。
+            - Linux (x86_64): `Paseo.rs-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz` を展開し、`paseo-desktop` または `paseo-rs` を実行してください（未署名、`paseo-plugin-host` 同梱）。
+            - Windows (x86_64): `Paseo.rs-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` を展開し、`paseo-desktop.exe` または `paseo-rs.exe` を実行してください（未署名、`paseo-plugin-host.exe` 同梱）。
+
+            ダウンロードしたファイルの SHA-256 は `SHA256SUMS.txt` で確認できます。
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/Paseo.rs-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
+            artifacts/Paseo.rs-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz
+            artifacts/Paseo.rs-${{ needs.prepare.outputs.version }}-windows-x86_64.zip
+            artifacts/SHA256SUMS.txt
