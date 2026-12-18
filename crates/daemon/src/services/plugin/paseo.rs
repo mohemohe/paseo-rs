@@ -1260,9 +1260,6 @@ impl HostScope {
                     Pending::Request { tx, .. } => drop(tx),
                     Pending::Subscribe {
                         subscription_id, ..
-                    }
-                    | Pending::Restore {
-                        subscription_id, ..
                     } => {
                         if let Some(sub) = state.subs.remove(&subscription_id) {
                             if let Some(remote_id) = &sub.remote_id {
@@ -1280,6 +1277,11 @@ impl HostScope {
                             ));
                         }
                     }
+                    // A restore that loses its route is retried by the next
+                    // reconnect; keep the established subscription in `subs`.
+                    // Its `remote_id` and `remote_subs` entries are cleared
+                    // below with the other surviving subscriptions.
+                    Pending::Restore { .. } => {}
                 }
             }
             let close_ids: Vec<u64> = state
@@ -2921,9 +2923,9 @@ async fn start_request(
             let wire = encode_ws_inbound(&WSInboundMessage::Session { message: inbound })
                 .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
             let rx = scope.begin_request(request_id, response_type)?;
-            if scope.send_wire(wire).is_err() {
+            if let Err(error) = scope.send_wire(wire) {
                 scope.cancel_request(request_id);
-                return Err(HOST_CLIENT_CLOSED.to_owned());
+                return Err(error);
             }
             Ok(RequestStream::Remote {
                 scope: Arc::clone(scope),
@@ -4165,6 +4167,148 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error, "Host server-1 is offline");
+    }
+
+    fn test_opened_route(route_id: &str) -> OpenedRoute {
+        let (disconnect, disconnect_rx) = watch::channel(false);
+        let (outbound, frames) = outbound_channel(4, disconnect_rx.clone());
+        let ctx = SessionContext::new(1, outbound, disconnect_rx);
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel::<String>();
+        OpenedRoute {
+            route_id: route_id.to_owned(),
+            ctx,
+            disconnect,
+            frames,
+            outbound: wire_tx,
+            wire_rx,
+        }
+    }
+
+    #[tokio::test]
+    async fn route_lost_during_restore_keeps_subscription_for_next_reconnect() {
+        let (scope, mut wire_rx) = test_host_scope_with_route();
+        let (deliveries_tx, deliveries_rx) = std::sync::mpsc::channel();
+        let deliveries_tx = Mutex::new(deliveries_tx);
+        let deliver: PaseoDeliver = Arc::new(move |delivery| {
+            deliveries_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .send(delivery)
+                .is_ok()
+        });
+        let request = BuildSubscription {
+            inbound: serde_json::from_value(json!({
+                "type": "session.events.set_subscription.request",
+                "requestId": "sub-req",
+                "events": ["project.update"]
+            }))
+            .unwrap(),
+            response_type: "session.events.set_subscription.response",
+            request_id: "sub-req".into(),
+            creation_key: None,
+        };
+        scope
+            .start_subscription(9, &request, Arc::clone(&deliver))
+            .unwrap();
+        let _ = wire_rx.recv().await.unwrap();
+        scope.handle_message(json!({
+            "type": "session.events.set_subscription.response",
+            "payload": {"requestId": "sub-req", "subscriptionId": "remote-sub"}
+        }));
+        assert!(matches!(
+            deliveries_rx.try_recv(),
+            Ok(PaseoDelivery::Subscribed {
+                subscription_id: 9,
+                ..
+            })
+        ));
+
+        scope.handle_route_lost("route-1");
+        assert!(
+            scope
+                .complete_reconnect(test_opened_route("route-2"))
+                .is_ok()
+        );
+        {
+            let state = scope.lock_state();
+            assert!(
+                state.pending.values().any(|pending| matches!(
+                    pending,
+                    Pending::Restore {
+                        subscription_id: 9,
+                        ..
+                    }
+                )),
+                "expected pending restore after reconnect"
+            );
+        }
+
+        scope.handle_route_lost("route-2");
+        {
+            let state = scope.lock_state();
+            assert!(state.pending.is_empty());
+            assert!(state.remote_subs.is_empty());
+            let sub = state
+                .subs
+                .get(&9)
+                .expect("subscription kept after restore loss");
+            assert_eq!(sub.remote_id, None);
+        }
+        assert!(
+            !deliveries_rx
+                .try_iter()
+                .any(|delivery| matches!(delivery, PaseoDelivery::Closed { .. })),
+            "restore loss must not close the subscription"
+        );
+
+        assert!(
+            scope
+                .complete_reconnect(test_opened_route("route-3"))
+                .is_ok()
+        );
+        {
+            let state = scope.lock_state();
+            assert!(
+                state.pending.values().any(|pending| matches!(
+                    pending,
+                    Pending::Restore {
+                        subscription_id: 9,
+                        ..
+                    }
+                )),
+                "expected restore retry on the next reconnect"
+            );
+            assert!(state.subs.contains_key(&9));
+        }
+    }
+
+    #[tokio::test]
+    async fn start_request_surfaces_send_wire_offline_error() {
+        let (scope, _wire_rx) = test_host_scope_with_route();
+        scope
+            .route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let inbound = serde_json::from_value(json!({
+            "type": "session.events.set_subscription.request",
+            "requestId": "req-1",
+            "events": ["project.update"]
+        }))
+        .unwrap();
+        let Err(error) = start_request(
+            &Backend::Host(Arc::clone(&scope)),
+            inbound,
+            "req-1",
+            "session.events.set_subscription.response",
+        )
+        .await
+        else {
+            panic!("start_request without a route must fail");
+        };
+        assert_eq!(error, "Host server-1 is offline");
+        assert_ne!(error, HOST_CLIENT_CLOSED);
+        assert!(scope.lock_state().pending.is_empty());
     }
 
     #[tokio::test]
