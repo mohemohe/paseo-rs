@@ -2008,6 +2008,241 @@ fn write_host_client_plugin(home: &Path, source: &Path) {
     std::fs::write(source.join("index.server.ts"), HOST_CLIENT_SOURCE).unwrap();
 }
 
+const HOST_CLIENT_RECONNECT_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const reconnect = defineRpc({
+    name: "host_client_reconnect",
+    input: z.object({
+        remoteServerId: z.string(),
+        registrationId: z.string(),
+        remoteCwd: z.string(),
+    }),
+    output: z.unknown(),
+});
+function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+export default function contribute(server) {
+    server.handle(reconnect, async ({ remoteServerId, registrationId, remoteCwd }, { paseo }) => {
+        const results = {};
+        try {
+            const remote = await paseo.hosts.client(remoteServerId);
+            const before = await remote.hosts.list();
+            results.beforeSelf = before.self.serverId;
+            const observation = remote.hosts.observe();
+            const observationSnapshot = await observation.ready;
+            results.observationSelf = observationSnapshot.self
+                ? observationSnapshot.self.serverId
+                : null;
+            const hostUpdates = [];
+            observation.subscribe({
+                update(message) {
+                    if (message && message.type) hostUpdates.push(message.type);
+                },
+            });
+            const listed = await remote.workspaces.list({ subscribe: {} });
+            const workspaceUpdates = [];
+            listed.subscription.subscribe({
+                update(message) {
+                    if (message && message.type === "workspace_update") {
+                        workspaceUpdates.push(message);
+                    }
+                },
+            });
+
+            await paseo.hosts.update(registrationId, { enabled: false });
+            let offlineError = null;
+            for (let attempt = 0; attempt < 60; attempt++) {
+                try {
+                    await remote.hosts.list();
+                } catch (error) {
+                    offlineError = error instanceof Error ? error.message : String(error);
+                    break;
+                }
+                await delay(100);
+            }
+            results.offlineError = offlineError;
+
+            await paseo.hosts.update(registrationId, { enabled: true });
+            let after = null;
+            let lastError = null;
+            for (let attempt = 0; attempt < 150; attempt++) {
+                try {
+                    after = await remote.hosts.list();
+                    break;
+                } catch (error) {
+                    lastError = error instanceof Error ? error.message : String(error);
+                }
+                await delay(200);
+            }
+            results.afterSelf = after ? after.self.serverId : null;
+            results.lastReconnectError = lastError;
+
+            let hostRestored = false;
+            for (let attempt = 0; attempt < 100; attempt++) {
+                if (hostUpdates.includes("hosts.list.response")) {
+                    hostRestored = true;
+                    break;
+                }
+                await delay(100);
+            }
+            results.hostRestored = hostRestored;
+            results.hostUpdateTypes = hostUpdates;
+
+            const created = await remote.workspaces.create({
+                source: { kind: "directory", path: remoteCwd },
+            });
+            results.createdId = created.id;
+            let workspaceUpdated = false;
+            for (let attempt = 0; attempt < 100; attempt++) {
+                if (workspaceUpdates.some((message) =>
+                    message.payload &&
+                    message.payload.workspace &&
+                    message.payload.workspace.id === created.id
+                )) {
+                    workspaceUpdated = true;
+                    break;
+                }
+                await delay(100);
+            }
+            results.workspaceUpdated = workspaceUpdated;
+            results.workspaceUpdateCount = workspaceUpdates.length;
+
+            await observation.release();
+            await listed.subscription.release();
+            await remote.dispose();
+        } catch (error) {
+            results.error = error instanceof Error ? error.message : String(error);
+        }
+        return results;
+    });
+    return () => {};
+}"#;
+
+fn write_host_client_reconnect_plugin(home: &Path, source: &Path) {
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "agents": {"providers": {"claude": {"command": ["/bin/sh"]}}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("paseo-plugin.json"),
+        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("index.server.ts"), HOST_CLIENT_RECONNECT_SOURCE).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_client_reconnects_after_temporary_link_loss() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_host_client_reconnect_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _info) = Client::connect_with_options(&daemon, None, false).await;
+
+    let target = tempfile::tempdir().unwrap();
+    let remote = start(target.path()).await;
+    let (mut remote_client, remote_info) = Client::connect_with_options(&remote, None, false).await;
+    let remote_server_id = remote_info["serverId"]
+        .as_str()
+        .expect("remote server id")
+        .to_owned();
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote_created = remote_client
+        .request(
+            json!({
+                "type":"workspace.create.request",
+                "source":{"kind":"directory","path": remote_dir.path()},
+            }),
+            "workspace.create.response",
+        )
+        .await;
+    assert!(
+        remote_created["workspace"]["id"].is_string(),
+        "{remote_created}"
+    );
+    let new_workspace_dir = tempfile::tempdir().unwrap();
+
+    let mut admin = Client::connect(&daemon, None).await;
+    let observed = admin
+        .request(
+            json!({"type":"hosts.list.request","observe":true}),
+            "hosts.list.response",
+        )
+        .await;
+    let subscription_id = observed["subscriptionId"]
+        .as_str()
+        .expect("hosts observation id")
+        .to_owned();
+    let added = admin
+        .request(
+            json!({
+                "type":"hosts.add.request",
+                "input":{"connection": remote.local_addr().to_string()},
+            }),
+            "hosts.add.response",
+        )
+        .await;
+    let registration_id = added["host"]["registrationId"]
+        .as_str()
+        .expect("host registration id")
+        .to_owned();
+    let online = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let change = admin.event("hosts.changed").await;
+            assert_eq!(change["subscriptionId"], subscription_id);
+            if let Some(host) = change["directory"]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["registrationId"] == registration_id && row["status"] == "online")
+            {
+                return host.clone();
+            }
+        }
+    })
+    .await
+    .expect("remote host online");
+    assert_eq!(online["serverId"], remote_server_id, "{online}");
+
+    install_plugin(&mut client, source.path()).await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(60),
+        invoke(
+            &mut client,
+            "host_client_reconnect",
+            json!({
+                "remoteServerId": remote_server_id,
+                "registrationId": registration_id,
+                "remoteCwd": new_workspace_dir.path().to_str().unwrap(),
+            }),
+        ),
+    )
+    .await
+    .expect("reconnect plugin call timed out");
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["beforeSelf"], remote_server_id, "{reply}");
+    assert_eq!(reply["observationSelf"], remote_server_id, "{reply}");
+    let offline_error = reply["offlineError"].as_str().unwrap_or_default();
+    assert!(
+        offline_error.contains("is offline"),
+        "expected offline error, got {reply}"
+    );
+    assert_eq!(reply["afterSelf"], remote_server_id, "{reply}");
+    assert_eq!(reply["hostRestored"], true, "{reply}");
+    assert_eq!(reply["workspaceUpdated"], true, "{reply}");
+    assert!(reply["createdId"].is_string(), "{reply}");
+
+    daemon.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosts_client_routes_requests_subscriptions_and_local_scopes() {
     let home = tempfile::tempdir().unwrap();

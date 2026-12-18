@@ -341,78 +341,112 @@ impl PaseoHost {
         server_id: &str,
     ) -> Result<String, HostOpenFailure> {
         let scope_id = uuid::Uuid::new_v4().to_string();
-        let (disconnect, disconnect_rx) = watch::channel(false);
-        let (outbound, mut frames) = outbound_channel(256, disconnect_rx.clone());
-        let connection_id = next_subscription_connection_id();
-        let ctx = plugin_session_context(
-            connection_id,
-            services,
-            &self.plugin_id,
-            disconnect_rx,
-            outbound,
-        );
-        ctx.hosts
-            .set_session_id(format!("plugin-host-{}-{connection_id}", self.plugin_id));
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let inbound =
-            SessionInboundMessage::HostsRouteOpen(Box::new(HostsRouteOpenRequestPayload {
-                request_id: request_id.clone(),
-                server_id: server_id.to_owned(),
-                scope_id: scope_id.clone(),
-            }));
-        let deadline = tokio::time::Instant::now() + HOST_HANDSHAKE_TIMEOUT;
-        crate::router::dispatch(Arc::clone(services), ctx.clone(), inbound).await;
-        let route_id = match wait_route_opened(&mut frames, &request_id, deadline).await {
-            Ok(route_id) => route_id,
-            Err(failure) => {
-                close_open_attempt(&ctx, &disconnect, &scope_id, None).await;
-                return Err(failure);
-            }
-        };
-        let hello = route_hello(&scope_id, services.server_info().version.clone());
-        let hello_text = match encode_ws_inbound(&hello) {
-            Ok(text) => text,
-            Err(error) => {
-                close_open_attempt(&ctx, &disconnect, &scope_id, Some(&route_id)).await;
-                return Err(HostOpenFailure::offline(format!(
-                    "Host handshake failed: {error}"
-                )));
-            }
-        };
-        let verified = tokio::time::timeout_at(deadline, async {
-            ctx.hosts
-                .frame(&ctx, &route_id, WsMessage::text(hello_text))
-                .await;
-            wait_route_status(&mut frames, &route_id, server_id).await
-        })
-        .await;
-        let verified = match verified {
-            Ok(result) => result,
-            Err(_) => Err(HostOpenFailure::offline("Host handshake timed out")),
-        };
-        if let Err(failure) = verified {
-            close_open_attempt(&ctx, &disconnect, &scope_id, Some(&route_id)).await;
-            return Err(failure);
-        }
-        let (wire_tx, wire_rx) = mpsc::unbounded_channel::<String>();
+        let opened = open_host_route(services, &self.plugin_id, server_id, &scope_id).await?;
         let host_id = uuid::Uuid::new_v4().to_string();
         let scope = Arc::new(HostScope {
-            route_id,
-            ctx,
-            disconnect,
+            server_id: server_id.to_owned(),
+            scope_id,
+            services: Arc::downgrade(services),
+            plugin_id: self.plugin_id.clone(),
             handle: self.handle.clone(),
-            outbound: wire_tx,
+            route: Mutex::new(None),
             state: Mutex::new(HostScopeState::default()),
-            reader: OnceLock::new(),
-            sender_task: OnceLock::new(),
+            reconnect: Mutex::new(None),
         });
-        spawn_host_scope(&scope, frames, wire_rx);
+        scope.install_route(opened);
         self.hosts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(host_id.clone(), scope);
         Ok(host_id)
     }
+}
+
+struct OpenedRoute {
+    route_id: String,
+    ctx: SessionContext,
+    disconnect: watch::Sender<bool>,
+    frames: mpsc::Receiver<OutboundFrame>,
+    outbound: mpsc::UnboundedSender<String>,
+    wire_rx: mpsc::UnboundedReceiver<String>,
+}
+
+async fn open_host_route(
+    services: &Arc<DaemonServices>,
+    plugin_id: &str,
+    server_id: &str,
+    scope_id: &str,
+) -> Result<OpenedRoute, HostOpenFailure> {
+    let (disconnect, disconnect_rx) = watch::channel(false);
+    let (outbound, mut frames) = outbound_channel(256, disconnect_rx.clone());
+    let connection_id = next_subscription_connection_id();
+    let ctx = plugin_session_context(connection_id, services, plugin_id, disconnect_rx, outbound);
+    ctx.hosts
+        .set_session_id(format!("plugin-host-{plugin_id}-{scope_id}"));
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let inbound = SessionInboundMessage::HostsRouteOpen(Box::new(HostsRouteOpenRequestPayload {
+        request_id: request_id.clone(),
+        server_id: server_id.to_owned(),
+        scope_id: scope_id.to_owned(),
+    }));
+    let deadline = tokio::time::Instant::now() + HOST_HANDSHAKE_TIMEOUT;
+    crate::router::dispatch(Arc::clone(services), ctx.clone(), inbound).await;
+    let route_id = match wait_route_opened(&mut frames, &request_id, deadline).await {
+        Ok(route_id) => route_id,
+        Err(failure) => {
+            close_open_attempt(&ctx, &disconnect, scope_id, None).await;
+            return Err(failure);
+        }
+    };
+    let hello = route_hello(scope_id, services.server_info().version.clone());
+    let hello_text = match encode_ws_inbound(&hello) {
+        Ok(text) => text,
+        Err(error) => {
+            close_open_attempt(&ctx, &disconnect, scope_id, Some(&route_id)).await;
+            return Err(HostOpenFailure::offline(format!(
+                "Host handshake failed: {error}"
+            )));
+        }
+    };
+    let verified = tokio::time::timeout_at(deadline, async {
+        ctx.hosts
+            .frame(&ctx, &route_id, WsMessage::text(hello_text))
+            .await;
+        wait_route_status(&mut frames, &route_id, server_id).await
+    })
+    .await;
+    let verified = match verified {
+        Ok(result) => result,
+        Err(_) => Err(HostOpenFailure::offline("Host handshake timed out")),
+    };
+    if let Err(failure) = verified {
+        close_open_attempt(&ctx, &disconnect, scope_id, Some(&route_id)).await;
+        return Err(failure);
+    }
+    let (wire_tx, wire_rx) = mpsc::unbounded_channel::<String>();
+    Ok(OpenedRoute {
+        route_id,
+        ctx,
+        disconnect,
+        frames,
+        outbound: wire_tx,
+        wire_rx,
+    })
+}
+
+async fn close_opened_route(opened: OpenedRoute) {
+    opened
+        .ctx
+        .hosts
+        .close(
+            &opened.ctx,
+            HostsRouteCloseRequestPayload {
+                route_id: Some(opened.route_id),
+                scope_id: None,
+            },
+        )
+        .await;
+    opened.disconnect.send_replace(true);
 }
 
 async fn close_open_attempt(
@@ -682,20 +716,33 @@ fn route_hello(scope_id: &str, app_version: Option<String>) -> WSInboundMessage 
     }
 }
 
-struct HostScope {
+const HOST_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const HOST_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(10);
+
+struct ActiveRoute {
     route_id: String,
     ctx: SessionContext,
     disconnect: watch::Sender<bool>,
-    handle: tokio::runtime::Handle,
     outbound: mpsc::UnboundedSender<String>,
+    reader: tokio::task::AbortHandle,
+    sender_task: tokio::task::AbortHandle,
+}
+
+struct HostScope {
+    server_id: String,
+    scope_id: String,
+    services: Weak<DaemonServices>,
+    plugin_id: String,
+    handle: tokio::runtime::Handle,
+    route: Mutex<Option<ActiveRoute>>,
     state: Mutex<HostScopeState>,
-    reader: OnceLock<tokio::task::AbortHandle>,
-    sender_task: OnceLock<tokio::task::AbortHandle>,
+    reconnect: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 #[derive(Default)]
 struct HostScopeState {
     closed: bool,
+    reconnecting: bool,
     pending: HashMap<String, Pending>,
     released_pending: HashSet<String>,
     subs: HashMap<u64, RemoteSubscription>,
@@ -712,14 +759,18 @@ enum Pending {
         response_type: String,
         subscription_id: u64,
     },
+    Restore {
+        response_type: String,
+        subscription_id: u64,
+    },
 }
 
 impl Pending {
     fn response_type(&self) -> &str {
         match self {
-            Self::Request { response_type, .. } | Self::Subscribe { response_type, .. } => {
-                response_type
-            }
+            Self::Request { response_type, .. }
+            | Self::Subscribe { response_type, .. }
+            | Self::Restore { response_type, .. } => response_type,
         }
     }
 }
@@ -728,6 +779,9 @@ struct RemoteSubscription {
     deliver: PaseoDeliver,
     remote_id: Option<String>,
     creation_key: Option<String>,
+    inbound: SessionInboundMessage,
+    response_type: &'static str,
+    established: bool,
 }
 
 fn creation_key_for_event<'a>(kind: &str, payload: &'a Value) -> Option<&'a str> {
@@ -751,6 +805,14 @@ impl HostScope {
         self.lock_state().closed
     }
 
+    fn is_reconnecting(&self) -> bool {
+        self.lock_state().reconnecting
+    }
+
+    fn offline_error(&self) -> String {
+        format!("Host {} is offline", self.server_id)
+    }
+
     fn begin_request(
         &self,
         request_id: &str,
@@ -760,6 +822,9 @@ impl HostScope {
         let mut state = self.lock_state();
         if state.closed {
             return Err(HOST_CLIENT_CLOSED.to_owned());
+        }
+        if state.reconnecting {
+            return Err(self.offline_error());
         }
         state.released_pending.remove(request_id);
         state.pending.insert(
@@ -777,12 +842,25 @@ impl HostScope {
     }
 
     fn send_wire(&self, text: String) -> Result<(), String> {
-        if self.is_closed() {
+        let state = self.lock_state();
+        if state.closed {
             return Err(HOST_CLIENT_CLOSED.to_owned());
         }
-        self.outbound
-            .send(text)
-            .map_err(|_| HOST_CLIENT_CLOSED.to_owned())
+        if state.reconnecting {
+            return Err(self.offline_error());
+        }
+        let outbound = {
+            let route = self
+                .route
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match route.as_ref() {
+                Some(route) => route.outbound.clone(),
+                None => return Err(self.offline_error()),
+            }
+        };
+        drop(state);
+        outbound.send(text).map_err(|_| self.offline_error())
     }
 
     fn start_subscription(
@@ -800,6 +878,9 @@ impl HostScope {
             if state.closed {
                 return Err(HOST_CLIENT_CLOSED.to_owned());
             }
+            if state.reconnecting {
+                return Err(self.offline_error());
+            }
             let creation_key = request.creation_key.clone();
             state.subs.insert(
                 subscription_id,
@@ -807,6 +888,9 @@ impl HostScope {
                     deliver,
                     remote_id: None,
                     creation_key: creation_key.clone(),
+                    inbound: request.inbound.clone(),
+                    response_type: request.response_type,
+                    established: false,
                 },
             );
             if let Some(key) = creation_key {
@@ -821,9 +905,9 @@ impl HostScope {
                 },
             );
         }
-        if self.send_wire(wire).is_err() {
+        if let Err(error) = self.send_wire(wire) {
             self.release_subscription(subscription_id);
-            return Err(HOST_CLIENT_CLOSED.to_owned());
+            return Err(error);
         }
         Ok(())
     }
@@ -846,6 +930,10 @@ impl HostScope {
                 Pending::Subscribe {
                     subscription_id: id,
                     ..
+                }
+                | Pending::Restore {
+                    subscription_id: id,
+                    ..
                 } if *id == subscription_id => {
                     released.push(request_id.clone());
                     false
@@ -865,15 +953,12 @@ impl HostScope {
     }
 
     fn send_subscription_release(&self, remote_id: String) {
-        if self.is_closed() {
-            return;
-        }
         let inbound = SessionInboundMessage::SubscriptionRelease {
             request_id: uuid::Uuid::new_v4().to_string(),
             subscription_id: remote_id,
         };
         if let Ok(text) = encode_ws_inbound(&WSInboundMessage::Session { message: inbound }) {
-            let _ = self.outbound.send(text);
+            let _ = self.send_wire(text);
         }
     }
 
@@ -907,6 +992,25 @@ impl HostScope {
                         }
                     }
                 }
+                Pending::Restore {
+                    subscription_id, ..
+                } => {
+                    if let Some(sub) = state.subs.remove(&subscription_id) {
+                        actions.push((
+                            sub.deliver,
+                            PaseoDelivery::Closed {
+                                subscription_id,
+                                error: Some(HOST_CLIENT_CLOSED.to_owned()),
+                            },
+                        ));
+                        if let Some(remote_id) = sub.remote_id {
+                            state.remote_subs.remove(&remote_id);
+                        }
+                        if let Some(key) = sub.creation_key {
+                            state.creation_subs.remove(&key);
+                        }
+                    }
+                }
             }
         }
         for (subscription_id, sub) in state.subs.drain() {
@@ -926,29 +1030,268 @@ impl HostScope {
 
     fn close(&self) {
         let actions = self.mark_closed();
-        self.disconnect.send_replace(true);
-        if let Some(reader) = self.reader.get() {
-            reader.abort();
+        if let Some(reconnect) = self
+            .reconnect
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            reconnect.abort();
         }
-        if let Some(sender) = self.sender_task.get() {
-            sender.abort();
+        let active = self
+            .route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(active) = active {
+            active.disconnect.send_replace(true);
+            active.reader.abort();
+            active.sender_task.abort();
+            let ctx = active.ctx;
+            let route_id = active.route_id;
+            drop(self.handle.spawn(async move {
+                ctx.hosts
+                    .close(
+                        &ctx,
+                        HostsRouteCloseRequestPayload {
+                            route_id: Some(route_id),
+                            scope_id: None,
+                        },
+                    )
+                    .await;
+            }));
         }
-        let ctx = self.ctx.clone();
-        let route_id = self.route_id.clone();
-        drop(self.handle.spawn(async move {
-            ctx.hosts
-                .close(
-                    &ctx,
-                    HostsRouteCloseRequestPayload {
-                        route_id: Some(route_id),
-                        scope_id: None,
-                    },
-                )
-                .await;
-        }));
         for (deliver, delivery) in actions {
             deliver(delivery);
         }
+    }
+
+    fn install_route(self: &Arc<Self>, opened: OpenedRoute) {
+        let OpenedRoute {
+            route_id,
+            ctx,
+            disconnect,
+            frames,
+            outbound,
+            mut wire_rx,
+        } = opened;
+        let mut route_slot = self
+            .route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sender_scope = Arc::clone(self);
+        let sender_route_id = route_id.clone();
+        let sender_ctx = ctx.clone();
+        let sender = self.handle.spawn(async move {
+            while let Some(text) = wire_rx.recv().await {
+                if sender_scope.is_closed() || !sender_scope.is_current_route(&sender_route_id) {
+                    break;
+                }
+                sender_ctx
+                    .hosts
+                    .frame(&sender_ctx, &sender_route_id, WsMessage::text(text))
+                    .await;
+            }
+        });
+        let reader_scope = Arc::clone(self);
+        let reader_route_id = route_id.clone();
+        let reader = self.handle.spawn(async move {
+            run_host_scope(reader_scope, reader_route_id, frames).await;
+        });
+        *route_slot = Some(ActiveRoute {
+            route_id,
+            ctx,
+            disconnect,
+            outbound,
+            reader: reader.abort_handle(),
+            sender_task: sender.abort_handle(),
+        });
+        drop(route_slot);
+        drop(reader);
+        drop(sender);
+    }
+
+    fn is_current_route(&self, route_id: &str) -> bool {
+        self.route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|route| route.route_id == route_id)
+    }
+
+    fn handle_route_lost(self: &Arc<Self>, route_id: &str) {
+        let offline = self.offline_error();
+        let mut actions: Vec<(PaseoDeliver, PaseoDelivery)> = Vec::new();
+        let active = {
+            let mut state = self.lock_state();
+            if state.closed || state.reconnecting {
+                return;
+            }
+            let mut route_slot = self
+                .route
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(active) = route_slot.take() else {
+                return;
+            };
+            if active.route_id != route_id {
+                *route_slot = Some(active);
+                return;
+            }
+            state.reconnecting = true;
+            let pending = std::mem::take(&mut state.pending);
+            for (_, pending) in pending {
+                match pending {
+                    Pending::Request { tx, .. } => drop(tx),
+                    Pending::Subscribe {
+                        subscription_id, ..
+                    }
+                    | Pending::Restore {
+                        subscription_id, ..
+                    } => {
+                        if let Some(sub) = state.subs.remove(&subscription_id) {
+                            if let Some(remote_id) = &sub.remote_id {
+                                state.remote_subs.remove(remote_id);
+                            }
+                            if let Some(key) = &sub.creation_key {
+                                state.creation_subs.remove(key);
+                            }
+                            actions.push((
+                                sub.deliver,
+                                PaseoDelivery::Closed {
+                                    subscription_id,
+                                    error: Some(offline.clone()),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            let close_ids: Vec<u64> = state
+                .subs
+                .iter()
+                .filter(|(_, sub)| sub.creation_key.is_some() || !sub.established)
+                .map(|(id, _)| *id)
+                .collect();
+            for subscription_id in close_ids {
+                if let Some(sub) = state.subs.remove(&subscription_id) {
+                    if let Some(remote_id) = &sub.remote_id {
+                        state.remote_subs.remove(remote_id);
+                    }
+                    if let Some(key) = &sub.creation_key {
+                        state.creation_subs.remove(key);
+                    }
+                    actions.push((
+                        sub.deliver,
+                        PaseoDelivery::Closed {
+                            subscription_id,
+                            error: Some(offline.clone()),
+                        },
+                    ));
+                }
+            }
+            state.remote_subs.clear();
+            state.released_pending.clear();
+            for sub in state.subs.values_mut() {
+                sub.remote_id = None;
+            }
+            drop(route_slot);
+            drop(state);
+            active
+        };
+        active.disconnect.send_replace(true);
+        active.sender_task.abort();
+        let scope = Arc::clone(self);
+        let task = self.handle.spawn(async move {
+            reconnect_host_scope(scope).await;
+        });
+        *self
+            .reconnect
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task.abort_handle());
+        drop(task);
+        if self.is_closed()
+            && let Some(reconnect) = self
+                .reconnect
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        {
+            reconnect.abort();
+        }
+        for (deliver, delivery) in actions {
+            deliver(delivery);
+        }
+    }
+
+    fn complete_reconnect(self: &Arc<Self>, opened: OpenedRoute) -> Result<(), OpenedRoute> {
+        let mut actions: Vec<(PaseoDeliver, PaseoDelivery)> = Vec::new();
+        let mut restore_wires = Vec::new();
+        let outbound = opened.outbound.clone();
+        {
+            let mut state = self.lock_state();
+            if state.closed {
+                return Err(opened);
+            }
+            state.reconnecting = false;
+            self.install_route(opened);
+            let restore_ids: Vec<u64> = state
+                .subs
+                .iter()
+                .filter(|(_, sub)| sub.established && sub.creation_key.is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            for subscription_id in restore_ids {
+                let Some((inbound, response_type)) = state
+                    .subs
+                    .get(&subscription_id)
+                    .map(|sub| (sub.inbound.clone(), sub.response_type))
+                else {
+                    continue;
+                };
+                let request_id = uuid::Uuid::new_v4().to_string();
+                let restored = resubscribe_inbound(&inbound, &request_id).and_then(|inbound| {
+                    encode_ws_inbound(&WSInboundMessage::Session { message: inbound })
+                        .map_err(|error| format!("Invalid Paseo API request: {error}"))
+                });
+                match restored {
+                    Ok(wire) => {
+                        state.pending.insert(
+                            request_id,
+                            Pending::Restore {
+                                response_type: response_type.to_owned(),
+                                subscription_id,
+                            },
+                        );
+                        restore_wires.push(wire);
+                    }
+                    Err(error) => {
+                        if let Some(sub) = state.subs.remove(&subscription_id) {
+                            if let Some(remote_id) = &sub.remote_id {
+                                state.remote_subs.remove(remote_id);
+                            }
+                            if let Some(key) = &sub.creation_key {
+                                state.creation_subs.remove(key);
+                            }
+                            actions.push((
+                                sub.deliver,
+                                PaseoDelivery::Closed {
+                                    subscription_id,
+                                    error: Some(error),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for wire in restore_wires {
+            let _ = outbound.send(wire);
+        }
+        for (deliver, delivery) in actions {
+            deliver(delivery);
+        }
+        Ok(())
     }
 
     fn handle_message(&self, message: Value) {
@@ -996,6 +1339,30 @@ impl HostScope {
                                         PaseoDelivery::Subscribed {
                                             subscription_id,
                                             result: Err(error),
+                                        },
+                                    ));
+                                }
+                            }
+                            Pending::Restore {
+                                subscription_id, ..
+                            } => {
+                                if let Some(sub) = state.subs.remove(&subscription_id) {
+                                    if let Some(remote_id) = &sub.remote_id {
+                                        state.remote_subs.remove(remote_id);
+                                    }
+                                    if let Some(key) = &sub.creation_key {
+                                        state.creation_subs.remove(key);
+                                    }
+                                    let error = payload
+                                        .get("error")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Paseo API request failed")
+                                        .to_owned();
+                                    actions.push((
+                                        sub.deliver,
+                                        PaseoDelivery::Closed {
+                                            subscription_id,
+                                            error: Some(error),
                                         },
                                     ));
                                 }
@@ -1050,6 +1417,7 @@ impl HostScope {
                                         if let Some(remote_id) = &remote_id {
                                             sub.remote_id = Some(remote_id.clone());
                                         }
+                                        sub.established = true;
                                         sub.deliver.clone()
                                     });
                                     if let Some(deliver) = deliver {
@@ -1061,6 +1429,34 @@ impl HostScope {
                                             PaseoDelivery::Subscribed {
                                                 subscription_id,
                                                 result: Ok(payload.clone()),
+                                            },
+                                        ));
+                                    }
+                                }
+                                Some(Pending::Restore {
+                                    subscription_id, ..
+                                }) => {
+                                    let remote_id = payload
+                                        .get("subscriptionId")
+                                        .and_then(Value::as_str)
+                                        .filter(|id| !id.is_empty())
+                                        .map(str::to_owned);
+                                    let deliver = state.subs.get_mut(&subscription_id).map(|sub| {
+                                        if let Some(remote_id) = &remote_id {
+                                            sub.remote_id = Some(remote_id.clone());
+                                        }
+                                        sub.established = true;
+                                        sub.deliver.clone()
+                                    });
+                                    if let Some(deliver) = deliver {
+                                        if let Some(remote_id) = remote_id {
+                                            state.remote_subs.insert(remote_id, subscription_id);
+                                        }
+                                        actions.push((
+                                            deliver,
+                                            PaseoDelivery::Event {
+                                                subscription_id,
+                                                event: message.clone(),
                                             },
                                         ));
                                     }
@@ -1119,36 +1515,11 @@ impl HostScope {
     }
 }
 
-fn spawn_host_scope(
-    scope: &Arc<HostScope>,
-    frames: mpsc::Receiver<OutboundFrame>,
-    wire_rx: mpsc::UnboundedReceiver<String>,
+async fn run_host_scope(
+    scope: Arc<HostScope>,
+    route_id: String,
+    mut frames: mpsc::Receiver<OutboundFrame>,
 ) {
-    let reader_scope = Arc::clone(scope);
-    let reader = scope.handle.spawn(async move {
-        run_host_scope(reader_scope, frames).await;
-    });
-    let sender_scope = Arc::clone(scope);
-    let sender = scope.handle.spawn(async move {
-        let ctx = sender_scope.ctx.clone();
-        let route_id = sender_scope.route_id.clone();
-        let mut wire_rx = wire_rx;
-        while let Some(text) = wire_rx.recv().await {
-            if sender_scope.is_closed() {
-                break;
-            }
-            ctx.hosts
-                .frame(&ctx, &route_id, WsMessage::text(text))
-                .await;
-        }
-    });
-    let _ = scope.reader.set(reader.abort_handle());
-    let _ = scope.sender_task.set(sender.abort_handle());
-    drop(reader);
-    drop(sender);
-}
-
-async fn run_host_scope(scope: Arc<HostScope>, mut frames: mpsc::Receiver<OutboundFrame>) {
     loop {
         let Some(frame) = frames.recv().await else {
             break;
@@ -1157,7 +1528,7 @@ async fn run_host_scope(scope: Arc<HostScope>, mut frames: mpsc::Receiver<Outbou
             OutboundFrame::Host { message, written } => {
                 let _ = written.send(());
                 if let WsMessage::Text(outer) = message
-                    && let Some(data) = route_frame_data(outer.as_str(), &scope.route_id)
+                    && let Some(data) = route_frame_data(outer.as_str(), &route_id)
                     && let Ok(value) = serde_json::from_str::<Value>(&data)
                 {
                     let message = value.get("message").cloned().unwrap_or(value);
@@ -1173,7 +1544,7 @@ async fn run_host_scope(scope: Arc<HostScope>, mut frames: mpsc::Receiver<Outbou
                     let payload = message.get("payload").cloned().unwrap_or(Value::Null);
                     if kind == "hosts.route.closed"
                         && payload.get("subscriptionId").and_then(Value::as_str)
-                            == Some(scope.route_id.as_str())
+                            == Some(route_id.as_str())
                     {
                         break;
                     }
@@ -1182,18 +1553,52 @@ async fn run_host_scope(scope: Arc<HostScope>, mut frames: mpsc::Receiver<Outbou
             _ => {}
         }
     }
-    finish_closed(&scope);
+    scope.handle_route_lost(&route_id);
 }
 
-fn finish_closed(scope: &Arc<HostScope>) {
-    let actions = scope.mark_closed();
-    scope.disconnect.send_replace(true);
-    if let Some(sender) = scope.sender_task.get() {
-        sender.abort();
+async fn reconnect_host_scope(scope: Arc<HostScope>) {
+    let mut delay = HOST_RECONNECT_INITIAL_BACKOFF;
+    loop {
+        tokio::time::sleep(delay).await;
+        if scope.is_closed() {
+            return;
+        }
+        let Some(services) = scope.services.upgrade() else {
+            return;
+        };
+        match open_host_route(
+            &services,
+            &scope.plugin_id,
+            &scope.server_id,
+            &scope.scope_id,
+        )
+        .await
+        {
+            Ok(opened) => match scope.complete_reconnect(opened) {
+                Ok(()) => return,
+                Err(opened) => {
+                    close_opened_route(opened).await;
+                    return;
+                }
+            },
+            Err(_failure) => {
+                delay = (delay * 2).min(HOST_RECONNECT_MAX_BACKOFF);
+            }
+        }
     }
-    for (deliver, delivery) in actions {
-        deliver(delivery);
-    }
+}
+
+fn resubscribe_inbound(
+    inbound: &SessionInboundMessage,
+    request_id: &str,
+) -> Result<SessionInboundMessage, String> {
+    let mut value = serde_json::to_value(inbound)
+        .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err("Invalid Paseo API request".to_owned());
+    };
+    object.insert("requestId".to_owned(), json!(request_id));
+    serde_json::from_value(value).map_err(|error| format!("Invalid Paseo API request: {error}"))
 }
 
 struct BuildSubscription {
@@ -2119,6 +2524,8 @@ impl RequestStream {
             Self::Remote { scope, .. } => {
                 if scope.is_closed() {
                     HOST_CLIENT_CLOSED.to_owned()
+                } else if scope.is_reconnecting() {
+                    scope.offline_error()
                 } else {
                     "No response from daemon for Paseo API request".to_owned()
                 }
@@ -2754,15 +3161,24 @@ mod tests {
                 .push(delivery);
             true
         });
+        let reader_abort = tokio::spawn(async {}).abort_handle();
+        let sender_abort = tokio::spawn(async {}).abort_handle();
         let scope = Arc::new(HostScope {
-            route_id: "route-1".into(),
-            ctx,
-            disconnect,
+            server_id: "server-1".into(),
+            scope_id: "scope-1".into(),
+            services: Weak::new(),
+            plugin_id: "plugin-test".into(),
             handle: tokio::runtime::Handle::current(),
-            outbound: wire_tx,
+            route: Mutex::new(Some(ActiveRoute {
+                route_id: "route-1".into(),
+                ctx,
+                disconnect,
+                outbound: wire_tx,
+                reader: reader_abort,
+                sender_task: sender_abort,
+            })),
             state: Mutex::new(HostScopeState::default()),
-            reader: OnceLock::new(),
-            sender_task: OnceLock::new(),
+            reconnect: Mutex::new(None),
         });
 
         let mut rx = scope
