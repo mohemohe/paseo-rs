@@ -263,7 +263,8 @@ fn exact_modifiers_and_command_center_guard() {
     let mut rt = runtime(State::default());
     rt.click(crate::view::COMPOSER_INPUT_KEY);
     rt.update(|s, tx| {
-        for e in [alt('w'), alt('P'), alt('W'), cmd('O'), cmd('T')] {
+        // Cmd+Shift+T opens a terminal, as in upstream v0.20.3.
+        for e in [alt('w'), alt('P'), alt('W'), cmd('O')] {
             assert!(!crate::on_key(s, &e, tx));
         }
         sidebar_actions::toggle_command_center(s);

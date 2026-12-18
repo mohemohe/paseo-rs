@@ -303,7 +303,7 @@ pub(crate) const BROWSER_TAB: &str = if MAC {
 } else {
     "workspace-tab-target-browser-ctrl-shift-b-non-mac"
 };
-// Upstream keeps the ids of the former Cmd/Ctrl+Shift+T default.
+// Upstream v0.20.3 binds Cmd+Shift+T on macOS and Ctrl+Shift+T elsewhere.
 pub(crate) const NEW_TERMINAL: &str = if MAC {
     "workspace-terminal-new-cmd-shift-t-mac"
 } else {
@@ -638,7 +638,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         NEW_TERMINAL,
         TABS,
         "新しいターミナル",
-        "ctrl+shift+`",
+        "mod+shift+t",
         NewTerminal,
     );
     add(
