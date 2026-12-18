@@ -10,13 +10,16 @@
 //! pipe some other process holds stays detached.
 
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use rustix::io::Errno;
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 
 /// The result of a command that finished, and closed its output, in time.
@@ -48,6 +51,7 @@ pub fn run_bounded_discarding_output(
     run_bounded(command, None, timeout, Stdio::null).map(|output| output.status)
 }
 
+#[cfg(unix)]
 fn run_bounded(
     command: &mut Command,
     stdin: Option<&[u8]>,
@@ -129,6 +133,70 @@ fn run_bounded(
     }
 }
 
+#[cfg(not(unix))]
+fn run_bounded(
+    command: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    output: fn() -> Stdio,
+) -> io::Result<BoundedOutput> {
+    let deadline = Instant::now() + timeout;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(output())
+        .stderr(output())
+        .spawn()?;
+    if let Some(input) = stdin
+        && let Some(mut pipe) = child.stdin.take()
+    {
+        let input = input.to_vec();
+        // A writer thread keeps a child that never reads its stdin from blocking us.
+        thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
+    let stdout = spawn_reader(child.stdout.take());
+    let stderr = spawn_reader(child.stderr.take());
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{program} did not finish within {timeout:?}"),
+        )
+    };
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let left = remaining();
+                if left.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(timed_out());
+                }
+                thread::sleep(left.min(Duration::from_millis(10)));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    };
+    let stdout = collect(stdout, remaining()).ok_or_else(timed_out)?;
+    let stderr = collect(stderr, remaining()).ok_or_else(timed_out)?;
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> Option<mpsc::Receiver<Vec<u8>>> {
     let mut pipe = pipe?;
     let (sender, receiver) = mpsc::channel();
@@ -152,7 +220,7 @@ fn collect(reader: Option<mpsc::Receiver<Vec<u8>>>, budget: Duration) -> Option<
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -11,20 +11,16 @@ use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Stren
 use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering};
 use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 use icu_locale_core::locale;
-use rustix::io::Errno;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::mpsc;
 use std::time::Duration;
 
 /// Upstream bounds the background refresh of a remote base ref to 15 seconds
@@ -91,52 +87,12 @@ pub fn run_bounded_discarding_output(
     cwd: &Path,
     timeout: Duration,
 ) -> io::Result<ExitStatus> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
-        .envs(BACKGROUND_FETCH_ENV)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    let pid = Pid::from_child(&child);
-    // The watcher only observes the exit (`WNOWAIT`): the child stays unreaped until
-    // `child.wait()`, so its pid, which is also the group id, cannot be reused before the group
-    // is killed.
-    let (exited, wait_exited) = mpsc::channel();
-    std::thread::spawn(move || {
-        loop {
-            match waitid(
-                WaitId::Pid(pid),
-                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-            ) {
-                Err(Errno::INTR) => {}
-                Ok(_) => {
-                    let _ = exited.send(());
-                    return;
-                }
-                // Dropping the sender reports that the exit cannot be observed.
-                Err(_) => return,
-            }
-        }
-    });
-    match wait_exited.recv_timeout(timeout) {
-        Ok(()) => child.wait(),
-        Err(error) => {
-            let _ = kill_process_group(pid, Signal::KILL);
-            let _ = child.wait();
-            Err(match error {
-                mpsc::RecvTimeoutError::Timeout => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{program} did not finish within {timeout:?}"),
-                ),
-                mpsc::RecvTimeoutError::Disconnected => {
-                    io::Error::other(format!("could not observe {program} exiting"))
-                }
-            })
-        }
-    }
+        .envs(BACKGROUND_FETCH_ENV);
+    crate::bounded_command::run_bounded_discarding_output(&mut command, timeout)
 }
 
 pub struct SystemProcessRunner;
