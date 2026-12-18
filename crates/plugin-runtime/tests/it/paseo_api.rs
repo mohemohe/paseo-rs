@@ -28,6 +28,16 @@ const openObservation = defineRpc({
   input: z.object({}),
   output: z.unknown(),
 });
+const openRestoredObservation = defineRpc({
+  name: "open_restored_observation",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const restoredObservationState = defineRpc({
+  name: "restored_observation_state",
+  input: z.object({}),
+  output: z.unknown(),
+});
 const subscribeLate = defineRpc({
   name: "subscribe_late",
   input: z.object({}),
@@ -138,6 +148,8 @@ export default function contribute(server) {
   globalThis.__paseoApiSharedState = pluginGlobal;
   let savedPaseo = null;
   let observation = null;
+  let restoredObservation = null;
+  let restoredEvents = [];
   let first = [];
   let second = [];
   let waited = null;
@@ -194,6 +206,29 @@ export default function contribute(server) {
     });
     return { first, second };
   });
+  server.handle(openRestoredObservation, async (_, { paseo }) => {
+    const current = paseo.observeEvents(["project.update"]);
+    const snapshot = await current.ready;
+    restoredObservation = current;
+    restoredEvents = [];
+    current.subscribe({
+      snapshot: (value) =>
+        restoredEvents.push(`snapshot:${value.subscriptionId}:${value.label}`),
+      update: (message) =>
+        restoredEvents.push(
+          `update:${message.type}:${message.payload ? message.payload.label : ""}`,
+        ),
+    });
+    return {
+      subscriptionId: current.subscriptionId,
+      label: snapshot.label,
+      events: [...restoredEvents],
+    };
+  });
+  server.handle(restoredObservationState, () => ({
+    subscriptionId: restoredObservation ? restoredObservation.subscriptionId : null,
+    events: [...restoredEvents],
+  }));
   server.handle(subscribeOverflow, () =>
     new Promise((resolve) => {
       observation.subscribe({
@@ -815,6 +850,73 @@ fn updates_before_subscription_response_replay_after_snapshot() {
         opened["order"],
         json!(["snapshot:initial", "update:early-a", "update:early-b"]),
         "{opened}"
+    );
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn restored_subscription_event_replaces_snapshot_without_update_leak() {
+    let (runtime, rx) = start_runtime();
+
+    let (open_tx, open_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "open_restored_observation".into(),
+            Some(json!({})),
+            move |result| {
+                let _ = open_tx.send(result);
+            },
+        )
+        .expect("open restored observation");
+    let (subscription_id, method, _) = next_paseo_subscribe(&rx, Duration::from_secs(2));
+    assert_eq!(method, "events.observe");
+    runtime
+        .paseo_subscribe_result(
+            subscription_id,
+            Ok(json!({"subscriptionId": "sub-1", "label": "initial"})),
+        )
+        .expect("answer initial observation");
+    let opened = json_result(
+        open_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("open result"),
+    );
+    assert_eq!(opened["subscriptionId"], "sub-1", "{opened}");
+    assert_eq!(
+        opened["events"],
+        json!(["snapshot:sub-1:initial"]),
+        "{opened}"
+    );
+
+    runtime
+        .paseo_event(
+            subscription_id,
+            json!({
+                "type": "$paseo.subscription.restored",
+                "payload": {"subscriptionId": "sub-2", "label": "restored"}
+            }),
+        )
+        .expect("emit restored snapshot");
+    runtime
+        .paseo_event(
+            subscription_id,
+            json!({"type": "project.update", "payload": {"label": "after"}}),
+        )
+        .expect("emit update after restore");
+
+    let state = runtime
+        .invoke("restored_observation_state", json!({}))
+        .expect("state invocation")
+        .expect("state output");
+    assert_eq!(state["subscriptionId"], "sub-2", "{state}");
+    assert_eq!(
+        state["events"],
+        json!([
+            "snapshot:sub-1:initial",
+            "snapshot:sub-2:restored",
+            "update:project.update:after"
+        ]),
+        "{state}"
     );
     runtime.shutdown().expect("shutdown runtime");
 }

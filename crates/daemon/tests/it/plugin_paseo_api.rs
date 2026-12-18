@@ -2050,16 +2050,31 @@ export default function contribute(server) {
             results.observationSelf = observationSnapshot.self
                 ? observationSnapshot.self.serverId
                 : null;
+            const initialObservationSubscriptionId = observation.subscriptionId;
+            const observationSnapshots = [];
             const hostUpdates = [];
             observation.subscribe({
+                snapshot(snapshot) {
+                    observationSnapshots.push({
+                        subscriptionId: snapshot && snapshot.subscriptionId
+                            ? snapshot.subscriptionId
+                            : null,
+                        selfServerId: snapshot && snapshot.self
+                            ? snapshot.self.serverId
+                            : null,
+                    });
+                },
                 update(message) {
                     if (message && message.type) hostUpdates.push(message.type);
                 },
             });
             const listed = await remote.workspaces.list({ subscribe: {} });
+            const initialWorkspaceSubscriptionId = listed.subscription.subscriptionId;
             const workspaceUpdates = [];
+            const workspaceUpdateTypes = [];
             listed.subscription.subscribe({
                 update(message) {
+                    if (message && message.type) workspaceUpdateTypes.push(message.type);
                     if (message && message.type === "workspace_update") {
                         workspaceUpdates.push(message);
                     }
@@ -2094,16 +2109,26 @@ export default function contribute(server) {
             results.afterSelf = after ? after.self.serverId : null;
             results.lastReconnectError = lastError;
 
-            let hostRestored = false;
+            let subscriptionsRestored = false;
             for (let attempt = 0; attempt < 100; attempt++) {
-                if (hostUpdates.includes("hosts.list.response")) {
-                    hostRestored = true;
+                if (
+                    observation.subscriptionId !== initialObservationSubscriptionId &&
+                    listed.subscription.subscriptionId !== initialWorkspaceSubscriptionId &&
+                    observationSnapshots.length >= 2
+                ) {
+                    subscriptionsRestored = true;
                     break;
                 }
                 await delay(100);
             }
-            results.hostRestored = hostRestored;
+            results.subscriptionsRestored = subscriptionsRestored;
+            results.observationInitialSubscriptionId = initialObservationSubscriptionId;
+            results.observationSubscriptionId = observation.subscriptionId;
+            results.observationSnapshots = observationSnapshots;
             results.hostUpdateTypes = hostUpdates;
+            results.workspaceInitialSubscriptionId = initialWorkspaceSubscriptionId;
+            results.workspaceSubscriptionId = listed.subscription.subscriptionId;
+            results.workspaceUpdateTypes = workspaceUpdateTypes;
 
             const created = await remote.workspaces.create({
                 source: { kind: "directory", path: remoteCwd },
@@ -2123,6 +2148,7 @@ export default function contribute(server) {
             }
             results.workspaceUpdated = workspaceUpdated;
             results.workspaceUpdateCount = workspaceUpdates.length;
+            results.workspaceUpdateTypes = workspaceUpdateTypes;
 
             await observation.release();
             await listed.subscription.release();
@@ -2251,7 +2277,51 @@ async fn hosts_client_reconnects_after_temporary_link_loss() {
         "expected offline error, got {reply}"
     );
     assert_eq!(reply["afterSelf"], remote_server_id, "{reply}");
-    assert_eq!(reply["hostRestored"], true, "{reply}");
+    assert_eq!(reply["subscriptionsRestored"], true, "{reply}");
+    let observation_initial = reply["observationInitialSubscriptionId"]
+        .as_str()
+        .expect("initial observation subscription id");
+    let observation_after = reply["observationSubscriptionId"]
+        .as_str()
+        .expect("restored observation subscription id");
+    assert_ne!(observation_after, observation_initial, "{reply}");
+    let snapshots = reply["observationSnapshots"].as_array().unwrap();
+    assert!(snapshots.len() >= 2, "{reply}");
+    assert_eq!(
+        snapshots[0]["subscriptionId"], observation_initial,
+        "{reply}"
+    );
+    assert_eq!(snapshots[0]["selfServerId"], remote_server_id, "{reply}");
+    let restored_snapshot = snapshots.last().unwrap();
+    assert_eq!(
+        restored_snapshot["subscriptionId"], observation_after,
+        "{reply}"
+    );
+    assert_eq!(
+        restored_snapshot["selfServerId"], remote_server_id,
+        "{reply}"
+    );
+    let host_update_types = reply["hostUpdateTypes"].as_array().unwrap();
+    assert!(
+        host_update_types
+            .iter()
+            .all(|kind| !kind.as_str().unwrap_or_default().ends_with(".response")),
+        "restored snapshot must not be delivered as an update: {reply}"
+    );
+    let workspace_initial = reply["workspaceInitialSubscriptionId"]
+        .as_str()
+        .expect("initial workspace subscription id");
+    let workspace_after = reply["workspaceSubscriptionId"]
+        .as_str()
+        .expect("restored workspace subscription id");
+    assert_ne!(workspace_after, workspace_initial, "{reply}");
+    let workspace_update_types = reply["workspaceUpdateTypes"].as_array().unwrap();
+    assert!(
+        workspace_update_types
+            .iter()
+            .all(|kind| !kind.as_str().unwrap_or_default().ends_with(".response")),
+        "restored snapshot must not be delivered as an update: {reply}"
+    );
     assert_eq!(reply["workspaceUpdated"], true, "{reply}");
     assert!(reply["createdId"].is_string(), "{reply}");
 

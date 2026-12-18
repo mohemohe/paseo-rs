@@ -1,5 +1,6 @@
 ((agentsRef, request, subscribePaseo, releasePaseo) => {
   const UNSUPPORTED = " is not supported by the paseo-rs plugin runtime";
+  const SUBSCRIPTION_RESTORED = "$paseo.subscription.restored";
   function rejected(name) {
     return () => Promise.reject(new Error(name + UNSUPPORTED));
   }
@@ -459,6 +460,34 @@
 
     const emit = (message) => {
       if (disposed) return;
+      if (message && message.type === SUBSCRIPTION_RESTORED) {
+        const value = message.payload;
+        if (
+          !value ||
+          typeof value !== "object" ||
+          typeof value.subscriptionId !== "string" ||
+          !value.subscriptionId
+        ) {
+          closed(new Error("The host omitted its subscription ID"));
+          return;
+        }
+        if (value.error) {
+          closed(
+            new Error(
+              typeof value.error === "string" && value.error
+                ? value.error
+                : "Paseo API request failed",
+            ),
+          );
+          return;
+        }
+        hostSubscriptionId = value.subscriptionId;
+        snapshot = transformSnapshot ? transformSnapshot(value) : value;
+        buffered.length = 0;
+        overflow = false;
+        for (const observer of observers) deliverSnapshot(observer);
+        return;
+      }
       if (snapshot !== undefined && message && message.payload === snapshot)
         return;
       if (buffered.length < 128 && !overflow) buffered.push(message);

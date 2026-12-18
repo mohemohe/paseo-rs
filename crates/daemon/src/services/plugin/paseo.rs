@@ -35,6 +35,7 @@ const HOST_CLIENT_CLOSED: &str = "Paseo host client is closed";
 const HOST_ONE_HOP_MESSAGE: &str =
     "Connected hosts support one hop. Connect to the managing daemon to select a host.";
 const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const SUBSCRIPTION_RESTORED_EVENT: &str = "$paseo.subscription.restored";
 
 #[derive(Clone, Debug)]
 pub(super) enum PaseoDelivery {
@@ -680,11 +681,18 @@ async fn wait_route_status(
                     if kind == "hosts.route.closed"
                         && payload.get("subscriptionId").and_then(Value::as_str) == Some(route_id)
                     {
+                        let code = payload
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .filter(|code| !code.is_empty())
+                            .unwrap_or("host_offline")
+                            .to_owned();
                         let message = payload
                             .get("message")
                             .and_then(Value::as_str)
-                            .unwrap_or("Host route closed");
-                        return Err(HostOpenFailure::offline(message));
+                            .unwrap_or("Host route closed")
+                            .to_owned();
+                        return Err(HostOpenFailure { code, message });
                     }
                 }
             }
@@ -1548,24 +1556,47 @@ impl HostScope {
                                         .and_then(Value::as_str)
                                         .filter(|id| !id.is_empty())
                                         .map(str::to_owned);
-                                    let deliver = state.subs.get_mut(&subscription_id).map(|sub| {
-                                        if let Some(remote_id) = &remote_id {
-                                            sub.remote_id = Some(remote_id.clone());
+                                    let restore_error = if remote_id.is_none() {
+                                        Some("The host omitted its subscription ID".to_owned())
+                                    } else {
+                                        restored_snapshot_error(&payload)
+                                    };
+                                    if let Some(error) = restore_error {
+                                        if let Some(sub) = state.subs.remove(&subscription_id) {
+                                            if let Some(remote_id) = &sub.remote_id {
+                                                state.remote_subs.remove(remote_id);
+                                            }
+                                            if let Some(key) = &sub.creation_key {
+                                                state.creation_subs.remove(key);
+                                            }
+                                            actions.push((
+                                                sub.deliver,
+                                                PaseoDelivery::Closed {
+                                                    subscription_id,
+                                                    error: Some(error),
+                                                },
+                                            ));
                                         }
-                                        sub.established = true;
-                                        sub.deliver.clone()
-                                    });
-                                    if let Some(deliver) = deliver {
-                                        if let Some(remote_id) = remote_id {
+                                    } else if let Some(remote_id) = remote_id {
+                                        let deliver =
+                                            state.subs.get_mut(&subscription_id).map(|sub| {
+                                                sub.remote_id = Some(remote_id.clone());
+                                                sub.established = true;
+                                                sub.deliver.clone()
+                                            });
+                                        if let Some(deliver) = deliver {
                                             state.remote_subs.insert(remote_id, subscription_id);
+                                            actions.push((
+                                                deliver,
+                                                PaseoDelivery::Event {
+                                                    subscription_id,
+                                                    event: json!({
+                                                        "type": SUBSCRIPTION_RESTORED_EVENT,
+                                                        "payload": payload.clone(),
+                                                    }),
+                                                },
+                                            ));
                                         }
-                                        actions.push((
-                                            deliver,
-                                            PaseoDelivery::Event {
-                                                subscription_id,
-                                                event: message.clone(),
-                                            },
-                                        ));
                                     }
                                 }
                                 None => {}
@@ -1706,6 +1737,26 @@ fn resubscribe_inbound(
     };
     object.insert("requestId".to_owned(), json!(request_id));
     serde_json::from_value(value).map_err(|error| format!("Invalid Paseo API request: {error}"))
+}
+
+fn restored_snapshot_error(payload: &Value) -> Option<String> {
+    let error = payload.get("error")?;
+    let present = match error {
+        Value::Null => false,
+        Value::Bool(present) => *present,
+        Value::String(text) => !text.is_empty(),
+        _ => true,
+    };
+    if !present {
+        return None;
+    }
+    Some(
+        error
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Paseo API request failed")
+            .to_owned(),
+    )
 }
 
 struct BuildSubscription {
@@ -3455,6 +3506,63 @@ mod tests {
                 "serverId": "missing"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn route_closed_during_status_handshake_preserves_code() {
+        let (_cancel, disconnect_rx) = watch::channel(false);
+        let (outbound, mut frames) = outbound_channel(4, disconnect_rx);
+        assert!(
+            outbound
+                .send_text(
+                    json!({
+                        "type": "session",
+                        "message": {
+                            "type": "hosts.route.closed",
+                            "payload": {
+                                "subscriptionId": "route-1",
+                                "code": "server_id_mismatch",
+                                "message": "Host identity changed; explicit replacement required"
+                            }
+                        }
+                    })
+                    .to_string()
+                )
+                .await
+        );
+        let failure = wait_route_status(&mut frames, "route-1", "server-1")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "server_id_mismatch");
+        assert_eq!(
+            failure.message,
+            "Host identity changed; explicit replacement required"
+        );
+
+        let (_cancel, disconnect_rx) = watch::channel(false);
+        let (outbound, mut frames) = outbound_channel(4, disconnect_rx);
+        assert!(
+            outbound
+                .send_text(
+                    json!({
+                        "type": "session",
+                        "message": {
+                            "type": "hosts.route.closed",
+                            "payload": {
+                                "subscriptionId": "route-2",
+                                "message": "Host route closed"
+                            }
+                        }
+                    })
+                    .to_string()
+                )
+                .await
+        );
+        let failure = wait_route_status(&mut frames, "route-2", "server-1")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "host_offline");
+        assert_eq!(failure.message, "Host route closed");
     }
 
     #[tokio::test]
