@@ -18,4 +18,5 @@ mod plugin_frames;
 mod provider_installation;
 mod provider_work;
 mod sidebar_git;
+mod terminal;
 mod transport_parity;

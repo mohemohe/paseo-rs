@@ -1384,6 +1384,12 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceSetupStatus(_)
         | SessionInboundMessage::WorkspaceSetupSubscribe(_)
         | SessionInboundMessage::WorkspaceScriptList(_)
+        | SessionInboundMessage::ListTerminals(_)
+        | SessionInboundMessage::SubscribeTerminals(_)
+        | SessionInboundMessage::UnsubscribeTerminals(_)
+        | SessionInboundMessage::SubscribeTerminal(_)
+        | SessionInboundMessage::UnsubscribeTerminal(_)
+        | SessionInboundMessage::CaptureTerminal(_)
         | SessionInboundMessage::PaseoWorktreeList(_)
         | SessionInboundMessage::WorkspaceArchiveList(_)
         | SessionInboundMessage::FsFileSubscribe(_)
@@ -1449,6 +1455,10 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceScriptStart(_)
         | SessionInboundMessage::WorkspaceScriptStop(_)
         | SessionInboundMessage::StartWorkspaceScript(_)
+        | SessionInboundMessage::CreateTerminal(_)
+        | SessionInboundMessage::RenameTerminal(_)
+        | SessionInboundMessage::TerminalInput(_)
+        | SessionInboundMessage::KillTerminal(_)
         | SessionInboundMessage::CheckoutPrCreate(_)
         | SessionInboundMessage::CheckoutPrMerge(_)
         | SessionInboundMessage::CheckoutCommit(_)
@@ -1535,6 +1545,16 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::WorkspaceScriptStart(_) => "workspace.script.start.request",
         SessionInboundMessage::WorkspaceScriptStop(_) => "workspace.script.stop.request",
         SessionInboundMessage::StartWorkspaceScript(_) => "start_workspace_script_request",
+        SessionInboundMessage::ListTerminals(_) => "list_terminals_request",
+        SessionInboundMessage::SubscribeTerminals(_) => "subscribe_terminals_request",
+        SessionInboundMessage::UnsubscribeTerminals(_) => "unsubscribe_terminals_request",
+        SessionInboundMessage::CreateTerminal(_) => "create_terminal_request",
+        SessionInboundMessage::RenameTerminal(_) => "terminal.rename.request",
+        SessionInboundMessage::SubscribeTerminal(_) => "subscribe_terminal_request",
+        SessionInboundMessage::UnsubscribeTerminal(_) => "unsubscribe_terminal_request",
+        SessionInboundMessage::TerminalInput(_) => "terminal_input",
+        SessionInboundMessage::KillTerminal(_) => "kill_terminal_request",
+        SessionInboundMessage::CaptureTerminal(_) => "capture_terminal_request",
         SessionInboundMessage::PaseoWorktreeList(_) => "paseo_worktree_list_request",
         SessionInboundMessage::CreatePaseoWorktree(_) => "create_paseo_worktree_request",
         SessionInboundMessage::PaseoWorktreeArchive(_) => "paseo_worktree_archive_request",
@@ -2227,6 +2247,31 @@ fn request_handler(
                 .workspace
                 .handle_start_workspace_script(&ctx, *payload)
                 .await;
+        }
+        // Terminals are not served yet: answer as the daemon did before the protocol
+        // crate knew these types (an `unknown_schema` rpc_error for requests).
+        message @ (SessionInboundMessage::ListTerminals(_)
+        | SessionInboundMessage::SubscribeTerminals(_)
+        | SessionInboundMessage::UnsubscribeTerminals(_)
+        | SessionInboundMessage::CreateTerminal(_)
+        | SessionInboundMessage::RenameTerminal(_)
+        | SessionInboundMessage::SubscribeTerminal(_)
+        | SessionInboundMessage::UnsubscribeTerminal(_)
+        | SessionInboundMessage::TerminalInput(_)
+        | SessionInboundMessage::KillTerminal(_)
+        | SessionInboundMessage::CaptureTerminal(_)) => {
+            if let Some(request_id) = paseo_protocol::request_id(&message) {
+                ctx.send_rpc_error(
+                    request_id,
+                    Some(inbound_message_type(&message).to_owned()),
+                    format!(
+                        "Unknown request, try upgrading the daemon (currently v{})",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    Some("unknown_schema".to_owned()),
+                )
+                .await;
+            }
         }
         SessionInboundMessage::PaseoWorktreeList(payload) => {
             services

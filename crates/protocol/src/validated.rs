@@ -184,6 +184,15 @@ validated_string!(
 );
 validated_string!(UuidString, uuid, "expected a canonical UUID string");
 
+/// Upstream `HexColorSchema`: `^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`.
+fn hex_color(value: &str) -> bool {
+    value.strip_prefix('#').is_some_and(|digits| {
+        matches!(digits.len(), 3 | 6 | 8) && digits.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+validated_string!(HexColor, hex_color, "Must be a hex color");
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MaxUtf16String<const MAX: usize>(String);
 
