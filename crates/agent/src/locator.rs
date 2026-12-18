@@ -2,6 +2,7 @@ use crate::error::ClaudeError;
 use crate::process::spawn_child_serialized;
 use crate::stderr::BoundedStderrTail;
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -71,17 +72,31 @@ impl ClaudeCliLocator {
         overlay: Option<&std::collections::HashMap<String, String>>,
     ) -> Result<PathBuf, ClaudeError> {
         let program = self.configured.as_deref().unwrap_or(Path::new("claude"));
+        let windows = cfg!(windows);
+        let lookup = |key: &str| lookup_env(env, overlay, key, windows);
+        let pathext = lookup("PATHEXT");
+        let candidates = |base: &Path| executable_candidates(base, pathext.as_deref(), windows);
         let found = if looks_like_path(program) {
-            executable_file(program).then(|| program.to_owned())
+            candidates(program)
+                .into_iter()
+                .find(|path| executable_file(path))
         } else {
-            let paths = env
-                .get("PATH")
-                .or_else(|| overlay?.get("PATH"))
-                .map(std::ffi::OsString::from)
-                .or_else(|| std::env::var_os("PATH"));
-            paths.and_then(|paths| {
+            let in_path = lookup("PATH").and_then(|paths| {
                 std::env::split_paths(&paths)
-                    .map(|dir| dir.join(program))
+                    .flat_map(|dir| candidates(&dir.join(program)))
+                    .find(|path| executable_file(path))
+            });
+            in_path.or_else(|| {
+                // The native Windows installer puts `claude.exe` in
+                // `%USERPROFILE%\.local\bin`, which a daemon started outside
+                // the user's shell may not have on PATH.
+                let home = lookup(if windows { "USERPROFILE" } else { "HOME" })
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(std::env::home_dir)?;
+                default_install_candidates(program, &home, windows)
+                    .into_iter()
+                    .flat_map(|path| candidates(&path))
                     .find(|path| executable_file(path))
             })
         };
@@ -106,6 +121,66 @@ impl ClaudeCliLocator {
 
 fn looks_like_path(path: &Path) -> bool {
     path.is_absolute() || path.components().count() > 1
+}
+
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// Launch env first, then the login-shell overlay, then the process env.
+/// Windows env names are case-insensitive (`Path` is the usual spelling).
+fn lookup_env(
+    env: &BTreeMap<String, String>,
+    overlay: Option<&std::collections::HashMap<String, String>>,
+    key: &str,
+    windows: bool,
+) -> Option<OsString> {
+    let matches = |name: &String| {
+        if windows {
+            name.eq_ignore_ascii_case(key)
+        } else {
+            name == key
+        }
+    };
+    env.iter()
+        .find(|(name, _)| matches(name))
+        .or_else(|| overlay?.iter().find(|(name, _)| matches(name)))
+        .map(|(_, value)| OsString::from(value))
+        .or_else(|| std::env::var_os(key))
+}
+
+/// Mirrors node-which: on Windows a name without an extension only matches
+/// with one of PATHEXT's extensions; a name with an extension is tried as-is first.
+fn executable_candidates(base: &Path, pathext: Option<&OsStr>, windows: bool) -> Vec<PathBuf> {
+    if !windows {
+        return vec![base.to_path_buf()];
+    }
+    let pathext = pathext
+        .and_then(OsStr::to_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+    let mut candidates = Vec::new();
+    if base.extension().is_some() {
+        candidates.push(base.to_path_buf());
+    }
+    candidates.extend(
+        pathext
+            .split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| {
+                let mut name = base.as_os_str().to_owned();
+                name.push(ext);
+                PathBuf::from(name)
+            }),
+    );
+    candidates
+}
+
+/// Default native-installer location, consulted only for the default `claude` name.
+fn default_install_candidates(program: &Path, home: &Path, windows: bool) -> Vec<PathBuf> {
+    if !windows || program != Path::new("claude") {
+        return Vec::new();
+    }
+    vec![home.join(".local").join("bin").join("claude")]
 }
 
 fn executable_file(path: &Path) -> bool {
@@ -364,6 +439,60 @@ mod tests {
             None
         );
         assert_eq!(reported_version(b"", b""), None);
+    }
+
+    #[test]
+    fn windows_candidates_follow_pathext() {
+        let base = Path::new(r"C:\bin\claude");
+        assert_eq!(
+            executable_candidates(base, Some(OsStr::new(".EXE;.CMD")), true),
+            [
+                PathBuf::from(r"C:\bin\claude.EXE"),
+                PathBuf::from(r"C:\bin\claude.CMD")
+            ]
+        );
+        assert_eq!(
+            executable_candidates(base, None, true).len(),
+            DEFAULT_PATHEXT.split(';').count()
+        );
+        assert_eq!(
+            executable_candidates(Path::new("claude.exe"), Some(OsStr::new(".EXE")), true)[0],
+            PathBuf::from("claude.exe")
+        );
+        assert_eq!(
+            executable_candidates(base, None, false),
+            [base.to_path_buf()]
+        );
+    }
+
+    #[test]
+    fn windows_env_lookup_ignores_key_case() {
+        let env = BTreeMap::from([("Path".into(), "launch".into())]);
+        assert_eq!(
+            lookup_env(&env, None, "PATH", true),
+            Some(OsString::from("launch"))
+        );
+        let overlay =
+            std::collections::HashMap::from([("pathext".to_string(), ".EXE".to_string())]);
+        assert_eq!(
+            lookup_env(&BTreeMap::new(), Some(&overlay), "PATHEXT", true),
+            Some(OsString::from(".EXE"))
+        );
+        assert_ne!(
+            lookup_env(&env, None, "PATH", false),
+            Some(OsString::from("launch"))
+        );
+    }
+
+    #[test]
+    fn windows_default_install_dir_only_for_default_name() {
+        let home = Path::new(r"C:\Users\me");
+        assert_eq!(
+            default_install_candidates(Path::new("claude"), home, true),
+            [home.join(".local").join("bin").join("claude")]
+        );
+        assert!(default_install_candidates(Path::new("wrapper"), home, true).is_empty());
+        assert!(default_install_candidates(Path::new("claude"), home, false).is_empty());
     }
 
     #[cfg(unix)]
