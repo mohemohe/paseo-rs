@@ -13,6 +13,7 @@ use paseo_protocol::{
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -1878,6 +1879,38 @@ async fn remove_with_corrupt_managed_sources_leaves_config_for_retry() {
     shutdown_cleanly(handle).await;
 }
 
+/// Reads the first git:// pkt-line sent by the git client and returns the requested path
+/// (for example `/slow-b` from `git-upload-pack /slow-b\0host=...\0`).
+async fn read_git_upload_pack_path(stream: &mut TcpStream) -> String {
+    let mut length_header = [0u8; 4];
+    timeout(
+        Duration::from_secs(10),
+        stream.read_exact(&mut length_header),
+    )
+    .await
+    .expect("git client should send the pkt-line length header in time")
+    .expect("read pkt-line length header");
+    let header = std::str::from_utf8(&length_header).expect("pkt-line header should be ASCII");
+    let length = usize::from_str_radix(header, 16).expect("pkt-line header should be hex");
+    assert!(
+        length >= 4,
+        "invalid pkt-line length {length} in {header:?}"
+    );
+    let mut payload = vec![0u8; length - 4];
+    timeout(Duration::from_secs(10), stream.read_exact(&mut payload))
+        .await
+        .expect("git client should send the upload-pack request in time")
+        .expect("read upload-pack request payload");
+    let request = String::from_utf8_lossy(&payload);
+    let rest = request
+        .strip_prefix("git-upload-pack ")
+        .unwrap_or_else(|| panic!("unexpected git request: {request:?}"));
+    rest.split(['\0', ' '])
+        .next()
+        .expect("upload-pack request should start with a path")
+        .to_owned()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_update_preview_runs_plugins_concurrently_and_keeps_order() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
@@ -1960,9 +1993,9 @@ async fn source_update_preview_runs_plugins_concurrently_and_keeps_order() {
         plugin_request("plugin.source.update.preview.request", "preview-parallel"),
     )
     .await;
-    let mut connections = Vec::new();
+    let mut connections = std::collections::HashMap::new();
     for index in 0..3 {
-        let connection = timeout(Duration::from_secs(10), accepted_rx.recv())
+        let mut connection = timeout(Duration::from_secs(10), accepted_rx.recv())
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -1970,17 +2003,28 @@ async fn source_update_preview_runs_plugins_concurrently_and_keeps_order() {
                 )
             })
             .expect("mock git remote channel should stay open");
-        connections.push(connection);
+        let path = read_git_upload_pack_path(&mut connection).await;
+        assert!(
+            connections.insert(path.clone(), connection).is_none(),
+            "duplicate git remote connection for {path}"
+        );
     }
+    let mut connected_paths: Vec<&str> = connections.keys().map(String::as_str).collect();
+    connected_paths.sort_unstable();
+    assert_eq!(connected_paths, vec!["/slow-b", "/slow-c", "/slow-d"]);
     assert!(
         accepted_rx.try_recv().is_err(),
         "unexpected extra git remote connection"
     );
     // Close remotes in reverse input order with pauses between them so previews finish
     // out of order (d-slow first, b-slow last). The response must still keep input order.
-    while let Some(connection) = connections.pop() {
+    for (index, name) in ["slow-d", "slow-c", "slow-b"].iter().enumerate() {
+        let path = format!("/{name}");
+        let connection = connections
+            .remove(&path)
+            .unwrap_or_else(|| panic!("missing git remote connection for {path}"));
         drop(connection);
-        if !connections.is_empty() {
+        if index < 2 {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
