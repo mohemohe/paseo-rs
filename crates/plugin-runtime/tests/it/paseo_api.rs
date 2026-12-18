@@ -370,30 +370,65 @@ export default function contribute(server) {
         cwd: "/tmp",
         config: { provider: "claude/claude-sonnet-4-5" },
       });
-      const results = { refId: ref.id, createdId: created.id };
+      const item = {
+        type: "plugin",
+        id: "item-1",
+        kind: "note",
+        version: 1,
+        data: { message: "hello" },
+      };
+      const append = await ref.timeline.append(item);
+      const refetch = await ref.timeline.refetch({
+        direction: "tail",
+        limit: 2,
+        requestId: "refetch-1",
+      });
+      const sent = await ref.send("hello", { messageId: "message-1" });
+      const permission = await ref.respondToPermission({
+        requestId: "req-1",
+        response: { behavior: "allow" },
+      });
+      const createdAppend = await created.timeline.append(item);
+      const createdRefetch = await created.timeline.refetch();
+      const createdSent = await created.send("hello");
+      const createdPermission = await created.respondToPermission({
+        requestId: "req-2",
+        response: { behavior: "deny" },
+      });
+      const validation = {};
       for (const [name, call] of [
-        ["refSend", () => ref.send("hello")],
-        ["refRefetch", () => ref.timeline.refetch({})],
-        ["refAppend", () => ref.timeline.append({})],
-        [
-          "refPermission",
-          () =>
-            ref.respondToPermission({
-              requestId: "req",
-              response: { behavior: "allow" },
-            }),
-        ],
-        ["createdSend", () => created.send("hello")],
+        ["id", () => remote.agents.ref(42)],
+        ["item", () => ref.timeline.append("item")],
+        ["refetch", () => ref.timeline.refetch("tail")],
+        ["refetchId", () => ref.timeline.refetch({ requestId: 7 })],
+        ["text", () => ref.send(42)],
+        ["sendOptions", () => ref.send("hello", "options")],
+        ["permission", () => ref.respondToPermission("req-1")],
+        ["permissionId", () => ref.respondToPermission({ response: {} })],
+        ["permissionResponse", () => ref.respondToPermission({ requestId: "r" })],
       ]) {
         try {
           await call();
-          results[name] = "resolved";
+          validation[name] = "resolved";
         } catch (error) {
-          results[name] = error instanceof Error ? error.message : String(error);
+          validation[name] = error instanceof Error ? error.message : String(error);
         }
       }
       await remote.dispose();
-      return results;
+      return {
+        refId: ref.id,
+        createdId: created.id,
+        append,
+        refetch,
+        sent: sent === undefined ? "undefined" : sent,
+        permission: permission === undefined ? "undefined" : permission,
+        createdAppend,
+        createdRefetch,
+        createdSent: createdSent === undefined ? "undefined" : createdSent,
+        createdPermission:
+          createdPermission === undefined ? "undefined" : createdPermission,
+        validation,
+      };
     } catch (error) {
       return {
         error: error instanceof Error ? error.message : String(error),
@@ -1266,7 +1301,7 @@ fn hosts_client_dispose_during_open_closes_the_opened_host() {
 }
 
 #[test]
-fn hosts_client_remote_agent_handles_reject_without_reaching_the_local_daemon() {
+fn hosts_client_remote_agent_handles_route_operations_to_the_opened_host() {
     let (runtime, rx) = start_runtime();
     let (done_tx, done_rx) = channel();
     runtime
@@ -1279,7 +1314,30 @@ fn hosts_client_remote_agent_handles_reject_without_reaching_the_local_daemon() 
         )
         .expect("host_agent_handle invocation");
 
-    let (id, method, _) = next_paseo_call(&rx, Duration::from_secs(2));
+    let next_call = || loop {
+        let event = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected a Paseo API call");
+        match event {
+            PluginHostEvent::PaseoCall {
+                request_id,
+                method,
+                payload,
+            } => break (request_id, method, payload),
+            PluginHostEvent::AgentSend { .. }
+            | PluginHostEvent::TimelineAppend { .. }
+            | PluginHostEvent::TimelineRefetch { .. }
+            | PluginHostEvent::RespondToPermission { .. } => {
+                panic!("remote agent handle operation reached the local daemon")
+            }
+            PluginHostEvent::PaseoSubscribe { method, .. } => {
+                panic!("unexpected Paseo API subscription: {method}")
+            }
+            _ => {}
+        }
+    };
+
+    let (id, method, _) = next_call();
     assert_eq!(method, "hosts.list");
     runtime
         .paseo_call_result(
@@ -1289,20 +1347,182 @@ fn hosts_client_remote_agent_handles_reject_without_reaching_the_local_daemon() 
             })),
         )
         .expect("answer local hosts.list");
-    let (open_id, method, _) = next_paseo_call(&rx, Duration::from_secs(2));
+    let (open_id, method, _) = next_call();
     assert_eq!(method, "hosts.client.open");
     runtime
         .paseo_call_result(open_id, Ok(json!({"hostId": "host-1"})))
         .expect("answer hosts.client.open");
 
-    let (create_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    let (create_id, method, payload) = next_call();
     assert_eq!(method, "agents.create");
     assert_eq!(payload["$paseoHost"], "host-1", "{payload}");
     runtime
         .paseo_call_result(create_id, Ok(json!({"agent": {"id": "remote-created"}})))
         .expect("answer remote agents.create");
 
-    let (close_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    let item = json!({
+        "type": "plugin",
+        "id": "item-1",
+        "kind": "note",
+        "version": 1,
+        "data": {"message": "hello"},
+    });
+
+    let (append_id, method, payload) = next_call();
+    assert_eq!(method, "agents.timeline.append");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-agent",
+            "item": item,
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(
+            append_id,
+            Ok(json!({"requestId": "append-1", "seq": 7, "epoch": "epoch-1"})),
+        )
+        .expect("answer remote append");
+
+    let (refetch_id, method, payload) = next_call();
+    assert_eq!(method, "agents.timeline.refetch");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-agent",
+            "options": {"direction": "tail", "limit": 2, "requestId": "refetch-1"},
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(
+            refetch_id,
+            Ok(json!({
+                "requestId": "refetch-1",
+                "agentId": "remote-agent",
+                "epoch": "epoch-1",
+                "entries": [{"seq": 1}],
+                "error": null,
+            })),
+        )
+        .expect("answer remote refetch");
+
+    let (send_id, method, payload) = next_call();
+    assert_eq!(method, "agents.send");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-agent",
+            "text": "hello",
+            "options": {"messageId": "message-1"},
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(
+            send_id,
+            Ok(json!({
+                "requestId": "send-1",
+                "agentId": "remote-agent",
+                "accepted": true,
+                "error": null,
+            })),
+        )
+        .expect("answer remote send");
+
+    let (permission_id, method, payload) = next_call();
+    assert_eq!(method, "agents.respondToPermission");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-agent",
+            "requestId": "req-1",
+            "response": {"behavior": "allow"},
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(permission_id, Ok(json!({"ignored": true})))
+        .expect("answer remote permission");
+
+    let (created_append_id, method, payload) = next_call();
+    assert_eq!(method, "agents.timeline.append");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-created",
+            "item": item,
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(
+            created_append_id,
+            Ok(json!({"requestId": "append-2", "seq": 9, "epoch": "epoch-2"})),
+        )
+        .expect("answer created agent append");
+
+    let (created_refetch_id, method, payload) = next_call();
+    assert_eq!(method, "agents.timeline.refetch");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-created",
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(
+            created_refetch_id,
+            Ok(json!({
+                "requestId": "refetch-2",
+                "agentId": "remote-created",
+                "epoch": "epoch-2",
+                "entries": [],
+                "error": null,
+            })),
+        )
+        .expect("answer created agent refetch");
+
+    let (created_send_id, method, payload) = next_call();
+    assert_eq!(method, "agents.send");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-created",
+            "text": "hello",
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(
+            created_send_id,
+            Ok(json!({
+                "requestId": "send-2",
+                "agentId": "remote-created",
+                "accepted": true,
+                "error": null,
+            })),
+        )
+        .expect("answer created agent send");
+
+    let (created_permission_id, method, payload) = next_call();
+    assert_eq!(method, "agents.respondToPermission");
+    assert_eq!(
+        payload,
+        json!({
+            "agentId": "remote-created",
+            "requestId": "req-2",
+            "response": {"behavior": "deny"},
+            "$paseoHost": "host-1",
+        })
+    );
+    runtime
+        .paseo_call_result(created_permission_id, Ok(json!({"ignored": true})))
+        .expect("answer created agent permission");
+
+    let (close_id, method, payload) = next_call();
     assert_eq!(method, "hosts.client.close");
     assert_eq!(payload, json!({"hostId": "host-1"}));
     runtime
@@ -1316,17 +1536,42 @@ fn hosts_client_remote_agent_handles_reject_without_reaching_the_local_daemon() 
     );
     assert_eq!(result["refId"], "remote-agent", "{result}");
     assert_eq!(result["createdId"], "remote-created", "{result}");
-    for key in [
-        "refSend",
-        "refRefetch",
-        "refAppend",
-        "refPermission",
-        "createdSend",
+    assert_eq!(
+        result["append"],
+        json!({"requestId": "append-1", "seq": 7, "epoch": "epoch-1"})
+    );
+    assert_eq!(result["refetch"]["epoch"], "epoch-1", "{result}");
+    assert_eq!(result["refetch"]["entries"][0]["seq"], 1, "{result}");
+    assert_eq!(
+        result["createdAppend"],
+        json!({"requestId": "append-2", "seq": 9, "epoch": "epoch-2"})
+    );
+    assert_eq!(
+        result["createdRefetch"]["agentId"], "remote-created",
+        "{result}"
+    );
+    for key in ["sent", "permission", "createdSent", "createdPermission"] {
+        assert_eq!(result[key], "undefined", "{key}: {result}");
+    }
+    let validation = &result["validation"];
+    for (key, message) in [
+        ("id", "Expected an agent id"),
+        ("item", "Expected a plugin timeline item"),
+        ("refetch", "Expected timeline refetch options"),
+        ("refetchId", "timeline refetch requestId must be a string"),
+        ("text", "Expected a message text"),
+        ("sendOptions", "Expected send options"),
+        ("permission", "Expected permission response options"),
+        (
+            "permissionId",
+            "permission response requires a string requestId",
+        ),
+        (
+            "permissionResponse",
+            "permission response requires a response object",
+        ),
     ] {
-        assert_eq!(
-            result[key], "agent handles of a remote host client are not supported yet",
-            "{key}: {result}"
-        );
+        assert_eq!(validation[key], message, "{key}: {result}");
     }
     while let Ok(event) = rx.try_recv() {
         match event {

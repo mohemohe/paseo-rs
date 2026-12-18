@@ -2348,11 +2348,11 @@ async fn hosts_client_routes_requests_subscriptions_and_local_scopes() {
     );
     assert_eq!(reply["remoteAgentId"], "remote-only-agent", "{reply}");
     assert_eq!(
-        reply["remoteAgentSend"], "agent handles of a remote host client are not supported yet",
+        reply["remoteAgentSend"], "Agent not found: remote-only-agent",
         "{reply}"
     );
     assert_eq!(
-        reply["remoteAgentRefetch"], "agent handles of a remote host client are not supported yet",
+        reply["remoteAgentRefetch"], "Agent not found: remote-only-agent",
         "{reply}"
     );
     let remote_workspaces = reply["remoteWorkspaces"].as_array().unwrap();
@@ -2392,6 +2392,154 @@ async fn hosts_client_routes_requests_subscriptions_and_local_scopes() {
         "{reply}"
     );
     assert_eq!(reply["parentAfterLocal"], local_server_id, "{reply}");
+    daemon.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+const HOST_AGENT_SEND_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const send = defineRpc({
+    name: "host_agent_send",
+    input: z.object({
+        remoteServerId: z.string(),
+        agentId: z.string(),
+        text: z.string(),
+    }),
+    output: z.unknown(),
+});
+function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+export default function contribute(server) {
+    server.handle(send, async ({ remoteServerId, agentId, text }, { paseo }) => {
+        const results = {};
+        try {
+            const remote = await paseo.hosts.client(remoteServerId);
+            const agent = remote.agents.ref(agentId);
+            const sent = await agent.send(text);
+            results.sent = sent === undefined ? "undefined" : typeof sent;
+            let page = null;
+            for (let attempt = 0; attempt < 100; attempt++) {
+                page = await agent.timeline.refetch({ direction: "tail", limit: 20 });
+                const entries = page && Array.isArray(page.entries) ? page.entries : [];
+                if (entries.some((entry) =>
+                    entry.item && entry.item.type === "user_message" && entry.item.text === text
+                )) {
+                    break;
+                }
+                await delay(50);
+            }
+            results.agentId = page ? page.agentId : null;
+            results.texts = (page && Array.isArray(page.entries) ? page.entries : [])
+                .filter((entry) => entry.item && entry.item.type === "user_message")
+                .map((entry) => entry.item.text);
+            await remote.dispose();
+        } catch (error) {
+            results.error = error instanceof Error ? error.message : String(error);
+        }
+        return results;
+    });
+    return () => {};
+}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_client_remote_agent_handle_sends_message_to_remote_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_plugin_source(
+        home.path(),
+        source.path(),
+        "paseo-api",
+        HOST_AGENT_SEND_SOURCE,
+    );
+    let target = tempfile::tempdir().unwrap();
+    let fake = fake_claude::find().expect("required fake Claude");
+    std::fs::write(
+        target.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "agents": {"providers": {"claude": {"command": [fake]}}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let remote = start(target.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let (mut remote_client, remote_info) = Client::connect_with_options(&remote, None, false).await;
+    let remote_server_id = remote_info["serverId"]
+        .as_str()
+        .expect("remote server id")
+        .to_owned();
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote_agent = create_agent(&mut remote_client, remote_dir.path()).await;
+    let remote_agent_id = remote_agent["id"]
+        .as_str()
+        .expect("remote agent id")
+        .to_owned();
+
+    let mut admin = Client::connect(&daemon, None).await;
+    let observed = admin
+        .request(
+            json!({"type":"hosts.list.request","observe":true}),
+            "hosts.list.response",
+        )
+        .await;
+    let subscription_id = observed["subscriptionId"]
+        .as_str()
+        .expect("hosts observation id")
+        .to_owned();
+    let added = admin
+        .request(
+            json!({
+                "type":"hosts.add.request",
+                "input":{"connection": remote.local_addr().to_string()},
+            }),
+            "hosts.add.response",
+        )
+        .await;
+    let registration_id = added["host"]["registrationId"].clone();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let change = admin.event("hosts.changed").await;
+            assert_eq!(change["subscriptionId"], subscription_id);
+            if let Some(host) = change["directory"]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["registrationId"] == registration_id && row["status"] == "online")
+            {
+                return host.clone();
+            }
+        }
+    })
+    .await
+    .expect("remote host online");
+
+    install_plugin(&mut client, source.path()).await;
+    let text = "hello from the remote plugin handle";
+    let reply = invoke(
+        &mut client,
+        "host_agent_send",
+        json!({
+            "remoteServerId": remote_server_id,
+            "agentId": remote_agent_id,
+            "text": text,
+        }),
+    )
+    .await;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["sent"], "undefined", "{reply}");
+    assert_eq!(reply["agentId"], remote_agent_id, "{reply}");
+    assert!(
+        reply["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == text),
+        "{reply}"
+    );
     daemon.shutdown().await.unwrap();
     remote.shutdown().await.unwrap();
 }

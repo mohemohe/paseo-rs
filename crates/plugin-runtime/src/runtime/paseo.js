@@ -97,19 +97,59 @@
     return original;
   }
 
-  const REMOTE_AGENT_HANDLE_UNSUPPORTED =
-    "agent handles of a remote host client are not supported yet";
-
-  function unsupportedRemoteAgentHandle(agent) {
+  function remoteAgentHandle(agent, request) {
     const id = agent && typeof agent === "object" ? agent.id : agent;
     if (typeof id !== "string") throw new Error("Expected an agent id");
-    const fail = () =>
-      Promise.reject(new Error(REMOTE_AGENT_HANDLE_UNSUPPORTED));
+    async function append(item) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        throw new Error("Expected a plugin timeline item");
+      return request("agents.timeline.append", { agentId: id, item });
+    }
+    async function refetch(options) {
+      const payload = { agentId: id };
+      if (options !== undefined) {
+        if (!options || typeof options !== "object" || Array.isArray(options))
+          throw new Error("Expected timeline refetch options");
+        if (
+          options.requestId !== undefined &&
+          options.requestId !== null &&
+          typeof options.requestId !== "string"
+        )
+          throw new Error("timeline refetch requestId must be a string");
+        payload.options = options;
+      }
+      return request("agents.timeline.refetch", payload);
+    }
+    async function send(text, options) {
+      if (typeof text !== "string")
+        throw new Error("Expected a message text");
+      const payload = { agentId: id, text };
+      if (options !== undefined) {
+        if (!options || typeof options !== "object" || Array.isArray(options))
+          throw new Error("Expected send options");
+        payload.options = options;
+      }
+      await request("agents.send", payload);
+    }
+    async function respondToPermission(input) {
+      if (!input || typeof input !== "object" || Array.isArray(input))
+        throw new Error("Expected permission response options");
+      const { requestId, response } = input;
+      if (typeof requestId !== "string")
+        throw new Error("permission response requires a string requestId");
+      if (response === undefined)
+        throw new Error("permission response requires a response object");
+      await request("agents.respondToPermission", {
+        agentId: id,
+        requestId,
+        response,
+      });
+    }
     return {
       id,
-      timeline: { append: fail, refetch: fail },
-      send: fail,
-      respondToPermission: fail,
+      timeline: { append, refetch },
+      send,
+      respondToPermission,
     };
   }
 
@@ -118,9 +158,12 @@
       payload && typeof payload === "object" && !Array.isArray(payload)
         ? { ...payload, $paseoHost: hostId }
         : { $paseoHost: hostId };
+    const request = (method, payload) =>
+      native.request(method, withHost(payload));
     return {
-      agentsRef: (agent) => unsupportedRemoteAgentHandle(agent),
-      request: (method, payload) => native.request(method, withHost(payload)),
+      remoteAgentRef: (agent, scopedRequest) =>
+        remoteAgentHandle(agent, scopedRequest ?? request),
+      request,
       subscribePaseo: (method, payload, emit, closed) =>
         native.subscribePaseo(method, withHost(payload), emit, closed),
       releasePaseo: native.releasePaseo,
@@ -1198,12 +1241,16 @@
 
   function buildScopedApi(scopeNative, scopeOptions) {
     const scopeLifetime = createLifetime(lifetime);
+    const request = (method, payload) => {
+      scopeLifetime.assertActive();
+      return scopeNative.request(method, payload);
+    };
     const guardedNative = {
-      agentsRef: scopeNative.agentsRef,
-      request: (method, payload) => {
-        scopeLifetime.assertActive();
-        return scopeNative.request(method, payload);
-      },
+      agentsRef:
+        typeof scopeNative.remoteAgentRef === "function"
+          ? (agent) => scopeNative.remoteAgentRef(agent, request)
+          : scopeNative.agentsRef,
+      request,
       subscribePaseo: (method, payload, emit, closed) => {
         scopeLifetime.assertActive();
         return scopeNative.subscribePaseo(method, payload, emit, closed);

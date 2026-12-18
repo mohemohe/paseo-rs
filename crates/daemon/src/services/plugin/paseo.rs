@@ -1641,6 +1641,9 @@ pub(super) async fn call(
     let (payload, host_id) = extract_paseo_host(payload)?;
     let backend = match host_id {
         Some(host_id) => Backend::Host(host.host_scope(&host_id)?),
+        None if is_remote_agent_handle_method(method.as_str()) => {
+            return Err(local_remote_agent_error(method.as_str()));
+        }
         None => Backend::Local {
             services: services
                 .get()
@@ -1652,6 +1655,10 @@ pub(super) async fn call(
     match method.as_str() {
         "agents.list" => agents_list(&backend, payload).await,
         "agents.create" => agents_create(&backend, payload).await,
+        "agents.timeline.append" => agents_timeline_append(&backend, payload).await,
+        "agents.timeline.refetch" => agents_timeline_refetch(&backend, payload).await,
+        "agents.send" => agents_send(&backend, payload).await,
+        "agents.respondToPermission" => agents_respond_to_permission(&backend, payload).await,
         "workspaces.list" => workspaces_list(&backend, payload).await,
         "workspaces.create" => workspaces_create(&backend, payload).await,
         "workspaces.find" => workspaces_find(&backend, payload).await,
@@ -1943,6 +1950,197 @@ fn agents_create_message(payload: &Value, subscribe: bool) -> Result<Map<String,
 async fn agents_create(backend: &Backend, payload: Value) -> Result<Value, String> {
     let message = agents_create_message(&payload, false)?;
     perform(backend, Value::Object(message), "agent.create.response").await
+}
+
+fn is_remote_agent_handle_method(method: &str) -> bool {
+    matches!(
+        method,
+        "agents.timeline.append"
+            | "agents.timeline.refetch"
+            | "agents.send"
+            | "agents.respondToPermission"
+    )
+}
+
+fn local_remote_agent_error(method: &str) -> String {
+    format!("{method} is only available for remote host clients")
+}
+
+fn require_remote_host<'a>(
+    backend: &'a Backend,
+    method: &str,
+) -> Result<&'a Arc<HostScope>, String> {
+    match backend {
+        Backend::Host(scope) => Ok(scope),
+        Backend::Local { .. } => Err(local_remote_agent_error(method)),
+    }
+}
+
+async fn agents_timeline_append(backend: &Backend, payload: Value) -> Result<Value, String> {
+    require_remote_host(backend, "agents.timeline.append")?;
+    let mut options = object(&payload)?;
+    let agent_id = options
+        .get("agentId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agents.timeline.append requires a string agentId".to_owned())?
+        .to_owned();
+    let item = options
+        .remove("item")
+        .ok_or_else(|| "agents.timeline.append requires an item".to_owned())?;
+    let request_id = take_request_id(&mut options)?;
+    let response = perform(
+        backend,
+        json!({
+            "type": "agent.timeline.append.request",
+            "requestId": request_id,
+            "agentId": agent_id,
+            "item": item,
+        }),
+        "agent.timeline.append.response",
+    )
+    .await?;
+    let cursor: paseo_protocol::AgentTimelineCursor = serde_json::from_value(response)
+        .map_err(|error| format!("Invalid Paseo API response: {error}"))?;
+    Ok(json!({"seq": cursor.seq, "epoch": cursor.epoch}))
+}
+
+async fn agents_timeline_refetch(backend: &Backend, payload: Value) -> Result<Value, String> {
+    require_remote_host(backend, "agents.timeline.refetch")?;
+    let mut options = object(&payload)?;
+    let agent_id = options
+        .get("agentId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agents.timeline.refetch requires a string agentId".to_owned())?
+        .to_owned();
+    let mut refetch = match options.remove("options") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err("Timeline refetch options must be an object".into()),
+    };
+    let request_id = take_request_id(&mut refetch)?;
+    refetch.remove("timeout");
+    refetch.remove("signal");
+    let mut message = Map::new();
+    message.insert("type".into(), json!("fetch_agent_timeline_request"));
+    message.insert("requestId".into(), json!(request_id));
+    message.insert("agentId".into(), json!(agent_id));
+    copy_fields(
+        &mut message,
+        &refetch,
+        &[
+            "direction",
+            "cursor",
+            "limit",
+            "projection",
+            "mergeWindow",
+            "wholeTurns",
+        ],
+    );
+    let response = perform(
+        backend,
+        Value::Object(message),
+        "fetch_agent_timeline_response",
+    )
+    .await?;
+    if let Some(error) = response
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|error| !error.is_empty())
+    {
+        return Err(error.to_owned());
+    }
+    Ok(response)
+}
+
+async fn agents_send(backend: &Backend, payload: Value) -> Result<Value, String> {
+    require_remote_host(backend, "agents.send")?;
+    let mut options = object(&payload)?;
+    let agent_id = options
+        .get("agentId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agents.send requires a string agentId".to_owned())?
+        .to_owned();
+    let text = options
+        .remove("text")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| "agents.send requires a string text".to_owned())?;
+    let mut send_options = match options.remove("options") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err("Send options must be an object".into()),
+    };
+    let message_id_missing = match send_options.get("messageId") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(message_id)) => message_id.is_empty(),
+        Some(_) => false,
+    };
+    if message_id_missing {
+        send_options.insert("messageId".into(), json!(uuid::Uuid::new_v4().to_string()));
+    }
+    let mut message = Map::new();
+    message.insert("type".into(), json!("send_agent_message_request"));
+    message.insert("requestId".into(), json!(uuid::Uuid::new_v4().to_string()));
+    message.insert("agentId".into(), json!(agent_id));
+    message.insert("text".into(), json!(text));
+    copy_fields(
+        &mut message,
+        &send_options,
+        &[
+            "sourceAgentId",
+            "sourceAgentServerId",
+            "sessionMode",
+            "messageId",
+            "activeTurnBehavior",
+            "images",
+            "attachments",
+        ],
+    );
+    let response = perform(
+        backend,
+        Value::Object(message),
+        "send_agent_message_response",
+    )
+    .await?;
+    if response.get("accepted").and_then(Value::as_bool) != Some(true) {
+        let error = response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("sendAgentMessage rejected");
+        return Err(error.to_owned());
+    }
+    Ok(json!({}))
+}
+
+async fn agents_respond_to_permission(backend: &Backend, payload: Value) -> Result<Value, String> {
+    let scope = require_remote_host(backend, "agents.respondToPermission")?;
+    let mut options = object(&payload)?;
+    let agent_id = options
+        .get("agentId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agents.respondToPermission requires a string agentId".to_owned())?
+        .to_owned();
+    let request_id = options
+        .remove("requestId")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| "agents.respondToPermission requires a string requestId".to_owned())?;
+    let response = options
+        .remove("response")
+        .ok_or_else(|| "agents.respondToPermission requires a response object".to_owned())?;
+    let inbound: SessionInboundMessage = serde_json::from_value(json!({
+        "type": "agent_permission_response",
+        "agentId": agent_id,
+        "requestId": request_id,
+        "response": response,
+    }))
+    .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
+    send_session_wire(scope, inbound)?;
+    Ok(json!({}))
+}
+
+fn send_session_wire(scope: &HostScope, inbound: SessionInboundMessage) -> Result<(), String> {
+    let wire = encode_ws_inbound(&WSInboundMessage::Session { message: inbound })
+        .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
+    scope.send_wire(wire)
 }
 
 async fn workspaces_open(backend: &Backend, payload: Value) -> Result<Value, String> {
@@ -3283,5 +3481,289 @@ mod tests {
             )),
             "{deliveries:?}"
         );
+    }
+
+    fn test_host_scope_with_route() -> (Arc<HostScope>, mpsc::UnboundedReceiver<String>) {
+        let (disconnect, disconnect_rx) = watch::channel(false);
+        let (outbound, _frames) = outbound_channel(4, disconnect_rx.clone());
+        let ctx = SessionContext::new(1, outbound, disconnect_rx);
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel::<String>();
+        let reader_abort = tokio::spawn(async {}).abort_handle();
+        let sender_abort = tokio::spawn(async {}).abort_handle();
+        let scope = Arc::new(HostScope {
+            server_id: "server-1".into(),
+            scope_id: "scope-1".into(),
+            services: Weak::new(),
+            plugin_id: "plugin-test".into(),
+            handle: tokio::runtime::Handle::current(),
+            route: Mutex::new(Some(ActiveRoute {
+                route_id: "route-1".into(),
+                ctx,
+                disconnect,
+                outbound: wire_tx,
+                reader: reader_abort,
+                sender_task: sender_abort,
+            })),
+            state: Mutex::new(HostScopeState::default()),
+            reconnect: Mutex::new(None),
+        });
+        (scope, wire_rx)
+    }
+
+    async fn next_route_wire(rx: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        let text = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("route wire timeout")
+            .expect("route wire closed");
+        serde_json::from_str(&text).expect("route wire JSON")
+    }
+
+    #[tokio::test]
+    async fn remote_agent_handle_methods_route_to_the_host_scope() {
+        let (host, services) = test_host();
+        let (scope, mut wire_rx) = test_host_scope_with_route();
+        host.hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert("host-1".to_owned(), Arc::clone(&scope));
+        let item = json!({
+            "type": "plugin",
+            "id": "item-1",
+            "kind": "note",
+            "version": 1,
+            "data": {"message": "hello"},
+        });
+
+        let append_host = Arc::clone(&host);
+        let append_services = Arc::clone(&services);
+        let append_item = item.clone();
+        let append = tokio::spawn(async move {
+            call(
+                append_host,
+                append_services,
+                "plugin-test",
+                "agents.timeline.append".to_owned(),
+                json!({
+                    "agentId": "agent-1",
+                    "item": append_item,
+                    "$paseoHost": "host-1",
+                }),
+            )
+            .await
+        });
+        let wire = next_route_wire(&mut wire_rx).await;
+        assert_eq!(wire["type"], "session");
+        let message = &wire["message"];
+        assert_eq!(message["type"], "agent.timeline.append.request");
+        let request_id = message["requestId"].as_str().expect("requestId").to_owned();
+        assert_eq!(message["agentId"], "agent-1");
+        assert_eq!(message["item"], item);
+        scope.handle_message(json!({
+            "type": "agent.timeline.append.response",
+            "payload": {"requestId": request_id, "seq": 7, "epoch": "epoch-1"}
+        }));
+        let result = append.await.unwrap().unwrap();
+        assert_eq!(result, json!({"seq": 7, "epoch": "epoch-1"}));
+
+        let refetch_host = Arc::clone(&host);
+        let refetch_services = Arc::clone(&services);
+        let refetch = tokio::spawn(async move {
+            call(
+                refetch_host,
+                refetch_services,
+                "plugin-test",
+                "agents.timeline.refetch".to_owned(),
+                json!({
+                    "agentId": "agent-1",
+                    "options": {
+                        "direction": "tail",
+                        "limit": 2,
+                        "requestId": "refetch-1",
+                        "wholeTurns": true,
+                    },
+                    "$paseoHost": "host-1",
+                }),
+            )
+            .await
+        });
+        let wire = next_route_wire(&mut wire_rx).await;
+        let message = &wire["message"];
+        assert_eq!(message["type"], "fetch_agent_timeline_request");
+        assert_eq!(message["requestId"], "refetch-1");
+        assert_eq!(message["agentId"], "agent-1");
+        assert_eq!(message["direction"], "tail");
+        assert_eq!(message["limit"], 2);
+        assert_eq!(message["wholeTurns"], true);
+        scope.handle_message(json!({
+            "type": "fetch_agent_timeline_response",
+            "payload": {
+                "requestId": "refetch-1",
+                "agentId": "agent-1",
+                "entries": [{"seq": 1}],
+                "error": null,
+            }
+        }));
+        let result = refetch.await.unwrap().unwrap();
+        assert_eq!(result["entries"][0]["seq"], 1);
+        assert_eq!(result["error"], Value::Null);
+
+        let refetch_error_host = Arc::clone(&host);
+        let refetch_error_services = Arc::clone(&services);
+        let refetch_error = tokio::spawn(async move {
+            call(
+                refetch_error_host,
+                refetch_error_services,
+                "plugin-test",
+                "agents.timeline.refetch".to_owned(),
+                json!({
+                    "agentId": "agent-1",
+                    "options": {"requestId": "refetch-2"},
+                    "$paseoHost": "host-1",
+                }),
+            )
+            .await
+        });
+        let wire = next_route_wire(&mut wire_rx).await;
+        let message = &wire["message"];
+        assert_eq!(message["type"], "fetch_agent_timeline_request");
+        assert_eq!(message["requestId"], "refetch-2");
+        scope.handle_message(json!({
+            "type": "fetch_agent_timeline_response",
+            "payload": {
+                "requestId": "refetch-2",
+                "agentId": "agent-1",
+                "entries": [],
+                "error": "Unknown agent 'agent-1'",
+            }
+        }));
+        let error = refetch_error.await.unwrap().unwrap_err();
+        assert_eq!(error, "Unknown agent 'agent-1'");
+
+        let send_host = Arc::clone(&host);
+        let send_services = Arc::clone(&services);
+        let send = tokio::spawn(async move {
+            call(
+                send_host,
+                send_services,
+                "plugin-test",
+                "agents.send".to_owned(),
+                json!({
+                    "agentId": "agent-1",
+                    "text": "hello",
+                    "options": {"messageId": "message-1", "activeTurnBehavior": "queue"},
+                    "$paseoHost": "host-1",
+                }),
+            )
+            .await
+        });
+        let wire = next_route_wire(&mut wire_rx).await;
+        let message = &wire["message"];
+        assert_eq!(message["type"], "send_agent_message_request");
+        let request_id = message["requestId"].as_str().expect("requestId").to_owned();
+        assert!(!request_id.is_empty());
+        assert_eq!(message["agentId"], "agent-1");
+        assert_eq!(message["text"], "hello");
+        assert_eq!(message["messageId"], "message-1");
+        assert_eq!(message["activeTurnBehavior"], "queue");
+        scope.handle_message(json!({
+            "type": "send_agent_message_response",
+            "payload": {
+                "requestId": request_id,
+                "agentId": "agent-1",
+                "accepted": true,
+                "error": null,
+            }
+        }));
+        let result = send.await.unwrap().unwrap();
+        assert_eq!(result, json!({}));
+
+        let send_reject_host = Arc::clone(&host);
+        let send_reject_services = Arc::clone(&services);
+        let send_reject = tokio::spawn(async move {
+            call(
+                send_reject_host,
+                send_reject_services,
+                "plugin-test",
+                "agents.send".to_owned(),
+                json!({
+                    "agentId": "agent-1",
+                    "text": "hello",
+                    "$paseoHost": "host-1",
+                }),
+            )
+            .await
+        });
+        let wire = next_route_wire(&mut wire_rx).await;
+        let message = &wire["message"];
+        assert_eq!(message["type"], "send_agent_message_request");
+        let request_id = message["requestId"].as_str().expect("requestId").to_owned();
+        assert!(
+            message["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        scope.handle_message(json!({
+            "type": "send_agent_message_response",
+            "payload": {
+                "requestId": request_id,
+                "agentId": "agent-1",
+                "accepted": false,
+                "error": "Unknown agent 'agent-1'",
+            }
+        }));
+        let error = send_reject.await.unwrap().unwrap_err();
+        assert_eq!(error, "Unknown agent 'agent-1'");
+
+        let permission = call(
+            Arc::clone(&host),
+            Arc::clone(&services),
+            "plugin-test",
+            "agents.respondToPermission".to_owned(),
+            json!({
+                "agentId": "agent-1",
+                "requestId": "perm-1",
+                "response": {"behavior": "allow"},
+                "$paseoHost": "host-1",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(permission, json!({}));
+        let wire = next_route_wire(&mut wire_rx).await;
+        let message = &wire["message"];
+        assert_eq!(message["type"], "agent_permission_response");
+        assert_eq!(message["agentId"], "agent-1");
+        assert_eq!(message["requestId"], "perm-1");
+        assert_eq!(message["response"], json!({"behavior": "allow"}));
+        assert!(
+            scope.lock_state().pending.is_empty(),
+            "respondToPermission must not wait for a response"
+        );
+        assert!(wire_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_agent_handle_methods_reject_local_backend() {
+        let (host, services) = test_host();
+        for method in [
+            "agents.timeline.append",
+            "agents.timeline.refetch",
+            "agents.send",
+            "agents.respondToPermission",
+        ] {
+            let error = call(
+                Arc::clone(&host),
+                Arc::clone(&services),
+                "plugin-test",
+                method.to_owned(),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                format!("{method} is only available for remote host clients")
+            );
+        }
     }
 }
