@@ -75,10 +75,20 @@ enum TabId {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_id: Option<String>,
     },
+    Terminal {
+        terminal_id: String,
+    },
 }
 
 fn default_profile() -> String {
     DEFAULT_PROFILE.into()
+}
+
+impl State {
+    /// Saves the tab layout with the next flush.
+    pub(crate) fn mark_layout_dirty(&mut self) {
+        self.layout.dirty = true;
+    }
 }
 
 impl TabId {
@@ -114,6 +124,11 @@ impl TabId {
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
             }),
+            WorkspaceTabSlot::Other(WorkspaceTab::Terminal { terminal_id }) => {
+                Some(Self::Terminal {
+                    terminal_id: terminal_id.clone(),
+                })
+            }
             _ => None,
         }
     }
@@ -137,6 +152,9 @@ impl TabId {
                 agent_id: agent_id.clone(),
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
+            }),
+            Self::Terminal { terminal_id } => WorkspaceTabSlot::Other(WorkspaceTab::Terminal {
+                terminal_id: terminal_id.clone(),
             }),
         }
     }

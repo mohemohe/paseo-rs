@@ -412,6 +412,10 @@ pub enum WorkspaceTab {
     Browser {
         browser_id: String,
     },
+    /// A workspace terminal on the displayed host (upstream `kind: "terminal"`).
+    Terminal {
+        terminal_id: String,
+    },
     /// A plugin panel scoped to the workspace or one of its agents.
     PluginPanel {
         plugin_id: String,
@@ -426,6 +430,7 @@ impl WorkspaceTab {
         match self {
             Self::ArchivedAgent { agent_id } => format!("tab-archived-{agent_id}"),
             Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
+            Self::Terminal { terminal_id } => format!("tab-terminal-{terminal_id}"),
             Self::WorkingDiff => "tab-working-diff".into(),
             Self::Setup => "tab-setup".into(),
             Self::File { path } => format!("tab-file-{path}"),
@@ -1953,6 +1958,8 @@ pub struct State {
     /// Workspace, pane (when split), source and drop target during a tab drag.
     pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
+    /// Workspace terminals: lists, streamed emulators and pane sizes.
+    pub(crate) terminals: crate::terminal::Terminals,
     archived_browser_urls: BTreeMap<String, String>,
     pub(crate) browser_tabs: Rc<std::cell::RefCell<crate::browser_tabs::BrowserTabs>>,
     /// Browser proxies by host server id; each stays alive while the state holds it.
@@ -2420,6 +2427,7 @@ impl Default for State {
             layout: Default::default(),
             tab_drag: None,
             browsers: BTreeMap::new(),
+            terminals: Default::default(),
             archived_browser_urls: BTreeMap::new(),
             browser_tabs: Default::default(),
             browser_proxies: BTreeMap::new(),
