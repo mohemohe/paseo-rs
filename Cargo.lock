@@ -4857,6 +4857,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "unicode-width",
  "vt100",
  "wry",
 ]

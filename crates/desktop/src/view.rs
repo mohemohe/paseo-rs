@@ -20,7 +20,7 @@ pub(crate) mod session;
 pub(crate) mod settings;
 mod setup;
 mod sidebar;
-mod terminal;
+pub(crate) mod terminal;
 mod tracks;
 mod workspace;
 pub(crate) mod zoom_geometry;

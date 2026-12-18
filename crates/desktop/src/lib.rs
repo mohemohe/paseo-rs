@@ -191,6 +191,7 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
             }
         })
         .on_quit_request(|state, tx| focus_on_defer(tab_menu::request_quit(state), tx))
+        .on_ime(terminal::on_ime)
         .on_modifiers(|state, mods, tx| {
             shortcuts::badge_modifiers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);

@@ -173,6 +173,517 @@ impl Screen {
     pub(crate) fn contents(&self) -> String {
         self.parser.screen().contents()
     }
+
+    pub(crate) fn mouse_mode(&self) -> vt100::MouseProtocolMode {
+        self.parser.screen().mouse_protocol_mode()
+    }
+
+    pub(crate) fn mouse_encoding(&self) -> vt100::MouseProtocolEncoding {
+        self.parser.screen().mouse_protocol_encoding()
+    }
+
+    pub(crate) fn alternate_screen(&self) -> bool {
+        self.parser.screen().alternate_screen()
+    }
+
+    /// The absolute line shown at visible `row`: 0 is the oldest line of history, and the live
+    /// screen's rows follow the history.
+    pub(crate) fn line_at(&self, row: u16) -> usize {
+        let screen = self.parser.screen();
+        screen.scrollback_len() - screen.scrollback() + usize::from(row)
+    }
+
+    /// Lines of history and screen together.
+    fn line_count(&self) -> usize {
+        self.parser.screen().scrollback_len() + usize::from(self.size().0)
+    }
+
+    /// The visible cell the input method composes at: the live cursor, moved down by the
+    /// scrollback offset and kept on the grid.
+    pub(crate) fn ime_cell(&self) -> (u16, u16) {
+        let screen = self.parser.screen();
+        let (rows, cols) = self.size();
+        let (row, col) = screen.cursor_position();
+        let row = usize::from(row) + screen.scrollback();
+        (
+            u16::try_from(row).unwrap_or(u16::MAX).min(rows - 1),
+            col.min(cols - 1),
+        )
+    }
+
+    /// The cells of absolute `line`, read by scrolling the view there and back.
+    fn read_line(&mut self, line: usize) -> Line {
+        let (rows, cols) = self.size();
+        let screen = self.parser.screen_mut();
+        let offset = screen.scrollback();
+        let history = screen.scrollback_len();
+        let row = if line < history {
+            screen.set_scrollback(history - line);
+            Some(0)
+        } else {
+            screen.set_scrollback(0);
+            u16::try_from(line - history).ok().filter(|row| *row < rows)
+        };
+        let line = match row {
+            Some(row) => Line {
+                cells: (0..cols)
+                    .map(|col| {
+                        screen
+                            .cell(row, col)
+                            .map_or_else(LineCell::default, |cell| LineCell {
+                                text: cell.contents().to_owned(),
+                                wide: cell.is_wide(),
+                                continuation: cell.is_wide_continuation(),
+                            })
+                    })
+                    .collect(),
+                wrapped: screen.row_wrapped(row),
+            },
+            None => Line {
+                cells: vec![LineCell::default(); usize::from(cols)],
+                wrapped: false,
+            },
+        };
+        screen.set_scrollback(offset);
+        line
+    }
+
+    /// The span a press selects in `unit` at visible `row`: the boundary nearest the pointer
+    /// for characters, the word under `col`, or the whole (soft-wrapped) line.
+    fn unit_span(&mut self, unit: Unit, row: u16, col: u16, boundary: u16) -> (Point, Point) {
+        let line = self.line_at(row);
+        match unit {
+            Unit::Char => {
+                let point = Point {
+                    line,
+                    col: boundary,
+                };
+                (point, point)
+            }
+            Unit::Word => {
+                let cells = self.read_line(line).cells;
+                let (start, end) = word_span(&cells, usize::from(col));
+                let col = |c: usize| u16::try_from(c).unwrap_or(u16::MAX);
+                (
+                    Point {
+                        line,
+                        col: col(start),
+                    },
+                    Point {
+                        line,
+                        col: col(end),
+                    },
+                )
+            }
+            Unit::Line => {
+                let mut first = line;
+                while first > 0 && self.read_line(first - 1).wrapped {
+                    first -= 1;
+                }
+                let mut last = line;
+                while last + 1 < self.line_count() && self.read_line(last).wrapped {
+                    last += 1;
+                }
+                (
+                    Point {
+                        line: first,
+                        col: 0,
+                    },
+                    Point {
+                        line: last,
+                        col: self.size().1,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Starts a selection at a press on visible `row`: by characters, by words on a double
+    /// click and by lines on a triple one (xterm.js).
+    pub(crate) fn select(&mut self, row: u16, col: u16, boundary: u16, clicks: u32) -> Selection {
+        let unit = match clicks {
+            0 | 1 => Unit::Char,
+            2 => Unit::Word,
+            _ => Unit::Line,
+        };
+        let span = self.unit_span(unit, row, col, boundary);
+        Selection {
+            unit,
+            anchor: span,
+            head: span,
+        }
+    }
+
+    /// Moves a selection's free end to visible `row`, by the unit it started with.
+    pub(crate) fn extend(&mut self, selection: &mut Selection, row: u16, col: u16, boundary: u16) {
+        selection.head = self.unit_span(selection.unit, row, col, boundary);
+    }
+
+    /// The selected text as xterm.js copies it: a soft-wrapped row runs into the next without a
+    /// newline, a hard row ends with one, trailing blanks are dropped and a wide character
+    /// counts once.
+    pub(crate) fn selection_text(&mut self, selection: &Selection) -> String {
+        let (start, end) = selection.range();
+        let mut text = String::new();
+        if start >= end {
+            return text;
+        }
+        let cols = self.size().1;
+        for line in start.line..=end.line {
+            let row = self.read_line(line);
+            let from = if line == start.line { start.col } else { 0 };
+            let to = if line == end.line { end.col } else { cols };
+            let (from, to) = snap_wide(&row.cells, from, to);
+            let mut part = String::new();
+            for cell in &row.cells[usize::from(from)..usize::from(to)] {
+                if cell.continuation {
+                    continue;
+                }
+                part.push_str(if cell.text.is_empty() {
+                    " "
+                } else {
+                    &cell.text
+                });
+            }
+            let last = line == end.line;
+            if row.wrapped && !last {
+                text.push_str(&part);
+            } else {
+                text.push_str(part.trim_end_matches(' '));
+                if !last {
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    /// The selected columns of each visible row, as (row, first column, end column).
+    pub(crate) fn selection_cells(&self, selection: &Selection) -> Vec<(u16, u16, u16)> {
+        let (start, end) = selection.range();
+        if start >= end {
+            return Vec::new();
+        }
+        let screen = self.parser.screen();
+        let (rows, cols) = self.size();
+        let mut cells = Vec::new();
+        for row in 0..rows {
+            let line = self.line_at(row);
+            if line < start.line || line > end.line {
+                continue;
+            }
+            let from = if line == start.line { start.col } else { 0 };
+            let to = if line == end.line { end.col } else { cols };
+            let row_cells: Vec<LineCell> = (0..cols)
+                .map(|col| {
+                    screen
+                        .cell(row, col)
+                        .map_or_else(LineCell::default, |cell| LineCell {
+                            text: String::new(),
+                            wide: cell.is_wide(),
+                            continuation: cell.is_wide_continuation(),
+                        })
+                })
+                .collect();
+            let (from, to) = snap_wide(&row_cells, from, to);
+            if from < to {
+                cells.push((row, from, to));
+            }
+        }
+        cells
+    }
+}
+
+/// One row's cells, for selections.
+struct Line {
+    cells: Vec<LineCell>,
+    /// The row runs on into the next (a soft wrap).
+    wrapped: bool,
+}
+
+#[derive(Clone, Default)]
+struct LineCell {
+    text: String,
+    wide: bool,
+    continuation: bool,
+}
+
+/// Widens `[from, to)` so it never splits a wide character.
+fn snap_wide(cells: &[LineCell], from: u16, to: u16) -> (u16, u16) {
+    let at = |col: u16| cells.get(usize::from(col));
+    let mut from = from.min(to);
+    let mut to = to.min(u16::try_from(cells.len()).unwrap_or(u16::MAX));
+    if from > 0 && at(from).is_some_and(|cell| cell.continuation) {
+        from -= 1;
+    }
+    if to > 0 && at(to - 1).is_some_and(|cell| cell.wide) && usize::from(to) < cells.len() {
+        to += 1;
+    }
+    (from.min(to), to)
+}
+
+/// xterm.js's default `wordSeparator`.
+const WORD_SEPARATORS: &str = " ()[]{}',\"`";
+
+/// The word around `col` as xterm.js selects it on a double click: a run of word characters,
+/// a run of blanks, or one separator.
+fn word_span(cells: &[LineCell], col: usize) -> (usize, usize) {
+    if cells.is_empty() {
+        return (0, 0);
+    }
+    let mut col = col.min(cells.len() - 1);
+    if cells[col].continuation && col > 0 {
+        col -= 1;
+    }
+    let class = |i: usize| {
+        let lead = if cells[i].continuation && i > 0 {
+            &cells[i - 1]
+        } else {
+            &cells[i]
+        };
+        let text = lead.text.as_str();
+        if text.is_empty() || text == " " {
+            0
+        } else if text.chars().any(|c| WORD_SEPARATORS.contains(c)) {
+            1
+        } else {
+            2
+        }
+    };
+    let kind = class(col);
+    if kind == 1 {
+        return (col, col + if cells[col].wide { 2 } else { 1 });
+    }
+    let mut start = col;
+    while start > 0 && class(start - 1) == kind {
+        start -= 1;
+    }
+    let mut end = col + 1;
+    while end < cells.len() && class(end) == kind {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// A selection end: an absolute line (see [`Screen::line_at`]) and a column boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Point {
+    pub line: usize,
+    pub col: u16,
+}
+
+/// What a selection grows by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unit {
+    Char,
+    Word,
+    Line,
+}
+
+/// A local text selection: the span the press selected and the span under the pointer now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    unit: Unit,
+    anchor: (Point, Point),
+    head: (Point, Point),
+}
+
+impl Selection {
+    /// The selected range, start inclusive and end exclusive.
+    pub(crate) fn range(&self) -> (Point, Point) {
+        (
+            self.anchor.0.min(self.head.0),
+            self.anchor.1.max(self.head.1),
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        let (start, end) = self.range();
+        start >= end
+    }
+}
+
+/// Where the grid sits in its view: the inset and one cell's size, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Metrics {
+    pub padding: f32,
+    pub cell: (f32, f32),
+}
+
+impl Metrics {
+    /// The cell (row, col) under a point in the view's own points, clamped to the grid.
+    pub(crate) fn cell_at(&self, [x, y]: [f32; 2], (rows, cols): (u16, u16)) -> (u16, u16) {
+        let index = |v: f32, cell: f32, count: u16| {
+            let i = ((v - self.padding) / cell).floor().max(0.0) as u32;
+            i.min(u32::from(count.saturating_sub(1))) as u16
+        };
+        (index(y, self.cell.1, rows), index(x, self.cell.0, cols))
+    }
+
+    /// A selection end under a point: the row under it and the column boundary nearest it.
+    /// Above the grid is the first row's start, below it the last row's end.
+    pub(crate) fn boundary_at(&self, [x, y]: [f32; 2], (rows, cols): (u16, u16)) -> (u16, u16) {
+        if y < self.padding {
+            return (0, 0);
+        }
+        if y >= self.padding + f32::from(rows) * self.cell.1 {
+            return (rows.saturating_sub(1), cols);
+        }
+        let (row, _) = self.cell_at([x, y], (rows, cols));
+        let col = ((x - self.padding) / self.cell.0).round().max(0.0) as u32;
+        (row, col.min(u32::from(cols)) as u16)
+    }
+}
+
+/// The button a mouse report names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    /// Motion with no button held.
+    None,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+/// One mouse event for the program, at a visible cell (0-based).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MouseReport {
+    pub button: MouseButton,
+    pub action: MouseAction,
+    pub row: u16,
+    pub col: u16,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+/// The bytes reporting `report` under the program's mouse mode and encoding (xterm.js
+/// `CoreMouseService`), or `None` when the mode doesn't report it or its cell is out of the
+/// encoding's range: X10 presses only, without modifiers; VT200 presses, releases and wheel;
+/// button-motion adds drags; any-motion adds bare motion. Modifiers add shift 4, alt 8 and
+/// ctrl 16, motion 32, and the wheel is 64 (up) or 65 (down).
+pub(crate) fn encode_mouse(
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+    report: MouseReport,
+) -> Option<Vec<u8>> {
+    use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+    let wheel = matches!(report.button, MouseButton::WheelUp | MouseButton::WheelDown);
+    let reported = match mode {
+        Mode::None => false,
+        Mode::Press => report.action == MouseAction::Press && !wheel,
+        Mode::PressRelease => report.action != MouseAction::Motion,
+        Mode::ButtonMotion => {
+            !(report.action == MouseAction::Motion && report.button == MouseButton::None)
+        }
+        Mode::AnyMotion => true,
+    };
+    if !reported || (wheel && report.action != MouseAction::Press) {
+        return None;
+    }
+    let mods = if mode == Mode::Press {
+        0
+    } else {
+        4 * u32::from(report.shift) + 8 * u32::from(report.alt) + 16 * u32::from(report.ctrl)
+    };
+    let button = match report.button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::None => 3,
+        MouseButton::WheelUp => 64,
+        MouseButton::WheelDown => 65,
+    };
+    let sgr = encoding == Encoding::Sgr;
+    let code = mods
+        | match report.action {
+            MouseAction::Motion => button | 32,
+            // Only SGR says which button came up.
+            MouseAction::Release if !sgr => 3,
+            _ => button,
+        };
+    let (x, y) = (u32::from(report.col) + 1, u32::from(report.row) + 1);
+    match encoding {
+        Encoding::Sgr => {
+            let end = if report.action == MouseAction::Release {
+                'm'
+            } else {
+                'M'
+            };
+            Some(format!("\x1b[<{code};{x};{y}{end}").into_bytes())
+        }
+        Encoding::Default => {
+            let values = [code + 32, x + 32, y + 32];
+            let bytes: Option<Vec<u8>> = values.iter().map(|v| u8::try_from(*v).ok()).collect();
+            bytes.map(|bytes| [b"\x1b[M".as_slice(), &bytes].concat())
+        }
+        Encoding::Utf8 => {
+            let mut text = String::from("\x1b[M");
+            for value in [code + 32, x + 32, y + 32] {
+                text.push(char::from_u32(value).filter(|_| value < 2048)?);
+            }
+            Some(text.into_bytes())
+        }
+    }
+}
+
+/// A mouse report as terminal input. The host takes input as UTF-8 text, so an X10 report
+/// whose bytes pass 127 (a cell past column or row 95) can't be carried and is dropped, as
+/// upstream's xterm.js binary reports are.
+fn mouse_input(screen: &Screen, report: MouseReport) -> Option<String> {
+    encode_mouse(screen.mouse_mode(), screen.mouse_encoding(), report)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+/// The input method's composition shown at a terminal's cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Preedit {
+    pub text: String,
+    /// The byte range of its cursor (empty) or selection.
+    pub cursor: Option<(usize, usize)>,
+    /// The byte range of the clause being converted.
+    pub target: Option<std::ops::Range<usize>>,
+}
+
+impl Preedit {
+    /// Each character's byte offset, column from the composition's start, and width in cells.
+    pub(crate) fn cells(&self) -> Vec<(usize, char, u16, u16)> {
+        use unicode_width::UnicodeWidthChar;
+        let mut col = 0u16;
+        self.text
+            .char_indices()
+            .map(|(at, c)| {
+                let width = u16::try_from(c.width().unwrap_or(0)).unwrap_or(2);
+                let cell = (at, c, col, width);
+                col = col.saturating_add(width);
+                cell
+            })
+            .collect()
+    }
+
+    /// The column at byte `at`.
+    pub(crate) fn col_at(&self, at: usize) -> u16 {
+        self.cells()
+            .iter()
+            .find(|(start, ..)| *start >= at)
+            .map_or_else(|| self.width(), |(_, _, col, _)| *col)
+    }
+
+    /// Its width in cells.
+    pub(crate) fn width(&self) -> u16 {
+        self.cells()
+            .last()
+            .map_or(0, |(_, _, col, width)| col + width)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,6 +763,8 @@ pub(crate) struct Grid {
 pub(crate) struct Palette {
     pub background: Color,
     pub foreground: Color,
+    /// Upstream `selectionBackground`, drawn over the selected cells.
+    pub selection: Color,
     ansi: [Color; 16],
 }
 
@@ -269,6 +782,11 @@ impl Palette {
         Self {
             background,
             foreground,
+            selection: if dark {
+                Color::WHITE.alpha(0.2)
+            } else {
+                Color::BLACK.alpha(0.15)
+            },
             ansi: names.map(|hex| rune::color::hex(hex).unwrap_or(foreground)),
         }
     }
@@ -428,12 +946,14 @@ fn ctrl_char(key: &str) -> String {
     char::from(code).to_string()
 }
 
-/// Pasted text, wrapped when the program asked for bracketed paste.
+/// Pasted text as xterm.js sends it: line breaks become carriage returns
+/// (`prepareTextForTerminal`), wrapped when the program asked for bracketed paste.
 pub(crate) fn paste_data(text: &str, bracketed: bool) -> String {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
     if bracketed {
         format!("\x1b[200~{text}\x1b[201~")
     } else {
-        text.replace("\r\n", "\r").replace('\n', "\r")
+        text
     }
 }
 
@@ -521,6 +1041,38 @@ pub(crate) struct View {
     pub error: Option<String>,
     /// Wheel travel not yet a whole line.
     pub wheel: f32,
+    /// The local text selection.
+    pub selection: Option<Selection>,
+    /// The pointer gesture in flight.
+    pub gesture: Option<Gesture>,
+    /// The cell bare motion was last reported at.
+    pub motion: Option<(u16, u16)>,
+    /// The input method's composition.
+    pub preedit: Option<Preedit>,
+}
+
+impl View {
+    fn new(size: (u16, u16)) -> Self {
+        Self {
+            screen: Screen::new(size),
+            subscribed: false,
+            error: None,
+            wheel: 0.0,
+            selection: None,
+            gesture: None,
+            motion: None,
+            preedit: None,
+        }
+    }
+}
+
+/// A press held on a terminal view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gesture {
+    /// The button reported to the program, or `None` while the press selects text.
+    report: Option<MouseButton>,
+    /// The cell last reported.
+    cell: (u16, u16),
 }
 
 /// The window's terminal bookkeeping.
@@ -544,6 +1096,10 @@ pub(crate) struct Terminals {
     retry_at: Option<f64>,
     /// Each host's daemon config `terminalProfiles` (absent: built-ins).
     profile_configs: HashMap<String, Value>,
+    /// The terminal whose view has keyboard focus.
+    pub(crate) keyboard: Option<String>,
+    /// The terminal an input method composition is open in.
+    composing: Option<String>,
 }
 
 impl Terminals {
@@ -757,15 +1313,7 @@ pub(crate) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             },
         );
         state.terminals.claimed.insert(terminal_id.clone(), size);
-        state.terminals.views.insert(
-            terminal_id,
-            View {
-                screen: Screen::new(size),
-                subscribed: false,
-                error: None,
-                wheel: 0.0,
-            },
-        );
+        state.terminals.views.insert(terminal_id, View::new(size));
         changed = true;
     }
     // Focusing a terminal claims its size again (upstream `terminal-pane-focus-claim`).
@@ -795,6 +1343,7 @@ pub(crate) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             state.terminals.claimed.insert(terminal_id.clone(), size);
             if let Some(view) = state.terminals.views.get_mut(&terminal_id) {
                 view.screen.resize(size);
+                view.selection = None;
             }
             send(
                 state,
@@ -821,13 +1370,15 @@ pub(crate) fn fit(state: &mut State, terminal_id: &str, size: (u16, u16)) {
     }
 }
 
-/// Sends typed bytes to a terminal, returning the view to the live screen.
+/// Sends typed bytes to a terminal, returning the view to the live screen and clearing the
+/// selection, as xterm.js does for user input.
 pub(crate) fn input(state: &mut State, terminal_id: &str, data: String) -> bool {
     if data.is_empty() {
         return false;
     }
     if let Some(view) = state.terminals.views.get_mut(terminal_id) {
         view.screen.scroll_to_bottom();
+        view.selection = None;
     }
     send(
         state,
@@ -836,6 +1387,270 @@ pub(crate) fn input(state: &mut State, terminal_id: &str, data: String) -> bool 
             data,
         },
     )
+}
+
+/// Sends a mouse report as it stands, leaving the scroll position and selection alone.
+fn send_report(state: &State, terminal_id: &str, data: Option<String>) {
+    if let Some(data) = data {
+        send(
+            state,
+            TerminalCommand::Input {
+                terminal_id: terminal_id.to_owned(),
+                data,
+            },
+        );
+    }
+}
+
+/// One phase of a press on a terminal view, in the view's own points.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Press {
+    pub phase: rune::Phase,
+    pub at: [f32; 2],
+    pub button: rune::PointerButton,
+    pub mods: rune::Mods,
+    /// Which click of a run it is (1, 2 for a double click, 3 for a triple one).
+    pub clicks: u32,
+}
+
+/// A press on a terminal view: reported to the program while it asked for the mouse (Shift
+/// held selects instead), else a left press selects text.
+pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics: Metrics) {
+    let Some(view) = state.terminals.views.get_mut(terminal_id) else {
+        return;
+    };
+    let button = match press.button {
+        rune::PointerButton::Primary => MouseButton::Left,
+        rune::PointerButton::Middle => MouseButton::Middle,
+        rune::PointerButton::Secondary => MouseButton::Right,
+        _ => return,
+    };
+    let size = view.screen.size();
+    let cell = metrics.cell_at(press.at, size);
+    let (row, boundary) = metrics.boundary_at(press.at, size);
+    let report = |action, cell: (u16, u16)| MouseReport {
+        button,
+        action,
+        row: cell.0,
+        col: cell.1,
+        shift: press.mods.shift,
+        alt: press.mods.alt,
+        ctrl: press.mods.ctrl,
+    };
+    let mut data = None;
+    match press.phase {
+        rune::Phase::Down => {
+            let reporting =
+                view.screen.mouse_mode() != vt100::MouseProtocolMode::None && !press.mods.shift;
+            view.gesture = Some(Gesture {
+                report: reporting.then_some(button),
+                cell,
+            });
+            if button == MouseButton::Left {
+                view.selection = None;
+            }
+            if reporting {
+                data = mouse_input(&view.screen, report(MouseAction::Press, cell));
+            } else if button == MouseButton::Left {
+                view.selection = Some(view.screen.select(row, cell.1, boundary, press.clicks));
+            }
+        }
+        rune::Phase::Move => {
+            let Some(gesture) = view.gesture.as_mut() else {
+                return;
+            };
+            match gesture.report {
+                Some(_) if gesture.cell != cell => {
+                    gesture.cell = cell;
+                    data = mouse_input(&view.screen, report(MouseAction::Motion, cell));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(mut selection) = view.selection {
+                        view.screen.extend(&mut selection, row, cell.1, boundary);
+                        view.selection = Some(selection);
+                    }
+                }
+            }
+        }
+        rune::Phase::Up => {
+            let Some(gesture) = view.gesture.take() else {
+                return;
+            };
+            if gesture.report.is_some() {
+                data = mouse_input(&view.screen, report(MouseAction::Release, cell));
+            } else if view.selection.is_some_and(|s| s.is_empty()) {
+                view.selection = None;
+            }
+        }
+    }
+    send_report(state, terminal_id, data);
+}
+
+/// The pointer moving over a focused terminal view with no button held: reported once per
+/// cell while the program asked for all motion.
+pub(crate) fn hover(
+    state: &mut State,
+    terminal_id: &str,
+    at: [f32; 2],
+    mods: rune::Mods,
+    metrics: Metrics,
+) {
+    if state.terminals.keyboard.as_deref() != Some(terminal_id) {
+        return;
+    }
+    let Some(view) = state.terminals.views.get_mut(terminal_id) else {
+        return;
+    };
+    if view.gesture.is_some() || view.screen.mouse_mode() != vt100::MouseProtocolMode::AnyMotion {
+        return;
+    }
+    let cell = metrics.cell_at(at, view.screen.size());
+    if view.motion == Some(cell) {
+        return;
+    }
+    view.motion = Some(cell);
+    let data = mouse_input(
+        &view.screen,
+        MouseReport {
+            button: MouseButton::None,
+            action: MouseAction::Motion,
+            row: cell.0,
+            col: cell.1,
+            shift: mods.shift,
+            alt: mods.alt,
+            ctrl: mods.ctrl,
+        },
+    );
+    send_report(state, terminal_id, data);
+}
+
+/// A wheel over a terminal view, `dy` points (positive scrolls up, toward history): each whole
+/// line is a wheel report while the program asked for the mouse, an arrow key on the
+/// alternate screen (xterm.js's alternate scroll), else a line of scrollback.
+pub(crate) fn wheel(
+    state: &mut State,
+    terminal_id: &str,
+    dy: f32,
+    at: [f32; 2],
+    mods: rune::Mods,
+    metrics: Metrics,
+) -> bool {
+    let Some(view) = state.terminals.views.get_mut(terminal_id) else {
+        return false;
+    };
+    let cell_h = metrics.cell.1;
+    view.wheel += dy;
+    let lines = (view.wheel / cell_h).trunc();
+    if lines == 0.0 {
+        return true;
+    }
+    view.wheel -= lines * cell_h;
+    let up = lines > 0.0;
+    let count = lines.abs() as usize;
+    let mode = view.screen.mouse_mode();
+    if !matches!(
+        mode,
+        vt100::MouseProtocolMode::None | vt100::MouseProtocolMode::Press
+    ) {
+        let (row, col) = metrics.cell_at(at, view.screen.size());
+        let data = mouse_input(
+            &view.screen,
+            MouseReport {
+                button: if up {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                },
+                action: MouseAction::Press,
+                row,
+                col,
+                shift: mods.shift,
+                alt: mods.alt,
+                ctrl: mods.ctrl,
+            },
+        );
+        send_report(state, terminal_id, data.map(|data| data.repeat(count)));
+        return true;
+    }
+    if view.screen.alternate_screen() {
+        let prefix = if view.screen.application_cursor() {
+            "\x1bO"
+        } else {
+            "\x1b["
+        };
+        let arrow = format!("{prefix}{}", if up { 'A' } else { 'B' });
+        input(state, terminal_id, arrow.repeat(count));
+        return true;
+    }
+    view.screen.scroll(lines as isize);
+    true
+}
+
+/// The terminal's selected text, when something is selected.
+pub(crate) fn selected_text(state: &mut State, terminal_id: &str) -> Option<String> {
+    let view = state.terminals.views.get_mut(terminal_id)?;
+    let selection = view.selection.filter(|s| !s.is_empty())?;
+    Some(view.screen.selection_text(&selection))
+}
+
+/// A terminal view took or lost keyboard focus.
+pub(crate) fn focus_changed(state: &mut State, terminal_id: &str, focused: bool) {
+    if focused {
+        state.terminals.keyboard = Some(terminal_id.to_owned());
+    } else if state.terminals.keyboard.as_deref() == Some(terminal_id) {
+        state.terminals.keyboard = None;
+    }
+    if let Some(view) = state.terminals.views.get_mut(terminal_id) {
+        view.motion = None;
+    }
+}
+
+/// The input method composing for the focused terminal (`App::on_ime`): the preedit is drawn
+/// at the cursor and never sent; a commit is typed. A composition still open in a terminal
+/// that lost focus ends there.
+pub(crate) fn on_ime(state: &mut State, ime: &rune::Ime, tx: &mut Tx) -> bool {
+    let Some(terminal_id) = state
+        .terminals
+        .composing
+        .clone()
+        .or_else(|| state.terminals.keyboard.clone())
+    else {
+        return false;
+    };
+    let Some(view) = state.terminals.views.get_mut(&terminal_id) else {
+        state.terminals.composing = None;
+        return false;
+    };
+    // The composition follows the keys at once, with no fade.
+    tx.instant();
+    match ime {
+        rune::Ime::Preedit(text, cursor, clauses) => {
+            view.preedit = (!text.is_empty()).then(|| Preedit {
+                text: text.clone(),
+                cursor: *cursor,
+                target: clauses
+                    .iter()
+                    .find(|clause| clause.is_target())
+                    .map(rune::Clause::range),
+            });
+            state.terminals.composing = view.preedit.is_some().then_some(terminal_id);
+            true
+        }
+        rune::Ime::Commit(text) => {
+            view.preedit = None;
+            state.terminals.composing = None;
+            let text = text.clone();
+            input(state, &terminal_id, text);
+            true
+        }
+        rune::Ime::Disabled => {
+            view.preedit = None;
+            state.terminals.composing = None;
+            true
+        }
+        rune::Ime::Enabled | rune::Ime::Select(_) => false,
+    }
 }
 
 /// Kills the terminals of closed tabs (upstream `closeTerminalTab`).
@@ -965,6 +1780,9 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
         }
         TerminalEvent::Stream { terminal_id, event } => {
             if let Some(view) = state.terminals.views.get_mut(&terminal_id) {
+                if matches!(event, TerminalStreamEvent::ReplayBegin(_)) {
+                    view.selection = None;
+                }
                 view.screen.apply(event);
             }
         }
@@ -974,6 +1792,7 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
                 let size = view.screen.size();
                 view.screen = Screen::new(size);
                 view.subscribed = false;
+                view.selection = None;
             }
         }
         TerminalEvent::Disconnected(_) => {
@@ -1070,7 +1889,9 @@ mod tests {
         }
         // The terminal item shows upstream v0.20.3's Mod+Shift+T hint.
         assert!(
-            texts.iter().any(|text| text.ends_with('T') && text.contains('⇧')),
+            texts
+                .iter()
+                .any(|text| text.ends_with('T') && text.contains('⇧')),
             "terminal shortcut hint in {texts:?}"
         );
         rt.click("new-tab-edit-terminal-profiles");
@@ -1381,8 +2202,536 @@ mod tests {
 
     #[test]
     fn paste_brackets_only_when_asked() {
-        assert_eq!(paste_data("a\nb", false), "a\rb");
-        assert_eq!(paste_data("a\nb", true), "\x1b[200~a\nb\x1b[201~");
+        assert_eq!(paste_data("a\nb\r\nc", false), "a\rb\rc");
+        // xterm.js normalizes line breaks inside the brackets too.
+        assert_eq!(paste_data("a\nb\r\nc", true), "\x1b[200~a\rb\rc\x1b[201~");
+    }
+
+    fn report(button: MouseButton, action: MouseAction, row: u16, col: u16) -> MouseReport {
+        MouseReport {
+            button,
+            action,
+            row,
+            col,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        }
+    }
+
+    #[test]
+    fn mouse_reports_follow_mode_and_encoding() {
+        use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+        let text = |mode, encoding, r| {
+            encode_mouse(mode, encoding, r)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let press = report(MouseButton::Left, MouseAction::Press, 4, 9);
+        let release = report(MouseButton::Left, MouseAction::Release, 4, 9);
+        let drag = report(MouseButton::Left, MouseAction::Motion, 4, 9);
+        let bare = report(MouseButton::None, MouseAction::Motion, 4, 9);
+        let wheel_up = report(MouseButton::WheelUp, MouseAction::Press, 0, 0);
+        let wheel_down = report(MouseButton::WheelDown, MouseAction::Press, 0, 0);
+        // SGR: 1-based cells, the button kept on release with `m`.
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Sgr, press).as_deref(),
+            Some("\x1b[<0;10;5M")
+        );
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Sgr, release).as_deref(),
+            Some("\x1b[<0;10;5m")
+        );
+        let right = report(MouseButton::Right, MouseAction::Release, 0, 0);
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Sgr, right).as_deref(),
+            Some("\x1b[<2;1;1m")
+        );
+        let middle = report(MouseButton::Middle, MouseAction::Press, 0, 0);
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Sgr, middle).as_deref(),
+            Some("\x1b[<1;1;1M")
+        );
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Sgr, wheel_up).as_deref(),
+            Some("\x1b[<64;1;1M")
+        );
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Sgr, wheel_down).as_deref(),
+            Some("\x1b[<65;1;1M")
+        );
+        // Modifiers: shift 4, alt 8, ctrl 16.
+        let modified = MouseReport {
+            shift: true,
+            alt: true,
+            ctrl: true,
+            ..press
+        };
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Sgr, modified).as_deref(),
+            Some("\x1b[<28;10;5M")
+        );
+        // Motion: only with a button under button-motion, bare too under any-motion.
+        assert_eq!(text(Mode::PressRelease, Encoding::Sgr, drag), None);
+        assert_eq!(
+            text(Mode::ButtonMotion, Encoding::Sgr, drag).as_deref(),
+            Some("\x1b[<32;10;5M")
+        );
+        assert_eq!(text(Mode::ButtonMotion, Encoding::Sgr, bare), None);
+        assert_eq!(
+            text(Mode::AnyMotion, Encoding::Sgr, bare).as_deref(),
+            Some("\x1b[<35;10;5M")
+        );
+        // X10: presses only, without modifiers or the wheel.
+        assert_eq!(
+            text(Mode::Press, Encoding::Default, modified).as_deref(),
+            Some("\x1b[M *%")
+        );
+        assert_eq!(text(Mode::Press, Encoding::Default, release), None);
+        assert_eq!(text(Mode::Press, Encoding::Default, wheel_up), None);
+        assert_eq!(text(Mode::None, Encoding::Sgr, press), None);
+        // Default encoding: release is button 3; values offset by 32; past 223 nothing.
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Default, release).as_deref(),
+            Some("\x1b[M#*%")
+        );
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Default, wheel_down).as_deref(),
+            Some("\x1b[Ma!!")
+        );
+        let edge = report(MouseButton::Left, MouseAction::Press, 0, 222);
+        assert_eq!(
+            encode_mouse(Mode::PressRelease, Encoding::Default, edge),
+            Some(vec![0x1b, b'[', b'M', 32, 255, 33])
+        );
+        let past = report(MouseButton::Left, MouseAction::Press, 0, 223);
+        assert_eq!(
+            encode_mouse(Mode::PressRelease, Encoding::Default, past),
+            None
+        );
+        // UTF-8: large values as characters, up to 2047.
+        let far = report(MouseButton::Left, MouseAction::Press, 0, 300);
+        assert_eq!(
+            text(Mode::PressRelease, Encoding::Utf8, far).as_deref(),
+            Some("\x1b[M \u{14d}!")
+        );
+        let too_far = report(MouseButton::Left, MouseAction::Press, 0, 2015);
+        assert_eq!(text(Mode::PressRelease, Encoding::Utf8, too_far), None);
+        // The UTF-8 input channel can't carry an X10 report past byte 127.
+        let mut screen = Screen::new((5, 200));
+        screen.apply(TerminalStreamEvent::Output(b"\x1b[?1000h".to_vec()));
+        assert_eq!(
+            mouse_input(
+                &screen,
+                report(MouseButton::Left, MouseAction::Press, 0, 94)
+            )
+            .as_deref(),
+            Some("\x1b[M \x7f!")
+        );
+        assert_eq!(
+            mouse_input(
+                &screen,
+                report(MouseButton::Left, MouseAction::Press, 0, 95)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pointer_maps_to_cells_and_history_lines() {
+        let metrics = Metrics {
+            padding: 8.0,
+            cell: (10.0, 20.0),
+        };
+        let size = (5, 10);
+        assert_eq!(metrics.cell_at([8.0, 8.0], size), (0, 0));
+        assert_eq!(metrics.cell_at([27.9, 47.9], size), (1, 1));
+        assert_eq!(metrics.cell_at([28.0, 48.0], size), (2, 2));
+        // Clamped to the grid on every side.
+        assert_eq!(metrics.cell_at([-50.0, -50.0], size), (0, 0));
+        assert_eq!(metrics.cell_at([5000.0, 5000.0], size), (4, 9));
+        // Selection ends round to the nearest boundary; above and below take the row's ends.
+        assert_eq!(metrics.boundary_at([12.0, 10.0], size), (0, 0));
+        assert_eq!(metrics.boundary_at([14.0, 10.0], size), (0, 1));
+        assert_eq!(metrics.boundary_at([5000.0, 30.0], size), (1, 10));
+        assert_eq!(metrics.boundary_at([50.0, 2.0], size), (0, 0));
+        assert_eq!(metrics.boundary_at([50.0, 500.0], size), (4, 10));
+        // Visible rows name absolute lines, shifting with the scrollback offset.
+        let mut screen = Screen::new((2, 10));
+        screen.apply(TerminalStreamEvent::Output(b"a\r\nb\r\nc\r\nd".to_vec()));
+        assert_eq!(screen.line_at(0), 2);
+        screen.scroll(2);
+        assert_eq!(screen.line_at(0), 0);
+        assert_eq!(screen.line_at(1), 1);
+    }
+
+    #[test]
+    fn selection_text_joins_wraps_trims_and_counts_wide_cells() {
+        let mut screen = Screen::new((4, 6));
+        // "abcdefgh" wraps after six columns; "日本" takes four cells; trailing blanks drop.
+        screen.apply(TerminalStreamEvent::Output(
+            "abcdefgh\r\n日本 x\r\nlast  ".as_bytes().to_vec(),
+        ));
+        let everything = screen.select(0, 0, 0, 1);
+        let mut all = everything;
+        screen.extend(&mut all, 3, 5, 6);
+        assert_eq!(screen.selection_text(&all), "abcdefgh\n日本 x\nlast");
+        // A boundary inside a wide character takes all of it.
+        let mut wide = screen.select(2, 0, 1, 1);
+        screen.extend(&mut wide, 2, 0, 3);
+        assert_eq!(screen.selection_text(&wide), "日本");
+        assert_eq!(screen.selection_cells(&wide), vec![(2, 0, 4)]);
+        // Backwards drags select the same.
+        let mut back = screen.select(0, 0, 3, 1);
+        screen.extend(&mut back, 0, 0, 1);
+        assert_eq!(screen.selection_text(&back), "bc");
+        // Double click: a word; triple click: the whole wrapped line.
+        let word = screen.select(2, 5, 5, 2);
+        assert_eq!(screen.selection_text(&word), "x");
+        let japanese = screen.select(2, 1, 1, 2);
+        assert_eq!(screen.selection_text(&japanese), "日本");
+        let line = screen.select(1, 1, 1, 3);
+        assert_eq!(screen.selection_text(&line), "abcdefgh");
+        assert!(screen.select(0, 0, 2, 1).is_empty());
+    }
+
+    #[test]
+    fn selection_spans_history() {
+        let mut screen = Screen::new((2, 8));
+        screen.apply(TerminalStreamEvent::Output(
+            b"one\r\ntwo\r\nthree\r\nfour".to_vec(),
+        ));
+        screen.scroll(2);
+        let mut selection = screen.select(0, 0, 0, 1);
+        screen.scroll_to_bottom();
+        screen.extend(&mut selection, 1, 4, 4);
+        assert_eq!(screen.selection_text(&selection), "one\ntwo\nthree\nfour");
+        // Only the rows on screen are highlighted.
+        assert_eq!(
+            screen.selection_cells(&selection),
+            vec![(0, 0, 8), (1, 0, 4)]
+        );
+        assert_eq!(screen.line_at(0), 2);
+    }
+
+    #[test]
+    fn preedit_measures_wide_characters() {
+        let preedit = Preedit {
+            text: "aにほ".into(),
+            cursor: Some((4, 4)),
+            target: None,
+        };
+        assert_eq!(
+            preedit.cells(),
+            vec![(0, 'a', 0, 1), (1, 'に', 1, 2), (4, 'ほ', 3, 2)]
+        );
+        assert_eq!(preedit.width(), 5);
+        assert_eq!(preedit.col_at(4), 3);
+        assert_eq!(preedit.col_at(7), 5);
+    }
+
+    /// `rt` showing the subscribed terminal `term-1`, with the bridge's command receiver.
+    fn streaming(
+        mut rt: rune::Runtime<State>,
+    ) -> (
+        rune::Runtime<State>,
+        std::sync::mpsc::Receiver<BridgeCommand>,
+    ) {
+        let (commands, rx) = std::sync::mpsc::channel();
+        rt.state.bridge_commands = Some(commands);
+        rt.state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        };
+        let workspace = rt.state.selected_workspace().unwrap().id.clone();
+        rt.frame(0.0);
+        let item: TerminalListItem =
+            serde_json::from_value(json!({"id": "term-1", "name": "Shell"})).unwrap();
+        rt.update(|state, tx| {
+            apply(
+                state,
+                TerminalEvent::Created {
+                    workspace_id: workspace.clone(),
+                    result: Ok(item),
+                },
+                0.0,
+                tx,
+            )
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|state, tx| {
+            poll(state, 1.0, tx);
+            apply(
+                state,
+                TerminalEvent::Subscribed {
+                    terminal_id: "term-1".into(),
+                    result: Ok(()),
+                },
+                1.0,
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        let _ = rx.try_iter().count();
+        (rt, rx)
+    }
+
+    fn output(rt: &mut rune::Runtime<State>, bytes: &[u8]) {
+        rt.update(|state, tx| {
+            apply(
+                state,
+                TerminalEvent::Stream {
+                    terminal_id: "term-1".into(),
+                    event: TerminalStreamEvent::Output(bytes.to_vec()),
+                },
+                1.0,
+                tx,
+            )
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// The window point at the centre of cell (row, col).
+    fn cell_point(rt: &rune::Runtime<State>, row: u16, col: u16) -> (f32, f32) {
+        let view = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("terminal-view-term-1"))
+            .expect("terminal view");
+        let metrics = crate::view::terminal::metrics();
+        (
+            view.rect[0] + metrics.padding + (f32::from(col) + 0.5) * metrics.cell.0,
+            view.rect[1] + metrics.padding + (f32::from(row) + 0.5) * metrics.cell.1,
+        )
+    }
+
+    fn inputs(rx: &std::sync::mpsc::Receiver<BridgeCommand>) -> Vec<String> {
+        terminal_commands(rx)
+            .into_iter()
+            .filter_map(|command| match command {
+                TerminalCommand::Input { data, .. } => Some(data),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drag_selects_and_copy_writes_the_clipboard() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        output(&mut rt, b"hello world\r\nsecond line");
+        let (x0, y0) = cell_point(&rt, 0, 6);
+        let (x1, y1) = cell_point(&rt, 1, 5);
+        let (cell_w, _) = crate::view::terminal::cell_size();
+        rt.pointer_down(x0 - cell_w / 2.0, y0);
+        rt.pointer_move(x1 + cell_w / 2.0, y1);
+        rt.pointer_up(x1 + cell_w / 2.0, y1);
+        rt.frame(1.0 / 60.0);
+        assert!(focused_view(&rt));
+        assert_eq!(rt.state.terminals.keyboard.as_deref(), Some("term-1"));
+        assert_eq!(
+            selected_text(&mut rt.state, "term-1").as_deref(),
+            Some("world\nsecond")
+        );
+        // Highlight rects cover the selected cells.
+        let palette_selection = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.fill.a > 0.0 && e.fill.a < 0.25)
+            .count();
+        assert!(palette_selection >= 2, "selection highlight drawn");
+        let mac = cfg!(target_os = "macos");
+        let copy = KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                cmd: true,
+                logo: mac,
+                ctrl: !mac,
+                ..Mods::default()
+            },
+        };
+        rt.key(copy.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("world\nsecond")
+        );
+        assert!(inputs(&rx).is_empty(), "copying sends nothing");
+        // Typing clears the selection; a click without a drag selects nothing.
+        rt.key(KeyEvent::from(Key::Text("x".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(inputs(&rx), ["x"]);
+        assert!(rt.state.terminals.views["term-1"].selection.is_none());
+        rt.pointer_down(x0, y0);
+        rt.pointer_up(x0, y0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.terminals.views["term-1"].selection.is_none());
+        // ⌘C with nothing selected sends nothing on macOS; Ctrl+C elsewhere is ^C.
+        rt.key(copy);
+        rt.frame(1.0 / 60.0);
+        if mac {
+            assert!(inputs(&rx).is_empty());
+        } else {
+            assert_eq!(inputs(&rx), ["\x03"]);
+        }
+        // A double click selects the word under it.
+        let (wx, wy) = cell_point(&rt, 1, 8);
+        for _ in 0..2 {
+            rt.pointer_down(wx, wy);
+            rt.pointer_up(wx, wy);
+        }
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            selected_text(&mut rt.state, "term-1").as_deref(),
+            Some("line")
+        );
+    }
+
+    #[test]
+    fn mouse_reporting_sends_presses_drags_and_wheel() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        // Button-motion tracking with SGR encoding.
+        output(&mut rt, b"\x1b[?1002h\x1b[?1006h");
+        let (x, y) = cell_point(&rt, 2, 3);
+        let (cell_w, _) = crate::view::terminal::cell_size();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + cell_w * 0.2, y);
+        rt.pointer_move(x + cell_w, y);
+        rt.pointer_up(x + cell_w, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            inputs(&rx),
+            ["\x1b[<0;4;3M", "\x1b[<32;5;3M", "\x1b[<0;5;3m"]
+        );
+        assert!(rt.state.terminals.views["term-1"].selection.is_none());
+        // The right and middle buttons report too.
+        rt.button_down(x, y, rune::PointerButton::Secondary);
+        rt.button_up(x, y, rune::PointerButton::Secondary);
+        rt.button_down(x, y, rune::PointerButton::Middle);
+        rt.button_up(x, y, rune::PointerButton::Middle);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            inputs(&rx),
+            [
+                "\x1b[<2;4;3M",
+                "\x1b[<2;4;3m",
+                "\x1b[<1;4;3M",
+                "\x1b[<1;4;3m"
+            ]
+        );
+        // Wheel: one report per line, up toward history.
+        let (_, cell_h) = crate::view::terminal::cell_size();
+        rt.wheel_event(rune::WheelEvent::new(0.0, cell_h * 2.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(inputs(&rx), ["\x1b[<64;4;3M\x1b[<64;4;3M"]);
+        // Shift selects locally instead of reporting.
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        rt.physical_input(rune::PhysicalInput::Modifiers(shift));
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + cell_w * 2.0, y);
+        rt.pointer_up(x + cell_w * 2.0, y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0 / 60.0);
+        assert!(inputs(&rx).is_empty());
+        assert!(rt.state.terminals.views["term-1"].selection.is_some());
+        // Any-motion reports bare motion over the focused view, once per cell.
+        output(&mut rt, b"\x1b[?1003h");
+        rt.pointer_move(x, y);
+        rt.pointer_move(x + cell_w * 0.1, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(inputs(&rx), ["\x1b[<35;4;3M"]);
+    }
+
+    #[test]
+    fn wheel_scrolls_history_or_sends_arrows_on_the_alternate_screen() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        let lines: String = (0..60).map(|i| format!("line {i}\r\n")).collect();
+        output(&mut rt, lines.as_bytes());
+        let (x, y) = cell_point(&rt, 1, 1);
+        let (_, cell_h) = crate::view::terminal::cell_size();
+        rt.wheel_event(rune::WheelEvent::new(0.0, cell_h * 3.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.terminals.views["term-1"]
+                .screen
+                .parser
+                .screen()
+                .scrollback(),
+            3
+        );
+        assert!(inputs(&rx).is_empty());
+        // The alternate screen without mouse reporting turns the wheel into arrow keys.
+        output(&mut rt, b"\x1b[?1049h");
+        rt.wheel_event(rune::WheelEvent::new(0.0, -cell_h * 2.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(inputs(&rx), ["\x1b[B\x1b[B"]);
+        output(&mut rt, b"\x1b[?1h");
+        rt.wheel_event(rune::WheelEvent::new(0.0, cell_h).at(x, y));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(inputs(&rx), ["\x1bOA"]);
+    }
+
+    #[test]
+    fn ime_composes_at_the_cursor_and_commits_as_input() {
+        let rt = crate::app(crate::spec()).headless_runtime((1280., 800.), rune::Env::default());
+        let (mut rt, rx) = streaming(rt);
+        output(&mut rt, b"$ ab");
+        rt.click("terminal-view-term-1");
+        rt.frame(1.0 / 60.0);
+        let rect = |rt: &rune::Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+        };
+        let view = rect(&rt, "terminal-view-term-1").expect("view");
+        let metrics = crate::view::terminal::metrics();
+        let (cell_w, cell_h) = metrics.cell;
+        let cursor_x = view[0] + metrics.padding + 4.0 * cell_w;
+        let cursor_y = view[1] + metrics.padding;
+        let ime = rect(&rt, "terminal-view-term-1-ime").expect("ime caret");
+        assert!(
+            (ime[0] - cursor_x).abs() < 0.01 && (ime[1] - cursor_y).abs() < 0.01,
+            "{ime:?}"
+        );
+        assert!(
+            (ime[2] - cell_w).abs() < 0.01 && (ime[3] - cell_h).abs() < 0.01,
+            "{ime:?}"
+        );
+        // A composition is drawn at the cursor, never sent.
+        rt.ime(rune::Ime::Preedit("にほ".into(), Some((6, 6)), Vec::new()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.terminals.views["term-1"].preedit,
+            Some(Preedit {
+                text: "にほ".into(),
+                cursor: Some((6, 6)),
+                target: None,
+            })
+        );
+        let overlay = rect(&rt, "terminal-view-term-1-preedit").expect("preedit overlay");
+        assert!((overlay[0] - cursor_x).abs() < 0.01, "{overlay:?}");
+        assert!((overlay[2] - 4.0 * cell_w).abs() < 0.01, "{overlay:?}");
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "に") && texts.iter().any(|t| t == "ほ"));
+        assert!(inputs(&rx).is_empty());
+        // The commit is typed and ends the composition.
+        rt.ime(rune::Ime::Commit("日本".into()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(inputs(&rx), ["日本"]);
+        assert!(rt.state.terminals.views["term-1"].preedit.is_none());
+        assert!(rect(&rt, "terminal-view-term-1-preedit").is_none());
+        // Disabling the input method drops a composition.
+        rt.ime(rune::Ime::Preedit("か".into(), None, Vec::new()));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.terminals.views["term-1"].preedit.is_some());
+        rt.ime(rune::Ime::Disabled);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.terminals.views["term-1"].preedit.is_none());
+        assert!(inputs(&rx).is_empty());
     }
 
     #[test]
