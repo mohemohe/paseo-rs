@@ -32,6 +32,8 @@ fn next_subscription_connection_id() -> u64 {
 }
 
 const HOST_CLIENT_CLOSED: &str = "Paseo host client is closed";
+const HOST_ONE_HOP_MESSAGE: &str =
+    "Connected hosts support one hop. Connect to the managing daemon to select a host.";
 const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
@@ -290,6 +292,7 @@ fn extract_paseo_host(mut payload: Value) -> Result<(Value, Option<String>), Str
     }
 }
 
+#[derive(Debug)]
 struct HostOpenFailure {
     code: String,
     message: String,
@@ -299,6 +302,13 @@ impl HostOpenFailure {
     fn offline(message: impl Into<String>) -> Self {
         Self {
             code: "host_offline".to_owned(),
+            message: message.into(),
+        }
+    }
+
+    fn unsupported_capability(message: impl Into<String>) -> Self {
+        Self {
+            code: "unsupported_capability".to_owned(),
             message: message.into(),
         }
     }
@@ -330,9 +340,25 @@ impl PaseoHost {
             None => Err(HostOpenFailure::offline("Plugin has no daemon connection")),
         };
         match result {
-            Ok(host_id) => Ok(json!({ "hostId": host_id })),
+            Ok(host_id) => Ok(json!({ "hostId": host_id, "connectedHosts": true })),
             Err(failure) => Err(open_failure_json(&server_id, failure)),
         }
+    }
+
+    async fn open_remote_host_client(
+        &self,
+        host_id: &str,
+        payload: &Value,
+    ) -> Result<Value, String> {
+        let server_id = payload
+            .get("serverId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| "hosts.client.open requires a string serverId".to_owned())?
+            .to_owned();
+        let scope = self.host_scope(host_id)?;
+        let failure = scope.relay_hosts_route_open(&server_id).await?;
+        Err(open_failure_json(&server_id, failure))
     }
 
     async fn open_host_scope(
@@ -557,6 +583,7 @@ fn route_frame_data(outer: &str, route_id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[derive(Debug)]
 enum RouteStatus {
     Pending,
     Verified,
@@ -568,12 +595,10 @@ fn check_route_status(value: &Value, server_id: &str) -> Result<RouteStatus, Hos
         .and_then(Value::as_str)
         .unwrap_or_default();
     if kind == "hello.rejected" {
-        let message = value
-            .get("message")
-            .and_then(Value::as_str)
-            .or_else(|| value.get("reason").and_then(Value::as_str))
-            .unwrap_or("Routed hello rejected");
-        return Err(HostOpenFailure::offline(message));
+        return Err(HostOpenFailure {
+            code: "authentication_failed".to_owned(),
+            message: "Replace the host credentials".to_owned(),
+        });
     }
     if kind != "session" {
         return Ok(RouteStatus::Pending);
@@ -586,7 +611,10 @@ fn check_route_status(value: &Value, server_id: &str) -> Result<RouteStatus, Hos
         .and_then(Value::as_str)
         .unwrap_or_default();
     if message_kind == "hello.rejected" {
-        return Err(HostOpenFailure::offline("Routed hello rejected"));
+        return Err(HostOpenFailure {
+            code: "authentication_failed".to_owned(),
+            message: "Replace the host credentials".to_owned(),
+        });
     }
     if message_kind != "status" {
         return Ok(RouteStatus::Pending);
@@ -596,9 +624,10 @@ fn check_route_status(value: &Value, server_id: &str) -> Result<RouteStatus, Hos
         return Ok(RouteStatus::Pending);
     }
     if payload.get("serverId").and_then(Value::as_str) != Some(server_id) {
-        return Err(HostOpenFailure::offline(
-            "Host identity changed; explicit replacement required",
-        ));
+        return Err(HostOpenFailure {
+            code: "server_id_mismatch".to_owned(),
+            message: "Host identity changed; explicit replacement required".to_owned(),
+        });
     }
     if payload
         .get("features")
@@ -606,7 +635,9 @@ fn check_route_status(value: &Value, server_id: &str) -> Result<RouteStatus, Hos
         .and_then(Value::as_bool)
         != Some(true)
     {
-        return Err(HostOpenFailure::offline("Update the destination daemon"));
+        return Err(HostOpenFailure::unsupported_capability(
+            "Update the destination daemon",
+        ));
     }
     Ok(RouteStatus::Verified)
 }
@@ -861,6 +892,82 @@ impl HostScope {
         };
         drop(state);
         outbound.send(text).map_err(|_| self.offline_error())
+    }
+
+    /// Relays a `hosts.route.open` request to the remote daemon that this scope
+    /// points at. Connected hosts support one hop, so a destination daemon is
+    /// expected to reject the request with `unsupported_capability`; if it
+    /// opens a route anyway, the route is closed immediately and reported as
+    /// unsupported. Local scope errors (closed, reconnecting) are returned as
+    /// plain `Err` strings to match the other Host backend errors.
+    async fn relay_hosts_route_open(&self, server_id: &str) -> Result<HostOpenFailure, String> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let scope_id = uuid::Uuid::new_v4().to_string();
+        let inbound =
+            SessionInboundMessage::HostsRouteOpen(Box::new(HostsRouteOpenRequestPayload {
+                request_id: request_id.clone(),
+                server_id: server_id.to_owned(),
+                scope_id,
+            }));
+        let wire = encode_ws_inbound(&WSInboundMessage::Session { message: inbound })
+            .map_err(|error| format!("Host handshake failed: {error}"))?;
+        let mut rx = self.begin_request(&request_id, "hosts.route.open.response")?;
+        if let Err(error) = self.send_wire(wire) {
+            self.cancel_request(&request_id);
+            return Err(error);
+        }
+        let deadline = tokio::time::Instant::now() + HOST_HANDSHAKE_TIMEOUT;
+        let response = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                self.cancel_request(&request_id);
+                return Ok(HostOpenFailure::offline("Host connection closed"));
+            }
+            Err(_) => {
+                self.cancel_request(&request_id);
+                return Ok(HostOpenFailure::offline("Host handshake timed out"));
+            }
+        };
+        let kind = response
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let payload = response.get("payload").cloned().unwrap_or(Value::Null);
+        if kind == "rpc_error" {
+            let code = payload
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|code| !code.is_empty())
+                .unwrap_or("host_offline")
+                .to_owned();
+            let message = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Could not admit host channel")
+                .to_owned();
+            return Ok(HostOpenFailure { code, message });
+        }
+        if kind == "hosts.route.open.response" {
+            if let Some(route_id) = payload
+                .get("routeId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                let close = SessionInboundMessage::HostsRouteClose(Box::new(
+                    HostsRouteCloseRequestPayload {
+                        route_id: Some(route_id.to_owned()),
+                        scope_id: None,
+                    },
+                ));
+                if let Ok(text) = encode_ws_inbound(&WSInboundMessage::Session { message: close }) {
+                    let _ = self.send_wire(text);
+                }
+            }
+            return Ok(HostOpenFailure::unsupported_capability(
+                HOST_ONE_HOP_MESSAGE,
+            ));
+        }
+        Ok(HostOpenFailure::offline("Invalid host route open response"))
     }
 
     fn start_subscription(
@@ -1625,7 +1732,13 @@ pub(super) async fn call(
     payload: Value,
 ) -> Result<Value, String> {
     match method.as_str() {
-        "hosts.client.open" => return host.open_host_client(services, &payload).await,
+        "hosts.client.open" => {
+            let (payload, host_id) = extract_paseo_host(payload)?;
+            return match host_id {
+                Some(host_id) => host.open_remote_host_client(&host_id, &payload).await,
+                None => host.open_host_client(services, &payload).await,
+            };
+        }
         "hosts.client.close" => {
             let options = object(&payload)?;
             let host_id = options
@@ -3765,5 +3878,204 @@ mod tests {
                 format!("{method} is only available for remote host clients")
             );
         }
+    }
+
+    #[test]
+    fn route_status_matches_upstream_handshake_error_codes() {
+        let rejected = json!({"type": "hello.rejected", "message": "nope"});
+        let failure = check_route_status(&rejected, "server-1").unwrap_err();
+        assert_eq!(failure.code, "authentication_failed");
+        assert_eq!(failure.message, "Replace the host credentials");
+
+        let mismatch = json!({
+            "type": "session",
+            "message": {
+                "type": "status",
+                "payload": {
+                    "status": "server_info",
+                    "serverId": "server-other",
+                    "features": {"connectedHosts": true},
+                },
+            },
+        });
+        let failure = check_route_status(&mismatch, "server-1").unwrap_err();
+        assert_eq!(failure.code, "server_id_mismatch");
+        assert_eq!(
+            failure.message,
+            "Host identity changed; explicit replacement required"
+        );
+
+        let unsupported = json!({
+            "type": "session",
+            "message": {
+                "type": "status",
+                "payload": {
+                    "status": "server_info",
+                    "serverId": "server-1",
+                    "features": {"connectedHosts": false},
+                },
+            },
+        });
+        let failure = check_route_status(&unsupported, "server-1").unwrap_err();
+        assert_eq!(failure.code, "unsupported_capability");
+        assert_eq!(failure.message, "Update the destination daemon");
+
+        let verified = json!({
+            "type": "session",
+            "message": {
+                "type": "status",
+                "payload": {
+                    "status": "server_info",
+                    "serverId": "server-1",
+                    "features": {"connectedHosts": true},
+                },
+            },
+        });
+        assert!(matches!(
+            check_route_status(&verified, "server-1").unwrap(),
+            RouteStatus::Verified
+        ));
+    }
+
+    #[tokio::test]
+    async fn hosts_client_open_from_remote_scope_relays_route_open() {
+        let (host, services) = test_host();
+        let (scope, mut wire_rx) = test_host_scope_with_route();
+        host.hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert("host-1".to_owned(), Arc::clone(&scope));
+
+        let open_host = Arc::clone(&host);
+        let open_services = Arc::clone(&services);
+        let open = tokio::spawn(async move {
+            call(
+                open_host,
+                open_services,
+                "plugin-test",
+                "hosts.client.open".to_owned(),
+                json!({"serverId": "server-b", "$paseoHost": "host-1"}),
+            )
+            .await
+        });
+        let wire = next_route_wire(&mut wire_rx).await;
+        assert_eq!(wire["type"], "session");
+        let message = &wire["message"];
+        assert_eq!(message["type"], "hosts.route.open.request");
+        assert_eq!(message["serverId"], "server-b");
+        assert!(
+            message["scopeId"]
+                .as_str()
+                .is_some_and(|scope_id| !scope_id.is_empty())
+        );
+        let request_id = message["requestId"].as_str().expect("requestId").to_owned();
+        scope.handle_message(json!({
+            "type": "rpc_error",
+            "payload": {
+                "requestId": request_id,
+                "requestType": "hosts.route.open.request",
+                "code": "unsupported_capability",
+                "error": HOST_ONE_HOP_MESSAGE,
+            }
+        }));
+        let error = open.await.unwrap().unwrap_err();
+        let value: Value = serde_json::from_str(&error).expect("JSON error payload");
+        assert_eq!(
+            value,
+            json!({
+                "message": HOST_ONE_HOP_MESSAGE,
+                "code": "unsupported_capability",
+                "serverId": "server-b",
+            })
+        );
+        let hosts = host
+            .hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(hosts.len(), 1, "remote open must not register a new scope");
+        drop(hosts);
+
+        let open_host = Arc::clone(&host);
+        let open_services = Arc::clone(&services);
+        let open = tokio::spawn(async move {
+            call(
+                open_host,
+                open_services,
+                "plugin-test",
+                "hosts.client.open".to_owned(),
+                json!({"serverId": "server-b", "$paseoHost": "host-1"}),
+            )
+            .await
+        });
+        let wire = next_route_wire(&mut wire_rx).await;
+        let request_id = wire["message"]["requestId"]
+            .as_str()
+            .expect("requestId")
+            .to_owned();
+        scope.handle_message(json!({
+            "type": "hosts.route.open.response",
+            "payload": {"requestId": request_id, "routeId": "route-remote"},
+        }));
+        let error = open.await.unwrap().unwrap_err();
+        let value: Value = serde_json::from_str(&error).expect("JSON error payload");
+        assert_eq!(value["code"], "unsupported_capability");
+        assert_eq!(value["message"], HOST_ONE_HOP_MESSAGE);
+        let close = next_route_wire(&mut wire_rx).await;
+        assert_eq!(close["type"], "session");
+        assert_eq!(close["message"]["type"], "hosts.route.close.request");
+        assert_eq!(close["message"]["routeId"], "route-remote");
+    }
+
+    #[tokio::test]
+    async fn hosts_client_open_remote_scope_errors_match_host_backend() {
+        let (host, services) = test_host();
+        let error = call(
+            Arc::clone(&host),
+            Arc::clone(&services),
+            "plugin-test",
+            "hosts.client.open".to_owned(),
+            json!({"serverId": "server-b", "$paseoHost": "missing"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, HOST_CLIENT_CLOSED);
+
+        let (scope, _wire_rx) = test_host_scope_with_route();
+        scope.lock_state().reconnecting = true;
+        host.hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert("host-1".to_owned(), Arc::clone(&scope));
+        let error = call(
+            Arc::clone(&host),
+            Arc::clone(&services),
+            "plugin-test",
+            "hosts.client.open".to_owned(),
+            json!({"serverId": "server-b", "$paseoHost": "host-1"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Host server-1 is offline");
+    }
+
+    #[tokio::test]
+    async fn hosts_client_close_ignores_paseo_host_and_closes_scope() {
+        let (host, services) = test_host();
+        let (scope, _wire_rx) = test_host_scope_with_route();
+        host.hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert("host-1".to_owned(), Arc::clone(&scope));
+        let result = call(
+            host,
+            services,
+            "plugin-test",
+            "hosts.client.close".to_owned(),
+            json!({"hostId": "host-1", "$paseoHost": "other-host"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({}));
+        assert!(scope.is_closed());
     }
 }

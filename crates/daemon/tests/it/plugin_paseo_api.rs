@@ -1962,6 +1962,22 @@ export default function contribute(server) {
                     results[name] = error instanceof Error ? error.message : String(error);
                 }
             }
+            for (const [name, target] of [
+                ["nestedLocalHost", localServerId],
+                ["nestedUnknownHost", "srv_unregistered"],
+            ]) {
+                try {
+                    await remote.hosts.client(target);
+                    results[name] = null;
+                } catch (error) {
+                    results[name] = {
+                        code: error && typeof error.code === "string" ? error.code : null,
+                        message: error instanceof Error ? error.message : String(error),
+                    };
+                }
+            }
+            const afterNested = await remote.hosts.list();
+            results.remoteSelfAfterNested = afterNested.self.serverId;
             await remote.dispose();
             try {
                 await remote.hosts.list();
@@ -2368,6 +2384,18 @@ async fn hosts_client_routes_requests_subscriptions_and_local_scopes() {
             .any(|id| id == origin_workspace_id.as_str()),
         "{reply}"
     );
+    for name in ["nestedLocalHost", "nestedUnknownHost"] {
+        assert_eq!(
+            reply[name]["code"], "unsupported_capability",
+            "{name}: {reply}"
+        );
+        assert_eq!(
+            reply[name]["message"],
+            "Connected hosts support one hop. Connect to the managing daemon to select a host.",
+            "{name}: {reply}"
+        );
+    }
+    assert_eq!(reply["remoteSelfAfterNested"], remote_server_id, "{reply}");
     assert_eq!(reply["afterDispose"], "Paseo API is disposed", "{reply}");
     assert_eq!(reply["parentSelf"], local_server_id, "{reply}");
     let parent_workspaces = reply["parentWorkspaces"].as_array().unwrap();
