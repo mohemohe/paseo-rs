@@ -1279,6 +1279,11 @@
         typeof scopeNative.remoteAgentRef === "function"
           ? (agent) => scopeNative.remoteAgentRef(agent, request)
           : scopeNative.agentsRef,
+      remoteAgentRef:
+        typeof scopeNative.remoteAgentRef === "function"
+          ? (agent, scopedRequest) =>
+              scopeNative.remoteAgentRef(agent, scopedRequest ?? request)
+          : undefined,
       request,
       subscribePaseo: (method, payload, emit, closed) => {
         scopeLifetime.assertActive();

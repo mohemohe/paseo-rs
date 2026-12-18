@@ -2531,6 +2531,18 @@ export default function contribute(server) {
             results.texts = (page && Array.isArray(page.entries) ? page.entries : [])
                 .filter((entry) => entry.item && entry.item.type === "user_message")
                 .map((entry) => entry.item.text);
+            try {
+                await agent.timeline.append({
+                    type: "plugin",
+                    id: "remote-plugin-item",
+                    kind: "note",
+                    version: 1,
+                    data: { text },
+                });
+                results.appendError = null;
+            } catch (error) {
+                results.appendError = error instanceof Error ? error.message : String(error);
+            }
             await remote.dispose();
         } catch (error) {
             results.error = error instanceof Error ? error.message : String(error);
@@ -2636,6 +2648,155 @@ async fn hosts_client_remote_agent_handle_sends_message_to_remote_daemon() {
             .unwrap()
             .iter()
             .any(|value| value == text),
+        "{reply}"
+    );
+    let append_error = reply["appendError"]
+        .as_str()
+        .expect("remote timeline append must reject");
+    assert!(
+        append_error.contains("Only plugin sessions can append plugin timeline items"),
+        "{reply}"
+    );
+    daemon.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+const HOST_AGENT_CHILD_SCOPE_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const childScope = defineRpc({
+    name: "host_agent_child_scope",
+    input: z.object({
+        remoteServerId: z.string(),
+        agentId: z.string(),
+        text: z.string(),
+    }),
+    output: z.unknown(),
+});
+export default function contribute(server) {
+    server.handle(childScope, async ({ remoteServerId, agentId, text }, { paseo }) => {
+        const results = {};
+        try {
+            const remote = await paseo.hosts.client(remoteServerId);
+            const child = await remote.hosts.client(remoteServerId);
+            const handle = child.agents.ref(agentId);
+            await child.dispose();
+            try {
+                await handle.send(text);
+                results.childAfterDispose = "resolved";
+            } catch (error) {
+                results.childAfterDispose = error instanceof Error ? error.message : String(error);
+            }
+            const parent = remote.agents.ref(agentId);
+            try {
+                await parent.send(text);
+                results.parentSend = "resolved";
+            } catch (error) {
+                results.parentSend = error instanceof Error ? error.message : String(error);
+            }
+            await remote.dispose();
+        } catch (error) {
+            results.error = error instanceof Error ? error.message : String(error);
+        }
+        return results;
+    });
+    return () => {};
+}"#;
+
+fn write_host_agent_child_scope_plugin(home: &Path, source: &Path) {
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "agents": {"providers": {"claude": {"command": ["/bin/sh"]}}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("paseo-plugin.json"),
+        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("index.server.ts"),
+        HOST_AGENT_CHILD_SCOPE_SOURCE,
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_client_remote_agent_handle_rejects_after_child_scope_dispose() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_host_agent_child_scope_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+
+    let target = tempfile::tempdir().unwrap();
+    let remote = start(target.path()).await;
+    let (_remote_client, remote_info) = Client::connect_with_options(&remote, None, false).await;
+    let remote_server_id = remote_info["serverId"]
+        .as_str()
+        .expect("remote server id")
+        .to_owned();
+
+    let mut admin = Client::connect(&daemon, None).await;
+    let observed = admin
+        .request(
+            json!({"type":"hosts.list.request","observe":true}),
+            "hosts.list.response",
+        )
+        .await;
+    let subscription_id = observed["subscriptionId"]
+        .as_str()
+        .expect("hosts observation id")
+        .to_owned();
+    let added = admin
+        .request(
+            json!({
+                "type":"hosts.add.request",
+                "input":{"connection": remote.local_addr().to_string()},
+            }),
+            "hosts.add.response",
+        )
+        .await;
+    let registration_id = added["host"]["registrationId"].clone();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let change = admin.event("hosts.changed").await;
+            assert_eq!(change["subscriptionId"], subscription_id);
+            if let Some(host) = change["directory"]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["registrationId"] == registration_id && row["status"] == "online")
+            {
+                return host.clone();
+            }
+        }
+    })
+    .await
+    .expect("remote host online");
+
+    install_plugin(&mut client, source.path()).await;
+    let reply = invoke(
+        &mut client,
+        "host_agent_child_scope",
+        json!({
+            "remoteServerId": remote_server_id,
+            "agentId": "remote-only-agent",
+            "text": "hello from the disposed child",
+        }),
+    )
+    .await;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(
+        reply["childAfterDispose"], "Paseo API is disposed",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["parentSend"], "Agent not found: remote-only-agent",
         "{reply}"
     );
     daemon.shutdown().await.unwrap();
