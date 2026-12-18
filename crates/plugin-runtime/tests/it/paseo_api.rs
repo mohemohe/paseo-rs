@@ -123,6 +123,16 @@ const hostAgentHandle = defineRpc({
   input: z.object({ serverId: z.string() }),
   output: z.unknown(),
 });
+const hostParentDispose = defineRpc({
+  name: "host_parent_dispose",
+  input: z.object({ serverId: z.string() }),
+  output: z.unknown(),
+});
+const hostUnsupportedCapability = defineRpc({
+  name: "host_unsupported_capability",
+  input: z.object({ serverId: z.string() }),
+  output: z.unknown(),
+});
 export default function contribute(server) {
   const pluginGlobal = { handles: "plugin-owned", sentinel: true };
   globalThis.__paseoApiSharedState = pluginGlobal;
@@ -388,6 +398,52 @@ export default function contribute(server) {
       return {
         error: error instanceof Error ? error.message : String(error),
       };
+    }
+  });
+  server.handle(hostParentDispose, async ({ serverId }, { paseo }) => {
+    try {
+      const local = await paseo.hosts.client("local-id");
+      const remote = await local.hosts.client(serverId);
+      await local.dispose();
+      let after = null;
+      try {
+        await remote.workspaces.list({});
+        after = "resolved";
+      } catch (error) {
+        after = error instanceof Error ? error.message : String(error);
+      }
+      return { disposed: true, after };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  server.handle(hostUnsupportedCapability, async ({ serverId }, { paseo }) => {
+    try {
+      const remote = await paseo.hosts.client(serverId);
+      const results = {};
+      for (const [name, call] of [
+        ["list", () => remote.hosts.list()],
+        ["observe", () => remote.hosts.observe()],
+        ["add", () => remote.hosts.add({})],
+        ["update", () => remote.hosts.update("reg", {})],
+        ["remove", () => remote.hosts.remove("reg")],
+        ["client", () => remote.hosts.client("other")],
+      ]) {
+        try {
+          await call();
+          results[name] = { resolved: true };
+        } catch (error) {
+          results[name] = {
+            message: error instanceof Error ? error.message : String(error),
+            code:
+              error && typeof error === "object" ? error.code ?? null : null,
+          };
+        }
+      }
+      await remote.dispose();
+      return results;
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
     }
   });
   return () => {};
@@ -1284,6 +1340,138 @@ fn hosts_client_remote_agent_handles_reject_without_reaching_the_local_daemon() 
             | PluginHostEvent::PaseoSubscribe { method, .. } => {
                 panic!("unexpected Paseo API call: {method}")
             }
+            _ => {}
+        }
+    }
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn hosts_client_parent_dispose_closes_child_host_route() {
+    let (runtime, rx) = start_runtime();
+    let (done_tx, done_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "host_parent_dispose".into(),
+            Some(json!({ "serverId": "remote-id" })),
+            move |result| {
+                let _ = done_tx.send(result);
+            },
+        )
+        .expect("host_parent_dispose invocation");
+
+    let (id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.list");
+    assert_eq!(payload, json!({}));
+    runtime
+        .paseo_call_result(
+            id,
+            Ok(json!({
+                "directory": {"self": {"serverId": "local-id"}, "hosts": []}
+            })),
+        )
+        .expect("answer local hosts.list");
+
+    let (open_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.open");
+    assert_eq!(payload, json!({"serverId": "remote-id"}));
+    runtime
+        .paseo_call_result(open_id, Ok(json!({"hostId": "host-child"})))
+        .expect("answer hosts.client.open");
+
+    let (close_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.close");
+    assert_eq!(payload, json!({"hostId": "host-child"}));
+    runtime
+        .paseo_call_result(close_id, Ok(json!({})))
+        .expect("answer hosts.client.close");
+
+    let result = json_result(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host_parent_dispose result"),
+    );
+    assert_eq!(result["disposed"], true, "{result}");
+    assert_eq!(result["after"], "Paseo API is disposed", "{result}");
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            PluginHostEvent::PaseoCall { method, .. }
+            | PluginHostEvent::PaseoSubscribe { method, .. } => {
+                panic!("unexpected Paseo API call after closing the child host: {method}")
+            }
+            _ => {}
+        }
+    }
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn hosts_client_without_connected_hosts_capability_rejects_hosts_operations() {
+    let (runtime, rx) = start_runtime();
+    let (done_tx, done_rx) = channel();
+    runtime
+        .enqueue_invocation(
+            "host_unsupported_capability".into(),
+            Some(json!({ "serverId": "remote-id" })),
+            move |result| {
+                let _ = done_tx.send(result);
+            },
+        )
+        .expect("host_unsupported_capability invocation");
+
+    let (id, method, _) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.list");
+    runtime
+        .paseo_call_result(
+            id,
+            Ok(json!({
+                "directory": {"self": {"serverId": "local-id"}, "hosts": []}
+            })),
+        )
+        .expect("answer local hosts.list");
+
+    let (open_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.open");
+    assert_eq!(payload, json!({"serverId": "remote-id"}));
+    runtime
+        .paseo_call_result(
+            open_id,
+            Ok(json!({"hostId": "host-unsupported", "connectedHosts": false})),
+        )
+        .expect("answer hosts.client.open without connected hosts support");
+
+    let (close_id, method, payload) = next_paseo_call(&rx, Duration::from_secs(2));
+    assert_eq!(method, "hosts.client.close");
+    assert_eq!(payload, json!({"hostId": "host-unsupported"}));
+    runtime
+        .paseo_call_result(close_id, Ok(json!({})))
+        .expect("answer hosts.client.close");
+
+    let result = json_result(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host_unsupported_capability result"),
+    );
+    for name in ["list", "observe", "add", "update", "remove", "client"] {
+        assert_eq!(
+            result[name]["code"], "unsupported_capability",
+            "{name}: {result}"
+        );
+        assert_eq!(
+            result[name]["message"], "Update the managing daemon to use connected hosts",
+            "{name}: {result}"
+        );
+    }
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            PluginHostEvent::PaseoCall {
+                method, payload, ..
+            } => panic!("unexpected Paseo API call without connected hosts: {method} {payload}"),
+            PluginHostEvent::PaseoSubscribe {
+                method, payload, ..
+            } => panic!(
+                "unexpected Paseo API subscription without connected hosts: {method} {payload}"
+            ),
             _ => {}
         }
     }

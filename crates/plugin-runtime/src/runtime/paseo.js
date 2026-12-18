@@ -61,6 +61,13 @@
   function disposedError() {
     return new Error("Paseo API is disposed");
   }
+  function connectedHostsUnsupportedError() {
+    const error = new Error(
+      "Update the managing daemon to use connected hosts",
+    );
+    error.code = "unsupported_capability";
+    return error;
+  }
 
   function hostClientOpenError(error, serverId) {
     const original = error instanceof Error ? error : new Error(String(error));
@@ -117,6 +124,7 @@
       subscribePaseo: (method, payload, emit, closed) =>
         native.subscribePaseo(method, withHost(payload), emit, closed),
       releasePaseo: native.releasePaseo,
+      cleanupRequest: native.cleanupRequest,
     };
   }
 
@@ -180,11 +188,19 @@
 
   function buildApi(native, lifetime, options) {
     const { agentsRef, request, subscribePaseo, releasePaseo } = native;
+    const cleanupRequest =
+      typeof native.cleanupRequest === "function"
+        ? native.cleanupRequest
+        : request;
     const settings = options || {};
+    const connectedHosts = settings.connectedHosts !== false;
     const serverIdOverride =
       typeof settings.serverId === "string" ? settings.serverId : null;
     const finalize =
       typeof settings.finalize === "function" ? settings.finalize : null;
+    function requireConnectedHosts() {
+      if (!connectedHosts) throw connectedHostsUnsupportedError();
+    }
     let serverIdPromise =
       serverIdOverride !== null ? Promise.resolve(serverIdOverride) : null;
   function currentServerId() {
@@ -1193,6 +1209,7 @@
         return scopeNative.subscribePaseo(method, payload, emit, closed);
       },
       releasePaseo: scopeNative.releasePaseo,
+      cleanupRequest: scopeNative.cleanupRequest,
     };
     const scopeApi = buildApi(guardedNative, scopeLifetime, scopeOptions);
     const disposeScope = scopeApi.dispose;
@@ -1206,7 +1223,7 @@
     const localServerId = await currentServerId();
     assertActive();
     if (typeof serverId === "string" && localServerId === serverId) {
-      return buildScopedApi(native, { serverId });
+      return buildScopedApi(native, { serverId, connectedHosts });
     }
     let opened;
     try {
@@ -1224,9 +1241,16 @@
         serverId,
       );
     }
+    const openedConnectedHosts =
+      opened && typeof opened.connectedHosts === "boolean"
+        ? opened.connectedHosts
+        : true;
+    let closeRequested = false;
     const closeHost = async () => {
+      if (closeRequested) return;
+      closeRequested = true;
       try {
-        await request("hosts.client.close", { hostId });
+        await cleanupRequest("hosts.client.close", { hostId });
       } catch (error) {
         console.error("Paseo host client cleanup failed", String(error));
       }
@@ -1239,6 +1263,7 @@
       return buildScopedApi(hostScopedNative(native, hostId), {
         serverId,
         finalize: closeHost,
+        connectedHosts: openedConnectedHosts,
       });
     } catch (error) {
       await closeHost();
@@ -1248,10 +1273,14 @@
 
   const hosts = {
     async list() {
+      assertActive();
+      requireConnectedHosts();
       const result = await request("hosts.list", {});
       return result.directory;
     },
     observe() {
+      assertActive();
+      requireConnectedHosts();
       return own(
         observeSubscription("hosts.observe", {}, (payload) => ({
           ...(payload.directory || {}),
@@ -1260,10 +1289,14 @@
       );
     },
     async add(input) {
+      assertActive();
+      requireConnectedHosts();
       const result = await request("hosts.add", { input });
       return result.host;
     },
     async update(registrationId, patch) {
+      assertActive();
+      requireConnectedHosts();
       const result = await request("hosts.update", {
         registrationId,
         patch,
@@ -1271,9 +1304,13 @@
       return result.host;
     },
     async remove(registrationId) {
+      assertActive();
+      requireConnectedHosts();
       await request("hosts.remove", { registrationId });
     },
-    client(serverId) {
+    async client(serverId) {
+      assertActive();
+      requireConnectedHosts();
       return openHostClient(serverId);
     },
   };
@@ -1332,7 +1369,7 @@
   }
 
   return buildApi(
-    { agentsRef, request, subscribePaseo, releasePaseo },
+    { agentsRef, request, subscribePaseo, releasePaseo, cleanupRequest: request },
     createLifetime(),
     {},
   );
