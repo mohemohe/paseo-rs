@@ -39,6 +39,7 @@ pub(crate) mod push;
 pub(crate) mod schedule;
 pub(crate) mod structured_generation;
 pub(crate) mod suggestions;
+pub(crate) mod terminal;
 pub(crate) mod text_match;
 pub(crate) mod tunnels;
 pub(crate) mod upload;

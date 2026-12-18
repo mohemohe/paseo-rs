@@ -161,6 +161,8 @@ struct WorkspaceServiceInner {
     directory: Arc<DirectorySync>,
     creations: CreationStore,
     scripts: scripts::Scripts,
+    /// Workspace terminals; archiving a workspace ends its terminals.
+    terminals: crate::services::terminal::TerminalService,
     bound_host: Option<std::net::IpAddr>,
     setups: setup::Setups,
     /// Acquired before operation_lock and held through embedded agent launch.
@@ -273,6 +275,7 @@ impl WorkspaceService {
             inner: Arc::new(WorkspaceServiceInner {
                 naming_launch: Default::default(),
                 scripts: scripts::Scripts::default(),
+                terminals: Default::default(),
                 bound_host,
                 setups: setup::Setups::default(),
                 creations: CreationStore::new(&paseo_home),
@@ -304,6 +307,29 @@ impl WorkspaceService {
         runtime::install_change_sink(&service.inner);
         runtime::prewarm(&service.inner);
         service
+    }
+
+    pub(crate) fn terminals(&self) -> &crate::services::terminal::TerminalService {
+        &self.inner.terminals
+    }
+
+    /// `(workspaceId, cwd)` of every active workspace (upstream `listActiveWorkspaceRefs`).
+    pub(crate) async fn active_workspace_refs(&self) -> Vec<(String, String)> {
+        let registry = self.inner.workspaces.clone();
+        match tokio::task::spawn_blocking(move || registry.list_active()).await {
+            Ok(Ok(records)) => records
+                .into_iter()
+                .map(|record| (record.workspace_id, record.cwd))
+                .collect(),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "Failed to list active workspaces");
+                Vec::new()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Failed to list active workspaces");
+                Vec::new()
+            }
+        }
     }
 
     pub(crate) fn update_publisher(&self) -> WorkspaceUpdatePublisher {
