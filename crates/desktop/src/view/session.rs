@@ -1869,6 +1869,31 @@ fn thinking_label(base: El, label: &'static str) -> El {
 /// secondary label, 14 pt muted (in the foreground colour under the pointer or expanded).
 /// Toggling holds the header where it is on screen (upstream `useDisclosureHold`); a lone call's
 /// toggle also opens or closes the group it will head (`group`) once a second call follows it.
+/// Longest header label kept before the row's own ellipsis cuts it: far wider than any window,
+/// so a huge command is not shaped whole.
+const ONE_LINE_MAX_CHARS: usize = 1024;
+
+/// `text` on one line, as CSS `white-space: nowrap` shows it: each run of whitespace,
+/// newlines included, becomes one space.
+fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for (index, word) in text.split_whitespace().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.len() >= ONE_LINE_MAX_CHARS {
+            let mut end = ONE_LINE_MAX_CHARS;
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+            break;
+        }
+    }
+    out
+}
+
 fn work_header(
     key: &str,
     group: Option<String>,
@@ -1909,6 +1934,9 @@ fn work_header(
     } else {
         label
     };
+    // Upstream's `numberOfLines={1}` (`white-space: nowrap`) folds a multi-line command into
+    // one line; `truncate` alone still breaks at `\n` and grows the header with the command.
+    let secondary = secondary.map(|secondary| one_line(&secondary));
     let a11y = match &secondary {
         Some(secondary) => format!("{label} {secondary}"),
         None => label.clone(),
@@ -2770,6 +2798,16 @@ fn running_indicator(
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn work_header_label_folds_multi_line_command() {
+        assert_eq!(
+            one_line("python3 - <<'EOF'\n  p = 1\n\tprint(p)\nEOF\n"),
+            "python3 - <<'EOF' p = 1 print(p) EOF"
+        );
+        let long = one_line(&"あ".repeat(ONE_LINE_MAX_CHARS));
+        assert!(long.len() <= ONE_LINE_MAX_CHARS && !long.contains('\n'));
+    }
 
     #[test]
     fn split_agent_scroll_and_controls_follow_their_pane() {
