@@ -108,6 +108,17 @@ impl Screen {
         self.parser.screen_mut().set_scrollback(0);
     }
 
+    /// The lines of history above the screen, and how many of them the view is scrolled back.
+    pub(crate) fn history(&self) -> (usize, usize) {
+        let screen = self.parser.screen();
+        (screen.scrollback_len(), screen.scrollback())
+    }
+
+    /// Scrolls the view `offset` lines back into the history (0: the live screen).
+    pub(crate) fn scroll_to(&mut self, offset: usize) {
+        self.parser.screen_mut().set_scrollback(offset);
+    }
+
     /// The visible rows as styled runs, and the cursor when it shows.
     pub(crate) fn grid(&self, palette: &Palette) -> Grid {
         let screen = self.parser.screen();
@@ -1049,6 +1060,9 @@ pub(crate) struct View {
     pub motion: Option<(u16, u16)>,
     /// The input method's composition.
     pub preedit: Option<Preedit>,
+    /// The pointer is over the scroll bar's thumb, or holds the bar: the thumb widens.
+    pub bar_hover: bool,
+    pub bar_held: bool,
 }
 
 impl View {
@@ -1062,6 +1076,8 @@ impl View {
             gesture: None,
             motion: None,
             preedit: None,
+            bar_hover: false,
+            bar_held: false,
         }
     }
 }
@@ -2512,6 +2528,81 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn scroll_bar_follows_history_and_drags_it() {
+        let (mut rt, _rx) = streaming(runtime(State::default()));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("terminal-view-term-1-scroll-bar").is_none(),
+            "no history, no bar"
+        );
+        let lines: String = (0..200).map(|i| format!("line {i}\r\n")).collect();
+        output(&mut rt, lines.as_bytes());
+        rt.frame(1.0 / 60.0);
+        let rect = |rt: &rune::Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key}"))
+                .rect
+        };
+        let view = rect(&rt, "terminal-view-term-1");
+        let bar = rect(&rt, "terminal-view-term-1-scroll-bar");
+        assert_eq!(
+            bar[0] + bar[2],
+            view[0] + view[2],
+            "the bar runs down the right edge"
+        );
+        let thumb = rect(&rt, "terminal-view-term-1-scroll-thumb");
+        assert!(
+            thumb[1] + thumb[3] > bar[1] + bar[3] - 1.0,
+            "live screen: thumb at the bottom"
+        );
+        assert_eq!(thumb[2], 6.0);
+        // The pointer over the thumb widens it on a spring, against the right edge.
+        rt.pointer_move(bar[0] + 2.0, thumb[1] + thumb[3] / 2.0);
+        rt.frame(0.03);
+        let mid = rect(&rt, "terminal-view-term-1-scroll-thumb");
+        assert!(mid[2] > 6.0 && mid[2] < 10.0, "widening: {mid:?}");
+        for _ in 0..30 {
+            rt.frame(0.05);
+        }
+        let wide = rect(&rt, "terminal-view-term-1-scroll-thumb");
+        assert_eq!(wide[2], 10.0);
+        let kit = crate::theme::kit(true);
+        let fill = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("terminal-view-term-1-scroll-thumb"))
+                .unwrap()
+                .fill
+        };
+        assert_eq!(fill(&rt), kit.c.border_strong);
+        assert_eq!(wide[0] + wide[2], bar[0] + bar[2] - 2.0);
+        rt.pointer_move(view[0] + 40.0, view[1] + 40.0);
+        for _ in 0..30 {
+            rt.frame(0.05);
+        }
+        let thumb = rect(&rt, "terminal-view-term-1-scroll-thumb");
+        assert_eq!(thumb[2], 6.0);
+        assert_eq!(fill(&rt), kit.c.border_base);
+        // Dragging the thumb to the top shows the oldest history.
+        let (x, y) = (thumb[0] + thumb[2] / 2.0, thumb[1] + thumb[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, bar[1] - 50.0);
+        rt.pointer_up(x, bar[1] - 50.0);
+        rt.frame(1.0 / 60.0);
+        let (history, offset) = rt.state.terminals.views["term-1"].screen.history();
+        assert!(history > 0);
+        assert_eq!(offset, history);
+        assert!(
+            rt.state.terminals.views["term-1"].selection.is_none(),
+            "no text selected"
+        );
+        let thumb = rect(&rt, "terminal-view-term-1-scroll-thumb");
+        assert!((thumb[1] - bar[1]).abs() < 1.0, "thumb at the top");
     }
 
     #[test]

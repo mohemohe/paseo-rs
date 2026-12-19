@@ -102,6 +102,9 @@ pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
             if focused {
                 screen = ime(screen, terminal_id, view, &palette);
             }
+            if let Some(bar) = scroll_bar(terminal_id, view, t) {
+                screen = screen.child(bar);
+            }
         }
         Some(view) => {
             let message = view.error.clone().unwrap_or_default();
@@ -189,6 +192,106 @@ pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
                 );
             }
         })
+}
+
+/// The scroll bar's strip, and the thumb's width and least length (as rune-kit's bars).
+const BAR_STRIP: f32 = 14.0;
+const BAR_THUMB: f32 = 6.0;
+const BAR_THUMB_HOVER: f32 = 10.0;
+/// rune-kit's `WIDEN`: the thumb widening and changing colour under the pointer.
+const BAR_WIDEN: rune::Spring = rune::Spring::new(0.12, 0.0);
+const BAR_EDGE: f32 = 2.0;
+const BAR_MIN_THUMB: f32 = 24.0;
+
+/// Where the thumb sits on a `track` long strip: its top and length.
+fn thumb_geometry(track: f32, rows: u16, history: usize, offset: usize) -> (f32, f32) {
+    let total = history as f32 + f32::from(rows);
+    let len = (track * f32::from(rows) / total).clamp(BAR_MIN_THUMB.min(track), track);
+    let top = (history - offset.min(history)) as f32 / history as f32 * (track - len);
+    (top, len)
+}
+
+/// The scroll offset for a thumb whose top is dragged to `top`.
+fn offset_at(track: f32, len: f32, history: usize, top: f32) -> usize {
+    let room = (track - len).max(1.0);
+    let from_top = (top / room).clamp(0.0, 1.0) * history as f32;
+    history - (from_top.round() as usize).min(history)
+}
+
+/// A scroll bar over the grid's right edge while there is history to scroll back to (the
+/// alternate screen keeps none): the thumb shows where the view is, and dragging it or pressing
+/// the strip scrolls there. The screen is drawn from the emulator rather than a scroll
+/// viewport, so the bar is drawn here.
+fn scroll_bar(terminal_id: &str, view: &terminal::View, t: &Theme) -> Option<El> {
+    let (history, offset) = view.screen.history();
+    if history == 0 || view.screen.alternate_screen() {
+        return None;
+    }
+    let (rows, _) = view.screen.size();
+    let track = f32::from(rows) * cell_size().1;
+    let (top, len) = thumb_geometry(track, rows, history, offset);
+    let kit = crate::theme::kit(t.dark);
+    let wide = view.bar_hover || view.bar_held;
+    let (width, fill) = if wide {
+        (BAR_THUMB_HOVER, kit.c.border_strong)
+    } else {
+        (BAR_THUMB, kit.c.border_base)
+    };
+    let id = terminal_id.to_owned();
+    let hover_id = terminal_id.to_owned();
+    Some(
+        el().key(format!("{}-scroll-bar", view_key(terminal_id)))
+            .a11y_hidden()
+            .pin(None, Some(PADDING), Some(0.0), None)
+            .w(BAR_STRIP)
+            .h(track)
+            // The thumb's reach spans the strip across, as rune-kit's does.
+            .child(
+                el().key(format!("{}-scroll-reach", view_key(terminal_id)))
+                    .absolute(0.0, top)
+                    .w(BAR_STRIP)
+                    .h(len)
+                    .on_hover_change(move |state: &mut State, inside, tx| {
+                        if let Some(view) = state.terminals.views.get_mut(&hover_id) {
+                            view.bar_hover = inside;
+                        }
+                        tx.animated();
+                    })
+                    .child(
+                        el().key(format!("{}-scroll-thumb", view_key(terminal_id)))
+                            .absolute(BAR_STRIP - BAR_EDGE - width, 0.0)
+                            .w(width)
+                            .h(len)
+                            .radius(width / 2.0)
+                            .fill(fill)
+                            .motion(BAR_WIDEN),
+                    ),
+            )
+            .on_drag(move |state: &mut State, drag: &mut Drag, tx| {
+                let Some(view) = state.terminals.views.get_mut(&id) else {
+                    return;
+                };
+                let (history, offset) = view.screen.history();
+                let (rows, _) = view.screen.size();
+                let (top, len) = thumb_geometry(drag.h, rows, history, offset);
+                view.bar_held = drag.phase != rune::Phase::Up;
+                if drag.phase == rune::Phase::Up {
+                    tx.animated();
+                    return;
+                }
+                if drag.phase == rune::Phase::Down {
+                    // Hold the thumb where it was grabbed, or centre it on a press beside it.
+                    drag.data = if (top..top + len).contains(&drag.y) {
+                        drag.y - top
+                    } else {
+                        len / 2.0
+                    };
+                }
+                view.screen
+                    .scroll_to(offset_at(drag.h, len, history, drag.y - drag.data));
+                tx.instant();
+            }),
+    )
 }
 
 /// The input method's caret at the terminal cursor, and the composition drawn over the cells
