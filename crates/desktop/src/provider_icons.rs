@@ -14,6 +14,7 @@ const BUILTINS: &[(&str, &str)] = provider_icons![
     "copilot",
     "kiro",
     "minimax",
+    "muse",
     "omp",
     "opencode",
     "pi",
@@ -85,7 +86,7 @@ mod tests {
     fn provider_icons_validate_and_decode() {
         let state = crate::state::State::default();
         state.plugin_icons.begin_frame(1.);
-        assert_eq!(BUILTINS.len(), 9);
+        assert_eq!(BUILTINS.len(), 10);
         assert_eq!(CATALOG.len(), 39);
         for &(provider, svg) in BUILTINS.iter().chain(CATALOG) {
             assert_eq!(provider_icon_svg(provider), Some(svg));

@@ -49,6 +49,43 @@ pub(super) fn render(
     let feature = |name: &str| state.settings_supports(name);
     let config = settings.config.as_ref().and_then(|all| all.get(&p.id));
     let enabled = p.enabled.unwrap_or(true);
+    let mut summary_rows = vec![
+        provider_row(state, lang, p, t),
+        setting_row(
+            tr(lang, "有効"),
+            None,
+            Some(switch(
+                "provider-enabled",
+                tr(lang, "有効"),
+                enabled,
+                settings.busy,
+                t,
+                move |s| update(s, json!({"enabled":!enabled})),
+            )),
+            t,
+        ),
+    ];
+    if let Some(extends) = config
+        .and_then(|c| c["extends"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        summary_rows.push(setting_row(
+            tr(lang, "継承元"),
+            Some(extends.to_owned()),
+            None,
+            t,
+        ));
+    }
+    if let Some(cmd) = config.and_then(|c| c["command"].as_array()) {
+        let joined = cmd
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !joined.is_empty() {
+            summary_rows.push(setting_row(tr(lang, "コマンド"), Some(joined), None, t));
+        }
+    }
     let mut body = page("provider-detail", &p.label, p.description.as_deref(), t)
         .gap(12.0)
         .child(
@@ -92,26 +129,7 @@ pub(super) fn render(
                 .as_ref()
                 .map(|e| message_row("provider-error".into(), e.clone(), t.status_danger, true)),
         )
-        .child(card(
-            "provider-summary",
-            vec![
-                provider_row(lang, p, t),
-                setting_row(
-                    tr(lang, "有効"),
-                    None,
-                    Some(switch(
-                        "provider-enabled",
-                        tr(lang, "有効"),
-                        enabled,
-                        settings.busy,
-                        t,
-                        move |s| update(s, json!({"enabled":!enabled})),
-                    )),
-                    t,
-                ),
-            ],
-            t,
-        ));
+        .child(card("provider-summary", summary_rows, t));
 
     if enabled
         && !matches!(

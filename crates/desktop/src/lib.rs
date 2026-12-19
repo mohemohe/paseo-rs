@@ -9,6 +9,7 @@
 // Only the macOS native webview module may opt out.
 #![deny(unsafe_code)]
 
+mod acp_provider_catalog;
 mod agent_profile_appearance;
 mod autocomplete;
 pub mod bridge;

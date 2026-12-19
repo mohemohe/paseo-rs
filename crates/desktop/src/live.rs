@@ -714,6 +714,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         Ok(config) => settings.config = Some(config),
                         Err(error) => settings.error = Some(error),
                     }
+                    if let Some(added_id) = settings.adding_provider_id.take()
+                        && entries
+                            .as_ref()
+                            .is_ok_and(|list| list.iter().any(|entry| entry.id == added_id))
+                    {
+                        settings.select(Some(added_id));
+                    }
                     state.host_providers = Some(entries);
                 }
             }
@@ -751,6 +758,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     match result {
                         Err(error) => {
                             settings.error = Some(error);
+                            settings.adding_provider_id = None;
                             if !settings.awaiting_refresh {
                                 settings.busy = false;
                                 continue;

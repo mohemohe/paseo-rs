@@ -1,3 +1,4 @@
+mod add;
 mod detail;
 use super::*;
 use crate::state::{HostProviderView, request_host_providers};
@@ -9,12 +10,34 @@ pub(super) fn providers_page(
     layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
+    if state.provider_settings.adding {
+        return add::render(state, t, kit);
+    }
     if let Some(id) = &state.provider_settings.selected
         && let Some(Ok(entries)) = &state.host_providers
         && let Some(provider) = entries.iter().find(|entry| entry.id == *id)
     {
         return detail::render(state, provider, t, kit, layer);
     }
+    let add_button = row()
+        .key("settings-providers-add")
+        .role("button")
+        .label(tr(lang, "プロバイダーを追加"))
+        .focusable(true)
+        .center_y()
+        .gap(6.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(t.accent)
+        .hover_fill(t.accent)
+        .child(icon(&icons::PLUS, metrics::ICON_MD).color(Color::WHITE))
+        .child(
+            text(tr(lang, "プロバイダーを追加"))
+                .font(type_scale::base())
+                .color(Color::WHITE),
+        )
+        .on_press(|s: &mut State| s.provider_settings.open_add());
     let reload = row()
         .key("settings-providers-reload")
         .role("button")
@@ -49,25 +72,52 @@ pub(super) fn providers_page(
             tr(lang, "プロバイダーが見つかりません"),
             t,
         ),
-        Some(Ok(providers)) => card(
-            "settings-providers-list",
-            providers
+        Some(Ok(providers)) => {
+            let mut rows: Vec<El> = providers
                 .iter()
                 .map(|p| {
                     let id = p.id.clone();
-                    provider_row(lang, p, t)
+                    provider_row(state, lang, p, t)
                         .focusable(true)
                         .hover_fill(t.interaction_highlight)
                         .on_press(move |s: &mut State| s.provider_settings.select(Some(id.clone())))
                 })
-                .collect(),
-            t,
-        )
-        .role("list")
-        .label(tr(lang, "プロバイダー")),
+                .collect();
+            rows.push(
+                row()
+                    .key("settings-providers-add-row")
+                    .role("button")
+                    .label(tr(lang, "プロバイダーを追加"))
+                    .focusable(true)
+                    .w_full()
+                    .px(14.0)
+                    .py(12.0)
+                    .center_y()
+                    .gap(8.0)
+                    .hover_fill(t.interaction_highlight)
+                    .child(icon(&icons::PLUS, metrics::ICON_MD).color(t.foreground_muted))
+                    .child(
+                        text(tr(lang, "プロバイダーを追加"))
+                            .font(type_scale::base())
+                            .color(t.foreground_muted),
+                    )
+                    .on_press(|s: &mut State| s.provider_settings.open_add()),
+            );
+            card("settings-providers-list", rows, t)
+                .role("list")
+                .label(tr(lang, "プロバイダー"))
+        }
     };
     page("settings-providers", tr(lang, "プロバイダー"), None, t)
-        .child(row().w_full().justify_end().mb(12.0).child(reload))
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .mb(12.0)
+                .child(add_button)
+                .child(reload),
+        )
         .children(state.provider_settings.error.as_ref().map(|error| {
             message_row(
                 "provider-error".into(),
@@ -79,7 +129,7 @@ pub(super) fn providers_page(
         .child(content)
 }
 
-fn provider_row(lang: Lang, provider: &HostProviderView, t: &Theme) -> El {
+fn provider_row(state: &State, lang: Lang, provider: &HostProviderView, t: &Theme) -> El {
     let (status, ink, fill) = match provider.status.as_str() {
         _ if provider.enabled == Some(false) => (tr(lang, "無効"), t.foreground_muted, t.surface2),
         "ready" => (
@@ -118,10 +168,39 @@ fn provider_row(lang: Lang, provider: &HostProviderView, t: &Theme) -> El {
         details.push('\n');
         details.push_str(error);
     }
-    setting_row(&provider.label, Some(details), Some(badge), t)
+    let glyph = crate::plugin_icons::provider_glyph(
+        &provider.id,
+        state.settings_target_server_id(),
+        metrics::ICON_MD,
+        t.foreground,
+    );
+    row()
         .key(format!("settings-provider-{}", provider.id))
         .role("listitem")
         .label(provider.label.clone())
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .center_y()
+        .gap(10.0)
+        .child(glyph)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(provider.label.clone())
+                        .font(type_scale::base_medium())
+                        .color(t.foreground),
+                )
+                .child(
+                    text(details)
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted),
+                ),
+        )
+        .child(badge)
 }
 
 #[cfg(test)]
@@ -321,5 +400,59 @@ mod tests {
         assert!(rt.find("provider-custom").is_none());
         assert!(rt.find("provider-models").is_none());
         assert!(rt.find("provider-remove").is_none());
+    }
+
+    fn add_view(features: &[&str]) -> (rune::Runtime<State>, mpsc::Receiver<BridgeCommand>) {
+        let (tx, rx) = mpsc::channel();
+        let mut state = State::default();
+        open_settings(&mut state);
+        state.settings_section = SettingsSection::Providers;
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "demo".into(),
+            features: features.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        });
+        state.host_providers = Some(Ok(vec![HostProviderView {
+            id: "claude".into(),
+            label: "Claude".into(),
+            status: "ready".into(),
+            enabled: Some(true),
+            error: None,
+            model_count: 1,
+            models: vec![("sonnet".into(), "Sonnet".into())],
+            source: Some("builtin".into()),
+            description: None,
+        }]));
+        state.live_mode = true;
+        state.bridge_commands = Some(tx);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1280.0, 1400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.click("settings-providers-add");
+        assert!(rt.find("provider-add").is_some());
+        (rt, rx)
+    }
+
+    #[test]
+    fn providers_add_from_catalog_respects_bundled_feature() {
+        let (mut rt, rx) = add_view(&["fxProvider"]);
+        rt.click("provider-add-catalog-fx");
+        expect_patch(
+            &rx,
+            serde_json::json!({"providers":{"fx":{"enabled":true}}}),
+        );
+
+        let (mut rt, rx) = add_view(&[]);
+        rt.click("provider-add-catalog-gemini");
+        let BridgeCommand::PatchHostProviders { patch, .. } = rx.try_recv().unwrap() else {
+            panic!("expected patch");
+        };
+        let v = serde_json::to_value(patch).unwrap();
+        assert_eq!(v["providers"]["gemini"]["extends"], "acp");
+        assert_eq!(v["providers"]["gemini"]["label"], "Gemini CLI");
     }
 }

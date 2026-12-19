@@ -7580,14 +7580,34 @@ pub(crate) struct ProviderSettings {
     pub confirm_remove: bool,
     pub model_id: TextEdit,
     pub model_label: TextEdit,
+    pub adding: bool,
+    pub catalog_search: TextEdit,
+    pub adding_provider_id: Option<String>,
 }
 
 impl ProviderSettings {
     pub fn select(&mut self, id: Option<String>) {
         self.selected = id;
+        self.adding = false;
+        self.adding_provider_id = None;
         self.confirm_remove = false;
         self.model_id = TextEdit::new("");
         self.model_label = TextEdit::new("");
+    }
+
+    pub fn open_add(&mut self) {
+        self.selected = None;
+        self.adding = true;
+        self.error = None;
+        self.confirm_remove = false;
+        self.adding_provider_id = None;
+        self.catalog_search = TextEdit::new("");
+    }
+
+    pub fn close_add(&mut self) {
+        self.adding = false;
+        self.adding_provider_id = None;
+        self.error = None;
     }
 }
 
