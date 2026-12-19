@@ -122,9 +122,12 @@ async fn provider_requests_return_the_claude_catalogue() {
         panic!("unexpected response: {response:?}");
     };
     let entries = payload.resolved_entries().expect("entries");
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].provider, "claude");
-    let models = entries[0].models.as_ref().expect("models");
+    assert_eq!(entries.len(), 8);
+    let claude = entries
+        .iter()
+        .find(|entry| entry.provider == "claude")
+        .expect("claude entry");
+    let models = claude.models.as_ref().expect("models");
     assert!(models.iter().any(|model| model.label == "Opus 5.5"));
 
     let request_id = new_request_id();

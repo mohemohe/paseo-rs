@@ -688,7 +688,13 @@ pub(super) fn normalize_create_options(
 /// One change a live Claude session applies, in order.
 pub(super) enum LiveConfigAction {
     SetMode(ClaudePermissionMode),
+    /// A non-Claude provider's own mode id (Codex `auto-review`, ACP mode URLs, ...).
+    SetProviderMode(String),
     SetModel(Option<String>),
+    /// A non-Claude provider's thinking option.
+    SetThinking(Option<String>),
+    /// A non-Claude provider's option patch.
+    ApplyOptions(ProviderOptions),
     ApplyFlags(ClaudeFlagSettings),
     /// Upstream `applyEffortToRunningQuery`: a rejected live effort change relaunches instead.
     ApplyFlagsOrRestart(ClaudeFlagSettings),
@@ -700,20 +706,27 @@ pub(super) enum LiveConfigAction {
 /// relaunch never reads a record older than the change it is for.
 pub(super) async fn apply_live_config(
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     actions: Vec<LiveConfigAction>,
 ) -> Result<bool, String> {
     let mut restart_needed = false;
     for action in actions {
         match action {
             LiveConfigAction::SetMode(mode) => session
-                .set_permission_mode(mode)
+                .set_mode(mode.as_str())
+                .await
+                .map_err(|error| error.to_string())?,
+            LiveConfigAction::SetProviderMode(mode) => session
+                .set_mode(&mode)
                 .await
                 .map_err(|error| error.to_string())?,
             LiveConfigAction::SetModel(model) => session
                 .set_model(model.as_deref())
                 .await
                 .map_err(|error| error.to_string())?,
+            LiveConfigAction::SetThinking(_) | LiveConfigAction::ApplyOptions(_) => {
+                return Err("Claude takes thinking and options through flag settings".to_owned());
+            }
             LiveConfigAction::ApplyFlags(settings) => session
                 .apply_flag_settings(&settings)
                 .await
@@ -739,10 +752,47 @@ pub(super) async fn apply_live_config(
 pub(super) async fn configure_live_session(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     actions: Vec<LiveConfigAction>,
     change: RecordChange,
 ) -> Result<(), String> {
+    if !session.is_claude() {
+        for action in actions {
+            match action {
+                LiveConfigAction::SetMode(mode) => session
+                    .set_mode(mode.as_str())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                LiveConfigAction::SetProviderMode(mode) => {
+                    session.set_mode(&mode).await.map_err(|e| e.to_string())?;
+                }
+                LiveConfigAction::SetModel(model) => session
+                    .set_model(model.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                LiveConfigAction::SetThinking(thinking) => session
+                    .set_thinking(thinking.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                LiveConfigAction::ApplyOptions(patch) => {
+                    let map: BTreeMap<String, Value> = patch.clone().into_iter().collect();
+                    session
+                        .apply_options(&map)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+                        live.effective_options =
+                            apply_options_patch(&live.effective_options, &patch);
+                    }
+                }
+                LiveConfigAction::ApplyFlags(_)
+                | LiveConfigAction::ApplyFlagsOrRestart(_)
+                | LiveConfigAction::RequireRestart => {}
+            }
+        }
+        persist_record_change(inner, agent_id, change).await?;
+        return Ok(());
+    }
     let restart_needed = apply_live_config(agent_id, session, actions).await?;
     if let Some(patch) = &change.accepted_options
         && let Some(live) = inner.state.lock().await.live.get_mut(agent_id)
@@ -859,7 +909,7 @@ pub(super) fn provider_image_store(home: &Path) -> paseo_agent::ProviderImageSto
 /// starts (`applyFlagSettings` after `query()`).
 pub(super) async fn apply_post_launch_settings(
     home: &Path,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     settings: &ClaudeModelSettings,
 ) -> Result<(), String> {
     session.set_image_store(provider_image_store(home));
@@ -889,7 +939,7 @@ pub(super) async fn restart_needed(inner: &AgentServiceInner, agent_id: &str) ->
 pub(super) async fn relaunch_if_needed(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
 ) -> Result<(), String> {
     if matches!(session.process_state(), ClaudeProcessState::InTurn { .. })
         || !restart_needed(&inner, agent_id).await
@@ -899,17 +949,43 @@ pub(super) async fn relaunch_if_needed(
     relaunch(inner, agent_id, session, false).await
 }
 
-/// Replaces the session's Claude process with one launched from the stored record, resuming
+/// Replaces the session's provider process with one launched from the stored record, resuming
 /// its conversation (upstream `retireQuery` + `launchQuery`). The retiring process's events
 /// already received (a turn that just ended: its last rows, its completion) are handled
 /// before it is dropped, so the relaunch loses none of them.
 pub(super) async fn relaunch(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     missing: bool,
 ) -> Result<(), String> {
     let record = load_agent_record(&inner, agent_id).await?;
+    if !session.is_claude() {
+        let resume_id = if missing {
+            None
+        } else {
+            session
+                .session_id()
+                .or_else(|| stored_resume_session_id(&record))
+        };
+        let native_handle = record
+            .persistence
+            .as_option()
+            .and_then(|p| p.native_handle.as_option())
+            .cloned();
+        let _ = retire_provider(inner.clone(), agent_id, session).await;
+        let relaunched =
+            start_non_claude_for_record(&inner, &record, resume_id, native_handle).await?;
+        *session = relaunched;
+        if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+            live.runtime_opened_at = crate::router::unix_time_ms();
+            live.slash_commands = session.list_commands();
+            live.restart_needed = false;
+            live.queued_successor_turns.clear();
+            live.pending_turn_ids.clear();
+        }
+        return Ok(());
+    }
     let selection = match session
         .session_id()
         .or_else(|| stored_resume_session_id(&record))
@@ -928,14 +1004,16 @@ pub(super) async fn relaunch(
     } else {
         (spec, settings, version)
     };
-    let mut relaunched =
+    let mut relaunched = ProviderSession::wrap_claude(
+        record.provider.clone(),
         super::paseo_mcp::start(&inner, spec, &record, "refresh", version.as_deref())
             .await
-            .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
+            .map_err(|error| format!("Failed to restart Claude session: {error}"))?,
+    );
     apply_post_launch_settings(&inner.paseo_home, &mut relaunched, &settings).await?;
-    relaunched
-        .control()
-        .inherit_plan_resume_mode(session.control());
+    if let (Some(new_ctrl), Some(old_ctrl)) = (relaunched.control(), session.control()) {
+        new_ctrl.inherit_plan_resume_mode(old_ctrl);
+    }
     *session = relaunched;
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
         live.runtime_opened_at = crate::router::unix_time_ms();
@@ -955,8 +1033,9 @@ pub(super) async fn relaunch(
 pub(super) async fn retire_provider(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
 ) -> bool {
+    let provider_id = session.provider_id().to_owned();
     let mut unsettled = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let _ = session.close().await;
     while let Some(event) = session.try_next_event() {
@@ -976,7 +1055,7 @@ pub(super) async fn retire_provider(
             inner,
             agent_id,
             AgentStreamEvent::TurnCanceled {
-                provider: "claude".to_owned(),
+                provider: provider_id,
                 turn_id: None,
                 reason: "interrupted".to_owned(),
             },
@@ -1352,13 +1431,24 @@ async fn apply_agent_config_locked(
             record.provider
         ));
     }
-    if record.provider != "claude" {
-        return Err(format!(
-            "Agent {agent_id} references unavailable provider '{}'",
-            record.provider
-        ));
-    }
-    let provider = claude_provider(&inner).await?;
+    let provider = if record.provider == "claude" {
+        claude_provider(&inner).await?
+    } else {
+        let resolved = provider_registry(&inner)
+            .await?
+            .into_iter()
+            .find(|provider| provider.id == record.provider)
+            .ok_or_else(|| {
+                format!(
+                    "Agent {agent_id} references unavailable provider '{}'",
+                    record.provider
+                )
+            })?;
+        if resolved.kind != ProviderKind::Claude {
+            return apply_provider_config(inner, agent_id, &record, bundle).await;
+        }
+        claude_provider_for(&inner, &resolved.id).await?
+    };
     let launch = resolve_claude_launch(&inner, &provider, record.launch_env.as_ref())?;
     let version = claude_cli_version(&inner, &launch).await;
     let independent_ultracode = supports_independent_claude_ultracode(version.as_deref());
@@ -1411,6 +1501,86 @@ async fn apply_agent_config_locked(
         set_options(&mut target, &mut working, bundle.options).await?;
     }
     Ok(notice)
+}
+
+/// Upstream `applyBundle` for a non-Claude provider: each step goes to the provider session
+/// as is, and is stored once the session took it.
+async fn apply_provider_config(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    record: &StoredAgentRecord,
+    bundle: ConfigBundle,
+) -> Result<Option<AgentProviderNotice>, String> {
+    let commands = match live_session(&inner, agent_id).await {
+        LiveSession::Open(commands) => Some(commands),
+        _ => {
+            return Err(format!(
+                "Agent session stopped before applying config: {agent_id}"
+            ));
+        }
+    };
+    let mut target = ConfigTarget {
+        inner: inner.clone(),
+        agent_id: agent_id.to_owned(),
+        commands,
+    };
+    let normalize = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && value != "default")
+    };
+    if let Some(model) = bundle.model {
+        let model = normalize(model);
+        target
+            .apply(
+                vec![LiveConfigAction::SetModel(model.clone())],
+                RecordChange {
+                    model: Some(model),
+                    ..RecordChange::default()
+                },
+            )
+            .await?;
+    }
+    if let Some(mode) = bundle.mode {
+        let mode = mode.trim().to_owned();
+        if mode.is_empty() {
+            return Err("Mode is required".to_owned());
+        }
+        target
+            .apply(
+                vec![LiveConfigAction::SetProviderMode(mode.clone())],
+                RecordChange {
+                    mode: Some(mode),
+                    ..RecordChange::default()
+                },
+            )
+            .await?;
+    }
+    if let Some(thinking) = bundle.thinking {
+        let thinking = normalize(thinking);
+        target
+            .apply(
+                vec![LiveConfigAction::SetThinking(thinking.clone())],
+                RecordChange {
+                    thinking: Some(thinking),
+                    ..RecordChange::default()
+                },
+            )
+            .await?;
+    }
+    if !bundle.options.is_empty() {
+        let next = apply_options_patch(&stored_provider_options(record), &bundle.options);
+        target
+            .apply(
+                vec![LiveConfigAction::ApplyOptions(bundle.options)],
+                RecordChange {
+                    options: Some(next),
+                    ..RecordChange::default()
+                },
+            )
+            .await?;
+    }
+    Ok(None)
 }
 
 /// Upstream Claude `setModel` with `reconcileThinkingOptionForModel`.
@@ -1486,12 +1656,24 @@ fn mode_change(mode: String) -> Result<(Vec<LiveConfigAction>, RecordChange), St
 pub(super) async fn apply_message_mode(
     inner: &Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     mode: Option<&str>,
 ) -> Result<(), String> {
     let Some(mode) = mode.filter(|mode| !mode.is_empty()) else {
         return Ok(());
     };
+    if !session.is_claude() {
+        session.set_mode(mode).await.map_err(|e| e.to_string())?;
+        return persist_record_change(
+            inner.clone(),
+            agent_id,
+            RecordChange {
+                mode: Some(mode.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
     let (actions, change) = mode_change(mode.to_owned())?;
     configure_live_session(inner.clone(), agent_id, session, actions, change).await
 }

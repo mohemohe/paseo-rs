@@ -1,0 +1,86 @@
+//! Multi-provider runtime adapters matching upstream Paseo's built-in and
+//! bundled provider suite.
+
+pub mod acp;
+pub mod codex;
+pub mod common;
+pub mod manifest;
+pub mod muse;
+pub mod omp;
+pub mod opencode;
+pub mod pi;
+pub mod session;
+pub mod stdio_rpc;
+
+pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};
+pub use codex::{CodexAgentSession, discover_codex_catalog};
+pub use manifest::{
+    ANTIGRAVITY_MODES, BuiltinModeDef, BuiltinProviderDef, CLAUDE_MODES, CODEX_MODES,
+    COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID, COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES,
+    COPILOT_PLAN_MODE_ID, DEFAULT_PROVIDER_DEFS, MUSE_MODES, OMP_MODES, OPENCODE_MODES,
+    OPT_IN_BUNDLED_PROVIDER_DEFS, ProviderKind, ProviderModelOverride, ProviderOverrideInput,
+    ResolvedProviderConfig, apply_merged_env, codex_option_controls, find_builtin_def,
+    find_default_provider_def, find_opt_in_provider_def, locate_executable,
+    locate_executable_with_overlay, merge_provider_models, probe_cli_version,
+    resolve_provider_registry,
+};
+pub use muse::{MuseAgentSession, discover_muse_catalog};
+pub use omp::{OmpAgentSession, discover_omp_catalog};
+pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog};
+pub use pi::{PiAgentSession, discover_pi_catalog};
+pub use session::{ProviderCatalogData, ProviderLaunchSpec, ProviderSession};
+
+/// Discover models and modes for any non-Claude provider.
+pub async fn discover_provider_catalog(
+    provider: &ResolvedProviderConfig,
+    cwd: Option<&std::path::Path>,
+) -> Result<ProviderCatalogData, String> {
+    match provider.kind {
+        ProviderKind::Claude => Err("Use Claude catalog discovery for Claude".to_owned()),
+        ProviderKind::Codex => {
+            discover_codex_catalog(&provider.id, &provider.command, &provider.env).await
+        }
+        ProviderKind::Copilot => {
+            discover_acp_catalog(
+                &provider.id,
+                &provider.command,
+                &provider.env,
+                AcpFlavor::Copilot,
+                cwd,
+            )
+            .await
+        }
+        ProviderKind::Antigravity => {
+            discover_acp_catalog(
+                &provider.id,
+                &provider.command,
+                &provider.env,
+                AcpFlavor::Antigravity,
+                cwd,
+            )
+            .await
+        }
+        ProviderKind::GenericAcp => {
+            discover_acp_catalog(
+                &provider.id,
+                &provider.command,
+                &provider.env,
+                AcpFlavor::Generic,
+                cwd,
+            )
+            .await
+        }
+        ProviderKind::OpenCode => {
+            discover_opencode_catalog(&provider.id, &provider.command, &provider.env).await
+        }
+        ProviderKind::Pi => {
+            discover_pi_catalog(&provider.id, &provider.command, &provider.env).await
+        }
+        ProviderKind::Omp => {
+            discover_omp_catalog(&provider.id, &provider.command, &provider.env).await
+        }
+        ProviderKind::Muse => {
+            discover_muse_catalog(&provider.id, &provider.command, &provider.env).await
+        }
+    }
+}

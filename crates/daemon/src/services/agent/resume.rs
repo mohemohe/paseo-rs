@@ -286,6 +286,9 @@ pub(super) async fn hydrate_timeline(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,
 ) -> Result<u64, String> {
+    if !is_claude_record(inner, record).await {
+        return timeline_size(inner, &record.id).await;
+    }
     let provider = claude_provider(inner).await?;
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
     hydrate_from_root(inner, record, claude_root(&launch.env)).await
@@ -592,7 +595,7 @@ pub(super) async fn refresh_live_session(
 pub(super) async fn refresh_provider(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
 ) -> Result<bool, String> {
     let _ = interrupt_active_turn(&inner, agent_id, session).await?;
     if let Err(error) = settle_and_relaunch(inner.clone(), agent_id, session).await {

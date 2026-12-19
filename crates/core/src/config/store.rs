@@ -923,4 +923,35 @@ mod tests {
         .expect_err("custom extending provider without label must fail");
         assert!(missing_label.to_string().contains("must declare label"));
     }
+
+    #[test]
+    fn bundled_and_extended_providers_validate() {
+        let valid = parse_persisted_config_str(
+            r#"{"agents":{"providers":{
+                "antigravity":{"enabled":true},
+                "muse":{"enabled":true},
+                "fx":{"enabled":true},
+                "goose":{"enabled":true},
+                "hermes":{"enabled":true},
+                "hoplite":{"enabled":true},
+                "codex-alt":{"extends":"codex","label":"Codex Alt"},
+                "my-acp":{"extends":"acp","label":"My ACP","command":["my-agent","acp"]}
+            }}}"#,
+        )
+        .expect("bundled and derived providers must validate");
+        let providers = valid.agents.and_then(|a| a.providers).expect("providers");
+        assert_eq!(providers.len(), 8);
+
+        // Upstream only lets the built-in agents and `acp` be extended.
+        for base in ["does-not-exist", "antigravity", "muse", "fx"] {
+            let config = format!(
+                r#"{{"agents":{{"providers":{{"bad":{{"extends":"{base}","label":"Bad"}}}}}}}}"#
+            );
+            let error = parse_persisted_config_str(&config).expect_err("unknown base must fail");
+            assert!(
+                error.to_string().contains("extends unknown provider"),
+                "{base}"
+            );
+        }
+    }
 }

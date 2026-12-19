@@ -1,6 +1,6 @@
 # paseo-rs
 
-`paseo-rs` is a native Rust reimplementation of a narrow vertical slice of [Paseo](https://github.com/getpaseo/paseo), targeting macOS first. It uses Rune for the native desktop UI, Oxc for TypeScript/TSX/JSX transformation, and Boa for JavaScript plugin execution. The external Claude Code CLI is the only agent provider.
+`paseo-rs` is a native Rust reimplementation of a narrow vertical slice of [Paseo](https://github.com/getpaseo/paseo), targeting macOS first. It uses Rune for the native desktop UI, Oxc for TypeScript/TSX/JSX transformation, and Boa for JavaScript plugin execution. It supports the built-in providers (`claude`, `codex`, `copilot`, `opencode`, `pi`, `omp`, `antigravity`, `muse`), opt-in bundled ACP providers (`fx`, `goose`, `hermes`, `hoplite`), and custom/catalog ACP providers.
 
 This is not a drop-in replacement for upstream Paseo. Compatibility is limited to the documented protocol, state, and plugin host-API subset; see [`docs/compatibility.md`](docs/compatibility.md) and the [open issues](https://github.com/mohemohe/paseo-rs/issues) (#154–#179 list the known differences from upstream).
 
@@ -14,9 +14,10 @@ The MVP vertical slice for macOS contains:
 - a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a searchable timeline with a prompt outline, Markdown replies, collapsible turns, Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, チャットとペイン with timeline preferences, a host picker, connected host management under デーモン, プロバイダー with model and provider controls, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
 - daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
+- multi-provider support matching upstream Paseo defaults (`claude`, `codex`, `copilot`, `opencode`, `pi`, `omp` disabled by default, `antigravity`, `muse`), opt-in bundled ACP providers (`fx`, `goose`, `hermes`, `hoplite`), adding/removing catalog ACP providers via Settings → プロバイダー, and custom providers via `config.json` or `paseo-rs provider add` / `paseo-rs provider remove`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugin RPCs support subscriptions and binary results and events.
 
-Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, E2EE, daemon-side TLS, Windows named pipes, plugin-registered tunnel providers, and non-Claude providers.
+Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, E2EE, daemon-side TLS, Windows named pipes, and plugin-registered tunnel providers.
 
 ## Dependency pins
 

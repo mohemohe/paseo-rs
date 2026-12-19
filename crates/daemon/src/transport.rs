@@ -1245,6 +1245,11 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             daemon_password_management: Some(true),
             flags: BTreeMap::from([
                 ("providerShownModels".into(), Value::Bool(true)),
+                ("providerRemoval".into(), Value::Bool(true)),
+                ("fxProvider".into(), Value::Bool(true)),
+                ("gooseProvider".into(), Value::Bool(true)),
+                ("hermesProvider".into(), Value::Bool(true)),
+                ("hopliteProvider".into(), Value::Bool(true)),
                 ("connectedHosts".into(), Value::Bool(true)),
                 ("hostMultiplexing".into(), Value::Bool(true)),
                 ("networkTunnel".into(), Value::Bool(true)),

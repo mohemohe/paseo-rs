@@ -204,7 +204,10 @@ async fn missing_directory_completes_but_unsupported_provider_only_fails_the_run
     assert_eq!(record["runs"][0]["status"], "failed");
     assert!(record["nextRunAt"].is_null());
     let key = f
-        .new_agent(json!({"provider":"codex","cwd":f.cwd.path()}), false)
+        .new_agent(
+            json!({"provider":"not-a-provider","cwd":f.cwd.path()}),
+            false,
+        )
         .await;
     let record = f.schedule("run-once", key).await;
     assert_eq!(record["status"], "active", "{record}");
@@ -213,7 +216,7 @@ async fn missing_directory_completes_but_unsupported_provider_only_fails_the_run
         record["runs"][0]["error"]
             .as_str()
             .unwrap()
-            .contains("codex")
+            .contains("not-a-provider")
     );
     f.daemon.shutdown().await.unwrap();
 }

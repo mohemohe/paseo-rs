@@ -653,8 +653,8 @@ async fn rejects_self_unsupported_provider_and_invalid_settings() {
         ),
         (
             "create_agent",
-            json!({"title":"Test","provider":"codex/gpt-5.4","initialPrompt":"x"}),
-            "Unsupported provider",
+            json!({"title":"Test","provider":"not-a-provider/gpt-5.4","initialPrompt":"x"}),
+            "Unknown provider",
         ),
         (
             "create_agent",

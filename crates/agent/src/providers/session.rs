@@ -1,0 +1,483 @@
+//! Unified provider session abstraction wrapping Claude and all non-Claude backends.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use paseo_protocol::{
+    AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
+    AgentRewindMode, AgentSlashCommand, AgentStreamEvent,
+};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::control::{ClaudeControlClient, ClaudeInterruptReceipt};
+use crate::error::ClaudeError;
+use crate::launch::ClaudeFlagSettings;
+use crate::prompt::ClaudePromptInput;
+use crate::provider_image::ProviderImageStore;
+use crate::session::{ClaudeAgentSession, ClaudeProcessState};
+use crate::translator::ObservedUsageWindow;
+
+use super::acp::{AcpAgentSession, AcpFlavor};
+use super::codex::CodexAgentSession;
+use super::common::rewrite_event_provider;
+use super::manifest::ProviderKind;
+use super::muse::MuseAgentSession;
+use super::omp::OmpAgentSession;
+use super::opencode::OpenCodeAgentSession;
+
+/// Resolved launch specification for any non-Claude provider session.
+#[derive(Clone, Debug)]
+pub struct ProviderLaunchSpec {
+    pub provider_id: String,
+    pub kind: ProviderKind,
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub mode_id: Option<String>,
+    pub thinking_option_id: Option<String>,
+    pub system_prompt: Option<String>,
+    pub provider_options: BTreeMap<String, Value>,
+    pub mcp_servers: BTreeMap<String, Value>,
+    pub resume_session_id: Option<String>,
+    pub native_handle: Option<Value>,
+    pub disallowed_tools: Vec<String>,
+}
+
+/// Discovered models and modes for a provider.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderCatalogData {
+    pub models: Vec<AgentModelDefinition>,
+    pub modes: Vec<AgentMode>,
+    pub default_mode_id: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Live session for any supported provider. One lives per agent actor and is moved only
+/// when the actor starts, so the variants stay unboxed.
+#[allow(clippy::large_enum_variant)]
+pub enum ProviderSession {
+    Claude {
+        public_provider: String,
+        inner: ClaudeAgentSession,
+    },
+    Codex(CodexAgentSession),
+    Acp(AcpAgentSession),
+    OpenCode(OpenCodeAgentSession),
+    Pi(PiAgentSession),
+    Omp(OmpAgentSession),
+    Muse(MuseAgentSession),
+}
+
+use super::pi::PiAgentSession;
+
+impl ProviderSession {
+    pub fn wrap_claude(public_provider: impl Into<String>, inner: ClaudeAgentSession) -> Self {
+        Self::Claude {
+            public_provider: public_provider.into(),
+            inner,
+        }
+    }
+
+    pub async fn start_non_claude(spec: ProviderLaunchSpec) -> Result<Self, String> {
+        match spec.kind {
+            ProviderKind::Claude => {
+                Err("Claude sessions must be started via ClaudeAgentSession".to_owned())
+            }
+            ProviderKind::Codex => Ok(Self::Codex(CodexAgentSession::start(spec).await?)),
+            ProviderKind::Copilot => Ok(Self::Acp(
+                AcpAgentSession::start(spec, AcpFlavor::Copilot).await?,
+            )),
+            ProviderKind::Antigravity => Ok(Self::Acp(
+                AcpAgentSession::start(spec, AcpFlavor::Antigravity).await?,
+            )),
+            ProviderKind::GenericAcp => Ok(Self::Acp(
+                AcpAgentSession::start(spec, AcpFlavor::Generic).await?,
+            )),
+            ProviderKind::OpenCode => Ok(Self::OpenCode(OpenCodeAgentSession::start(spec).await?)),
+            ProviderKind::Pi => Ok(Self::Pi(PiAgentSession::start(spec).await?)),
+            ProviderKind::Omp => Ok(Self::Omp(OmpAgentSession::start(spec).await?)),
+            ProviderKind::Muse => Ok(Self::Muse(MuseAgentSession::start(spec).await?)),
+        }
+    }
+
+    pub fn provider_id(&self) -> &str {
+        match self {
+            Self::Claude {
+                public_provider, ..
+            } => public_provider.as_str(),
+            Self::Codex(s) => s.provider_id(),
+            Self::Acp(s) => s.provider_id(),
+            Self::OpenCode(s) => s.provider_id(),
+            Self::Pi(s) => s.provider_id(),
+            Self::Omp(s) => s.provider_id(),
+            Self::Muse(s) => s.provider_id(),
+        }
+    }
+
+    pub fn is_claude(&self) -> bool {
+        matches!(self, Self::Claude { .. })
+    }
+
+    pub fn as_claude(&self) -> Option<&ClaudeAgentSession> {
+        match self {
+            Self::Claude { inner, .. } => Some(inner),
+            _ => None,
+        }
+    }
+
+    pub fn as_claude_mut(&mut self) -> Option<&mut ClaudeAgentSession> {
+        match self {
+            Self::Claude { inner, .. } => Some(inner),
+            _ => None,
+        }
+    }
+
+    pub fn process_state(&self) -> ClaudeProcessState {
+        match self {
+            Self::Claude { inner, .. } => inner.process_state(),
+            Self::Codex(s) => s.process_state(),
+            Self::Acp(s) => s.process_state(),
+            Self::OpenCode(s) => s.process_state(),
+            Self::Pi(s) => s.process_state(),
+            Self::Omp(s) => s.process_state(),
+            Self::Muse(s) => s.process_state(),
+        }
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        match self {
+            Self::Claude { inner, .. } => inner.session_id(),
+            Self::Codex(s) => s.session_id(),
+            Self::Acp(s) => s.session_id(),
+            Self::OpenCode(s) => s.session_id(),
+            Self::Pi(s) => s.session_id(),
+            Self::Omp(s) => s.session_id(),
+            Self::Muse(s) => s.session_id(),
+        }
+    }
+
+    pub fn native_handle(&self) -> Option<Value> {
+        match self {
+            Self::Pi(s) => s.native_handle(),
+            Self::Omp(s) => s.native_handle(),
+            _ => None,
+        }
+    }
+
+    pub fn capabilities(&self) -> AgentCapabilityFlags {
+        match self {
+            Self::Claude { .. } => AgentCapabilityFlags {
+                supports_streaming: true,
+                supports_session_persistence: true,
+                supports_session_listing: Some(true),
+                supports_dynamic_modes: true,
+                supports_mcp_servers: true,
+                supports_reasoning_stream: true,
+                supports_tool_invocations: true,
+                supports_rewind_conversation: true,
+                supports_rewind_files: true,
+                supports_rewind_both: true,
+                extra: BTreeMap::new(),
+            },
+            Self::Codex(s) => s.capabilities(),
+            Self::Acp(s) => s.capabilities(),
+            Self::OpenCode(s) => s.capabilities(),
+            Self::Pi(s) => s.capabilities(),
+            Self::Omp(s) => s.capabilities(),
+            Self::Muse(s) => s.capabilities(),
+        }
+    }
+
+    pub fn received_event_count(&mut self) -> usize {
+        match self {
+            Self::Claude { inner, .. } => inner.received_event_count(),
+            Self::Codex(s) => s.received_event_count(),
+            Self::Acp(s) => s.received_event_count(),
+            Self::OpenCode(s) => s.received_event_count(),
+            Self::Pi(s) => s.received_event_count(),
+            Self::Omp(s) => s.received_event_count(),
+            Self::Muse(s) => s.received_event_count(),
+        }
+    }
+
+    pub fn try_next_event(&mut self) -> Option<AgentStreamEvent> {
+        match self {
+            Self::Claude {
+                public_provider,
+                inner,
+            } => {
+                let ev = inner.try_next_event()?;
+                if public_provider == "claude" {
+                    Some(ev)
+                } else {
+                    Some(rewrite_event_provider(ev, public_provider))
+                }
+            }
+            Self::Codex(s) => s.try_next_event(),
+            Self::Acp(s) => s.try_next_event(),
+            Self::OpenCode(s) => s.try_next_event(),
+            Self::Pi(s) => s.try_next_event(),
+            Self::Omp(s) => s.try_next_event(),
+            Self::Muse(s) => s.try_next_event(),
+        }
+    }
+
+    pub async fn next_event(&mut self) -> Option<AgentStreamEvent> {
+        match self {
+            Self::Claude {
+                public_provider,
+                inner,
+            } => {
+                let ev = inner.next_event().await?;
+                if public_provider == "claude" {
+                    Some(ev)
+                } else {
+                    Some(rewrite_event_provider(ev, public_provider))
+                }
+            }
+            Self::Codex(s) => s.next_event().await,
+            Self::Acp(s) => s.next_event().await,
+            Self::OpenCode(s) => s.next_event().await,
+            Self::Pi(s) => s.next_event().await,
+            Self::Omp(s) => s.next_event().await,
+            Self::Muse(s) => s.next_event().await,
+        }
+    }
+
+    pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        match self {
+            Self::Claude { inner, .. } => inner.send_prompt(input).await,
+            Self::Codex(s) => s.send_prompt(input).await,
+            Self::Acp(s) => s.send_prompt(input).await,
+            Self::OpenCode(s) => s.send_prompt(input).await,
+            Self::Pi(s) => s.send_prompt(input).await,
+            Self::Omp(s) => s.send_prompt(input).await,
+            Self::Muse(s) => s.send_prompt(input).await,
+        }
+    }
+
+    pub fn current_permission_mode_id(&self) -> Option<String> {
+        match self {
+            Self::Claude { inner, .. } => inner.current_permission_mode_id(),
+            _ => None,
+        }
+    }
+
+    pub async fn steer(
+        &mut self,
+        input: impl Into<ClaudePromptInput>,
+    ) -> Result<String, ClaudeError> {
+        let input = input.into();
+        match self {
+            Self::Claude { inner, .. } => inner.steer(input).await,
+            Self::Pi(s) => {
+                let (text, _) = super::common::extract_prompt_parts(&input);
+                s.steer(text)
+                    .await
+                    .map(|_| uuid::Uuid::new_v4().to_string())
+            }
+            Self::Omp(s) => {
+                let (text, _) = super::common::extract_prompt_parts(&input);
+                s.steer(text)
+                    .await
+                    .map(|_| uuid::Uuid::new_v4().to_string())
+            }
+            Self::Muse(s) => {
+                let (text, _) = super::common::extract_prompt_parts(&input);
+                s.steer(text)
+                    .await
+                    .map(|_| uuid::Uuid::new_v4().to_string())
+            }
+            _ => Err(ClaudeError::Unsupported {
+                feature: "steer",
+                reason: format!(
+                    "Provider '{}' does not support steering",
+                    self.provider_id()
+                ),
+            }),
+        }
+    }
+
+    pub async fn interrupt(
+        &mut self,
+        cancel_queued: bool,
+    ) -> Result<ClaudeInterruptReceipt, ClaudeError> {
+        match self {
+            Self::Claude { inner, .. } => inner.interrupt(cancel_queued).await,
+            Self::Codex(s) => s.interrupt().await,
+            Self::Acp(s) => s.interrupt().await,
+            Self::OpenCode(s) => s.interrupt().await,
+            Self::Pi(s) => s.interrupt().await,
+            Self::Omp(s) => s.interrupt().await,
+            Self::Muse(s) => s.interrupt().await,
+        }
+    }
+
+    pub async fn respond_permission(
+        &mut self,
+        request_id: &str,
+        response: AgentPermissionResponse,
+    ) -> Result<(), ClaudeError> {
+        match self {
+            Self::Claude { inner, .. } => inner.respond_permission(request_id, response).await,
+            Self::Codex(s) => s.respond_permission(request_id, response).await,
+            Self::Acp(s) => s.respond_permission(request_id, response).await,
+            Self::OpenCode(s) => s.respond_permission(request_id, response).await,
+            Self::Pi(s) => s.respond_permission(request_id, response).await,
+            Self::Omp(s) => s.respond_permission(request_id, response).await,
+            Self::Muse(s) => s.respond_permission(request_id, response).await,
+        }
+    }
+
+    pub async fn set_mode(&mut self, mode_id: &str) -> Result<(), ClaudeError> {
+        match self {
+            Self::Claude { inner, .. } => {
+                let mode = crate::launch::ClaudePermissionMode::parse(mode_id)?;
+                inner.set_permission_mode(mode).await
+            }
+            Self::Codex(s) => s.set_mode(mode_id).await,
+            Self::Acp(s) => s.set_mode(mode_id).await,
+            Self::OpenCode(s) => s.set_mode(mode_id).await,
+            Self::Muse(s) => s.set_mode(mode_id).await,
+            Self::Pi(_) | Self::Omp(_) => Ok(()),
+        }
+    }
+
+    pub async fn set_model(&mut self, model: Option<&str>) -> Result<(), ClaudeError> {
+        match self {
+            Self::Claude { inner, .. } => inner.set_model(model).await,
+            Self::Codex(s) => s.set_model(model).await,
+            Self::Acp(s) => s.set_model(model).await,
+            Self::OpenCode(s) => s.set_model(model).await,
+            Self::Pi(s) => s.set_model(model).await,
+            Self::Omp(s) => s.set_model(model).await,
+            Self::Muse(s) => s.set_model(model).await,
+        }
+    }
+
+    pub async fn set_thinking(&mut self, thinking: Option<&str>) -> Result<(), ClaudeError> {
+        match self {
+            Self::Codex(s) => s.set_thinking(thinking).await,
+            Self::Acp(s) => s.set_thinking(thinking).await,
+            Self::OpenCode(s) => s.set_thinking(thinking).await,
+            Self::Pi(s) => s.set_thinking(thinking).await,
+            Self::Omp(s) => s.set_thinking(thinking).await,
+            Self::Muse(s) => s.set_thinking(thinking).await,
+            Self::Claude { .. } => Ok(()),
+        }
+    }
+
+    pub async fn apply_options(
+        &mut self,
+        patch: &BTreeMap<String, Value>,
+    ) -> Result<(), ClaudeError> {
+        match self {
+            Self::Codex(s) => s.apply_options(patch).await,
+            Self::Omp(s) => s.apply_options(patch).await,
+            _ => Ok(()),
+        }
+    }
+
+    pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
+        match self {
+            Self::Claude { inner, .. } => inner.list_commands(),
+            Self::Codex(s) => s.list_commands(),
+            Self::Acp(s) => s.list_commands(),
+            Self::OpenCode(s) => s.list_commands(),
+            Self::Pi(s) => s.list_commands(),
+            Self::Omp(s) => s.list_commands(),
+            Self::Muse(s) => s.list_commands(),
+        }
+    }
+
+    pub fn can_stop_runtime(&self) -> bool {
+        match self {
+            Self::Claude { inner, .. } => inner.can_stop_runtime(),
+            Self::Codex(s) => s.can_stop_runtime(),
+            Self::Acp(s) => s.can_stop_runtime(),
+            Self::OpenCode(s) => s.can_stop_runtime(),
+            Self::Pi(s) => s.can_stop_runtime(),
+            Self::Omp(s) => s.can_stop_runtime(),
+            Self::Muse(s) => s.can_stop_runtime(),
+        }
+    }
+
+    pub fn uses_daemon_login(&self) -> bool {
+        match self {
+            Self::Claude { inner, .. } => inner.uses_daemon_login(),
+            _ => false,
+        }
+    }
+
+    pub fn take_usage_observations(
+        &mut self,
+    ) -> Option<UnboundedReceiver<Vec<ObservedUsageWindow>>> {
+        match self {
+            Self::Claude { inner, .. } => inner.take_usage_observations(),
+            _ => None,
+        }
+    }
+
+    pub fn set_image_store(&mut self, store: ProviderImageStore) {
+        if let Self::Claude { inner, .. } = self {
+            inner.set_image_store(store);
+        }
+    }
+
+    pub async fn apply_flag_settings(
+        &mut self,
+        settings: &ClaudeFlagSettings,
+    ) -> Result<(), ClaudeError> {
+        if let Self::Claude { inner, .. } = self {
+            inner.apply_flag_settings(settings).await
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn control(&self) -> Option<&ClaudeControlClient> {
+        self.as_claude().map(|inner| inner.control())
+    }
+
+    pub async fn rewind(
+        &mut self,
+        message_id: &str,
+        mode: AgentRewindMode,
+    ) -> crate::rewind::ClaudeRewindOutcome {
+        match self {
+            Self::Claude { inner, .. } => inner.rewind(message_id, mode).await,
+            _ => crate::rewind::ClaudeRewindOutcome::NotApplied(format!(
+                "Provider '{}' does not support rewind",
+                self.provider_id()
+            )),
+        }
+    }
+
+    pub async fn cancel_message(&mut self, message_id: String) -> Result<bool, ClaudeError> {
+        match self {
+            Self::Claude { inner, .. } => inner.cancel_message(message_id).await,
+            _ => Ok(false),
+        }
+    }
+
+    pub fn expire_pending_interrupts(&mut self) {
+        if let Self::Claude { inner, .. } = self {
+            inner.expire_pending_interrupts();
+        }
+    }
+
+    pub async fn close(&mut self) -> Result<(), ClaudeError> {
+        match self {
+            Self::Claude { inner, .. } => inner.close().await,
+            Self::Codex(s) => s.close().await,
+            Self::Acp(s) => s.close().await,
+            Self::OpenCode(s) => s.close().await,
+            Self::Pi(s) => s.close().await,
+            Self::Omp(s) => s.close().await,
+            Self::Muse(s) => s.close().await,
+        }
+    }
+}

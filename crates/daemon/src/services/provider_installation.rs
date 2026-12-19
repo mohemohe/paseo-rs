@@ -572,7 +572,36 @@ impl ProviderInstallationService {
         refresh: bool,
     ) -> Result<Option<ProviderInstallation>, String> {
         if provider != "claude" {
-            return Ok(None);
+            let Some(resolved) = agent.resolved_provider(provider).await? else {
+                return Ok(None);
+            };
+            let inspection = match resolved.program() {
+                None => Inspection::NotInstalled,
+                Some(program) => {
+                    let path = paseo_agent::providers::locate_executable(
+                        Path::new(program),
+                        &resolved.env,
+                    );
+                    if let Ok(path) = path {
+                        let version = paseo_agent::providers::probe_cli_version(
+                            &path,
+                            resolved.args(),
+                            &resolved.env,
+                        )
+                        .await
+                        .ok();
+                        Inspection::Installed { version }
+                    } else {
+                        Inspection::NotInstalled
+                    }
+                }
+            };
+            return Ok(Some(ProviderInstallation {
+                install_url: resolved.docs_url,
+                update_url: None,
+                can_update: Some(false),
+                inspection: Some(inspection),
+            }));
         }
         let (command, _) = agent.installation_launch().await?;
         let caches = self.read_caches(provider, refresh).await;

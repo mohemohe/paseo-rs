@@ -1,0 +1,951 @@
+//! Codex app-server JSON-RPC 2.0 backend.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use paseo_protocol::{
+    AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
+    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, OptionalNullable,
+    PermissionRequestKind, SearchToolCallDetail, ToolCallDetail, ToolCallStatus,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::control::ClaudeInterruptReceipt;
+use crate::error::ClaudeError;
+use crate::prompt::ClaudePromptInput;
+use crate::session::ClaudeProcessState;
+use crate::translator::ObservedUsageWindow;
+
+use super::common::{
+    assistant_message, compaction_item, default_provider_capabilities, drain_into_buffer,
+    extract_prompt_parts, mode_changed, new_id, permission_event, permission_is_allow,
+    permission_updated_input, reasoning_item, timeline_event, todo_item, tool_call_item,
+    turn_canceled, turn_completed, turn_failed, turn_started,
+};
+use super::manifest::CODEX_MODES;
+use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SQLITE_RETRIES: usize = 3;
+
+#[derive(Clone, Debug)]
+struct PendingCodexRequest {
+    rpc_id: Value,
+    method: String,
+}
+
+struct CodexSharedState {
+    process_state: ClaudeProcessState,
+    thread_id: Option<String>,
+    active_turn_id: Option<String>,
+    model: Option<String>,
+    thinking_option_id: Option<String>,
+    mode_id: String,
+    service_tier: Option<String>,
+    plan_mode: bool,
+    pending_permissions: HashMap<String, PendingCodexRequest>,
+    item_texts: HashMap<String, String>,
+    reasoning_texts: HashMap<String, String>,
+}
+
+/// Live Codex app-server agent session.
+pub struct CodexAgentSession {
+    provider_id: String,
+    rpc: Arc<JsonRpcProcess>,
+    shared: Arc<Mutex<CodexSharedState>>,
+    events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
+    events_tx: mpsc::UnboundedSender<AgentStreamEvent>,
+    event_buf: VecDeque<AgentStreamEvent>,
+    bg_task: Option<tokio::task::JoinHandle<()>>,
+    capabilities: AgentCapabilityFlags,
+}
+
+impl CodexAgentSession {
+    pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
+        let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
+        let (rpc, mut incoming_rx) = spawn_and_initialize(
+            &spec.provider_id,
+            &executable,
+            &spec.args,
+            &spec.cwd,
+            &spec.env,
+        )
+        .await?;
+        let rpc = Arc::new(rpc);
+
+        let mode_id = spec
+            .mode_id
+            .clone()
+            .unwrap_or_else(|| "auto-review".to_owned());
+        let (approval_policy, sandbox, approvals_reviewer) = map_codex_mode(&mode_id);
+        let service_tier = spec
+            .provider_options
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .filter(|s| *s != "default")
+            .map(str::to_owned);
+        let plan_mode = spec
+            .provider_options
+            .get("plan_mode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let response = if let Some(thread_id) = spec.resume_session_id.as_deref() {
+            let mut params = json!({
+                "threadId": thread_id,
+                "cwd": spec.cwd.to_string_lossy(),
+                "approvalPolicy": approval_policy,
+                "sandbox": sandbox,
+                "approvalsReviewer": approvals_reviewer,
+                "persistExtendedHistory": true,
+            });
+            if let Some(model) = &spec.model {
+                params["model"] = Value::String(model.clone());
+            }
+            if let Some(tier) = &service_tier {
+                params["serviceTier"] = Value::String(tier.clone());
+            }
+            match rpc.request("thread/resume", params, INIT_TIMEOUT).await {
+                Ok(res) => res,
+                Err(e) => {
+                    rpc.close().await;
+                    return Err(format!("Codex thread/resume failed: {e}"));
+                }
+            }
+        } else {
+            let mut params = json!({
+                "cwd": spec.cwd.to_string_lossy(),
+                "approvalPolicy": approval_policy,
+                "sandbox": sandbox,
+                "approvalsReviewer": approvals_reviewer,
+                "persistExtendedHistory": true,
+            });
+            if let Some(model) = &spec.model {
+                params["model"] = Value::String(model.clone());
+            }
+            if let Some(sys) = spec.system_prompt.as_deref().filter(|s| !s.is_empty()) {
+                params["developerInstructions"] = Value::String(sys.to_owned());
+            }
+            if let Some(tier) = &service_tier {
+                params["serviceTier"] = Value::String(tier.clone());
+            }
+            match rpc.request("thread/start", params, INIT_TIMEOUT).await {
+                Ok(res) => res,
+                Err(e) => {
+                    rpc.close().await;
+                    return Err(format!("Codex thread/start failed: {e}"));
+                }
+            }
+        };
+
+        let thread_id = response
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| spec.resume_session_id.clone())
+            .ok_or_else(|| "Codex thread response missing thread.id".to_owned())?;
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Mutex::new(CodexSharedState {
+            process_state: ClaudeProcessState::Ready {
+                session_id: Some(thread_id.clone()),
+            },
+            thread_id: Some(thread_id),
+            active_turn_id: None,
+            model: spec.model.clone(),
+            thinking_option_id: spec.thinking_option_id.clone(),
+            mode_id,
+            service_tier,
+            plan_mode,
+            pending_permissions: HashMap::new(),
+            item_texts: HashMap::new(),
+            reasoning_texts: HashMap::new(),
+        }));
+
+        let shared_bg = shared.clone();
+        let tx_bg = events_tx.clone();
+        let provider_bg = spec.provider_id.clone();
+        let bg_task = tokio::spawn(async move {
+            while let Some(msg) = incoming_rx.recv().await {
+                match msg {
+                    JsonRpcIncoming::Notification { method, params } => {
+                        handle_codex_notification(
+                            &provider_bg,
+                            &method,
+                            &params,
+                            &shared_bg,
+                            &tx_bg,
+                        );
+                    }
+                    JsonRpcIncoming::ServerRequest { id, method, params } => {
+                        handle_codex_request(&provider_bg, id, method, params, &shared_bg, &tx_bg);
+                    }
+                    JsonRpcIncoming::Exited { exit_code, .. } => {
+                        let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if !matches!(st.process_state, ClaudeProcessState::Closing) {
+                            st.process_state = ClaudeProcessState::Exited {
+                                code: exit_code,
+                                signal: None,
+                            };
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            provider_id: spec.provider_id,
+            rpc,
+            shared,
+            events_rx,
+            events_tx,
+            event_buf: VecDeque::new(),
+            bg_task: Some(bg_task),
+            capabilities: default_provider_capabilities(),
+        })
+    }
+
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    pub fn process_state(&self) -> ClaudeProcessState {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_state
+            .clone()
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .thread_id
+            .clone()
+    }
+
+    pub fn capabilities(&self) -> AgentCapabilityFlags {
+        self.capabilities.clone()
+    }
+
+    pub fn received_event_count(&mut self) -> usize {
+        drain_into_buffer(&mut self.events_rx, &mut self.event_buf);
+        self.event_buf.len()
+    }
+
+    pub fn try_next_event(&mut self) -> Option<AgentStreamEvent> {
+        drain_into_buffer(&mut self.events_rx, &mut self.event_buf);
+        self.event_buf.pop_front()
+    }
+
+    pub async fn next_event(&mut self) -> Option<AgentStreamEvent> {
+        if let Some(ev) = self.event_buf.pop_front() {
+            return Some(ev);
+        }
+        self.events_rx.recv().await
+    }
+
+    pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        let (thread_id, model, effort, mode_id, service_tier, plan_mode) = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let tid = st
+                .thread_id
+                .clone()
+                .ok_or_else(|| ClaudeError::InvalidState {
+                    expected: "active Codex thread",
+                    actual: "missing thread_id".to_owned(),
+                })?;
+            (
+                tid,
+                st.model.clone(),
+                st.thinking_option_id.clone(),
+                st.mode_id.clone(),
+                st.service_tier.clone(),
+                st.plan_mode,
+            )
+        };
+        let (text, images) = extract_prompt_parts(&input);
+        let mut items = Vec::new();
+        if !text.is_empty() {
+            items.push(json!({ "type": "text", "text": text }));
+        }
+        for (mime_type, data) in images {
+            items.push(json!({
+                "type": "image",
+                "url": format!("data:{mime_type};base64,{data}"),
+            }));
+        }
+        let (approval_policy, sandbox_type, _) = map_codex_mode(&mode_id);
+        let mut params = json!({
+            "threadId": thread_id,
+            "input": items,
+            "approvalPolicy": approval_policy,
+            "sandboxPolicy": to_sandbox_policy(sandbox_type),
+        });
+        if let Some(model) = model {
+            params["model"] = Value::String(model);
+        }
+        if let Some(effort) = effort.filter(|e| !e.is_empty() && e != "auto") {
+            params["effort"] = Value::String(effort);
+        }
+        if let Some(tier) = service_tier.filter(|t| t != "default") {
+            params["serviceTier"] = Value::String(tier);
+        }
+        if plan_mode {
+            params["collaborationMode"] = json!({ "mode": "plan" });
+        }
+
+        let res = self
+            .rpc
+            .request("turn/start", params, Duration::from_secs(90))
+            .await
+            .map_err(|e| ClaudeError::Unsupported {
+                feature: "turn/start",
+                reason: e.message,
+            })?;
+        let turn_id = res
+            .pointer("/turn/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(new_id);
+        {
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_turn_id = Some(turn_id.clone());
+            st.process_state = ClaudeProcessState::InTurn {
+                session_id: st.thread_id.clone(),
+            };
+        }
+        Ok(turn_id)
+    }
+
+    pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
+        let (thread_id, turn_id) = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (st.thread_id.clone(), st.active_turn_id.clone())
+        };
+        let (Some(thread_id), Some(turn_id)) = (thread_id, turn_id) else {
+            return Ok(ClaudeInterruptReceipt::default());
+        };
+        let _ = self
+            .rpc
+            .request(
+                "turn/interrupt",
+                json!({ "threadId": thread_id, "turnId": turn_id }),
+                CONTROL_TIMEOUT,
+            )
+            .await;
+        Ok(ClaudeInterruptReceipt::default())
+    }
+
+    pub async fn respond_permission(
+        &mut self,
+        request_id: &str,
+        response: AgentPermissionResponse,
+    ) -> Result<(), ClaudeError> {
+        let pending = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_permissions
+            .remove(request_id)
+            .ok_or_else(|| ClaudeError::UnknownPermission {
+                id: request_id.to_owned(),
+            })?;
+        let reply = if pending.method == "item/tool/requestUserInput" {
+            let answers = permission_updated_input(&response)
+                .and_then(|m| m.get("answers"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            json!({ "answers": answers })
+        } else {
+            let decision = if permission_is_allow(&response) {
+                "accept"
+            } else {
+                "decline"
+            };
+            json!({ "decision": decision })
+        };
+        self.rpc
+            .respond(pending.rpc_id, reply)
+            .await
+            .map_err(|e| ClaudeError::Unsupported {
+                feature: "respond_permission",
+                reason: e.message,
+            })
+    }
+
+    pub async fn set_mode(&mut self, mode_id: &str) -> Result<(), ClaudeError> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mode_id = mode_id.to_owned();
+        let _ = self.events_tx.send(mode_changed(
+            &self.provider_id,
+            Some(mode_id.to_owned()),
+            Vec::new(),
+        ));
+        Ok(())
+    }
+
+    pub async fn set_model(&mut self, model: Option<&str>) -> Result<(), ClaudeError> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).model = model.map(str::to_owned);
+        Ok(())
+    }
+
+    pub async fn set_thinking(&mut self, thinking: Option<&str>) -> Result<(), ClaudeError> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .thinking_option_id = thinking.map(str::to_owned);
+        Ok(())
+    }
+
+    pub async fn apply_options(
+        &mut self,
+        patch: &BTreeMap<String, Value>,
+    ) -> Result<(), ClaudeError> {
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = patch.get("service_tier") {
+            st.service_tier = val.as_str().filter(|s| *s != "default").map(str::to_owned);
+        }
+        if let Some(val) = patch.get("plan_mode") {
+            st.plan_mode = val.as_bool().unwrap_or(false);
+        }
+        Ok(())
+    }
+
+    pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
+        Vec::new()
+    }
+
+    pub fn can_stop_runtime(&self) -> bool {
+        !matches!(self.process_state(), ClaudeProcessState::InTurn { .. })
+    }
+
+    pub async fn close(&mut self) -> Result<(), ClaudeError> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_state = ClaudeProcessState::Closing;
+        self.rpc.close().await;
+        if let Some(task) = self.bg_task.take() {
+            task.abort();
+        }
+        Ok(())
+    }
+
+    pub fn take_usage_observations(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<ObservedUsageWindow>> {
+        None
+    }
+}
+
+/// Discover models and modes from `codex app-server`.
+pub async fn discover_codex_catalog(
+    provider_id: &str,
+    command: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<ProviderCatalogData, String> {
+    let program = command
+        .first()
+        .ok_or_else(|| format!("Provider '{provider_id}' has empty command"))?;
+    let args = command.get(1..).unwrap_or(&[]);
+    let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
+    let cwd = std::env::temp_dir();
+
+    let (rpc, mut incoming_rx) =
+        spawn_and_initialize(provider_id, &executable, args, &cwd, env).await?;
+    let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
+
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut error = None;
+    for _ in 0..20 {
+        let mut params = json!({});
+        if let Some(c) = &cursor {
+            params["cursor"] = Value::String(c.clone());
+        }
+        match rpc.request("model/list", params, INIT_TIMEOUT).await {
+            Ok(res) => {
+                if let Some(data) = res.get("data").and_then(Value::as_array) {
+                    for entry in data {
+                        models.push(parse_codex_model(provider_id, entry));
+                    }
+                }
+                cursor = res
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            Err(e) => {
+                error = Some(e.message);
+                break;
+            }
+        }
+    }
+
+    rpc.close().await;
+    drain.abort();
+
+    if models.is_empty()
+        && let Some(err) = error
+    {
+        return Err(err);
+    }
+
+    Ok(ProviderCatalogData {
+        models,
+        modes: CODEX_MODES.iter().map(|m| m.to_agent_mode()).collect(),
+        default_mode_id: Some("auto-review".to_owned()),
+        error: None,
+    })
+}
+
+async fn spawn_and_initialize(
+    provider_id: &str,
+    executable: &std::path::Path,
+    args: &[String],
+    cwd: &std::path::Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(JsonRpcProcess, mpsc::UnboundedReceiver<JsonRpcIncoming>), String> {
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_SQLITE_RETRIES {
+        let (rpc, incoming_rx) = JsonRpcProcess::spawn(provider_id, executable, args, cwd, env)?;
+        let res = rpc
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "codex_app_server_daemon",
+                        "title": "Codex App Server Daemon",
+                        "version": "0.0.0",
+                    },
+                    "capabilities": {
+                        "experimentalApi": true,
+                    },
+                }),
+                INIT_TIMEOUT,
+            )
+            .await;
+        match res {
+            Ok(_) => {
+                let _ = rpc.notify("initialized", json!({})).await;
+                return Ok((rpc, incoming_rx));
+            }
+            Err(err) => {
+                let stderr = rpc.stderr_tail();
+                rpc.close().await;
+                let is_sqlite_retry = stderr.contains("failed to initialize sqlite state runtime")
+                    || err
+                        .message
+                        .contains("failed to initialize sqlite state runtime");
+                last_err = if stderr.is_empty() {
+                    format!("Codex initialize failed: {}", err.message)
+                } else {
+                    format!("Codex initialize failed: {}\n{stderr}", err.message)
+                };
+                if !is_sqlite_retry || attempt == MAX_SQLITE_RETRIES {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Upstream `toSandboxPolicy`: the app-server wire form of a sandbox mode.
+fn to_sandbox_policy(sandbox: &str) -> Value {
+    match sandbox {
+        "read-only" => json!({ "type": "readOnly" }),
+        "danger-full-access" => json!({ "type": "dangerFullAccess" }),
+        _ => json!({
+            "type": "workspaceWrite",
+            "networkAccess": false,
+            "writableRoots": [],
+            "excludeSlashTmp": false,
+            "excludeTmpdirEnvVar": false,
+        }),
+    }
+}
+
+fn map_codex_mode(mode_id: &str) -> (&'static str, &'static str, &'static str) {
+    match mode_id {
+        "auto" => ("on-request", "workspace-write", "user"),
+        "full-access" => ("never", "danger-full-access", "user"),
+        _ => ("on-request", "workspace-write", "auto_review"),
+    }
+}
+
+fn parse_codex_model(provider_id: &str, entry: &Value) -> AgentModelDefinition {
+    let id = entry
+        .get("model")
+        .or_else(|| entry.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let label = entry
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_owned();
+    let default_effort = entry
+        .get("defaultReasoningEffort")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let thinking_options = entry
+        .get("supportedReasoningEfforts")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|e| {
+                    let effort = e
+                        .get("reasoningEffort")
+                        .or_else(|| e.get("id"))
+                        .and_then(Value::as_str)?;
+                    Some(AgentSelectOption {
+                        id: effort.to_owned(),
+                        label: effort.to_owned(),
+                        description: e
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        is_default: (default_effort.as_deref() == Some(effort)).then_some(true),
+                        metadata: None,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    AgentModelDefinition {
+        provider: provider_id.to_owned(),
+        id,
+        aliases: None,
+        is_selectable: None,
+        label,
+        description: entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        is_default: entry.get("isDefault").and_then(Value::as_bool),
+        metadata: None,
+        context_window_max_tokens: entry.get("contextWindow").and_then(Value::as_u64),
+        thinking_options,
+        default_thinking_option_id: default_effort,
+        legacy: None,
+    }
+}
+
+fn handle_codex_notification(
+    provider: &str,
+    method: &str,
+    params: &Value,
+    shared: &Arc<Mutex<CodexSharedState>>,
+    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) {
+    match method {
+        "turn/started" => {
+            let turn_id = params
+                .pointer("/turn/id")
+                .or_else(|| params.get("turnId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_turn_id.clone_from(&turn_id);
+                st.process_state = ClaudeProcessState::InTurn {
+                    session_id: st.thread_id.clone(),
+                };
+            }
+            let _ = tx.send(turn_started(provider, turn_id));
+        }
+        "turn/completed" => {
+            let turn = params.get("turn").unwrap_or(&Value::Null);
+            let turn_id = turn
+                .get("id")
+                .or_else(|| params.get("turnId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let status = turn
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_turn_id = None;
+                st.process_state = ClaudeProcessState::Ready {
+                    session_id: st.thread_id.clone(),
+                };
+            }
+            match status {
+                "interrupted" => {
+                    let _ = tx.send(turn_canceled(provider, turn_id, "interrupted"));
+                }
+                "failed" => {
+                    let error = turn
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex turn failed")
+                        .to_owned();
+                    let _ = tx.send(turn_failed(provider, turn_id, error, None));
+                }
+                _ => {
+                    let _ = tx.send(turn_completed(provider, turn_id));
+                }
+            }
+        }
+        "item/agentMessage/delta" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant");
+            let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
+            if delta.is_empty() {
+                return;
+            }
+            let text = {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = st.item_texts.entry(item_id.to_owned()).or_default();
+                entry.push_str(delta);
+                entry.clone()
+            };
+            let _ = tx.send(timeline_event(provider, assistant_message(text)));
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("reasoning");
+            let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
+            if delta.is_empty() {
+                return;
+            }
+            let text = {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = st.reasoning_texts.entry(item_id.to_owned()).or_default();
+                entry.push_str(delta);
+                entry.clone()
+            };
+            let _ = tx.send(timeline_event(provider, reasoning_item(text)));
+        }
+        "item/started" | "item/completed" => {
+            let completed = method == "item/completed";
+            if let Some(item) = params.get("item")
+                && let Some(mapped) = map_codex_item(item, completed)
+            {
+                let _ = tx.send(timeline_event(provider, mapped));
+            }
+        }
+        "turn/plan/updated" => {
+            if let Some(steps) = params.get("plan").and_then(Value::as_array) {
+                let items = steps
+                    .iter()
+                    .map(|s| {
+                        let status = s.get("status").and_then(Value::as_str).unwrap_or("pending");
+                        let text = s
+                            .get("step")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        todo_item(text, status, None)
+                    })
+                    .collect();
+                let _ = tx.send(timeline_event(provider, AgentTimelineItem::Todo { items }));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
+    let id = item.get("id").and_then(Value::as_str).map(str::to_owned);
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let status = if completed {
+        if item.get("status").and_then(Value::as_str) == Some("failed") {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
+        }
+    } else {
+        ToolCallStatus::Running
+    };
+    match kind {
+        "agentMessage" => {
+            let text = item.get("text").and_then(Value::as_str)?.to_owned();
+            Some(assistant_message(text))
+        }
+        "reasoning" => {
+            let text = item
+                .get("summary")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .filter(|s| !s.is_empty())?;
+            Some(reasoning_item(text))
+        }
+        "commandExecution" => {
+            let command = item
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let output = item
+                .get("aggregatedOutput")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let exit_code = match item.get("exitCode").and_then(Value::as_f64) {
+                Some(c) => OptionalNullable::Value(c),
+                None => OptionalNullable::Missing,
+            };
+            let call_id = id.unwrap_or_else(new_id);
+            Some(tool_call_item(
+                call_id,
+                "shell".to_owned(),
+                status,
+                ToolCallDetail::Shell {
+                    command,
+                    cwd: None,
+                    output,
+                    exit_code,
+                },
+                None,
+            ))
+        }
+        "fileChange" => {
+            let changes = item.get("changes").cloned().unwrap_or_else(|| json!([]));
+            let call_id = id.unwrap_or_else(new_id);
+            Some(tool_call_item(
+                call_id,
+                "file_change".to_owned(),
+                status,
+                ToolCallDetail::Unknown {
+                    input: changes,
+                    output: Value::Null,
+                },
+                None,
+            ))
+        }
+        "mcpToolCall" => {
+            let name = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp")
+                .to_owned();
+            let call_id = id.unwrap_or_else(new_id);
+            let error = item
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some(tool_call_item(
+                call_id,
+                name,
+                status,
+                ToolCallDetail::Unknown {
+                    input: item.get("arguments").cloned().unwrap_or(Value::Null),
+                    output: item.get("result").cloned().unwrap_or(Value::Null),
+                },
+                error,
+            ))
+        }
+        "webSearch" => {
+            let query = item
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let call_id = id.unwrap_or_else(new_id);
+            Some(tool_call_item(
+                call_id,
+                "web_search".to_owned(),
+                status,
+                ToolCallDetail::Search(Box::new(SearchToolCallDetail {
+                    query,
+                    tool_name: None,
+                    content: None,
+                    file_paths: None,
+                    web_results: None,
+                    annotations: None,
+                    num_files: None,
+                    num_matches: None,
+                    duration_ms: None,
+                    duration_seconds: None,
+                    truncated: None,
+                    mode: None,
+                })),
+                None,
+            ))
+        }
+        "contextCompaction" => Some(compaction_item(!completed, None)),
+        _ => None,
+    }
+}
+
+fn handle_codex_request(
+    provider: &str,
+    rpc_id: Value,
+    method: String,
+    params: Value,
+    shared: &Arc<Mutex<CodexSharedState>>,
+    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) {
+    let request_id = new_id();
+    let (name, kind, description) = match method.as_str() {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => (
+            "shell".to_owned(),
+            PermissionRequestKind::Tool,
+            params
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        "item/fileChange/requestApproval" | "applyPatchApproval" => (
+            "file_change".to_owned(),
+            PermissionRequestKind::Tool,
+            params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        "item/tool/requestUserInput" => (
+            "ask_user".to_owned(),
+            PermissionRequestKind::Question,
+            params
+                .pointer("/questions/0/question")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        _ => (method.clone(), PermissionRequestKind::Tool, None),
+    };
+
+    shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_permissions
+        .insert(request_id.clone(), PendingCodexRequest { rpc_id, method });
+
+    let _ = tx.send(permission_event(
+        provider,
+        request_id,
+        name,
+        kind,
+        description,
+        params,
+    ));
+}

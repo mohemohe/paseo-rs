@@ -157,7 +157,8 @@ async fn legacy_features_fold_draft_values_and_availability_tracks_enablement() 
         .await;
     assert!(available["fetchedAt"].is_string());
     assert!(available["error"].is_null());
-    assert_eq!(available["providers"].as_array().unwrap().len(), 1);
+    // Every default provider is listed; only Claude's availability is fixed here.
+    assert_eq!(available["providers"].as_array().unwrap().len(), 8);
     assert_eq!(available["providers"][0]["provider"], "claude");
     assert_eq!(available["providers"][0]["available"], true);
     assert!(available["providers"][0]["error"].is_null());
@@ -178,7 +179,7 @@ async fn legacy_features_fold_draft_values_and_availability_tracks_enablement() 
             .iter()
             .any(|f| f["id"] == "fast_mode" && f["value"] == true)
     );
-    draft["draftConfig"]["provider"] = json!("codex");
+    draft["draftConfig"]["provider"] = json!("not-a-provider");
     let unsupported = client
         .request(draft.clone(), "list_provider_features_response")
         .await;
@@ -262,7 +263,7 @@ fi
         .await;
     assert!(sub["subscriptionId"].is_string());
     fs::write(home.join("version"), "2.1.326 (Claude Code)").unwrap();
-    for (providers, expected) in [(json!(["codex"]), 1), (json!([]), 2)] {
+    for (providers, expected) in [(json!(["not-a-provider"]), 1), (json!([]), 2)] {
         let ack = requester
             .request(
                 json!({

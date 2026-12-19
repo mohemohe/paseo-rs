@@ -63,9 +63,6 @@ impl AgentService {
         }
         // resolveCreateAgentIntent selects the registered cwd for explicit workspaceId.
         fields.config.cwd = workspace.workspace_directory.clone();
-        if fields.config.provider != "claude" {
-            return Err("provider not supported by paseo-rs MVP".to_owned());
-        }
         let mut request = AgentCreateRequest {
             fields,
             agent_id: Some(UuidString::new(agent_id)?),

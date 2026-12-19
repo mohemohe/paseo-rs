@@ -188,10 +188,16 @@ fn match_prompts(
 pub(super) async fn apply(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     message_id: String,
     mode: AgentRewindMode,
 ) -> Result<(), String> {
+    if !session.is_claude() {
+        return Err(format!(
+            "Provider '{}' does not support rewind",
+            session.provider_id()
+        ));
+    }
     let conversation = mode != AgentRewindMode::Files;
     let scope = TimelineScope::root(agent_id);
     let service = inner.clone();
@@ -243,7 +249,7 @@ pub(super) async fn apply(
 async fn execute(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     target: Target,
     mode: AgentRewindMode,
 ) -> Result<(), String> {

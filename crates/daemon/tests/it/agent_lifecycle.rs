@@ -460,7 +460,7 @@ async fn subscribed_connection_receives_agent_update_on_create() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsupported_provider_returns_rpc_error() {
+async fn unknown_provider_fails_the_create() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     let workdir = tempfile::tempdir().expect("temp agent working directory");
     let handle = start_test_daemon(&home).await;
@@ -472,25 +472,25 @@ async fn unsupported_provider_returns_rpc_error() {
             "type": "agent.create.request",
             "requestId": "unsupported-provider",
             "config": {
-                "provider": "codex",
+                "provider": "not-a-provider",
                 "cwd": workdir.path().to_string_lossy(),
             }
         }),
     )
     .await;
-    let response = receive_session_type(&mut client, "rpc_error").await;
-    let payload = response.get("payload").expect("rpc error payload");
+    let response = receive_session_type(&mut client, "agent.create.response").await;
+    let payload = response.get("payload").expect("create response payload");
     assert_eq!(
         payload.get("requestId").and_then(Value::as_str),
         Some("unsupported-provider")
     );
-    assert_eq!(
-        payload.get("requestType").and_then(Value::as_str),
-        Some("agent.create.request")
+    assert!(
+        payload.get("agent").is_some_and(Value::is_null),
+        "{payload}"
     );
     assert_eq!(
         payload.get("error").and_then(Value::as_str),
-        Some("provider not supported by paseo-rs MVP")
+        Some("Unknown provider 'not-a-provider'")
     );
 
     shutdown_cleanly(handle).await;
@@ -509,7 +509,7 @@ async fn legacy_unsupported_provider_returns_agent_create_failed_status() {
             "type": "create_agent_request",
             "requestId": "legacy-unsupported-provider",
             "config": {
-                "provider": "codex",
+                "provider": "not-a-provider",
                 "cwd": workdir.path().to_string_lossy(),
             }
         }),
@@ -530,11 +530,11 @@ async fn legacy_unsupported_provider_returns_agent_create_failed_status() {
     );
     assert_eq!(
         payload.get("error").and_then(Value::as_str),
-        Some("provider not supported by paseo-rs MVP")
+        Some("Unknown provider 'not-a-provider'")
     );
     assert_eq!(
         payload.get("errorCode").and_then(Value::as_str),
-        Some("provider_not_supported")
+        Some("unknown")
     );
     assert_eq!(
         payload

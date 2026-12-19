@@ -1,9 +1,12 @@
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use paseo_client::{list_provider_models_request, providers_snapshot_request};
+use paseo_client::{
+    list_provider_models_request, providers_snapshot_request, set_daemon_config_request,
+};
 use paseo_protocol::{
-    OptionalNullable, ProviderStatus, SessionInboundMessage, SessionOutboundMessage,
+    OptionalNullable, ProviderStatus, RefreshProvidersSnapshotRequestPayload,
+    SessionInboundMessage, SessionOutboundMessage,
 };
 use serde_json::{Value, json};
 
@@ -32,6 +35,51 @@ pub fn command() -> Command {
                         .action(ArgAction::SetTrue),
                 ),
         )
+        .subcommand(
+            Command::new("add")
+                .about("Add or configure a provider")
+                .arg(Arg::new("id").required(true).help("Provider ID"))
+                .arg(
+                    Arg::new("extends")
+                        .long("extends")
+                        .help("Base provider to extend (e.g. acp, claude, codex)"),
+                )
+                .arg(
+                    Arg::new("label")
+                        .long("label")
+                        .help("Display label for the provider"),
+                )
+                .arg(
+                    Arg::new("description")
+                        .long("description")
+                        .help("Description for the provider"),
+                )
+                .arg(
+                    Arg::new("command")
+                        .long("command")
+                        .allow_hyphen_values(true)
+                        .action(ArgAction::Append)
+                        .help("Executable and arguments for the provider (repeatable)"),
+                )
+                .arg(
+                    Arg::new("env")
+                        .long("env")
+                        .value_name("KEY=VALUE")
+                        .action(ArgAction::Append)
+                        .help("Environment variable for the provider (repeatable)"),
+                )
+                .arg(
+                    Arg::new("disabled")
+                        .long("disabled")
+                        .action(ArgAction::SetTrue)
+                        .help("Add the provider in disabled state"),
+                ),
+        )
+        .subcommand(
+            Command::new("remove")
+                .about("Remove a configured provider")
+                .arg(Arg::new("id").required(true).help("Provider ID")),
+        )
 }
 
 pub async fn run(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
@@ -48,8 +96,139 @@ pub async fn run(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cli
             )
             .await
         }
+        Some(("add", args)) => add(global, args).await,
+        Some(("remove", args)) => remove(global, args.get_one::<String>("id").unwrap()).await,
         _ => unreachable!("clap requires a provider subcommand"),
     }
+}
+
+fn parse_env_pairs(values: Vec<&String>) -> Result<serde_json::Map<String, Value>, CliError> {
+    let mut map = serde_json::Map::new();
+    for raw in values {
+        let Some((key, val)) = raw.split_once('=') else {
+            return Err(CliError::new(
+                "INVALID_ENV",
+                format!("Invalid --env entry `{raw}`: expected KEY=VALUE"),
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(CliError::new(
+                "INVALID_ENV",
+                format!("Invalid --env entry `{raw}`: key cannot be empty"),
+            ));
+        }
+        map.insert(key.to_owned(), Value::String(val.to_owned()));
+    }
+    Ok(map)
+}
+
+pub(crate) fn build_add_provider_patch(matches: &ArgMatches) -> Result<(String, Value), CliError> {
+    let id = matches
+        .get_one::<String>("id")
+        .unwrap()
+        .trim()
+        .to_lowercase();
+    if id.is_empty() {
+        return Err(CliError::new(
+            "INVALID_PROVIDER_ID",
+            "Provider ID cannot be empty",
+        ));
+    }
+    let mut entry = serde_json::Map::new();
+    entry.insert(
+        "enabled".to_owned(),
+        Value::Bool(!matches.get_flag("disabled")),
+    );
+    if let Some(extends) = matches.get_one::<String>("extends") {
+        let extends = extends.trim();
+        if !extends.is_empty() {
+            entry.insert("extends".to_owned(), Value::String(extends.to_owned()));
+        }
+    }
+    if let Some(label) = matches.get_one::<String>("label") {
+        entry.insert("label".to_owned(), Value::String(label.clone()));
+    }
+    if let Some(description) = matches.get_one::<String>("description") {
+        entry.insert("description".to_owned(), Value::String(description.clone()));
+    }
+    if let Some(cmd) = matches.get_many::<String>("command") {
+        let argv: Vec<Value> = cmd.map(|s| Value::String(s.clone())).collect();
+        if !argv.is_empty() {
+            entry.insert("command".to_owned(), Value::Array(argv));
+        }
+    }
+    if let Some(envs) = matches.get_many::<String>("env") {
+        let map = parse_env_pairs(envs.collect())?;
+        if !map.is_empty() {
+            entry.insert("env".to_owned(), Value::Object(map));
+        }
+    }
+    Ok((
+        id.clone(),
+        json!({
+            "providers": {
+                id: Value::Object(entry),
+            }
+        }),
+    ))
+}
+
+async fn refresh_snapshot(
+    global: &GlobalOptions,
+    providers: Option<Vec<String>>,
+) -> Result<(), CliError> {
+    let id = new_request_id();
+    let request = SessionInboundMessage::RefreshProvidersSnapshot(Box::new(
+        RefreshProvidersSnapshotRequestPayload {
+            request_id: id.clone(),
+            cwd: None,
+            providers,
+        },
+    ));
+    let _ = provider_request(global, request, &id, Duration::from_secs(60)).await?;
+    Ok(())
+}
+
+async fn add(global: &GlobalOptions, matches: &ArgMatches) -> Result<(), CliError> {
+    let (provider_id, patch) = build_add_provider_patch(matches)?;
+    let req_id = new_request_id();
+    let request = set_daemon_config_request(&req_id, patch);
+    let response = provider_request(global, request, &req_id, Duration::from_secs(30)).await?;
+    let SessionOutboundMessage::SetDaemonConfigResponse { .. } = response else {
+        return Err(CliError::unknown("Unexpected set_daemon_config response"));
+    };
+    let _ = refresh_snapshot(global, Some(vec![provider_id.clone()])).await;
+    let value = json!({ "provider": provider_id, "added": true });
+    print_output(&value, QuietId::Field("provider"), || {
+        println!("Added provider '{provider_id}'");
+    })
+}
+
+async fn remove(global: &GlobalOptions, provider: &str) -> Result<(), CliError> {
+    let provider_id = provider.trim().to_lowercase();
+    if provider_id.is_empty() {
+        return Err(CliError::new(
+            "INVALID_PROVIDER_ID",
+            "Provider ID cannot be empty",
+        ));
+    }
+    let patch = json!({
+        "providers": {
+            provider_id.clone(): Value::Null,
+        }
+    });
+    let req_id = new_request_id();
+    let request = set_daemon_config_request(&req_id, patch);
+    let response = provider_request(global, request, &req_id, Duration::from_secs(30)).await?;
+    let SessionOutboundMessage::SetDaemonConfigResponse { .. } = response else {
+        return Err(CliError::unknown("Unexpected set_daemon_config response"));
+    };
+    let _ = refresh_snapshot(global, None).await;
+    let value = json!({ "provider": provider_id, "removed": true });
+    print_output(&value, QuietId::Field("provider"), || {
+        println!("Removed provider '{provider_id}'");
+    })
 }
 
 async fn list(global: &GlobalOptions) -> Result<(), CliError> {
@@ -218,4 +397,60 @@ fn render(rows: Vec<Value>, id: &str, columns: &[(&str, usize, &str)]) -> Result
             .collect::<Vec<_>>();
         print_styled_table(&headers, &cells, TableStyle::ProviderList);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_add_provider_patch_includes_fields() {
+        let matches = command()
+            .try_get_matches_from([
+                "provider",
+                "add",
+                "my-acp",
+                "--extends",
+                "acp",
+                "--label",
+                "My ACP",
+                "--description",
+                "Custom ACP agent",
+                "--command",
+                "my-acp",
+                "--command",
+                "--acp",
+                "--env",
+                "FOO=bar",
+                "--disabled",
+            ])
+            .unwrap();
+        let (_, args) = matches.subcommand().unwrap();
+        let (id, patch) = build_add_provider_patch(args).unwrap();
+        assert_eq!(id, "my-acp");
+        assert_eq!(
+            patch,
+            json!({
+                "providers": {
+                    "my-acp": {
+                        "enabled": false,
+                        "extends": "acp",
+                        "label": "My ACP",
+                        "description": "Custom ACP agent",
+                        "command": ["my-acp", "--acp"],
+                        "env": { "FOO": "bar" }
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn build_add_provider_patch_rejects_bad_env() {
+        let matches = command()
+            .try_get_matches_from(["provider", "add", "my-acp", "--env", "NO_EQUALS"])
+            .unwrap();
+        let (_, args) = matches.subcommand().unwrap();
+        assert!(build_add_provider_patch(args).is_err());
+    }
 }

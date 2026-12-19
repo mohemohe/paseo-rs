@@ -44,6 +44,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 
 use futures_util::future::BoxFuture;
+use paseo_agent::providers::{
+    ProviderKind, ProviderLaunchSpec, ProviderModelOverride, ProviderOverrideInput,
+    ProviderSession, ResolvedProviderConfig, locate_executable, resolve_provider_registry,
+};
 use paseo_agent::{
     ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
     ClaudeInterruptReceipt, ClaudePermissionMode, ClaudeProcessState, ClaudeSessionOptions,
@@ -1140,31 +1144,6 @@ impl AgentService {
         reply: AgentCreateReplyKind,
     ) {
         let request_id = request.request_id.clone();
-        if request.fields.config.provider != "claude" {
-            let error = "provider not supported by paseo-rs MVP";
-            match reply {
-                AgentCreateReplyKind::Modern => {
-                    ctx.send_rpc_error(
-                        request_id,
-                        Some("agent.create.request".to_owned()),
-                        error,
-                        Some("provider_not_supported".to_owned()),
-                    )
-                    .await;
-                }
-                AgentCreateReplyKind::Legacy => {
-                    self.send_legacy_create_error(
-                        ctx,
-                        &request_id,
-                        error,
-                        "provider_not_supported",
-                    )
-                    .await;
-                }
-            }
-            return;
-        }
-
         let validation = match reply {
             AgentCreateReplyKind::Modern => validate_public_create(&request),
             AgentCreateReplyKind::Legacy => validate_create_request_supported(&request),
@@ -1772,9 +1751,38 @@ impl AgentService {
             return Err(format!("Agent already exists: {agent_id}"));
         }
 
-        let provider = claude_provider(&inner).await?;
+        let requested_provider = request.fields.config.provider.trim().to_owned();
+        let requested_provider = if requested_provider.is_empty() {
+            "claude".to_owned()
+        } else {
+            requested_provider
+        };
+        let registry = provider_registry(&inner).await?;
+        let Some(resolved_provider) = registry.into_iter().find(|p| p.id == requested_provider)
+        else {
+            return Err(format!("Unknown provider '{requested_provider}'"));
+        };
+        if !resolved_provider.enabled {
+            return Err(format!("Provider '{requested_provider}' is disabled"));
+        }
+
+        if resolved_provider.kind != ProviderKind::Claude {
+            return self
+                .create_non_claude_agent_in_lifecycle(
+                    request,
+                    resolved,
+                    cwd_path,
+                    agent_id,
+                    now,
+                    workspace_prompt,
+                    resolved_provider,
+                )
+                .await;
+        }
+
+        let provider = claude_provider_for(&inner, &resolved_provider.id).await?;
         if provider.enabled == Some(false) {
-            return Err("Provider 'claude' is disabled".into());
+            return Err(format!("Provider '{}' is disabled", resolved_provider.id));
         }
         let launch = resolve_claude_launch(&inner, &provider, request.fields.env.as_ref())?;
         let (executable, version) = config::session_cli(&inner, &launch)
@@ -1889,7 +1897,7 @@ impl AgentService {
 
         let mut record = StoredAgentRecord::minimal(
             agent_id.clone(),
-            "claude",
+            resolved_provider.id.clone(),
             resolved.cwd.clone(),
             now.clone(),
         );
@@ -1914,15 +1922,18 @@ impl AgentService {
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
 
-        let mut session = Box::pin(paseo_mcp::start(
-            &inner,
-            spec,
-            &record,
-            "create",
-            version.as_deref(),
-        ))
-        .await
-        .map_err(|error| format!("Failed to start Claude session: {error}"))?;
+        let mut session = ProviderSession::wrap_claude(
+            record.provider.clone(),
+            Box::pin(paseo_mcp::start(
+                &inner,
+                spec,
+                &record,
+                "create",
+                version.as_deref(),
+            ))
+            .await
+            .map_err(|error| format!("Failed to start Claude session: {error}"))?,
+        );
         config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
         // The session handshake has completed. Without a first prompt there
         // is no turn event to settle it for mark-unread (agent-manager.ts:6514).
@@ -1998,6 +2009,191 @@ impl AgentService {
             Some(effective.clone()),
             Some(capabilities),
             request.fields.config.mode_id.clone(),
+        );
+        let prompt_started = initial_turn.is_some();
+        let (_, monitor, run_start) = spawn_held_session_monitor(
+            inner.clone(),
+            agent_id,
+            session,
+            &record,
+            initial_turn,
+            effective,
+        )
+        .await;
+        if notify_failure {
+            Box::pin(attention::broadcast(&inner, &record, None)).await;
+        }
+        Ok((
+            record,
+            AgentLaunch {
+                snapshot,
+                prompt_started,
+                run_start,
+            },
+            monitor,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_non_claude_agent_in_lifecycle(
+        &self,
+        request: AgentCreateRequest,
+        resolved: CreateResolution,
+        _cwd_path: PathBuf,
+        agent_id: String,
+        now: String,
+        workspace_prompt: Option<workspace_create::WorkspacePrompt>,
+        resolved_provider: ResolvedProviderConfig,
+    ) -> Result<(StoredAgentRecord, AgentLaunch, SessionMonitorRelease), String> {
+        let inner = self.inner.clone();
+        let mut agent_config = request.fields.config.clone();
+        agent_config.cwd.clone_from(&resolved.cwd);
+        agent_config.provider = resolved_provider.id.clone();
+        agent_config.model = agent_config
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default")
+            .map(ToOwned::to_owned);
+        if agent_config.mode_id.is_none() {
+            agent_config.mode_id = resolved_provider.default_mode_id.clone();
+        }
+        let stored_config = serializable_config(&agent_config)?;
+        let effective: paseo_protocol::ProviderOptions = resolved_provider
+            .options
+            .clone()
+            .into_iter()
+            .chain(agent_config.provider_options.clone().unwrap_or_default())
+            .collect();
+
+        let (mut initial_prompt, receipt) = match workspace_prompt {
+            Some(prepared) => (prepared.prompt, Some(prepared.receipt)),
+            None => (
+                prompt::resolve_prompt(
+                    inner.paseo_home.clone(),
+                    request.fields.initial_prompt.clone().unwrap_or_default(),
+                    request.fields.images.clone().unwrap_or_default(),
+                    request.attachments.clone().unwrap_or_default(),
+                    true,
+                )
+                .await?,
+                None,
+            ),
+        };
+        initial_prompt.client_message_id = request.fields.client_message_id.clone();
+
+        let explicit_title = request
+            .fields
+            .config
+            .title
+            .as_value()
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty());
+        let provisional_title = explicit_title.or_else(|| {
+            request
+                .fields
+                .initial_prompt
+                .as_deref()
+                .and_then(derive_initial_agent_title)
+        });
+
+        let mut record = StoredAgentRecord::minimal(
+            agent_id.clone(),
+            resolved_provider.id.clone(),
+            resolved.cwd.clone(),
+            now.clone(),
+        );
+        record.workspace_id = Some(resolved.workspace_id.clone());
+        record.title = optional_string_to_stored(provisional_title);
+        record.labels = request.fields.labels.clone();
+        record.metadata =
+            sanitize_agent_metadata(request.fields.metadata.clone().unwrap_or_default())
+                .into_iter()
+                .collect();
+        record.config = StoredOptionalNullable::Value(stored_config);
+        record.launch_env = request.fields.env.clone();
+        record.internal = request.fields.internal.filter(|value| *value);
+        record.background = request.fields.background.filter(|value| *value);
+        record.archived_at = StoredOptionalNullable::Null;
+        set_attention(&mut record, None, &now);
+        record.last_error = StoredOptionalNullable::Null;
+        record.last_user_message_at = StoredOptionalNullable::Null;
+        record.last_mode_id = optional_string_to_stored(agent_config.mode_id.clone());
+
+        let mut session = start_non_claude_for_record(&inner, &record, None, None).await?;
+        let capabilities = session.capabilities();
+        if let Some(session_id) = session.session_id() {
+            let mut handle = StoredHandle::new(resolved_provider.id.clone(), session_id);
+            if let Some(native) = session.native_handle() {
+                handle.native_handle = StoredOptionalNullable::Value(native);
+            }
+            record.persistence = StoredOptionalNullable::Value(handle);
+        }
+        record.last_status = if initial_prompt.is_empty() {
+            paseo_core::agent_storage::AgentStatus::Idle
+        } else {
+            paseo_core::agent_storage::AgentStatus::Initializing
+        };
+
+        persist_agent_record(inner.clone(), record.clone()).await?;
+        if let Some(receipt) = receipt {
+            let ready = snapshot_from_record_with_live(
+                &record,
+                Some(effective.clone()),
+                Some(capabilities.clone()),
+                agent_config.mode_id.clone(),
+            );
+            receipt
+                .agent_ready(ready, !initial_prompt.is_empty())
+                .await?;
+        }
+
+        let mut initial_turn = None;
+        let mut notify_failure = false;
+        if !initial_prompt.is_empty() {
+            match session.send_prompt(initial_prompt.to_claude()).await {
+                Ok(turn_id) => {
+                    record_submitted_prompt(
+                        inner.clone(),
+                        &agent_id,
+                        &initial_prompt,
+                        &turn_id,
+                        None,
+                    )
+                    .await;
+                    initial_turn = Some(turn_id);
+                    let prompt_at = iso8601_utc_now();
+                    if initial_prompt.is_from_user() {
+                        record.last_user_message_at =
+                            StoredOptionalNullable::Value(prompt_at.clone());
+                    }
+                    record.last_activity_at = Some(prompt_at);
+                    record.last_status = paseo_core::agent_storage::AgentStatus::Running;
+                }
+                Err(error) => {
+                    let prompt_error = format!("Failed to forward initial prompt: {error}");
+                    record.last_error = StoredOptionalNullable::Value(prompt_error);
+                    let failed_at = iso8601_utc_now();
+                    notify_failure = apply_status(
+                        &mut record,
+                        paseo_core::agent_storage::AgentStatus::Error,
+                        &failed_at,
+                    );
+                    record.updated_at = failed_at;
+                }
+            }
+            if let Err(error) = persist_agent_record(inner.clone(), record.clone()).await {
+                eprintln!(
+                    "agent record update after initial prompt failed: agent_id={agent_id} error={error}"
+                );
+            }
+        }
+
+        let snapshot = snapshot_from_record_with_live(
+            &record,
+            Some(effective.clone()),
+            Some(capabilities),
+            agent_config.mode_id.clone(),
         );
         let prompt_started = initial_turn.is_some();
         let (_, monitor, run_start) = spawn_held_session_monitor(
@@ -4574,12 +4770,23 @@ async fn resume_agent_session(
             format!("Agent not found: {agent_id}"),
         ));
     }
-    // agent-loading.ts:77
-    if record.provider != "claude" {
+    let registry = provider_registry(&inner)
+        .await
+        .map_err(|error| AgentResumeError::new(Reason::ProviderUnavailable, error))?;
+    let Some(resolved_provider) = registry.into_iter().find(|p| p.id == record.provider) else {
         return Err(AgentResumeError::new(
             Reason::ProviderUnavailable,
             format!(
                 "Agent {agent_id} references unavailable provider '{}'",
+                record.provider
+            ),
+        ));
+    };
+    if !resolved_provider.enabled {
+        return Err(AgentResumeError::new(
+            Reason::ProviderUnavailable,
+            format!(
+                "Agent {agent_id} references disabled provider '{}'",
                 record.provider
             ),
         ));
@@ -4598,6 +4805,34 @@ async fn resume_agent_session(
         .resuming(resuming));
     }
 
+    if resolved_provider.kind != ProviderKind::Claude {
+        let native_handle = record
+            .persistence
+            .as_option()
+            .and_then(|p| p.native_handle.as_option())
+            .cloned();
+        let session =
+            start_non_claude_for_record(&inner, &record, resume_session_id, native_handle)
+                .await
+                .map_err(|error| {
+                    AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
+                })?;
+        let options = stored_provider_options_map(&record);
+        let commands =
+            spawn_session_monitor(inner, agent_id.to_owned(), session, &record, options).await;
+        if commands.is_closed() {
+            return Err(AgentResumeError::new(
+                Reason::ClaudeExited,
+                format!(
+                    "{} session stopped right after it was resumed",
+                    record.provider
+                ),
+            )
+            .resuming(resuming));
+        }
+        return Ok(commands);
+    }
+
     let session_selection = match resume_session_id {
         Some(session_id) => ClaudeSessionSelection::Resume(session_id),
         None => ClaudeSessionSelection::New,
@@ -4611,21 +4846,24 @@ async fn resume_agent_session(
     let (spec, settings, version) = launch
         .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
     let root = claude_root(&spec.env);
-    let mut session = Box::pin(paseo_mcp::start(
-        &inner,
-        spec,
-        &record,
-        "resume",
-        version.as_deref(),
-    ))
-    .await
-    .map_err(|error| {
-        AgentResumeError::new(
-            AgentResumeFailureReason::from_start_error(&error),
-            format!("Failed to start Claude session: {error}"),
-        )
-        .resuming(resuming)
-    })?;
+    let mut session = ProviderSession::wrap_claude(
+        record.provider.clone(),
+        Box::pin(paseo_mcp::start(
+            &inner,
+            spec,
+            &record,
+            "resume",
+            version.as_deref(),
+        ))
+        .await
+        .map_err(|error| {
+            AgentResumeError::new(
+                AgentResumeFailureReason::from_start_error(&error),
+                format!("Failed to start Claude session: {error}"),
+            )
+            .resuming(resuming)
+        })?,
+    );
     config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings)
         .await
         .map_err(|error| {
@@ -5472,6 +5710,226 @@ fn read_claude_provider(
         .unwrap_or_default())
 }
 
+pub(super) fn override_to_input(
+    ov: &paseo_core::config::ProviderOverride,
+) -> ProviderOverrideInput {
+    let map_models = |models: &Option<Vec<paseo_core::config::ProviderProfileModel>>| {
+        models.as_ref().map(|rows| {
+            rows.iter()
+                .map(|m| ProviderModelOverride {
+                    id: m.id.clone(),
+                    label: m.label.clone(),
+                    description: m.description.clone(),
+                    is_default: m.is_default,
+                    thinking_options: m.thinking_options.as_ref().map(|opts| {
+                        opts.iter()
+                            .map(|o| paseo_protocol::AgentSelectOption {
+                                id: o.id.clone(),
+                                label: o.label.clone(),
+                                description: o.description.clone(),
+                                is_default: o.is_default,
+                                metadata: None,
+                            })
+                            .collect()
+                    }),
+                })
+                .collect()
+        })
+    };
+    ProviderOverrideInput {
+        extends: ov.extends.clone(),
+        label: ov.label.clone(),
+        description: ov.description.clone(),
+        command: ov.command.clone(),
+        env: ov.env.clone(),
+        options: ov.options.clone(),
+        params: ov.params.clone(),
+        models: map_models(&ov.models),
+        additional_models: map_models(&ov.additional_models),
+        shown_models: ov.shown_models.clone(),
+        disallowed_tools: ov.disallowed_tools.clone(),
+        enabled: ov.enabled,
+        order: ov.order,
+    }
+}
+
+pub(super) fn read_provider_overrides(
+    home: &std::path::Path,
+) -> Result<BTreeMap<String, paseo_core::config::ProviderOverride>, String> {
+    let persisted = read_persisted_config(home, true).map_err(|error| error.to_string())?;
+    Ok(persisted
+        .agents
+        .and_then(|agents| agents.providers)
+        .unwrap_or_default())
+}
+
+pub(super) fn read_provider_registry(
+    home: &std::path::Path,
+) -> Result<Vec<ResolvedProviderConfig>, String> {
+    let overrides = read_provider_overrides(home)?;
+    let inputs: BTreeMap<String, ProviderOverrideInput> = overrides
+        .iter()
+        .map(|(id, ov)| (id.clone(), override_to_input(ov)))
+        .collect();
+    Ok(resolve_provider_registry(&inputs))
+}
+
+async fn provider_registry(
+    inner: &AgentServiceInner,
+) -> Result<Vec<ResolvedProviderConfig>, String> {
+    let home = inner.paseo_home.clone();
+    tokio::task::spawn_blocking(move || read_provider_registry(&home))
+        .await
+        .map_err(|error| format!("config read task failed: {error}"))?
+}
+
+async fn claude_provider_for(
+    inner: &AgentServiceInner,
+    provider_id: &str,
+) -> Result<paseo_core::config::ProviderOverride, String> {
+    let home = inner.paseo_home.clone();
+    let id = provider_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let overrides = read_provider_overrides(&home)?;
+        if id == "claude" {
+            return Ok(overrides.get("claude").cloned().unwrap_or_default());
+        }
+        let mut merged = overrides.get("claude").cloned().unwrap_or_default();
+        if let Some(derived) = overrides.get(&id) {
+            if derived.command.is_some() {
+                merged.command = derived.command.clone();
+            }
+            if let Some(extra_env) = &derived.env {
+                merged
+                    .env
+                    .get_or_insert_with(BTreeMap::new)
+                    .extend(extra_env.clone());
+            }
+            if derived.options.is_some() {
+                merged.options = derived.options.clone();
+            }
+            if derived.params.is_some() {
+                merged.params = derived.params.clone();
+            }
+            if derived.models.is_some() {
+                merged.models = derived.models.clone();
+            }
+            if derived.additional_models.is_some() {
+                merged.additional_models = derived.additional_models.clone();
+            }
+            if derived.shown_models.is_some() {
+                merged.shown_models = derived.shown_models.clone();
+            }
+            if let Some(extra_tools) = &derived.disallowed_tools {
+                merged
+                    .disallowed_tools
+                    .get_or_insert_with(Vec::new)
+                    .extend(extra_tools.clone());
+            }
+            if derived.enabled.is_some() {
+                merged.enabled = derived.enabled;
+            }
+        }
+        Ok(merged)
+    })
+    .await
+    .map_err(|error| format!("config read task failed: {error}"))?
+}
+
+async fn is_claude_record(inner: &AgentServiceInner, record: &StoredAgentRecord) -> bool {
+    if record.provider == "claude" {
+        return true;
+    }
+    provider_registry(inner)
+        .await
+        .ok()
+        .and_then(|reg| reg.into_iter().find(|p| p.id == record.provider))
+        .is_some_and(|p| p.kind == ProviderKind::Claude)
+}
+
+fn stored_provider_options_map(record: &StoredAgentRecord) -> paseo_protocol::ProviderOptions {
+    record
+        .config
+        .as_option()
+        .and_then(|c| c.provider_options.as_option())
+        .map(|opts| opts.clone().into_iter().collect())
+        .unwrap_or_default()
+}
+
+async fn start_non_claude_for_record(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    resume_session_id: Option<String>,
+    native_handle: Option<Value>,
+) -> Result<ProviderSession, String> {
+    let registry = provider_registry(inner).await?;
+    let Some(provider) = registry.into_iter().find(|p| p.id == record.provider) else {
+        return Err(format!("Unknown provider '{}'", record.provider));
+    };
+    if !provider.enabled {
+        return Err(format!("Provider '{}' is disabled", record.provider));
+    }
+    let config = record.config.as_option();
+    let mut env = provider.env.clone();
+    if let Some(launch_env) = &record.launch_env {
+        env.extend(launch_env.clone());
+    }
+    let program = provider
+        .program()
+        .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
+    let executable = locate_executable(Path::new(program), &env)?;
+    let sys_prompt = [
+        config
+            .and_then(|c| c.system_prompt.as_option())
+            .map(String::as_str),
+        inner.append_system_prompt().await.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
+    let mut options: BTreeMap<String, Value> = provider.options.clone().into_iter().collect();
+    if let Some(cfg_opts) = config.and_then(|c| c.provider_options.as_option()) {
+        options.extend(cfg_opts.clone());
+    }
+    let mut mcp_servers = BTreeMap::new();
+    if let Some(mcp) = inner.paseo_mcp.get()
+        && let Some(servers) = mcp.config().password.runtime_mcp_servers(&record.id)
+        && let Some(obj) = servers.as_object()
+    {
+        for (k, v) in obj {
+            mcp_servers.insert(k.clone(), v.clone());
+        }
+    }
+    let spec = ProviderLaunchSpec {
+        provider_id: provider.id.clone(),
+        kind: provider.kind,
+        executable,
+        args: provider.args().to_vec(),
+        env,
+        cwd: PathBuf::from(&record.cwd),
+        model: config.and_then(|c| c.model.as_option()).cloned(),
+        mode_id: record
+            .last_mode_id
+            .as_option()
+            .cloned()
+            .or_else(|| config.and_then(|c| c.mode_id.as_option()).cloned())
+            .or_else(|| provider.default_mode_id.clone()),
+        thinking_option_id: config
+            .and_then(|c| c.thinking_option_id.as_option())
+            .cloned(),
+        system_prompt: (!sys_prompt.is_empty()).then_some(sys_prompt),
+        provider_options: options,
+        mcp_servers,
+        resume_session_id,
+        native_handle,
+        disallowed_tools: provider.disallowed_tools.clone(),
+    };
+    ProviderSession::start_non_claude(spec).await
+}
+
 fn claude_root(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
     paseo_agent::login_shell::claude_config_dir(env).map_err(io_error_message)
 }
@@ -5528,7 +5986,7 @@ fn launched_options(
 async fn relaunch_session(
     inner: &Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     force_missing: Option<bool>,
 ) -> Result<(), String> {
     let (result, defaults) = capture_launch_defaults(async {
@@ -6137,7 +6595,7 @@ impl SessionMonitorRelease {
 async fn spawn_session_monitor(
     inner: Arc<AgentServiceInner>,
     agent_id: String,
-    session: ClaudeAgentSession,
+    session: ProviderSession,
     record: &StoredAgentRecord,
     effective_options: paseo_protocol::ProviderOptions,
 ) -> mpsc::Sender<SessionCommand> {
@@ -6161,7 +6619,7 @@ async fn spawn_session_monitor(
 async fn spawn_held_session_monitor(
     inner: Arc<AgentServiceInner>,
     agent_id: String,
-    session: ClaudeAgentSession,
+    session: ProviderSession,
     record: &StoredAgentRecord,
     initial_turn: Option<String>,
     effective_options: paseo_protocol::ProviderOptions,
@@ -6327,7 +6785,7 @@ enum SessionEventOutcome {
 async fn process_session_event(
     inner: &Weak<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     event: AgentStreamEvent,
     policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
     commands: &mut mpsc::Receiver<SessionCommand>,
@@ -6384,7 +6842,7 @@ async fn process_session_event(
 async fn apply_received_events(
     inner: &Weak<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
     commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> SessionEventOutcome {
@@ -6405,7 +6863,7 @@ async fn apply_received_events(
 async fn monitor_session(
     inner: Weak<AgentServiceInner>,
     agent_id: String,
-    mut session: ClaudeAgentSession,
+    mut session: ProviderSession,
     mut commands: mpsc::Receiver<SessionCommand>,
     policy: Option<paseo_core::agent_storage::SerializableToolPolicy>,
     idle: Arc<std::sync::atomic::AtomicBool>,
@@ -6559,7 +7017,7 @@ async fn publish_terminal_status(
     }
 }
 
-fn provider_session_live(session: &ClaudeAgentSession) -> bool {
+fn provider_session_live(session: &ProviderSession) -> bool {
     !matches!(
         session.process_state(),
         ClaudeProcessState::Closing
@@ -6571,7 +7029,7 @@ fn provider_session_live(session: &ClaudeAgentSession) -> bool {
 async fn handle_session_command(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     command: SessionCommand,
     commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> Option<oneshot::Sender<QueueFlushOutcome>> {
@@ -6834,7 +7292,7 @@ async fn handle_session_command(
 async fn submit_turn(
     inner: &AgentServiceInner,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     content: paseo_agent::ClaudePromptInput,
 ) -> Result<String, String> {
     let id = session
@@ -6877,7 +7335,7 @@ async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<S
 async fn withdraw_unstarted_prompts(
     inner: &AgentServiceInner,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
 ) -> Vec<String> {
     let candidates = {
         let state = inner.state.lock().await;
@@ -6951,7 +7409,7 @@ fn awaits_run_start(delivery: DirectDelivery, disposition: DirectPromptDispositi
 async fn dispatch_direct_prompt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     prompt: &prompt::AgentPrompt,
     delivery: DirectDelivery,
     session_mode: Option<&str>,
@@ -7036,7 +7494,7 @@ const INTERRUPT_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from
 async fn relaunch_after_interrupt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
 ) -> Result<(), String> {
     if !config::restart_needed(&inner, agent_id).await {
         return Ok(());
@@ -7047,7 +7505,7 @@ async fn relaunch_after_interrupt(
 async fn settle_and_relaunch(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + INTERRUPT_SETTLEMENT_TIMEOUT;
     while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
@@ -7088,7 +7546,7 @@ async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> 
 async fn interrupt_active_turn(
     inner: &AgentServiceInner,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
 ) -> Result<Option<ClaudeInterruptReceipt>, String> {
     if !matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         return Ok(None);
@@ -8161,7 +8619,7 @@ async fn queue_publication(
 async fn flush_agent_queue(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
     'prepare: loop {
@@ -9498,6 +9956,7 @@ mod tests {
 
         let (_command_sender, mut commands) = mpsc::channel(4);
         let (respond, response) = oneshot::channel();
+        let mut session = ProviderSession::wrap_claude("claude", session);
         handle_session_command(
             inner.clone(),
             LIFECYCLE_AGENT,

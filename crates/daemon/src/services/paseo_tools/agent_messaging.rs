@@ -211,11 +211,6 @@ async fn create(ctx: &ToolContext, scope: &ToolScope, mut args: Value) -> ToolRe
         .map(|(p, m)| (p.trim(), m.trim()))
         .filter(|(p, m)| !p.is_empty() && !m.is_empty())
         .ok_or("provider must be provider/model, for example claude/sonnet")?;
-    if provider != "claude" {
-        return Err(format!(
-            "Unsupported provider '{provider}': this daemon supports only claude"
-        ));
-    }
     let title = args.title.trim();
     if !(1..=60).contains(&title.encode_utf16().count()) {
         return Err("Title is required and must be 60 characters or fewer".into());

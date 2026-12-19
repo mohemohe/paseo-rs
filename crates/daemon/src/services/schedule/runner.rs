@@ -137,13 +137,6 @@ impl AgentRunner {
             }
             Err(error) => return Err(error.to_string().into()),
         }
-        if config.provider != "claude" {
-            return Err(format!(
-                "Unsupported schedule provider '{}': only claude is supported",
-                config.provider
-            )
-            .into());
-        }
         let source = match config.isolation {
             Some(ScheduleIsolation::Worktree) => json!({"kind":"worktree","cwd":cwd}),
             _ => json!({"kind":"directory","path":cwd}),

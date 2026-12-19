@@ -147,7 +147,7 @@ fn run_command() -> Command {
             Arg::new("provider")
                 .long("provider")
                 .value_name("provider")
-                .help("Agent provider (only claude is supported)")
+                .help("Agent provider (e.g. claude, codex, copilot, opencode, pi, omp, antigravity, muse)")
                 .num_args(1)
                 .action(ArgAction::Set),
         )
@@ -1256,12 +1256,6 @@ fn build_create_fields(
     let (provider, model) =
         resolve_provider_model(option(matches, "provider"), option(matches, "model"))?;
     let provider = provider.as_deref().unwrap_or("claude");
-    if provider != "claude" {
-        return Err(CliError::new(
-            "PROVIDER_UNSUPPORTED",
-            format!("Provider not supported by paseo-rs: {provider} (only claude is supported)"),
-        ));
-    }
 
     let title = matches
         .get_one::<String>("title")
@@ -1274,7 +1268,7 @@ fn build_create_fields(
     let images = read_run_images(&repeated(matches, "image"), &image_base()?)?;
     Ok(AgentCreateFields {
         config: AgentSessionConfig {
-            provider: "claude".to_owned(),
+            provider: provider.to_owned(),
             cwd,
             mode_id: mode,
             model,

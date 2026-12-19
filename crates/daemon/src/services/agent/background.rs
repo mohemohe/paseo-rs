@@ -170,7 +170,7 @@ impl AgentService {
 pub(super) async fn stop_task(
     inner: &AgentServiceInner,
     agent_id: &str,
-    session: &mut ClaudeAgentSession,
+    session: &mut ProviderSession,
     item_id: &str,
     stop_token: &str,
     respond: oneshot::Sender<Result<(), String>>,
@@ -185,10 +185,17 @@ pub(super) async fn stop_task(
         .and_then(|live| live.background.authorize_stop(item_id, stop_token));
     match authorized {
         Ok(task_id) => {
-            let stop = session.control().stop_task(task_id);
-            tokio::spawn(async move {
-                let _ = respond.send(stop.await);
-            });
+            if let Some(control) = session.control() {
+                let stop = control.stop_task(task_id);
+                tokio::spawn(async move {
+                    let _ = respond.send(stop.await);
+                });
+            } else {
+                let _ = respond.send(Err(format!(
+                    "Provider '{}' does not support stopping background tasks",
+                    session.provider_id()
+                )));
+            }
         }
         Err(error) => {
             let _ = respond.send(Err(error.into()));

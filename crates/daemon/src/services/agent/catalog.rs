@@ -536,12 +536,11 @@ impl CatalogTarget {
         kind: &str,
         fetched_at: &str,
     ) -> Result<ProviderSnapshotEntry, String> {
-        if provider != CLAUDE_PROVIDER {
+        let registry = provider_registry(inner).await?;
+        let Some(resolved) = registry.into_iter().find(|p| p.id == provider) else {
             return Err(format!("Unknown provider: {provider}"));
-        }
-        let entry = self
-            .entry(inner, fetched_at, claude_provider(inner).await, true)
-            .await;
+        };
+        let entry = self.entry_for(inner, &resolved, fetched_at, true).await;
         if entry.enabled == Some(false) {
             return Err(format!("Provider {provider} is disabled"));
         }
@@ -552,6 +551,156 @@ impl CatalogTarget {
                 .unwrap_or_else(|| format!("Failed to list {kind} for {provider}"))),
             _ => Err(format!("Provider {provider} is not available")),
         }
+    }
+
+    pub(super) async fn entry_for(
+        &self,
+        inner: &AgentServiceInner,
+        resolved: &ResolvedProviderConfig,
+        fetched_at: &str,
+        force_version: bool,
+    ) -> ProviderSnapshotEntry {
+        if resolved.kind == ProviderKind::Claude {
+            let mut entry = self
+                .entry(
+                    inner,
+                    fetched_at,
+                    claude_provider_for(inner, &resolved.id).await,
+                    force_version,
+                )
+                .await;
+            entry.provider = resolved.id.clone();
+            entry.source = Some(resolved.source.to_owned());
+            entry.label = Some(resolved.label.clone());
+            entry.description = Some(resolved.description.clone());
+            if let Some(docs) = &resolved.docs_url {
+                entry.docs_url = Some(docs.clone());
+            }
+            if !resolved.shown_models.is_empty() {
+                let mut seen = BTreeSet::new();
+                let unique: Vec<_> = resolved
+                    .shown_models
+                    .iter()
+                    .filter(|id| seen.insert(*id))
+                    .cloned()
+                    .collect();
+                entry.shown_models = (!unique.is_empty()).then_some(unique);
+            }
+            if let Some(models) = &mut entry.models {
+                for model in models {
+                    model.provider = resolved.id.clone();
+                }
+            }
+            return entry;
+        }
+
+        let shown_models = if resolved.shown_models.is_empty() {
+            None
+        } else {
+            let mut seen = BTreeSet::new();
+            let unique: Vec<_> = resolved
+                .shown_models
+                .iter()
+                .filter(|id| seen.insert(*id))
+                .cloned()
+                .collect();
+            (!unique.is_empty()).then_some(unique)
+        };
+        let default_mode_id = match &resolved.default_mode_id {
+            Some(id) => OptionalNullable::Value(id.clone()),
+            None => OptionalNullable::Null,
+        };
+        let mut entry = ProviderSnapshotEntry {
+            provider: resolved.id.clone(),
+            status: ProviderStatus::Unavailable,
+            enabled: Some(resolved.enabled),
+            source: Some(resolved.source.to_owned()),
+            error: None,
+            models: None,
+            modes: (!resolved.default_modes.is_empty()).then(|| resolved.default_modes.clone()),
+            fetched_at: Some(fetched_at.to_owned()),
+            label: Some(resolved.label.clone()),
+            description: Some(resolved.description.clone()),
+            icon_svg: None,
+            docs_url: resolved.docs_url.clone(),
+            default_mode_id,
+            launch_wrap: resolved.launch_wrap.then_some(true),
+            shown_models,
+        };
+
+        if !resolved.enabled {
+            return entry;
+        }
+
+        let has_override_models = !resolved.models.is_empty();
+        let Some(program) = resolved.program() else {
+            entry.status = ProviderStatus::Error;
+            entry.error = Some("Empty provider command".to_owned());
+            return entry;
+        };
+        if let Err(_err) = locate_executable(Path::new(program), &resolved.env) {
+            entry.status = ProviderStatus::Unavailable;
+            return entry;
+        }
+
+        let cwd_path = self.cwd.as_deref().map(Path::new);
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            paseo_agent::providers::discover_provider_catalog(resolved, cwd_path),
+        )
+        .await
+        {
+            Ok(Ok(catalog)) => {
+                let models = paseo_agent::providers::merge_provider_models(
+                    &resolved.id,
+                    &resolved.models,
+                    &resolved.additional_models,
+                    catalog.models,
+                );
+                entry.status = ProviderStatus::Ready;
+                entry.models = Some(models);
+                if !catalog.modes.is_empty() {
+                    entry.modes = Some(catalog.modes);
+                }
+                if let Some(dm) = catalog.default_mode_id {
+                    entry.default_mode_id = OptionalNullable::Value(dm);
+                }
+            }
+            Ok(Err(error)) => {
+                if has_override_models {
+                    let models = paseo_agent::providers::merge_provider_models(
+                        &resolved.id,
+                        &resolved.models,
+                        &resolved.additional_models,
+                        Vec::new(),
+                    );
+                    entry.status = ProviderStatus::Ready;
+                    entry.models = Some(models);
+                } else {
+                    entry.status = ProviderStatus::Error;
+                    entry.error = Some(error);
+                }
+            }
+            Err(_) => {
+                if has_override_models {
+                    let models = paseo_agent::providers::merge_provider_models(
+                        &resolved.id,
+                        &resolved.models,
+                        &resolved.additional_models,
+                        Vec::new(),
+                    );
+                    entry.status = ProviderStatus::Ready;
+                    entry.models = Some(models);
+                } else {
+                    entry.status = ProviderStatus::Error;
+                    entry.error = Some(format!(
+                        "Timed out discovering catalog for '{}'",
+                        resolved.id
+                    ));
+                }
+            }
+        }
+        entry
     }
 }
 
@@ -582,37 +731,80 @@ impl AgentService {
             .len()
     }
 
+    pub(crate) async fn resolved_provider(
+        &self,
+        id: &str,
+    ) -> Result<Option<ResolvedProviderConfig>, String> {
+        let registry = provider_registry(&self.inner).await?;
+        Ok(registry.into_iter().find(|entry| entry.id == id))
+    }
+
     pub(crate) async fn status_providers(&self) -> Vec<paseo_protocol::DaemonStatusProvider> {
-        let Ok(provider) = claude_provider(&self.inner).await else {
+        let Ok(registry) = provider_registry(&self.inner).await else {
             return Vec::new();
         };
-        let (available, error) = match available_launch(&self.inner, &provider) {
-            Ok(Some((launch, _))) => {
-                match ClaudeCliLocator::with_executable(launch.executable.clone())
-                    .probe_version_with(&launch.args, &launch.env)
-                    .await
-                {
-                    Ok(_) => (true, OptionalNullable::Null),
-                    Err(error) => (false, OptionalNullable::Value(error.to_string())),
-                }
+        let mut out = Vec::with_capacity(registry.len());
+        for resolved in registry {
+            if !resolved.enabled {
+                out.push(paseo_protocol::DaemonStatusProvider {
+                    provider: resolved.id,
+                    available: false,
+                    error: OptionalNullable::Null,
+                });
+                continue;
             }
-            Ok(None) => (false, OptionalNullable::Null),
-            Err(error) => (false, OptionalNullable::Value(error)),
-        };
-        vec![paseo_protocol::DaemonStatusProvider {
-            provider: CLAUDE_PROVIDER.to_owned(),
-            available,
-            error,
-        }]
+            if resolved.kind == ProviderKind::Claude {
+                let Ok(provider) = claude_provider_for(&self.inner, &resolved.id).await else {
+                    out.push(paseo_protocol::DaemonStatusProvider {
+                        provider: resolved.id,
+                        available: false,
+                        error: OptionalNullable::Null,
+                    });
+                    continue;
+                };
+                let (available, error) = match available_launch(&self.inner, &provider) {
+                    Ok(Some((launch, _))) => {
+                        match ClaudeCliLocator::with_executable(launch.executable.clone())
+                            .probe_version_with(&launch.args, &launch.env)
+                            .await
+                        {
+                            Ok(_) => (true, OptionalNullable::Null),
+                            Err(error) => (false, OptionalNullable::Value(error.to_string())),
+                        }
+                    }
+                    Ok(None) => (false, OptionalNullable::Null),
+                    Err(error) => (false, OptionalNullable::Value(error)),
+                };
+                out.push(paseo_protocol::DaemonStatusProvider {
+                    provider: resolved.id,
+                    available,
+                    error,
+                });
+            } else {
+                let available = resolved
+                    .program()
+                    .is_some_and(|prog| locate_executable(Path::new(prog), &resolved.env).is_ok());
+                out.push(paseo_protocol::DaemonStatusProvider {
+                    provider: resolved.id,
+                    available,
+                    error: OptionalNullable::Null,
+                });
+            }
+        }
+        out
     }
 
     pub(crate) async fn provider_entries(&self) -> Vec<ProviderSnapshotEntry> {
-        let provider = claude_provider(&self.inner).await;
-        vec![
-            CatalogTarget::resolve(None)
-                .entry(&self.inner, &iso8601_utc_now(), provider, false)
-                .await,
-        ]
+        let Ok(registry) = provider_registry(&self.inner).await else {
+            return Vec::new();
+        };
+        let target = CatalogTarget::resolve(None);
+        let fetched_at = iso8601_utc_now();
+        let inner = &self.inner;
+        let futures = registry
+            .iter()
+            .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false));
+        futures_util::future::join_all(futures).await
     }
 
     pub(crate) async fn provider_catalog(
@@ -637,20 +829,51 @@ impl AgentService {
         &self,
         draft: &ProviderDraftConfig,
     ) -> Result<(Vec<AgentOptionControl>, ProviderOptions), String> {
-        if draft.provider != CLAUDE_PROVIDER {
+        let registry = provider_registry(&self.inner).await?;
+        let Some(resolved) = registry.into_iter().find(|p| p.id == draft.provider) else {
             return Err(unsupported_provider(&draft.provider));
-        }
-        let provider = claude_provider(&self.inner).await?;
-        if provider.enabled == Some(false) {
+        };
+        if !resolved.enabled {
             return Err(format!("Provider {} is disabled", draft.provider));
         }
-        let launch = resolve_claude_launch(&self.inner, &provider, None)?;
-        let version = config::claude_cli_version(&self.inner, &launch).await;
-        let independent = supports_independent_claude_ultracode(version.as_deref());
-        Ok((
-            claude_option_controls(draft.model.as_deref(), independent),
-            draft_options(&provider, draft),
-        ))
+        match resolved.kind {
+            ProviderKind::Claude => {
+                let provider = claude_provider_for(&self.inner, &resolved.id).await?;
+                let launch = resolve_claude_launch(&self.inner, &provider, None)?;
+                let version = config::claude_cli_version(&self.inner, &launch).await;
+                let independent = supports_independent_claude_ultracode(version.as_deref());
+                Ok((
+                    claude_option_controls(draft.model.as_deref(), independent),
+                    draft_options(&provider, draft),
+                ))
+            }
+            ProviderKind::Codex => {
+                let mut opts: ProviderOptions = resolved.options.clone().into_iter().collect();
+                for (k, v) in fold_feature_values(
+                    draft.feature_values.as_ref(),
+                    draft.provider_options.as_ref(),
+                )
+                .into_iter()
+                .flatten()
+                {
+                    opts.insert(k, v);
+                }
+                Ok((paseo_agent::providers::codex_option_controls(), opts))
+            }
+            _ => {
+                let mut opts: ProviderOptions = resolved.options.clone().into_iter().collect();
+                for (k, v) in fold_feature_values(
+                    draft.feature_values.as_ref(),
+                    draft.provider_options.as_ref(),
+                )
+                .into_iter()
+                .flatten()
+                {
+                    opts.insert(k, v);
+                }
+                Ok((Vec::new(), opts))
+            }
+        }
     }
 
     pub(super) async fn handle_provider_controls(
@@ -704,10 +927,29 @@ impl AgentService {
         ctx: &SessionContext,
         request: ListAvailableProvidersRequestPayload,
     ) {
-        let availability = self.inner.availability.get(&self.inner).await;
+        let mut providers = Vec::new();
+        if let Ok(registry) = provider_registry(&self.inner).await {
+            for resolved in registry {
+                if resolved.kind == ProviderKind::Claude && resolved.id == "claude" {
+                    providers.push(self.inner.availability.get(&self.inner).await);
+                } else {
+                    let available = resolved.enabled
+                        && resolved.program().is_some_and(|prog| {
+                            locate_executable(Path::new(prog), &resolved.env).is_ok()
+                        });
+                    providers.push(ProviderAvailability {
+                        provider: resolved.id,
+                        available,
+                        error: OptionalNullable::Null,
+                    });
+                }
+            }
+        } else {
+            providers.push(self.inner.availability.get(&self.inner).await);
+        }
         ctx.send_session(SessionOutboundMessage::ListAvailableProvidersResponse {
             payload: Box::new(ListAvailableProvidersResponsePayload {
-                providers: vec![availability],
+                providers,
                 error: OptionalNullable::Null,
                 fetched_at: iso8601_utc_now(),
                 request_id: request.request_id,

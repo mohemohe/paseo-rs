@@ -818,9 +818,25 @@ async fn provider_catalogue_lists_claude_models_modes_and_controls() {
         .await;
     let snapshot = fixture.settled_snapshot("snapshot").await;
     let entries = snapshot["entries"].as_array().expect("entries");
-    assert_eq!(entries.len(), 1, "{snapshot}");
+    let providers: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["provider"].as_str())
+        .collect();
+    assert_eq!(
+        providers,
+        [
+            "claude",
+            "codex",
+            "copilot",
+            "opencode",
+            "pi",
+            "omp",
+            "antigravity",
+            "muse"
+        ],
+        "{snapshot}"
+    );
     let claude = &entries[0];
-    assert_eq!(claude["provider"], "claude");
     assert_eq!(claude["status"], "ready");
     assert_eq!(claude["label"], "Claude");
     assert_eq!(claude["defaultModeId"], "auto");
@@ -891,12 +907,12 @@ async fn provider_catalogue_lists_claude_models_modes_and_controls() {
     assert_eq!(keys, ["fast_mode", "ultracode"]);
 
     fixture
-        .send(json!({"type": "list_provider_models_request", "requestId": "codex", "provider": "codex"}))
+        .send(json!({"type": "list_provider_models_request", "requestId": "unknown", "provider": "not-a-provider"}))
         .await;
-    let codex = fixture
-        .response("list_provider_models_response", "codex")
+    let unknown = fixture
+        .response("list_provider_models_response", "unknown")
         .await;
-    assert!(codex["error"].is_string(), "{codex}");
+    assert!(unknown["error"].is_string(), "{unknown}");
 
     fixture.shutdown().await;
 }
@@ -1783,7 +1799,7 @@ exit 1
     assert_eq!(snapshot["entries"][0]["status"], "unavailable");
     for (provider, error) in [
         ("claude", "Provider claude is disabled"),
-        ("codex", "Unknown provider: codex"),
+        ("not-a-provider", "Unknown provider: not-a-provider"),
         ("claude", "Provider claude is not available"),
     ] {
         if error.ends_with("not available") {
@@ -2454,5 +2470,101 @@ async fn check_inline_image(initial: bool) {
         path.canonicalize().unwrap()
     );
     assert_eq!(std::fs::read(path).unwrap(), original.into_inner());
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_config_changes_reach_a_running_acp_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scripts = tempfile::tempdir().expect("script dir");
+    let log = scripts.path().join("acp-requests.jsonl");
+    let script = scripts.path().join("fake-acp");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method is None or mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{
+            "sessionId": "acp-1",
+            "modes": {{"currentModeId": "ask", "availableModes": [{{"id": "ask", "name": "Ask"}}, {{"id": "code", "name": "Code"}}]}},
+            "models": {{"currentModelId": "m1", "availableModels": [{{"modelId": "m1", "name": "Model 1"}}, {{"modelId": "m2", "name": "Model 2"}}]}}
+        }}}})
+    else:
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+"#,
+            log = log.to_string_lossy()
+        ),
+    )
+    .expect("write fake acp");
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let mut fixture = Fixture::start(&script).await;
+    let config = json!({"agents":{"providers":{
+        "my-acp":{"extends":"acp","label":"My ACP","command":[script.to_string_lossy()]}
+    }}});
+    std::fs::write(fixture.home.path().join("config.json"), config.to_string()).unwrap();
+    let cwd = fixture.cwd();
+    let agent = fixture
+        .create_agent(json!({
+            "type": "agent.create.request",
+            "requestId": "create-acp",
+            "config": {"provider": "my-acp", "cwd": cwd},
+        }))
+        .await;
+    assert_eq!(agent["provider"], "my-acp", "{agent}");
+    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+
+    fixture
+        .send(json!({"type": "set_agent_mode_request", "requestId": "mode", "agentId": agent_id, "modeId": "code"}))
+        .await;
+    assert_accepted(&fixture.response("set_agent_mode_response", "mode").await);
+    fixture
+        .send(json!({"type": "set_agent_model_request", "requestId": "model", "agentId": agent_id, "modelId": "m2"}))
+        .await;
+    assert_accepted(&fixture.response("set_agent_model_response", "model").await);
+
+    let requests = read_json_lines(&log);
+    assert!(
+        requests
+            .iter()
+            .any(|r| r["method"] == "session/set_mode" && r["params"]["modeId"] == "code"),
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r["method"] == "session/set_model" && r["params"]["modelId"] == "m2"),
+        "{requests:?}"
+    );
+
+    fixture
+        .send(json!({"type":"fetch_agent_request","requestId":"after","agentId":agent_id}))
+        .await;
+    let fetched = fixture.response("fetch_agent_response", "after").await;
+    assert_eq!(fetched["agent"]["model"], "m2", "{fetched}");
     fixture.shutdown().await;
 }

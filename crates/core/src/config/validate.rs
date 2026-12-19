@@ -307,9 +307,10 @@ fn validate_provider_override(
         validate_provider_models(models, &format!("{base}.additionalModels"), issues);
     }
 
+    // Upstream `ProviderOverridesSchema`: only the built-in agents and `acp` can be extended.
+    // Bundled plugin providers (antigravity, muse, fx, ...) are configurable by ID, not bases.
     const BUILTINS: [&str; 6] = ["claude", "codex", "copilot", "opencode", "pi", "omp"];
-    let is_builtin = BUILTINS.contains(&provider_id);
-    if !is_builtin
+    if !BUILTINS.contains(&provider_id)
         && provider.extends.is_some()
         && provider.label.as_deref().is_none_or(str::is_empty)
     {

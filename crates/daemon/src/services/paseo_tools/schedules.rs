@@ -216,10 +216,8 @@ fn provider_model(input: &str) -> Result<(String, Option<String>), String> {
         Some(_) => return Err("provider must be <provider> or <provider>/<model>".into()),
         None => (input.trim(), None),
     };
-    if provider != "claude" {
-        return Err(format!(
-            "Unsupported schedule provider '{provider}': only claude is supported"
-        ));
+    if provider.is_empty() {
+        return Err("provider cannot be empty".into());
     }
     Ok((provider.to_owned(), model))
 }
