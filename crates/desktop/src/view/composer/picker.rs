@@ -265,7 +265,8 @@ impl<'a> List<'a> {
                     .max_h(720.)
                     .padding(6.)
                     .scroll(ScrollSpec::default())
-                    .child(self.body.key("picker-top")),
+                    .child(self.body.key("picker-top"))
+                    .with_scroll_bar(self.theme),
             );
         let resources = state.compose.picker.resources.as_ref();
         Popover::new(keys.get(if resources.is_some() {

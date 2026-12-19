@@ -19,7 +19,7 @@ use crate::i18n::{Lang, tr, trf};
 use crate::sidebar_actions::send_workspace_action;
 use crate::state::{State, Workspace, set_open_menu};
 use crate::theme::{Theme, type_scale};
-use crate::view::{action_button, icon_button};
+use crate::view::{ScrollBarExt, action_button, icon_button};
 use crate::{icons, sidebar_archive};
 
 const CREATE: &str = "workspace-label-picker-create";
@@ -762,7 +762,8 @@ pub(crate) fn manager_overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut V
                 .max_h(320.0)
                 .padding(6.0)
                 .scroll(ScrollSpec::default())
-                .child(list),
+                .child(list)
+                .with_scroll_bar(t),
         );
         if !state.is_connected() {
             body.push_child(manager_hint(tr(lang, "このホストはオフラインです。"), t));

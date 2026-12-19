@@ -10,7 +10,7 @@ use crate::import_session::{self, ImportSession, TITLE};
 use crate::sidebar_model::iso_millis;
 use crate::state::State;
 use crate::theme::{Theme, type_scale};
-use crate::view::{action_button, icon_button, provider_icon};
+use crate::view::{ScrollBarExt, action_button, icon_button, provider_icon};
 
 pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = state.settings.lang();
@@ -229,7 +229,8 @@ fn add_results(body: &mut El, state: &State, sheet: &ImportSession, t: &Theme) {
                     .max_h(380.)
                     .padding(6.)
                     .scroll(ScrollSpec::default())
-                    .child(list),
+                    .child(list)
+                    .with_scroll_bar(t),
             );
         }
     }

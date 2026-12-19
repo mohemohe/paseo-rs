@@ -92,7 +92,7 @@ pub(super) fn panel(find: &Find, lang: Lang, t: &Theme) -> El {
         .key("timeline-find")
         .role("search")
         .label(tr(lang, "検索"))
-        .pin(None, Some(8.0), Some(12.0), None)
+        .pin(None, Some(8.0), Some(12.0 + super::TIMELINE_PADDING), None)
         .w_full()
         .max_w(340.0)
         .child(controls);

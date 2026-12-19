@@ -219,7 +219,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
                         )
                     }),
             );
-        picker = picker.child(hosts).child(
+        picker = picker.child(hosts.with_scroll_bar(t)).child(
             picker_row(t)
                 .key("settings-add-host")
                 .label(tr(lang, "ホストを追加"))

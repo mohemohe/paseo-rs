@@ -1,5 +1,5 @@
 //! Workspace explorer and its native Files tab.
-use super::{action_button, icon_button};
+use super::{ScrollBarExt, action_button, icon_button};
 use crate::explorer::Action;
 use crate::i18n::{Lang, tr, trf};
 use crate::{
@@ -297,7 +297,19 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             .w(320.)
             .child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
     };
-    panel.child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
+    let body = if matches!(current, ExplorerTab::Plugin { .. }) {
+        body.with_scroll_bar(t)
+    } else {
+        body
+    };
+    panel.child(
+        col()
+            .grow(1.)
+            .min_w(0.)
+            .h_full()
+            .child(tabs.with_scroll_bar_x(t))
+            .child(body),
+    )
 }
 
 fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
@@ -334,8 +346,9 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
                         .iter()
                         .any(|file| !file.is_deleted && file.path == *path)
                 });
-            let mut menu = context_menu("changes-menu", list, target.map(|v| v.1))
-                .label(tr(lang, "ファイル操作"));
+            let mut menu =
+                context_menu("changes-menu", list.with_scroll_bar(t), target.map(|v| v.1))
+                    .label(tr(lang, "ファイル操作"));
             if let Some((path, _)) = target {
                 let path = path.clone();
                 menu = menu.item(
@@ -359,6 +372,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             .color(t.foreground_muted)
             .wrap(),
     )
+    .with_scroll_bar(t)
 }
 
 fn change_row(
@@ -601,8 +615,12 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
         .menu
         .as_ref()
         .filter(|(path, _)| path == ROOT || m.entry(path).is_some());
-    let mut menu =
-        context_menu("explorer-menu", list, target.map(|v| v.1)).label(tr(lang, "ファイル操作"));
+    let mut menu = context_menu(
+        "explorer-menu",
+        list.with_scroll_bar(t),
+        target.map(|v| v.1),
+    )
+    .label(tr(lang, "ファイル操作"));
     if let Some((path, _)) = target {
         let kind = m.entry(path).map(|entry| &entry.kind);
         let directory = kind == Some(&Kind::Directory);

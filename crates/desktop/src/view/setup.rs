@@ -8,6 +8,8 @@ use crate::{
 use paseo_protocol::{SetupCommandStatus as Command, WorkspaceSetupStatus as Status};
 use rune::{El, ScrollSpec, col, icon, row, spacer, text};
 
+use super::ScrollBarExt;
+
 fn log(key: String, body: &str, t: &Theme) -> El {
     let lines = body
         .lines()
@@ -29,9 +31,14 @@ fn log(key: String, body: &str, t: &Theme) -> El {
                 .wrap()
                 .selectable(true),
         )
+        .with_scroll_bar(t)
 }
 
 pub(super) fn panel(state: &State, t: &Theme) -> El {
+    panel_body(state, t).with_scroll_bar(t)
+}
+
+fn panel_body(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     // The shared entries for these labels describe actions or inline text.
     let (completed, failed, running) = match lang {

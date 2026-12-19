@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::{Dialog, Kit, TextInput};
 
-use super::action_button;
+use super::{ScrollBarExt, action_button};
 use crate::bridge::{
     AddProjectAction as Action, AddProjectResult as Response, BridgeCommand, ProjectReply,
     supports_project_add,
@@ -282,7 +282,7 @@ fn choices(
                 }),
         );
     }
-    list
+    list.with_scroll_bar(t)
 }
 
 pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {

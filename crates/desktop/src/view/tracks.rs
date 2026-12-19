@@ -4,7 +4,7 @@ use paseo_protocol::AgentBackgroundWorkItem;
 use rune::{El, ScrollSpec, col, icon, row, text};
 use rune_kit::{Placement, Popover};
 
-use super::{action_button, composer::pill};
+use super::{ScrollBarExt, action_button, composer::pill};
 use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::sidebar_model::iso_millis;
@@ -127,7 +127,8 @@ fn popover(
                 .w_full()
                 .max_h(320.0)
                 .scroll(ScrollSpec::default())
-                .child(body()),
+                .child(body())
+                .with_scroll_bar(t),
         );
     }
     panel.build(&theme::kit(t.dark), layer)

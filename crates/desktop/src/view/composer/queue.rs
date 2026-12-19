@@ -10,6 +10,7 @@ use crate::icons;
 use crate::state::{ComposerDraftKey, State};
 use crate::theme::{Theme, type_scale};
 use crate::timeline::{TimelineEntry, TimelineKind};
+use crate::view::ScrollBarExt;
 
 static PAUSE: Icon = Icon {
     name: "lucide-pause",
@@ -67,7 +68,8 @@ pub(super) fn track(state: &State, key: &ComposerDraftKey, t: &Theme) -> Option<
                 .shrink()
                 .max_h(240.0)
                 .scroll(ScrollSpec::default())
-                .child(col().w_full().gap(8.0).children(rows)),
+                .child(col().w_full().gap(8.0).children(rows))
+                .with_scroll_bar(t),
         ),
     )
 }

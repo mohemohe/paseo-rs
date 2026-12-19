@@ -12,7 +12,7 @@ use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
-use super::{Chrome, error_banner, header_actions, icon_button, pane_key, session};
+use super::{Chrome, ScrollBarExt, error_banner, header_actions, icon_button, pane_key, session};
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
@@ -565,7 +565,13 @@ fn browser_profile_picker(
                     .on_press(move |state: &mut State| state.set_browser_profile(&target, &value)),
             );
         }
-        panel = panel.child(col().gap(6.).w_full().child(field).child(list));
+        panel = panel.child(
+            col()
+                .gap(6.)
+                .w_full()
+                .child(field)
+                .child(list.with_scroll_bar(t)),
+        );
     }
     panel.build(kit, layer)
 }
@@ -1792,7 +1798,8 @@ impl WorkspaceView<'_> {
                     .center_y()
                     .scroll_x()
                     .scroll_edge_fade(16.0)
-                    .child(tabs),
+                    .child(tabs)
+                    .with_scroll_bar_x(t),
             )
             .child(new_tab_menu(state, t, kit, layer, pane_id, focused))
             .child(spacer());

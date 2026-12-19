@@ -131,7 +131,8 @@ pub(super) fn frames(
                     .min_h(56.0)
                     .max_h(480.0)
                     .scroll(ScrollSpec::default())
-                    .child(content),
+                    .child(content)
+                    .with_scroll_bar(&t),
             )
     })
     .diagram_frame_key((reply, source, t.dark, theme::appearance_revision()))

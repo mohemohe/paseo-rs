@@ -4,7 +4,7 @@ use crate::{
     State, icons,
     state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key},
     theme::{Theme, type_scale},
-    view::{action_button, pane_key},
+    view::{ScrollBarExt, action_button, pane_key},
 };
 use rune::{El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{Kit, TextArea, TextAreaMetrics};
@@ -153,7 +153,8 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
                 current.height = pos.viewport[1];
                 viewport.set(Some(current));
             })
-            .child(input),
+            .child(input)
+            .with_scroll_bar(t),
     )
 }
 

@@ -8,7 +8,7 @@ use rune::{
 };
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, context_menu};
 
-use super::{Chrome, icon_button};
+use super::{Chrome, ScrollBarExt, icon_button};
 use crate::i18n::{Lang, tr, trf};
 use crate::preferences::{
     SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing, UsageDisplay, UsagePin,
@@ -568,6 +568,7 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         .scroll(ScrollSpec::default())
         .child(list)
         .children(recently_archived(state, t))
+        .with_scroll_bar(t)
 }
 
 // Keep the preview outside the active listbox and its menu and drag targets.
@@ -2138,7 +2139,8 @@ fn usage_details(state: &State, t: &Theme) -> El {
             .shrink()
             .min_h(0.)
             .scroll(ScrollSpec::default())
-            .child(list),
+            .child(list)
+            .with_scroll_bar(t),
     )
 }
 
@@ -2399,7 +2401,8 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .max_h(288.)
                 .scroll(ScrollSpec::default())
-                .children(options),
+                .children(options)
+                .with_scroll_bar(t),
         );
         for (key, label, action) in [
             state.manager_supports("connectedHosts").then_some((

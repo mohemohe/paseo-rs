@@ -25,6 +25,7 @@ use crate::state::{
     set_open_menu,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
+use crate::view::ScrollBarExt;
 
 /// The text input's key: ⌘L focuses it.
 pub(crate) const COMPOSER_INPUT_KEY: &str = "composer";
@@ -400,7 +401,8 @@ pub(super) fn autocomplete(
                 .shrink()
                 .min_h(0.0)
                 .scroll(rune::ScrollSpec { stick_bottom: true })
-                .child(col().w_full().py(4.0).children(rows)),
+                .child(col().w_full().py(4.0).children(rows))
+                .with_scroll_bar(t),
         )
 }
 
@@ -606,7 +608,8 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
                     .gap(4.0)
                     .center_y()
                     .children(pills),
-            ),
+            )
+            .with_scroll_bar_x(t),
     )
 }
 

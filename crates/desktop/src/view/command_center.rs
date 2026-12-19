@@ -12,6 +12,7 @@ use crate::command_center::{
 use crate::icons;
 use crate::state::State;
 use crate::theme::{Theme, metrics, type_scale};
+use crate::view::ScrollBarExt;
 
 const QUERY_KEY: &str = "command-center-query";
 
@@ -113,7 +114,8 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                 .max_h(380.0)
                 .padding(6.0)
                 .scroll(ScrollSpec::default())
-                .child(list),
+                .child(list)
+                .with_scroll_bar(t),
         );
     Dialog::new("command-center-dialog", tr(lang, "検索"))
         .open(true)

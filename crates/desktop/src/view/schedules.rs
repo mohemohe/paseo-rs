@@ -1,4 +1,4 @@
-use super::{Chrome, State, Theme, action_button, icon_button, sidebar};
+use super::{Chrome, ScrollBarExt, State, Theme, action_button, icon_button, sidebar};
 use crate::{
     i18n::{Lang, tr, trf},
     icons,
@@ -139,6 +139,7 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
                     rows.into_iter()
                         .map(|r| schedule_row(s, r, now, t, &mut layer)),
                 )
+                .with_scroll_bar(t)
         }
     };
     if let Some(r) = model.pending_delete.as_ref().and_then(|id| model.get(id)) {
@@ -660,7 +661,7 @@ fn details_dialog(lang: Lang, details: &Details, now: i64, t: &Theme, layer: &mu
                 .shrink()
                 .min_h(0.)
                 .child(row().px(16.).child(tabs))
-                .child(body),
+                .child(body.with_scroll_bar(t)),
         )
         .footer(action_button(
             "schedule-details-close",
@@ -994,7 +995,7 @@ fn form_dialog(s: &State, f: &ScheduleForm, t: &Theme, layer: &mut Vec<El>) {
         .open(true)
         .width(560.)
         .fit()
-        .child(body)
+        .child(body.with_scroll_bar(t))
         .footer(
             col()
                 .w_full()

@@ -10,7 +10,7 @@ use super::{
 };
 
 const MIN_PANE: f32 = 918.0;
-const PANE_PADDING: f32 = 16.0;
+use super::TIMELINE_PADDING as PANE_PADDING;
 const RAIL: f32 = 36.0;
 const RAIL_LEFT: f32 = 8.0;
 const SLOT: f32 = 8.0;
@@ -187,6 +187,26 @@ fn visible_prompts(
         .filter(|prompts| prompts.len() >= 2)
 }
 
+/// The left gutter the rail takes and the matching right one, as padding inside the timeline's
+/// scroll viewport so its scroll bar stays at the pane's edge; `None` while the rail is hidden.
+pub(super) fn insets(state: &State, agent: &AgentSession) -> Option<[f32; 2]> {
+    let page = state.timeline_pages.get(&agent.id)?;
+    let [width, _] = page.outline.size;
+    visible_prompts(
+        state.settings.chat_outline_enabled,
+        width,
+        &page.prompts,
+        &agent.timeline,
+    )?;
+    // Match the left gutter on the right while the capped column fits. Wide
+    // and uncapped columns must leave the rail free of text and click targets.
+    let left = RAIL_LEFT + RAIL;
+    let right = metrics::content_max_width().map_or(0.0, |max| {
+        (width - 2.0 * PANE_PADDING - left - max).clamp(0.0, left)
+    });
+    Some([left, right])
+}
+
 pub(super) fn attach(viewport: El, state: &State, agent: &AgentSession, t: &Theme) -> El {
     let Some(page) = state.timeline_pages.get(&agent.id) else {
         return viewport;
@@ -194,7 +214,7 @@ pub(super) fn attach(viewport: El, state: &State, agent: &AgentSession, t: &Them
     let agent_id = agent.id.clone();
     let mut viewport = viewport.on_layout(move |state: &mut State, [_, y, width, height]| {
         if let Some(page) = state.timeline_pages.get_mut(&agent_id) {
-            page.outline.size = [width + 2.0 * PANE_PADDING, height];
+            page.outline.size = [width, height];
             page.outline.top = y;
         }
     });
@@ -208,13 +228,6 @@ pub(super) fn attach(viewport: El, state: &State, agent: &AgentSession, t: &Them
     ) else {
         return viewport;
     };
-    // Match the left gutter on the right while the capped column fits. Wide
-    // and uncapped columns must leave the rail free of text and click targets.
-    let left = RAIL_LEFT + RAIL;
-    let right = metrics::content_max_width().map_or(0.0, |max| {
-        (width - 2.0 * PANE_PADDING - left - max).clamp(0.0, left)
-    });
-    viewport = viewport.pl(left).pr(right);
     let active = outline.active(&agent.timeline, &prompts);
     let attention = outline.hovered.or(outline.focused);
     let count = prompts.len();
@@ -227,12 +240,7 @@ pub(super) fn attach(viewport: El, state: &State, agent: &AgentSession, t: &Them
             state.settings.lang(),
             "チャットのアウトライン",
         ))
-        .pin(
-            Some(RAIL_LEFT - PANE_PADDING),
-            Some(inset),
-            None,
-            Some(inset),
-        )
+        .pin(Some(RAIL_LEFT), Some(inset), None, Some(inset))
         .w(RAIL)
         .justify_center();
     for (index, prompt) in prompts.into_iter().enumerate() {
@@ -416,5 +424,40 @@ mod tests {
         rt.update(|_, tx| tx.focus("chat-outline-tick-1", true));
         rt.frame(0.);
         assert!(rt.find("chat-outline-preview").is_some());
+    }
+
+    #[test]
+    fn timeline_scroll_bar_runs_down_the_pane_edge_beside_the_rail() {
+        let mut state = State::default();
+        let agent_id = state.selected_agent.clone();
+        let workspace = state.selected_workspace.clone();
+        let agent = state.agent_mut(&workspace, &agent_id).unwrap();
+        agent.timeline = (1..=40)
+            .map(|seq| row_at(seq, TimelineKind::User))
+            .collect();
+        state.timeline_pages.entry(agent_id.clone()).or_default();
+        let mut rt = Runtime::new(state, crate::view, (1440., 600.), Env::new(true, 1.));
+        // Settle the layout springs: the rail shows once the pane width is measured.
+        for _ in 0..30 {
+            rt.frame(0.1);
+        }
+        assert!(rt.find("chat-outline-rail").is_some());
+        let agent = rt.state.selected_agent().expect("selected agent");
+        let [_, gutter] = insets(&rt.state, agent).expect("rail gutters");
+        assert!(gutter > 0.0, "the right gutter is padded too");
+        let rect = |rt: &Runtime<State>, suffix: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("{suffix}"))
+                .rect
+        };
+        let right = |r: [f32; 4]| r[0] + r[2];
+        // The pane's outer edge, past its side padding, as upstream's scroll bar sits.
+        let pane = rect(&rt, "/session-pane");
+        let scroll = rect(&rt, "/timeline-scroll");
+        let bar = rect(&rt, "/timeline-scroll-scroll-area/scroll-bar");
+        assert_eq!(right(scroll), right(pane));
+        assert_eq!(right(bar), right(pane));
     }
 }

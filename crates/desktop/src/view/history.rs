@@ -2,9 +2,9 @@
 
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 
-use super::Chrome;
 use super::sidebar::{connection_status, sidebar_toggle};
 use super::workspace::provider_icon;
+use super::{Chrome, ScrollBarExt};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::sidebar_actions::{self, open_history_entry};
@@ -313,7 +313,7 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
             }
             scroll.push_child(section);
         }
-        scroll.child(body)
+        scroll.child(body).with_scroll_bar(t)
     } else {
         body
     };

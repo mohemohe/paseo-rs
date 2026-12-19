@@ -7,7 +7,7 @@ use crate::diagnostics::{self, Dialog as Kind};
 use crate::state::State;
 use crate::theme::{Theme, type_scale};
 
-use super::action_button;
+use super::{ScrollBarExt, action_button};
 
 fn heading(label: String, t: &Theme) -> El {
     text(label)
@@ -116,7 +116,8 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 .w_full()
                 .max_h(420.0)
                 .scroll(ScrollSpec::default())
-                .child(content),
+                .child(content)
+                .with_scroll_bar(t),
         )
         .footer(actions)
         .on_close(diagnostics::close)

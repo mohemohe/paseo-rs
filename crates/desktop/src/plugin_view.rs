@@ -15,7 +15,7 @@ use crate::state::{
     PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event, increment_plugin_counter,
 };
 use crate::theme::{self, Theme, type_scale};
-use crate::view::pane_key;
+use crate::view::{ScrollBarExt, pane_key};
 
 /// The shell colours the plugin panel adapter draws with.
 #[derive(Clone, Copy)]
@@ -93,6 +93,7 @@ pub(crate) fn plugin_panel_tab(
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(content)
+        .with_scroll_bar(&palette.theme)
 }
 
 pub(crate) fn screen_content(
@@ -740,7 +741,13 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 let child_element = neutral_node(child, child_context(index), depth + 1);
                 container.push_child(child_element);
             }
-            container
+            if horizontal_scroll {
+                container.with_scroll_bar_x(&palette.theme)
+            } else if scroll {
+                container.with_scroll_bar(&palette.theme)
+            } else {
+                container
+            }
         }
     };
 

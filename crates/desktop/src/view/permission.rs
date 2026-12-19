@@ -12,7 +12,7 @@ use crate::state::{
     PendingPermission, PermissionDraft, PermissionTarget, QuestionAnswer, State, ToolKind,
 };
 use crate::theme::{self, Theme, type_scale};
-use crate::view::action_button;
+use crate::view::{ScrollBarExt, action_button};
 
 pub(super) fn cards(state: &State, t: &Theme) -> Option<El> {
     let mut requests = state.selected_permissions().peekable();
@@ -35,7 +35,7 @@ pub(super) fn cards(state: &State, t: &Theme) -> Option<El> {
         };
         list.push_child(card.render());
     }
-    Some(list)
+    Some(list.with_scroll_bar(t))
 }
 
 /// Permission cards for the displayed remote agent, kept apart from local cards' state and
@@ -81,7 +81,7 @@ pub(super) fn remote_cards(
         };
         list.push_child(card.render());
     }
-    Some(list)
+    Some(list.with_scroll_bar(t))
 }
 
 struct Card<'a> {
@@ -180,7 +180,8 @@ impl Card<'_> {
                 if !self.draft.collapsed {
                     card.push_child(
                         self.scroll("plan")
-                            .child(markdown(r.plan.as_deref().unwrap_or(&r.detail), t)),
+                            .child(markdown(r.plan.as_deref().unwrap_or(&r.detail), t))
+                            .with_scroll_bar(t),
                     );
                 }
             } else {
@@ -225,7 +226,7 @@ impl Card<'_> {
                         detail.push_child(mono(body.clone(), t.foreground));
                     }
                 }
-                card.push_child(detail);
+                card.push_child(detail.with_scroll_bar(t));
             }
             card.push_child(
                 text("How would you like to proceed?")
@@ -389,13 +390,15 @@ impl Card<'_> {
             }
             if let Some(preview) = option.preview.as_ref().filter(|s| !s.is_empty()) {
                 item.push_child(
-                    self.scroll(&format!("option-preview-{page}-{i}")).child(
-                        text(preview.clone())
-                            .font(type_scale::CODE)
-                            .color(ink)
-                            .w_full()
-                            .wrap_anywhere(),
-                    ),
+                    self.scroll(&format!("option-preview-{page}-{i}"))
+                        .child(
+                            text(preview.clone())
+                                .font(type_scale::CODE)
+                                .color(ink)
+                                .w_full()
+                                .wrap_anywhere(),
+                        )
+                        .with_scroll_bar(self.t),
                 );
             }
             let target = self.target.clone();

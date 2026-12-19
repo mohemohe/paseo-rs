@@ -1,4 +1,4 @@
-use super::{action_button, icon_button};
+use super::{ScrollBarExt, action_button, icon_button};
 use crate::i18n::tr;
 use crate::preferences::ONBOARDING_KEY;
 use crate::state::{Onboarding, State, request_host_providers};
@@ -129,7 +129,8 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(content),
+                .child(content)
+                .with_scroll_bar(t),
         );
     let next = if step == Projects {
         tr(lang, "完了")

@@ -19,6 +19,7 @@ use rune_kit::{CodeFrame, Highlight, Markdown, Menu, MenuItem, Placement};
 
 #[path = "permission.rs"]
 mod permission;
+use super::ScrollBarExt;
 use crate::composer::{self, Creation, PendingRow};
 use crate::file_links;
 use crate::i18n::{Lang, tr, trf};
@@ -31,6 +32,10 @@ use crate::state::{
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::timeline::{self, StreamItem, TimelineMarker, ToolKind, ToolStatus, TurnFooter};
 use crate::tracks::ChildTimeline;
+
+/// The session pane's side padding, which the timeline's viewport reaches past to the pane's
+/// edges and keeps inside instead.
+pub(super) const TIMELINE_PADDING: f32 = 16.0;
 
 /// Upstream `ExpandableBadge`'s `marginHorizontal: -13`: a tool row reaches past the text
 /// column so its icon lines up with the reply text.
@@ -221,6 +226,16 @@ pub(crate) fn session_content(
             }
         });
     }
+    // The pane's side padding sits inside the viewport, so its scroll bar runs down the pane's
+    // edge as upstream's does, and the rail's gutters join it there.
+    let [left, right] = (focused && interactive)
+        .then(|| outline::insets(state, agent))
+        .flatten()
+        .unwrap_or_default();
+    let scroll = scroll
+        .pl(TIMELINE_PADDING + left)
+        .pr(TIMELINE_PADDING + right)
+        .with_scroll_bar(t);
     let mut pane = col()
         .key(session.key(pane_key))
         .role("region")
@@ -269,7 +284,8 @@ pub(crate) fn session_content(
     }
     let mut viewport = col()
         .key(format!("timeline-viewport-{}", agent.id))
-        .w_full()
+        .self_stretch()
+        .mx(-TIMELINE_PADDING)
         .grow(1.0)
         .shrink()
         .min_h(0.0)
@@ -1785,7 +1801,8 @@ fn work_run(
                     .scroll(ScrollSpec { stick_bottom: true })
                     .pt(4.0)
                     .px(WORK_ROW_BLEED)
-                    .child(rail),
+                    .child(rail)
+                    .with_scroll_bar(t),
             );
         }
         return group;
@@ -2103,6 +2120,10 @@ fn tool_row(
 /// Upstream `ToolCallDetails`: a shell call's `$ command` and output, an edit's diff, a read or
 /// write's content (its path is already in the header), or another call's label and output.
 fn work_detail(entry: &TimelineEntry, display_body: &str, max_height: f32, t: &Theme) -> El {
+    work_detail_card(entry, display_body, max_height, t).with_scroll_bar(t)
+}
+
+fn work_detail_card(entry: &TimelineEntry, display_body: &str, max_height: f32, t: &Theme) -> El {
     let mut card = col()
         .key(format!("{}-detail", entry.id))
         .w_full()

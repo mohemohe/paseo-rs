@@ -46,6 +46,34 @@ pub(crate) fn pane_key(id: Option<u64>, key: &str) -> String {
     }
 }
 
+/// Gives a scroll viewport a scroll bar that stays shown while its content overflows, whatever
+/// the system "Show scroll bars" preference. Call it last, on the finished viewport: the bar
+/// wraps the viewport in an area that takes its outer sizing.
+pub(crate) trait ScrollBarExt {
+    /// A bar down the end edge of an [`El::scroll`] viewport.
+    #[track_caller]
+    fn with_scroll_bar(self, t: &Theme) -> El;
+    /// A bar along the bottom edge of an [`El::scroll_x`] viewport.
+    #[track_caller]
+    fn with_scroll_bar_x(self, t: &Theme) -> El;
+}
+
+fn scroll_bar_style(t: &Theme) -> rune_kit::ScrollBarStyle {
+    rune_kit::ScrollBarStyle::from_kit(&theme::kit(t.dark)).always_visible()
+}
+
+impl ScrollBarExt for El {
+    #[track_caller]
+    fn with_scroll_bar(self, t: &Theme) -> El {
+        rune_kit::ScrollBar::scroll_bar_styled(self, scroll_bar_style(t))
+    }
+
+    #[track_caller]
+    fn with_scroll_bar_x(self, t: &Theme) -> El {
+        rune_kit::ScrollBar::scroll_bar_styled(self, scroll_bar_style(t).horizontal())
+    }
+}
+
 pub(crate) fn content_width(element: El) -> El {
     let element = element.w_full();
     match metrics::content_max_width() {

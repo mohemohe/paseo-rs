@@ -10,6 +10,8 @@ use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLine, DiffLineType,
 use rune::{El, ScrollSpec, Span, col, icon, row, text};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 
+use super::ScrollBarExt;
+
 pub(super) fn panel(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let layout = state.prefs.diff_layout();
@@ -44,6 +46,10 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
 }
 
 fn document(state: &State, layout: DiffLayout, t: &Theme) -> El {
+    document_body(state, layout, t).with_scroll_bar(t)
+}
+
+fn document_body(state: &State, layout: DiffLayout, t: &Theme) -> El {
     let lang = state.settings.lang();
     let mut document = col()
         .key(format!("working-diff-{}", state.selected_workspace))

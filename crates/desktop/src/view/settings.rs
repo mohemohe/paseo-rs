@@ -24,7 +24,7 @@ mod workspaces;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 
-use super::{Chrome, error_banner};
+use super::{Chrome, ScrollBarExt, error_banner};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::plugin_view::contribution_lines;
@@ -130,7 +130,8 @@ pub(super) fn settings_page(
             .min_h(0.0)
             .items_center()
             .scroll(ScrollSpec::default())
-            .child(content),
+            .child(content)
+            .with_scroll_bar(t),
     );
 
     row()
@@ -302,7 +303,8 @@ fn settings_sidebar(
                     ],
                     state.settings_section,
                     t,
-                )),
+                ))
+                .with_scroll_bar(t),
         )
 }
 
