@@ -35,7 +35,7 @@ pub(crate) fn panel(
         } else {
             chrome.content_start()
         })
-        .pr(12.0)
+        .pr(chrome.content_end(12.0))
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)

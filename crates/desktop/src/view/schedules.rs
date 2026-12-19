@@ -35,7 +35,7 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
         .h(56.)
         .center_y()
         .gap(12.)
-        .pr(20.)
+        .pr(chrome.content_end(20.))
         .pl(if s.sidebar_visible() {
             20.
         } else {

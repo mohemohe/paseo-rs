@@ -52,7 +52,7 @@ pub(super) fn main_pane(
     if !state.focus_mode() {
         pane.push_child(header(state, t, kit, chrome, layer));
     } else if !show_tabs {
-        pane.push_child(focus_bar(t, lang));
+        pane.push_child(focus_bar(t, lang, chrome));
     }
     let Some(workspace) = state.selected_workspace() else {
         if let Some(error) = &state.visible_error {
@@ -1457,7 +1457,7 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
         .w_full()
         .h(metrics::HEADER_HEIGHT)
         .pl(leading)
-        .pr(12.0)
+        .pr(chrome.content_end(12.0))
         .gap(8.0)
         .center_y()
         .fill(t.surface0)
@@ -1667,10 +1667,11 @@ fn toggle_menu(state: &mut State, menu: ShellMenu) {
     set_open_menu(state, next);
 }
 
-pub(super) fn focus_bar(t: &Theme, lang: Lang) -> El {
+pub(super) fn focus_bar(t: &Theme, lang: Lang, chrome: Chrome) -> El {
     row()
         .w_full()
         .h(metrics::HEADER_HEIGHT)
+        .pr(chrome.content_end(0.0))
         .center_y()
         .window_drag()
         .child(spacer())
@@ -1783,7 +1784,11 @@ impl WorkspaceView<'_> {
             } else {
                 4.0
             })
-            .pr(4.0)
+            .pr(if state.focus_mode() {
+                chrome.content_end(4.0)
+            } else {
+                4.0
+            })
             .gap(4.0)
             .center_y()
             .fill(t.surface0)

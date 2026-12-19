@@ -125,7 +125,7 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
         .w_full()
         .h(metrics::HEADER_HEIGHT)
         .pl(leading)
-        .pr(12.0)
+        .pr(chrome.content_end(12.0))
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)

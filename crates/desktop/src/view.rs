@@ -133,6 +133,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .max(1)
         }),
         leading: insets.leading,
+        trailing: insets.trailing,
         // Rounded, so the view re-runs only when the width changes by a point.
         composer_toolbar: cx.layout_with(&toolbar_key, |rect| rect[2].round()),
     };
@@ -160,7 +161,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     col()
                         .w_full()
                         .h_full()
-                        .child(workspace::focus_bar(t, state.settings.lang()))
+                        .child(workspace::focus_bar(t, state.settings.lang(), chrome))
                         .child(pane)
                 } else {
                     pane
@@ -332,6 +333,9 @@ pub(crate) struct Chrome {
     editor_rows: Option<usize>,
     /// The trailing edge of the macOS traffic lights (0 where nothing is drawn there).
     leading: f32,
+    /// The leading edge of the Windows caption buttons from the window's right edge (0 where
+    /// nothing is drawn there).
+    trailing: f32,
     /// The composer toolbar's width at the last layout, which picks how much of it shows.
     pub(crate) composer_toolbar: Option<f32>,
 }
@@ -345,6 +349,12 @@ impl Chrome {
         } else {
             8.0
         }
+    }
+
+    /// The trailing padding of a titlebar row that otherwise keeps `pad`: past the Windows
+    /// caption buttons, as upstream pads the region owning the top-right corner by their width.
+    pub(crate) fn content_end(self, pad: f32) -> f32 {
+        pad + self.trailing
     }
 
     /// The width of a pane's composer toolbar at the last layout, rounded like the focused
@@ -374,7 +384,7 @@ fn plugin_screen(
         } else {
             chrome.content_start()
         })
-        .pr(12.0)
+        .pr(chrome.content_end(12.0))
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
