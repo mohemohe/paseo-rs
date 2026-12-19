@@ -247,6 +247,8 @@ enum Action {
     Theme,
     NewTab,
     Draft,
+    BrowserTab,
+    NewTerminal,
     AdjacentTab(isize),
     Tab(usize),
     Close,
@@ -291,6 +293,22 @@ pub(crate) const COMPOSER: &str = if MAC {
     "message-input-focus-ctrl-l-non-mac"
 };
 pub(crate) const INTERRUPT: &str = "agent-interrupt";
+pub(crate) const DRAFT_TAB: &str = if MAC {
+    "workspace-tab-target-agent-cmd-shift-a-mac"
+} else {
+    "workspace-tab-target-agent-ctrl-shift-a-non-mac"
+};
+pub(crate) const BROWSER_TAB: &str = if MAC {
+    "workspace-tab-target-browser-cmd-shift-b-mac"
+} else {
+    "workspace-tab-target-browser-ctrl-shift-b-non-mac"
+};
+// Upstream v0.20.3 binds Cmd+Shift+T on macOS and Ctrl+Shift+T elsewhere.
+pub(crate) const NEW_TERMINAL: &str = if MAC {
+    "workspace-terminal-new-cmd-shift-t-mac"
+} else {
+    "workspace-terminal-new-ctrl-shift-t-non-mac"
+};
 pub(crate) const WORKSPACE_INDEX: &str = if MAC {
     "workspace-navigate-index-cmd-digit-mac"
 } else {
@@ -615,16 +633,20 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         "mod+t",
         NewTab,
     );
+    add(DRAFT_TAB, TABS, "新しいエージェント", "mod+shift+a", Draft);
     add(
-        if MAC {
-            "workspace-tab-target-agent-cmd-shift-a-mac"
-        } else {
-            "workspace-tab-target-agent-ctrl-shift-a-non-mac"
-        },
+        NEW_TERMINAL,
         TABS,
-        "新しいエージェント",
-        "mod+shift+a",
-        Draft,
+        "新しいターミナル",
+        "mod+shift+t",
+        NewTerminal,
+    );
+    add(
+        BROWSER_TAB,
+        TABS,
+        "新しいブラウザ",
+        "mod+shift+b",
+        BrowserTab,
     );
     add(
         if MAC {
@@ -928,7 +950,7 @@ impl Binding {
                 panes_available(state)
                     && !(matches!(pane.action, PaneAction::FocusPane(_)) && tx.text_focused())
             }
-            NewTab | Explorer => {
+            NewTab | Explorer | BrowserTab | NewTerminal => {
                 state.selected_workspace().is_some()
                     && !matches!(
                         state.active_tab,
@@ -1207,13 +1229,15 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
                 binding.action.run(state);
             }
         }
-        NewTab | Explorer if tx.key_repeat() => return true,
+        NewTab | Explorer | BrowserTab | NewTerminal if tx.key_repeat() => return true,
         Explorer => state.toggle_explorer(),
         NewTab => state::set_open_menu(
             state,
             (state.open_menu != Some(ShellMenu::NewTab)).then_some(ShellMenu::NewTab),
         ),
         Draft => state::open_new_agent_tab(state),
+        BrowserTab => state.open_browser_tab(None),
+        NewTerminal => crate::terminal::create(state, None),
         AdjacentTab(delta) => {
             state.select_adjacent_workspace_tab(delta);
         }

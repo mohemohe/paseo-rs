@@ -63,6 +63,7 @@ mod sidebar_project_menu;
 mod sidebar_rows;
 pub mod state;
 mod tab_menu;
+mod terminal;
 #[doc(hidden)]
 pub mod test_support;
 pub mod theme;
@@ -92,6 +93,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 return support_key(state, event, tx);
             }
             if state.import_session.is_some() {
+                return false;
+            }
+            // A focused terminal takes the keyboard. As upstream, only ⌘ chords on macOS and
+            // Ctrl+Shift chords stay app shortcuts.
+            if terminal::focused(tx)
+                && !(event.mods.ctrl && event.mods.shift)
+                && !(cfg!(target_os = "macos") && event.mods.cmd)
+            {
                 return false;
             }
             if shortcuts::preview(state, event, tx) {
@@ -182,6 +191,7 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
             }
         })
         .on_quit_request(|state, tx| focus_on_defer(tab_menu::request_quit(state), tx))
+        .on_ime(terminal::on_ime)
         .on_modifiers(|state, mods, tx| {
             shortcuts::badge_modifiers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);

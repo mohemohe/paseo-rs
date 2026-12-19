@@ -383,6 +383,7 @@ impl WorkspaceView<'_> {
             WorkspaceTab::Browser { browser_id } => {
                 browser_tab(state, browser_id, t, kit, id, layer)
             }
+            WorkspaceTab::Terminal { terminal_id } => super::terminal::panel(state, terminal_id, t),
             WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
@@ -2190,6 +2191,14 @@ fn other_tab(
             ),
             TabGlyph::Static(&icons::GLOBE),
         ),
+        // Upstream `terminal-panel.tsx`: the title, else the name, else "Terminal".
+        WorkspaceTab::Terminal { terminal_id } => (
+            state
+                .terminals
+                .title(terminal_id)
+                .unwrap_or_else(|| tr(lang, "ターミナル").to_owned()),
+            TabGlyph::Static(&icons::TERMINAL),
+        ),
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
@@ -2225,8 +2234,9 @@ fn other_tab(
     .on_press(move |state: &mut State| select_workspace_tab(state, &select))
 }
 
-/// The "+" button after the last tab and its new-tab menu: a draft agent tab, a browser, then the plugin
-/// workspace panels available for this workspace.
+/// The "+" button after the last tab and its new-tab menu (upstream `workspace-tabs/launcher`): a
+/// draft agent tab, a terminal, a browser and the plugin workspace panels available for this
+/// workspace, then the host's terminal profiles.
 fn new_tab_menu(
     state: &State,
     t: &Theme,
@@ -2253,23 +2263,43 @@ fn new_tab_menu(
         }
         toggle_menu(state, ShellMenu::NewTab);
     });
+    let hint = |item: MenuItem, binding: &str| match crate::shortcuts::binding(binding)
+        .keys(&state.prefs)
+    {
+        Some(keys) => item.shortcut(keys),
+        None => item,
+    };
+    let creating = state.terminals.creating(&state.selected_workspace);
     let mut menu = Menu::new(pane_key(id, "new-tab-menu"))
         .label(tr(lang, "新しいタブ"))
         .trigger(trigger)
         .open(open)
         .min_width(200.0)
-        .item(
+        .item(hint(
             MenuItem::new(tr(lang, "エージェント"))
                 .key(pane_key(id, "new-tab-agent"))
                 .icon(&icons::SQUARE_PEN)
                 .on_select(open_new_agent_tab),
-        )
-        .item(
+            crate::shortcuts::DRAFT_TAB,
+        ))
+        .item(hint(
+            MenuItem::new(tr(lang, "ターミナル"))
+                .key(pane_key(id, "new-tab-terminal"))
+                .icon(&icons::SQUARE_TERMINAL)
+                .on_select(move |s: &mut State| {
+                    if !creating {
+                        crate::terminal::create(s, None);
+                    }
+                }),
+            crate::shortcuts::NEW_TERMINAL,
+        ))
+        .item(hint(
             MenuItem::new(tr(lang, "ブラウザ"))
                 .key(pane_key(id, "new-tab-browser"))
                 .icon(&icons::GLOBE)
                 .on_select(|s: &mut State| s.open_browser_tab(None)),
-        );
+            crate::shortcuts::BROWSER_TAB,
+        ));
     // Upstream lists plugin panels in the same unlabelled group as the agent item.
     let panels = state.available_plugin_panels();
     if !panels.is_empty() {
@@ -2293,6 +2323,31 @@ fn new_tab_menu(
                     }),
             );
         }
+    }
+    let profiles = crate::terminal::displayed_profiles(state);
+    if !profiles.is_empty() {
+        menu = menu
+            .separator()
+            .group_label(tr(lang, "ターミナルプロファイル"));
+        for profile in profiles {
+            let key = pane_key(id, &format!("new-tab-terminal-profile-{}", profile.id));
+            menu = menu.item(
+                MenuItem::new(profile.name.clone())
+                    .key(key)
+                    .icon(&icons::SQUARE_TERMINAL)
+                    .on_select(move |s: &mut State| {
+                        if !creating {
+                            crate::terminal::create(s, Some(&profile));
+                        }
+                    }),
+            );
+        }
+        menu = menu.item(
+            MenuItem::new(tr(lang, "プロファイルを編集"))
+                .key(pane_key(id, "new-tab-edit-terminal-profiles"))
+                .icon(&icons::SETTINGS)
+                .on_select(crate::terminal::edit_profiles),
+        );
     }
     menu.on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)

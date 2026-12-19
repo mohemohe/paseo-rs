@@ -1389,6 +1389,26 @@ pub enum SessionInboundMessage {
     WorkspaceScriptStop(Box<WorkspaceScriptStopRequestPayload>),
     #[serde(rename = "start_workspace_script_request")]
     StartWorkspaceScript(Box<StartWorkspaceScriptRequestPayload>),
+    #[serde(rename = "list_terminals_request")]
+    ListTerminals(Box<crate::ListTerminalsRequestPayload>),
+    #[serde(rename = "subscribe_terminals_request")]
+    SubscribeTerminals(Box<crate::SubscribeTerminalsRequestPayload>),
+    #[serde(rename = "unsubscribe_terminals_request")]
+    UnsubscribeTerminals(Box<crate::UnsubscribeTerminalsRequestPayload>),
+    #[serde(rename = "create_terminal_request")]
+    CreateTerminal(Box<crate::CreateTerminalRequestPayload>),
+    #[serde(rename = "terminal.rename.request")]
+    RenameTerminal(Box<crate::RenameTerminalRequestPayload>),
+    #[serde(rename = "subscribe_terminal_request")]
+    SubscribeTerminal(Box<crate::SubscribeTerminalRequestPayload>),
+    #[serde(rename = "unsubscribe_terminal_request")]
+    UnsubscribeTerminal(Box<crate::UnsubscribeTerminalRequestPayload>),
+    #[serde(rename = "terminal_input")]
+    TerminalInput(Box<crate::TerminalInputPayload>),
+    #[serde(rename = "kill_terminal_request")]
+    KillTerminal(Box<crate::KillTerminalRequestPayload>),
+    #[serde(rename = "capture_terminal_request")]
+    CaptureTerminal(Box<crate::CaptureTerminalRequestPayload>),
     #[serde(rename = "paseo_worktree_list_request")]
     PaseoWorktreeList(Box<PaseoWorktreeListRequestPayload>),
     #[serde(rename = "create_paseo_worktree_request")]
@@ -2061,6 +2081,38 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "start_workspace_script_response")]
     StartWorkspaceScriptResponse {
         payload: Box<StartWorkspaceScriptResponsePayload>,
+    },
+    #[serde(rename = "list_terminals_response")]
+    ListTerminalsResponse {
+        payload: Box<crate::ListTerminalsResponsePayload>,
+    },
+    #[serde(rename = "terminals_changed")]
+    TerminalsChanged {
+        payload: Box<crate::TerminalsChangedPayload>,
+    },
+    #[serde(rename = "create_terminal_response")]
+    CreateTerminalResponse {
+        payload: Box<crate::CreateTerminalResponsePayload>,
+    },
+    #[serde(rename = "terminal.rename.response")]
+    RenameTerminalResponse {
+        payload: Box<crate::RenameTerminalResponsePayload>,
+    },
+    #[serde(rename = "subscribe_terminal_response")]
+    SubscribeTerminalResponse {
+        payload: Box<crate::SubscribeTerminalResponsePayload>,
+    },
+    #[serde(rename = "kill_terminal_response")]
+    KillTerminalResponse {
+        payload: Box<crate::KillTerminalResponsePayload>,
+    },
+    #[serde(rename = "capture_terminal_response")]
+    CaptureTerminalResponse {
+        payload: Box<crate::CaptureTerminalResponsePayload>,
+    },
+    #[serde(rename = "terminal_stream_exit")]
+    TerminalStreamExit {
+        payload: Box<crate::TerminalStreamExitPayload>,
     },
     #[serde(rename = "paseo_worktree_list_response")]
     PaseoWorktreeListResponse {
@@ -5250,6 +5302,16 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "workspace.script.start.request"
                         | "workspace.script.stop.request"
                         | "start_workspace_script_request"
+                        | "list_terminals_request"
+                        | "subscribe_terminals_request"
+                        | "unsubscribe_terminals_request"
+                        | "create_terminal_request"
+                        | "terminal.rename.request"
+                        | "subscribe_terminal_request"
+                        | "unsubscribe_terminal_request"
+                        | "terminal_input"
+                        | "kill_terminal_request"
+                        | "capture_terminal_request"
                         | "paseo_worktree_list_request"
                         | "create_paseo_worktree_request"
                         | "paseo_worktree_archive_request"
@@ -5495,6 +5557,14 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "workspace.script.start.response"
                     | "workspace.script.stop.response"
                     | "start_workspace_script_response"
+                    | "list_terminals_response"
+                    | "terminals_changed"
+                    | "create_terminal_response"
+                    | "terminal.rename.response"
+                    | "subscribe_terminal_response"
+                    | "kill_terminal_response"
+                    | "capture_terminal_response"
+                    | "terminal_stream_exit"
                     | "paseo_worktree_list_response"
                     | "create_paseo_worktree_response"
                     | "paseo_worktree_archive_response"
@@ -5992,6 +6062,16 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::WorkspaceScriptStart(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceScriptStop(payload) => Some(&payload.request_id),
         SessionInboundMessage::StartWorkspaceScript(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ListTerminals(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SubscribeTerminals(payload) => payload.request_id.as_deref(),
+        SessionInboundMessage::UnsubscribeTerminals(_)
+        | SessionInboundMessage::UnsubscribeTerminal(_)
+        | SessionInboundMessage::TerminalInput(_) => None,
+        SessionInboundMessage::CreateTerminal(payload) => Some(&payload.request_id),
+        SessionInboundMessage::RenameTerminal(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SubscribeTerminal(payload) => Some(&payload.request_id),
+        SessionInboundMessage::KillTerminal(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CaptureTerminal(payload) => Some(&payload.request_id),
         SessionInboundMessage::PaseoWorktreeList(payload) => Some(&payload.request_id),
         SessionInboundMessage::CreatePaseoWorktree(payload) => Some(&payload.request_id),
         SessionInboundMessage::PaseoWorktreeArchive(payload) => Some(&payload.request_id),

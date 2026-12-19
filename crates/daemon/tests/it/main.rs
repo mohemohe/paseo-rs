@@ -96,6 +96,8 @@ mod schedule_runs;
 mod schedules;
 mod shared_registries;
 mod sidebar_git;
+#[cfg(unix)]
+mod terminal;
 mod transport;
 mod transport_auth;
 mod tunnels;

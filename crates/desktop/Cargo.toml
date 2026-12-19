@@ -31,6 +31,8 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
+unicode-width = { workspace = true }
+vt100 = { workspace = true }
 
 # The composer's "+" menu opens the native macOS Open panel through rfd (the `rfd` that Rune's
 # own `native-file-dialog` feature wraps; that feature does not build at the pinned Rune rev).

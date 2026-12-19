@@ -579,6 +579,21 @@ impl SubscriptionRegistry {
             .map(|(id, _)| id.clone())?;
         releases.remove(&id).map(|entry| entry.release)
     }
+
+    /// Upstream `SessionDelivery.releaseLegacySlot`: the subscription a legacy source holds
+    /// in `family`.
+    fn take_family(&self, family: &str) -> Option<SubscriptionReleaseHandle> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("subscription registry mutex poisoned");
+        let releases = &mut state.releases;
+        let id = releases
+            .iter()
+            .find(|(_, entry)| entry.family == family)
+            .map(|(id, _)| id.clone())?;
+        releases.remove(&id).map(|entry| entry.release)
+    }
 }
 
 /// Hello capabilities that shape delivery to a source (upstream `CLIENT_CAPS`).
@@ -598,6 +613,7 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) timeline_notifications: bool,
     pub(crate) plugin_timeline_items: bool,
     pub(crate) timeline_provider_switches: bool,
+    pub(crate) terminal_chunked_replay: bool,
 }
 
 impl DeliveryCapabilities {
@@ -654,6 +670,7 @@ pub(crate) struct SessionContext {
     owned_subscriptions: Arc<OnceLock<bool>>,
     delivery_capabilities: Arc<OnceLock<DeliveryCapabilities>>,
     owned_streams: Arc<Mutex<OwnedStreams>>,
+    terminal_streams: Arc<Mutex<crate::services::terminal::TerminalStreams>>,
 }
 
 impl SessionContext {
@@ -677,7 +694,15 @@ impl SessionContext {
             owned_subscriptions: Arc::new(OnceLock::new()),
             delivery_capabilities: Arc::new(OnceLock::new()),
             owned_streams: Arc::new(Mutex::new(OwnedStreams::default())),
+            terminal_streams: Arc::default(),
         }
+    }
+
+    /// This connection's terminal stream slots.
+    pub(crate) fn terminal_streams(
+        &self,
+    ) -> &Arc<Mutex<crate::services::terminal::TerminalStreams>> {
+        &self.terminal_streams
     }
 
     pub(crate) fn set_auth_method(&self, method: crate::services::password::AuthMethod) {
@@ -1077,6 +1102,10 @@ impl SessionContext {
             .take(subscription_id, !self.owned_subscriptions())
     }
 
+    pub(crate) fn take_family_release(&self, family: &str) -> Option<SubscriptionReleaseHandle> {
+        self.subscriptions.take_family(family)
+    }
+
     pub(crate) fn browser_host_ids(&self) -> Vec<String> {
         self.subscriptions
             .state
@@ -1384,6 +1413,12 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceSetupStatus(_)
         | SessionInboundMessage::WorkspaceSetupSubscribe(_)
         | SessionInboundMessage::WorkspaceScriptList(_)
+        | SessionInboundMessage::ListTerminals(_)
+        | SessionInboundMessage::SubscribeTerminals(_)
+        | SessionInboundMessage::UnsubscribeTerminals(_)
+        | SessionInboundMessage::SubscribeTerminal(_)
+        | SessionInboundMessage::UnsubscribeTerminal(_)
+        | SessionInboundMessage::CaptureTerminal(_)
         | SessionInboundMessage::PaseoWorktreeList(_)
         | SessionInboundMessage::WorkspaceArchiveList(_)
         | SessionInboundMessage::FsFileSubscribe(_)
@@ -1449,6 +1484,10 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceScriptStart(_)
         | SessionInboundMessage::WorkspaceScriptStop(_)
         | SessionInboundMessage::StartWorkspaceScript(_)
+        | SessionInboundMessage::CreateTerminal(_)
+        | SessionInboundMessage::RenameTerminal(_)
+        | SessionInboundMessage::TerminalInput(_)
+        | SessionInboundMessage::KillTerminal(_)
         | SessionInboundMessage::CheckoutPrCreate(_)
         | SessionInboundMessage::CheckoutPrMerge(_)
         | SessionInboundMessage::CheckoutCommit(_)
@@ -1535,6 +1574,16 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::WorkspaceScriptStart(_) => "workspace.script.start.request",
         SessionInboundMessage::WorkspaceScriptStop(_) => "workspace.script.stop.request",
         SessionInboundMessage::StartWorkspaceScript(_) => "start_workspace_script_request",
+        SessionInboundMessage::ListTerminals(_) => "list_terminals_request",
+        SessionInboundMessage::SubscribeTerminals(_) => "subscribe_terminals_request",
+        SessionInboundMessage::UnsubscribeTerminals(_) => "unsubscribe_terminals_request",
+        SessionInboundMessage::CreateTerminal(_) => "create_terminal_request",
+        SessionInboundMessage::RenameTerminal(_) => "terminal.rename.request",
+        SessionInboundMessage::SubscribeTerminal(_) => "subscribe_terminal_request",
+        SessionInboundMessage::UnsubscribeTerminal(_) => "unsubscribe_terminal_request",
+        SessionInboundMessage::TerminalInput(_) => "terminal_input",
+        SessionInboundMessage::KillTerminal(_) => "kill_terminal_request",
+        SessionInboundMessage::CaptureTerminal(_) => "capture_terminal_request",
         SessionInboundMessage::PaseoWorktreeList(_) => "paseo_worktree_list_request",
         SessionInboundMessage::CreatePaseoWorktree(_) => "create_paseo_worktree_request",
         SessionInboundMessage::PaseoWorktreeArchive(_) => "paseo_worktree_archive_request",
@@ -2226,6 +2275,39 @@ fn request_handler(
             services
                 .workspace
                 .handle_start_workspace_script(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::ListTerminals(payload) => {
+            crate::services::terminal::list_terminals(&ctx, &services.workspace, *payload).await;
+        }
+        SessionInboundMessage::SubscribeTerminals(payload) => {
+            crate::services::terminal::subscribe_terminals(&ctx, &services.workspace, *payload)
+                .await;
+        }
+        SessionInboundMessage::UnsubscribeTerminals(payload) => {
+            crate::services::terminal::unsubscribe_terminals(&ctx, *payload).await;
+        }
+        SessionInboundMessage::CreateTerminal(payload) => {
+            crate::services::terminal::create_terminal(&ctx, &services.workspace, *payload).await;
+        }
+        SessionInboundMessage::RenameTerminal(payload) => {
+            crate::services::terminal::rename_terminal(&ctx, &services.workspace, *payload).await;
+        }
+        SessionInboundMessage::SubscribeTerminal(payload) => {
+            crate::services::terminal::subscribe_terminal(&ctx, &services.workspace, *payload)
+                .await;
+        }
+        SessionInboundMessage::UnsubscribeTerminal(payload) => {
+            crate::services::terminal::unsubscribe_terminal(&ctx, *payload).await;
+        }
+        SessionInboundMessage::TerminalInput(payload) => {
+            crate::services::terminal::terminal_input(&ctx, &services.workspace, *payload);
+        }
+        SessionInboundMessage::KillTerminal(payload) => {
+            crate::services::terminal::kill_terminal(&ctx, &services.workspace, *payload).await;
+        }
+        SessionInboundMessage::CaptureTerminal(payload) => {
+            crate::services::terminal::capture_terminal(&ctx, &services.workspace, *payload)
                 .await;
         }
         SessionInboundMessage::PaseoWorktreeList(payload) => {

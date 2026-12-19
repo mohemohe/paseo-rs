@@ -1,10 +1,11 @@
 //! Serde wire types for the protocol-v1 subset used by the native Rust Paseo daemon and CLI.
 //!
-//! Binary support covers file transfers, host routes and plugin RPC. The crate omits terminal
-//! frames, relay messages, password hashing, and the full upstream
-//! protocol catalog. Messages outside the implemented subset decode as unknown-variant errors
-//! instead of being silently accepted; [`read_ws_outbound_lenient`] returns such daemon frames
-//! as [`OutboundRead::Unrecognized`] so a client can log and skip them as upstream's does.
+//! Binary support covers file transfers, host routes, plugin RPC and terminal streams
+//! (`binary_frames::terminal`); terminal JSON messages live in [`terminal`]. The crate omits
+//! relay messages, password hashing, and the full upstream protocol catalog. Messages outside
+//! the implemented subset decode as unknown-variant errors instead of being silently accepted;
+//! [`read_ws_outbound_lenient`] returns such daemon frames as [`OutboundRead::Unrecognized`] so a
+//! client can log and skip them as upstream's does.
 
 #![forbid(unsafe_code)]
 
@@ -39,6 +40,7 @@ pub mod provider;
 pub mod schedule;
 pub mod session;
 pub mod structured_response;
+pub mod terminal;
 pub mod timeline;
 pub mod tunnels;
 pub mod usage;
@@ -69,6 +71,7 @@ pub use plugin::*;
 pub use provider::*;
 pub use schedule::*;
 pub use session::*;
+pub use terminal::*;
 pub use timeline::*;
 pub use tunnels::*;
 pub use usage::*;

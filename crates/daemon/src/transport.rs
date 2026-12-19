@@ -447,6 +447,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
         .finish_creations(SHUTDOWN_SOCKET_CLOSE_GRACE)
         .await;
 
+    runtime.services.workspace.terminals().kill_all().await;
     runtime.services.workspace.shutdown_scripts().await;
     runtime.services.workspace.tunnels().shutdown().await;
     runtime.services.workspace.shutdown_setups().await;
@@ -1188,6 +1189,9 @@ fn set_delivery_capabilities(
         timeline_provider_switches: capabilities.and_then(|caps| caps.timeline_provider_switches)
             == Some(true),
         reasoning_merge_enum: capabilities.and_then(|caps| caps.reasoning_merge_enum) == Some(true),
+        terminal_chunked_replay: capabilities
+            .and_then(|caps| caps.extra.get("terminal_chunked_replay"))
+            == Some(&Value::Bool(true)),
     });
 }
 
@@ -1273,6 +1277,11 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("workspaceSetupObservation".to_owned(), Value::Bool(true)),
                 ("workspaceSetupRun".to_owned(), Value::Bool(true)),
                 ("workspaceScriptManagement".to_owned(), Value::Bool(true)),
+                // Workspace terminals (upstream websocket-server.ts terminal features).
+                ("terminalCollection".to_owned(), Value::Bool(true)),
+                ("workspaceTerminals".to_owned(), Value::Bool(true)),
+                ("terminal-restore-modes".to_owned(), Value::Bool(true)),
+                ("terminal-size-ownership".to_owned(), Value::Bool(true)),
                 (
                     SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
                     Value::Bool(true),
@@ -1742,9 +1751,9 @@ pub(crate) async fn run_session(
     finish_connection(ctx, outbound, disconnect_tx, writer_task).await;
 }
 
-/// File-transfer frames (upstream `handleBinaryFrame`): they need `workspace.write`, like the
-/// `file.upload.request` they belong to, and are applied in arrival order. Other binary frames
-/// are ignored. Returns `false` when the connection is gone.
+/// File-transfer and terminal stream frames (upstream `handleBinaryFrame`): they need
+/// `workspace.write`, like the requests they belong to, and are applied in arrival order.
+/// Other binary frames are ignored. Returns `false` when the connection is gone.
 async fn handle_binary_message(
     bytes: &[u8],
     ctx: &SessionContext,
@@ -1752,6 +1761,12 @@ async fn handle_binary_message(
 ) -> bool {
     if bytes.first() == Some(&0x30) {
         return ctx.hosts.binary(ctx, bytes).await;
+    }
+    if let Some(frame) = paseo_protocol::binary_frames::decode_terminal_stream_frame(bytes) {
+        if ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite]) {
+            crate::services::terminal::handle_stream_frame(ctx, frame);
+        }
+        return true;
     }
     let Some(frame) = decode_file_transfer_frame(bytes) else {
         return true;
@@ -2287,6 +2302,11 @@ async fn handle_text_message(
                     | SessionInboundMessage::ClientHeartbeat(_)
                     | SessionInboundMessage::RegisterPushToken { .. }
                     | SessionInboundMessage::PushUnregister { .. }
+                    // Terminal input and stream releases keep socket order with each
+                    // other and with binary terminal frames.
+                    | SessionInboundMessage::TerminalInput(_)
+                    | SessionInboundMessage::UnsubscribeTerminal(_)
+                    | SessionInboundMessage::UnsubscribeTerminals(_)
                     // Preserve ordering with binary frames and scope cancellation.
                     | SessionInboundMessage::HostsRouteOpen(_)
                     | SessionInboundMessage::HostsLinkOpen(_)
