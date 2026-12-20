@@ -4894,8 +4894,16 @@ impl ComposerConnector {
 
     /// A connection to the host whose session is displayed.
     async fn connect_displayed(&self) -> Result<DaemonClient, paseo_client::ClientError> {
-        match self.host.as_deref() {
-            Some(host) if host != self.manager_id => {
+        self.connect_host(self.host.as_deref()).await
+    }
+
+    /// A connection to a specific connected host, or the manager when omitted / matching.
+    async fn connect_host(
+        &self,
+        server_id: Option<&str>,
+    ) -> Result<DaemonClient, paseo_client::ClientError> {
+        match server_id {
+            Some(host) if !host.is_empty() && host != self.manager_id => {
                 DaemonClient::connect_routed(
                     &self.endpoint,
                     &self.home,

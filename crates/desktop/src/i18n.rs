@@ -82,6 +82,12 @@ pub fn tr(lang: Lang, ja: &str) -> &str {
     ja
 }
 
+/// Context-specific translation where the same Japanese label needs a different English form
+/// (for example "Terminal" vs "Terminals" or "Edit profiles" vs "Edit profile").
+pub fn tr_en<'a>(lang: Lang, ja: &'a str, en: &'a str) -> &'a str {
+    if lang == Lang::En { en } else { ja }
+}
+
 /// Substitute only placeholders in the template, leaving argument text untouched.
 pub fn trf(lang: Lang, ja: &'static str, args: &[&str]) -> String {
     let mut rest = tr(lang, ja);
@@ -260,6 +266,8 @@ static EN: &[(&str, &str)] = &[
     ("{0}件のエージェントをアーカイブします。", "This will archive {0} agent(s)."),
     ("{0}件のタスクを作成", "Tasks created: {0}"),
     ("{0}件のタブを閉じます。", "This will close {0} tab(s)."),
+    ("{0}件のターミナルで実行中のプロセスはすぐに停止されます。", "Any running processes in {0} terminals will be stopped immediately."),
+    ("{0}件のターミナルを閉じますか？", "Close {0} terminals?"),
     ("{0}件のファイルの未保存の変更が破棄されます。", "Unsaved changes to {0} files will be discarded."),
     ("{0}件のワークスペースのアーカイブに失敗しました", "Failed to archive {0} workspaces"),
     ("{0}件のワークスペースをアーカイブしました", "{0} workspaces archived"),
@@ -640,6 +648,7 @@ static EN: &[(&str, &str)] = &[
     ("ターミナル", "Terminals"),
     ("ターミナルが入力を待機", "Terminal needs input"),
     ("ターミナルが完了", "Terminal finished"),
+    ("ターミナルの名前を変更", "Rename terminal"),
     ("ターミナルを作成できませんでした", "Failed to create terminal"),
     ("ターミナルを作成できませんでした: {0}", "Failed to create terminal: {0}"),
     ("ターミナルを閉じますか？", "Close terminal?"),
@@ -650,6 +659,7 @@ static EN: &[(&str, &str)] = &[
     ("ターミナルプロファイル", "Terminal profiles"),
     ("ターミナルプロファイルを編集", "Edit terminal profile"),
     ("ターミナルプロファイルを追加", "Add terminal profile"),
+    ("ターミナル内を検索", "Find in terminal"),
     ("ターンの統計", "Turn stats"),
     ("ターンの詳細を表示", "View turn details"),
     ("ターンをコピー", "Copy turn"),
@@ -1249,6 +1259,7 @@ static EN: &[(&str, &str)] = &[
     ("名前の変更要求を送信できません", "Could not send rename request"),
     ("名前は必須です", "Name is required"),
     ("名前を変更", "Rename"),
+    ("名前を変更できませんでした", "Failed to rename"),
     ("名前変更", "Renamed"),
     ("問題を報告", "Report an issue"),
     ("図を表示", "View diagram"),

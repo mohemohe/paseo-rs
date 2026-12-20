@@ -14,11 +14,11 @@ use paseo_protocol::binary_frames::{
 };
 use paseo_protocol::{
     CreateTerminalRequestPayload, CreateTerminalResponsePayload, KillTerminalRequestPayload,
-    KillTerminalResponsePayload, SessionInboundMessage, SessionOutboundMessage,
-    SubscribeTerminalRequestPayload, SubscribeTerminalResponsePayload,
-    SubscribeTerminalsRequestPayload, TerminalClientMessage, TerminalInputPayload,
-    TerminalRestoreOptions, TerminalsChangedPayload, UnsubscribeTerminalRequestPayload,
-    UnsubscribeTerminalsRequestPayload,
+    KillTerminalResponsePayload, RenameTerminalRequestPayload, RenameTerminalResponsePayload,
+    SessionInboundMessage, SessionOutboundMessage, SubscribeTerminalRequestPayload,
+    SubscribeTerminalResponsePayload, SubscribeTerminalsRequestPayload, TerminalClientMessage,
+    TerminalDefaultColors, TerminalInputPayload, TerminalRestoreOptions, TerminalsChangedPayload,
+    UnsubscribeTerminalRequestPayload, UnsubscribeTerminalsRequestPayload,
 };
 
 use super::{ClientError, DaemonClient, new_request_id};
@@ -109,6 +109,7 @@ pub struct CreateTerminalOptions {
     pub name: Option<String>,
     pub command: Option<String>,
     pub args: Option<Vec<String>>,
+    pub default_colors: Option<TerminalDefaultColors>,
     pub size: Option<paseo_protocol::TerminalSize>,
 }
 
@@ -171,7 +172,7 @@ impl DaemonClient {
                 agent_id: None,
                 command: options.command,
                 args: options.args,
-                default_colors: None,
+                default_colors: options.default_colors,
                 size: options.size,
                 request_id: request_id.clone(),
             }));
@@ -285,6 +286,24 @@ impl DaemonClient {
             },
         )))
         .await
+    }
+
+    /// `terminal.rename.request`.
+    pub async fn rename_terminal(
+        &mut self,
+        terminal_id: &str,
+        title: &str,
+    ) -> Result<RenameTerminalResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::RenameTerminal(Box::new(RenameTerminalRequestPayload {
+            terminal_id: terminal_id.to_owned(),
+            title: title.to_owned(),
+            request_id: request_id.clone(),
+        }));
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::RenameTerminalResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol("expected terminal.rename.response")),
+        }
     }
 
     /// `kill_terminal_request`.

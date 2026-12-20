@@ -1,15 +1,16 @@
-//! Workspace terminals on the displayed host (upstream `useWorkspaceTerminals` and
-//! `TerminalStreamController`).
+//! Workspace terminals on the selected workspace's host (upstream `useWorkspaceTerminals`
+//! and `TerminalStreamController`).
 //!
-//! One dedicated connection carries the selected workspace's terminal list subscription and
-//! every open terminal stream, so stream frames arrive in wire order with the list updates.
-//! The task starts with the first terminal command and ends with the connected session; when
-//! its connection drops the UI is told, and the next command opens a fresh one.
+//! One dedicated connection per host carries the selected workspace's terminal list subscription
+//! and every open terminal stream on that host, so stream frames arrive in wire order with the
+//! list updates. When switching to a workspace on another connected host, the terminal task
+//! opens a routed connection to that host.
 use super::*;
 use paseo_client::{ClientError, CreateTerminalOptions, TerminalStreamEvent, TerminalStreamRouter};
 use paseo_protocol::{
-    SubscribeTerminalResponsePayload, TerminalClientMessage, TerminalListItem, TerminalRestoreMode,
-    TerminalRestoreOptions, TerminalSize, TerminalSizeIntent, WSOutboundMessage,
+    SubscribeTerminalResponsePayload, TerminalClientMessage, TerminalDefaultColors,
+    TerminalListItem, TerminalRestoreMode, TerminalRestoreOptions, TerminalSize,
+    TerminalSizeIntent, WSOutboundMessage,
 };
 
 /// Lines of history a visible-snapshot restore carries (upstream `scrollbackLines`).
@@ -20,16 +21,19 @@ pub enum TerminalCommand {
     /// Lists the workspace's terminals and follows `terminals_changed` (replacing any
     /// previous workspace).
     Watch {
+        server_id: Option<String>,
         workspace_id: String,
         cwd: String,
     },
     Unwatch,
     Create {
+        server_id: Option<String>,
         workspace_id: String,
         cwd: String,
         name: Option<String>,
         command: Option<String>,
         args: Option<Vec<String>>,
+        default_colors: Option<TerminalDefaultColors>,
         size: Option<(u16, u16)>,
     },
     /// Streams a terminal. A known size is claimed first, so the replay is drawn at it.
@@ -44,11 +48,22 @@ pub enum TerminalCommand {
         terminal_id: String,
         data: String,
     },
-    /// A `resize` with intent `claim`: this client's pane now decides the PTY size.
+    /// A `resize` with explicit ownership intent (`claim` or `update`).
     Resize {
         terminal_id: String,
         rows: u16,
         cols: u16,
+        intent: TerminalSizeIntent,
+    },
+    /// Updates the terminal's OSC query palette with explicit ownership intent.
+    Palette {
+        terminal_id: String,
+        default_colors: TerminalDefaultColors,
+        intent: TerminalSizeIntent,
+    },
+    Rename {
+        terminal_id: String,
+        title: String,
     },
     Kill {
         terminal_id: String,
@@ -73,6 +88,10 @@ pub enum TerminalEvent {
         terminal_id: String,
         event: TerminalStreamEvent,
     },
+    RenameFailed {
+        terminal_id: String,
+        error: String,
+    },
     Exited {
         terminal_id: String,
     },
@@ -86,6 +105,7 @@ type Emit = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
 pub(super) struct Terminals {
     connector: ComposerConnector,
     emit: Emit,
+    host: Option<String>,
     task: Option<(
         tokio_mpsc::UnboundedSender<TerminalCommand>,
         tokio::task::JoinHandle<()>,
@@ -98,16 +118,33 @@ impl Terminals {
         events: Sender<BridgeEvent>,
         waker: BridgeWaker,
     ) -> Self {
+        let host = connector.host.clone();
         Self {
             connector,
             emit: Arc::new(move |event| {
                 let _ = emit(&events, &waker, BridgeEvent::Terminal(event));
             }),
+            host,
             task: None,
         }
     }
 
     pub(super) fn command(&mut self, command: TerminalCommand) {
+        let target_host = match &command {
+            TerminalCommand::Watch { server_id, .. }
+            | TerminalCommand::Create { server_id, .. } => {
+                Some(server_id.clone().or_else(|| self.connector.host.clone()))
+            }
+            _ => None,
+        };
+        if let Some(target_host) = target_host
+            && target_host != self.host
+        {
+            if let Some((_, task)) = self.task.take() {
+                task.abort();
+            }
+            self.host = target_host;
+        }
         let live = self
             .task
             .as_ref()
@@ -129,7 +166,12 @@ impl Terminals {
         }
         let (queue, commands) = tokio_mpsc::unbounded_channel();
         let _ = queue.send(command);
-        let task = tokio::spawn(run(self.connector.clone(), commands, self.emit.clone()));
+        let task = tokio::spawn(run(
+            self.connector.clone(),
+            self.host.clone(),
+            commands,
+            self.emit.clone(),
+        ));
         self.task = Some((queue, task));
     }
 }
@@ -170,11 +212,12 @@ struct Connection {
 
 async fn run(
     connector: ComposerConnector,
+    host: Option<String>,
     mut commands: tokio_mpsc::UnboundedReceiver<TerminalCommand>,
     emit: Emit,
 ) {
     let lang = connector.lang.get();
-    let client = match connector.connect_displayed().await {
+    let client = match connector.connect_host(host.as_deref()).await {
         Ok(client) => client,
         Err(error) => {
             // Fail the queued creations, so their menus do not wait forever.
@@ -242,7 +285,11 @@ impl Connection {
     /// to the UI.
     async fn command(&mut self, command: TerminalCommand, emit: &Emit) -> Result<(), ClientError> {
         match command {
-            TerminalCommand::Watch { workspace_id, cwd } => {
+            TerminalCommand::Watch {
+                server_id: _,
+                workspace_id,
+                cwd,
+            } => {
                 self.unwatch().await?;
                 match self
                     .client
@@ -266,11 +313,13 @@ impl Connection {
             }
             TerminalCommand::Unwatch => self.unwatch().await?,
             TerminalCommand::Create {
+                server_id: _,
                 workspace_id,
                 cwd,
                 name,
                 command,
                 args,
+                default_colors,
                 size,
             } => {
                 let options = CreateTerminalOptions {
@@ -279,6 +328,7 @@ impl Connection {
                     name,
                     command,
                     args,
+                    default_colors,
                     size: size.map(|(rows, cols)| TerminalSize {
                         rows: rows.into(),
                         cols: cols.into(),
@@ -313,7 +363,8 @@ impl Connection {
                     return Ok(());
                 }
                 if let Some((rows, cols)) = size {
-                    self.resize(&terminal_id, rows, cols).await?;
+                    self.resize(&terminal_id, rows, cols, TerminalSizeIntent::Claim)
+                        .await?;
                 }
                 let restore = self.client.supports_terminal_restore_modes().then_some(
                     TerminalRestoreOptions {
@@ -360,7 +411,42 @@ impl Connection {
                 terminal_id,
                 rows,
                 cols,
-            } => self.resize(&terminal_id, rows, cols).await?,
+                intent,
+            } => self.resize(&terminal_id, rows, cols, intent).await?,
+            TerminalCommand::Palette {
+                terminal_id,
+                default_colors,
+                intent,
+            } => {
+                self.client
+                    .send_terminal_input(
+                        &terminal_id,
+                        TerminalClientMessage::Palette {
+                            default_colors,
+                            intent: Some(intent),
+                        },
+                    )
+                    .await?;
+            }
+            TerminalCommand::Rename { terminal_id, title } => {
+                match self.client.rename_terminal(&terminal_id, &title).await {
+                    Ok(reply) if !reply.success => {
+                        let error = reply
+                            .error
+                            .into_option()
+                            .unwrap_or_else(|| tr(self.lang, "名前を変更できませんでした").into());
+                        emit(TerminalEvent::RenameFailed { terminal_id, error });
+                    }
+                    Ok(_) => {}
+                    Err(ClientError::Rpc { message, .. }) => {
+                        emit(TerminalEvent::RenameFailed {
+                            terminal_id,
+                            error: message,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             TerminalCommand::Kill { terminal_id } => {
                 self.router.detach(&terminal_id);
                 self.streams.remove(&terminal_id);
@@ -373,14 +459,20 @@ impl Connection {
         Ok(())
     }
 
-    async fn resize(&mut self, terminal_id: &str, rows: u16, cols: u16) -> Result<(), ClientError> {
+    async fn resize(
+        &mut self,
+        terminal_id: &str,
+        rows: u16,
+        cols: u16,
+        intent: TerminalSizeIntent,
+    ) -> Result<(), ClientError> {
         self.client
             .send_terminal_input(
                 terminal_id,
                 TerminalClientMessage::Resize {
                     rows: rows.into(),
                     cols: cols.into(),
-                    intent: Some(TerminalSizeIntent::Claim),
+                    intent: Some(intent),
                 },
             )
             .await

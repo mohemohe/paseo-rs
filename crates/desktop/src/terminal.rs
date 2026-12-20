@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 
 use paseo_client::TerminalStreamEvent;
-use paseo_protocol::TerminalListItem;
-use rune::{Color, Key, KeyEvent, Tx};
+use paseo_protocol::{HexColor, TerminalDefaultColors, TerminalListItem, TerminalSizeIntent};
+use rune::{Color, Key, KeyEvent, TextEdit, Tx};
 use serde_json::{Value, json};
 
 use crate::bridge::{BridgeCommand, TerminalCommand, TerminalEvent};
@@ -23,6 +23,8 @@ use crate::state::{
 const SCROLLBACK_LINES: usize = 10_000;
 /// Upstream `TERMINAL_RESIZE_DEBOUNCE_MS`.
 const RESIZE_DEBOUNCE: f64 = 0.1;
+/// Interval between drag-selection auto-scroll ticks when the pointer is outside the grid.
+const AUTO_SCROLL_INTERVAL: f64 = 0.05;
 /// After the terminal connection drops, the list is watched again this much later.
 const RETRY_DELAY: f64 = 3.0;
 
@@ -44,16 +46,40 @@ pub(crate) fn focused(tx: &Tx) -> bool {
         .is_some_and(|key| key.starts_with("terminal-view-"))
 }
 
+/// Tracks how many normal-screen scrollback lines were evicted past `SCROLLBACK_LINES` so
+/// absolute selection and search line numbers stay pinned to the same content.
+#[derive(Default)]
+struct ScreenCallbacks {
+    evicted: usize,
+}
+
+impl vt100::Callbacks for ScreenCallbacks {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.evicted = self.evicted.saturating_add(1);
+        }
+    }
+}
+
 /// One terminal's emulator.
 pub(crate) struct Screen {
-    parser: vt100::Parser,
+    parser: vt100::Parser<ScreenCallbacks>,
 }
 
 impl Screen {
     pub(crate) fn new((rows, cols): (u16, u16)) -> Self {
         Self {
-            parser: vt100::Parser::new(non_zero(rows), non_zero(cols), SCROLLBACK_LINES),
+            parser: vt100::Parser::new_with_callbacks(
+                non_zero(rows),
+                non_zero(cols),
+                SCROLLBACK_LINES,
+                ScreenCallbacks::default(),
+            ),
         }
+    }
+
+    pub(crate) fn evicted(&self) -> usize {
+        self.parser.callbacks().evicted
     }
 
     pub(crate) fn size(&self) -> (u16, u16) {
@@ -197,16 +223,16 @@ impl Screen {
         self.parser.screen().alternate_screen()
     }
 
-    /// The absolute line shown at visible `row`: 0 is the oldest line of history, and the live
-    /// screen's rows follow the history.
+    /// The absolute line shown at visible `row`: `evicted` is the oldest line still in
+    /// scrollback, and the live screen's rows follow the history.
     pub(crate) fn line_at(&self, row: u16) -> usize {
         let screen = self.parser.screen();
-        screen.scrollback_len() - screen.scrollback() + usize::from(row)
+        self.evicted() + (screen.scrollback_len() - screen.scrollback()) + usize::from(row)
     }
 
-    /// Lines of history and screen together.
+    /// One past the highest absolute line index (including evicted lines).
     fn line_count(&self) -> usize {
-        self.parser.screen().scrollback_len() + usize::from(self.size().0)
+        self.evicted() + self.parser.screen().scrollback_len() + usize::from(self.size().0)
     }
 
     /// The visible cell the input method composes at: the live cursor, moved down by the
@@ -225,15 +251,24 @@ impl Screen {
     /// The cells of absolute `line`, read by scrolling the view there and back.
     fn read_line(&mut self, line: usize) -> Line {
         let (rows, cols) = self.size();
+        let evicted = self.evicted();
+        let Some(rel_line) = line.checked_sub(evicted) else {
+            return Line {
+                cells: vec![LineCell::default(); usize::from(cols)],
+                wrapped: false,
+            };
+        };
         let screen = self.parser.screen_mut();
         let offset = screen.scrollback();
         let history = screen.scrollback_len();
-        let row = if line < history {
-            screen.set_scrollback(history - line);
+        let row = if rel_line < history {
+            screen.set_scrollback(history - rel_line);
             Some(0)
         } else {
             screen.set_scrollback(0);
-            u16::try_from(line - history).ok().filter(|row| *row < rows)
+            u16::try_from(rel_line - history)
+                .ok()
+                .filter(|row| *row < rows)
         };
         let line = match row {
             Some(row) => Line {
@@ -260,9 +295,11 @@ impl Screen {
     }
 
     /// The span a press selects in `unit` at visible `row`: the boundary nearest the pointer
-    /// for characters, the word under `col`, or the whole (soft-wrapped) line.
+    /// for characters, the word under `col` (crossing soft-wrapped lines), or the whole
+    /// (soft-wrapped) line.
     fn unit_span(&mut self, unit: Unit, row: u16, col: u16, boundary: u16) -> (Point, Point) {
         let line = self.line_at(row);
+        let base = self.evicted();
         match unit {
             Unit::Char => {
                 let point = Point {
@@ -272,23 +309,50 @@ impl Screen {
                 (point, point)
             }
             Unit::Word => {
-                let cells = self.read_line(line).cells;
-                let (start, end) = word_span(&cells, usize::from(col));
-                let col = |c: usize| u16::try_from(c).unwrap_or(u16::MAX);
-                (
+                let mut first = line;
+                while first > base && self.read_line(first - 1).wrapped {
+                    first -= 1;
+                }
+                let mut last = line;
+                while last + 1 < self.line_count() && self.read_line(last).wrapped {
+                    last += 1;
+                }
+                let mut all_cells: Vec<LineCell> = Vec::new();
+                let mut map: Vec<(usize, u16)> = Vec::new();
+                let mut clicked_index = 0usize;
+                for l in first..=last {
+                    let cells = self.read_line(l).cells;
+                    if l == line {
+                        clicked_index = all_cells.len() + usize::from(col).min(cells.len().saturating_sub(1));
+                    }
+                    for (c, cell) in cells.into_iter().enumerate() {
+                        all_cells.push(cell);
+                        map.push((l, u16::try_from(c).unwrap_or(u16::MAX)));
+                    }
+                }
+                let (start_idx, end_idx) = word_span(&all_cells, clicked_index);
+                let start = map
+                    .get(start_idx)
+                    .copied()
+                    .map_or(Point { line: first, col: 0 }, |(l, c)| Point { line: l, col: c });
+                let end = if end_idx == 0 {
+                    start
+                } else if let Some(&(l, c)) = map.get(end_idx - 1) {
                     Point {
-                        line,
-                        col: col(start),
-                    },
+                        line: l,
+                        col: c.saturating_add(1),
+                    }
+                } else {
                     Point {
-                        line,
-                        col: col(end),
-                    },
-                )
+                        line: last,
+                        col: self.size().1,
+                    }
+                };
+                (start, end)
             }
             Unit::Line => {
                 let mut first = line;
-                while first > 0 && self.read_line(first - 1).wrapped {
+                while first > base && self.read_line(first - 1).wrapped {
                     first -= 1;
                 }
                 let mut last = line;
@@ -307,6 +371,71 @@ impl Screen {
                 )
             }
         }
+    }
+
+    /// Searches all retained lines (case-insensitive) across soft-wrapped logical lines.
+    pub(crate) fn find_matches(&mut self, query: &str) -> Vec<TerminalMatch> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let base = self.evicted();
+        let total = self.line_count();
+        let mut matches = Vec::new();
+        let mut line = base;
+        while line < total {
+            let first = line;
+            let mut last = line;
+            let mut text = String::new();
+            let mut positions: Vec<(usize, u16, u16)> = Vec::new();
+            loop {
+                let row = self.read_line(last);
+                for (col, cell) in row.cells.iter().enumerate() {
+                    if cell.continuation {
+                        continue;
+                    }
+                    let ch_str = if cell.text.is_empty() { " " } else { &cell.text };
+                    let width = if cell.wide { 2u16 } else { 1u16 };
+                    let col_u16 = u16::try_from(col).unwrap_or(u16::MAX);
+                    let start_byte = text.len();
+                    text.push_str(ch_str);
+                    for _ in start_byte..text.len() {
+                        positions.push((last, col_u16, col_u16.saturating_add(width)));
+                    }
+                }
+                if !row.wrapped || last + 1 >= total {
+                    break;
+                }
+                last += 1;
+            }
+            let hay = text.to_lowercase();
+            // Byte-level case-insensitive search works cleanly when lowercasing preserves char boundaries.
+            let mut offset = 0usize;
+            while let Some(found) = hay[offset..].find(&needle) {
+                let start_byte = offset + found;
+                let end_byte = start_byte + needle.len();
+                if let (Some(&(sl, sc, _)), Some(&(el, _, ec))) = (
+                    positions.get(start_byte),
+                    positions.get(end_byte.saturating_sub(1)),
+                ) {
+                    let mut spans = Vec::new();
+                    if sl == el {
+                        spans.push((sl, sc, ec));
+                    } else {
+                        spans.push((sl, sc, self.size().1));
+                        for mid in (sl + 1)..el {
+                            spans.push((mid, 0, self.size().1));
+                        }
+                        spans.push((el, 0, ec));
+                    }
+                    matches.push(TerminalMatch { line: sl, spans });
+                }
+                offset = end_byte.max(start_byte + 1);
+            }
+            let _ = first;
+            line = last + 1;
+        }
+        matches
     }
 
     /// Starts a selection at a press on visible `row`: by characters, by words on a double
@@ -1045,6 +1174,44 @@ pub(crate) fn launch_args(profile: &Profile) -> (String, Vec<String>) {
     )
 }
 
+/// One search match in a terminal's buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalMatch {
+    /// First absolute line of the match (used for scrolling it into view).
+    pub line: usize,
+    /// Per-line highlight spans: `(absolute_line, start_col, end_col)`.
+    pub spans: Vec<(usize, u16, u16)>,
+}
+
+/// In-terminal search state (Cmd+F while a terminal tab is active).
+#[derive(Default)]
+pub(crate) struct TerminalFind {
+    pub terminal_id: Option<String>,
+    pub input: TextEdit,
+    pub matches: Vec<TerminalMatch>,
+    pub current: usize,
+}
+
+impl TerminalFind {
+    pub(crate) fn open_for(&self, terminal_id: &str) -> bool {
+        self.terminal_id.as_deref() == Some(terminal_id)
+    }
+
+    pub(crate) fn status(&self, lang: crate::i18n::Lang) -> String {
+        if self.input.text.trim().is_empty() {
+            String::new()
+        } else if self.matches.is_empty() {
+            tr(lang, "一致なし").into()
+        } else {
+            format!("{} / {}", self.current + 1, self.matches.len())
+        }
+    }
+
+    pub(crate) fn can_navigate(&self) -> bool {
+        !self.matches.is_empty()
+    }
+}
+
 /// One streamed terminal.
 pub(crate) struct View {
     pub screen: Screen,
@@ -1056,6 +1223,9 @@ pub(crate) struct View {
     pub selection: Option<Selection>,
     /// The pointer gesture in flight.
     pub gesture: Option<Gesture>,
+    /// While dragging a selection above (`-1`) or below (`+1`) the grid, auto-scroll ticks.
+    pub drag_outside: Option<(i8, [f32; 2], Metrics)>,
+    pub next_autoscroll: f64,
     /// The cell bare motion was last reported at.
     pub motion: Option<(u16, u16)>,
     /// The input method's composition.
@@ -1074,6 +1244,8 @@ impl View {
             wheel: 0.0,
             selection: None,
             gesture: None,
+            drag_outside: None,
+            next_autoscroll: 0.0,
             motion: None,
             preedit: None,
             bar_hover: false,
@@ -1096,13 +1268,17 @@ pub(crate) struct Gesture {
 pub(crate) struct Terminals {
     /// The last list each workspace's subscription reported.
     lists: HashMap<String, Vec<TerminalListItem>>,
-    /// The workspace (id, directory) whose list is followed.
-    watched: Option<(String, String)>,
+    /// The workspace (server_id, id, directory) whose list is followed.
+    watched: Option<(Option<String>, String, String)>,
     pub(crate) views: HashMap<String, View>,
     /// Rows and columns each shown terminal's pane fits.
     pub(crate) fits: HashMap<String, (u16, u16)>,
-    /// The size last claimed for each terminal.
+    /// The size last claimed/sent for each terminal.
     claimed: HashMap<String, (u16, u16)>,
+    /// Whether this client last sent a `claim` for the terminal's palette.
+    palette_claimed: HashSet<String>,
+    /// Last theme palette sent to subscribed terminals.
+    last_palette: Option<TerminalDefaultColors>,
     resize_at: HashMap<String, f64>,
     focused: Option<String>,
     /// Workspaces with a creation in flight.
@@ -1116,6 +1292,8 @@ pub(crate) struct Terminals {
     pub(crate) keyboard: Option<String>,
     /// The terminal an input method composition is open in.
     composing: Option<String>,
+    /// In-terminal search bar state.
+    pub(crate) find: TerminalFind,
 }
 
 impl Terminals {
@@ -1174,14 +1352,146 @@ pub(crate) fn edit_profiles(state: &mut State) {
     crate::state::select_settings_section(state, crate::state::SettingsSection::Terminals);
 }
 
-/// The selected workspace's (id, directory) when its terminals can be reached: it is on the
-/// displayed host and has a directory.
-fn terminal_workspace(state: &State) -> Option<(String, String)> {
+fn color_to_hex(color: Color) -> HexColor {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    HexColor::new(format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(color.r),
+        byte(color.g),
+        byte(color.b)
+    ))
+    .expect("valid #rrggbb hex color")
+}
+
+/// Derives the terminal's OSC 10/11/12 palette from the active desktop theme.
+pub(crate) fn theme_colors(state: &State) -> TerminalDefaultColors {
+    let t = crate::theme::theme(state.theme_preference.is_dark(true));
+    let fg = color_to_hex(t.foreground);
+    TerminalDefaultColors {
+        background: color_to_hex(t.surface0),
+        cursor: Some(fg.clone()),
+        foreground: fg,
+    }
+}
+
+/// Sends a rename request for a terminal tab (optimistically updates the list in non-live mode).
+pub(crate) fn rename(state: &mut State, terminal_id: &str, title: String) {
+    let title = title.trim().to_owned();
+    if title.is_empty() {
+        return;
+    }
+    if state.live_mode {
+        send(
+            state,
+            TerminalCommand::Rename {
+                terminal_id: terminal_id.to_owned(),
+                title,
+            },
+        );
+    } else {
+        for list in state.terminals.lists.values_mut() {
+            if let Some(item) = list.iter_mut().find(|item| item.id == terminal_id) {
+                item.title = Some(title.clone());
+            }
+        }
+    }
+}
+
+/// Opens the in-terminal search bar (Cmd+F while a terminal tab is focused).
+pub(crate) fn open_find(state: &mut State, tx: &mut Tx) -> bool {
+    let Some(terminal_id) = focused_terminal(state) else {
+        return false;
+    };
+    if !state.terminals.find.open_for(&terminal_id) {
+        state.terminals.find = TerminalFind {
+            terminal_id: Some(terminal_id.clone()),
+            ..Default::default()
+        };
+    }
+    let len = state.terminals.find.input.text.len();
+    state.terminals.find.input.set_selection(0, len);
+    refresh_find(state, true);
+    tx.focus("terminal-find-input", false);
+    true
+}
+
+pub(crate) fn close_find(state: &mut State, tx: &mut Tx) {
+    let id = state.terminals.find.terminal_id.take();
+    state.terminals.find = TerminalFind::default();
+    if let Some(id) = id {
+        tx.focus(view_key(&id), false);
+    } else {
+        tx.blur();
+    }
+}
+
+pub(crate) fn find_query_changed(state: &mut State, _tx: &mut Tx) {
+    state.terminals.find.current = 0;
+    refresh_find(state, true);
+}
+
+pub(crate) fn step_find(state: &mut State, previous: bool, _tx: &mut Tx) {
+    let len = state.terminals.find.matches.len();
+    if len == 0 {
+        return;
+    }
+    state.terminals.find.current = if previous {
+        (state.terminals.find.current + len - 1) % len
+    } else {
+        (state.terminals.find.current + 1) % len
+    };
+    scroll_to_active_match(state);
+}
+
+fn refresh_find(state: &mut State, scroll: bool) {
+    let Some(terminal_id) = state.terminals.find.terminal_id.clone() else {
+        return;
+    };
+    let query = state.terminals.find.input.text.clone();
+    let matches = state
+        .terminals
+        .views
+        .get_mut(&terminal_id)
+        .map(|view| view.screen.find_matches(&query))
+        .unwrap_or_default();
+    state.terminals.find.matches = matches;
+    if state.terminals.find.matches.is_empty() {
+        state.terminals.find.current = 0;
+    } else if state.terminals.find.current >= state.terminals.find.matches.len() {
+        state.terminals.find.current = state.terminals.find.matches.len() - 1;
+    }
+    if scroll {
+        scroll_to_active_match(state);
+    }
+}
+
+fn scroll_to_active_match(state: &mut State) {
+    let Some(terminal_id) = state.terminals.find.terminal_id.clone() else {
+        return;
+    };
+    let Some(active) = state.terminals.find.matches.get(state.terminals.find.current) else {
+        return;
+    };
+    let target_line = active.line;
+    let Some(view) = state.terminals.views.get_mut(&terminal_id) else {
+        return;
+    };
+    let (rows, _) = view.screen.size();
+    let (history, _) = view.screen.history();
+    let top_visible = target_line.saturating_sub(usize::from(rows / 2));
+    let desired_offset = (view.screen.evicted() + history).saturating_sub(top_visible);
+    let offset = desired_offset.min(history);
+    view.screen.scroll_to(offset);
+}
+
+/// The selected workspace's (server_id, id, directory) when its terminals can be reached.
+fn terminal_workspace(state: &State) -> Option<(Option<String>, String, String)> {
     let workspace = state.selected_workspace()?;
-    let displayed = displayed_host_id(state);
-    let on_displayed = workspace.server_id.is_empty() || workspace.server_id == displayed;
-    (on_displayed && !workspace.path.trim().is_empty())
-        .then(|| (workspace.id.clone(), workspace.path.clone()))
+    if workspace.path.trim().is_empty() {
+        return None;
+    }
+    let server_id = (!workspace.server_id.is_empty()).then(|| workspace.server_id.clone());
+    Some((server_id, workspace.id.clone(), workspace.path.clone()))
 }
 
 /// Opens a new terminal in the selected workspace (upstream "New terminal"), running
@@ -1189,7 +1499,7 @@ fn terminal_workspace(state: &State) -> Option<(String, String)> {
 pub(crate) fn create(state: &mut State, profile: Option<&Profile>) {
     state.open_menu = None;
     let lang = state.settings.lang();
-    let Some((workspace_id, cwd)) = terminal_workspace(state) else {
+    let Some((server_id, workspace_id, cwd)) = terminal_workspace(state) else {
         crate::sidebar_archive::toast(state, tr(lang, "ホストが接続されていません"));
         return;
     };
@@ -1203,15 +1513,18 @@ pub(crate) fn create(state: &mut State, profile: Option<&Profile>) {
         }
         None => (None, None, None),
     };
+    let default_colors = Some(theme_colors(state));
     let sent = (!state.live_mode || state.is_connected())
         && send(
             state,
             TerminalCommand::Create {
+                server_id,
                 workspace_id: workspace_id.clone(),
                 cwd,
                 name,
                 command,
                 args,
+                default_colors,
                 size: None,
             },
         );
@@ -1282,7 +1595,8 @@ pub(crate) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let waiting = state.terminals.retry_at.is_some_and(|at| now < at);
     if !waiting && state.terminals.watched != target {
         let command = match &target {
-            Some((workspace_id, cwd)) => TerminalCommand::Watch {
+            Some((server_id, workspace_id, cwd)) => TerminalCommand::Watch {
+                server_id: server_id.clone(),
                 workspace_id: workspace_id.clone(),
                 cwd: cwd.clone(),
             },
@@ -1306,9 +1620,32 @@ pub(crate) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     for terminal_id in closed {
         state.terminals.views.remove(&terminal_id);
         state.terminals.claimed.remove(&terminal_id);
+        state.terminals.palette_claimed.remove(&terminal_id);
         state.terminals.resize_at.remove(&terminal_id);
         send(state, TerminalCommand::Unsubscribe { terminal_id });
         changed = true;
+    }
+    // Drag-selection auto-scroll when the pointer is held above or below the grid.
+    for (terminal_id, view) in &mut state.terminals.views {
+        let Some((dir, at, metrics)) = view.drag_outside else {
+            continue;
+        };
+        if now >= view.next_autoscroll {
+            view.next_autoscroll = now + AUTO_SCROLL_INTERVAL;
+            let delta = if dir < 0 { 1 } else { -1 };
+            view.screen.scroll(delta);
+            let size = view.screen.size();
+            let cell = metrics.cell_at(at, size);
+            let (row, boundary) = metrics.boundary_at(at, size);
+            if let Some(mut selection) = view.selection {
+                view.screen.extend(&mut selection, row, cell.1, boundary);
+                view.selection = Some(selection);
+            }
+            changed = true;
+        }
+        let wait = (view.next_autoscroll - now).max(0.001);
+        tx.wake_after(std::time::Duration::from_secs_f64(wait));
+        let _ = terminal_id;
     }
     if !state.is_connected() {
         return changed;
@@ -1332,46 +1669,89 @@ pub(crate) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         state.terminals.views.insert(terminal_id, View::new(size));
         changed = true;
     }
-    // Focusing a terminal claims its size again (upstream `terminal-pane-focus-claim`).
+    // Focusing a terminal claims its size and palette again (upstream `terminal-pane-focus-claim`).
     let focused = focused_terminal(state);
     if focused != state.terminals.focused {
         if let Some(id) = &focused {
             state.terminals.claimed.remove(id);
+            state.terminals.palette_claimed.remove(id);
         }
         state.terminals.focused = focused.clone();
     }
-    if let Some(terminal_id) = focused
-        && state
+    let colors = theme_colors(state);
+    let theme_changed = state.terminals.last_palette.as_ref() != Some(&colors);
+    if theme_changed {
+        state.terminals.last_palette = Some(colors.clone());
+    }
+    let visible = shown(state);
+    for terminal_id in visible {
+        let subscribed = state
             .terminals
             .views
             .get(&terminal_id)
-            .is_some_and(|view| view.subscribed)
-        && let Some(&size) = state.terminals.fits.get(&terminal_id)
-        && state.terminals.claimed.get(&terminal_id) != Some(&size)
-    {
-        let at = *state
-            .terminals
-            .resize_at
-            .entry(terminal_id.clone())
-            .or_insert(now + RESIZE_DEBOUNCE);
-        if now >= at {
-            state.terminals.resize_at.remove(&terminal_id);
-            state.terminals.claimed.insert(terminal_id.clone(), size);
-            if let Some(view) = state.terminals.views.get_mut(&terminal_id) {
-                view.screen.resize(size);
-                view.selection = None;
-            }
+            .is_some_and(|view| view.subscribed);
+        if !subscribed {
+            continue;
+        }
+        let is_focused = focused.as_deref() == Some(terminal_id.as_str());
+        if is_focused && !state.terminals.palette_claimed.contains(&terminal_id) {
+            state.terminals.palette_claimed.insert(terminal_id.clone());
             send(
                 state,
-                TerminalCommand::Resize {
-                    terminal_id,
-                    rows: size.0,
-                    cols: size.1,
+                TerminalCommand::Palette {
+                    terminal_id: terminal_id.clone(),
+                    default_colors: colors.clone(),
+                    intent: TerminalSizeIntent::Claim,
                 },
             );
-            changed = true;
-        } else {
-            tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+        } else if theme_changed {
+            let intent = if is_focused {
+                TerminalSizeIntent::Claim
+            } else {
+                TerminalSizeIntent::Update
+            };
+            send(
+                state,
+                TerminalCommand::Palette {
+                    terminal_id: terminal_id.clone(),
+                    default_colors: colors.clone(),
+                    intent,
+                },
+            );
+        }
+        if let Some(&size) = state.terminals.fits.get(&terminal_id)
+            && state.terminals.claimed.get(&terminal_id) != Some(&size)
+        {
+            let at = *state
+                .terminals
+                .resize_at
+                .entry(terminal_id.clone())
+                .or_insert(now + RESIZE_DEBOUNCE);
+            if now >= at {
+                state.terminals.resize_at.remove(&terminal_id);
+                state.terminals.claimed.insert(terminal_id.clone(), size);
+                if let Some(view) = state.terminals.views.get_mut(&terminal_id) {
+                    view.screen.resize(size);
+                    view.selection = None;
+                }
+                let intent = if is_focused {
+                    TerminalSizeIntent::Claim
+                } else {
+                    TerminalSizeIntent::Update
+                };
+                send(
+                    state,
+                    TerminalCommand::Resize {
+                        terminal_id,
+                        rows: size.0,
+                        cols: size.1,
+                        intent,
+                    },
+                );
+                changed = true;
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+            }
         }
     }
     changed
@@ -1429,8 +1809,14 @@ pub(crate) struct Press {
     pub clicks: u32,
 }
 
+/// xterm.js `rightClickSelectsWord` defaults to enabled on macOS.
+fn right_click_selects_word() -> bool {
+    cfg!(target_os = "macos")
+}
+
 /// A press on a terminal view: reported to the program while it asked for the mouse (Shift
-/// held selects instead), else a left press selects text.
+/// held selects instead), else a left press selects text (and on macOS, right-clicking
+/// outside an existing selection selects the word under the pointer).
 pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics: Metrics) {
     let Some(view) = state.terminals.views.get_mut(terminal_id) else {
         return;
@@ -1456,6 +1842,7 @@ pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics:
     let mut data = None;
     match press.phase {
         rune::Phase::Down => {
+            view.drag_outside = None;
             let reporting =
                 view.screen.mouse_mode() != vt100::MouseProtocolMode::None && !press.mods.shift;
             view.gesture = Some(Gesture {
@@ -1469,6 +1856,18 @@ pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics:
                 data = mouse_input(&view.screen, report(MouseAction::Press, cell));
             } else if button == MouseButton::Left {
                 view.selection = Some(view.screen.select(row, cell.1, boundary, press.clicks));
+            } else if button == MouseButton::Right && right_click_selects_word() {
+                let clicked = Point {
+                    line: view.screen.line_at(row),
+                    col: cell.1,
+                };
+                let inside_existing = view.selection.is_some_and(|sel| {
+                    let (start, end) = sel.range();
+                    !sel.is_empty() && clicked >= start && clicked < end
+                });
+                if !inside_existing {
+                    view.selection = Some(view.screen.select(row, cell.1, boundary, 2));
+                }
             }
         }
         rune::Phase::Move => {
@@ -1482,6 +1881,14 @@ pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics:
                 }
                 Some(_) => {}
                 None => {
+                    let grid_bottom = metrics.padding + f32::from(size.0) * metrics.cell.1;
+                    view.drag_outside = if press.at[1] < metrics.padding {
+                        Some((-1, press.at, metrics))
+                    } else if press.at[1] >= grid_bottom {
+                        Some((1, press.at, metrics))
+                    } else {
+                        None
+                    };
                     if let Some(mut selection) = view.selection {
                         view.screen.extend(&mut selection, row, cell.1, boundary);
                         view.selection = Some(selection);
@@ -1490,6 +1897,7 @@ pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics:
             }
         }
         rune::Phase::Up => {
+            view.drag_outside = None;
             let Some(gesture) = view.gesture.take() else {
                 return;
             };
@@ -1795,12 +2203,21 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
             }
         }
         TerminalEvent::Stream { terminal_id, event } => {
+            let mut should_refresh_find = false;
             if let Some(view) = state.terminals.views.get_mut(&terminal_id) {
                 if matches!(event, TerminalStreamEvent::ReplayBegin(_)) {
                     view.selection = None;
                 }
                 view.screen.apply(event);
+                should_refresh_find = state.terminals.find.open_for(&terminal_id)
+                    && !state.terminals.find.input.text.trim().is_empty();
             }
+            if should_refresh_find {
+                refresh_find(state, false);
+            }
+        }
+        TerminalEvent::RenameFailed { error, .. } => {
+            crate::sidebar_archive::toast(state, error);
         }
         TerminalEvent::Exited { terminal_id } => {
             // Upstream clears the emulator; the list update then closes the tab.
@@ -1824,6 +2241,7 @@ pub(crate) fn disconnected(state: &mut State) {
     terminals.watched = None;
     terminals.views.clear();
     terminals.claimed.clear();
+    terminals.palette_claimed.clear();
     terminals.resize_at.clear();
     terminals.creating.clear();
 }
@@ -1931,14 +2349,17 @@ mod tests {
         rt.frame(0.0);
         rt.click("new-tab-button");
         rt.click("new-tab-terminal-profile-opencode");
+        let expected_colors = theme_colors(&rt.state);
         assert_eq!(
             terminal_commands(&rx),
             [TerminalCommand::Create {
+                server_id: (!workspace.server_id.is_empty()).then(|| workspace.server_id.clone()),
                 workspace_id: workspace.id.clone(),
                 cwd: workspace.path.clone(),
                 name: Some("OpenCode".into()),
                 command: Some("opencode".into()),
                 args: Some(Vec::new()),
+                default_colors: Some(expected_colors),
                 size: None,
             }]
         );
@@ -1971,6 +2392,8 @@ mod tests {
             terminal_commands(&rx),
             [
                 TerminalCommand::Watch {
+                    server_id: (!workspace.server_id.is_empty())
+                        .then(|| workspace.server_id.clone()),
                     workspace_id: workspace.id.clone(),
                     cwd: workspace.path.clone(),
                 },
@@ -2898,5 +3321,267 @@ mod tests {
         screen.apply(TerminalStreamEvent::ReplayBegin(None));
         assert_eq!(screen.size(), (4, 12));
         assert_eq!(screen.contents(), "");
+    }
+
+    #[test]
+    fn selection_stays_pinned_after_scrollback_eviction() {
+        let mut screen = Screen::new((2, 10));
+        // Push past SCROLLBACK_LINES (10,000) so eviction happens.
+        for i in 0..10_010 {
+            screen.apply(TerminalStreamEvent::Output(
+                format!("L{i}\r\n").into_bytes(),
+            ));
+        }
+        let evicted_before = screen.evicted();
+        assert!(evicted_before > 0, "expected evicted lines");
+        let sel = screen.select(0, 0, 0, 3);
+        let original = screen.selection_text(&sel);
+        assert!(original.starts_with("L1000"), "{original:?}");
+
+        // Push 5 more lines: evicted advances, but selection still reads the same text.
+        for i in 10_010..10_015 {
+            screen.apply(TerminalStreamEvent::Output(
+                format!("L{i}\r\n").into_bytes(),
+            ));
+        }
+        assert_eq!(screen.evicted(), evicted_before + 5);
+        assert_eq!(screen.selection_text(&sel), original);
+    }
+
+    #[test]
+    fn double_click_word_selection_crosses_soft_wrap() {
+        let mut screen = Screen::new((3, 6));
+        screen.apply(TerminalStreamEvent::Output(b"ab superlongword cd".to_vec()));
+        // "superlongword" starts at row 0 col 3 and wraps across row 1.
+        let sel = screen.select(0, 4, 4, 2);
+        assert_eq!(screen.selection_text(&sel), "superlongword");
+    }
+
+    #[test]
+    fn drag_outside_grid_autoscrolls_and_extends_selection() {
+        let mut state = State::default();
+        let (commands, _rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut view = View::new((3, 10));
+        for i in 0..10 {
+            view.screen.apply(TerminalStreamEvent::Output(
+                format!("row-{i}\r\n").into_bytes(),
+            ));
+        }
+        state.terminals.views.insert("term-a".into(), view);
+        open_workspace_tab(
+            &mut state,
+            WorkspaceTab::Terminal {
+                terminal_id: "term-a".into(),
+            },
+        );
+        let metrics = Metrics {
+            padding: 8.0,
+            cell: (8.0, 16.0),
+        };
+        press(
+            &mut state,
+            "term-a",
+            Press {
+                phase: rune::Phase::Down,
+                at: [12.0, 12.0],
+                button: rune::PointerButton::Primary,
+                mods: rune::Mods::default(),
+                clicks: 1,
+            },
+            metrics,
+        );
+        press(
+            &mut state,
+            "term-a",
+            Press {
+                phase: rune::Phase::Move,
+                at: [12.0, 0.0], // above grid
+                button: rune::PointerButton::Primary,
+                mods: rune::Mods::default(),
+                clicks: 1,
+            },
+            metrics,
+        );
+        let mut rt = runtime(state);
+        rt.update(|s, tx| {
+            poll(s, 1.0, tx);
+        });
+        assert_eq!(rt.state.terminals.views["term-a"].screen.history().1, 1);
+        press(
+            &mut rt.state,
+            "term-a",
+            Press {
+                phase: rune::Phase::Up,
+                at: [12.0, 0.0],
+                button: rune::PointerButton::Primary,
+                mods: rune::Mods::default(),
+                clicks: 1,
+            },
+            metrics,
+        );
+        assert!(rt.state.terminals.views["term-a"].drag_outside.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn right_click_selects_word_without_clobbering_existing_selection() {
+        let mut state = State::default();
+        let mut view = View::new((2, 20));
+        view.screen
+            .apply(TerminalStreamEvent::Output(b"alpha beta gamma".to_vec()));
+        state.terminals.views.insert("term-r".into(), view);
+        let metrics = Metrics {
+            padding: 0.0,
+            cell: (10.0, 20.0),
+        };
+        // Right-click on "beta" (col 7) selects "beta".
+        press(
+            &mut state,
+            "term-r",
+            Press {
+                phase: rune::Phase::Down,
+                at: [75.0, 5.0],
+                button: rune::PointerButton::Secondary,
+                mods: rune::Mods::default(),
+                clicks: 1,
+            },
+            metrics,
+        );
+        assert_eq!(
+            selected_text(&mut state, "term-r").as_deref(),
+            Some("beta")
+        );
+    }
+
+    #[test]
+    fn terminal_find_steps_and_scrolls_history_and_closes_on_escape() {
+        let mut state = State::default();
+        let mut view = View::new((3, 20));
+        for i in 0..20 {
+            let line = if i == 2 {
+                "Needle in history".to_owned()
+            } else {
+                format!("filler line {i}")
+            };
+            view.screen
+                .apply(TerminalStreamEvent::Output(format!("{line}\r\n").into_bytes()));
+        }
+        state.terminals.views.insert("term-f".into(), view);
+        let tab = WorkspaceTab::Terminal {
+            terminal_id: "term-f".into(),
+        };
+        open_workspace_tab(&mut state, tab);
+        let mut rt = runtime(state);
+        rt.update(|s, tx| {
+            assert!(s.open_find(tx));
+        });
+        assert!(rt.state.terminals.find.open_for("term-f"));
+        rt.update(|s, tx| {
+            s.terminals.find.input = TextEdit::new("needle");
+            find_query_changed(s, tx);
+        });
+        assert_eq!(rt.state.terminals.find.matches.len(), 1);
+        assert_eq!(
+            rt.state.terminals.find.status(crate::i18n::Lang::En),
+            "1 / 1"
+        );
+        assert!(rt.state.terminals.views["term-f"].screen.history().1 > 0);
+        rt.update(close_find);
+        assert!(!rt.state.terminals.find.open_for("term-f"));
+    }
+
+    #[test]
+    fn palette_claim_and_theme_change_update_and_non_displayed_host_routes() {
+        let (commands, rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.bridge_commands = Some(commands);
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        };
+        // Assign selected workspace to a non-displayed host.
+        state.workspaces[0].server_id = "remote-host-2".into();
+        let ws = state.workspaces[0].clone();
+        let tab = WorkspaceTab::Terminal {
+            terminal_id: "term-p".into(),
+        };
+        open_workspace_tab(&mut state, tab);
+        state.terminals.fits.insert("term-p".into(), (24, 80));
+        let mut view = View::new((24, 80));
+        view.subscribed = true;
+        state.terminals.views.insert("term-p".into(), view);
+        let mut rt = runtime(state);
+        rt.update(|s, tx| {
+            poll(s, 1.0, tx);
+        });
+        let cmds = terminal_commands(&rx);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                TerminalCommand::Watch { server_id: Some(h), workspace_id, .. }
+                    if h == "remote-host-2" && workspace_id == &ws.id
+            )),
+            "expected Watch routed to remote-host-2, got {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                TerminalCommand::Palette { terminal_id, intent: TerminalSizeIntent::Claim, .. }
+                    if terminal_id == "term-p"
+            )),
+            "expected Palette Claim, got {cmds:?}"
+        );
+        // Changing the theme preference emits another Palette command.
+        rt.update(|s, tx| {
+            s.theme_preference = match s.theme_preference {
+                crate::state::ThemePreference::Light => crate::state::ThemePreference::Dark,
+                _ => crate::state::ThemePreference::Light,
+            };
+            poll(s, 2.0, tx);
+        });
+        let cmds2 = terminal_commands(&rx);
+        assert!(
+            cmds2.iter().any(|c| matches!(
+                c,
+                TerminalCommand::Palette { terminal_id, .. } if terminal_id == "term-p"
+            )),
+            "expected Palette update on theme change, got {cmds2:?}"
+        );
+    }
+
+    #[test]
+    fn english_labels_and_rename_command_and_unfocused_resize_update() {
+        assert_eq!(
+            crate::i18n::tr_en(crate::i18n::Lang::En, "ターミナル", "Terminal"),
+            "Terminal"
+        );
+        assert_eq!(
+            crate::i18n::tr_en(
+                crate::i18n::Lang::En,
+                "プロファイルを編集",
+                "Edit profiles"
+            ),
+            "Edit profiles"
+        );
+        assert_eq!(
+            crate::i18n::tr(crate::i18n::Lang::En, "ターミナル"),
+            "Terminals"
+        );
+
+        let (commands, rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        };
+        rename(&mut state, "term-r", "  my-shell  ".into());
+        assert_eq!(
+            terminal_commands(&rx),
+            [TerminalCommand::Rename {
+                terminal_id: "term-r".into(),
+                title: "my-shell".into(),
+            }]
+        );
     }
 }

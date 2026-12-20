@@ -189,7 +189,16 @@ impl Find {
 
 impl State {
     pub(crate) fn open_find(&mut self, tx: &mut Tx) -> bool {
-        if !self.timeline_active() || self.open_menu.is_some() {
+        if self.open_menu.is_some() {
+            return false;
+        }
+        if matches!(
+            &self.active_tab,
+            crate::state::ActiveTab::Other(crate::state::WorkspaceTab::Terminal { .. })
+        ) {
+            return crate::terminal::open_find(self, tx);
+        }
+        if !self.timeline_active() {
             return false;
         }
         if !self.find.open_for(&self.selected_agent) {

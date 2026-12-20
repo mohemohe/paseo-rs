@@ -680,9 +680,12 @@ mod tests {
         let target = state.managed_host.clone().unwrap();
         let (commands, requests) = std::sync::mpsc::channel();
         let next_command = || {
-            requests
-                .try_iter()
-                .find(|command| !matches!(command, BridgeCommand::Heartbeat(_)))
+            requests.try_iter().find(|command| {
+                !matches!(
+                    command,
+                    BridgeCommand::Heartbeat(_) | BridgeCommand::Terminal(_)
+                )
+            })
         };
         let (events, incoming) = std::sync::mpsc::channel();
         state.bridge_commands = Some(commands);

@@ -2208,7 +2208,7 @@ fn other_tab(
             state
                 .terminals
                 .title(terminal_id)
-                .unwrap_or_else(|| tr(lang, "ターミナル").to_owned()),
+                .unwrap_or_else(|| crate::i18n::tr_en(lang, "ターミナル", "Terminal").to_owned()),
             TabGlyph::Static(&icons::TERMINAL),
         ),
         WorkspaceTab::PluginPanel {
@@ -2295,7 +2295,7 @@ fn new_tab_menu(
             crate::shortcuts::DRAFT_TAB,
         ))
         .item(hint(
-            MenuItem::new(tr(lang, "ターミナル"))
+            MenuItem::new(crate::i18n::tr_en(lang, "ターミナル", "Terminal"))
                 .key(pane_key(id, "new-tab-terminal"))
                 .icon(&icons::SQUARE_TERMINAL)
                 .on_select(move |s: &mut State| {
@@ -2355,7 +2355,7 @@ fn new_tab_menu(
             );
         }
         menu = menu.item(
-            MenuItem::new(tr(lang, "プロファイルを編集"))
+            MenuItem::new(crate::i18n::tr_en(lang, "プロファイルを編集", "Edit profiles"))
                 .key(pane_key(id, "new-tab-edit-terminal-profiles"))
                 .icon(&icons::SETTINGS)
                 .on_select(crate::terminal::edit_profiles),

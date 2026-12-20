@@ -1115,6 +1115,16 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
             state.step_find(event.mods.shift, tx);
             return true;
         }
+        if tx.focus_within("terminal-find-input") {
+            if event.key == Key::Enter {
+                crate::terminal::step_find(state, event.mods.shift, tx);
+                return true;
+            }
+            if event.key == Key::Escape {
+                crate::terminal::close_find(state, tx);
+                return true;
+            }
+        }
     }
     let Some(binding) = BINDINGS
         .iter()

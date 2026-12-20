@@ -634,8 +634,12 @@ mod tests {
             rt.frame(0.);
         };
         let next = || {
-            rx.try_iter()
-                .find(|command| !matches!(command, BridgeCommand::Heartbeat(_)))
+            rx.try_iter().find(|command| {
+                !matches!(
+                    command,
+                    BridgeCommand::Heartbeat(_) | BridgeCommand::Terminal(_)
+                )
+            })
         };
         let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
         rt.click("settings-nav-providers");

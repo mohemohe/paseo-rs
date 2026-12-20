@@ -14,11 +14,17 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    Agent(String),
+    Terminal(String),
+}
+
 #[derive(Default)]
 pub(crate) struct TabActions {
     menu: Option<(String, Slot, PointerPress)>,
     confirm: Option<(String, Vec<Slot>, CloseWarning)>,
-    rename: Option<(String, String)>,
+    rename: Option<(String, RenameTarget)>,
     input: TextEdit,
 }
 
@@ -102,7 +108,7 @@ fn archive_id<'a>(s: &State, tab: &'a Slot) -> Option<&'a str> {
 }
 
 struct CloseWarning {
-    title: &'static str,
+    title: String,
     message: String,
     action: &'static str,
 }
@@ -142,10 +148,19 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
         .filter(|tab| matches!(tab, Slot::Other(WorkspaceTab::Terminal { .. })))
         .count();
     // Upstream `closeTerminalMessage`.
-    let terminal_notice = tr(
-        lang,
-        "このターミナルで実行中のプロセスはすぐに停止されます。",
-    );
+    let terminal_notice = if terminals > 1 {
+        trf(
+            lang,
+            "{0}件のターミナルで実行中のプロセスはすぐに停止されます。",
+            &[&terminals.to_string()],
+        )
+    } else {
+        tr(
+            lang,
+            "このターミナルで実行中のプロセスはすぐに停止されます。",
+        )
+        .to_owned()
+    };
     if pane {
         let others = tabs.len() - agents;
         let mut message = match (agents, others) {
@@ -172,10 +187,10 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
         }
         if terminals > 0 {
             message.push_str("\n\n");
-            message.push_str(terminal_notice);
+            message.push_str(&terminal_notice);
         }
         return Some(CloseWarning {
-            title: tr(lang, "ペインを閉じますか？"),
+            title: tr(lang, "ペインを閉じますか？").to_owned(),
             message,
             action: tr(lang, "閉じる"),
         });
@@ -188,8 +203,16 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
     if modified == 0 && !running && dirty_files.is_empty() {
         // Upstream confirms closing a terminal tab: its process is killed.
         return (terminals > 0).then(|| CloseWarning {
-            title: tr(lang, "ターミナルを閉じますか？"),
-            message: terminal_notice.to_owned(),
+            title: if terminals > 1 {
+                trf(
+                    lang,
+                    "{0}件のターミナルを閉じますか？",
+                    &[&terminals.to_string()],
+                )
+            } else {
+                tr(lang, "ターミナルを閉じますか？").to_owned()
+            },
+            message: terminal_notice,
             action: tr(lang, "閉じる"),
         });
     }
@@ -241,13 +264,13 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
         ));
     }
     if terminals > 0 {
-        append(terminal_notice);
+        append(&terminal_notice);
     }
     Some(CloseWarning {
         title: if running {
-            tr(lang, "実行中のエージェントをアーカイブしますか？")
+            tr(lang, "実行中のエージェントをアーカイブしますか？").to_owned()
         } else {
-            tr(lang, "未保存の変更")
+            tr(lang, "未保存の変更").to_owned()
         },
         message,
         action: if modified > 0 || !dirty_files.is_empty() {
@@ -404,26 +427,33 @@ pub(crate) fn open(s: &mut State, slot: Slot, point: PointerPress) {
 }
 
 fn save(s: &mut State, tx: &mut Tx) {
-    let Some((ws, id)) = s.tab_actions.rename.take() else {
+    let Some((ws, target)) = s.tab_actions.rename.take() else {
         return;
     };
     tx.blur();
     let name = s.tab_actions.input.text.trim().to_owned();
-    if ws != s.selected_workspace
-        || name.is_empty()
-        || agent(s, &id).is_none_or(|a| a.title == name)
-    {
+    if ws != s.selected_workspace || name.is_empty() {
         return;
     }
-    if s.live_mode {
-        send(s, BridgeCommand::RenameAgent { agent_id: id, name });
-    } else if let Some(a) = s
-        .workspaces
-        .iter_mut()
-        .find(|w| w.id == ws)
-        .and_then(|w| w.agents.iter_mut().find(|a| a.id == id))
-    {
-        a.title = name;
+    match target {
+        RenameTarget::Agent(id) => {
+            if agent(s, &id).is_none_or(|a| a.title == name) {
+                return;
+            }
+            if s.live_mode {
+                send(s, BridgeCommand::RenameAgent { agent_id: id, name });
+            } else if let Some(a) = s
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == ws)
+                .and_then(|w| w.agents.iter_mut().find(|a| a.id == id))
+            {
+                a.title = name;
+            }
+        }
+        RenameTarget::Terminal(id) => {
+            crate::terminal::rename(s, &id, name);
+        }
     }
 }
 
@@ -516,7 +546,7 @@ pub(crate) fn quit_dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     {
         let lang = s.settings.lang();
         let warning = CloseWarning {
-            title: tr(lang, "未保存の変更"),
+            title: tr(lang, "未保存の変更").to_owned(),
             message: trf(
                 lang,
                 "{0} 個のタブに未保存の変更があります。閉じると下書きが破棄されます。",
@@ -538,7 +568,7 @@ fn confirmation_dialog(
 ) {
     Dialog::new(
         if quit { "quit-confirm" } else { "tab-confirm" },
-        warning.title,
+        warning.title.as_str(),
     )
     .open(true)
     .width(480.)
@@ -590,17 +620,21 @@ pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     {
         confirmation_dialog(warning, false, lang, t, kit, layer);
     }
-    if let Some((ws, _)) = &s.tab_actions.rename
+    if let Some((ws, target)) = &s.tab_actions.rename
         && ws == &s.selected_workspace
     {
-        Dialog::new("tab-rename-dialog", tr(lang, "エージェントの名前を変更"))
+        let dialog_title = match target {
+            RenameTarget::Agent(_) => tr(lang, "エージェントの名前を変更"),
+            RenameTarget::Terminal(_) => tr(lang, "ターミナルの名前を変更"),
+        };
+        Dialog::new("tab-rename-dialog", dialog_title)
             .open(true)
             .width(400.)
             .fit()
             .child(
                 TextInput::new(&s.tab_actions.input)
                     .autofocus()
-                    .label(tr(lang, "エージェントの名前を変更"))
+                    .label(dialog_title)
                     .on_edit(|s: &mut State| &mut s.tab_actions.input)
                     .on_key(|s: &mut State, e, _| {
                         if e.key == Key::Escape {
@@ -685,13 +719,35 @@ pub(crate) fn wrap(
                                     let mut input = TextEdit::new(&a.title);
                                     input.set_selection(0, a.title.len());
                                     s.tab_actions.input = input;
-                                    s.tab_actions.rename = Some((ws.clone(), id.clone()));
+                                    s.tab_actions.rename =
+                                        Some((ws.clone(), RenameTarget::Agent(id.clone())));
                                 }
                             }
                         }),
                 );
             }
             menu = menu.separator();
+        } else if let Slot::Other(WorkspaceTab::Terminal { terminal_id }) = slot {
+            let terminal_id = terminal_id.clone();
+            let ws = ws.clone();
+            menu = menu
+                .item(
+                    MenuItem::new(tr(lang, "名前を変更"))
+                        .key(pane_key(pane, "tab-menu-rename"))
+                        .on_select(move |s: &mut State| {
+                            s.tab_actions.menu = None;
+                            if ws != s.selected_workspace {
+                                return;
+                            }
+                            let current = s.terminals.title(&terminal_id).unwrap_or_default();
+                            let mut input = TextEdit::new(&current);
+                            input.set_selection(0, current.len());
+                            s.tab_actions.input = input;
+                            s.tab_actions.rename =
+                                Some((ws.clone(), RenameTarget::Terminal(terminal_id.clone())));
+                        }),
+                )
+                .separator();
         }
         if let Some(id) = pane
             && s.can_maximize_pane()

@@ -224,14 +224,19 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
         },
     );
     check_buttons(&mut rt, true);
+    let next_non_terminal = || {
+        received
+            .try_iter()
+            .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_)))
+    };
     assert!(matches!(
-        received.try_recv(),
-        Ok(BridgeCommand::Heartbeat(_))
+        next_non_terminal(),
+        Some(BridgeCommand::Heartbeat(_))
     ));
     rt.click("permission-deny-12:agent-claude-perm-001");
     assert!(matches!(
-        received.try_recv(),
-        Ok(BridgeCommand::RespondPermission {
+        next_non_terminal(),
+        Some(BridgeCommand::RespondPermission {
             response: paseo_protocol::AgentPermissionResponse::Deny { .. },
             ..
         })
@@ -937,10 +942,17 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
         older_request: None,
     });
     assert!(rt.find("agent-initial-fill").is_none());
-    assert!(matches!(sent.try_recv(), Ok(BridgeCommand::Heartbeat(_))));
+    let next_non_terminal = || {
+        sent.try_iter()
+            .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_)))
+    };
+    assert!(matches!(
+        next_non_terminal(),
+        Some(BridgeCommand::Heartbeat(_))
+    ));
     rt.click("agent-timeline-sync-retry");
     assert_eq!(
-        sent.try_recv().unwrap(),
+        next_non_terminal().unwrap(),
         BridgeCommand::RetryTimeline {
             agent_id: id.clone()
         }
@@ -5263,11 +5275,13 @@ mod permission_cards {
     }
 
     fn response(rx: &Receiver<BridgeCommand>, id: &str) -> Value {
-        let BridgeCommand::RespondPermission {
+        let Some(BridgeCommand::RespondPermission {
             agent_id,
             permission_id,
             response,
-        } = rx.try_recv().unwrap()
+        }) = rx
+            .try_iter()
+            .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_)))
         else {
             panic!("missing response")
         };
@@ -5322,7 +5336,11 @@ mod permission_cards {
             crate::live::poll(s, 0., tx);
         });
         rt.frame(0.);
-        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Heartbeat(_))));
+        assert!(matches!(
+            rx.try_iter()
+                .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_))),
+            Some(BridgeCommand::Heartbeat(_))
+        ));
         assert!(rt.find("permission-error-12:agent-claude-a").is_some());
         assert!(rt.find("permission-error-12:agent-claude-b").is_none());
         rt.click("permission-action-1-12:agent-claude-a");
