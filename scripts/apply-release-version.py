@@ -115,14 +115,16 @@ def main() -> None:
             requirements += count
 
     # Refresh Cargo.lock so the later `cargo build --locked` steps see the new member
-    # versions. Metadata does not compile anything.
+    # versions. Metadata does not compile anything. Cargo writes UTF-8; without an explicit
+    # encoding Python decodes with the locale's code page (cp1252 on Windows runners).
     result = subprocess.run(
         ["cargo", "metadata", "--format-version", "1"],
         cwd=root,
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         fail(f"cargo metadata failed:\n{result.stderr.strip()}")
