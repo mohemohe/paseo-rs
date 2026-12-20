@@ -250,9 +250,9 @@ Bundle contents:
 | `Contents/MacOS/paseo-rs` | the CLI, usable as `Paseo.rs.app/Contents/MacOS/paseo-rs ...` |
 | `Contents/MacOS/paseo-plugin-host` | supervised plugin worker discovered beside the desktop and CLI executables |
 | `Contents/PkgInfo` | standard bundle signature |
-| `Contents/Resources/AppIcon.icns` | original Paseo.rs icon (`CFBundleIconFile` set to `AppIcon`) |
+| `Contents/Resources/AppIcon.icns` | Paseo.rs icon generated from `assets/icon.png` (`CFBundleIconFile` set to `AppIcon`) |
 
-Both builds copy `crates/desktop/assets/AppIcon.icns` before signing. Regenerate it on macOS with `python3 scripts/gen_app_icon.py` (Python standard library, `sips` and `iconutil`). Building the bundle does not require Python.
+Both builds copy `crates/desktop/assets/AppIcon.icns` before signing. Regenerate `crates/desktop/assets/AppIcon.{icns,ico,png}` from `assets/icon.png` with `python3 scripts/gen_app_icon.py` (Python 3 standard library only). Building the bundle does not require Python.
 
 The bundles are for local use: built for the host architecture, not notarized, and without the hardened runtime.
 

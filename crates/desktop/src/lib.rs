@@ -11,6 +11,7 @@
 
 mod acp_provider_catalog;
 mod agent_profile_appearance;
+mod app_icon;
 mod autocomplete;
 pub mod bridge;
 mod bridge_composer;
@@ -519,6 +520,7 @@ pub fn start_with(
     } else {
         #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
         load_shell_env(&rune_args);
+        app_icon::install();
         // Dynamic Rune windows otherwise keep the event loop alive after the
         // primary (which owns any managed daemon) closes.
         browser_tabs::install(live_app(), move || {
