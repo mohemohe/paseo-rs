@@ -13,14 +13,14 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use super::screen::{self, Callbacks, Palette, Replay};
+use super::screen::{self, Callbacks, Palette, Replay, ScrollRegionTracker};
 
 /// Upstream `TERMINAL_TITLE_DEBOUNCE_MS`.
 const TITLE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Output still in flight when the process exits belongs to the terminal.
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
-/// Upstream `MAX_CLIENT_BUFFERED_BYTES`: a viewer this far behind is detached.
-const MAX_SUBSCRIBER_BACKLOG: usize = 4 * 1024 * 1024;
+/// Upstream `MAX_CLIENT_BUFFERED_BYTES`: a viewer this far behind resyncs via snapshot.
+const DEFAULT_MAX_SUBSCRIBER_BACKLOG: usize = 4 * 1024 * 1024;
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 /// Upstream `killAndWait` defaults.
 const KILL_GRACE: Duration = Duration::from_secs(2);
@@ -49,6 +49,10 @@ pub(crate) struct SpawnOptions {
     pub(crate) rows: u16,
     pub(crate) cols: u16,
     pub(crate) default_colors: Option<TerminalDefaultColors>,
+    pub(crate) initial_palette_owner: Option<u64>,
+    pub(crate) is_script: bool,
+    pub(crate) extra_env: Vec<(String, String)>,
+    pub(crate) remove_env: Vec<String>,
 }
 
 /// What a stream subscriber receives after its replay cut.
@@ -56,13 +60,15 @@ pub(crate) struct SpawnOptions {
 pub(crate) enum StreamEvent {
     Output(Vec<u8>),
     Exit,
-    /// The subscriber fell more than [`MAX_SUBSCRIBER_BACKLOG`] bytes behind.
+    /// The subscriber fell more than `max_backlog` bytes behind and should resync from a snapshot.
     Overflow,
 }
 
 pub(crate) struct Attached {
     pub(crate) subscriber: u64,
     pub(crate) replay: Option<Replay>,
+    /// Input modes to replay on a live-only attach (upstream `replayPreamble`).
+    pub(crate) preamble: Option<Vec<u8>>,
     pub(crate) events: mpsc::UnboundedReceiver<StreamEvent>,
     /// Bytes sent to `events` and not yet received.
     pub(crate) backlog: Arc<AtomicUsize>,
@@ -71,27 +77,32 @@ pub(crate) struct Attached {
 pub(super) enum PtyEvent {
     Output(Vec<u8>),
     ReaderClosed,
-    Exited,
+    Exited(Option<i32>),
 }
 
 struct Subscriber {
     id: u64,
     events: mpsc::UnboundedSender<StreamEvent>,
     backlog: Arc<AtomicUsize>,
+    overflowed: bool,
 }
 
 struct State {
     parser: vt100::Parser<Callbacks>,
+    scroll_regions: ScrollRegionTracker,
     /// The start of a UTF-8 sequence the next read completes.
     carry: Vec<u8>,
     title: Option<String>,
     /// A title set by rename; OSC titles no longer apply (upstream `titleMode`).
     manual_title: bool,
     exited: bool,
+    exit_code: Option<i32>,
     subscribers: Vec<Subscriber>,
     next_subscriber: u64,
     /// The connection whose `claim` resize owns the size (upstream size ownership).
     size_owner: Option<u64>,
+    /// The connection whose `claim` palette owns the OSC query colors.
+    palette_owner: Option<u64>,
 }
 
 pub(crate) struct TerminalSession {
@@ -100,6 +111,8 @@ pub(crate) struct TerminalSession {
     pub(crate) cwd: String,
     pub(crate) workspace_id: String,
     pub(crate) created_at: String,
+    pub(crate) is_script: bool,
+    max_backlog: AtomicUsize,
     state: Mutex<State>,
     input: std::sync::mpsc::Sender<Vec<u8>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -159,14 +172,18 @@ fn check_command(command: &str, cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Upstream `normalizeProcessTitle`: whitespace collapsed and path-like tokens shortened to
-/// their basename.
+/// Upstream `normalizeProcessTitle` / `humanizeProcessTitle`: collapse whitespace, shorten
+/// path-like tokens to basenames, strip login-shell leading `-`, and unwrap leading `env`.
 fn process_title(command: &str, args: &[String]) -> Option<String> {
     let joined = std::iter::once(command)
         .chain(args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
-    let normalized = joined
+    humanize_process_title(&joined)
+}
+
+pub(super) fn humanize_process_title(raw: &str) -> Option<String> {
+    let mut tokens: Vec<String> = raw
         .split_whitespace()
         .map(|token| {
             let (quote, raw) = match token.as_bytes() {
@@ -197,8 +214,39 @@ fn process_title(command: &str, args: &[String]) -> Option<String> {
             );
             format!("{quote}{prefix}{base}{quote}")
         })
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens[0] == "env" && tokens.len() > 1 {
+        let mut idx = 1;
+        while idx < tokens.len() {
+            let token = &tokens[idx];
+            if let Some((name, _)) = token.split_once('=')
+                && !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx < tokens.len() {
+            tokens.drain(..idx);
+        }
+    }
+    if let Some(first) = tokens.first_mut()
+        && let Some(stripped) = first.strip_prefix('-')
+        && !stripped.is_empty()
+        && !stripped.starts_with('-')
+    {
+        *first = stripped.to_owned();
+    }
+    let normalized = tokens.join(" ");
     (!normalized.is_empty()).then_some(normalized)
 }
 
@@ -208,8 +256,11 @@ impl TerminalSession {
         options: SpawnOptions,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<PtyEvent>), String> {
         let cwd = Path::new(&options.cwd);
+        if !cwd.exists() {
+            return Err(format!("Directory does not exist: {}", options.cwd));
+        }
         if !cwd.is_dir() {
-            return Err(format!("cwd does not exist: {}", options.cwd));
+            return Err(format!("Path is not a directory: {}", options.cwd));
         }
         if let Some(command) = &options.command {
             check_command(command, cwd)?;
@@ -222,11 +273,17 @@ impl TerminalSession {
         for key in STRIPPED_ENV {
             builder.env_remove(key);
         }
+        for key in &options.remove_env {
+            builder.env_remove(key);
+        }
         builder.env("TERM", "xterm-256color");
         builder.env("TERM_PROGRAM", "kitty");
         builder.env("COLORFGBG", palette.color_fg_bg());
         builder.env("PASEO_WORKSPACE_ID", &options.workspace_id);
         builder.env("PASEO_TERMINAL_ID", &options.id);
+        for (key, value) in &options.extra_env {
+            builder.env(key, value);
+        }
 
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -280,8 +337,11 @@ impl TerminalSession {
         std::thread::Builder::new()
             .name("paseo-terminal-wait".into())
             .spawn(move || {
-                let _ = child.wait();
-                let _ = events.send(PtyEvent::Exited);
+                let code = child
+                    .wait()
+                    .ok()
+                    .and_then(|status| i32::try_from(status.exit_code()).ok());
+                let _ = events.send(PtyEvent::Exited(code));
             })
             .map_err(|error| error.to_string())?;
         let (input, inputs) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -312,6 +372,8 @@ impl TerminalSession {
             cwd: options.cwd,
             workspace_id: options.workspace_id,
             created_at: options.created_at,
+            is_script: options.is_script,
+            max_backlog: AtomicUsize::new(DEFAULT_MAX_SUBSCRIBER_BACKLOG),
             state: Mutex::new(State {
                 parser: vt100::Parser::new_with_callbacks(
                     rows,
@@ -319,13 +381,16 @@ impl TerminalSession {
                     screen::SCROLLBACK_LINES,
                     Callbacks::new(palette),
                 ),
+                scroll_regions: ScrollRegionTracker::new(rows.get()),
                 carry: Vec::new(),
                 title,
                 manual_title: false,
                 exited: false,
+                exit_code: None,
                 subscribers: Vec::new(),
                 next_subscriber: 0,
                 size_owner: None,
+                palette_owner: options.initial_palette_owner,
             }),
             input,
             master: Mutex::new(pair.master),
@@ -366,7 +431,8 @@ impl TerminalSession {
                             break;
                         }
                     }
-                    Some(PtyEvent::Exited) => {
+                    Some(PtyEvent::Exited(code)) => {
+                        self.state().exit_code = code;
                         if reader_closed {
                             break;
                         }
@@ -404,18 +470,30 @@ impl TerminalSession {
                 return None;
             }
             state.parser.process(&data);
+            state.scroll_regions.feed(&data);
             let callbacks = state.parser.callbacks_mut();
             let replies = callbacks.take_replies();
             let title = callbacks.take_title();
             let title = (!state.manual_title)
                 .then_some(title)
                 .flatten()
-                .map(|title| (!title.trim().is_empty()).then_some(title));
-            state.subscribers.retain(|subscriber| {
+                .map(|title| {
+                    let trimmed = title.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        humanize_process_title(trimmed)
+                    }
+                });
+            let max_backlog = self.max_backlog.load(Ordering::Relaxed);
+            state.subscribers.retain_mut(|subscriber| {
+                if subscriber.overflowed {
+                    return !subscriber.events.is_closed();
+                }
                 let backlog = subscriber.backlog.fetch_add(data.len(), Ordering::SeqCst);
-                if backlog + data.len() > MAX_SUBSCRIBER_BACKLOG {
-                    let _ = subscriber.events.send(StreamEvent::Overflow);
-                    return false;
+                if backlog + data.len() > max_backlog {
+                    subscriber.overflowed = true;
+                    return subscriber.events.send(StreamEvent::Overflow).is_ok();
                 }
                 subscriber
                     .events
@@ -472,14 +550,27 @@ impl TerminalSession {
     }
 
     /// Registers a stream subscriber. The replay (when asked for, with at most that many
-    /// history lines) and the live output after it are cut under one lock, so no output is
-    /// lost or repeated between them. `None` once the terminal has exited.
+    /// history lines) or input-mode preamble (for live-only attach) and the live output after
+    /// it are cut under one lock, so no output is lost or repeated between them. `None` once
+    /// the terminal has exited.
     pub(crate) fn attach(&self, replay: Option<Option<usize>>) -> Option<Attached> {
         let mut state = self.state();
         if state.exited {
             return None;
         }
-        let replay = replay.map(|lines| screen::serialize_replay(state.parser.screen_mut(), lines));
+        let (replay, preamble) = match replay {
+            Some(lines) => {
+                let regions = state.scroll_regions;
+                (
+                    Some(screen::serialize_replay(&mut state.parser, &regions, lines)),
+                    None,
+                )
+            }
+            None => {
+                let bytes = screen::input_mode_preamble(state.parser.screen());
+                (None, (!bytes.is_empty()).then_some(bytes))
+            }
+        };
         let (events, receiver) = mpsc::unbounded_channel();
         let backlog = Arc::new(AtomicUsize::new(0));
         let subscriber = state.next_subscriber;
@@ -488,19 +579,78 @@ impl TerminalSession {
             id: subscriber,
             events,
             backlog: Arc::clone(&backlog),
+            overflowed: false,
         });
         Some(Attached {
             subscriber,
             replay,
+            preamble,
             events: receiver,
             backlog,
         })
+    }
+
+    /// Atomically cuts a visible-snapshot replay and swaps in a fresh event channel for an
+    /// overflowed subscriber so live streaming resumes without gaps or duplicates.
+    pub(crate) fn resync_visible_snapshot(
+        &self,
+        subscriber_id: u64,
+        scrollback_lines: usize,
+    ) -> Option<(Replay, mpsc::UnboundedReceiver<StreamEvent>, Arc<AtomicUsize>)> {
+        let mut state = self.state();
+        if state.exited {
+            return None;
+        }
+        if !state.subscribers.iter().any(|s| s.id == subscriber_id) {
+            return None;
+        }
+        let regions = state.scroll_regions;
+        let replay = screen::serialize_replay(
+            &mut state.parser,
+            &regions,
+            Some(scrollback_lines),
+        );
+        let (events, receiver) = mpsc::unbounded_channel();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        if let Some(sub) = state.subscribers.iter_mut().find(|s| s.id == subscriber_id) {
+            sub.events = events;
+            sub.backlog = Arc::clone(&backlog);
+            sub.overflowed = false;
+        }
+        Some((replay, receiver, backlog))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_backlog_for_test(&self, bytes: usize) {
+        self.max_backlog.store(bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn detach(&self, subscriber: u64) {
         self.state()
             .subscribers
             .retain(|candidate| candidate.id != subscriber);
+    }
+
+    pub(crate) fn release_owner(&self, owner: u64) {
+        let mut state = self.state();
+        if state.size_owner == Some(owner) {
+            state.size_owner = None;
+        }
+        if state.palette_owner == Some(owner) {
+            state.palette_owner = None;
+        }
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        self.state().exit_code
+    }
+
+    pub(crate) fn wait_exited(&self) -> watch::Receiver<bool> {
+        self.exited.subscribe()
     }
 
     pub(crate) fn write_input(&self, data: &[u8]) {
@@ -527,7 +677,11 @@ impl TerminalSession {
         };
         let mut state = self.state();
         match intent.unwrap_or(TerminalSizeIntent::Claim) {
-            TerminalSizeIntent::Update if state.size_owner != Some(owner) => return false,
+            TerminalSizeIntent::Update
+                if state.size_owner.is_some() && state.size_owner != Some(owner) =>
+            {
+                return false;
+            }
             TerminalSizeIntent::Update => {}
             TerminalSizeIntent::Claim => state.size_owner = Some(owner),
         }
@@ -535,6 +689,7 @@ impl TerminalSession {
             return true;
         }
         state.parser.set_size(rows, cols);
+        state.scroll_regions.set_size(rows.get());
         let _ = self
             .master
             .lock()
@@ -548,10 +703,26 @@ impl TerminalSession {
         true
     }
 
-    /// Upstream palette messages: OSC color queries and `COLORFGBG`-style scheme reports
-    /// answer with the latest client palette.
-    pub(crate) fn set_palette(&self, colors: &TerminalDefaultColors) {
-        self.state().parser.callbacks_mut().palette = Palette::resolve(Some(colors));
+    /// Upstream palette ownership: `claim` (or absent intent) takes ownership and updates
+    /// OSC query colors; `update` applies only from the current owner (or when unowned).
+    pub(crate) fn apply_palette(
+        &self,
+        owner: u64,
+        colors: &TerminalDefaultColors,
+        intent: Option<TerminalSizeIntent>,
+    ) -> bool {
+        let mut state = self.state();
+        match intent.unwrap_or(TerminalSizeIntent::Claim) {
+            TerminalSizeIntent::Update
+                if state.palette_owner.is_some() && state.palette_owner != Some(owner) =>
+            {
+                return false;
+            }
+            TerminalSizeIntent::Update => {}
+            TerminalSizeIntent::Claim => state.palette_owner = Some(owner),
+        }
+        state.parser.callbacks_mut().palette = Palette::resolve(Some(colors));
+        true
     }
 
     pub(crate) fn capture(&self) -> Vec<String> {
@@ -575,11 +746,17 @@ impl TerminalSession {
         if self.has_exited() {
             return;
         }
+        if let Some(pid) = self.pid {
+            #[cfg(unix)]
+            let _ = paseo_core::process::signal_process_group(pid, false);
+        }
         let _ = self.killer.lock().expect("terminal killer poisoned").kill();
         if self.wait_exit(KILL_GRACE).await {
             return;
         }
         if let Some(pid) = self.pid {
+            #[cfg(unix)]
+            let _ = paseo_core::process::signal_process_group(pid, true);
             let _ = paseo_core::process::signal_process(pid, true);
         }
         self.wait_exit(FORCE_KILL_GRACE).await;
@@ -588,15 +765,21 @@ impl TerminalSession {
 
 #[cfg(test)]
 mod tests {
-    use super::process_title;
+    use super::{humanize_process_title, process_title};
 
     #[test]
     fn process_titles_use_basenames() {
         assert_eq!(
             process_title("/usr/bin/env", &["FOO=/a/b".into(), "'/x/y z'".into()]).as_deref(),
-            Some("env FOO=b y z'")
+            Some("y z'")
         );
         assert_eq!(process_title("claude", &[]).as_deref(), Some("claude"));
+        assert_eq!(process_title("/bin/zsh", &[]).as_deref(), Some("zsh"));
+        assert_eq!(humanize_process_title("-zsh").as_deref(), Some("zsh"));
+        assert_eq!(
+            humanize_process_title("/usr/bin/env FOO=1 /opt/bin/node app.js").as_deref(),
+            Some("node app.js")
+        );
         assert_eq!(process_title(" ", &[]), None);
     }
 }

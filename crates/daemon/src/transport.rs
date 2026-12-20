@@ -1286,7 +1286,9 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("terminalCollection".to_owned(), Value::Bool(true)),
                 ("workspaceTerminals".to_owned(), Value::Bool(true)),
                 ("terminal-restore-modes".to_owned(), Value::Bool(true)),
+                ("terminal-input-mode-replay".to_owned(), Value::Bool(true)),
                 ("terminal-size-ownership".to_owned(), Value::Bool(true)),
+                ("terminal-palette-ownership".to_owned(), Value::Bool(true)),
                 (
                     SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
                     Value::Bool(true),

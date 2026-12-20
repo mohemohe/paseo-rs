@@ -60,6 +60,9 @@ async fn terminal_stream_roundtrip() {
         "terminalCollection",
         "workspaceTerminals",
         "terminal-restore-modes",
+        "terminal-input-mode-replay",
+        "terminal-size-ownership",
+        "terminal-palette-ownership",
     ] {
         assert_eq!(info["features"][feature], true, "{info}");
     }
@@ -220,4 +223,99 @@ async fn archive_kills_workspace_terminals() {
         )
         .await;
     assert_eq!(listed["terminals"], json!([]), "{listed}");
+}
+
+#[tokio::test]
+async fn create_missing_cwd_and_palette_ownership_and_live_preamble() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let missing = cwd.join("does-not-exist");
+    let daemon = start(home.path()).await;
+    let mut owner = Client::connect(&daemon, None).await;
+    let mut other = Client::connect(&daemon, None).await;
+    let workspace = workspace(&mut owner, &cwd).await;
+
+    let bad = owner
+        .request(
+            json!({"type":"create_terminal_request","cwd":missing,"workspaceId":workspace}),
+            "create_terminal_response",
+        )
+        .await;
+    assert!(
+        bad["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Directory does not exist")),
+        "{bad}"
+    );
+
+    let created = owner
+        .request(
+            json!({
+                "type":"create_terminal_request",
+                "cwd":cwd,
+                "workspaceId":workspace,
+                "command":"/bin/sh",
+                "defaultColors":{"foreground":"#e6e6e6","background":"#0b0b0b"}
+            }),
+            "create_terminal_response",
+        )
+        .await;
+    assert_eq!(created["error"], Value::Null, "{created}");
+    let id = created["terminal"]["id"].as_str().unwrap().to_owned();
+
+    // Non-owner update must not overwrite owner's palette.
+    other
+        .send_session(json!({
+            "type":"terminal_input",
+            "terminalId":id,
+            "message":{
+                "type":"palette",
+                "defaultColors":{"foreground":"#000000","background":"#ffffff"},
+                "intent":"update"
+            }
+        }))
+        .await;
+    let sub1 = owner
+        .request(
+            json!({"type":"subscribe_terminal_request","terminalId":id,"restore":{"mode":"visible-snapshot"}}),
+            "subscribe_terminal_response",
+        )
+        .await;
+    let slot1 = u8::try_from(sub1["slot"].as_u64().unwrap()).unwrap();
+    let _restore = owner.binary().await;
+    owner
+        .send_session(json!({
+            "type":"terminal_input",
+            "terminalId":id,
+            "message":{"type":"input","data":"printf '\\033[?2004hRE'\"\"'ADY\\r\\n'\r"}
+        }))
+        .await;
+    read_output(&mut owner, slot1, |text| {
+        text.contains("\x1b[?2004h") && text.contains("READY")
+    })
+    .await;
+
+    // Live-only attach sends an input-mode preamble with bracketed paste enabled.
+    let sub2 = other
+        .request(
+            json!({"type":"subscribe_terminal_request","terminalId":id,"restore":{"mode":"live"}}),
+            "subscribe_terminal_response",
+        )
+        .await;
+    let slot2 = u8::try_from(sub2["slot"].as_u64().unwrap()).unwrap();
+    let preamble = other.binary().await;
+    assert_eq!(&preamble[..2], &[OUTPUT, slot2]);
+    let preamble_text = String::from_utf8_lossy(&preamble[2..]);
+    assert!(
+        preamble_text.contains("\x1b[?2004h"),
+        "expected bracketed paste preamble, got {preamble_text:?}"
+    );
+
+    owner
+        .request(
+            json!({"type":"kill_terminal_request","terminalId":id}),
+            "kill_terminal_response",
+        )
+        .await;
 }

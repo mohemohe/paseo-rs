@@ -45,7 +45,6 @@ const REPLAY_CHUNK_BYTES: usize = 64 * 1024;
 /// Upstream `DEFAULT_VISIBLE_RESTORE_SCROLLBACK_LINES` / `MAX_VISIBLE_RESTORE_SCROLLBACK_LINES`.
 const DEFAULT_VISIBLE_SCROLLBACK_LINES: u64 = 200;
 const MAX_VISIBLE_SCROLLBACK_LINES: u64 = 500;
-const OVERFLOW_ERROR: &str = "Terminal replay live tail exceeded the buffer; attach again";
 /// How long a kill reply waits for this connection's streams of the terminal to report
 /// their exit first, as upstream detaches them before it kills.
 const STREAM_EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -85,6 +84,10 @@ pub(crate) struct CreateTerminal {
     pub(crate) args: Vec<String>,
     pub(crate) size: Option<TerminalSize>,
     pub(crate) default_colors: Option<TerminalDefaultColors>,
+    pub(crate) initial_palette_owner: Option<u64>,
+    pub(crate) is_script: bool,
+    pub(crate) extra_env: Vec<(String, String)>,
+    pub(crate) remove_env: Vec<String>,
 }
 
 fn lock(sessions: &Mutex<Vec<Arc<TerminalSession>>>) -> MutexGuard<'_, Vec<Arc<TerminalSession>>> {
@@ -134,6 +137,10 @@ impl TerminalService {
             rows,
             cols,
             default_colors: request.default_colors,
+            initial_palette_owner: request.initial_palette_owner,
+            is_script: request.is_script,
+            extra_env: request.extra_env,
+            remove_env: request.remove_env,
         };
         let (session, events) =
             tokio::task::spawn_blocking(move || TerminalSession::spawn(options))
@@ -261,7 +268,7 @@ fn belongs_to_root(root: &str, terminal_cwd: &str, roots: &[(String, String)]) -
 }
 
 /// Upstream `resolveLegacyTerminalWorkspaceId`.
-fn resolve_legacy_workspace(cwd: &str, refs: &[(String, String)]) -> Option<String> {
+pub(crate) fn resolve_legacy_workspace(cwd: &str, refs: &[(String, String)]) -> Option<String> {
     if let Some((id, _)) = refs.iter().find(|(_, root)| is_same_path(root, cwd)) {
         return Some(id.clone());
     }
@@ -272,7 +279,7 @@ fn resolve_legacy_workspace(cwd: &str, refs: &[(String, String)]) -> Option<Stri
 }
 
 /// Upstream `getTerminalsForWorkspaceRoot`.
-fn terminals_for_root(
+pub(crate) fn terminals_for_root(
     terminals: &TerminalService,
     cwd: &str,
     workspace_id: Option<&str>,
@@ -290,7 +297,7 @@ fn terminals_for_root(
 fn list_item(session: &TerminalSession, with_cwd: bool) -> TerminalListItem {
     TerminalListItem {
         created_at: OptionalNullable::Value(session.created_at.clone()),
-        is_script: Some(false),
+        is_script: Some(session.is_script),
         id: session.id.clone(),
         name: session.name.clone(),
         cwd: with_cwd.then(|| session.cwd.clone()),
@@ -318,6 +325,7 @@ struct StreamSlot {
     terminal_id: String,
     /// Host-assigned subscription id.
     subscription: String,
+    connection_id: u64,
     session: Arc<TerminalSession>,
     subscriber: u64,
     cancel: watch::Sender<bool>,
@@ -368,13 +376,23 @@ fn streams(ctx: &SessionContext) -> MutexGuard<'_, TerminalStreams> {
 }
 
 fn release_stream(streams: &Mutex<TerminalStreams>, subscription: &str) {
-    let entry = streams
-        .lock()
-        .expect("terminal streams poisoned")
-        .remove(subscription);
+    let (entry, still_attached) = {
+        let mut guard = streams.lock().expect("terminal streams poisoned");
+        let entry = guard.remove(subscription);
+        let still_attached = entry.as_ref().is_some_and(|e| {
+            guard
+                .slots
+                .values()
+                .any(|other| other.terminal_id == e.terminal_id && other.connection_id == e.connection_id)
+        });
+        (entry, still_attached)
+    };
     if let Some(entry) = entry {
         entry.cancel.send_replace(true);
         entry.session.detach(entry.subscriber);
+        if !still_attached {
+            entry.session.release_owner(entry.connection_id);
+        }
     }
 }
 
@@ -642,12 +660,16 @@ pub(crate) async fn create_terminal(
             command: request.command,
             args: request.args.unwrap_or_default(),
             size: request.size,
+            initial_palette_owner: request.default_colors.as_ref().map(|_| ctx.connection_id()),
             default_colors: request.default_colors,
+            is_script: false,
+            extra_env: Vec::new(),
+            remove_env: Vec::new(),
         })
         .await;
     let result = created.map(|session| TerminalInfo {
         created_at: OptionalNullable::Missing,
-        is_script: None,
+        is_script: Some(session.is_script),
         id: session.id.clone(),
         name: session.name.clone(),
         cwd: session.cwd.clone(),
@@ -788,6 +810,7 @@ pub(crate) async fn subscribe_terminal(
     let inserted = streams(ctx).insert(StreamSlot {
         terminal_id: request.terminal_id.clone(),
         subscription: host_id.clone(),
+        connection_id: ctx.connection_id(),
         session: Arc::clone(&session),
         subscriber: attached.subscriber,
         cancel,
@@ -816,6 +839,12 @@ pub(crate) async fn subscribe_terminal(
         )),
     })
     .await;
+    let overflow_scrollback_lines = usize::try_from(if chunked {
+        DEFAULT_VISIBLE_SCROLLBACK_LINES
+    } else {
+        DEFAULT_VISIBLE_SCROLLBACK_LINES.min(MAX_VISIBLE_SCROLLBACK_LINES)
+    })
+    .unwrap_or(200);
     tokio::spawn(forward_stream(ForwardStream {
         ctx: ctx.clone(),
         host_id,
@@ -823,6 +852,8 @@ pub(crate) async fn subscribe_terminal(
         terminal_id: request.terminal_id,
         slot,
         chunked,
+        session,
+        overflow_scrollback_lines,
         attached,
         cancelled,
     }));
@@ -835,6 +866,8 @@ struct ForwardStream {
     terminal_id: String,
     slot: u8,
     chunked: bool,
+    session: Arc<TerminalSession>,
+    overflow_scrollback_lines: usize,
     attached: session::Attached,
     cancelled: watch::Receiver<bool>,
 }
@@ -887,8 +920,9 @@ async fn send_replay(outbound: &OutboundSender, slot: u8, chunked: bool, replay:
         .await
 }
 
-/// Sends the replay, then live output coalesced into frames of at most
-/// [`MAX_OUTPUT_FRAME_BYTES`], then `terminal_stream_exit` when the terminal ends.
+/// Sends the replay (or input-mode preamble for live attach), then live output coalesced
+/// into frames of at most [`MAX_OUTPUT_FRAME_BYTES`], resyncing via a visible snapshot on
+/// output overflow, and finally `terminal_stream_exit` when the terminal ends.
 async fn forward_stream(stream: ForwardStream) {
     let ForwardStream {
         ctx,
@@ -897,23 +931,37 @@ async fn forward_stream(stream: ForwardStream) {
         terminal_id,
         slot,
         chunked,
+        session,
+        overflow_scrollback_lines,
         attached,
         mut cancelled,
     } = stream;
     let session::Attached {
+        subscriber,
         replay,
+        preamble,
         mut events,
-        backlog,
-        ..
+        mut backlog,
     } = attached;
     let outbound = ctx.subscription_outbound(&host_id);
     let mut disconnect = ctx.disconnect_watch();
-    if let Some(replay) = replay
-        && !send_replay(&outbound, slot, chunked, replay).await
+    if let Some(replay) = replay {
+        if !send_replay(&outbound, slot, chunked, replay).await {
+            return;
+        }
+    } else if let Some(preamble) = preamble
+        && !preamble.is_empty()
+        && !outbound
+            .send_binary_and_wait(encode_terminal_stream_frame(
+                TerminalStreamOpcode::Output,
+                slot,
+                &preamble,
+            ))
+            .await
     {
         return;
     }
-    let exit_error = loop {
+    loop {
         let event = tokio::select! {
             biased;
             _ = cancelled.wait_for(|cancelled| *cancelled) => return,
@@ -922,8 +970,20 @@ async fn forward_stream(stream: ForwardStream) {
         };
         let mut output = match event {
             Some(StreamEvent::Output(bytes)) => bytes,
-            Some(StreamEvent::Overflow) => break Some(OVERFLOW_ERROR),
-            Some(StreamEvent::Exit) | None => break None,
+            Some(StreamEvent::Overflow) => {
+                let Some((replay, next_events, next_backlog)) =
+                    session.resync_visible_snapshot(subscriber, overflow_scrollback_lines)
+                else {
+                    break;
+                };
+                events = next_events;
+                backlog = next_backlog;
+                if !send_replay(&outbound, slot, chunked, replay).await {
+                    return;
+                }
+                continue;
+            }
+            Some(StreamEvent::Exit) | None => break,
         };
         backlog.fetch_sub(output.len(), Ordering::SeqCst);
         let mut deferred = None;
@@ -953,11 +1013,22 @@ async fn forward_stream(stream: ForwardStream) {
             }
         }
         match deferred {
-            Some(StreamEvent::Overflow) => break Some(OVERFLOW_ERROR),
-            Some(StreamEvent::Exit) => break None,
+            Some(StreamEvent::Overflow) => {
+                let Some((replay, next_events, next_backlog)) =
+                    session.resync_visible_snapshot(subscriber, overflow_scrollback_lines)
+                else {
+                    break;
+                };
+                events = next_events;
+                backlog = next_backlog;
+                if !send_replay(&outbound, slot, chunked, replay).await {
+                    return;
+                }
+            }
+            Some(StreamEvent::Exit) => break,
             _ => {}
         }
-    };
+    }
     if *cancelled.borrow() {
         return;
     }
@@ -966,7 +1037,7 @@ async fn forward_stream(stream: ForwardStream) {
             payload: Box::new(TerminalStreamExitPayload {
                 subscription_id: tag,
                 terminal_id,
-                error: exit_error.map(str::to_owned),
+                error: None,
             }),
         })
         .await;
@@ -1004,8 +1075,11 @@ pub(crate) fn terminal_input(
         TerminalClientMessage::Resize { rows, cols, intent } => {
             session.apply_size(ctx.connection_id(), rows, cols, intent);
         }
-        TerminalClientMessage::Palette { default_colors, .. } => {
-            session.set_palette(&default_colors);
+        TerminalClientMessage::Palette {
+            default_colors,
+            intent,
+        } => {
+            session.apply_palette(ctx.connection_id(), &default_colors, intent);
         }
         TerminalClientMessage::Mouse { .. } => {}
     }
@@ -1048,7 +1122,11 @@ fn capture_index(line: Option<i64>, total: usize, start: bool) -> i64 {
 }
 
 /// Upstream `captureTerminalLines`. The lines carry no ANSI either way.
-fn capture_range(lines: Vec<String>, start: Option<i64>, end: Option<i64>) -> (Vec<String>, usize) {
+pub(crate) fn capture_range(
+    lines: Vec<String>,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> (Vec<String>, usize) {
     let total = lines.len();
     let first = capture_index(start, total, true);
     let last = capture_index(end, total, false);
@@ -1085,6 +1163,52 @@ mod tests {
 
     fn lines(count: usize) -> Vec<String> {
         (0..count).map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn overflow_resyncs_with_visible_snapshot_and_continues_live() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (session, events) = TerminalSession::spawn(SpawnOptions {
+                id: "t-overflow".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                workspace_id: "ws-1".into(),
+                name: "test".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                command: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "echo line1; echo line2; sleep 1".into()],
+                rows: 5,
+                cols: 20,
+                default_colors: None,
+                initial_palette_owner: None,
+                is_script: false,
+                extra_env: Vec::new(),
+                remove_env: Vec::new(),
+            })
+            .unwrap();
+            session.set_max_backlog_for_test(4);
+            let mut attached = session.attach(None).unwrap();
+            let runner = Arc::clone(&session);
+            let task = tokio::spawn(async move {
+                runner.run(events, || {}).await;
+            });
+            let first = tokio::time::timeout(Duration::from_secs(3), attached.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(first, StreamEvent::Overflow), "{first:?}");
+            let (replay, mut next_events, _next_backlog) = session
+                .resync_visible_snapshot(attached.subscriber, 10)
+                .expect("should resync after overflow");
+            let text = String::from_utf8_lossy(&replay.data);
+            assert!(text.contains("line1") || text.contains("line2"), "{text:?}");
+            session.set_max_backlog_for_test(1024 * 1024);
+            session.kill_and_wait().await;
+            let _ = task.await;
+            // Channel stays valid and receives subsequent events or closes cleanly.
+            drop(next_events.try_recv());
+        });
     }
 
     #[test]

@@ -23,6 +23,28 @@ pub fn signal_process(pid: u32, force: bool) -> io::Result<bool> {
     }
 }
 
+/// Send SIGTERM or, with force, SIGKILL to a process group. A missing group returns Ok(false).
+pub fn signal_process_group(pgid: u32, force: bool) -> io::Result<bool> {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pgid"));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let pgid = Pid::from_raw(pgid as i32).expect("positive pgid");
+        match kill_process_group(pgid, if force { Signal::KILL } else { Signal::TERM }) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = force;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Permission denied still indicates a live process.
 pub fn process_exists(pid: u32) -> bool {
     use crate::{NativePidLockSystem, PidLockSystem};

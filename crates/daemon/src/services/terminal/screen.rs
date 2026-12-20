@@ -235,6 +235,155 @@ pub(super) fn complete_utf8_len(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Returns the input-mode preamble to replay on a live-only attach so the client's
+/// keyboard, mouse and bracketed-paste handling match the running program.
+pub(super) fn input_mode_preamble(screen: &vt100::Screen) -> Vec<u8> {
+    screen.input_mode_formatted().into_bytes()
+}
+
+/// Tracks DECSTBM scroll regions separately for the normal and alternate screens.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScrollRegionTracker {
+    rows: u16,
+    in_alt: bool,
+    normal: Option<(u16, u16)>,
+    alt: Option<(u16, u16)>,
+    state: EscapeState,
+    params: [u16; 4],
+    param_count: usize,
+    has_digit: bool,
+    private: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeState {
+    Ground,
+    Escape,
+    Csi,
+}
+
+impl ScrollRegionTracker {
+    pub(super) fn new(rows: u16) -> Self {
+        Self {
+            rows: rows.max(1),
+            in_alt: false,
+            normal: None,
+            alt: None,
+            state: EscapeState::Ground,
+            params: [0; 4],
+            param_count: 0,
+            has_digit: false,
+            private: false,
+        }
+    }
+
+    pub(super) fn set_size(&mut self, rows: u16) {
+        self.rows = rows.max(1);
+        self.normal = None;
+        self.alt = None;
+    }
+
+    pub(super) fn region(&self, alt: bool) -> Option<(u16, u16)> {
+        if alt { self.alt } else { self.normal }
+    }
+
+    pub(super) fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            match self.state {
+                EscapeState::Ground => {
+                    if byte == 0x1b {
+                        self.state = EscapeState::Escape;
+                    }
+                }
+                EscapeState::Escape => match byte {
+                    b'[' => {
+                        self.state = EscapeState::Csi;
+                        self.params = [0; 4];
+                        self.param_count = 0;
+                        self.has_digit = false;
+                        self.private = false;
+                    }
+                    b'c' => {
+                        self.normal = None;
+                        self.alt = None;
+                        self.in_alt = false;
+                        self.state = EscapeState::Ground;
+                    }
+                    0x1b => {}
+                    _ => self.state = EscapeState::Ground,
+                },
+                EscapeState::Csi => match byte {
+                    b'?' if self.param_count == 0 && !self.has_digit => {
+                        self.private = true;
+                    }
+                    b'0'..=b'9' => {
+                        let digit = u16::from(byte - b'0');
+                        if self.param_count < self.params.len() {
+                            self.params[self.param_count] = self.params[self.param_count]
+                                .saturating_mul(10)
+                                .saturating_add(digit);
+                        }
+                        self.has_digit = true;
+                    }
+                    b';' => {
+                        if self.param_count < self.params.len() {
+                            self.param_count += 1;
+                        }
+                        self.has_digit = false;
+                    }
+                    0x20..=0x3f => {}
+                    0x40..=0x7e => {
+                        let count = if self.has_digit || self.param_count > 0 {
+                            (self.param_count + 1).min(self.params.len())
+                        } else {
+                            0
+                        };
+                        let params = self.params;
+                        self.finish_csi(byte, &params[..count], self.private);
+                        self.state = EscapeState::Ground;
+                    }
+                    0x1b => self.state = EscapeState::Escape,
+                    _ => self.state = EscapeState::Ground,
+                },
+            }
+        }
+    }
+
+    fn finish_csi(&mut self, final_byte: u8, params: &[u16], private: bool) {
+        if !private && final_byte == b'r' {
+            let rows = self.rows.max(1);
+            let top = params.first().copied().unwrap_or(0);
+            let bottom = params.get(1).copied().unwrap_or(0);
+            let top = if top == 0 { 1 } else { top }.min(rows);
+            let bottom = if bottom == 0 { rows } else { bottom }.min(rows);
+            let region = if top < bottom && (top != 1 || bottom != rows) {
+                Some((top, bottom))
+            } else {
+                None
+            };
+            if self.in_alt {
+                self.alt = region;
+            } else {
+                self.normal = region;
+            }
+        } else if private && (final_byte == b'h' || final_byte == b'l') {
+            let enter = final_byte == b'h';
+            for &param in params {
+                match param {
+                    47 => self.in_alt = enter,
+                    1047 | 1049 => {
+                        self.in_alt = enter;
+                        if enter {
+                            self.alt = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// One restore cut (upstream `serializeReplay`).
 #[derive(Debug)]
 pub(crate) struct Replay {
@@ -244,25 +393,69 @@ pub(crate) struct Replay {
     pub(crate) data: Vec<u8>,
 }
 
-/// ANSI that reproduces the buffer on a blank terminal of the same size: up to
-/// `scrollback_lines` history lines (all when `None`), the screen, then the cursor, the
-/// drawing attributes and the input modes (upstream serialize addon plus its extra modes).
-pub(super) fn serialize_replay(
+/// Counts visible columns written by `rows_formatted` on a single row by simulating cursor
+/// movement past non-ESC characters (good enough to detect trailing blanks omitted before
+/// a soft-wrap boundary).
+fn formatted_row_width(formatted: &str) -> usize {
+    let bytes = formatted.as_bytes();
+    let mut i = 0;
+    let mut cols = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = formatted[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+        cols += if ch.is_ascii() {
+            usize::from(!ch.is_ascii_control())
+        } else {
+            let cp = ch as u32;
+            let wide = matches!(
+                cp,
+                0x1100..=0x115f
+                    | 0x2e80..=0xa4cf
+                    | 0xac00..=0xd7a3
+                    | 0xf900..=0xfaff
+                    | 0xfe10..=0xfe19
+                    | 0xfe30..=0xfe6f
+                    | 0xff00..=0xff60
+                    | 0xffe0..=0xffe6
+                    | 0x20000..=0x2fffd
+                    | 0x30000..=0x3fffd
+            );
+            if wide { 2 } else { 1 }
+        };
+    }
+    cols
+}
+
+fn serialize_active_grid(
+    out: &mut String,
     screen: &mut vt100::Screen,
     scrollback_lines: Option<usize>,
-) -> Replay {
+    scroll_region: Option<(u16, u16)>,
+) -> usize {
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
     let height = usize::from(rows);
     let history = screen.scrollback_len();
     let first = history - scrollback_lines.map_or(history, |lines| lines.min(history));
     let total = history + height;
-    let mut out = String::new();
-    if screen.alternate_screen() {
-        out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
-    }
-    // A soft-wrapped row continues on the next one without a line break, so the client
-    // reflows it like the original output.
     let mut previous_wrapped: Option<bool> = None;
     let chunk = height.saturating_sub(1).max(1);
     let mut start = first;
@@ -274,25 +467,96 @@ pub(super) fn serialize_replay(
         screen.set_scrollback(history - top);
         let skip = start - top;
         let window: Vec<String> = screen.rows_formatted(0, cols).take(end - top).collect();
-        for (index, row) in window.into_iter().enumerate().skip(skip) {
+        let window_len = window.len();
+        for (index, row) in window.iter().enumerate().skip(skip) {
+            let visible_row = u16::try_from(index).unwrap_or(u16::MAX);
             if previous_wrapped == Some(false) {
                 out.push_str("\r\n");
             }
             out.push_str("\x1b[m");
-            out.push_str(&row);
-            previous_wrapped = Some(screen.row_wrapped(u16::try_from(index).unwrap_or(u16::MAX)));
+            out.push_str(row);
+            let wrapped = screen.row_wrapped(visible_row);
+            if wrapped {
+                // If `rows_formatted` omitted trailing default-styled blanks (or a wide char
+                // forced the last cell empty before wrapping), emit enough spaces so the next
+                // row's first character wraps at the right column boundary.
+                let next_wide = (index + 1 < window_len)
+                    .then(|| screen.cell(visible_row + 1, 0))
+                    .flatten()
+                    .is_some_and(vt100::Cell::is_wide);
+                let last_empty = screen
+                    .cell(visible_row, cols.saturating_sub(1))
+                    .is_none_or(|cell| cell.contents().is_empty());
+                let target = if next_wide && last_empty {
+                    usize::from(cols.saturating_sub(1))
+                } else {
+                    usize::from(cols)
+                };
+                let width = formatted_row_width(row);
+                if width < target {
+                    out.push_str("\x1b[m");
+                    for _ in width..target {
+                        out.push(' ');
+                    }
+                }
+            }
+            previous_wrapped = Some(wrapped);
         }
         start = end;
     }
     screen.set_scrollback(0);
     out.push_str("\x1b[m");
+    if let Some((top, bottom)) = scroll_region {
+        out.push_str(&format!("\x1b[{top};{bottom}r"));
+    }
     out.push_str(&screen.cursor_state_formatted());
-    out.push_str(&screen.attributes_formatted());
-    out.push_str(&screen.input_mode_formatted());
+    history
+}
+
+/// ANSI that reproduces the buffer on a blank terminal of the same size: up to
+/// `scrollback_lines` history lines (all when `None`), the normal screen (even when the
+/// alternate screen is active), the alternate screen if active, DECSTBM scroll regions,
+/// cursor state, drawing attributes and input modes.
+pub(super) fn serialize_replay(
+    parser: &mut vt100::Parser<Callbacks>,
+    scroll_regions: &ScrollRegionTracker,
+    scrollback_lines: Option<usize>,
+) -> Replay {
+    let (rows, cols) = parser.screen().size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let mut out = String::new();
+    let retained_history_lines;
+    if parser.screen().alternate_screen() {
+        // Temporarily flip to the normal grid without clearing alternate_grid or saved cursor.
+        parser.process(b"\x1b[?47l");
+        retained_history_lines = serialize_active_grid(
+            &mut out,
+            parser.screen_mut(),
+            scrollback_lines,
+            scroll_regions.region(false),
+        );
+        parser.process(b"\x1b[?47h");
+        out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
+        serialize_active_grid(
+            &mut out,
+            parser.screen_mut(),
+            Some(0),
+            scroll_regions.region(true),
+        );
+    } else {
+        retained_history_lines = serialize_active_grid(
+            &mut out,
+            parser.screen_mut(),
+            scrollback_lines,
+            scroll_regions.region(false),
+        );
+    }
+    out.push_str(&parser.screen().attributes_formatted());
+    out.push_str(&parser.screen().input_mode_formatted());
     Replay {
         rows,
         cols,
-        retained_history_lines: history,
+        retained_history_lines,
         data: out.into_bytes(),
     }
 }
@@ -357,7 +621,8 @@ mod tests {
         }
         source.process(b"\x1b[31mabcdefghijklmno\x1b[m end");
         source.process(b"\x1b[2;3H\x1b[?2004h");
-        let replay = serialize_replay(source.screen_mut(), None);
+        let regions = ScrollRegionTracker::new(4);
+        let replay = serialize_replay(&mut source, &regions, None);
         assert_eq!(source.screen().scrollback(), 0);
         assert_eq!(
             replay.retained_history_lines,
@@ -394,10 +659,73 @@ mod tests {
         for line in 0..10 {
             source.process(format!("row {line}\r\n").as_bytes());
         }
-        let replay = serialize_replay(source.screen_mut(), Some(2));
+        let regions = ScrollRegionTracker::new(3);
+        let replay = serialize_replay(&mut source, &regions, Some(2));
         let mut target = replay_into(&replay);
         let lines = capture_lines(target.screen_mut());
         assert_eq!(lines[..2], ["row 6", "row 7"]);
+        assert_eq!(target.screen().contents(), source.screen().contents());
+    }
+
+    #[test]
+    fn replay_preserves_normal_screen_behind_alt_screen() {
+        let mut source = parser(5, 20);
+        let mut regions = ScrollRegionTracker::new(5);
+        let normal_bytes = b"normal-1\r\nnormal-2\r\n\x1b[3;5H";
+        source.process(normal_bytes);
+        regions.feed(normal_bytes);
+        let alt_bytes = b"\x1b[?1049hALT-SCREEN\x1b[4;2H";
+        source.process(alt_bytes);
+        regions.feed(alt_bytes);
+
+        let replay = serialize_replay(&mut source, &regions, None);
+        let mut target = replay_into(&replay);
+        assert!(target.screen().alternate_screen());
+        assert!(target.screen().contents().contains("ALT-SCREEN"));
+        assert_eq!(target.screen().cursor_position(), (3, 1));
+
+        target.process(b"\x1b[?1049l");
+        assert!(!target.screen().alternate_screen());
+        let normal_text = target.screen().contents();
+        assert!(normal_text.contains("normal-1"), "{normal_text:?}");
+        assert!(normal_text.contains("normal-2"), "{normal_text:?}");
+        assert_eq!(target.screen().cursor_position(), (2, 4));
+    }
+
+    #[test]
+    fn replay_restores_decstbm_scroll_region() {
+        let mut source = parser(5, 20);
+        let mut regions = ScrollRegionTracker::new(5);
+        let bytes = b"header\r\nrow2\r\nrow3\r\nrow4\r\nfooter\x1b[2;4r\x1b[4;1H";
+        source.process(bytes);
+        regions.feed(bytes);
+        assert_eq!(regions.region(false), Some((2, 4)));
+
+        let replay = serialize_replay(&mut source, &regions, None);
+        let mut target = replay_into(&replay);
+        assert_eq!(target.screen().cursor_position(), (3, 0));
+        target.process(b"\r\nscrolled");
+        let rows: Vec<String> = target.screen().rows(0, 20).collect();
+        assert_eq!(rows[0], "header");
+        assert_eq!(rows[4], "footer");
+        assert_eq!(rows[3], "scrolled");
+    }
+
+    #[test]
+    fn replay_preserves_soft_wrap_with_wide_chars_and_full_hard_row() {
+        let mut source = parser(4, 5);
+        let regions = ScrollRegionTracker::new(4);
+        // Full 5-col line that wraps into next row, followed by a full 5-col hard-newline row.
+        source.process(b"abcdefgh\r\n12345\r\nend");
+        assert!(source.screen().row_wrapped(0));
+        assert!(!source.screen().row_wrapped(1));
+        assert!(!source.screen().row_wrapped(2));
+
+        let replay = serialize_replay(&mut source, &regions, None);
+        let target = replay_into(&replay);
+        assert!(target.screen().row_wrapped(0));
+        assert!(!target.screen().row_wrapped(1));
+        assert!(!target.screen().row_wrapped(2));
         assert_eq!(target.screen().contents(), source.screen().contents());
     }
 
