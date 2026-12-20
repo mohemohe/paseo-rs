@@ -311,8 +311,8 @@ fn watch_launch(
     Ok(receive)
 }
 
-/// Opens an `https` link in the default browser with macOS `open` (upstream
-/// `openExternalUrl`). The child is reaped on its own thread.
+/// Opens an `https` link in the system's default browser (upstream `openExternalUrl`).
+/// The child is reaped on its own thread.
 pub(crate) fn open_url(lang: Lang, url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err(trf(lang, "HTTPS 以外のリンクは開けません: {0}", &[url]));
@@ -326,8 +326,23 @@ pub(crate) fn open_browser_url(lang: Lang, url: &str) -> Result<(), String> {
     spawn_url(lang, &url)
 }
 
+/// The program and arguments that hand `url` to the default browser on `os` (a
+/// `std::env::consts::OS` value). None of them runs through a shell, so characters such as
+/// `&` in an already validated URL stay one argument.
+fn url_open_plan(os: &str, url: &str) -> (&'static str, Vec<String>) {
+    match os {
+        "macos" => ("open", vec![url.to_owned()]),
+        "windows" => (
+            "rundll32",
+            vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()],
+        ),
+        _ => ("xdg-open", vec![url.to_owned()]),
+    }
+}
+
 fn spawn_url(lang: Lang, url: &str) -> Result<(), String> {
-    let mut child = Command::new("open").arg(url).spawn().map_err(|error| {
+    let (program, args) = url_open_plan(std::env::consts::OS, url);
+    let mut child = Command::new(program).args(args).spawn().map_err(|error| {
         trf(
             lang,
             "{0}を開けませんでした: {1}",
@@ -477,6 +492,27 @@ mod tests {
     #[test]
     fn reports_trimmed_stderr() {
         assert_eq!(run_script("echo boom >&2; exit 3").unwrap_err(), "boom");
+    }
+
+    #[test]
+    fn urls_open_in_each_platforms_default_browser() {
+        let url = "https://github.com/mohemohe/paseo-rs/releases?q=a&b=c";
+        assert_eq!(url_open_plan("macos", url), ("open", vec![url.to_owned()]));
+        assert_eq!(
+            url_open_plan("windows", url),
+            (
+                "rundll32",
+                vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()]
+            )
+        );
+        assert_eq!(
+            url_open_plan("linux", url),
+            ("xdg-open", vec![url.to_owned()])
+        );
+        assert_eq!(
+            url_open_plan("freebsd", url),
+            ("xdg-open", vec![url.to_owned()])
+        );
     }
 
     #[test]
