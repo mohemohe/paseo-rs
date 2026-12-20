@@ -58,7 +58,7 @@ pub(crate) trait ScrollBarExt {
     fn with_scroll_bar_x(self, t: &Theme) -> El;
 }
 
-fn scroll_bar_style(t: &Theme) -> rune_kit::ScrollBarStyle {
+pub(crate) fn scroll_bar_style(t: &Theme) -> rune_kit::ScrollBarStyle {
     rune_kit::ScrollBarStyle::from_kit(&theme::kit(t.dark)).always_visible()
 }
 

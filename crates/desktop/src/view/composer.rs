@@ -1243,6 +1243,7 @@ fn text_surface(
     let input = TextArea::new(&editor)
         .plain()
         .auto_grow(min_rows, max_rows)
+        .scroll_bar_styled(super::scroll_bar_style(t))
         .width(None)
         .placeholder(placeholder)
         .label(tr(lang, INPUT_LABEL))
@@ -2428,7 +2429,9 @@ fn primary_disc(state: &State, t: &Theme, keys: Keys) -> El {
 mod tests {
     use rune::{Env, Runtime};
 
-    use super::{Lang, PLACEHOLDER, PLACEHOLDER_COMPACT, placeholder};
+    use super::{
+        COMPOSER_INPUT_KEY, Lang, MAX_INPUT_ROWS, PLACEHOLDER, PLACEHOLDER_COMPACT, placeholder,
+    };
     use crate::state::State;
     use crate::theme::type_scale;
 
@@ -3177,5 +3180,144 @@ mod tests {
         assert_eq!(rt.state.composer_text(&left_owner), "left draft!");
         assert_eq!(rt.state.composer_text(&right_owner), "right draft");
         assert_eq!(rt.state.composer.text, "right draft");
+    }
+
+    fn element_by_suffix(rt: &Runtime<State>, suffix: &str) -> rune::runtime::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|el| el.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing element ending with {suffix}"))
+    }
+
+    #[test]
+    fn composer_scroll_bar_shows_past_auto_grow_cap_and_drags_without_losing_focus() {
+        let make_lines = |n: usize| {
+            (1..=n)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut rt = Runtime::new(State::default(), crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.set_system_scroll_bars(rune::ScrollBars::WhenScrolling);
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(
+            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb").rect
+                [3],
+            0.0,
+            "empty composer shows no thumb"
+        );
+
+        // At exactly MAX_INPUT_ROWS (8 lines), the text fits without scrolling.
+        rt.update(|state, _| state.composer.replace_text(make_lines(MAX_INPUT_ROWS)));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(
+            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb").rect
+                [3],
+            0.0,
+            "8-line composer fits at MAX_INPUT_ROWS without a thumb"
+        );
+
+        // Exceeding MAX_INPUT_ROWS caps height, shows the always-visible bar, and allows dragging
+        // without blurring the editor or moving the caret.
+        rt.update(|state, _| state.composer.replace_text(make_lines(20)));
+        rt.frame(0.0);
+        rt.click(COMPOSER_INPUT_KEY);
+        rt.update(|state, _| state.composer.set_caret(3));
+        rt.settle_all();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let line = type_scale::content().line_height;
+        let composer_h = rt.presented(COMPOSER_INPUT_KEY).expect("composer").0[3];
+        assert!(
+            composer_h <= MAX_INPUT_ROWS as f32 * line + 1.0,
+            "20-line draft should cap at {MAX_INPUT_ROWS} rows: {composer_h} pt (line {line} pt)"
+        );
+        let bar = element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar");
+        let thumb =
+            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb");
+        assert!(
+            bar.opacity > 0.95,
+            "scroll bar stays visible under WhenScrolling: {}",
+            bar.opacity
+        );
+        assert!(
+            thumb.rect[3] > 0.0,
+            "overflowing composer shows a non-zero thumb: {:?}",
+            thumb.rect
+        );
+
+        let before_y = element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll/input").rect[1];
+        let cx = thumb.rect[0] + thumb.rect[2] * 0.5;
+        let cy = thumb.rect[1] + thumb.rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx, cy + 40.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx, cy + 40.0);
+        rt.frame(1.0 / 60.0);
+
+        let after_y = element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll/input").rect[1];
+        assert!(
+            after_y < before_y - 10.0,
+            "dragging thumb scrolls composer content: {before_y} -> {after_y}"
+        );
+        assert!(
+            rt.state.composer.focused,
+            "dragging composer scroll bar must not blur editor"
+        );
+        assert_eq!(
+            rt.state.composer.range(),
+            (3, 3),
+            "dragging composer scroll bar must not move caret"
+        );
+
+        // Shrinking back under the cap hides the thumb again.
+        rt.update(|state, _| state.composer.replace_text("short".to_owned()));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(
+            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb").rect
+                [3],
+            0.0,
+            "short composer hides the thumb again"
+        );
+    }
+
+    #[test]
+    fn fullscreen_composer_shows_scroll_bar_when_content_overflows() {
+        let mut state = State::default();
+        state.compose.fullscreen = true;
+        state.composer.replace_text(
+            (1..=60)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut rt = Runtime::new(state, crate::view, (599.0, 500.0), Env::new(true, 1.0));
+        rt.set_system_scroll_bars(rune::ScrollBars::WhenScrolling);
+        rt.frame(0.0);
+        rt.settle_all();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let bar = element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar");
+        let thumb =
+            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb");
+        assert!(
+            bar.opacity > 0.95,
+            "fullscreen scroll bar stays visible under WhenScrolling: {}",
+            bar.opacity
+        );
+        assert!(
+            thumb.rect[3] > 0.0,
+            "overflowing fullscreen composer shows a non-zero thumb: {:?}",
+            thumb.rect
+        );
     }
 }
