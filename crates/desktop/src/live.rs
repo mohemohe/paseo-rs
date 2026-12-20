@@ -80,6 +80,8 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.support.home = options.home.clone();
     let home = options.home.clone();
     state.editor_detection = Some(background(move || editors::detect_editors(&home)));
+    // The first live poll starts the update check; headless tests never install this hook.
+    state.next_update_check = Some(std::time::Instant::now());
     load_window_stores(state, &options.home, role);
     match bridge::spawn_for_window(options, waker, role, state.bridge_lang.clone()) {
         Ok(handle) => {
@@ -223,6 +225,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
     changed |= crate::sidebar_actions::poll_editor_launches(state);
+    changed |= poll_update(state, tx);
     if !state.pending_editors.is_empty() {
         tx.wake_after(Duration::from_millis(50));
     }
@@ -1601,6 +1604,48 @@ fn completed<T>(pending: &mut Option<std::sync::mpsc::Receiver<T>>) -> Option<T>
     result.ok()
 }
 
+/// A newer release from the GitHub Pages feed, if one arrived. A failed check keeps
+/// whatever the sidebar already shows.
+fn apply_update_result(
+    state: &mut State,
+    result: Result<Option<crate::updates::AvailableUpdate>, String>,
+) -> bool {
+    let Ok(update) = result else {
+        return false;
+    };
+    if state.available_update == update {
+        return false;
+    }
+    state.available_update = update;
+    true
+}
+
+/// Starts the first update check after startup and repeats it every
+/// `updates::CHECK_INTERVAL`. The request itself runs on a background thread and the
+/// channel is only polled here, so rendering never waits on GitHub Pages.
+fn poll_update(state: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some(result) = completed(&mut state.update_check) {
+        changed |= apply_update_result(state, result);
+    }
+    let now = std::time::Instant::now();
+    if state.update_check.is_none() && state.next_update_check.is_some_and(|next| now >= next) {
+        state.update_check = Some(background(crate::updates::check));
+        state.next_update_check = Some(now + crate::updates::CHECK_INTERVAL);
+    }
+    if state.update_check.is_some() {
+        // Poll the nonblocking channel less often than the local editor checks: the
+        // request waits on the network, and this wake redraws an idle window.
+        tx.wake_after(Duration::from_millis(500));
+    } else if let Some(next) = state.next_update_check {
+        let remaining = next.saturating_duration_since(now);
+        if !remaining.is_zero() {
+            tx.wake_after(remaining);
+        }
+    }
+    changed
+}
+
 fn poll_editors(state: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Some(targets) = completed(&mut state.editor_detection) {
@@ -1720,6 +1765,24 @@ mod host_tests {
     fn only_the_primary_window_registers_the_click_waker() {
         assert!(registers_click_waker(WindowRole::Primary));
         assert!(!registers_click_waker(WindowRole::Project));
+    }
+
+    #[test]
+    fn a_newer_release_reaches_the_update_indicator() {
+        let mut state = State::default();
+        let update = crate::updates::AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            url: "https://github.com/mohemohe/paseo-rs/releases/tag/v0.2.0".to_owned(),
+        };
+        assert!(apply_update_result(&mut state, Ok(Some(update.clone()))));
+        assert_eq!(state.available_update, Some(update.clone()));
+        // The same release and a failed check leave the indicator alone.
+        assert!(!apply_update_result(&mut state, Ok(Some(update))));
+        assert!(!apply_update_result(&mut state, Err("offline".to_owned())));
+        assert!(state.available_update.is_some());
+        // A feed that catches up with this build hides it again.
+        assert!(apply_update_result(&mut state, Ok(None)));
+        assert_eq!(state.available_update, None);
     }
 
     #[test]

@@ -772,6 +772,7 @@ static EN: &[(&str, &str)] = &[
     ("バックグラウンドタスク1件", "1 background task"),
     ("バックグラウンドタスク{0}件", "{0} background tasks"),
     ("バージョン", "Version"),
+    ("バージョン {0} が利用可能です", "Version {0} is available"),
     ("パスをコピー", "Copy path"),
     ("パスをコピーしました", "Path copied"),
     ("パスワード", "Password"),

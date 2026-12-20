@@ -74,6 +74,7 @@ mod timeline_images;
 mod tracks;
 #[cfg(test)]
 mod tracks_tests;
+mod updates;
 mod view;
 mod workspace_switcher;
 

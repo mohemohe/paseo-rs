@@ -2144,6 +2144,39 @@ fn usage_details(state: &State, t: &Theme) -> El {
     )
 }
 
+/// The newest published release from the GitHub Pages update feed (upstream's sidebar
+/// update callout, reduced to an indicator). Selecting it opens the release page in the
+/// system browser.
+fn update_row(state: &State, t: &Theme) -> Option<El> {
+    let update = state.available_update.as_ref()?;
+    let lang = state.settings.lang();
+    let version = format!("v{}", update.version);
+    let label = trf(lang, "バージョン {0} が利用可能です", &[&version]);
+    let url = update.url.clone();
+    Some(
+        row()
+            .key("sidebar-update")
+            .role("button")
+            .label(label.clone())
+            .help(label)
+            .focusable(true)
+            .w_full()
+            .min_h(28.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .hover_fill(t.surface_sidebar_hover)
+            .on_press(move |state: &mut State| {
+                sidebar_actions::open_help_link(state, &url);
+            })
+            .child(icon(&icons::DOWNLOAD, metrics::ICON_SM).color(t.accent))
+            .child(text(version).font(type_scale::sm()).color(t.foreground)),
+    )
+}
+
 /// A 28 pt footer icon button with upstream's round hover highlight.
 fn footer_button(key: &str, glyph: &'static Icon, label: &str, size: f32, t: &Theme) -> El {
     el().key(key)
@@ -2236,6 +2269,17 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .py(6.0)
                 .gap(2.0)
                 .child(usage_row),
+        );
+        footer.push_child(separator(t));
+    }
+    if let Some(update_row) = update_row(state, t) {
+        footer.push_child(
+            col()
+                .key("sidebar-footer-update")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .child(update_row),
         );
         footer.push_child(separator(t));
     }
