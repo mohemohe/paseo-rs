@@ -37,6 +37,7 @@ jobs:
     outputs:
       tag: ${{ steps.metadata.outputs.tag }}
       version: ${{ steps.metadata.outputs.version }}
+      cargo_version: ${{ steps.metadata.outputs.cargo_version }}
       app_version: ${{ steps.metadata.outputs.app_version }}
       release_name: ${{ steps.metadata.outputs.release_name }}
       draft: ${{ steps.metadata.outputs.draft }}
@@ -79,6 +80,7 @@ jobs:
               exit 1
             fi
             VERSION="${TAG#v}"
+            CARGO_VERSION="$VERSION"
             APP_VERSION="${VERSION%%-*}"
             RELEASE_NAME="Paseo.rs ${TAG}"
             DRAFT='false'
@@ -89,6 +91,7 @@ jobs:
           elif [[ "$EVENT_NAME" == 'workflow_dispatch' && "$DISPATCH_REF" =~ $TAG_PATTERN ]]; then
             TAG="$DISPATCH_REF"
             VERSION="${TAG#v}"
+            CARGO_VERSION="$VERSION"
             APP_VERSION="${VERSION%%-*}"
             RELEASE_NAME="Paseo.rs ${TAG}"
             DRAFT='true'
@@ -103,6 +106,8 @@ jobs:
             TIMESTAMP="$(TZ=Asia/Tokyo date +'%Y%m%d%H%M%S')"
             TAG="$TIMESTAMP"
             VERSION="$TIMESTAMP"
+            # A timestamp is not a Cargo version; such builds keep the workspace version.
+            CARGO_VERSION="$WORKSPACE_VERSION"
             APP_VERSION="$WORKSPACE_APP_VERSION"
             RELEASE_NAME="Paseo.rs ${TIMESTAMP}"
             DRAFT='true'
@@ -113,6 +118,7 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "version=${VERSION}"
+            echo "cargo_version=${CARGO_VERSION}"
             echo "app_version=${APP_VERSION}"
             echo "release_name=${RELEASE_NAME}"
             echo "draft=${DRAFT}"
@@ -124,6 +130,7 @@ jobs:
           echo "Resolved release metadata:"
           echo "  tag=${TAG}"
           echo "  version=${VERSION}"
+          echo "  cargo_version=${CARGO_VERSION}"
           echo "  app_version=${APP_VERSION}"
           echo "  release_name=${RELEASE_NAME}"
           echo "  draft=${DRAFT}"
@@ -165,6 +172,11 @@ jobs:
         with:
           shared-key: release-macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Apply release version
+        env:
+          VERSION: ${{ needs.prepare.outputs.cargo_version }}
+        run: python3 scripts/apply-release-version.py "$VERSION"
 
       - name: Import signing certificate and notarization credentials
         env:
@@ -272,6 +284,11 @@ jobs:
           shared-key: release-linux-x86_64
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Apply release version
+        env:
+          VERSION: ${{ needs.prepare.outputs.cargo_version }}
+        run: python3 scripts/apply-release-version.py "$VERSION"
+
       - name: Build and package Linux archive
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -315,6 +332,11 @@ jobs:
         with:
           shared-key: release-windows-x86_64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Apply release version
+        env:
+          VERSION: ${{ needs.prepare.outputs.cargo_version }}
+        run: python scripts/apply-release-version.py $env:VERSION
 
       - name: Build and package Windows archive
         env:
@@ -395,3 +417,22 @@ jobs:
             artifacts/Paseo.rs-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz
             artifacts/Paseo.rs-${{ needs.prepare.outputs.version }}-windows-x86_64.zip
             artifacts/SHA256SUMS.txt
+
+  update-pages:
+    name: Dispatch GitHub Pages update
+    needs: [prepare, release]
+    # Draft releases are deployed when they are published (the Update Pages workflow).
+    if: needs.prepare.outputs.draft == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Dispatch Update Pages on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
