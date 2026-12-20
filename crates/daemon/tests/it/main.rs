@@ -73,6 +73,8 @@ mod paseo_tools_messaging;
 mod paseo_tools_plugins;
 mod paseo_tools_providers;
 mod paseo_tools_schedules;
+#[cfg(unix)]
+mod paseo_tools_terminals;
 mod paseo_tools_workspaces;
 mod paseo_worktree;
 mod plugin_catalog;

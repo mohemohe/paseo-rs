@@ -195,14 +195,7 @@ static RESERVED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
         .into_iter()
         .map(|t| t.name)
         // Upstream built-ins without a Rust implementation still own their names.
-        .chain([
-            "list_terminals",
-            "create_terminal",
-            "kill_terminal",
-            "capture_terminal",
-            "send_terminal_keys",
-            "speak",
-        ])
+        .chain(["speak"])
         .collect()
 });
 

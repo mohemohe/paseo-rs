@@ -94,17 +94,20 @@ async fn launch_discovery_execution_and_http_scope() {
     install(&mut f, "agent-test", &source).await;
     let id = f.create_agent().await;
     let tools = f.tools_list_for(&id);
-    assert!(!tools.iter().any(|tool| matches!(
-        tool["name"].as_str(),
-        Some(
-            "list_terminals"
-                | "create_terminal"
-                | "kill_terminal"
-                | "capture_terminal"
-                | "send_terminal_keys"
-                | "speak"
-        )
-    )));
+    assert!(!tools.iter().any(|tool| tool["name"] == "speak"));
+    for builtin in [
+        "list_terminals",
+        "create_terminal",
+        "kill_terminal",
+        "capture_terminal",
+        "send_terminal_keys",
+    ] {
+        assert_eq!(
+            tools.iter().filter(|t| t["name"] == builtin).count(),
+            1,
+            "{builtin} should appear once as built-in"
+        );
+    }
     assert_eq!(
         tools.last().unwrap(),
         &json!({

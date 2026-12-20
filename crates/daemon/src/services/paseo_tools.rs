@@ -16,6 +16,7 @@ pub(crate) mod mcp;
 pub(super) mod plugin_tools;
 mod providers;
 mod schedules;
+mod terminals;
 mod workspaces;
 
 use super::{
@@ -213,6 +214,7 @@ pub(crate) fn definitions(top_level: bool) -> Vec<ToolDefinition> {
     let mut tools = agents::definitions();
     tools.extend(agent_messaging::definitions(top_level));
     tools.extend(providers::definitions());
+    tools.extend(terminals::definitions());
     tools.extend(workspaces::definitions());
     tools.extend(change_requests::definitions());
     tools.extend(schedules::definitions(top_level));
@@ -274,6 +276,9 @@ async fn dispatch(
         return Some(result);
     }
     if let Some(result) = providers::call(ctx, scope, name, args.clone()).await {
+        return Some(result);
+    }
+    if let Some(result) = terminals::call(ctx, scope, name, args.clone()).await {
         return Some(result);
     }
     if let Some(result) = workspaces::call(ctx, scope, name, args.clone()).await {
