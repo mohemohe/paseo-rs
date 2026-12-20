@@ -1,5 +1,5 @@
 //! Workspace explorer and its native Files tab.
-use super::{ScrollBarExt, action_button, icon_button};
+use super::{ScrollBarExt, action_button, icon_button, with_tab_wheel_scroll};
 use crate::explorer::Action;
 use crate::i18n::{Lang, tr, trf};
 use crate::{
@@ -82,6 +82,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         button.on_press(move |s: &mut State| s.select_explorer_tab(id.clone()))
     };
     let mut tabs = row()
+        .key("explorer-tab-scroll")
         .h(36.)
         .w_full()
         .px(4.)
@@ -307,7 +308,12 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             .grow(1.)
             .min_w(0.)
             .h_full()
-            .child(tabs.with_scroll_bar_x(t))
+            .child(with_tab_wheel_scroll(
+                tabs,
+                "explorer-tab-scroll".into(),
+                s,
+                t,
+            ))
             .child(body),
     )
 }

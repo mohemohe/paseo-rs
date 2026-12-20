@@ -12,7 +12,10 @@ use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
-use super::{Chrome, ScrollBarExt, error_banner, header_actions, icon_button, pane_key, session};
+use super::{
+    Chrome, ScrollBarExt, error_banner, header_actions, icon_button, pane_key, session,
+    with_tab_wheel_scroll,
+};
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
@@ -1773,6 +1776,7 @@ impl WorkspaceView<'_> {
         }
         let tabs = reorderable_strip(state, tabs, t, slots, pane_id);
         let tabs = crate::tab_menu::wrap(state, tabs, t, kit, layer, pane_id, focused);
+        let scroll_key = pane_key(pane_id, "workspace-tab-scroll");
         let mut rail = row()
             .key(pane_key(pane_id, "workspace-tabs"))
             .role("tablist")
@@ -1794,18 +1798,20 @@ impl WorkspaceView<'_> {
             .fill(t.surface0)
             .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
             .window_drag()
-            .child(
+            .child(with_tab_wheel_scroll(
                 row()
-                    .key(pane_key(pane_id, "workspace-tab-scroll"))
+                    .key(scroll_key.clone())
                     .h_full()
                     .shrink()
                     .min_w(0.0)
                     .center_y()
                     .scroll_x()
                     .scroll_edge_fade(16.0)
-                    .child(tabs)
-                    .with_scroll_bar_x(t),
-            )
+                    .child(tabs),
+                scroll_key,
+                state,
+                t,
+            ))
             .child(new_tab_menu(state, t, kit, layer, pane_id, focused))
             .child(spacer());
         if focused && state.focus_mode() {

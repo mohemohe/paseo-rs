@@ -1957,6 +1957,8 @@ pub struct State {
     pub open_menu: Option<ShellMenu>,
     /// Workspace, pane (when split), source and drop target during a tab drag.
     pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
+    pub(crate) tab_wheel_scrolls:
+        std::cell::RefCell<BTreeMap<String, Rc<Cell<crate::view::HorizontalWheelState>>>>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
     /// Workspace terminals: lists, streamed emulators and pane sizes.
     pub(crate) terminals: crate::terminal::Terminals,
@@ -2426,6 +2428,7 @@ impl Default for State {
             switcher: None,
             layout: Default::default(),
             tab_drag: None,
+            tab_wheel_scrolls: Default::default(),
             browsers: BTreeMap::new(),
             terminals: Default::default(),
             archived_browser_urls: BTreeMap::new(),
@@ -2589,6 +2592,17 @@ impl State {
 
     pub fn is_connected(&self) -> bool {
         matches!(self.connection, ConnectionStatus::Connected { .. })
+    }
+
+    pub(crate) fn tab_wheel_scroll(
+        &self,
+        key: &str,
+    ) -> Rc<Cell<crate::view::HorizontalWheelState>> {
+        self.tab_wheel_scrolls
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
     }
 
     /// Clears deterministic mock session data before the first live daemon projection arrives.

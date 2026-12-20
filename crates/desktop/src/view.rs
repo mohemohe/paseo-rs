@@ -74,6 +74,131 @@ impl ScrollBarExt for El {
     }
 }
 
+const TAB_WHEEL_RUN_IDLE: f64 = 0.5;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HorizontalWheelState {
+    pos: rune::ScrollPos,
+    pending_target: Option<f32>,
+    pending_at: f64,
+    pending_glide: bool,
+}
+
+impl HorizontalWheelState {
+    fn observe(&mut self, at: rune::ScrollPos) {
+        self.pos = at;
+        if let Some(target) = self.pending_target {
+            if !self.pending_glide {
+                self.pending_target = None;
+            } else {
+                let clamped = target.clamp(0.0, at.max[0].max(0.0));
+                if (at.offset[0] - clamped).abs() <= 0.5 || at.source != rune::ScrollSource::Direct
+                {
+                    self.pending_target = None;
+                    self.pending_glide = false;
+                }
+            }
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_target = None;
+        self.pending_glide = false;
+    }
+
+    fn current_offset(&self, now: f64) -> f32 {
+        if let Some(target) = self.pending_target
+            && now - self.pending_at <= TAB_WHEEL_RUN_IDLE
+        {
+            target
+        } else {
+            self.pos.offset[0]
+        }
+    }
+}
+
+/// Maps a plain vertical mouse-wheel event over an overflowing horizontal tab strip to its next
+/// horizontal offset, matching upstream `resolveWorkspaceTabsWheelScroll`.
+pub(crate) fn resolve_tab_wheel_scroll(
+    current: f32,
+    max: f32,
+    viewport_width: f32,
+    ev: rune::WheelEvent,
+) -> Option<f32> {
+    if !max.is_finite() || max <= 0.0 {
+        return None;
+    }
+    if ev.touch || ev.mods.shift || ev.mods.ctrl || ev.dx != 0.0 {
+        return None;
+    }
+    let delta = if ev.page
+        && let Some(ticks) = ev.ticks
+        && viewport_width.is_finite()
+        && viewport_width > 0.0
+    {
+        -ticks * viewport_width
+    } else {
+        -ev.dy
+    };
+    if !delta.is_finite() || delta == 0.0 {
+        return None;
+    }
+    let current = current.clamp(0.0, max);
+    let next = (current + delta).clamp(0.0, max);
+    ((next - current).abs() > 1e-4).then_some(next)
+}
+
+#[track_caller]
+pub(crate) fn with_tab_wheel_scroll(viewport: El, key: String, state: &State, t: &Theme) -> El {
+    let wheel_state = state.tab_wheel_scroll(&key);
+    let observe_state = wheel_state.clone();
+    viewport
+        .chain_scroll_offset(move |pos| {
+            let mut st = observe_state.get();
+            st.observe(pos);
+            observe_state.set(st);
+        })
+        .with_scroll_bar_x(t)
+        .on_wheel(
+            move |state: &mut State, ev: rune::WheelEvent, tx: &mut Tx| {
+                if ev.touch || ev.mods.shift || ev.mods.ctrl || ev.dx != 0.0 {
+                    let mut st = wheel_state.get();
+                    st.clear_pending();
+                    wheel_state.set(st);
+                    return false;
+                }
+                let now = tx.clock();
+                let mut st = wheel_state.get();
+                let current = st.current_offset(now);
+                let Some(next) =
+                    resolve_tab_wheel_scroll(current, st.pos.max[0], st.pos.viewport[0], ev)
+                else {
+                    return false;
+                };
+                st.pending_target = Some(next);
+                st.pending_at = now;
+                st.pending_glide = ev.notch;
+                wheel_state.set(st);
+                if ev.notch {
+                    tx.scroll_to_glide(
+                        key.clone(),
+                        next,
+                        0.0,
+                        rune::ScrollGlide::new()
+                            .spring(rune::WheelCurve::FAST_START_SPRING)
+                            .hand(true)
+                            .pre_jump(false),
+                    );
+                } else {
+                    tx.scroll_to_x(key.clone(), next);
+                }
+                state.attention.activity();
+                tx.live_only();
+                true
+            },
+        )
+}
+
 pub(crate) fn content_width(element: El) -> El {
     let element = element.w_full();
     match metrics::content_max_width() {

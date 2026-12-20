@@ -2129,6 +2129,354 @@ fn tab_rail_scrolls_its_tabs_and_keeps_the_new_tab_button_reachable() {
 }
 
 #[test]
+fn resolve_tab_wheel_scroll_handles_direction_clamping_and_passthrough() {
+    use crate::view::resolve_tab_wheel_scroll;
+    use rune::WheelEvent;
+
+    assert_eq!(
+        resolve_tab_wheel_scroll(0.0, 0.0, 400.0, WheelEvent::new(0.0, -40.0)),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(0.0, f32::NAN, 400.0, WheelEvent::new(0.0, -40.0)),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(0.0, 200.0, 400.0, WheelEvent::new(0.0, -40.0)),
+        Some(40.0)
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(80.0, 200.0, 400.0, WheelEvent::new(0.0, 40.0)),
+        Some(40.0)
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(180.0, 200.0, 400.0, WheelEvent::new(0.0, -40.0)),
+        Some(200.0)
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(20.0, 200.0, 400.0, WheelEvent::new(0.0, 40.0)),
+        Some(0.0)
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(0.0, 200.0, 400.0, WheelEvent::new(0.0, 40.0)),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(200.0, 200.0, 400.0, WheelEvent::new(0.0, -40.0)),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(40.0, 200.0, 400.0, WheelEvent::new(-40.0, -40.0)),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(
+            40.0,
+            200.0,
+            400.0,
+            WheelEvent::new(0.0, -40.0).mods(Mods {
+                shift: true,
+                ..Default::default()
+            })
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(
+            40.0,
+            200.0,
+            400.0,
+            WheelEvent::new(0.0, -40.0).mods(Mods {
+                ctrl: true,
+                ..Default::default()
+            })
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(40.0, 200.0, 400.0, WheelEvent::new(0.0, -40.0).touch(true)),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(40.0, 200.0, 400.0, WheelEvent::new(0.0, 0.0)),
+        None
+    );
+    assert_eq!(
+        resolve_tab_wheel_scroll(
+            0.0,
+            800.0,
+            300.0,
+            WheelEvent::new(0.0, -250.0).page(true).ticks(Some(-1.0))
+        ),
+        Some(300.0)
+    );
+}
+
+#[test]
+fn tab_rail_scrolls_horizontally_on_vertical_wheel() {
+    use rune::WheelEvent;
+
+    let mut state = State::default();
+    let template = state.workspaces[0].agents[0].clone();
+    for index in 0..20 {
+        let mut agent = template.clone();
+        agent.id = format!("agent-extra-{index}");
+        agent.title = format!("Extra agent number {index}");
+        state.workspaces[0].agents.push(agent);
+    }
+    state.reconcile_workspace_tabs();
+    let mut rt = runtime(state);
+    rt.set_system_scroll_bars(rune::ScrollBars::Always);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let (viewport, _) = rt
+        .presented("workspace-tab-scroll")
+        .expect("tab scroll viewport");
+    let (last, _) = rt.presented("tab-agent-extra-19").expect("last tab");
+    assert!(
+        last[0] + last[2] > viewport[0] + viewport[2],
+        "expected tabs to overflow viewport: last={last:?} viewport={viewport:?}"
+    );
+    let initial_x = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    let x = viewport[0] + viewport[2] * 0.5;
+    let y = viewport[1] + viewport[3] * 0.5;
+
+    // Two rapid notched vertical wheel-down events stack cleanly.
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(x, y).notch(true));
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(x, y).notch(true));
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    let after_down = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    assert!(
+        (initial_x - after_down - 80.0).abs() < 1.0,
+        "expected ~80 pt left shift after two notches: initial={initial_x} after={after_down}"
+    );
+
+    // Notched vertical wheel-up scrolls back toward the start.
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(x, y).notch(true));
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    let after_up = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    assert!(
+        (initial_x - after_up - 40.0).abs() < 1.0,
+        "expected ~40 pt left shift after notch up: initial={initial_x} after={after_up}"
+    );
+
+    // Non-notched vertical wheel jumps immediately on the next frame.
+    rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x, y));
+    rt.frame(1.0 / 60.0);
+    let after_instant = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    assert!(
+        (initial_x - after_instant - 160.0).abs() < 1.0,
+        "expected ~160 pt left shift after -120 instant wheel: initial={initial_x} after={after_instant}"
+    );
+
+    // Vertical wheel over the horizontal scroll bar track also scrolls horizontally.
+    let (bar, _) = rt
+        .presented("workspace-tab-scroll-scroll-area/scroll-bar")
+        .expect("tab horizontal scroll bar");
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(bar[0] + bar[2] * 0.5, bar[1] + bar[3] * 0.5));
+    rt.frame(1.0 / 60.0);
+    let after_bar = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    assert!(
+        (initial_x - after_bar - 200.0).abs() < 1.0,
+        "expected ~200 pt left shift after wheel over scroll bar: initial={initial_x} after={after_bar}"
+    );
+
+    // Horizontal wheel passes through to Rune without double-scrolling.
+    rt.frame(0.2);
+    rt.wheel_event(WheelEvent::new(-60.0, 0.0).at(x, y));
+    rt.frame(1.0 / 60.0);
+    let after_dx = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    assert!(
+        (initial_x - after_dx - 260.0).abs() < 1.0,
+        "expected ~260 pt left shift after -60 horizontal wheel: initial={initial_x} after={after_dx}"
+    );
+
+    // Shift+wheel passes through to Rune without double-scrolling.
+    rt.frame(0.2);
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(x, y).mods(Mods {
+        shift: true,
+        ..Default::default()
+    }));
+    rt.frame(1.0 / 60.0);
+    let after_shift = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    assert!(
+        (initial_x - after_shift - 320.0).abs() < 1.0,
+        "expected ~320 pt left shift after Shift+wheel: initial={initial_x} after={after_shift}"
+    );
+
+    // Ctrl+wheel leaves horizontal offset unchanged.
+    rt.frame(0.2);
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(x, y).mods(Mods {
+        ctrl: true,
+        ..Default::default()
+    }));
+    rt.frame(1.0 / 60.0);
+    let after_ctrl = rt.presented("tab-agent-claude").expect("first tab").0[0];
+    assert!(
+        (after_ctrl - after_shift).abs() < 0.5,
+        "expected Ctrl+wheel to leave offset unchanged: before={after_shift} after={after_ctrl}"
+    );
+
+    assert!(
+        rt.live_only_warnings().is_empty(),
+        "{:#?}",
+        rt.live_only_warnings()
+    );
+}
+
+#[test]
+fn split_pane_tab_rail_scrolls_only_target_pane_on_vertical_wheel() {
+    use crate::state::{PaneDirection, WorkspaceTab, WorkspaceTabSlot};
+    use rune::WheelEvent;
+
+    let mut state = State::default();
+    let template = state.workspaces[0].agents[0].clone();
+    for index in 0..20 {
+        let mut agent = template.clone();
+        agent.id = format!("agent-extra-{index}");
+        agent.title = format!("Extra agent number {index}");
+        state.workspaces[0].agents.push(agent);
+    }
+    state.reconcile_workspace_tabs();
+    assert!(state.split_pane(PaneDirection::Right));
+    {
+        let layout = state
+            .workspace_tabs
+            .get_mut("ws-paseo")
+            .expect("workspace layout");
+        let pane1 = layout.focused_mut();
+        for id in 100..120 {
+            pane1
+                .slots
+                .push(WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }));
+        }
+    }
+    assert!(state.focus_pane(0));
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let (pane1_vp, _) = rt
+        .presented("pane-1-workspace-tab-scroll")
+        .expect("pane-1 tab scroll viewport");
+    let pane0_before = rt
+        .presented("pane-0-tab-agent-claude")
+        .expect("pane-0 tab")
+        .0[0];
+    let pane1_first_key = rt
+        .state
+        .workspace_tabs
+        .get("ws-paseo")
+        .and_then(|l| l.panes().find(|(p, _)| p.id == 1))
+        .and_then(|(p, _)| p.slots.first())
+        .map(|slot| match slot {
+            WorkspaceTabSlot::Agent(id) | WorkspaceTabSlot::PendingAgent(id) => {
+                format!("pane-1-tab-{id}")
+            }
+            WorkspaceTabSlot::Other(tab) => format!("pane-1-{}", tab.key()),
+        })
+        .expect("pane-1 first tab key");
+    let pane1_before = rt.presented(&pane1_first_key).expect("pane-1 first tab").0[0];
+
+    rt.wheel_event(WheelEvent::new(0.0, -80.0).at(
+        pane1_vp[0] + pane1_vp[2] * 0.5,
+        pane1_vp[1] + pane1_vp[3] * 0.5,
+    ));
+    rt.frame(1.0 / 60.0);
+
+    let pane0_after = rt
+        .presented("pane-0-tab-agent-claude")
+        .expect("pane-0 tab")
+        .0[0];
+    let pane1_after = rt.presented(&pane1_first_key).expect("pane-1 first tab").0[0];
+    assert!(
+        (pane1_before - pane1_after - 80.0).abs() < 1.0,
+        "expected pane-1 tabs to scroll left by ~80 pt: before={pane1_before} after={pane1_after}"
+    );
+    assert!(
+        (pane0_after - pane0_before).abs() < 0.5,
+        "expected pane-0 tabs to remain stationary: before={pane0_before} after={pane0_after}"
+    );
+    assert!(
+        rt.live_only_warnings().is_empty(),
+        "{:#?}",
+        rt.live_only_warnings()
+    );
+}
+
+#[test]
+fn explorer_tab_strip_scrolls_horizontally_on_vertical_wheel() {
+    use rune::WheelEvent;
+
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.explorer_open = true;
+    let template = state.plugin_runtime_snapshots[0].panels[0].clone();
+    for i in 0..6 {
+        let mut panel = template.clone();
+        panel.panel_id = format!("extra-{i}");
+        panel.title = format!("Explorer Panel {i}");
+        panel.location = "explorer".into();
+        panel.locations = vec!["explorer".into()];
+        panel.agent_id = None;
+        state.plugin_runtime_snapshots[0].panels.push(panel);
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let (viewport, _) = rt
+        .presented("explorer-tab-scroll")
+        .expect("explorer tab scroll viewport");
+    let (last, _) = rt
+        .presented("explorer-tab-local-example-extra-5")
+        .expect("last explorer tab");
+    assert!(
+        last[0] + last[2] > viewport[0] + viewport[2],
+        "expected explorer tabs to overflow: last={last:?} viewport={viewport:?}"
+    );
+    let initial_x = rt
+        .presented("explorer-tab-files")
+        .expect("files explorer tab")
+        .0[0];
+    let x = viewport[0] + viewport[2] * 0.5;
+    let y = viewport[1] + viewport[3] * 0.5;
+
+    rt.wheel_event(WheelEvent::new(0.0, -80.0).at(x, y));
+    rt.frame(1.0 / 60.0);
+    let after_down = rt
+        .presented("explorer-tab-files")
+        .expect("files explorer tab")
+        .0[0];
+    assert!(
+        (initial_x - after_down - 80.0).abs() < 1.0,
+        "expected explorer tabs to scroll left by ~80 pt: initial={initial_x} after={after_down}"
+    );
+
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(x, y));
+    rt.frame(1.0 / 60.0);
+    let after_up = rt
+        .presented("explorer-tab-files")
+        .expect("files explorer tab")
+        .0[0];
+    assert!(
+        (initial_x - after_up - 40.0).abs() < 1.0,
+        "expected explorer tabs to scroll back to ~40 pt: initial={initial_x} after={after_up}"
+    );
+    assert!(
+        rt.live_only_warnings().is_empty(),
+        "{:#?}",
+        rt.live_only_warnings()
+    );
+}
+
+#[test]
 fn mock_counter_tab_acts_for_its_own_plugin_whatever_settings_selected() {
     let mut state = State::default();
     scenes::settings_plugins_scene(&mut state);
