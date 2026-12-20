@@ -115,7 +115,7 @@ impl WorkspaceService {
                 request_id: request.request_id,
                 workspace_id: request.workspace_id,
                 script_name: request.script_name,
-                terminal_id: None.into(),
+                terminal_id: result.as_ref().ok().and_then(|s| s.terminal_id.clone()).into(),
                 error: result.err().into(),
             }),
         })
@@ -127,6 +127,7 @@ impl WorkspaceService {
 struct Runtime {
     stop: Option<watch::Sender<bool>>,
     service: Option<script_health::Service>,
+    terminal_id: Option<String>,
     exit_code: Option<i32>,
 }
 
@@ -259,7 +260,7 @@ impl Scripts {
                 Lifecycle::Stopped
             },
             exit_code: runtime.and_then(|r| r.exit_code).map(f64::from),
-            terminal_id: None,
+            terminal_id: runtime.and_then(|r| r.terminal_id.clone()),
             health: runtime
                 .filter(|_| running && config.service)
                 .and_then(|r| r.service.as_ref()?.health)
@@ -380,18 +381,19 @@ fn service_host(host: Option<std::net::IpAddr>) -> &'static str {
     }
 }
 
-fn service_env(cmd: &mut Command, plan: &Plan, name: &str, host: Option<std::net::IpAddr>) {
-    cmd.env("HOST", service_host(host));
+fn service_env(plan: &Plan, name: &str, host: Option<std::net::IpAddr>) -> Vec<(String, String)> {
+    let mut env = vec![("HOST".to_owned(), service_host(host).to_owned())];
     for (peer, port) in &plan.ports {
         let key = env_name(peer);
         let url = format!("http://localhost:{port}");
-        cmd.env(format!("PASEO_SERVICE_{key}_PORT"), port.to_string())
-            .env(format!("PASEO_SERVICE_{key}_URL"), &url);
+        env.push((format!("PASEO_SERVICE_{key}_PORT"), port.to_string()));
+        env.push((format!("PASEO_SERVICE_{key}_URL"), url.clone()));
         if peer == name {
-            cmd.env("PASEO_PORT", port.to_string())
-                .env("PASEO_URL", url);
+            env.push(("PASEO_PORT".to_owned(), port.to_string()));
+            env.push(("PASEO_URL".to_owned(), url));
         }
     }
+    env
 }
 
 impl WorkspaceUpdatePublisher {
@@ -703,26 +705,17 @@ impl WorkspaceService {
             .as_deref()
             .or(w.branch.as_deref())
             .unwrap_or_default();
-        let mut cmd = Command::new("bash");
-        cmd.args(["-c", &c.command])
-            .current_dir(&w.cwd)
-            .env_remove("BASH_ENV")
-            .env_remove("PASEO_PASSWORD")
-            .env("PASEO_SOURCE_CHECKOUT_PATH", source)
-            .env("PASEO_ROOT_PATH", source)
-            .env("PASEO_WORKTREE_PATH", root)
-            .env("PASEO_BRANCH_NAME", branch)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
+        let mut extra_env = vec![
+            ("PASEO_SOURCE_CHECKOUT_PATH".to_owned(), source.to_owned()),
+            ("PASEO_ROOT_PATH".to_owned(), source.to_owned()),
+            ("PASEO_WORKTREE_PATH".to_owned(), root.to_owned()),
+            ("PASEO_BRANCH_NAME".to_owned(), branch.to_owned()),
+        ];
         let port = match worktree_port(Path::new(root)) {
             Some(p) => p,
             None => free_port()?,
         };
-        cmd.env("PASEO_WORKTREE_PORT", port.to_string());
+        extra_env.push(("PASEO_WORKTREE_PORT".to_owned(), port.to_string()));
         let previous = {
             let mut state = scripts.state();
             if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
@@ -755,21 +748,55 @@ impl WorkspaceService {
                 branch,
             };
             let plan = scripts.registry.plan(previous, &config, &allocator).await?;
-            service_env(&mut cmd, &plan, name, self.inner.bound_host);
+            extra_env.extend(service_env(&plan, name, self.inner.bound_host));
             Some(plan)
         } else {
             None
         };
+        {
+            let state = scripts.state();
+            if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
+                return Err("Workspace is closing".into());
+            }
+            if plan.is_some() && !state.plans.contains_key(id) {
+                return Err(format!(
+                    "Workspace service port plan was released while being created for '{id}'"
+                ));
+            }
+        }
+        let session = self
+            .terminals()
+            .create(crate::services::terminal::CreateTerminal {
+                cwd: w.cwd.clone(),
+                workspace_id: id.to_owned(),
+                name: Some(name.to_owned()),
+                command: Some("bash".to_owned()),
+                args: vec!["-c".to_owned(), c.command.clone()],
+                size: None,
+                default_colors: None,
+                initial_palette_owner: None,
+                is_script: true,
+                extra_env,
+                remove_env: vec!["BASH_ENV".to_owned()],
+            })
+            .await?;
+        let reject = {
+            let state = scripts.state();
+            if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
+                Some("Workspace is closing".to_owned())
+            } else if plan.is_some() && !state.plans.contains_key(id) {
+                Some(format!(
+                    "Workspace service port plan was released while being created for '{id}'"
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(err) = reject {
+            session.kill_and_wait().await;
+            return Err(err);
+        }
         let mut state = scripts.state();
-        if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
-            return Err("Workspace is closing".into());
-        }
-        if plan.is_some() && !state.plans.contains_key(id) {
-            return Err(format!(
-                "Workspace service port plan was released while being created for '{id}'"
-            ));
-        }
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let service_port = plan.map(|mut plan| {
             plan.running.insert(name.into());
             let port = plan.ports[name];
@@ -782,33 +809,37 @@ impl WorkspaceService {
             });
         }
         let entries = state.workspaces.entry(id.into()).or_default();
-        #[cfg(unix)]
-        let pid = child.id().expect("just spawned");
+        let pid = session.pid();
+        let terminal_id = session.id.clone();
         let (cancel, mut stop) = watch::channel(false);
         let r = entries.entry(name.into()).or_default();
         r.service = service_port.and_then(|port| script_health::Service::new(port, w.cwd.clone()));
         r.stop = Some(cancel);
+        r.terminal_id = Some(terminal_id);
         r.exit_code = None;
         let script = self.inner.scripts.project(id, name, c, Some(r));
         let publisher = self.update_publisher();
         let name = name.to_owned();
+        let mut exited = session.wait_exited();
         tokio::spawn(async move {
             publisher.script_changed(&w).await;
-            let status = tokio::select! {
-                status = child.wait() => status,
-                _ = stop.changed() => {
-                    let _ = child.start_kill();
-                    child.wait().await
-                }
+            let stopped = tokio::select! {
+                _ = exited.wait_for(|done| *done) => false,
+                _ = stop.changed() => true,
             };
+            if stopped {
+                session.kill_and_wait().await;
+            }
             // A shell can exit with background jobs still in its process group.
             #[cfg(unix)]
-            let _ = Command::new("/bin/kill")
-                .arg("-KILL")
-                .arg(format!("-{pid}"))
-                .stderr(Stdio::null())
-                .status()
-                .await;
+            if let Some(pid) = pid {
+                let _ = Command::new("/bin/kill")
+                    .arg("-KILL")
+                    .arg(format!("-{pid}"))
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
             publisher
                 .inner
                 .scripts
@@ -832,7 +863,8 @@ impl WorkspaceService {
                     .unwrap();
                 r.stop = None;
                 r.service = None;
-                r.exit_code = status.ok().and_then(|s| s.code());
+                r.terminal_id = None;
+                r.exit_code = session.exit_code();
             }
             publisher.script_changed(&w).await;
         });

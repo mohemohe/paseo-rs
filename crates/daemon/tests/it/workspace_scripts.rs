@@ -96,8 +96,21 @@ async fn workspace_scripts() {
             "start_workspace_script_response",
         )
         .await;
-    assert_eq!(legacy.get("terminalId"), Some(&Value::Null));
+    assert!(legacy["terminalId"].is_string(), "{legacy}");
     assert!(legacy["error"].is_null(), "{legacy}");
+    let listed_terminals = client
+        .request(
+            json!({"type":"list_terminals_request","workspaceId":id}),
+            "list_terminals_response",
+        )
+        .await;
+    let script_terminal = listed_terminals["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == legacy["terminalId"])
+        .expect("script terminal should be listed");
+    assert_eq!(script_terminal["isScript"], true, "{script_terminal}");
     let event = observer.event("script_status_update").await;
     let port = &event["scripts"][1]["port"];
     let info = tokio::time::timeout(Duration::from_secs(5), async {
