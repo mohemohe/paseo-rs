@@ -107,7 +107,9 @@ fn download(url: &str) -> Option<Vec<u8>> {
         return None;
     }
     // Ignore curlrc and disable URL globbing so one source yields one response.
-    let mut child = Command::new("curl")
+    let mut command = Command::new("curl");
+    paseo_core::bounded_command::configure_background_command(&mut command);
+    let mut child = command
         .args([
             "--disable",
             "--globoff",

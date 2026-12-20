@@ -512,6 +512,7 @@ impl ManagedPluginSources {
                 "Running plugin build command"
             );
             let mut process = tokio::process::Command::new(program);
+            paseo_core::bounded_command::configure_background_command(process.as_std_mut());
             process
                 .args(args)
                 .current_dir(&candidate.directory)
@@ -1533,6 +1534,7 @@ pub(super) async fn run_process_with_stdin(
     timeout: Duration,
 ) -> Result<ProcessOutput, ProcessFailure> {
     let mut command = tokio::process::Command::new(program);
+    paseo_core::bounded_command::configure_background_command(command.as_std_mut());
     command
         .args(args)
         .stdin(if stdin.is_some() {

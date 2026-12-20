@@ -1036,6 +1036,7 @@ pub async fn probe_cli_version(
     env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new(executable);
+    crate::process::configure_background_command(&mut cmd);
     cmd.args(prefix_args)
         .arg("--version")
         .stdin(std::process::Stdio::null())

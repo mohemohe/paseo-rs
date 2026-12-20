@@ -48,7 +48,9 @@ pub trait ProcessRunner: Send + Sync {
         cwd: &Path,
         stdin: &[u8],
     ) -> io::Result<Output> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        crate::bounded_command::configure_background_command(&mut command);
+        let mut child = command
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -98,7 +100,9 @@ pub fn run_bounded_discarding_output(
 pub struct SystemProcessRunner;
 impl ProcessRunner for SystemProcessRunner {
     fn run(&self, program: &str, args: &[&str], cwd: &Path) -> io::Result<Output> {
-        Command::new(program).args(args).current_dir(cwd).output()
+        let mut command = Command::new(program);
+        crate::bounded_command::configure_background_command(&mut command);
+        command.args(args).current_dir(cwd).output()
     }
 }
 

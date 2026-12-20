@@ -13,7 +13,9 @@ use std::{
 pub(super) fn resolve(program: &Path, host: &str) -> Option<String> {
     const LIMIT: u64 = 1024 * 1024;
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    paseo_core::bounded_command::configure_background_command(&mut command);
+    let mut child = command
         .args(["-G", host])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

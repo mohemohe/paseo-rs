@@ -114,6 +114,7 @@ impl JsonRpcProcess {
     ) -> Result<(Self, mpsc::UnboundedReceiver<JsonRpcIncoming>), String> {
         let name = name.into();
         let mut cmd = Command::new(executable);
+        crate::process::configure_background_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -469,6 +470,7 @@ impl JsonlRpcProcess {
     ) -> Result<(Self, mpsc::UnboundedReceiver<JsonlRpcIncoming>), String> {
         let name = name.into();
         let mut cmd = Command::new(executable);
+        crate::process::configure_background_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())

@@ -1,5 +1,9 @@
 //! Thin executable entry point for the reusable desktop shell.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 
 fn main() {
     let args = std::env::args_os()

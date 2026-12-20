@@ -232,7 +232,9 @@ fn same_entry(a: &Path, b: &Path) -> io::Result<bool> {
 
 fn git_move(root: &Path, from: &str, to: &str) -> io::Result<bool> {
     let run = |args: &[&str]| {
-        Command::new("git")
+        let mut command = Command::new("git");
+        paseo_core::bounded_command::configure_background_command(&mut command);
+        command
             .current_dir(root)
             .env_remove("GIT_LITERAL_PATHSPECS")
             .args(args)

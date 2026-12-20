@@ -380,6 +380,7 @@ fn launch(
     reservation: Option<Reservation>,
     sink: TunnelSink,
 ) -> io::Result<Box<dyn TunnelHandle>> {
+    paseo_core::bounded_command::configure_background_command(command.as_std_mut());
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

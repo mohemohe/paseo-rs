@@ -723,6 +723,7 @@ async fn execute(
             return Err("Setup cancelled".into());
         }
         let mut shell = Command::new("bash");
+        paseo_core::bounded_command::configure_background_command(shell.as_std_mut());
         shell
             .args(["-c", &command])
             .current_dir(&workspace.cwd)

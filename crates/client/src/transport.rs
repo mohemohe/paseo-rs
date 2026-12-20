@@ -138,20 +138,22 @@ pub(crate) async fn open(
             daemon_port,
         } => {
             let request = request(&format!("ws://127.0.0.1:{daemon_port}/ws"), password)?;
-            let mut child =
-                Command::new(identity.ssh_program.as_deref().unwrap_or(Path::new("ssh")))
-                    .args(ssh_tunnel_args(
-                        user.as_deref(),
-                        host,
-                        *ssh_port,
-                        *daemon_port,
-                    ))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|e| ClientError::connect(format!("cannot start ssh: {e}")))?;
+            let mut command =
+                Command::new(identity.ssh_program.as_deref().unwrap_or(Path::new("ssh")));
+            paseo_core::bounded_command::configure_background_command(command.as_std_mut());
+            let mut child = command
+                .args(ssh_tunnel_args(
+                    user.as_deref(),
+                    host,
+                    *ssh_port,
+                    *daemon_port,
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| ClientError::connect(format!("cannot start ssh: {e}")))?;
             let stdin = child.stdin.take().expect("piped ssh stdin");
             let stdout = child.stdout.take().expect("piped ssh stdout");
             stderr = Some(tokio::spawn(stderr_tail(

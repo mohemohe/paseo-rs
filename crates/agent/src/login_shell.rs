@@ -153,7 +153,7 @@ async fn capture(
     if budget.is_zero() {
         return Err(Timeout);
     }
-    let mut child = command
+    let mut child = crate::process::configure_background_command(command)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())

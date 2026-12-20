@@ -377,6 +377,7 @@ fn load_ignored_paths(
     mut command: Command,
 ) -> HashSet<PathBuf> {
     let deadline = Instant::now() + Duration::from_secs(10);
+    paseo_core::bounded_command::configure_background_command(&mut command);
     super::process::strip_daemon_password(&mut command);
     command
         .stdin(Stdio::null())

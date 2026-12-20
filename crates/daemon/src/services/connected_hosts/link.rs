@@ -246,7 +246,9 @@ fn spawn_ssh(
     program: &Path,
 ) -> Result<(Box<dyn Stream>, Arc<SshProcess>), Error> {
     let command = ssh_command(target, program);
-    let mut child = Command::new(command.program)
+    let mut cmd = Command::new(command.program);
+    paseo_core::bounded_command::configure_background_command(cmd.as_std_mut());
+    let mut child = cmd
         .args(command.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

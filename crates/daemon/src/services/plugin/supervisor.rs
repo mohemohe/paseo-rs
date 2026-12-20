@@ -816,6 +816,7 @@ impl Supervisor {
 
     async fn run_child(&mut self, pending: &mut BTreeMap<u64, Pending>) -> Result<(), String> {
         let mut command = Command::new(&self.path);
+        paseo_core::bounded_command::configure_background_command(command.as_std_mut());
         crate::services::process::strip_daemon_password(command.as_std_mut());
         let mut child = command
             .stdin(Stdio::piped())

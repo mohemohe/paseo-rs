@@ -388,6 +388,7 @@ impl ProviderInstallationService {
         self.report(provider, OutputType::Message, format!("Running {line}\n"))
             .await;
         let mut updater = tokio::process::Command::new(executable);
+        paseo_core::bounded_command::configure_background_command(updater.as_std_mut());
         updater
             .args(command.args)
             .envs(paseo_agent::login_shell::child_env())
@@ -773,6 +774,7 @@ async fn command_probe(program: &str, args: [&str; 2]) -> (String, String) {
     }
 
     let mut command = tokio::process::Command::new(program);
+    paseo_core::bounded_command::configure_background_command(command.as_std_mut());
     command.envs(paseo_agent::login_shell::child_env());
     super::process::strip_daemon_password(command.as_std_mut());
     let mut child = match command

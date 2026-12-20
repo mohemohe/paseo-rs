@@ -21,6 +21,7 @@ impl Allocator<'_> {
             let prefix = format!("Service port script '{program}'");
             let args = [name, self.workspace_id, self.branch, self.cwd];
             let mut cmd = Command::new(program);
+            paseo_core::bounded_command::configure_background_command(cmd.as_std_mut());
             cmd.current_dir(self.cwd)
                 .args(args)
                 .env_remove("BASH_ENV")

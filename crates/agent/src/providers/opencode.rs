@@ -337,6 +337,7 @@ async fn resolve_server(
     drop(listener);
 
     let mut cmd = Command::new(&executable);
+    crate::process::configure_background_command(&mut cmd);
     cmd.args(args)
         .args([
             "serve",

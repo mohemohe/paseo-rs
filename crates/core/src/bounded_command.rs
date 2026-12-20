@@ -30,6 +30,21 @@ pub struct BoundedOutput {
     pub stderr: Vec<u8>,
 }
 
+/// Win32 `CREATE_NO_WINDOW` process creation flag.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Prevents console-subsystem child processes from opening a console window
+/// (such as Windows Terminal) when spawned from a Windows GUI process.
+pub fn configure_background_command(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Runs `command` (program, arguments, cwd and environment already set),
 /// feeding `stdin` when given and closing it otherwise, and captures its
 /// output. A spawn failure is returned as is; a command that has not exited and
@@ -142,7 +157,7 @@ fn run_bounded(
 ) -> io::Result<BoundedOutput> {
     let deadline = Instant::now() + timeout;
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
+    let mut child = configure_background_command(command)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -235,6 +250,16 @@ mod tests {
         .expect_err("held pipe");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn configure_background_command_allows_execution() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "true"]);
+        let status = configure_background_command(&mut command)
+            .status()
+            .expect("sh runs");
+        assert!(status.success());
     }
 
     #[test]
