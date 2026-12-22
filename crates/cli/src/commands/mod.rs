@@ -16,6 +16,7 @@ pub mod hooks;
 pub mod permit;
 pub mod plugin;
 mod plugin_scaffold;
+mod plugin_update;
 pub mod project;
 pub mod provider;
 pub mod schedule;

@@ -231,22 +231,61 @@ fn plugin_init_json_runs_without_daemon() {
         serde_json::from_slice(&fs::read(directory.join("paseo-plugin.json")).unwrap()).unwrap();
     assert_eq!(manifest["id"], "hello-1");
     assert_eq!(manifest["requirements"]["paseo"], ">=0.22.0");
-    let output = run_cli(home.path(), &["plugin", "install", ".", "--ref", "main"]);
-    assert!(!output.status.success());
-    assert!(stderr_text(&output).contains("Plugin --ref is only valid for Git sources"));
 }
 
-#[test]
-fn remote_plugin_sources_are_rejected_before_connecting() {
-    let home = tempfile::tempdir().expect("create temporary paseo home");
-    let args = ["plugin", "install", "https://example.invalid/plugin.git"];
-    let output = run_cli(home.path(), &args);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = stderr_text(&output);
-    assert!(
-        stderr.contains("remote plugin sources are not supported"),
-        "missing remote-source rejection: {stderr}"
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_git_plugin_installs_at_a_ref_and_updates_after_review() {
+    let home = TempDir::new().unwrap();
+    write_plugins_enabled_config(&home);
+    let repo = home.path().join("repo");
+    copy_directory(&local_plugin_fixture(), &repo);
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        stdout_text(&output).trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "first"]);
+    let first = git(&["rev-parse", "HEAD"]);
+    let source = format!("file://{}", repo.display());
+
+    let handle = start_test_daemon(&home).await;
+    let run = async |args: &[&str]| run_cli_async(home.path(), args).await;
+    let json = |output: &Output| serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    let install = ["--json", "plugin", "install", &source, "--ref", "main"];
+    let installed = run(&install).await;
+    fs::write(repo.join("NOTES.md"), "second").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "second"]);
+    let second = git(&["rev-parse", "HEAD"]);
+    let check = run(&["--json", "plugin", "update", "local-example", "--check"]).await;
+    let unconfirmed = run(&["plugin", "update", "local-example"]).await;
+    let updated = run(&["--json", "plugin", "update", "--all", "--yes"]).await;
+    let missing = run(&["plugin", "update", "not-installed", "--check"]).await;
+    shutdown_test_daemon(handle).await;
+
+    assert_success(&installed, &install);
+    assert_eq!(json(&installed)["installation"]["currentRevision"], *first);
+    assert_success(&check, &["plugin", "update", "--check"]);
+    assert_eq!(json(&check)[0]["outcome"], "update");
+    assert_eq!(json(&check)[0]["target"]["commit"], *second);
+    assert_eq!(unconfirmed.status.code(), Some(1));
+    let stderr = stderr_text(&unconfirmed);
+    assert!(stderr.contains(&format!("{first} → {second}")), "{stderr}");
+    assert!(stderr.contains("rerun with --yes"), "{stderr}");
+    assert_success(&updated, &["plugin", "update", "--all", "--yes"]);
+    assert_eq!(json(&updated)[0]["outcome"], "updated");
+    assert_eq!(
+        json(&updated)[0]["plugin"]["installation"]["currentRevision"],
+        *second
     );
+    assert_eq!(missing.status.code(), Some(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

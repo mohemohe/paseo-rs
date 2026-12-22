@@ -17,7 +17,7 @@ The MVP vertical slice for macOS contains:
 - multi-provider support matching upstream Paseo defaults (`claude`, `codex`, `copilot`, `opencode`, `pi`, `omp` disabled by default, `antigravity`, `muse`), opt-in bundled ACP providers (`fx`, `goose`, `hermes`, `hoplite`), adding/removing catalog ACP providers via Settings → プロバイダー, and custom providers via `config.json` or `paseo-rs provider add` / `paseo-rs provider remove`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugins that register a provider or a usage source, or use Node.js built-ins or the Node-side SDK run in an embedded Node-compatible host. Plugin RPCs support subscriptions and binary results and events; the host API covers the upstream lifecycle hooks, settings, providers, usage sources, tunnel providers, React hooks and components, React Native primitives, React Query `useMutation`, AbortController/AbortSignal, and a broad Zod subset. `paseo-harness` and the upstream bundled server plugins compile and load.
 
-Not implemented: arbitrary npm packages, general CommonJS, computed dynamic imports, full React/React Native parity, remote plugin sources, relay/Hub/pairing, E2EE, daemon-side TLS, and Windows named pipes.
+Not implemented: arbitrary npm packages, general CommonJS, computed dynamic imports, full React/React Native parity, relay/Hub/pairing, E2EE, daemon-side TLS, and Windows named pipes.
 
 ## Dependency pins
 
@@ -139,7 +139,7 @@ target/debug/paseo-rs plugin ls
 target/debug/paseo-rs plugin logs local-example
 ```
 
-Only local directory sources are accepted; write relative paths with a leading `./` or `../` (a bare `tests/...` is treated as a remote source and rejected). The daemon loads the plugin from that directory in place. Installation prints a trust warning: plugin server code runs unsandboxed on the daemon host, so only install directories you trust.
+Write a relative directory with a leading `./` or `../`; the daemon loads the plugin from that directory in place. Other sources are fetched by the daemon host: `owner/slug` or `host/owner/slug` from a plugin registry, `git:owner/repo` or a Git URL (`--ref` picks a branch, tag or commit), and `npm:package`. `plugin update <id>` or `--all` shows what would change and asks before installing it. Installation prints a trust warning: plugin server code runs unsandboxed on the daemon host, so only install plugins you trust.
 
 ### 5. Launch the desktop app
 
@@ -236,7 +236,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
 - `usage [ls] [--agent <id>] [--refresh]`
 - `usage inspect <report-id> [--refresh]`
-- `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
+- `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>] [--ref <ref>]`, `plugin update <id>|--all [--check] [--yes] [--ref <ref>|--version <version>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
 
 `agent ls` lists active agents across directories without filtering by the current directory. `--global` drops the active scope. `--background` includes background agents and agents in background workspaces. `--all` also includes archived agents. Both inclusion flags require the host feature `backgroundWorkspaces`. JSON rows include `background` and, when supplied, `backgroundWork` and `waitingOn`.
 

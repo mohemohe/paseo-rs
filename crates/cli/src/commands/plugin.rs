@@ -49,8 +49,10 @@ pub fn command() -> Command {
                         .long("ref")
                         .help("Git branch, tag, or commit"),
                 )
-                .about("Trust and install a plugin from a local directory")
-                .arg(Arg::new("source").index(1).required(true))
+                .about("Trust and install a plugin from a registry, directory, Git repository, or npm package")
+                .arg(Arg::new("source").index(1).required(true).help(
+                    "Registry owner/slug or host/owner/slug, host directory, explicit git:owner/repo or Git URL, or npm: source",
+                ))
                 .arg(
                     Arg::new("id")
                         .long("id")
@@ -59,7 +61,8 @@ pub fn command() -> Command {
                         .num_args(1)
                         .action(ArgAction::Set),
                 ),
-        );
+        )
+        .subcommand(super::plugin_update::command());
     for action in ["enable", "disable", "reload", "remove"] {
         plugin = plugin.subcommand(
             Command::new(action)
@@ -86,6 +89,7 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
             args.get_one::<String>("id").map(String::as_str),
         ),
         Some(("install", submatches)) => install(submatches, global).await,
+        Some(("update", submatches)) => super::plugin_update::run(submatches, global).await,
         Some(("enable", submatches)) => {
             mutate(required_id(submatches)?, global, Mutation::Enable).await
         }
@@ -173,16 +177,15 @@ async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
         .get_one::<String>("source")
         .map(String::as_str)
         .ok_or_else(|| CliError::new("INVALID_OPTIONS", "plugin source is required"))?;
-    let source = local_source(
+    let source = source_reference(
         source,
         matches.get_one::<String>("path").map(String::as_str),
     )?;
-    if matches.get_one::<String>("ref").is_some() {
-        return Err(CliError::new(
-            "INVALID_OPTIONS",
-            "Plugin --ref is only valid for Git sources",
-        ));
-    }
+    let git_ref = matches
+        .get_one::<String>("ref")
+        .map(|value| NonEmptyString::new(value.as_str()))
+        .transpose()
+        .map_err(|error| CliError::new("INVALID_OPTIONS", error))?;
     let id = matches
         .get_one::<String>("id")
         .map(|id| validated_plugin_id(id))
@@ -193,7 +196,7 @@ async fn install(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
             request_id: request_id.clone(),
             source,
             id,
-            r#ref: None,
+            r#ref: git_ref,
             plugin_path: None,
         }));
     let response = daemon_request(global, message, &request_id).await?;
@@ -260,11 +263,11 @@ fn print_plugin(plugin: &PluginListItem) -> Result<(), CliError> {
     })
 }
 
-fn json_output_error(error: serde_json::Error) -> CliError {
+pub(super) fn json_output_error(error: serde_json::Error) -> CliError {
     CliError::unknown(format!("failed to render JSON output: {error}"))
 }
 
-fn validated_plugin_id(value: &str) -> Result<PluginId, CliError> {
+pub(super) fn validated_plugin_id(value: &str) -> Result<PluginId, CliError> {
     PluginId::new(value).map_err(|error| CliError::new("INVALID_OPTIONS", error))
 }
 
@@ -285,18 +288,18 @@ fn portable_plugin_path(path: &str) -> bool {
                 .all(|part| !matches!(part, "" | "." | "..")))
 }
 
-fn local_source(source: &str, legacy_path: Option<&str>) -> Result<NonEmptyString, CliError> {
+/// A directory is resolved here, since only this side knows the caller's directory. The daemon
+/// parses every other source.
+fn source_reference(source: &str, legacy_path: Option<&str>) -> Result<NonEmptyString, CliError> {
     let (base, suffix) = match source.rsplit_once(':') {
         Some((base, path)) if portable_plugin_path(path) => (base, Some(path)),
         _ => (source, None),
     };
-    if !looks_like_directory_source(base) {
-        return Err(CliError::new(
-            "REMOTE_PLUGIN_SOURCE_UNSUPPORTED",
-            "remote plugin sources are not supported; install a local directory",
-        ));
-    }
-    let mut resolved = resolve_plugin_directory(base);
+    let (mut resolved, suffix) = if looks_like_directory_source(base) {
+        (resolve_plugin_directory(base), suffix)
+    } else {
+        (source.to_owned(), None)
+    };
     for path in suffix.into_iter().chain(legacy_path) {
         if !portable_plugin_path(path) {
             return Err(CliError::new(
@@ -333,7 +336,7 @@ fn looks_like_directory_source(source: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-fn unexpected_response(expected: &str) -> CliError {
+pub(super) fn unexpected_response(expected: &str) -> CliError {
     CliError::new(
         "DAEMON_PROTOCOL_ERROR",
         format!("expected {expected} from daemon"),
@@ -457,11 +460,13 @@ mod tests {
     fn plugin_source_resolves_base_before_adding_suffix() {
         let expected = format!("{}:plugins/demo", resolve_path_string("."));
         assert_eq!(
-            local_source(".:plugins/demo", None).unwrap().as_str(),
+            source_reference(".:plugins/demo", None).unwrap().as_str(),
             expected
         );
         assert_eq!(
-            local_source(".", Some("plugins/demo")).unwrap().as_str(),
+            source_reference(".", Some("plugins/demo"))
+                .unwrap()
+                .as_str(),
             expected
         );
         for source in [
@@ -470,10 +475,23 @@ mod tests {
             "/repo:.",
             "/repo:../bad",
         ] {
-            assert_eq!(local_source(source, None).unwrap().as_str(), source);
+            assert_eq!(source_reference(source, None).unwrap().as_str(), source);
+        }
+        for source in [
+            "acme/plugin",
+            "git:acme/plugin:plugins/demo",
+            "npm:@acme/plugin@^1",
+            "git@example.org:acme/plugin.git",
+            "https://example.org/acme/plugin.git",
+        ] {
+            assert_eq!(source_reference(source, None).unwrap().as_str(), source);
+            assert_eq!(
+                source_reference(source, Some("demo")).unwrap().as_str(),
+                format!("{source}:demo")
+            );
         }
         for path in ["", "/abs", "../bad", "a//b", "a:bad", r"a\..\b"] {
-            assert!(local_source(".", Some(path)).is_err());
+            assert!(source_reference(".", Some(path)).is_err());
         }
     }
 }

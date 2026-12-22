@@ -3217,7 +3217,9 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
         SessionInboundMessage::ArchiveWorkspace { .. }
         | SessionInboundMessage::ProjectRemove(_) => None,
         SessionInboundMessage::PluginSourceInstall(_)
-        | SessionInboundMessage::PluginDirectoryInstall(_) => Some(PLUGIN_SOURCE_TIMEOUT),
+        | SessionInboundMessage::PluginDirectoryInstall(_)
+        | SessionInboundMessage::PluginSourceUpdatePreview(_)
+        | SessionInboundMessage::PluginSourceUpdateApply(_) => Some(PLUGIN_SOURCE_TIMEOUT),
         // The workspace lane must wait for filesystem work that outlives a socket timeout.
         SessionInboundMessage::FsEntryDuplicate(_) | SessionInboundMessage::FsEntryDelete(_) => {
             None
