@@ -186,7 +186,7 @@ fn workspace_create_request(request_id: String, path: &Path) -> SessionInboundMe
     }))
 }
 
-fn agent_create_request(
+pub(crate) fn agent_create_request(
     request_id: String,
     workspace_id: &str,
     cwd: &Path,
@@ -1093,6 +1093,7 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     bridge
         .commands
         .send(BridgeCommand::DispatchPluginUiEvent {
+            payload: None,
             plugin_id: "local-example".to_owned(),
             panel_id: initial_tree.panel_id.clone(),
             revision: initial_tree.revision,

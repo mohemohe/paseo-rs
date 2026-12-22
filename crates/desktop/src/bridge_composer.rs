@@ -28,7 +28,7 @@ use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT};
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
-    ProviderNotice, SendDispatch, ThinkingChoice, ToggleControl, UploadedFile,
+    ProviderNotice, SendDispatch, SessionReport, ThinkingChoice, ToggleControl, UploadedFile,
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::timeline::NoticeLevel;
@@ -1555,10 +1555,16 @@ pub(crate) fn agent_config(snapshot: &AgentSnapshot) -> AgentConfig {
             (max > 0.0).then(|| ContextUsage {
                 used_tokens: used.max(0.0).round() as u64,
                 max_tokens: max.round() as u64,
-                cost_micros: usage
-                    .total_cost_usd
-                    .map(|cost| (cost.max(0.0) * 1_000_000.0).round() as u64),
             })
+        }),
+        session: Box::new(SessionReport {
+            cost_micros: snapshot
+                .last_usage
+                .as_ref()
+                .and_then(|usage| usage.total_cost_usd)
+                .map(|cost| (cost.max(0.0) * 1_000_000.0).round() as u64),
+            metrics: snapshot.session_metrics.clone().unwrap_or_default(),
+            usage_scope_key: snapshot.usage_scope_key.clone(),
         }),
     }
 }

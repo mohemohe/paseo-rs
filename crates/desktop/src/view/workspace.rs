@@ -1751,6 +1751,7 @@ impl WorkspaceView<'_> {
                             ChipParts {
                                 glyph: TabGlyph::Static(&icons::SQUARE_PEN),
                                 status: AgentStatus::Streaming,
+                                waiting: false,
                                 close: None,
                             },
                             if focused {
@@ -1901,18 +1902,11 @@ fn reorderable_strip(
         })
 }
 
-pub(crate) fn provider_icon(provider: &str) -> &'static Icon {
-    if provider.eq_ignore_ascii_case("claude code") || provider.eq_ignore_ascii_case("claude") {
-        &icons::CLAUDE
-    } else {
-        &icons::BOT
-    }
-}
-
 /// The status a tab announces next to its title (upstream's sidebar status buckets); an idle
 /// agent announces none.
-fn status_text(lang: Lang, status: AgentStatus) -> Option<&'static str> {
+fn status_text(lang: Lang, status: AgentStatus, waiting: bool) -> Option<&'static str> {
     match status {
+        AgentStatus::Idle if waiting => Some(tr(lang, "待機中")),
         AgentStatus::Idle => None,
         AgentStatus::Streaming => Some(tr(lang, "実行中")),
         AgentStatus::WaitingForPermission => Some(tr(lang, "入力待ち")),
@@ -1948,10 +1942,28 @@ pub(super) fn running_ring(key: &str, size: f32, t: &Theme) -> El {
         )
 }
 
-/// Upstream `StatusIcon`'s corner mark on a 14 pt tab glyph: a running ring, the amber
+/// The still, dashed ring of something waiting on work it started.
+pub(super) fn waiting_ring(t: &Theme) -> El {
+    icon(&icons::WAITING_MARK, 10.0).color(t.status_dot_running)
+}
+
+/// Upstream `StatusIcon`'s corner mark on a 14 pt tab glyph: a running or waiting ring, the amber
 /// needs-input alert, or the red failed dot, each knocked out of the chip's surface.
-fn status_mark(key: &str, status: AgentStatus, backdrop: Color, t: &Theme) -> Option<El> {
+fn status_mark(
+    key: &str,
+    status: AgentStatus,
+    waiting: bool,
+    backdrop: Color,
+    t: &Theme,
+) -> Option<El> {
     let mark = match status {
+        AgentStatus::Idle if waiting => el()
+            .pin(None, None, Some(-5.0), Some(-5.0))
+            .size(14.0, 14.0)
+            .center()
+            .radius(7.0)
+            .fill(backdrop)
+            .child(waiting_ring(t)),
         AgentStatus::Idle => return None,
         AgentStatus::Streaming => el()
             .pin(None, None, Some(-5.0), Some(-5.0))
@@ -1980,12 +1992,15 @@ fn status_mark(key: &str, status: AgentStatus, backdrop: Color, t: &Theme) -> Op
 enum TabGlyph<'a> {
     Static(&'static Icon),
     Plugin(&'a State, Option<&'a paseo_plugin_ui::PluginIcon>),
+    Provider(&'a str, Option<&'a str>),
 }
 
 /// What a tab chip shows besides its title.
 struct ChipParts<'a> {
     glyph: TabGlyph<'a>,
     status: AgentStatus,
+    /// An idle agent whose own work, or an agent it awaits, still runs.
+    waiting: bool,
     /// The tab the close control closes, and the control's label, for tabs that can be closed.
     close: Option<(WorkspaceTabSlot, String)>,
 }
@@ -2013,7 +2028,7 @@ fn tab_chip(
     } else {
         t.foreground_muted
     };
-    let accessible = match status_text(lang, parts.status) {
+    let accessible = match status_text(lang, parts.status, parts.waiting) {
         Some(status) => format!("{label}, {status}"),
         None => label.clone(),
     };
@@ -2029,8 +2044,15 @@ fn tab_chip(
                 crate::plugin_icons::glyph(state, source, metrics::ICON_SM, ink)
                     .key(format!("{key}-plugin-icon"))
             }
+            TabGlyph::Provider(provider, host) => {
+                crate::plugin_icons::agent_provider_glyph(provider, host, metrics::ICON_SM, ink)
+                    .key(format!(
+                        "{key}-{}",
+                        crate::plugin_icons::agent_provider_key(provider)
+                    ))
+            }
         });
-    if let Some(mark) = status_mark(&key, parts.status, rest, t) {
+    if let Some(mark) = status_mark(&key, parts.status, parts.waiting, rest, t) {
         glyph.push_child(mark);
     }
     let mut chip = row()
@@ -2111,17 +2133,19 @@ fn agent_tab(
 ) -> El {
     let workspace_id = workspace.id.clone();
     let agent_id = agent.id.clone();
-    let help = match status_text(lang, agent.status) {
+    let help = match status_text(lang, agent.status, agent.waiting_on > 0) {
         Some(status) => format!("{} · {} · {status}", agent.provider, agent.title),
         None => format!("{} · {}", agent.provider, agent.title),
     };
+    let host = (!workspace.server_id.is_empty()).then_some(workspace.server_id.as_str());
     tab_chip(
         lang,
         pane_key(id, &format!("tab-{}", agent.id)),
         agent.title.clone(),
         ChipParts {
-            glyph: TabGlyph::Static(provider_icon(&agent.provider)),
+            glyph: TabGlyph::Provider(&agent.provider, host),
             status: agent.status,
+            waiting: agent.waiting_on > 0,
             close: Some((
                 WorkspaceTabSlot::Agent(agent.id.clone()),
                 trf(lang, "{0}を閉じる", &[&agent.title]),
@@ -2180,7 +2204,7 @@ fn other_tab(
             let agent = &state.history_controls.archived_tabs[agent_id].session;
             (
                 agent.title.clone(),
-                TabGlyph::Static(provider_icon(&agent.provider)),
+                TabGlyph::Provider(&agent.provider, None),
             )
         }
         WorkspaceTab::WorkingDiff => (
@@ -2239,6 +2263,7 @@ fn other_tab(
         ChipParts {
             glyph,
             status,
+            waiting: false,
             close: Some((
                 WorkspaceTabSlot::Other(tab.clone()),
                 trf(lang, "{0}を閉じる", &[&title]),
@@ -2361,10 +2386,14 @@ fn new_tab_menu(
             );
         }
         menu = menu.item(
-            MenuItem::new(crate::i18n::tr_en(lang, "プロファイルを編集", "Edit profiles"))
-                .key(pane_key(id, "new-tab-edit-terminal-profiles"))
-                .icon(&icons::SETTINGS)
-                .on_select(crate::terminal::edit_profiles),
+            MenuItem::new(crate::i18n::tr_en(
+                lang,
+                "プロファイルを編集",
+                "Edit profiles",
+            ))
+            .key(pane_key(id, "new-tab-edit-terminal-profiles"))
+            .icon(&icons::SETTINGS)
+            .on_select(crate::terminal::edit_profiles),
         );
     }
     menu.on_close(|state: &mut State| set_open_menu(state, None))

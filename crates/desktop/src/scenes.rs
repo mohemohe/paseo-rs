@@ -5,7 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use paseo_plugin_ui::{ComposerPillContribution, HostComponentKind, NeutralNode, NeutralUiTree};
+use paseo_plugin_ui::{
+    ComposerPillBehavior, ComposerPillContribution, ComposerSurface, HostComponentKind,
+    NeutralNode, NeutralUiTree,
+};
 use paseo_protocol::{AgentMetric, AgentMetricTone};
 use serde_json::{Value, json};
 
@@ -195,6 +198,7 @@ fn composer_tracks_scene(state: &mut State) {
         "Release notes",
     ];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        row_badges: Vec::new(),
         plugin_id: "checks".to_owned(),
         error: None,
         last_shutdown_cleanup_invoked: false,
@@ -203,6 +207,7 @@ fn composer_tracks_scene(state: &mut State) {
         command_center_items: Vec::new(),
         attachment_sources: Vec::new(),
         timeline: Default::default(),
+        composer: Default::default(),
         composer_pills: checks
             .into_iter()
             .enumerate()
@@ -214,9 +219,102 @@ fn composer_tracks_scene(state: &mut State) {
                 title: title.to_owned(),
                 icon: None,
                 label: None,
+                ..Default::default()
             })
             .collect(),
     }];
+}
+
+/// A pill of each kind, with a plugin's popover open over the one that shows a countdown.
+fn composer_plugin_popover_scene(state: &mut State) {
+    composer_tracks_scene(state);
+    let agent = state.selected_agent.clone();
+    let workspace = state.selected_workspace.clone();
+    state.set_agent_status(&workspace, &agent, AgentStatus::Streaming);
+    state.set_agent_status(&workspace, "agent-review", AgentStatus::Error);
+    if let Some(agent) = state.agent_by_id_mut(&agent) {
+        agent.background_count = 1;
+        agent.timeline.push(TimelineEntry {
+            id: "tasks".into(),
+            kind: TimelineKind::Todo,
+            title: "2件のタスクを作成".into(),
+            todos: serde_json::from_value(json!([
+                {"text":"検索条件を確認する","completed":true},
+                {"text":"テストを実行する","completed":false}
+            ]))
+            .expect("scene tasks"),
+            ..Default::default()
+        });
+    }
+    // The trees a countdown plugin drew, from its component icon and popover content.
+    let trees: serde_json::Value =
+        serde_json::from_str(include_str!("scenes/countdown_pill.json")).expect("scene trees");
+    let tree = |name: &str, instance_id| {
+        std::sync::Arc::new(NeutralUiTree {
+            panel_id: name.to_owned(),
+            instance_id,
+            revision: 1,
+            root: serde_json::from_value(trees[name].clone()).expect("scene tree"),
+        })
+    };
+    let pill = |id: &str, title: &str, label: &str| ComposerPillContribution {
+        key: id.to_owned(),
+        id: id.to_owned(),
+        workspace_id: workspace.clone(),
+        agent_id: agent.clone(),
+        title: title.to_owned(),
+        label: Some(label.to_owned()),
+        ..Default::default()
+    };
+    let popover = ComposerSurface::PillPopover {
+        key: "countdown".to_owned(),
+        path: Vec::new(),
+    };
+    let plugin = &mut state.plugin_runtime_snapshots[0];
+    plugin.composer_pills = vec![
+        ComposerPillContribution {
+            icon: Some(paseo_plugin_ui::PluginIcon::Named("Gauge".to_owned())),
+            ..pill("tps", "TTFT 1.00s", "42.3 TPS")
+        },
+        ComposerPillContribution {
+            component_icon: true,
+            behavior: ComposerPillBehavior::Popover,
+            ..pill("countdown", "Claude Code prompt cache countdown", "45:00")
+        },
+    ];
+    plugin.composer.surfaces = [
+        (
+            ComposerSurface::Icon {
+                key: "countdown".to_owned(),
+            },
+            Ok(tree("icon", 1)),
+        ),
+        (popover.clone(), Ok(tree("popover", 2))),
+    ]
+    .into();
+    state.show_plugin_pill("checks", popover, None);
+}
+
+/// The subagent list open over its pill, from inside a subagent of another agent.
+fn composer_subagents_scene(state: &mut State) {
+    composer_plugin_popover_scene(state);
+    state.close_plugin_pill();
+    let provider = |id: &str, title: &str, status: &str| {
+        serde_json::from_value(json!({
+            "id": id, "parentAgentId": state.selected_agent, "provider": "claude",
+            "title": "Explore", "description": title, "status": status, "toolCallId": null,
+            "createdAt": "2026-12-12T12:00:00Z", "updatedAt": "2026-12-12T12:00:00Z"
+        }))
+        .expect("scene subagent")
+    };
+    let rows = [
+        provider("research", "変更箇所を調査する", "running"),
+        provider("done", "既存のテストを確認する", "completed"),
+    ];
+    for row in rows {
+        state.apply_track(crate::bridge::TrackEvent::Upsert(row));
+    }
+    state.open_menu = Some(ShellMenu::Subagents);
 }
 
 fn composer_cancelling_scene(state: &mut State) {
@@ -280,6 +378,7 @@ fn connected_hosts_scene(state: &mut State) {
     crate::state::apply_server_info(
         state,
         crate::state::ServerInfoView {
+            machine_kind: None,
             server_id: "demo".into(),
             hostname: Some("MacBook Pro".into()),
             desktop_managed: true,
@@ -433,6 +532,9 @@ pub(crate) fn settings_plugins_scene(state: &mut State) {
         status: PluginStatus::Failed,
         directory: "plugins/scratch-notes".to_owned(),
         error: Some("server entry failed to load: SyntaxError: Unexpected token (3:14)".to_owned()),
+        description: Some("Markdown notes for the workspace".to_owned()),
+        icon: None,
+        media: Vec::new(),
     });
     state.plugin_logs.insert(
         MOCK_COUNTER_PLUGIN_ID.to_owned(),
@@ -572,6 +674,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     state.set_plugin_approval(MOCK_COUNTER_PLUGIN_ID, true);
     let workspace_id = state.selected_workspace.clone();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        row_badges: Vec::new(),
         plugin_id: "local-example".to_owned(),
         error: None,
         last_shutdown_cleanup_invoked: false,
@@ -592,6 +695,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         attachment_sources: Vec::new(),
         timeline: Default::default(),
         composer_pills: Vec::new(),
+        composer: Default::default(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
 }
@@ -682,6 +786,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
     };
     state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        row_badges: Vec::new(),
         plugin_id: plugin_id.into(),
         error: None,
         last_shutdown_cleanup_invoked: false,
@@ -691,6 +796,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
         attachment_sources: vec![],
         timeline: Default::default(),
         composer_pills: vec![],
+        composer: Default::default(),
     }];
 }
 
@@ -910,11 +1016,65 @@ pub(crate) fn command_center_scene(state: &mut State) {
     crate::sidebar_actions::toggle_command_center(state);
 }
 
+/// The palette's アーカイブ済み tab: more agents than its preview lists, then workspaces.
+fn command_center_archived(state: &mut State) {
+    command_center_scene(state);
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
+        ..Default::default()
+    });
+    let agents = [
+        "ブックマーク同期の不具合を調査",
+        "スクロール位置の復元を修正",
+        "通知設定の文言を見直し",
+        "依存ライブラリを更新",
+        "リリースノートの下書き",
+        "起動時間を計測",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, title)| crate::state::HistoryEntry {
+        archive: None,
+        has_workspace_placement: true,
+        agent_id: format!("archived-{index}"),
+        workspace_id: Some(state.selected_workspace.clone()),
+        title: title.into(),
+        provider: "Claude Code".into(),
+        status_label: String::new(),
+        archived: true,
+        cwd: String::new(),
+        updated: format!("2026-12-{}T09:30:00Z", 15 - index),
+    })
+    .collect();
+    let workspaces = [
+        ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
+        ("notifications", "paseo", "feat/notifications"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(index, (id, project, name))| paseo_protocol::ArchivedWorkspacePayload {
+            workspace_id: id.into(),
+            project_id: project.into(),
+            project_name: project.into(),
+            name: name.into(),
+            branch: paseo_protocol::RequiredNullable(Some(name.into())),
+            archived_at: format!("2026-12-{}T10:24:00Z", 14 - index),
+            agents: vec![],
+        },
+    )
+    .collect();
+    let center = state.command_center.as_mut().unwrap();
+    center.tab = crate::command_center::CommandTab::Archived;
+    crate::command_center::archived::scene(state, agents, workspaces);
+}
+
 fn command_center_plugins(state: &mut State) {
     command_center_scene(state);
     state.command_center.as_mut().unwrap().query.text = "新しい".into();
     state.plugins[0].title = "Scratch Notes".into();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        row_badges: Vec::new(),
         plugin_id: state.plugins[0].id.clone(),
         error: None,
         last_shutdown_cleanup_invoked: false,
@@ -928,6 +1088,7 @@ fn command_center_plugins(state: &mut State) {
         }],
         attachment_sources: vec![],
         composer_pills: vec![],
+        composer: Default::default(),
         timeline: Default::default(),
     }];
 }
@@ -1100,10 +1261,165 @@ pub(crate) fn turn_stats_scene(state: &mut State) {
     state.turn_overlay.open_stats("turn-footer-entry-2");
 }
 
+/// The context ring's details: the window, provider metrics and two plugin usage cards. No
+/// report has a reset time, whose countdown would follow the clock.
+pub(crate) fn context_details_scene(state: &mut State) {
+    default_scene(state);
+    let agent_id = state.selected_agent.clone();
+    let agent = state.agent_by_id_mut(&agent_id).expect("selected agent");
+    agent.config.usage = Some(composer::ContextUsage {
+        used_tokens: 750_000,
+        max_tokens: 1_000_000,
+    });
+    agent.config.session = serde_json::from_value::<Vec<AgentMetric>>(json!([
+        {"label": "Cache", "value": "60%", "tone": "ok"},
+        {"label": "Steps", "value": "7"}
+    ]))
+    .map(|metrics| {
+        Box::new(composer::SessionReport {
+            cost_micros: Some(1_234_000),
+            metrics,
+            usage_scope_key: None,
+        })
+    })
+    .expect("valid metrics");
+    let reports = json!([
+        {
+            "id": "acme:work", "sourceId": "acme", "sourceLabel": "Acme",
+            "account": {"label": "work@example.com"}, "fetchedAt": "2026-07-01T00:00:00.000Z",
+            "report": {
+                "status": "available", "planLabel": "Team",
+                "windows": [
+                    {"id": "session", "label": "Session", "usedPct": 42.0},
+                    {"id": "weekly", "label": "Weekly", "usedPct": 91.0, "tone": "danger"}
+                ],
+                "balances": [
+                    {"id": "extra", "label": "Extra", "used": 12.5, "limit": 50.0, "unit": "usd"}
+                ],
+                "details": [{"id": "seat", "label": "Seat", "value": "Premium"}]
+            }
+        },
+        {
+            "id": "quota:me", "sourceId": "quota", "sourceLabel": "Quota", "account": {},
+            "fetchedAt": "2026-07-01T00:00:00.000Z", "refresh": "manual",
+            "report": {"status": "not_fetched"}
+        }
+    ]);
+    state.agent_usage.seed(
+        crate::agent_usage::AgentRef {
+            server_id: None,
+            agent_id,
+        },
+        serde_json::from_value(reports).expect("valid mock reports"),
+    );
+    state.turn_overlay.open_stats("composer-context");
+}
+
 fn sidebar_row_menu(state: &mut State) {
     default_scene(state);
     crate::sidebar_actions::open_row_menu(state, "ws-paseo", None);
     crate::sidebar_labels::scene(state, "ws-paseo", false);
+}
+
+/// The display menu on 表示項目, over rows that show every meta item.
+fn sidebar_display_menu(state: &mut State) {
+    use crate::sidebar_layout::{DisplayMenu, DisplayPage};
+    default_scene(state);
+    crate::sidebar_labels::scene(state, "ws-paseo", false);
+    state.settings.sidebar_row_items.branch = true;
+    if let Some(row) = state.workspaces.iter_mut().find(|row| row.id == "ws-paseo") {
+        row.waiting_on = 2;
+        row.heartbeat_count = 1;
+    }
+    crate::state::set_open_menu(state, Some(ShellMenu::SidebarDisplay));
+    state.sidebar_menu = DisplayMenu {
+        page: Some(DisplayPage::Show),
+        checks: false,
+    };
+}
+
+/// Coloured hosts, a waiting workspace and a plugin's row badge.
+fn sidebar_badges(state: &mut State) {
+    default_scene(state);
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "manager".into(),
+        hostname: Some("studio".into()),
+        machine_kind: Some("desktop".into()),
+        ..Default::default()
+    });
+    for workspace in &mut state.workspaces {
+        workspace.server_id = "manager".into();
+        if workspace.id == "ws-paseo" {
+            workspace.server_status = crate::sidebar_model::StatusBucket::Waiting;
+            workspace.waiting_on = 1;
+        }
+    }
+    let mut remote = state.workspaces[0].clone();
+    remote.id = "ws-remote".into();
+    remote.name = "nightly-build".into();
+    remote.server_id = "build".into();
+    remote.pinned_at = None;
+    remote.agents.clear();
+    remote.waiting_on = 0;
+    state.host_directories.insert(
+        "build".into(),
+        crate::state::HostWorkspaceDirectory {
+            machine_kind: Some("cloud".into()),
+            workspaces: vec![remote],
+            projects: Vec::new(),
+            loaded: true,
+        },
+    );
+    for (host, field, value) in [
+        ("manager", "badgeDisplay", "name"),
+        ("manager", "color", "emerald"),
+        ("build", "color", "sky"),
+    ] {
+        crate::host_appearance::set_host_appearance(state, host, field, Some(value));
+    }
+    let tree = NeutralUiTree {
+        panel_id: "inbox".into(),
+        instance_id: 1,
+        revision: 0,
+        root: NeutralNode::Element {
+            component: HostComponentKind::WorkspaceRowBadge,
+            key: None,
+            props: [
+                (
+                    "icon".to_owned(),
+                    json!(paseo_plugin_ui::PluginIcon::Named("inbox".into())),
+                ),
+                ("label".to_owned(), json!("3 open")),
+                ("tone".to_owned(), json!("warning")),
+            ]
+            .into(),
+            style: BTreeMap::new(),
+            accessibility_role: None,
+            accessibility_label: Some("3 open".into()),
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        },
+    };
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        row_badges: vec![crate::state::PluginRowBadgeSnapshot {
+            item: paseo_plugin_ui::PluginWorkspaceRowBadgeItem {
+                id: "inbox".into(),
+                title: "Inbox".into(),
+                icon: Some(paseo_plugin_ui::PluginIcon::Named("inbox".into())),
+            },
+            trees: [("ws-paseo".to_owned(), tree.into())].into(),
+        }],
+        plugin_id: "local-example".to_owned(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        panels: Vec::new(),
+        diagnostics: Vec::new(),
+        command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
+        timeline: Default::default(),
+        composer_pills: Vec::new(),
+        composer: Default::default(),
+    }];
 }
 
 fn sidebar_label_create(state: &mut State) {
@@ -1683,6 +1999,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("timeline-long-prompt", timeline_long_prompt_scene),
     ("timeline-peer-message", timeline_peer_message_scene),
     ("turn-stats", turn_stats_scene),
+    ("context-details", context_details_scene),
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
@@ -1725,6 +2042,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("schedules-logs", schedules_logs),
     ("command-center", command_center_scene),
     ("command-center-plugins", command_center_plugins),
+    ("command-center-archived", command_center_archived),
     ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
     ("composer-workspace-file", |state| {
@@ -1739,6 +2057,8 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-forge-picker", composer_forge_picker_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),
+    ("composer-plugin-popover", composer_plugin_popover_scene),
+    ("composer-subagents", composer_subagents_scene),
     ("composer-queue", composer_queue_scene),
     ("composer-cancelling", composer_cancelling_scene),
     ("provider-toast", provider_toast_scene),
@@ -1749,6 +2069,8 @@ pub(crate) static SCENES: SceneTable = &[
         state.open_menu = Some(ShellMenu::Git);
     }),
     ("sidebar-row-menu", sidebar_row_menu),
+    ("sidebar-display-menu", sidebar_display_menu),
+    ("sidebar-badges", sidebar_badges),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),
     ("sidebar-archived", sidebar_archived),

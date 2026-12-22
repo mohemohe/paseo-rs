@@ -13,17 +13,28 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Images(Rc<RefCell<Cache>>);
+
+impl Default for Images {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Cache {
+            limit_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        })))
+    }
+}
 
 #[derive(Default)]
 struct Cache {
+    limit_bytes: usize,
     placeholder: Option<Image>,
     pending: HashMap<Source, Pending>,
     finished: VecDeque<(Source, Option<Image>)>,
     versions: HashMap<u64, u64>,
     decoder: Option<Sender<ImageJob>>,
     downloader: Option<Sender<ImageJob>>,
+    local_loader: Option<Sender<ImageJob>>,
     reconnect_generation: u64,
     failed_urls: HashMap<String, HashSet<u64>>,
 }
@@ -38,6 +49,7 @@ enum Source {
         cwd: String,
         path: String,
     },
+    Local(String),
 }
 
 struct Pending {
@@ -177,6 +189,22 @@ impl Cache {
 }
 
 impl Images {
+    pub(crate) fn with_limit_bytes(limit_bytes: usize) -> Self {
+        Self(Rc::new(RefCell::new(Cache {
+            limit_bytes,
+            ..Default::default()
+        })))
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut cache = self.0.borrow_mut();
+        let limit_bytes = cache.limit_bytes;
+        *cache = Cache {
+            limit_bytes,
+            ..Default::default()
+        };
+    }
+
     /// Only deterministic scenes block on decoding before the first frame.
     pub(crate) fn preload_scene_png(&self, cache: &ImageCache, png: Vec<u8>) -> String {
         let data = BASE64_STANDARD.encode(&png);
@@ -276,7 +304,51 @@ impl Images {
                         reply,
                     }))
                     .ok()?,
+                Source::Local(_) => return None,
             }
+            let generation = cache.reconnect_generation;
+            cache.pending.insert(
+                key,
+                Pending {
+                    generation,
+                    replies: HashSet::from([reply_id]),
+                    load: Load::Fetching(rx),
+                },
+            );
+            Some(cache.placeholder(&image_cache))
+        }
+    }
+
+    /// Resolves an image from the desktop's own filesystem. Used for plugin manifest icons,
+    /// which live beside the local daemon's plugin files rather than inside a workspace.
+    pub(crate) fn local_resolver(
+        &self,
+        reply_id: u64,
+        state: &crate::State,
+    ) -> impl Fn(&str) -> Option<Image> + 'static {
+        let image_cache = state.compose.image_cache.clone();
+        let images = self.clone();
+        let wake = state.compose.waker.clone();
+        move |src| {
+            let src = src.trim();
+            if src.is_empty() {
+                return None;
+            }
+            let key = Source::Local(src.to_owned());
+            let mut cache = images.0.borrow_mut();
+            if let Some((_, image)) = cache.finished.iter().find(|(k, _)| k == &key) {
+                return image.clone();
+            }
+            if let Some(pending) = cache.pending.get_mut(&key) {
+                pending.replies.insert(reply_id);
+                return Some(cache.placeholder(&image_cache));
+            }
+            let (reply, rx) = ProjectReply::channel();
+            cache
+                .local_loader
+                .get_or_insert_with(|| worker(wake.clone(), |path| std::fs::read(path).ok()))
+                .send((src.to_owned(), reply))
+                .ok()?;
             let generation = cache.reconnect_generation;
             cache.pending.insert(
                 key,
@@ -293,6 +365,7 @@ impl Images {
     pub(crate) fn poll(&self, cache: &ImageCache) -> bool {
         let mut images = self.0.borrow_mut();
         let Cache {
+            limit_bytes,
             pending,
             finished,
             versions,
@@ -357,7 +430,7 @@ impl Images {
                     .filter_map(|(_, image)| image.as_ref())
                     .map(Image::decoded_bytes)
                     .sum::<usize>()
-                    > 64 * 1024 * 1024
+                    > *limit_bytes
             {
                 finished.pop_front();
             }

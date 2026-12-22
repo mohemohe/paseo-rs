@@ -10,6 +10,7 @@ mod find_panel;
 pub(crate) mod highlights;
 pub(crate) mod outline;
 mod turn_actions;
+pub(super) use turn_actions::metric_rows;
 
 use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
@@ -1397,6 +1398,18 @@ fn user_message(
             .color(t.foreground_muted);
         let control = if let Some((target, provider)) = sender.target {
             let id = entry.sender.as_ref().unwrap().id.as_str().to_owned();
+            let host = match &target {
+                PeerTarget::Remote(server) => Some(server.as_str()),
+                PeerTarget::Workspace(_) | PeerTarget::Archived(_) => {
+                    crate::state::displayed_host(state)
+                }
+            };
+            let glyph = crate::plugin_icons::agent_provider_glyph(
+                &provider,
+                host,
+                16.0,
+                t.foreground_muted,
+            );
             row()
                 .key(format!("{body_key}-sender"))
                 .role("button")
@@ -1405,10 +1418,7 @@ fn user_message(
                 .shrink()
                 .center_y()
                 .gap(4.0)
-                .child(
-                    icon(super::workspace::provider_icon(&provider), 16.0)
-                        .color(t.foreground_muted),
-                )
+                .child(glyph)
                 .child(label)
                 .on_press(move |state: &mut State| match &target {
                     PeerTarget::Workspace(workspace) => {
@@ -2439,6 +2449,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
                 .key(path.clone())
                 .w_full()
                 .child(crate::plugin_view::render_panel_tree(
+                    state,
                     tree,
                     &item.plugin_id,
                     &crate::plugin_view::PluginPalette::new(t),
@@ -3634,6 +3645,7 @@ mod tests {
             ..Default::default()
         });
         state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
+            row_badges: Vec::new(),
             plugin_id: "local-example".into(),
             error: None,
             last_shutdown_cleanup_invoked: false,
@@ -3643,6 +3655,7 @@ mod tests {
             command_center_items: Vec::new(),
             attachment_sources: Vec::new(),
             composer_pills: Vec::new(),
+            composer: Default::default(),
         }];
         let entry = TimelineEntry {
             id: "p1".into(),

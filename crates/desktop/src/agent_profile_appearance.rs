@@ -1,7 +1,7 @@
 //! Profile keys in upstream picker order and identity foreground colours for both themes.
 
 use crate::icons;
-use rune::{Color, Icon, color::hex};
+use rune::{Color, El, Icon, color::hex};
 
 pub const PROFILE_ICON_KEYS: [&str; 29] = [
     "code",
@@ -72,6 +72,20 @@ pub fn profile_icon(key: &str) -> Option<&'static Icon> {
     ];
     let index = PROFILE_ICON_KEYS.iter().position(|&name| name == key)?;
     Some(GLYPHS[index])
+}
+
+/// A profile's chosen glyph, or the provider's SVG logo when no glyph is chosen.
+pub fn profile_glyph(
+    icon_key: Option<&str>,
+    provider: &str,
+    host: Option<&str>,
+    size: f32,
+    ink: Color,
+) -> El {
+    match icon_key.and_then(profile_icon) {
+        Some(symbol) => rune::icon(symbol, size).color(ink),
+        None => crate::plugin_icons::agent_provider_glyph(provider, host, size, ink),
+    }
 }
 
 pub fn profile_color(key: &str, dark: bool) -> Option<Color> {

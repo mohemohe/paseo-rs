@@ -905,6 +905,7 @@ mod tests {
         s.live_mode = true;
         s.bridge_commands = Some(tx);
         s.server_info = Some(crate::state::ServerInfoView {
+            machine_kind: None,
             server_id: "manager".into(),
             hostname: None,
             desktop_managed: false,
@@ -994,6 +995,7 @@ mod tests {
             s.connected_hosts = crate::state::sample_connected_hosts();
             s.managed_host = s.connected_hosts[0].server_id.0.clone();
             s.remote_settings.info = Some(crate::state::ServerInfoView {
+                machine_kind: None,
                 server_id: s.managed_host.clone().unwrap(),
                 hostname: None,
                 desktop_managed: false,

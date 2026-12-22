@@ -79,6 +79,8 @@ pub struct AgentConfig {
     /// Toggle controls (`controls[]` of type `toggle`) with their values from `options`.
     pub toggles: Vec<ToggleControl>,
     pub usage: Option<ContextUsage>,
+    /// Boxed to keep the many events that carry a configuration small.
+    pub session: Box<SessionReport>,
 }
 
 /// The source checkout, which may differ from both the project root and the agent's cwd.
@@ -292,8 +294,17 @@ pub struct ToggleControl {
 pub struct ContextUsage {
     pub used_tokens: u64,
     pub max_tokens: u64,
+}
+
+/// What a session reports besides its context window, for the ring's details.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionReport {
     /// The session cost in millionths of a US dollar.
     pub cost_micros: Option<u64>,
+    /// `sessionMetrics`, as the provider or its plugin labels them.
+    pub metrics: Vec<paseo_protocol::AgentMetric>,
+    /// Changes when the agent runs under another account.
+    pub usage_scope_key: Option<String>,
 }
 
 impl ContextUsage {
@@ -760,7 +771,7 @@ fn open_agent_draft(
     open_seeded_draft(state, workspace_id, draft);
 }
 
-/// The sidebar's checkout picker uses the same form without a source conversation.
+/// The sidebar's + and ⌘N use the same form without a source conversation.
 pub(crate) fn open_workspace_form(state: &mut State) {
     let Some(workspace) = state.selected_workspace() else {
         return;
@@ -1356,8 +1367,13 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
 pub(crate) struct Picker {
     pub resources: Option<search::Resources>,
     pub query: rune::TextEdit,
-    pub active: usize,
+    /// The key of the row the user moved to; `None` falls back to the selection or the first row.
+    pub active: Option<String>,
     pub folds: BTreeMap<String, bool>,
+    /// The model picker's open rail entry; `None` follows the current provider.
+    pub rail: Option<String>,
+    /// Whether arrow keys move through the model picker's rail instead of its list.
+    pub rail_focus: bool,
 }
 
 /// How much of the toolbar shows, widest first (upstream `ComposerControlDensity`): carets
@@ -1440,6 +1456,7 @@ pub struct ComposerStore {
     retry_images: HashSet<MessageImageKey>,
     pub(crate) image_cache: Rc<ImageCache>,
     pub(crate) markdown_images: crate::timeline_images::Images,
+    pub(crate) plugin_media_images: crate::timeline_images::Images,
     pub(crate) picker_override: Option<FilePicker>,
     picked_sender: Sender<PickedFiles>,
     picked: Receiver<PickedFiles>,
@@ -1497,6 +1514,9 @@ impl Default for ComposerStore {
             retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
             markdown_images: Default::default(),
+            plugin_media_images: crate::timeline_images::Images::with_limit_bytes(
+                512 * 1024 * 1024,
+            ),
             picker_override: None,
             picked_sender,
             picked,
@@ -1602,6 +1622,7 @@ impl ComposerStore {
         self.thumbnails.clear();
         self.message_thumbnails.clear();
         self.markdown_images = Default::default();
+        self.plugin_media_images.clear();
         self.lightbox = None;
         self.fetching_images.clear();
         self.retry_images.clear();
@@ -1898,6 +1919,7 @@ pub(crate) struct ControlsView {
     pub mode_id: Option<String>,
     pub toggles: Vec<ToggleControl>,
     pub usage: Option<ContextUsage>,
+    pub session: Box<SessionReport>,
 }
 
 impl ControlsView {
@@ -2198,6 +2220,7 @@ pub(crate) fn controls_view_for_owner(
             mode_id,
             toggles,
             usage: None,
+            session: Box::default(),
         });
     }
     let agent = state
@@ -2366,6 +2389,7 @@ fn agent_controls_view(
         mode_id,
         toggles,
         usage: config.usage,
+        session: config.session.clone(),
     }
 }
 
@@ -5488,7 +5512,10 @@ pub(crate) fn mock_agent_config(thinking: &str, fast: bool, ultracode: bool) -> 
         usage: Some(ContextUsage {
             used_tokens: 121_400,
             max_tokens: 1_000_000,
+        }),
+        session: Box::new(SessionReport {
             cost_micros: Some(3_420_000),
+            ..SessionReport::default()
         }),
         ..AgentConfig::default()
     }

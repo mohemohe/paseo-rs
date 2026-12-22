@@ -10,9 +10,10 @@ use crate::state::BranchStep;
 use std::collections::{BTreeMap, BTreeSet};
 
 use paseo_client::{
-    checkout_commit_request, checkout_merge_from_base_request, checkout_merge_request,
-    checkout_pull_request, checkout_push_request, checkout_refresh_request, new_request_id,
-    provider_usage_list_request, usage_list_reports_request, workspace_pin_set_request,
+    agent_usage_reports_request, checkout_commit_request, checkout_merge_from_base_request,
+    checkout_merge_request, checkout_pull_request, checkout_push_request, checkout_refresh_request,
+    new_request_id, provider_usage_list_request, usage_list_reports_request,
+    workspace_pin_set_request,
 };
 use paseo_protocol::checkout::{
     CheckoutMergeStrategy, CheckoutStatusPayload, CheckoutUpstreamState,
@@ -35,6 +36,7 @@ use paseo_protocol::{
     SessionOutboundMessage, SortDirection,
 };
 
+use crate::agent_usage::AgentRef;
 use crate::bridge::{
     AddProjectAction, AddProjectResult, BridgeEvent, HistoryQuery, LabelSubscription, ProjectReply,
     WorkspaceAction,
@@ -43,7 +45,7 @@ use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
     UsageBalanceView, UsageDetailView, UsageGlyph, UsageReportView, UsageTone, UsageWindowView,
-    check_summary, pr_number_from_url,
+    check_quarters, check_summary, pr_number_from_url,
 };
 use crate::state::{
     GitAction, GitPr, GitRequest, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry,
@@ -60,6 +62,7 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
         cursor,
         archived_only,
         workspace_id,
+        limit: page_limit,
     } = query;
     let (limit, key) = if workspace_id.is_some() {
         (5, AgentSortKey::ArchivedAt)
@@ -68,6 +71,7 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
     } else {
         (HISTORY_PAGE_LIMIT, AgentSortKey::UpdatedAt)
     };
+    let limit = page_limit.unwrap_or(limit);
 
     Box::new(FetchAgentHistoryRequestPayload {
         request_id,
@@ -118,6 +122,10 @@ enum Pending {
     History,
     Refresh(String),
     Usage,
+    AgentUsage {
+        agent: AgentRef,
+        request_id: u64,
+    },
     Git {
         workspace_id: String,
         action: GitAction,
@@ -276,6 +284,8 @@ pub(crate) struct SidebarRequests {
     usage: Vec<UsageReportEntry>,
     /// The report ids each usage read in flight has streamed so far.
     usage_listed: BTreeMap<String, BTreeSet<String>>,
+    /// The report ids agents' own usage reads listed, which pushes also update.
+    agent_reports: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -663,6 +673,20 @@ impl SidebarRequests {
         message
     }
 
+    /// Reads the usage of the account `agent` runs under. Only for hosts with usage sources.
+    pub(crate) fn agent_usage_request(
+        &mut self,
+        agent: AgentRef,
+        request_id: u64,
+        force_refresh: bool,
+    ) -> SessionInboundMessage {
+        let wire_id = new_request_id();
+        let message =
+            agent_usage_reports_request(&wire_id, &agent.agent_id, force_refresh.then_some(true));
+        self.track(wire_id, Pending::AgentUsage { agent, request_id });
+        message
+    }
+
     pub(crate) fn git_request(
         &mut self,
         workspace_id: String,
@@ -823,8 +847,18 @@ impl SidebarRequests {
                 observed.events.push(self.settle_usage(listed));
             }
             SessionOutboundMessage::UsageListReportsUpdate { payload } if !self.legacy_usage => {
-                if self.pending.get(&payload.request_id) != Some(&Pending::Usage) {
-                    return None;
+                match self.pending.get(&payload.request_id)? {
+                    Pending::Usage => {}
+                    Pending::AgentUsage { agent, request_id } => {
+                        self.agent_reports.insert(payload.report.id.clone());
+                        observed.events.push(BridgeEvent::AgentUsageReport {
+                            agent: agent.clone(),
+                            request_id: *request_id,
+                            report: payload.report.clone(),
+                        });
+                        return Some(observed);
+                    }
+                    _ => return None,
                 }
                 self.usage_listed
                     .entry(payload.request_id.clone())
@@ -834,8 +868,17 @@ impl SidebarRequests {
                 observed.events.push(self.usage_event());
             }
             SessionOutboundMessage::UsageListReportsResponse { payload } if !self.legacy_usage => {
-                if self.pending.remove(&payload.request_id) != Some(Pending::Usage) {
-                    return None;
+                match self.pending.remove(&payload.request_id)? {
+                    Pending::Usage => {}
+                    Pending::AgentUsage { agent, request_id } => {
+                        observed.events.push(BridgeEvent::AgentUsageFinished {
+                            agent,
+                            request_id,
+                            error: payload.error.as_option().cloned(),
+                        });
+                        return Some(observed);
+                    }
+                    _ => return None,
                 }
                 let listed = self
                     .usage_listed
@@ -865,10 +908,15 @@ impl SidebarRequests {
             }
             SessionOutboundMessage::OtherStatus { payload } => {
                 // A push this client cannot read changes nothing it shows.
-                if let Ok(report) = payload.usage_report()?
-                    && self.apply_pushed_usage(report)
-                {
-                    observed.events.push(self.usage_event());
+                if let Ok(report) = payload.usage_report()? {
+                    if self.agent_reports.contains(&report.id) {
+                        observed.events.push(BridgeEvent::AgentUsagePushed {
+                            report: Box::new(report.clone()),
+                        });
+                    }
+                    if self.apply_pushed_usage(report) {
+                        observed.events.push(self.usage_event());
+                    }
                 }
             }
             SessionOutboundMessage::BranchSuggestionsResponse { payload } => {
@@ -1106,6 +1154,11 @@ impl SidebarRequests {
                 self.usage_listed.remove(request_id);
                 BridgeEvent::UsageFailed { message }
             }
+            Pending::AgentUsage { agent, request_id } => BridgeEvent::AgentUsageFinished {
+                agent,
+                request_id,
+                error: Some(message),
+            },
             Pending::Git {
                 workspace_id,
                 action,
@@ -1370,10 +1423,11 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry, lang: Lang) -> UsageRe
         source_label: entry.source_label.clone(),
         account_label: entry.account.label.clone(),
         plan_label: report.and_then(|report| report.plan_label.clone()),
-        glyph: if entry.source_id == "claude" {
-            UsageGlyph::Claude
-        } else {
+        icon: entry.icon.clone(),
+        glyph: if entry.source_id.is_empty() {
             UsageGlyph::Generic
+        } else {
+            UsageGlyph::Provider(entry.source_id.clone())
         },
         windows,
         balances: report
@@ -1689,6 +1743,7 @@ fn pr_hint(
         state,
         draft,
         checks: check_summary(&checks, checks_status),
+        checks_quarters: check_quarters(&checks),
     })
 }
 
@@ -1697,6 +1752,7 @@ fn status_bucket(status: WorkspaceStatus) -> StatusBucket {
         WorkspaceStatus::NeedsInput => StatusBucket::NeedsInput,
         WorkspaceStatus::Failed => StatusBucket::Failed,
         WorkspaceStatus::Running => StatusBucket::Running,
+        WorkspaceStatus::Waiting => StatusBucket::Waiting,
         WorkspaceStatus::Attention => StatusBucket::Attention,
         WorkspaceStatus::Done => StatusBucket::Done,
     }
@@ -2468,13 +2524,78 @@ mod tests {
             };
             assert_eq!(reports.len(), providers.len());
             if !force {
-                assert_eq!(reports[0].glyph, UsageGlyph::Claude);
+                assert_eq!(reports[0].glyph, UsageGlyph::Provider("claude".into()));
                 assert_eq!(reports[0].windows.len(), 1);
             }
             assert!(!sidebar.usage_pending());
             assert!(sidebar.observe(&response).is_none());
             providers.clear();
         }
+    }
+
+    #[test]
+    fn agent_usage_streams_apart_from_the_hosts_list() {
+        let mut sidebar = SidebarRequests::default();
+        let agent = AgentRef {
+            server_id: None,
+            agent_id: "agt_1".into(),
+        };
+        let ask = |sidebar: &mut SidebarRequests, id, force| {
+            let request = sidebar.agent_usage_request(agent.clone(), id, force);
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(wire["type"], "usage.list_reports.request");
+            assert_eq!(wire["agentId"], "agt_1");
+            assert_eq!(
+                wire["forceRefresh"],
+                if force { json!(true) } else { Value::Null }
+            );
+            wire["requestId"].as_str().unwrap().to_owned()
+        };
+        let message = |value| serde_json::from_value::<SessionOutboundMessage>(value).unwrap();
+        let report = json!({
+            "id":"acme:work","sourceId":"acme","sourceLabel":"Acme","account":{},
+            "fetchedAt":"2026-12-22T00:00:00Z","report":{"status":"available","windows":[]}
+        });
+        let entry: UsageReportEntry = serde_json::from_value(report.clone()).unwrap();
+        let pushed = SessionOutboundMessage::OtherStatus {
+            payload: Box::new(
+                paseo_protocol::OtherStatusPayload::usage_report_changed(&entry).unwrap(),
+            ),
+        };
+        let is_push = |event: &BridgeEvent| matches!(event, BridgeEvent::AgentUsagePushed { .. });
+        // Nobody asked for this report on an agent's behalf yet.
+        let observed = sidebar.observe(&pushed);
+        assert!(!observed.is_some_and(|o| o.events.iter().any(is_push)));
+
+        let id = ask(&mut sidebar, 7, false);
+        let update = message(json!({"type":"usage.list_reports.update","payload":{
+            "requestId":id,"report":report
+        }}));
+        let events = sidebar.observe(&update).unwrap().events;
+        assert!(matches!(events.as_slice(), [
+            BridgeEvent::AgentUsageReport { request_id: 7, report, .. }
+        ] if report.id == "acme:work"));
+        let done = message(json!({"type":"usage.list_reports.response","payload":{
+            "requestId":id,"error":null
+        }}));
+        let events = sidebar.observe(&done).unwrap().events;
+        assert!(matches!(
+            events.as_slice(),
+            [BridgeEvent::AgentUsageFinished {
+                request_id: 7,
+                error: None,
+                ..
+            }]
+        ));
+        assert!(sidebar.observe(&update).is_none());
+        assert!(sidebar.observe(&pushed).unwrap().events.iter().any(is_push));
+
+        let id = ask(&mut sidebar, 8, true);
+        assert!(matches!(
+            sidebar.reject(&id, "refused".into()),
+            Some(BridgeEvent::AgentUsageFinished { request_id: 8, error: Some(error), .. })
+                if error == "refused"
+        ));
     }
 
     #[test]
@@ -2526,7 +2647,7 @@ mod tests {
             panic!("expected usage reports");
         };
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].glyph, UsageGlyph::Claude);
+        assert_eq!(reports[0].glyph, UsageGlyph::Provider("claude".into()));
         assert_eq!(reports[0].plan_label.as_deref(), Some("Max"));
         assert_eq!(reports[0].account_label.as_deref(), Some("me@example.com"));
         assert_eq!(reports[0].windows[1].short_label.as_deref(), Some("wk"));
@@ -2543,7 +2664,7 @@ mod tests {
             panic!("expected usage reports");
         };
         assert_eq!(reports.len(), 2);
-        assert_eq!(reports[1].glyph, UsageGlyph::Generic);
+        assert_eq!(reports[1].glyph, UsageGlyph::Provider("codex".into()));
         assert_eq!(
             reports[1].problem.as_deref(),
             Some("ログインの有効期限が切れています")

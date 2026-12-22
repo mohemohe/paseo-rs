@@ -910,6 +910,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 composer::finish_remote_interrupt(state, &server_id, &agent_id, result);
             }
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
+                state.finish_child_archive(&agent_id, error.as_deref());
                 state.finish_tab_archive(&agent_id, error);
             }
             BridgeEvent::WorkspaceAction(event) => {
@@ -929,6 +930,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if state.replace_live_workspaces(workspaces) {
                     state.notify_selected_agent();
                 }
+                state.sync_heartbeats();
                 state.reconcile_track_menu();
                 crate::sidebar_rows::reconcile(state);
                 crate::sidebar_archive::reconcile(state);
@@ -1091,6 +1093,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::UsageFailed { message } => {
                 state.usage_error = Some(message);
             }
+            BridgeEvent::AgentUsageReport {
+                agent,
+                request_id,
+                report,
+            } => state.agent_usage.report(&agent, request_id, *report),
+            BridgeEvent::AgentUsageFinished {
+                agent,
+                request_id,
+                error,
+            } => state.agent_usage.finish(&agent, request_id, error),
+            BridgeEvent::AgentUsagePushed { report } => state.agent_usage.pushed(&report),
             BridgeEvent::GitActionFinished {
                 workspace_id,
                 action,
@@ -1268,9 +1281,67 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.finish_thought(&agent_id);
                 state.resolve_live_permission(&agent_id, &permission_id);
             }
-            BridgeEvent::PluginGallery(update) => state.apply_plugin_gallery(update),
+            BridgeEvent::PluginGallery(update) => {
+                state.apply_plugin_gallery(update);
+                state.request_plugin_registry_detail();
+            }
             BridgeEvent::PluginList { plugins } => {
                 state.replace_live_plugins(plugins);
+                if state.page == crate::state::Page::Settings
+                    && state.settings_section == crate::state::SettingsSection::Plugins
+                {
+                    state.request_plugin_update_preview();
+                }
+            }
+            BridgeEvent::PluginRegistryDetail { id, result } => {
+                state.plugin_registry_detail_pending.remove(&id);
+                state.plugin_registry_details.insert(id, result);
+            }
+            BridgeEvent::PluginUpdatePreview { result } => {
+                state.plugin_update_preview_pending = false;
+                match result {
+                    Ok(plugins) => {
+                        let errors: Vec<_> = plugins
+                            .iter()
+                            .filter(|preview| {
+                                preview.outcome == paseo_protocol::PluginUpdatePreviewOutcome::Error
+                            })
+                            .map(|preview| preview.error.as_deref().unwrap_or(preview.id.as_str()))
+                            .collect();
+                        state.plugin_update_preview_error =
+                            (!errors.is_empty()).then(|| errors.join("\n"));
+                        state.plugin_updates = plugins
+                            .into_iter()
+                            .map(|preview| (preview.id.as_str().to_owned(), preview))
+                            .collect();
+                    }
+                    Err(error) => {
+                        state.plugin_update_preview_error = Some(error);
+                        state.plugin_updates.clear();
+                    }
+                }
+            }
+            BridgeEvent::PluginUpdateApplied { result } => {
+                state.plugin_update_pending = false;
+                state.plugin_updates.clear();
+                state.plugin_error = match result {
+                    Err(error) => Some(error),
+                    Ok(plugins) => {
+                        let errors: Vec<_> = plugins
+                            .into_iter()
+                            .filter(|plugin| {
+                                plugin.outcome == paseo_protocol::PluginUpdateApplyOutcome::Error
+                            })
+                            .map(|plugin| {
+                                plugin
+                                    .error
+                                    .unwrap_or_else(|| plugin.id.as_str().to_owned())
+                            })
+                            .collect();
+                        (!errors.is_empty()).then(|| errors.join("\n"))
+                    }
+                };
+                state.request_plugin_update_preview();
             }
             BridgeEvent::PluginActionFinished {
                 plugin_id,
@@ -1312,6 +1383,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.open_menu = None;
                 state.open_plugin_screen(route);
             }
+            BridgeEvent::PluginComposer(event) => state.apply_plugin_composer(event),
+            BridgeEvent::OpenPluginSettings {
+                plugin_id,
+                screen_id,
+            } => crate::state::open_plugin_settings(state, &plugin_id, &screen_id),
             BridgeEvent::OpenPluginPanel {
                 plugin_id,
                 panel_id,

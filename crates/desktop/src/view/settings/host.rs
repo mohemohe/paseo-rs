@@ -36,18 +36,17 @@ pub(super) fn status_label(lang: Lang, status: HostStatus) -> &'static str {
     }
 }
 
-fn dot(lang: Lang, status: HostStatus, t: &Theme) -> El {
+/// The host's icon with its status dot.
+fn dot(state: &State, server_id: Option<&str>, status: HostStatus, t: &Theme) -> El {
     let color = match status {
         HostStatus::Online => t.status_dot_success,
         HostStatus::Connecting => t.status_dot_warning,
         HostStatus::Error | HostStatus::Offline => t.status_dot_danger,
         HostStatus::Disabled => t.foreground_muted,
     };
-    el().role("status")
-        .label(status_label(lang, status))
-        .size(7., 7.)
-        .radius(3.5)
-        .fill(color)
+    crate::host_appearance::status_icon(state, server_id.unwrap_or_default(), color, t)
+        .role("status")
+        .label(status_label(state.settings.lang(), status))
 }
 
 pub(in crate::view) fn picker_row(t: &Theme) -> El {
@@ -85,7 +84,12 @@ pub(in crate::view) fn option(
     let mut item = picker_row(t)
         .key(format!("settings-host-option-{key}"))
         .label(format!("{label} · {}", status_label(lang, status)))
-        .child(dot(lang, status, t))
+        .child(dot(
+            state,
+            id.as_deref().or_else(|| crate::state::host_id(state)),
+            status,
+            t,
+        ))
         .child(
             text(label)
                 .font(type_scale::base_medium())
@@ -120,7 +124,8 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         Some(h) => (
             remote_label(state, h).to_owned(),
             dot(
-                lang,
+                state,
+                h.server_id.0.as_deref(),
                 if state.is_connected() {
                     h.status
                 } else {
@@ -137,7 +142,8 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         ),
         None => (
             host_display_label(state),
-            dot(lang, local_status, t).label(state.connection.label(lang)),
+            dot(state, crate::state::host_id(state), local_status, t)
+                .label(state.connection.label(lang)),
             state
                 .server_info
                 .as_ref()

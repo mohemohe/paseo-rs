@@ -15,11 +15,14 @@ use std::cmp::Reverse;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+pub(crate) mod archived;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CommandTab {
     #[default]
     All,
     Workspaces,
+    Archived,
     Actions,
 }
 
@@ -27,6 +30,7 @@ pub(crate) enum CommandTab {
 pub struct CommandCenter {
     pub(crate) tab: CommandTab,
     pub(crate) history: CommandHistory,
+    pub(crate) archived: archived::ArchivedSearch,
     pub(crate) sublist: Option<Sublist>,
     files: Option<FileSearch>,
     pub query: TextEdit,
@@ -43,6 +47,7 @@ impl Default for CommandCenter {
         Self {
             tab: CommandTab::All,
             history: Default::default(),
+            archived: Default::default(),
             sublist: None,
             files: None,
             query: TextEdit::new(""),
@@ -63,6 +68,17 @@ pub(crate) fn toggle_command_center(state: &mut State) {
     state.row_menu = None;
     state.open_menu = None;
     state.command_center = Some(CommandCenter::default());
+}
+
+/// The footer's アーカイブ済み: opens the palette on its tab, or switches the open one to it.
+pub(crate) fn open_archived(state: &mut State, tx: &mut Tx) {
+    if state.command_center.is_none() {
+        toggle_command_center(state);
+    }
+    if let Some(center) = &mut state.command_center {
+        center.sublist = None;
+    }
+    select_tab(state, CommandTab::Archived, tx);
 }
 
 pub(crate) fn close_command_center(state: &mut State) {
@@ -198,8 +214,9 @@ pub(crate) fn command_center_key(state: &mut State, event: &rune::KeyEvent, tx: 
             };
             use CommandTab::*;
             let tab = match (center.tab, event.mods.shift) {
-                (All, false) | (Actions, true) => Workspaces,
-                (Workspaces, false) | (All, true) => Actions,
+                (All, false) | (Archived, true) => Workspaces,
+                (Workspaces, false) | (Actions, true) => Archived,
+                (Archived, false) | (All, true) => Actions,
                 (Actions, false) | (Workspaces, true) => All,
             };
             select_tab(state, tab, tx);
@@ -636,6 +653,10 @@ pub(crate) enum CommandResult {
         subtitle: String,
         entry: Box<HistoryEntry>,
     },
+    /// Rows of the アーカイブ済み tab.
+    ArchivedAgent(Box<HistoryEntry>),
+    ShowArchivedAgents,
+    ArchivedWorkspace(archived::ArchivedWorkspace),
     Action(CommandAction),
 }
 
@@ -660,6 +681,11 @@ impl CommandResult {
             Self::Archived { workspace_id, .. } => {
                 format!("command-center-archived-{workspace_id}")
             }
+            Self::ArchivedAgent(entry) => {
+                format!("command-center-archived-agent-{}", entry.agent_id)
+            }
+            Self::ShowArchivedAgents => "command-center-show-all-archived-agents".into(),
+            Self::ArchivedWorkspace(ws) => format!("command-center-archived-{}", ws.id),
             Self::Action(action) => format!("command-center-action-{}", action.id),
         }
     }
@@ -691,6 +717,19 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         set_sublist(state, Some(*sublist), tx);
         return;
     }
+    match result {
+        CommandResult::ShowArchivedAgents => {
+            archived::expand(state);
+            reveal_active_command(state, tx);
+            return;
+        }
+        // Without a session there is nothing to read, so restore it.
+        CommandResult::ArchivedWorkspace(ws) if ws.agent.is_none() => {
+            archived::unarchive(state, result);
+            return;
+        }
+        _ => {}
+    }
     close_command_center(state);
     match result {
         CommandResult::Workspace {
@@ -707,6 +746,12 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         CommandResult::Archived { entry, .. } => {
             sidebar_actions::restore_history_entry(state, entry)
         }
+        CommandResult::ArchivedAgent(entry)
+        | CommandResult::ArchivedWorkspace(archived::ArchivedWorkspace {
+            agent: Some(entry),
+            ..
+        }) => crate::internal_link::open_archived(state, entry),
+        CommandResult::ShowArchivedAgents | CommandResult::ArchivedWorkspace(_) => unreachable!(),
         CommandResult::Action(action) => match &action.kind {
             ActionKind::Sublist(_) => unreachable!(),
             ActionKind::Plugin {
@@ -852,6 +897,9 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
                 })
             })
             .collect();
+    }
+    if center.sublist.is_none() && center.tab == CommandTab::Archived {
+        return archived::results(state);
     }
     let query = center.query.text.to_lowercase();
     let tokens: Vec<_> = query.split_whitespace().collect();
@@ -1090,27 +1138,30 @@ fn poll_files(state: &mut State, tx: &mut Tx) -> bool {
 
 #[derive(Default)]
 pub(crate) struct CommandHistory {
-    query: String,
+    /// `None` asks for nothing; an empty query lists the whole archive.
+    query: Option<String>,
     pub(crate) due: Option<Instant>,
     request: Option<String>,
     archived_only: bool,
     pages: usize,
     archived_rows: usize,
     entries: Vec<HistoryEntry>,
+    pub(crate) error: Option<String>,
 }
 
-fn archive_query(state: &State) -> &str {
-    match state.command_center.as_ref() {
-        Some(center)
-            if center.sublist.is_none()
-                && center.tab != CommandTab::Actions
-                && state.history_controls.search_supported
-                && state.is_connected() =>
-        {
-            center.query.text.trim()
+fn archive_query(state: &State) -> Option<&str> {
+    let center = state.command_center.as_ref()?;
+    let query = center.query.text.trim();
+    let asks = match center.tab {
+        CommandTab::Actions => false,
+        CommandTab::Archived => {
+            archived::uses_history(state)
+                && state.live_mode
+                && (query.is_empty() || state.history_controls.search_supported)
         }
-        _ => "",
-    }
+        _ => !query.is_empty() && state.history_controls.search_supported,
+    };
+    (asks && center.sublist.is_none() && state.is_connected()).then_some(query)
 }
 
 fn history_changed(state: &mut State) {
@@ -1118,13 +1169,15 @@ fn history_changed(state: &mut State) {
     let Some(center) = state.command_center.as_ref() else {
         return;
     };
-    if center.history.query == query {
+    if center.history.query.as_deref() == query {
         return;
     }
     // Invalidate the request immediately, including while the next search is debouncing.
     let history = CommandHistory {
-        query: query.to_owned(),
-        due: (!query.is_empty()).then(|| Instant::now() + Duration::from_millis(200)),
+        query: query.map(str::to_owned),
+        due: query.map(|query| {
+            Instant::now() + Duration::from_millis(if query.is_empty() { 0 } else { 200 })
+        }),
         ..Default::default()
     };
     if let Some(center) = &mut state.command_center {
@@ -1133,6 +1186,10 @@ fn history_changed(state: &mut State) {
 }
 
 pub(crate) fn poll_command_history(state: &mut State, tx: &mut Tx) -> bool {
+    archived::poll(state, tx) | poll_history_search(state, tx)
+}
+
+fn poll_history_search(state: &mut State, tx: &mut Tx) -> bool {
     // Re-evaluate support when a handshake or disconnect arrives with the overlay open.
     history_changed(state);
     if state
@@ -1163,7 +1220,11 @@ pub(crate) fn fetch_history_page(state: &mut State, cursor: Option<String>) {
         return;
     };
     let history = &mut center.history;
-    let mut query = crate::bridge::HistoryQuery::new(&history.query, cursor, None);
+    let mut query = crate::bridge::HistoryQuery::new(
+        history.query.as_deref().unwrap_or_default(),
+        cursor,
+        None,
+    );
     query.archived_only = history.archived_only;
     let id = query.request_id.clone();
     if state.bridge_commands.as_ref().is_some_and(|commands| {
@@ -1181,7 +1242,7 @@ pub(crate) fn pending_history<'a>(
     id: &str,
 ) -> Option<&'a mut CommandHistory> {
     let history = &state.command_center.as_ref()?.history;
-    if history.request.as_deref() != Some(id) || history.query != archive_query(state) {
+    if history.request.as_deref() != Some(id) || history.query.as_deref() != archive_query(state) {
         return None;
     }
     Some(&mut state.command_center.as_mut()?.history)
@@ -1227,11 +1288,26 @@ impl CommandHistory {
 }
 
 fn archived_results(state: &State) -> Vec<CommandResult> {
+    archived_entries(state)
+        .into_iter()
+        .map(
+            |(title, subtitle, workspace_id, entry)| CommandResult::Archived {
+                workspace_id,
+                title,
+                subtitle,
+                entry,
+            },
+        )
+        .collect()
+}
+
+/// (Title, subtitle, workspace ID, session) for each archived workspace the history found.
+fn archived_entries(state: &State) -> Vec<(String, String, String, Box<HistoryEntry>)> {
     let Some(center) = &state.command_center else {
         return Vec::new();
     };
     let query = archive_query(state);
-    if query.is_empty() || query != center.history.query {
+    if query.is_none() || query != center.history.query.as_deref() {
         return Vec::new();
     }
     // The host already matched the query. Recheck active IDs on every projection.
@@ -1256,12 +1332,12 @@ fn archived_results(state: &State) -> Vec<CommandResult> {
                 Some(branch) => format!("{} · {branch}", archive.project),
                 None => archive.project.clone(),
             };
-            Some(CommandResult::Archived {
-                workspace_id: workspace_id.clone(),
-                title: title.to_owned(),
+            Some((
+                title.to_owned(),
                 subtitle,
-                entry: Box::new(entry.clone()),
-            })
+                workspace_id.clone(),
+                Box::new(entry.clone()),
+            ))
         })
         .collect()
 }
@@ -1301,6 +1377,7 @@ mod tests {
         state
             .plugin_runtime_snapshots
             .push(crate::state::PluginRuntimeSnapshot {
+                row_badges: Vec::new(),
                 plugin_id: plugin_id.clone(),
                 error: None,
                 last_shutdown_cleanup_invoked: false,
@@ -1314,6 +1391,7 @@ mod tests {
                 }],
                 attachment_sources: vec![],
                 composer_pills: vec![],
+                composer: Default::default(),
                 timeline: Default::default(),
             });
         toggle_command_center(&mut state);

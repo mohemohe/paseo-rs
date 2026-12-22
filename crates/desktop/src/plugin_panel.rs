@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_ui::{
-    AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
-    NeutralNode, PanelRenderInput, PluginAgent, PluginAgentUpdate, PluginClientHost, PluginUiEvent,
-    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillContribution,
+    ComposerSurface, HostCallError, HostCompletion, NeutralNode, NeutralUiTree, PanelRenderInput,
+    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginUiEvent, PluginUiRuntime, RpcEventSink,
+    RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
@@ -23,6 +24,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_bundle_cache::BundleCache;
+use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
 use crate::preferences::PreferenceStore;
 use crate::state::{
     OpenPluginPanels, PluginActionKind, PluginActionOutcome, PluginConsoleEntry,
@@ -32,11 +34,20 @@ use crate::state::{
 };
 
 use crate::bridge::{
-    BridgeEvent, BridgeWaker, ControlCommand, PluginGalleryUpdate, PluginRpcControlRequest, emit,
+    BridgeEvent, BridgeWaker, ControlCommand, PluginGalleryUpdate, PluginRpcControlRequest,
+    PluginTimelineCommand, emit,
 };
 
 /// Upstream app version implemented by the desktop plugin host.
-pub const PLUGIN_APP_COMPATIBILITY_VERSION: &str = "0.21.1";
+pub const PLUGIN_APP_COMPATIBILITY_VERSION: &str = "0.22.0";
+
+fn plugin_app_compatibility_version() -> String {
+    std::env::var("PASEO_PLUGIN_COMPATIBILITY_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| PLUGIN_APP_COMPATIBILITY_VERSION.to_owned())
+}
 
 // Runtime snapshots carry only text. Keep other errors (e.g. pill actions) in the runtime section.
 pub(crate) fn is_app_requirement_error(message: &str) -> bool {
@@ -67,12 +78,14 @@ fn check_app_requirements(
     let app = requirements.and_then(|r| r.app.as_deref());
     let paseo_req = paseo.map(|range| parse("paseo", range)).transpose()?;
     let app_req = app.map(|range| parse("app", range)).transpose()?;
-    let range = app.or(paseo).unwrap_or("<0.8.0");
+    // Legacy plugins without requirements.paseo (or requirements.app) are
+    // allowed to load instead of being rejected for targeting pre-0.8 Paseo.
+    let range = app.or(paseo).unwrap_or("*");
     let requirement = match app_req.or(paseo_req) {
         Some(req) => req,
         None => SemverRequirement::parse_npm(range)?,
     };
-    let version = semver::Version::parse(PLUGIN_APP_COMPATIBILITY_VERSION).map_err(|_| {
+    let version = semver::Version::parse(&plugin_app_compatibility_version()).map_err(|_| {
         trf(
             lang,
             "プラグイン「{0}」の要件を確認できません。Paseo アプリのバージョンが不明です。アプリを更新してください。",
@@ -165,15 +178,25 @@ pub(crate) enum PluginPanelCommand {
         panel_id: String,
         revision: u64,
         handler_id: u64,
+        payload: Option<Value>,
     },
     SelectCommand {
         plugin_id: String,
         item_id: String,
     },
-    /// Runs a plugin composer pill's press handler (`press_composer_pill`).
+    /// Runs the action of a plugin composer pill, or of the menu item at `path`.
     PressComposerPill {
         plugin_id: String,
         pill_key: String,
+        path: Vec<String>,
+    },
+    /// The visible composer, or the popover open over it, changed.
+    ComposerChanged(ComposerMount),
+    /// The daemon reported `plugin_settings_changed`: mounted `useSettings` hooks for
+    /// that settings definition read it again (upstream invalidates `pluginSettingsKey`).
+    SettingsChanged {
+        plugin_id: String,
+        settings_id: String,
     },
     Shutdown,
 }
@@ -187,6 +210,7 @@ pub(crate) struct PluginPanelSupervisor {
 }
 
 impl PluginPanelSupervisor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         control_commands: tokio_mpsc::Sender<ControlCommand>,
         events: Sender<BridgeEvent>,
@@ -195,6 +219,7 @@ impl PluginPanelSupervisor {
         server_id: &str,
         role: crate::live::WindowRole,
         lang: LangHandle,
+        timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
     ) -> io::Result<Self> {
         let home = home.to_owned();
         let server_id = server_id.to_owned();
@@ -208,6 +233,7 @@ impl PluginPanelSupervisor {
                     supervisor.catalog_cache = BundleCache::load(&home, &server_id);
                 }
                 supervisor.lang = lang;
+                supervisor.timelines = timelines;
                 supervisor.server_id = server_id;
                 supervisor.settings = Arc::new(Mutex::new(PreferenceStore::load_for_window(
                     home.join("desktop/plugin-settings.json"),
@@ -353,6 +379,14 @@ struct RuntimeEntry {
     timeline: BTreeMap<PluginRowKey, PluginRowSnapshot>,
     panels: BTreeMap<(PluginPanelTarget, String), PluginWorkspacePanelSnapshot>,
     active_panel_instances: BTreeMap<(PluginPanelTarget, String), ActivePanelInstance>,
+    /// By item and workspace; `None` when the item failed to draw there.
+    row_badges: BTreeMap<(String, String), Option<Arc<paseo_plugin_ui::NeutralUiTree>>>,
+    /// What this plugin draws above the visible composer.
+    composer: BTreeMap<ComposerSurface, Result<Arc<NeutralUiTree>, String>>,
+    /// The visible agent's pills in the last snapshot.
+    composer_pills: Vec<ComposerPillContribution>,
+    /// Whether the last snapshot had any pill. The UI names the visible composer only then.
+    has_pills: bool,
 }
 
 impl RuntimeEntry {
@@ -364,6 +398,24 @@ impl RuntimeEntry {
             .find(|old| old.instance_id == tree.instance_id && old.panel_id == tree.panel_id)
         {
             // Revisions identify handlers. Text-only renders can reuse them.
+            *current = Arc::new(tree);
+            return true;
+        }
+        if let Some(current) = self
+            .row_badges
+            .values_mut()
+            .flatten()
+            .find(|old| old.instance_id == tree.instance_id)
+        {
+            *current = Arc::new(tree);
+            return true;
+        }
+        if let Some(current) = self
+            .composer
+            .values_mut()
+            .flatten()
+            .find(|old| old.instance_id == tree.instance_id)
+        {
             *current = Arc::new(tree);
             return true;
         }
@@ -380,6 +432,22 @@ impl RuntimeEntry {
         false
     }
 
+    /// Unmounts the composer surfaces `keep` rejects; returns whether there were any.
+    fn unmount_composer(&mut self, keep: impl Fn(&ComposerSurface) -> bool) -> bool {
+        let mut changed = false;
+        self.composer.retain(|surface, tree| {
+            let kept = keep(surface);
+            if !kept {
+                changed = true;
+                if let (Ok(tree), Some(runtime)) = (tree, &self.runtime) {
+                    let _ = runtime.unmount_workspace_panel(tree.instance_id);
+                }
+            }
+            kept
+        });
+        changed
+    }
+
     fn empty() -> Self {
         Self {
             bundle_hash: None,
@@ -392,6 +460,10 @@ impl RuntimeEntry {
             timeline: BTreeMap::new(),
             panels: BTreeMap::new(),
             active_panel_instances: BTreeMap::new(),
+            row_badges: BTreeMap::new(),
+            composer: BTreeMap::new(),
+            composer_pills: Vec::new(),
+            has_pills: false,
         }
     }
 }
@@ -429,6 +501,8 @@ struct SupervisorState {
     sidebar_visible: bool,
     workspace_input: Option<PanelRenderInput>,
     open_panels: OpenPluginPanels,
+    composer: ComposerMount,
+    timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
 }
 
 impl SupervisorState {
@@ -463,6 +537,8 @@ impl SupervisorState {
             sidebar_visible: true,
             workspace_input: None,
             open_panels: BTreeSet::new(),
+            composer: ComposerMount::default(),
+            timelines: tokio_mpsc::unbounded_channel().0,
         }
     }
 
@@ -542,13 +618,23 @@ impl SupervisorState {
                 panel_workspaces,
                 workspace_ids,
             } => {
-                *lock(&self.workspace_ids) = workspace_ids;
+                let changed = {
+                    let mut current = lock(&self.workspace_ids);
+                    let changed = *current != workspace_ids;
+                    *current = workspace_ids;
+                    changed
+                };
                 self.replace_agents(agents, panel_workspaces);
+                if changed && self.render_all_row_badges(false) {
+                    self.emit_snapshot();
+                }
             }
             PluginPanelCommand::CompactChanged(compact) => {
                 if self.compact != compact {
                     self.compact = compact;
                     self.render_all_panels(RenderScope::Navigation);
+                    self.render_all_row_badges(true);
+                    self.render_all_composers(true);
                     self.emit_snapshot();
                 }
             }
@@ -577,9 +663,17 @@ impl SupervisorState {
                 input.theme = theme.panel_theme();
                 if self.workspace_input.as_ref() != Some(&input) || self.open_panels != open_panels
                 {
+                    // Badges know their own workspace; only the theme and host label reach them.
+                    let restyled = self.workspace_input.as_ref().is_none_or(|old| {
+                        old.theme != input.theme || old.host_label != input.host_label
+                    });
                     self.open_panels = open_panels;
                     self.workspace_input = Some(input);
                     self.render_all_panels(RenderScope::All);
+                    if restyled {
+                        self.render_all_row_badges(true);
+                        self.render_all_composers(true);
+                    }
                     self.emit_snapshot();
                 }
             }
@@ -588,7 +682,8 @@ impl SupervisorState {
                 panel_id,
                 revision,
                 handler_id,
-            } => self.dispatch_ui_event(&plugin_id, &panel_id, revision, handler_id),
+                payload,
+            } => self.dispatch_ui_event(&plugin_id, &panel_id, revision, handler_id, payload),
             PluginPanelCommand::SelectCommand { plugin_id, item_id } => {
                 if let Some(entry) = self.entries.get_mut(&plugin_id)
                     && let Some(runtime) = &entry.runtime
@@ -605,7 +700,35 @@ impl SupervisorState {
             PluginPanelCommand::PressComposerPill {
                 plugin_id,
                 pill_key,
-            } => self.press_composer_pill(&plugin_id, &pill_key),
+                path,
+            } => self.press_composer_pill(&plugin_id, &pill_key, &path),
+            PluginPanelCommand::ComposerChanged(mount) => {
+                if self.composer != mount {
+                    let moved = (&self.composer.workspace_id, &self.composer.agent_id)
+                        != (&mount.workspace_id, &mount.agent_id);
+                    self.composer = mount;
+                    if moved {
+                        for entry in self.entries.values_mut() {
+                            entry.unmount_composer(|_| false);
+                        }
+                    }
+                    self.render_all_composers(false);
+                    self.emit_snapshot();
+                }
+            }
+            PluginPanelCommand::SettingsChanged {
+                plugin_id,
+                settings_id,
+            } => {
+                // Re-rendered trees arrive through `drain_runtime_events`.
+                if let Some(runtime) = self
+                    .entries
+                    .get(&plugin_id)
+                    .and_then(|entry| entry.runtime.as_ref())
+                {
+                    let _ = runtime.notify_settings_changed(&settings_id);
+                }
+            }
             PluginPanelCommand::Shutdown => {}
         }
     }
@@ -822,6 +945,10 @@ impl SupervisorState {
         entry.timeline.clear();
         entry.panels.clear();
         entry.active_panel_instances.clear();
+        entry.row_badges.clear();
+        entry.composer.clear();
+        entry.composer_pills.clear();
+        entry.has_pills = false;
         if let Some(runtime) = entry.runtime.take() {
             entry.last_shutdown_cleanup_invoked = false;
             self.pending_shutdowns
@@ -889,13 +1016,15 @@ impl SupervisorState {
         let Some(bundle) = entry.pending_start.take() else {
             return;
         };
-        let host = Arc::new(DesktopPluginHost::new(
+        let mut host = DesktopPluginHost::new(
             self.server_id.clone(),
             self.workspace_ids.clone(),
             self.settings.clone(),
             plugin_id.to_owned(),
             self.control_commands.clone(),
-        ));
+        );
+        host.timelines = self.timelines.clone();
+        let host = Arc::new(host);
         host.replace_agents(self.agents.clone());
         let runtime = match PluginUiRuntime::start_bundle_with_host(bundle, host.clone()) {
             Ok(runtime) => runtime,
@@ -912,6 +1041,8 @@ impl SupervisorState {
         entry.runtime = Some(runtime);
         self.render_timeline(plugin_id);
         self.render_entry_panels(plugin_id, RenderScope::All);
+        self.render_row_badges(plugin_id, true);
+        self.render_composer(plugin_id, true);
     }
 
     fn render_timeline(&mut self, plugin_id: &str) {
@@ -976,6 +1107,158 @@ impl SupervisorState {
         for plugin_id in plugin_ids {
             self.render_entry_panels(&plugin_id, scope);
         }
+    }
+
+    fn render_all_row_badges(&mut self, refresh: bool) -> bool {
+        let plugin_ids = self.entries.keys().cloned().collect::<Vec<_>>();
+        let mut changed = false;
+        for plugin_id in plugin_ids {
+            changed |= self.render_row_badges(&plugin_id, refresh);
+        }
+        changed
+    }
+
+    /// Mounts every row badge item once per workspace of this host. Rows already mounted render
+    /// again only when `refresh` says their input or component may have changed.
+    fn render_row_badges(&mut self, plugin_id: &str, refresh: bool) -> bool {
+        let mut base = self
+            .workspace_input
+            .clone()
+            .unwrap_or_else(|| PanelRenderInput::new("", ""));
+        base.host_id.clone_from(&self.server_id);
+        base.workspace_name.clear();
+        base.location = "sidebar".into();
+        base.layout.compact = self.compact;
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return false;
+        };
+        let Some(runtime) = entry.runtime.as_ref() else {
+            return false;
+        };
+        let items = runtime.contributions().workspace_row_badge_items;
+        if items.is_empty() && entry.row_badges.is_empty() {
+            return false;
+        }
+        let workspaces = lock(&self.workspace_ids).clone();
+        let mut changed = false;
+        entry.row_badges.retain(|(item, workspace), tree| {
+            let kept = items.iter().any(|i| i.id == *item) && workspaces.contains(workspace);
+            if !kept {
+                changed = true;
+                if let Some(tree) = tree {
+                    let _ = runtime.unmount_workspace_panel(tree.instance_id);
+                }
+            }
+            kept
+        });
+        for item in &items {
+            for workspace in &workspaces {
+                let key = (item.id.clone(), workspace.clone());
+                let mounted = entry.row_badges.get(&key);
+                if mounted.is_some() && !refresh {
+                    continue;
+                }
+                let mut input = base.clone();
+                input.workspace_id.clone_from(workspace);
+                let tree = match runtime.render_workspace_row_badge_item(&item.id, input) {
+                    Ok(tree) => Some(Arc::new(tree)),
+                    Err(_) => {
+                        // The runtime recorded the diagnostic. The row itself shows nothing.
+                        if let Some(Some(old)) = mounted {
+                            let _ = runtime.unmount_workspace_panel(old.instance_id);
+                        }
+                        None
+                    }
+                };
+                entry.row_badges.insert(key, tree);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn render_all_composers(&mut self, refresh: bool) {
+        for plugin_id in self.entries.keys().cloned().collect::<Vec<_>>() {
+            self.render_composer(&plugin_id, refresh);
+        }
+    }
+
+    /// Mounts what one plugin draws above the visible composer: its pill items, the component
+    /// icons of its pills there, and its open popover. Surfaces already mounted render again
+    /// only with `refresh`. Returns whether the snapshot changed.
+    fn render_composer(&mut self, plugin_id: &str, refresh: bool) -> bool {
+        let mount = &self.composer;
+        let mut input = self
+            .workspace_input
+            .clone()
+            .unwrap_or_else(|| PanelRenderInput::new("", ""));
+        input.host_id.clone_from(&self.server_id);
+        input.workspace_id.clone_from(&mount.workspace_id);
+        input.workspace_name.clear();
+        input.agent_id.clone_from(&mount.agent_id);
+        input.layout.compact = self.compact;
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return false;
+        };
+        let Some(runtime) = entry.runtime.as_ref() else {
+            return false;
+        };
+        let contributions = runtime.contributions();
+        let mut pills = contributions.composer_pills;
+        let has_pills = !pills.is_empty();
+        pills.retain(|pill| {
+            pill.workspace_id == mount.workspace_id
+                && Some(&pill.agent_id) == mount.agent_id.as_ref()
+        });
+        // An item must be mounted before the popover it opened: `ComposerSurface` orders so.
+        let mut wanted = BTreeSet::new();
+        if mount.agent_id.is_some() {
+            wanted.extend(
+                contributions
+                    .composer_pill_items
+                    .into_iter()
+                    .map(|item| ComposerSurface::Item { id: item.id }),
+            );
+            wanted.extend(
+                pills
+                    .iter()
+                    .filter(|pill| pill.component_icon && !pill.hidden)
+                    .map(|pill| ComposerSurface::Icon {
+                        key: pill.key.clone(),
+                    }),
+            );
+            wanted.extend(
+                mount
+                    .popover
+                    .iter()
+                    .filter(|(plugin, _)| plugin == plugin_id)
+                    .map(|(_, surface)| surface.clone()),
+            );
+        }
+        let mut changed = entry.composer_pills != pills || entry.has_pills != has_pills;
+        entry.has_pills = has_pills;
+        entry.composer_pills = pills;
+        changed |= entry.unmount_composer(|surface| wanted.contains(surface));
+        let Some(runtime) = entry.runtime.as_ref() else {
+            return changed;
+        };
+        for surface in wanted {
+            if entry.composer.contains_key(&surface) && !refresh {
+                continue;
+            }
+            let drawn = runtime
+                .render_composer_surface(&surface, input.clone())
+                .map(Arc::new)
+                .map_err(|error| error.to_string());
+            if drawn.is_err()
+                && let Some(Ok(old)) = entry.composer.get(&surface)
+            {
+                let _ = runtime.unmount_workspace_panel(old.instance_id);
+            }
+            entry.composer.insert(surface, drawn);
+            changed = true;
+        }
+        changed
     }
 
     fn render_entry_panels(&mut self, plugin_id: &str, scope: RenderScope) {
@@ -1179,6 +1462,7 @@ impl SupervisorState {
         panel_id: &str,
         revision: u64,
         handler_id: u64,
+        payload: Option<Value>,
     ) {
         let Some(entry) = self.entries.get_mut(plugin_id) else {
             return;
@@ -1193,8 +1477,36 @@ impl SupervisorState {
                     && node_has_handler(&tree.root, handler_id)
             })
         }) {
-            if let Ok(tree) = runtime.dispatch_ui_event(revision, handler_id) {
+            if let Ok(tree) = runtime.dispatch_ui_event_with_payload(revision, handler_id, payload)
+            {
                 row.tree = Some(Arc::new(tree));
+            }
+            self.emit_snapshot();
+            return;
+        }
+        if let Some(badge) = entry.row_badges.values_mut().flatten().find(|tree| {
+            tree.panel_id == panel_id
+                && tree.revision == revision
+                && node_has_handler(&tree.root, handler_id)
+        }) {
+            if let Ok(tree) = runtime.dispatch_ui_event_with_payload(revision, handler_id, payload)
+            {
+                *badge = Arc::new(tree);
+            }
+            self.emit_snapshot();
+            return;
+        }
+        // A pill's label can tick between the press and its delivery. An unchanged control keeps
+        // its handler ID across those renders.
+        if let Some(surface) = entry.composer.values_mut().flatten().find(|tree| {
+            tree.panel_id == panel_id
+                && revision <= tree.revision
+                && node_has_handler(&tree.root, handler_id)
+        }) {
+            let revision = surface.revision;
+            if let Ok(tree) = runtime.dispatch_ui_event_with_payload(revision, handler_id, payload)
+            {
+                *surface = Arc::new(tree);
             }
             self.emit_snapshot();
             return;
@@ -1222,7 +1534,7 @@ impl SupervisorState {
         if let Some(tree) = &panel.tree
             && tree.instance_id == active_instance
         {
-            let result = runtime.dispatch_ui_event(tree.revision, handler_id);
+            let result = runtime.dispatch_ui_event_with_payload(tree.revision, handler_id, payload);
             match result {
                 Ok(tree) if tree.instance_id == active_instance => {
                     panel.tree = Some(tree);
@@ -1241,22 +1553,23 @@ impl SupervisorState {
         self.emit_snapshot();
     }
 
-    /// Runs a composer pill's press handler; a failure shows as the plugin's error.
-    fn press_composer_pill(&mut self, plugin_id: &str, pill_key: &str) {
-        let Some(entry) = self.entries.get_mut(plugin_id) else {
-            return;
-        };
-        let Some(runtime) = entry.runtime.as_ref() else {
-            return;
-        };
-        if let Err(error) = runtime.press_composer_pill(pill_key) {
-            entry.error = Some(trf(
-                self.lang.get(),
-                "プラグインの入力欄ボタンの処理に失敗しました: {0}",
-                &[&error.to_string()],
-            ));
-            self.emit_snapshot();
+    /// Runs a composer pill's action. The runtime reports a failure as `ComposerPillFailed`.
+    fn press_composer_pill(&mut self, plugin_id: &str, pill_key: &str, path: &[String]) {
+        if let Some(runtime) = self
+            .entries
+            .get(plugin_id)
+            .and_then(|entry| entry.runtime.as_ref())
+        {
+            let _ = runtime.press_composer_pill_item(pill_key, path);
         }
+    }
+
+    fn emit_composer(&self, event: PluginComposerEvent) {
+        let _ = emit(
+            &self.events,
+            &self.waker,
+            BridgeEvent::PluginComposer(event),
+        );
     }
 
     fn drain_runtime_events(&mut self) {
@@ -1278,6 +1591,7 @@ impl SupervisorState {
             }
             let mut console_changed = false;
             let mut render_contributions = false;
+            let mut render_composer = false;
             for event in events {
                 match event {
                     PluginUiEvent::ContributionsChanged { .. } => {
@@ -1292,6 +1606,28 @@ impl SupervisorState {
                     PluginUiEvent::Diagnostic { .. } => {
                         changed = true;
                     }
+                    PluginUiEvent::ComposerPillsChanged => render_composer = true,
+                    PluginUiEvent::ComposerPillFailed { message } => {
+                        self.emit_composer(PluginComposerEvent::Failed(message));
+                    }
+                    PluginUiEvent::ComposerPopover {
+                        surface,
+                        workspace_id,
+                        agent_id,
+                        open,
+                    } => {
+                        // The same popover can be reopened with other content.
+                        if open && let Some(entry) = self.entries.get_mut(&plugin_id) {
+                            render_composer |= entry.composer.remove(&surface).is_some();
+                        }
+                        self.emit_composer(PluginComposerEvent::Popover {
+                            plugin_id: plugin_id.clone(),
+                            surface,
+                            workspace_id,
+                            agent_id,
+                            open,
+                        });
+                    }
                     PluginUiEvent::OpenScreenRequested { screen_id, params } => {
                         let _ = emit(
                             &self.events,
@@ -1301,6 +1637,16 @@ impl SupervisorState {
                                 screen_id,
                                 params,
                             }),
+                        );
+                    }
+                    PluginUiEvent::OpenSettingsRequested { screen_id } => {
+                        let _ = emit(
+                            &self.events,
+                            &self.waker,
+                            BridgeEvent::OpenPluginSettings {
+                                plugin_id: plugin_id.clone(),
+                                screen_id,
+                            },
                         );
                     }
                     PluginUiEvent::OpenExternalUrlRequested { url } => {
@@ -1387,7 +1733,11 @@ impl SupervisorState {
             if render_contributions {
                 self.render_timeline(&plugin_id);
                 self.render_entry_panels(&plugin_id, RenderScope::All);
+                self.render_row_badges(&plugin_id, true);
+                self.render_composer(&plugin_id, true);
                 changed = true;
+            } else if render_composer {
+                changed |= self.render_composer(&plugin_id, false);
             }
         }
         if changed {
@@ -1484,10 +1834,31 @@ impl SupervisorState {
                         }))
                         .cloned()
                         .collect(),
+                    row_badges: contributions
+                        .workspace_row_badge_items
+                        .into_iter()
+                        .map(|item| crate::state::PluginRowBadgeSnapshot {
+                            trees: entry
+                                .row_badges
+                                .iter()
+                                .filter(|((id, _), _)| *id == item.id)
+                                .filter_map(|((_, workspace), tree)| {
+                                    let tree = tree.as_ref()?;
+                                    (tree.root != NeutralNode::Empty)
+                                        .then(|| (workspace.clone(), tree.clone()))
+                                })
+                                .collect(),
+                            item,
+                        })
+                        .collect(),
                     diagnostics,
                     command_center_items: contributions.command_center_items,
                     attachment_sources: contributions.attachment_sources,
                     composer_pills: contributions.composer_pills,
+                    composer: ComposerSnapshot {
+                        items: contributions.composer_pill_items,
+                        surfaces: entry.composer.clone(),
+                    },
                 }
             })
             .collect();
@@ -1621,6 +1992,7 @@ struct DesktopPluginHost {
     subscribers: Arc<Mutex<BTreeMap<u64, AgentEventSink>>>,
     cancellations: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
     subscriptions: Mutex<BTreeMap<u64, tokio::sync::oneshot::Sender<()>>>,
+    timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
 }
 
 impl DesktopPluginHost {
@@ -1641,6 +2013,7 @@ impl DesktopPluginHost {
             subscribers: Arc::new(Mutex::new(BTreeMap::new())),
             cancellations: Arc::new(Mutex::new(BTreeMap::new())),
             subscriptions: Mutex::default(),
+            timelines: tokio_mpsc::unbounded_channel().0,
         }
     }
 
@@ -1672,7 +2045,7 @@ impl DesktopPluginHost {
             for (agent_id, agent) in &next {
                 if current.get(agent_id) != Some(agent) {
                     updates.push(PluginAgentUpdate::Upsert {
-                        agent: agent.clone(),
+                        agent: Box::new(agent.clone()),
                     });
                 }
             }
@@ -1718,6 +2091,11 @@ impl PluginClientHost for DesktopPluginHost {
 
     fn write_device_settings(&self, id: &str, value: Value) -> Result<(), String> {
         lock(&self.settings).save_device_setting(self.settings_key(id), value)
+    }
+
+    fn copy_text(&self, text: &str) -> Result<(), String> {
+        rune::clipboard::clipboard_write_formats(rune::ClipboardOffer::new().text(text.to_owned()))
+            .map_err(|error| error.to_string())
     }
 
     fn invoke_rpc(
@@ -1798,7 +2176,40 @@ impl PluginClientHost for DesktopPluginHost {
         }
     }
 
+    fn fetch_agent_timeline(
+        &self,
+        _: u64,
+        agent_id: &str,
+        options: Value,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        let request = PluginTimelineCommand::Fetch {
+            agent_id: agent_id.to_owned(),
+            options,
+            completion: completion.clone(),
+        };
+        if self.timelines.send(request).is_err() {
+            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
+        }
+    }
+
+    fn subscribe_agent_timeline(&self, operation_id: u64, agent_id: &str, events: RpcEventSink) {
+        let request = PluginTimelineCommand::Subscribe {
+            operation_id,
+            agent_id: agent_id.to_owned(),
+            events: events.clone(),
+        };
+        if self.timelines.send(request).is_err() {
+            events.send(RpcSubscriptionEvent::Closed(Some(
+                "the daemon is unavailable".into(),
+            )));
+        }
+    }
+
     fn cancel_rpc(&self, operation_id: u64) {
+        let _ = self
+            .timelines
+            .send(PluginTimelineCommand::Cancel { operation_id });
         if let Some(sender) = lock(&self.subscriptions).remove(&operation_id) {
             let _ = sender.send(());
         }
@@ -1866,6 +2277,18 @@ mod tests {
     }
 
     #[test]
+    fn legacy_plugins_without_requirements_are_accepted() {
+        let empty = PluginRequirements {
+            app: None,
+            paseo: None,
+        };
+        for lang in [Lang::En, Lang::Ja] {
+            assert!(check_app_requirements(lang, ID, None).is_ok());
+            assert!(check_app_requirements(lang, ID, Some(&empty)).is_ok());
+        }
+    }
+
+    #[test]
     fn console_batches_queue_one_notification_until_drained() {
         let (events, updates) = channel();
         let waker: BridgeWaker = Arc::new(|| {});
@@ -1926,6 +2349,9 @@ mod tests {
             status: PluginStatus::Running,
             directory: String::new(),
             error: None,
+            description: None,
+            icon: None,
+            media: Vec::new(),
         }
     }
 
@@ -2035,6 +2461,186 @@ mod tests {
     }
 
     #[test]
+    fn composer_surfaces_follow_the_visible_agent() {
+        let source = r#"
+            import {createElement} from "react";
+            import {ComposerPill} from "@getpaseo/plugin/client/ui";
+            export default client => {
+                let pill;
+                const add = () => { pill = client.addComposerPill({
+                    id: "late", workspaceId: "w", agentId: "a",
+                    button: { title: "Late", icon: ({agentId}) => agentId, label: "0",
+                        behavior: { kind: "popover", Content: ({close}) => "details" } },
+                }); };
+                client.addCommandCenterItem({id: "add", title: "Add", onSelect: add});
+                client.addCommandCenterItem({id: "tick", title: "Tick", onSelect() { pill.update({label: "1"}); }});
+                client.addWorkspacePanel({id: "panel", title: "Panel", locations: ["workspace"], Component: () => null});
+                return () => {};
+            };
+        "#;
+        let bundle = serde_json::json!({
+            "format": "paseo-rs.module-graph.v1",
+            "graph": {
+                "entry": "client.js",
+                "modules": { "client.js": { "source": source, "resolved_imports": {}, "hash": "a" } }
+            }
+        })
+        .to_string();
+        let mut entry = catalog_entry("a");
+        entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle));
+        entry.client_bundle = Some(bundle);
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        state.catalog_loaded(vec![entry]);
+        state.drain_runtime_events();
+        let latest = || {
+            updates
+                .try_iter()
+                .filter_map(|event| match event {
+                    BridgeEvent::PluginPanelsUpdated { mut plugins } => Some(plugins.remove(0)),
+                    _ => None,
+                })
+                .last()
+        };
+        latest();
+        let select = |state: &mut SupervisorState, item: &str| {
+            state.process_command(PluginPanelCommand::SelectCommand {
+                plugin_id: ID.into(),
+                item_id: item.into(),
+            });
+            state.drain_runtime_events();
+        };
+        // The UI has to learn of the first pill before it can say which composer is visible.
+        select(&mut state, "add");
+        let snapshot = latest().expect("the first pill is published");
+        assert!(snapshot.composer.surfaces.is_empty());
+        let key = snapshot.composer_pills[0].key.clone();
+        select(&mut state, "tick");
+        assert!(latest().is_none(), "a pill out of sight redraws nothing");
+
+        let icon = ComposerSurface::Icon { key: key.clone() };
+        let popover = ComposerSurface::PillPopover { key, path: vec![] };
+        let mount = |agent: &str, open: bool| {
+            PluginPanelCommand::ComposerChanged(ComposerMount {
+                workspace_id: "w".into(),
+                agent_id: Some(agent.into()),
+                popover: open.then(|| (ID.to_owned(), popover.clone())),
+            })
+        };
+        state.process_command(mount("a", true));
+        let surfaces = latest().unwrap().composer.surfaces;
+        assert_eq!(surfaces.len(), 2);
+        let text = |surface| match &surfaces[surface].as_ref().unwrap().root {
+            NeutralNode::Text { text } => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            (text(&icon), text(&popover)),
+            ("a".into(), "details".into())
+        );
+        select(&mut state, "tick");
+        state.process_command(mount("a", false));
+        let snapshot = latest().unwrap();
+        assert_eq!(snapshot.composer_pills[0].label.as_deref(), Some("1"));
+        assert_eq!(snapshot.composer.surfaces.len(), 1);
+        state.process_command(mount("b", false));
+        assert!(latest().unwrap().composer.surfaces.is_empty());
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn row_badges_mount_once_per_workspace_of_the_host() {
+        let source = r#"
+            import {createElement} from "react";
+            import {WorkspaceRowBadge} from "@getpaseo/plugin/client/ui";
+            export default client => client.addWorkspaceRowBadgeItem({
+                id: "state", title: "State", icon: "Gauge",
+                Component({workspaceId, host, layout}) {
+                    if (workspaceId === "quiet") return null;
+                    if (workspaceId === "broken") throw new Error("boom");
+                    return createElement(WorkspaceRowBadge, {label: [workspaceId, host.id, layout.compact].join()});
+                },
+            });
+        "#;
+        let bundle = serde_json::json!({
+            "format": "paseo-rs.module-graph.v1",
+            "graph": {
+                "entry": "client.js",
+                "modules": { "client.js": { "source": source, "resolved_imports": {}, "hash": "a" } }
+            }
+        })
+        .to_string();
+        let mut entry = catalog_entry("a");
+        entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle));
+        entry.client_bundle = Some(bundle);
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.server_id = "server".into();
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let directory = |ids: &[&str]| PluginPanelCommand::DirectoryChanged {
+            agents: Vec::new(),
+            panel_workspaces: BTreeMap::new(),
+            workspace_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        };
+        state.process_command(directory(&["one", "quiet", "broken"]));
+        state.catalog_loaded(vec![entry]);
+        let latest = || {
+            let Some(BridgeEvent::PluginPanelsUpdated { plugins }) = updates.try_iter().last()
+            else {
+                return None;
+            };
+            let badges = &plugins[0].row_badges;
+            assert_eq!(badges[0].item.title, "State");
+            Some(
+                badges[0]
+                    .trees
+                    .iter()
+                    .map(|(workspace, tree)| {
+                        let NeutralNode::Element { props, .. } = &tree.root else {
+                            panic!()
+                        };
+                        (
+                            workspace.clone(),
+                            props["label"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let row = |id: &str, label: &str| (id.to_owned(), label.to_owned());
+        assert_eq!(latest().unwrap(), [row("one", "one,server,false")]);
+        let instance = |state: &SupervisorState| {
+            state.entries[ID].row_badges[&("state".to_owned(), "one".to_owned())]
+                .as_ref()
+                .unwrap()
+                .instance_id
+        };
+        let mounted = instance(&state);
+
+        state.process_command(directory(&["one", "two"]));
+        let both = [
+            row("one", "one,server,false"),
+            row("two", "two,server,false"),
+        ];
+        assert_eq!(latest().unwrap(), both);
+        // The same directory again draws nothing new.
+        state.process_command(directory(&["one", "two"]));
+        assert!(latest().is_none());
+
+        state.process_command(PluginPanelCommand::CompactChanged(true));
+        assert_eq!(latest().unwrap()[0], row("one", "one,server,true"));
+        assert_eq!(instance(&state), mounted);
+        state.process_command(directory(&["two"]));
+        assert_eq!(latest().unwrap(), [row("two", "two,server,true")]);
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
     fn timeline_replaces_text_with_unchanged_handler_revision() {
         let mut entry = RuntimeEntry::empty();
         let key = PluginRowKey {
@@ -2129,7 +2735,7 @@ mod tests {
         };
         let press = |state: &mut SupervisorState, location: &str| {
             let (revision, id) = handler(&state.entries[ID].panels[&key(location)]);
-            state.dispatch_ui_event(ID, "z", revision, id);
+            state.dispatch_ui_event(ID, "z", revision, id, None);
             state.drain_runtime_events();
         };
         let active = |state: &SupervisorState| {
@@ -2154,7 +2760,7 @@ mod tests {
         let (current_revision, current_id) = handler(&state.entries[ID].panels[&key("sidebar")]);
         assert!(current_revision > revision);
         assert_eq!(current_id, id);
-        state.dispatch_ui_event(ID, "z", revision, id);
+        state.dispatch_ui_event(ID, "z", revision, id, None);
         state.drain_runtime_events();
         let mut routes = updates.try_iter().filter_map(|event| match event {
             BridgeEvent::OpenPluginScreen(route) => Some(route),
@@ -2225,12 +2831,131 @@ mod tests {
         let (new_revision, new_id) = handler(&state.entries[ID].panels[&key("sidebar")]);
         assert_eq!(new_revision, revision);
         assert_ne!(new_id, id);
-        state.dispatch_ui_event(ID, "z", revision, id);
+        state.dispatch_ui_event(ID, "z", revision, id, None);
         state.drain_runtime_events();
         assert!(
             !updates
                 .try_iter()
                 .any(|event| matches!(event, BridgeEvent::OpenPluginScreen(_)))
+        );
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn open_settings_and_settings_changes_reach_the_owning_plugin() {
+        let (control, mut requests) = tokio_mpsc::channel(64);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut catalog = catalog_entry("settings");
+        let mut bundle: Value =
+            serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+        bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
+            r#"import {defineSettings} from "@getpaseo/plugin";
+            import {useSettings} from "@getpaseo/plugin/client";
+            import {createElement} from "react";
+            import {z} from "zod";
+            const display = defineSettings({id: "display", version: 1, scope: "host",
+                schema: z.object({title: z.string()})});
+            export default function contribute(client) {
+                client.addSettingsScreen({id: "prefs", title: "Prefs", Component() { return null; }});
+                client.addCommandCenterItem({id: "open", title: "Open",
+                    onSelect({openSettings}) { openSettings("prefs"); }});
+                client.addSidebarHeaderItem({id: "row", title: "Row", Component() {
+                    const s = useSettings(display);
+                    return createElement("Text", null, s.status === "ready" ? s.values.title : s.status);
+                }});
+                return () => {};
+            }"#,
+        );
+        catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+        catalog.client_bundle = Some(bundle.to_string());
+        state.catalog_loaded(vec![catalog]);
+        state.drain_runtime_events();
+
+        state.process_command(PluginPanelCommand::SelectCommand {
+            plugin_id: ID.into(),
+            item_id: "open".into(),
+        });
+        state.drain_runtime_events();
+        let opened = updates
+            .try_iter()
+            .filter_map(|event| match event {
+                BridgeEvent::OpenPluginSettings {
+                    plugin_id,
+                    screen_id,
+                } => Some((plugin_id, screen_id)),
+                BridgeEvent::OpenPluginScreen(_) => panic!("openSettings must not push a screen"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(opened, [(ID.to_owned(), "prefs".to_owned())]);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut next_read = |state: &mut SupervisorState| loop {
+            state.drain_runtime_events();
+            match requests.try_recv() {
+                Ok(ControlCommand::InvokePluginRpc(request)) => return request,
+                Ok(_) => {}
+                Err(_) => {
+                    assert!(Instant::now() < deadline, "no settings read was requested");
+                    thread::sleep(EVENT_POLL);
+                }
+            }
+        };
+        let ready = |title: &str| {
+            Ok(RpcOutput::Json(Some(serde_json::json!({
+                "status": "ready", "revision": title, "values": {"title": title}
+            }))))
+        };
+        let row_text = |state: &SupervisorState| {
+            state.entries[ID].panels[&("row".into(), "sidebar".to_owned())]
+                .tree
+                .as_ref()
+                .map(|tree| serde_json::to_string(&tree.root).unwrap())
+                .unwrap_or_default()
+        };
+        let wait_for_text = |state: &mut SupervisorState, text: &str| {
+            while !row_text(state).contains(text) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} never showed {text}",
+                    row_text(state)
+                );
+                thread::sleep(EVENT_POLL);
+                state.drain_runtime_events();
+            }
+        };
+
+        let first = next_read(&mut state);
+        assert_eq!(
+            (first.plugin_id.as_str(), first.method.as_str()),
+            (ID, "settings.display.read")
+        );
+        first.completion.complete(ready("One"));
+        wait_for_text(&mut state, "One");
+
+        // Another plugin's or another definition's change reads nothing.
+        for (plugin_id, settings_id) in [("other-plugin", "display"), (ID, "other")] {
+            state.process_command(PluginPanelCommand::SettingsChanged {
+                plugin_id: plugin_id.into(),
+                settings_id: settings_id.into(),
+            });
+        }
+        state.process_command(PluginPanelCommand::SettingsChanged {
+            plugin_id: ID.into(),
+            settings_id: "display".into(),
+        });
+        let second = next_read(&mut state);
+        assert_eq!(second.method, "settings.display.read");
+        second.completion.complete(ready("Two"));
+        wait_for_text(&mut state, "Two");
+        thread::sleep(EVENT_POLL * 5);
+        state.drain_runtime_events();
+        assert!(
+            !std::iter::from_fn(|| requests.try_recv().ok())
+                .any(|command| matches!(command, ControlCommand::InvokePluginRpc(_)))
         );
         state.shutdown_all_runtimes();
     }
@@ -2309,7 +3034,7 @@ mod tests {
         let NeutralNode::Element { events, .. } = &b.root else {
             panic!()
         };
-        state.dispatch_ui_event(ID, "details", b.revision, events["onPress"]);
+        state.dispatch_ui_event(ID, "details", b.revision, events["onPress"], None);
         state.drain_runtime_events();
         assert_eq!(tree(&state, "a"), a);
         let b_updated = tree(&state, "b");
@@ -2591,7 +3316,10 @@ mod tests {
         empty.client_bundle = Some(String::new());
         empty.client_bundle_hash = None;
         let mut incompatible = catalog_entry("incompatible");
-        incompatible.requirements = None;
+        incompatible.requirements = Some(PluginRequirements {
+            app: None,
+            paseo: Some(">=99.0.0".into()),
+        });
         for catalog in [vec![], vec![invalid], vec![empty], vec![incompatible]] {
             state.catalog_loaded(vec![catalog_entry("reinstalled")]);
             assert!(state.entries[ID].runtime.is_none());

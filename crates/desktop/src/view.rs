@@ -15,6 +15,8 @@ mod explorer;
 mod header_actions;
 mod history;
 mod onboarding;
+mod plugin_approval;
+mod plugin_pills;
 mod schedules;
 pub(crate) mod session;
 pub(crate) mod settings;
@@ -25,7 +27,6 @@ mod tracks;
 mod workspace;
 pub(crate) mod zoom_geometry;
 pub(crate) use sidebar::nav_row_with_icon;
-pub(crate) use workspace::provider_icon;
 
 #[cfg(test)]
 pub(crate) use workspace::RING_TURN;
@@ -232,6 +233,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let system_dark = cx.system_dark();
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
     state.sync_plugin_layout(cx.window_size().0);
+    state.sync_plugin_composer();
     state.sync_plugin_navigation(state.sidebar_visible());
     let plugin_theme = theme::PluginTheme::new(t.dark, theme::appearance());
     if state.plugin_theme.replace(plugin_theme) != plugin_theme {
@@ -400,6 +402,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     {
         wake();
     }
+    plugin_approval::overlay(state, t, &kit, &mut layer);
     crate::tab_menu::quit_dialog(state, t, &kit, &mut layer);
     state.browser_overlay_visible.set(!layer.is_empty());
     rune_kit::root(root, layer)

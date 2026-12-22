@@ -4,6 +4,7 @@
 //! mode and provider toggles on the left; the context ring and the send / stop disc on the
 //! right).
 
+mod context_details;
 mod fullscreen;
 mod queue;
 
@@ -20,10 +21,7 @@ use crate::composer::{
 };
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
-use crate::state::{
-    ComposerDraftKey, ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill,
-    set_open_menu,
-};
+use crate::state::{ComposerDraftKey, ShellMenu, State, interrupt_selected_agent, set_open_menu};
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::view::ScrollBarExt;
 
@@ -514,47 +512,8 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     if agent_id.is_some() {
         super::tracks::append(state, t, layer, &mut pills);
     }
-    for snapshot in &state.plugin_runtime_snapshots {
-        for contribution in &snapshot.composer_pills {
-            if contribution.workspace_id != workspace.id
-                || (!contribution.agent_id.is_empty()
-                    && Some(contribution.agent_id.as_str()) != agent_id)
-            {
-                continue;
-            }
-            let label = contribution
-                .label
-                .clone()
-                .unwrap_or_else(|| contribution.title.clone());
-            let plugin_id = snapshot.plugin_id.clone();
-            let pill_key = contribution.key.clone();
-            pills.push(
-                pill(
-                    format!(
-                        "composer-plugin-pill-{}-{}",
-                        snapshot.plugin_id, contribution.id
-                    ),
-                    t,
-                )
-                .role("button")
-                .hover_fill(t.surface2)
-                .label(contribution.title.clone())
-                .help(contribution.title.clone())
-                .focusable(true)
-                .children(contribution.icon.as_ref().map(|glyph| {
-                    crate::plugin_icons::glyph(state, Some(glyph), 14.0, t.foreground_muted).key(
-                        format!(
-                            "composer-plugin-icon-{}-{}",
-                            snapshot.plugin_id, contribution.id
-                        ),
-                    )
-                }))
-                .child(text(label).font(type_scale::sm()).color(t.foreground_muted))
-                .on_press(move |state: &mut State| {
-                    press_plugin_composer_pill(state, &plugin_id, &pill_key);
-                }),
-            );
-        }
+    if agent_id.is_some() {
+        super::plugin_pills::append(state, t, layer, &mut pills);
     }
     if let Some(diff) = workspace
         .diff_stat
@@ -1542,13 +1501,10 @@ fn toolbar(
     let mut actions_width = DISC;
     if live {
         let ring = view
-            .filter(|view| {
-                matches!(view.target, ControlTarget::Agent { .. })
-                    && toolbar_width.is_none_or(|width| width >= WITH_RING)
-            })
-            .and_then(|view| view.usage);
-        if let Some(usage) = ring {
-            right.push_child(context_ring(lang, usage, t, keys.clone()));
+            .filter(|_| toolbar_width.is_none_or(|width| width >= WITH_RING))
+            .and_then(|view| context_details::context_ring(state, view, t, &keys, layer));
+        if let Some(ring) = ring {
+            right.push_child(ring);
             actions_width += 4.0 + DISC;
         }
         right.push_child(primary_disc(state, t, keys.clone()));
@@ -1896,46 +1852,6 @@ fn attach_menu(
     .build(kit, layer)
 }
 
-fn profile_option(
-    key: String,
-    profile: crate::model_browser::ProfileRow,
-    active: bool,
-    t: &Theme,
-) -> El {
-    let mut button = row()
-        .key(key)
-        .role("option")
-        .label(format!("{} · {}", profile.name, profile.summary))
-        .w_full()
-        .h(48.)
-        .px(10.)
-        .gap(8.)
-        .center_y()
-        .radius(6.)
-        .hover_fill(t.surface2)
-        .on_press(move |s: &mut State| composer::apply_profile(s, &profile.id));
-    if active {
-        button = button.fill(t.surface2);
-    }
-    button.child(
-        col()
-            .grow(1.)
-            .shrink()
-            .child(
-                text(profile.name)
-                    .truncate()
-                    .font(type_scale::base())
-                    .color(t.foreground),
-            )
-            .child(
-                text(profile.summary)
-                    .truncate()
-                    .font(type_scale::sm())
-                    .color(t.foreground_muted),
-            ),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn model_menu(
     state: &State,
@@ -1951,9 +1867,20 @@ fn model_menu(
     let lang = state.settings.lang();
     let open = menu_is_open(state, ShellMenu::ComposerModel, owner);
     let glyph = if view.model_loading {
-        &icons::LOADER_CIRCLE
+        icon(&icons::LOADER_CIRCLE, metrics::ICON_MD)
+            .key(keys.get(&format!("composer-model-{}", icons::LOADER_CIRCLE.name)))
+            .color(t.foreground_muted)
     } else {
-        super::workspace::provider_icon(&view.provider)
+        crate::plugin_icons::agent_provider_glyph(
+            &view.provider,
+            state.settings_target_server_id(),
+            metrics::ICON_MD,
+            t.foreground_muted,
+        )
+        .key(keys.get(&format!(
+            "composer-model-{}",
+            crate::plugin_icons::agent_provider_key(&view.provider)
+        )))
     };
     let help = if density.folded() {
         tr(lang, "エージェント設定")
@@ -1962,9 +1889,7 @@ fn model_menu(
     };
     let trigger = control_pill(
         keys.get("composer-model"),
-        icon(glyph, metrics::ICON_MD)
-            .key(keys.get(&format!("composer-model-{}", glyph.name)))
-            .color(t.foreground_muted),
+        glyph,
         if density == Density::Compact {
             view.compact_model_label(model_width, compact_pill_width)
         } else {
@@ -2243,63 +2168,6 @@ fn toggle_button(
     })
 }
 
-/// Upstream `ContextWindowMeter`: a 16 pt ring on a `surface3` track, muted below 70%, amber
-/// from 70%, destructive above 90%.
-fn context_ring(lang: Lang, usage: composer::ContextUsage, t: &Theme, keys: Keys) -> El {
-    let fraction = usage.fraction();
-    let progress = if fraction > 0.9 {
-        t.destructive
-    } else if fraction >= 0.7 {
-        palette(RING_WARNING, t.destructive)
-    } else {
-        t.foreground_muted
-    };
-    let percent = (fraction * 100.0).round() as u32;
-    // Upstream ja `contextWindow.title`, `used`, `tokens` and `sessionCost`.
-    let percent = percent.to_string();
-    let label = trf(lang, "コンテキストウィンドウ{0}%使用", &[&percent]);
-    let mut details = trf(
-        lang,
-        "コンテキストウィンドウ · {0}%使用 · {1} / {2}トークン",
-        &[
-            &percent,
-            &composer::format_tokens(usage.used_tokens),
-            &composer::format_tokens(usage.max_tokens),
-        ],
-    );
-    if let Some(cost) = usage.cost_micros.and_then(format_session_cost) {
-        details.push_str(&trf(lang, " · セッションコスト: {0}", &[&cost]));
-    }
-    let ring = el()
-        .size(16.0, 16.0)
-        .child(icon(&RING, 16.0).absolute(0.0, 0.0).color(t.surface3))
-        .child(
-            icon(arc_icon(fraction), 16.0)
-                .absolute(0.0, 0.0)
-                .color(progress),
-        );
-    el().key(keys.get("composer-context"))
-        .role("img")
-        .label(label)
-        .help(details)
-        .size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
-        .center()
-        .child(ring)
-}
-
-/// Upstream `formatSessionCost`: nothing for no cost, four decimals below a cent.
-fn format_session_cost(micros: u64) -> Option<String> {
-    if micros == 0 {
-        return None;
-    }
-    let dollars = micros as f64 / 1_000_000.0;
-    Some(if dollars < 0.01 {
-        format!("${dollars:.4}")
-    } else {
-        format!("${dollars:.2}")
-    })
-}
-
 static RING: Icon = Icon {
     name: "composer-context-ring",
     view: 16.0,
@@ -2450,6 +2318,7 @@ mod tests {
         state
             .plugin_runtime_snapshots
             .push(crate::state::PluginRuntimeSnapshot {
+                row_badges: Vec::new(),
                 plugin_id: "tracker".into(),
                 error: None,
                 last_shutdown_cleanup_invoked: false,
@@ -2459,6 +2328,7 @@ mod tests {
                 command_center_items: vec![],
                 attachment_sources: vec![source.clone()],
                 composer_pills: vec![],
+                composer: Default::default(),
             });
         let lookup =
             |state: &State, id| super::attachment_icon(state, "tracker", id, "Tasks").cloned();
@@ -3198,13 +3068,21 @@ mod tests {
                 .join("\n")
         };
 
-        let mut rt = Runtime::new(State::default(), crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            State::default(),
+            crate::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
         rt.set_system_scroll_bars(rune::ScrollBars::WhenScrolling);
         rt.frame(0.0);
         rt.settle_all();
         assert_eq!(
-            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb").rect
-                [3],
+            element_by_suffix(
+                &rt,
+                "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb"
+            )
+            .rect[3],
             0.0,
             "empty composer shows no thumb"
         );
@@ -3214,8 +3092,11 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         assert_eq!(
-            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb").rect
-                [3],
+            element_by_suffix(
+                &rt,
+                "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb"
+            )
+            .rect[3],
             0.0,
             "8-line composer fits at MAX_INPUT_ROWS without a thumb"
         );
@@ -3238,8 +3119,10 @@ mod tests {
             "20-line draft should cap at {MAX_INPUT_ROWS} rows: {composer_h} pt (line {line} pt)"
         );
         let bar = element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar");
-        let thumb =
-            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb");
+        let thumb = element_by_suffix(
+            &rt,
+            "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
         assert!(
             bar.opacity > 0.95,
             "scroll bar stays visible under WhenScrolling: {}",
@@ -3281,8 +3164,11 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         assert_eq!(
-            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb").rect
-                [3],
+            element_by_suffix(
+                &rt,
+                "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb"
+            )
+            .rect[3],
             0.0,
             "short composer hides the thumb again"
         );
@@ -3307,8 +3193,10 @@ mod tests {
         }
 
         let bar = element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar");
-        let thumb =
-            element_by_suffix(&rt, "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb");
+        let thumb = element_by_suffix(
+            &rt,
+            "/composer/scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
         assert!(
             bar.opacity > 0.95,
             "fullscreen scroll bar stays visible under WhenScrolling: {}",

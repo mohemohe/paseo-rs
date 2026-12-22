@@ -3,10 +3,10 @@ use crate::{
     i18n::Lang,
     sidebar_actions::PINNED_GROUP,
     sidebar_model::{
-        GroupVisibility, ProjectGroup, SidebarGroups, StatusBucket, compare_created_desc,
-        compare_names, effective_status, group_visibility, groups_with_background,
-        groups_with_background_for_host, iso_millis, latest_root, project_display_name,
-        workspace_host,
+        GroupVisibility, ProjectGroup, ProjectInfo, SidebarGroups, StatusBucket,
+        compare_created_desc, compare_names, effective_status, group_visibility,
+        groups_with_background, groups_with_background_for_host, iso_millis, latest_root,
+        project_avatar_key, project_display_name, project_key, workspace_host,
     },
     state::{State, TimelineKind, Workspace},
     theme::metrics,
@@ -41,6 +41,38 @@ pub(crate) struct Collapsed {
     pub groups: BTreeSet<String>,
     pub pinned: bool,
     pub workspaces: bool,
+}
+
+/// The pages of the display menu's root (upstream `SidebarDisplayPreferencesMenu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayPage {
+    Grouping,
+    Sort,
+    Title,
+    Show,
+    Hosts,
+    Projects,
+    Labels,
+}
+
+/// Which page of the display menu is open, and whether the Show page's Checks page is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DisplayMenu {
+    pub page: Option<DisplayPage>,
+    pub checks: bool,
+}
+
+impl DisplayMenu {
+    pub fn set(&mut self, page: DisplayPage, open: bool) {
+        if open && self.page != Some(page) {
+            *self = Self {
+                page: Some(page),
+                checks: false,
+            };
+        } else if !open && self.page == Some(page) {
+            *self = Self::default();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +114,11 @@ pub(crate) struct SidebarLayout {
     pub show_background: bool,
     /// Server ids the sidebar is narrowed to. Empty means every host.
     pub host_filters: Vec<String>,
+    /// Project view keys the sidebar is narrowed to. Empty means every project. A key whose
+    /// project is not visible is kept but filters nothing (see [`active_project_filters`]).
+    pub project_filters: Vec<String>,
+    /// Label keys the sidebar is narrowed to; the empty key stands for unlabelled workspaces.
+    pub label_filters: Vec<String>,
     pub collapsed: Collapsed,
 }
 
@@ -93,6 +130,8 @@ impl Default for SidebarLayout {
             sort: Sort::Created,
             show_background: false,
             host_filters: Vec::new(),
+            project_filters: Vec::new(),
+            label_filters: Vec::new(),
             collapsed: Collapsed::default(),
         }
     }
@@ -161,10 +200,38 @@ impl State {
     pub(crate) fn clear_sidebar_host_filters(&mut self) {
         self.set_sidebar_host_filters(Vec::new());
     }
+    pub(crate) fn set_sidebar_project_filters(&mut self, filters: Vec<String>) {
+        self.sidebar_layout.project_filters = filters;
+        self.prefs
+            .set_sidebar_project_filters(&self.sidebar_layout.project_filters);
+    }
+    pub(crate) fn toggle_sidebar_project_filter(&mut self, key: &str) {
+        let filters = toggled(&self.sidebar_layout.project_filters, key);
+        self.set_sidebar_project_filters(filters);
+    }
+    pub(crate) fn set_sidebar_label_filters(&mut self, filters: Vec<String>) {
+        self.sidebar_layout.label_filters = filters;
+        self.prefs
+            .set_sidebar_label_filters(&self.sidebar_layout.label_filters);
+    }
+    pub(crate) fn toggle_sidebar_label_filter(&mut self, key: &str) {
+        let filters = toggled(&self.sidebar_layout.label_filters, key);
+        self.set_sidebar_label_filters(filters);
+    }
     pub(crate) fn toggle_sidebar_section(&mut self, section: &Section) {
         self.sidebar_layout.collapsed.toggle(section);
         self.prefs.set_sidebar_collapsed(&self.sidebar_layout);
     }
+}
+
+fn toggled(filters: &[String], key: &str) -> Vec<String> {
+    let mut next = filters.to_vec();
+    if let Some(index) = next.iter().position(|filter| filter == key) {
+        next.remove(index);
+    } else {
+        next.push(key.to_owned());
+    }
+    next
 }
 
 // Display order differs from the priority used for a single aggregate status glyph.
@@ -174,6 +241,7 @@ pub(crate) enum Bucket {
     Failed,
     Attention,
     Running,
+    Waiting,
     Done,
 }
 
@@ -184,6 +252,7 @@ impl Bucket {
             Self::Failed => ("failed", StatusBucket::Failed.label(lang)),
             Self::Attention => ("attention", StatusBucket::Attention.label(lang)),
             Self::Running => ("running", StatusBucket::Running.label(lang)),
+            Self::Waiting => ("waiting", StatusBucket::Waiting.label(lang)),
             Self::Done => ("done", StatusBucket::Done.label(lang)),
         }
     }
@@ -195,6 +264,7 @@ fn bucket(w: &Workspace) -> Bucket {
         StatusBucket::Failed => Bucket::Failed,
         StatusBucket::Attention => Bucket::Attention,
         StatusBucket::Running => Bucket::Running,
+        StatusBucket::Waiting => Bucket::Waiting,
         StatusBucket::Done => Bucket::Done,
     }
 }
@@ -561,9 +631,75 @@ pub(crate) fn visible_host_filter(state: &State) -> Option<BTreeSet<String>> {
     (!matched.is_empty()).then_some(matched)
 }
 
+/// Every project the visible hosts offer, in sidebar order and before the project and label
+/// filters: a picker fed from the filtered list would lose the rows that undo the filter.
+pub(crate) fn sidebar_project_entries(state: &State) -> Vec<ProjectGroup<'_>> {
+    let mut projects =
+        combined_groups(state, state.sidebar_layout.show_background, &[], &[]).projects;
+    rank_by(
+        &mut projects,
+        &state.sidebar_order.project_order,
+        false,
+        |p| p.avatar_key.clone(),
+    );
+    projects
+}
+
+/// The project filter as it applies (upstream `resolveActiveProjectFilters`): the stored keys
+/// that name a visible project. Empty means every project.
+pub(crate) fn active_project_filters(state: &State) -> Vec<String> {
+    let filters = &state.sidebar_layout.project_filters;
+    if filters.is_empty() {
+        return Vec::new();
+    }
+    let projects = sidebar_project_entries(state);
+    filters
+        .iter()
+        .filter(|key| projects.iter().any(|project| project.avatar_key == **key))
+        .cloned()
+        .collect()
+}
+
+/// Whether the project or label filter hides every workspace and project.
+pub(crate) fn filtered_empty(state: &State, blocks: &[Block<'_>]) -> bool {
+    let layout = &state.sidebar_layout;
+    (!layout.project_filters.is_empty() || !layout.label_filters.is_empty())
+        && !layout.collapsed.workspaces
+        && blocks.iter().all(|block| match block.header {
+            Header::Workspaces => true,
+            Header::Flat => block.rows.visible.is_empty() && block.rows.leading.is_none(),
+            _ => false,
+        })
+}
+
+/// Upstream `filterWorkspacesByLabels`: a workspace carrying any of the selected labels.
+fn matches_labels(workspace: &Workspace, filters: &[String]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let keys: BTreeSet<String> = workspace
+        .labels
+        .iter()
+        .map(|label| paseo_protocol::workspace_label_key(label))
+        .filter(|key| !key.is_empty())
+        .collect();
+    filters.iter().any(|filter| {
+        if filter.is_empty() {
+            keys.is_empty()
+        } else {
+            keys.contains(filter)
+        }
+    })
+}
+
 /// The displayed host's groups followed by every other host's, merging projects that share
 /// a view key (upstream's equivalence key) like the sidebar does across hosts.
-fn combined_groups<'a>(state: &'a State, show_background: bool) -> SidebarGroups<'a> {
+fn combined_groups<'a>(
+    state: &'a State,
+    show_background: bool,
+    project_filters: &[String],
+    label_filters: &[String],
+) -> SidebarGroups<'a> {
     let displayed = crate::state::displayed_host_id(state);
     let visible = visible_host_filter(state);
     let shown = |server_id: &str| {
@@ -574,7 +710,29 @@ fn combined_groups<'a>(state: &'a State, show_background: bool) -> SidebarGroups
     let mut pinned = Vec::new();
     let mut unowned = Vec::new();
     let mut projects: Vec<ProjectGroup<'a>> = Vec::new();
-    let mut add = |groups: SidebarGroups<'a>| {
+    let mut add = |mut groups: SidebarGroups<'a>, infos: &[ProjectInfo]| {
+        let view_key = |w: &Workspace| project_avatar_key(&project_key(w), infos);
+        groups.pinned.retain(|w| {
+            matches_labels(w, label_filters)
+                && (project_filters.is_empty() || project_filters.contains(&view_key(w)))
+        });
+        groups
+            .unowned
+            .retain(|w| project_filters.is_empty() && matches_labels(w, label_filters));
+        // A project filter keeps the empty projects it names; a label filter drops the
+        // projects it empties.
+        groups.projects.retain_mut(|group| {
+            group
+                .workspaces
+                .retain(|w| matches_labels(w, label_filters));
+            (project_filters.is_empty() || project_filters.contains(&group.avatar_key))
+                && (label_filters.is_empty()
+                    || !group.workspaces.is_empty()
+                    || groups
+                        .pinned
+                        .iter()
+                        .any(|w| view_key(w) == group.avatar_key))
+        });
         pinned.extend(groups.pinned);
         unowned.extend(groups.unowned);
         for group in groups.projects {
@@ -592,23 +750,29 @@ fn combined_groups<'a>(state: &'a State, show_background: bool) -> SidebarGroups
         }
     };
     if shown(&displayed) {
-        add(groups_with_background_for_host(
-            &state.workspaces,
+        add(
+            groups_with_background_for_host(
+                &state.workspaces,
+                &state.projects,
+                show_background,
+                &displayed,
+            ),
             &state.projects,
-            show_background,
-            &displayed,
-        ));
+        );
     }
     for (server_id, directory) in &state.host_directories {
         if *server_id == displayed || !directory.loaded || !shown(server_id) {
             continue;
         }
-        add(groups_with_background_for_host(
-            &directory.workspaces,
+        add(
+            groups_with_background_for_host(
+                &directory.workspaces,
+                &directory.projects,
+                show_background,
+                server_id,
+            ),
             &directory.projects,
-            show_background,
-            server_id,
-        ));
+        );
     }
     for group in &mut projects {
         group
@@ -634,7 +798,12 @@ fn combined_groups<'a>(state: &'a State, show_background: bool) -> SidebarGroups
 pub(crate) fn projected_blocks<'a>(state: &'a State, clip: bool) -> Vec<Block<'a>> {
     let layout = &state.sidebar_layout;
     let collapsed = &layout.collapsed;
-    let mut groups = combined_groups(state, layout.show_background);
+    let mut groups = combined_groups(
+        state,
+        layout.show_background,
+        &active_project_filters(state),
+        &layout.label_filters,
+    );
     let order = &state.sidebar_order;
     let server = crate::state::displayed_host_id(state);
     apply_pin_order(&mut groups.pinned, &server, &order.pinned_workspace_order);
@@ -895,12 +1064,12 @@ mod tests {
         let mut waiting = workspace("wait", Running, 3);
         waiting.status_entered_at = waiting.created_at.clone();
         waiting.agents.push(AgentSession {
-            background_work: true,
+            waiting_on: 1,
             ..Default::default()
         });
         assert_eq!(bucket(&waiting), Bucket::Running);
         waiting.server_status = Done;
-        assert_eq!(bucket(&waiting), Bucket::Running);
+        assert_eq!(bucket(&waiting), Bucket::Waiting);
         waiting.server_status = Running;
         let mut recent = workspace("recent", Running, 1);
         recent.activity_at = Some("2026-02-01T00:00:00Z".into());

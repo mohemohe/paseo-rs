@@ -2,7 +2,7 @@
 
 use crate::i18n::{Lang, tr, trf};
 use paseo_protocol::{RecentProviderSessionDescriptor, RequiredNullable};
-use rune::{El, ScrollSpec, col, icon, row, spacer, text};
+use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::icons;
@@ -10,7 +10,7 @@ use crate::import_session::{self, ImportSession, TITLE};
 use crate::sidebar_model::iso_millis;
 use crate::state::State;
 use crate::theme::{Theme, type_scale};
-use crate::view::{ScrollBarExt, action_button, icon_button, provider_icon};
+use crate::view::{ScrollBarExt, action_button, icon_button};
 
 pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = state.settings.lang();
@@ -346,9 +346,13 @@ fn session_row(
         .py(9.)
         .radius(8.)
         .child(
-            icon(provider_icon(&entry.provider_id), 18.)
-                .color(t.foreground_muted)
-                .help(entry.provider_label.clone()),
+            crate::plugin_icons::agent_provider_glyph(
+                &entry.provider_id,
+                None,
+                18.,
+                t.foreground_muted,
+            )
+            .help(entry.provider_label.clone()),
         )
         .child(details);
     if enabled {

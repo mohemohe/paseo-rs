@@ -242,6 +242,14 @@ pub fn cadence_label(cadence: &ScheduleCadence) -> String {
     }
 }
 
+/// When an active schedule runs next.
+pub(crate) fn next_run(row: &ScheduleSummary) -> Option<i64> {
+    if row.status != ScheduleStatus::Active {
+        return None;
+    }
+    row.next_run_at.as_option().and_then(|at| iso_millis(at))
+}
+
 pub fn relative_time(lang: Lang, timestamp: &str, now: i64) -> String {
     let Some(at) = iso_millis(timestamp) else {
         return timestamp.to_owned();
@@ -400,6 +408,9 @@ impl ScheduleHostState {
     }
 }
 
+/// Each agent's idle background work, and whether a turn of it runs.
+type HeartbeatAgents = BTreeMap<String, (u64, bool)>;
+
 #[derive(Default)]
 pub struct Schedules {
     pub hosts: BTreeMap<String, ScheduleHostState>,
@@ -420,6 +431,8 @@ pub struct Schedules {
     pub cron_edit: rune::TextEdit,
     pub max_edit: rune::TextEdit,
     generation: u64,
+    /// The displayed host's agents when its heartbeats were last listed.
+    heartbeats: Option<(String, HeartbeatAgents)>,
     // Keep each row independent so concurrent mutations can settle in any order.
     optimistic: BTreeMap<ScheduleKey, (ScheduleSummary, Option<ScheduleStatus>)>,
 }
@@ -608,6 +621,85 @@ impl State {
             }
         }
         self.bind_single_schedule_host();
+    }
+
+    /// Keeps the displayed host's schedule list current for its agents' heartbeats (upstream
+    /// `mountHeartbeatSync`). The host does not push schedule changes, but creating, pausing or
+    /// deleting a heartbeat changes its agent's idle background work, and a run, or an agent
+    /// editing its own heartbeats, happens inside one of its turns.
+    pub(crate) fn sync_heartbeats(&mut self) {
+        if !self.live_mode || !self.is_connected() {
+            return;
+        }
+        let id = displayed_host_id(self);
+        let agents: HeartbeatAgents = self
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.agents)
+            .map(|agent| (agent.id.clone(), (agent.idle_work, agent.turn_running())))
+            .collect();
+        let changed = match &self.schedules.heartbeats {
+            Some((host, before)) if *host == id => agents.iter().any(|(agent, (idle, running))| {
+                let old = before.get(agent);
+                *idle != old.map_or(0, |(idle, _)| *idle)
+                    || (old.is_some_and(|(_, old)| old != running)
+                        && !self.heartbeats_of(agent).is_empty())
+            }),
+            _ => true,
+        };
+        self.schedules.heartbeats = Some((id.clone(), agents));
+        // The schedules page lists every host itself.
+        if !changed || self.page == Page::Schedules {
+            return;
+        }
+        let name = host_display_label(self);
+        let s = &mut self.schedules;
+        s.generation += 1;
+        let generation = s.generation;
+        let host = s
+            .hosts
+            .entry(id.clone())
+            .or_insert_with(|| ScheduleHostState {
+                name,
+                ..ScheduleHostState::default()
+            });
+        host.generation = generation;
+        if !matches!(host.list, ScheduleList::Loaded(_)) {
+            host.list = ScheduleList::Loading;
+        }
+        self.send_schedule(&id, Request::List(generation));
+    }
+
+    fn heartbeats_of(&self, agent_id: &str) -> Vec<&ScheduleSummary> {
+        let Some(ScheduleList::Loaded(rows)) = self
+            .schedules
+            .hosts
+            .get(&displayed_host_id(self))
+            .map(|host| &host.list)
+        else {
+            return Vec::new();
+        };
+        let mut rows: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.status != ScheduleStatus::Completed
+                    && matches!(&row.target, ScheduleTarget::Agent { agent_id: id } if id == agent_id)
+            })
+            .collect();
+        rows.sort_by_key(|row| (next_run(row).unwrap_or(i64::MAX), row.created_at.clone()));
+        rows
+    }
+
+    /// The schedules that prompt the selected agent, the soonest run first (upstream
+    /// `selectAgentHeartbeats`).
+    pub(crate) fn agent_heartbeats(&self) -> Vec<&ScheduleSummary> {
+        self.selected_agent()
+            .map(|agent| self.heartbeats_of(&agent.id))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn heartbeat_key(&self, id: &str) -> ScheduleKey {
+        ScheduleKey::new(&displayed_host_id(self), id)
     }
 
     fn refresh_schedule_host(&mut self, id: &str) {
@@ -1074,6 +1166,7 @@ impl State {
     pub(crate) fn schedules_disconnected(&mut self, reason: &str) {
         let schedules = &mut self.schedules;
         schedules.generation += 1;
+        schedules.heartbeats = None;
         schedules.running_now.clear();
 
         schedules.inspect_generation += 1;
@@ -1546,6 +1639,67 @@ mod tests {
         });
         state.schedules.hosts.entry("primary".into()).or_default();
         state
+    }
+
+    #[test]
+    fn heartbeats_refresh_with_their_agent_and_list_the_soonest_run_first() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = primary_state();
+        state.live_mode = true;
+        state.bridge_commands = Some(tx);
+        assert!(state.is_connected());
+        let host = displayed_host_id(&state);
+        let agent = state.selected_agent.clone();
+        let lists = || {
+            rx.try_iter()
+                .filter_map(|command| match command {
+                    BridgeCommand::Schedule(_, request @ Request::List(_)) => Some(request),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        state.sync_heartbeats();
+        let mut requests = lists();
+        assert_eq!(requests.len(), 1, "a connection lists its heartbeats once");
+        state.sync_heartbeats();
+        assert!(
+            lists().is_empty(),
+            "an unchanged directory asks for nothing"
+        );
+        let row = |id: &str, agent: &str, status, next: Option<&str>| {
+            let mut row = summary(serde_json::json!({"type": "agent", "agentId": agent}));
+            row.id = id.into();
+            row.status = status;
+            row.next_run_at = next.map(str::to_owned).into();
+            row
+        };
+        let rows = vec![
+            row("paused", &agent, ScheduleStatus::Paused, None),
+            row(
+                "late",
+                &agent,
+                ScheduleStatus::Active,
+                Some("2026-12-23T00:00:00Z"),
+            ),
+            row(
+                "soon",
+                &agent,
+                ScheduleStatus::Active,
+                Some("2026-12-22T00:00:00Z"),
+            ),
+            row("done", &agent, ScheduleStatus::Completed, None),
+            row("other", "someone", ScheduleStatus::Active, None),
+        ];
+        state.schedules_received(&host, requests.remove(0), Ok(Reply::List(rows)));
+        let ids: Vec<_> = state
+            .agent_heartbeats()
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(ids, ["soon", "late", "paused"]);
+        state.agent_by_id_mut(&agent).unwrap().idle_work += 1;
+        state.sync_heartbeats();
+        assert_eq!(lists().len(), 1, "a changed heartbeat lists them again");
     }
 
     #[test]

@@ -1,9 +1,8 @@
 use super::*;
 use crate::agent_profile_appearance::{
-    PROFILE_COLOR_KEYS, PROFILE_ICON_KEYS, profile_color, profile_icon,
+    PROFILE_COLOR_KEYS, PROFILE_ICON_KEYS, profile_color, profile_glyph,
 };
 use crate::view::action_button;
-use crate::view::workspace::provider_icon;
 use paseo_protocol::{AgentOptionControl, ProviderDraftConfig, ProviderOptions};
 use rune::TextEdit;
 use rune_kit::{Kit, Menu, MenuItem, TextArea, TextInput};
@@ -459,14 +458,11 @@ pub(super) fn agent_profiles_page(state: &State, t: &Theme, kit: &Kit, layer: &m
             ));
             let provider = p["provider"].as_str().unwrap_or_default();
             let model = p["model"].as_str().unwrap_or(tr(lang, "デフォルト"));
-            let glyph = p["icon"]
-                .as_str()
-                .and_then(profile_icon)
-                .unwrap_or_else(|| provider_icon(provider));
             let color = p["color"]
                 .as_str()
                 .and_then(|key| profile_color(key, t.dark))
                 .unwrap_or(t.foreground_muted);
+            let glyph = profile_glyph(p["icon"].as_str(), provider, None, 20., color);
             let key = format!("agent-profile-row-{index}");
             let mut entry = col()
                 .key(key.clone())
@@ -478,7 +474,7 @@ pub(super) fn agent_profiles_page(state: &State, t: &Theme, kit: &Kit, layer: &m
                         .center_y()
                         .gap(12.)
                         .children(draggable.then(|| drag_handle(index, bottoms.clone(), t)))
-                        .child(icon(glyph, 20.).color(color))
+                        .child(glyph)
                         .child(
                             text(p["name"].as_str().unwrap_or_default().to_owned())
                                 .font(type_scale::base())
@@ -539,11 +535,7 @@ fn appearance(draft: &AgentProfileEdit, lang: Lang, disabled: bool, t: &Theme) -
         .as_deref()
         .and_then(|key| profile_color(key, t.dark))
         .unwrap_or(t.foreground);
-    let glyph = draft
-        .icon
-        .as_deref()
-        .and_then(profile_icon)
-        .unwrap_or_else(|| provider_icon(&draft.provider));
+    let glyph = profile_glyph(draft.icon.as_deref(), &draft.provider, None, 18., tint);
     let label = tr(lang, "アイコン");
     row()
         .key("agent-profile-appearance")
@@ -557,7 +549,7 @@ fn appearance(draft: &AgentProfileEdit, lang: Lang, disabled: bool, t: &Theme) -
         .hover_fill(t.surface_hover)
         .disabled(disabled)
         .focusable(!disabled)
-        .child(icon(glyph, 18.).color(tint))
+        .child(glyph)
         .child(text(label).font(type_scale::base()).color(t.foreground))
         .on_press(|s: &mut State| {
             let d = &mut s.remote_settings.agent_profile;
@@ -606,12 +598,13 @@ fn appearance_picker(draft: &AgentProfileEdit, lang: Lang, disabled: bool, t: &T
     for group in keys.chunks(5) {
         let mut line = row().gap(4.);
         for &key in group {
-            let glyph = key.map_or(&icons::X, |k| {
-                profile_icon(k).unwrap_or_else(|| provider_icon(&draft.provider))
-            });
+            let glyph = key.map_or_else(
+                || icon(&icons::X, 18.).color(tint),
+                |k| profile_glyph(Some(k), &draft.provider, None, 18., tint),
+            );
             line.push_child(
                 cell("icon", key, draft.icon.as_deref() == key)
-                    .child(icon(glyph, 18.).color(tint))
+                    .child(glyph)
                     .on_press(move |s: &mut State| {
                         let d = &mut s.remote_settings.agent_profile;
                         d.icon = key.map(str::to_owned);

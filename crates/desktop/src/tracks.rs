@@ -2,15 +2,19 @@
 use crate::{
     State,
     bridge::{BridgeCommand, TrackCommand, TrackEvent},
+    composer::controls_view_for_agent,
     i18n::{Lang, tr},
-    state::{AgentStatus, ShellMenu, TimelineEntry, select_agent},
+    sidebar_model::StatusBucket,
+    state::{
+        AgentSession, AgentStatus, ShellMenu, TimelineEntry, TimelineKind, Workspace, select_agent,
+    },
     timeline,
 };
 use paseo_protocol::{
     AgentBackgroundWorkItem, AgentTimelineCursor, ProviderSubagentDescriptor,
     ProviderSubagentStatus,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(crate) struct Features {
@@ -29,6 +33,27 @@ struct Parent {
     // A present key with no error means the request is in flight.
     stops: HashMap<String, Option<String>>,
     detaches: HashMap<String, Option<String>>,
+    /// Finished provider children archived from the list. The provider keeps their record.
+    dismissed: HashSet<String>,
+    archive: Option<ArchiveFinished>,
+}
+
+/// A bulk archive of finished subagents (upstream `ArchiveFinishedStatus`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveFinished {
+    pub total: usize,
+    pub failed: usize,
+    pending: HashSet<String>,
+}
+
+impl ArchiveFinished {
+    pub(crate) fn running(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn completed(&self) -> usize {
+        self.total - self.pending.len()
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +61,8 @@ pub(crate) struct Tracks {
     pub features: Features,
     parents: HashMap<String, Parent>,
     child: Option<ChildTimeline>,
+    /// Subagents being archived, hidden until the daemon answers.
+    archiving: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -45,6 +72,22 @@ pub(crate) struct ChildRow {
     pub status: &'static str,
     pub provider: bool,
     pub subtitle: Option<String>,
+    /// The provider whose icon the row shows.
+    pub icon: String,
+    /// Upstream `isFinishedSubagent`: nothing of it runs, so it can be archived.
+    pub finished: bool,
+}
+
+impl ChildRow {
+    /// Upstream `deriveSubagentStatusBucket`: what the child is doing, not whether anyone read it.
+    pub(crate) fn bucket(&self) -> StatusBucket {
+        match self.status {
+            "running" => StatusBucket::Running,
+            "waiting" => StatusBucket::Waiting,
+            "failed" => StatusBucket::Failed,
+            _ => StatusBucket::Done,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,18 +146,43 @@ fn provider_row(lang: Lang, row: &ProviderSubagentDescriptor) -> ChildRow {
             ProviderSubagentStatus::Canceled => "canceled",
         },
         provider: true,
+        icon: row.provider.clone(),
+        finished: row.status != ProviderSubagentStatus::Running,
     }
 }
 
 impl State {
     pub(crate) fn clear_tracks(&mut self) {
-        self.tracks = Tracks::default();
+        // A provider child archived from the list stays out of it after a reconnect.
+        let parents = std::mem::take(&mut self.tracks.parents)
+            .into_iter()
+            .filter(|(_, parent)| !parent.dismissed.is_empty())
+            .map(|(id, parent)| {
+                let kept = Parent {
+                    dismissed: parent.dismissed,
+                    ..Parent::default()
+                };
+                (id, kept)
+            })
+            .collect();
+        self.tracks = Tracks {
+            parents,
+            ..Tracks::default()
+        };
         self.reconcile_track_menu();
     }
 
     pub(crate) fn reconcile_track_menu(&mut self) {
         match self.open_menu {
-            Some(ShellMenu::Subagents) if self.track_rows().is_empty() => self.open_menu = None,
+            Some(ShellMenu::Subagents)
+                if self.track_rows().is_empty() && self.archive_finished().is_none() =>
+            {
+                self.open_menu = None;
+            }
+            Some(ShellMenu::Tasks) if self.agent_tasks().is_empty() => self.open_menu = None,
+            Some(ShellMenu::Heartbeats) if self.agent_heartbeats().is_empty() => {
+                self.open_menu = None;
+            }
             Some(ShellMenu::BackgroundWork) if self.work_count() == 0 => self.open_menu = None,
             _ => {}
         }
@@ -158,29 +226,168 @@ impl State {
             .parents
             .get(&parent.id)
             .into_iter()
-            .flat_map(|p| p.providers.iter())
+            .flat_map(|p| {
+                p.providers
+                    .iter()
+                    .filter(|row| !p.dismissed.contains(&row.id))
+            })
             .map(|row| provider_row(self.settings.lang(), row));
         let local = self
             .visible_workspaces()
-            .flat_map(|w| &w.agents)
-            .filter(|a| self.sidebar_layout.show_background || !a.background)
-            .filter(|a| a.parent_agent_id.as_ref() == Some(&parent.id))
-            .map(|a| ChildRow {
+            .flat_map(|w| w.agents.iter().map(move |a| (w, a)))
+            .filter(|(_, a)| self.sidebar_layout.show_background || !a.background)
+            .filter(|(_, a)| a.parent_agent_id.as_ref() == Some(&parent.id))
+            .filter(|(_, a)| !self.tracks.archiving.contains(&a.id))
+            .map(|(w, a)| ChildRow {
                 id: a.id.clone(),
                 title: a.title.clone(),
                 provider: false,
-                subtitle: None,
+                subtitle: self.child_facts(w, a),
+                icon: a.config.provider.clone(),
+                finished: !a.turn_running() && a.waiting_on == 0 && a.background_count == 0,
                 status: if a.status == AgentStatus::Error {
                     "failed"
                 } else if a.turn_running() {
                     "running"
-                } else if a.background_work {
+                } else if a.waiting_on > 0 {
                     "waiting"
                 } else {
                     "completed"
                 },
             });
         providers.chain(local).collect()
+    }
+
+    /// The model, effort and mode a child runs with, after the workspace it runs in when that is
+    /// not its parent's.
+    fn child_facts(&self, workspace: &Workspace, agent: &AgentSession) -> Option<String> {
+        let mut facts = Vec::new();
+        if workspace.id != self.selected_workspace {
+            facts.push(workspace.name.clone());
+        }
+        let has_model = agent.config.runtime_model.is_some() || agent.config.model.is_some();
+        if has_model && let Some(view) = controls_view_for_agent(self, &agent.id) {
+            facts.push(view.model_label.clone());
+            facts.extend(view.thinking_label());
+            facts.extend(view.mode_label());
+        }
+        (!facts.is_empty()).then(|| facts.join(" · "))
+    }
+
+    /// The parent of the selected agent, while it is listed.
+    pub(crate) fn parent_agent(&self) -> Option<(&Workspace, &AgentSession)> {
+        let id = self.selected_agent()?.parent_agent_id.as_ref()?;
+        self.visible_workspaces()
+            .flat_map(|w| w.agents.iter().map(move |a| (w, a)))
+            .find(|(_, a)| a.id == *id)
+    }
+
+    /// The selected agent's latest task list.
+    pub(crate) fn agent_tasks(&self) -> &[paseo_protocol::TodoItem] {
+        self.selected_agent()
+            .and_then(|agent| {
+                agent
+                    .timeline
+                    .iter()
+                    .rev()
+                    .find(|row| row.kind == TimelineKind::Todo)
+            })
+            .map_or(&[], |row| row.todos.as_slice())
+    }
+
+    pub(crate) fn archive_finished(&self) -> Option<&ArchiveFinished> {
+        self.track_parent()?.archive.as_ref()
+    }
+
+    pub(crate) fn archive_child(&mut self, id: &str) {
+        if self.tracks.archiving.contains(id)
+            || !self.bridge_commands.as_ref().is_some_and(|tx| {
+                tx.send(BridgeCommand::ArchiveAgents(vec![id.into()]))
+                    .is_ok()
+            })
+        {
+            return;
+        }
+        self.tracks.archiving.insert(id.into());
+        self.reconcile_track_menu();
+    }
+
+    /// Archives every finished child: provider rows leave the list, agents are archived one by
+    /// one. The count of failures stays on the action until it is retried.
+    pub(crate) fn archive_finished_children(&mut self) {
+        if self
+            .archive_finished()
+            .is_some_and(ArchiveFinished::running)
+        {
+            return;
+        }
+        let rows: Vec<_> = self
+            .track_rows()
+            .into_iter()
+            .filter(|row| row.finished)
+            .collect();
+        let (provider, local): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.provider);
+        let ids: Vec<String> = local.into_iter().map(|row| row.id).collect();
+        let sent = ids.is_empty()
+            || self
+                .bridge_commands
+                .as_ref()
+                .is_some_and(|tx| tx.send(BridgeCommand::ArchiveAgents(ids.clone())).is_ok());
+        let total = provider.len() + ids.len();
+        let parent = self.selected_agent.clone();
+        let entry = self.tracks.parents.entry(parent).or_default();
+        entry
+            .dismissed
+            .extend(provider.into_iter().map(|row| row.id));
+        entry.archive = (!ids.is_empty()).then(|| ArchiveFinished {
+            total,
+            failed: if sent { 0 } else { ids.len() },
+            pending: if sent {
+                ids.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            },
+        });
+        if sent {
+            self.tracks.archiving.extend(ids);
+        }
+        self.reconcile_track_menu();
+    }
+
+    /// The daemon answered one `ArchiveAgents` entry. A failed child returns to the list.
+    pub(crate) fn finish_child_archive(&mut self, id: &str, error: Option<&str>) {
+        if !self.tracks.archiving.remove(id) {
+            return;
+        }
+        let mut bulk = false;
+        for parent in self.tracks.parents.values_mut() {
+            let Some(archive) = &mut parent.archive else {
+                continue;
+            };
+            if archive.pending.remove(id) {
+                bulk = true;
+                archive.failed += usize::from(error.is_some());
+                if archive.pending.is_empty() {
+                    archive.total = archive.failed;
+                    if archive.failed == 0 {
+                        parent.archive = None;
+                    }
+                }
+            }
+        }
+        match error {
+            Some(error) if !bulk => crate::sidebar_archive::toast(self, error),
+            Some(_) => {}
+            None => {
+                for workspace in &mut self.workspaces {
+                    workspace.agents.retain(|agent| agent.id != id);
+                }
+                if self.live_mode {
+                    self.archived_until_removed.insert(id.to_owned());
+                }
+            }
+        }
+        self.reconcile_track_menu();
     }
 
     fn track_parent(&self) -> Option<&Parent> {
@@ -276,13 +483,7 @@ impl State {
     pub(crate) fn open_child(&mut self, row: &ChildRow) {
         self.open_menu = None;
         if !row.provider {
-            let workspace = self
-                .visible_workspaces()
-                .find(|w| w.agents.iter().any(|a| a.id == row.id))
-                .map(|w| w.id.clone());
-            if let Some(workspace) = workspace {
-                select_agent(self, &workspace, &row.id);
-            }
+            self.open_listed_agent(&row.id);
         } else if self.tracks.features.timeline {
             self.tracks.child = Some(ChildTimeline {
                 parent: self.selected_agent.clone(),
@@ -292,6 +493,17 @@ impl State {
                 ..Default::default()
             });
             self.fetch_child(None);
+        }
+    }
+
+    /// Opens an agent in whichever workspace lists it.
+    pub(crate) fn open_listed_agent(&mut self, id: &str) {
+        let workspace = self
+            .visible_workspaces()
+            .find(|w| w.agents.iter().any(|a| a.id == id))
+            .map(|w| w.id.clone());
+        if let Some(workspace) = workspace {
+            select_agent(self, &workspace, id);
         }
     }
 

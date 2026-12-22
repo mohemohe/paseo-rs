@@ -6,8 +6,8 @@ use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::command_center::{
     ActionKind, CommandResult, CommandTab, Sublist, WorkspaceAction, active_command_index,
-    close_command_center, command_center_key, command_query_changed, command_results, run_command,
-    select_tab,
+    archived, close_command_center, command_center_key, command_query_changed, command_results,
+    run_command, select_tab,
 };
 use crate::icons;
 use crate::state::State;
@@ -28,6 +28,8 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
     let input = TextInput::new(&center.query)
         .placeholder(if center.sublist.is_some() {
             tr(lang, "検索...")
+        } else if center.tab == CommandTab::Archived {
+            tr(lang, "アーカイブを検索...")
         } else {
             tr(lang, "ワークスペースとアクションを検索...")
         })
@@ -48,16 +50,21 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
         .label(tr(lang, "検索結果"))
         .w_full()
         .gap(2.0);
-    if results.is_empty() {
+    let notice = archived::notice(state, results.is_empty())
+        .or_else(|| results.is_empty().then(|| center.empty_message(lang)));
+    if let Some(notice) = notice {
         list.push_child(
-            text(center.empty_message(lang))
+            text(notice)
                 .key("command-center-empty")
                 .font(type_scale::base())
                 .color(t.foreground_muted)
+                .w_full()
+                .wrap()
                 .px(12.0)
                 .py(10.0),
         );
     }
+    let has_agents = matches!(results.first(), Some(CommandResult::ArchivedAgent(_)));
     let mut last_section = (None, "");
     for (index, result) in results.iter().enumerate() {
         let section = match result {
@@ -68,6 +75,14 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
             }
             CommandResult::Workspace { .. } => tr(lang, "ワークスペース"),
             CommandResult::Archived { .. } => tr(lang, "アーカイブ済みのワークスペース"),
+            CommandResult::ArchivedAgent(_) | CommandResult::ShowArchivedAgents => {
+                tr(lang, "アーカイブ済みのエージェント")
+            }
+            // The tab's name titles the workspaces unless agents are listed above them.
+            CommandResult::ArchivedWorkspace(_) if has_agents => {
+                tr(lang, "アーカイブ済みのワークスペース")
+            }
+            CommandResult::ArchivedWorkspace(_) => "",
             CommandResult::Action(_) if center.sublist.is_some() => "",
             CommandResult::Action(_) => tr(lang, "アクション"),
         };
@@ -152,6 +167,11 @@ fn tab_strip(selected: CommandTab, t: &Theme, lang: Lang) -> El {
             tr(lang, "ワークスペース"),
         ),
         (
+            CommandTab::Archived,
+            "command-center-tab-archived",
+            tr(lang, "アーカイブ済み"),
+        ),
+        (
             CommandTab::Actions,
             "command-center-tab-actions",
             tr(lang, "アクション"),
@@ -211,6 +231,32 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
             symbol(&icons::ARCHIVE),
             title.as_str(),
             subtitle.as_str(),
+            None,
+        ),
+        CommandResult::ArchivedAgent(entry) => (
+            crate::plugin_icons::agent_provider_glyph(
+                &entry.provider,
+                crate::state::displayed_host(state),
+                metrics::ICON_SM,
+                t.foreground_muted,
+            ),
+            entry.title.as_str(),
+            "",
+            None,
+        ),
+        CommandResult::ShowArchivedAgents => (
+            symbol(&icons::CHEVRON_DOWN),
+            tr(
+                state.settings.lang(),
+                "アーカイブ済みエージェントをすべて表示",
+            ),
+            "",
+            None,
+        ),
+        CommandResult::ArchivedWorkspace(ws) => (
+            symbol(&icons::ARCHIVE),
+            ws.title.as_str(),
+            ws.subtitle.as_str(),
             None,
         ),
         CommandResult::Action(action) => {
@@ -312,10 +358,61 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
     {
         line.push_child(icon(&icons::CHECK, metrics::ICON_SM).color(t.foreground));
     }
+    line = line.children(archived_controls(state, result, t));
     let key = result.key();
     line.on_press_tx(move |state: &mut State, tx| {
         if let Some(current) = command_results(state).iter().find(|item| item.key() == key) {
             run_command(state, current, tx);
         }
     })
+}
+
+/// The archive time and アーカイブを解除 at the end of an アーカイブ済み row.
+fn archived_controls(state: &State, result: &CommandResult, t: &Theme) -> Vec<El> {
+    let lang = state.settings.lang();
+    let (id, title, at) = match result {
+        CommandResult::ArchivedAgent(entry) => (
+            None,
+            &entry.title,
+            entry.archive.as_ref().map_or(&entry.updated, |a| &a.at),
+        ),
+        CommandResult::ArchivedWorkspace(ws) => (Some(&ws.id), &ws.title, &ws.at),
+        _ => return Vec::new(),
+    };
+    let mut controls = vec![
+        text(crate::sidebar_actions::display_timestamp(at))
+            .font(type_scale::sm())
+            .color(t.foreground_extra_muted),
+    ];
+    if archived::can_unarchive(state, result) {
+        let pending = &state.history_controls.recovery.restoring;
+        let restoring = pending
+            .as_ref()
+            .is_some_and(|(target, _)| Some(target) == id);
+        let label = if restoring {
+            tr(lang, "アーカイブを解除中")
+        } else {
+            tr(lang, "アーカイブを解除")
+        };
+        let target = result.clone();
+        controls.push(
+            el().key(format!("{}-unarchive", result.key()))
+                .role("button")
+                .label(format!("{label} {title}"))
+                .disabled(pending.is_some())
+                .radius(6.0)
+                .px(8.0)
+                .py(4.0)
+                .border(1.0, t.border)
+                .hover_fill(t.surface_hover)
+                .child(text(label).font(type_scale::sm()).color(t.foreground))
+                .on_press_tx(move |state: &mut State, tx| {
+                    archived::unarchive(state, &target);
+                    if state.command_center.is_some() {
+                        tx.focus(QUERY_KEY, false);
+                    }
+                }),
+        );
+    }
+    controls
 }

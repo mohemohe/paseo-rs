@@ -34,20 +34,11 @@ pub(crate) struct Labels {
     picker: Picker,
     // Independent of the row menu: closing the menu never resets the manager modal.
     manager: Manager,
-    page_open: bool,
 }
 
 impl Labels {
     pub(crate) fn has_catalog(&self) -> bool {
         !self.catalog.is_empty()
-    }
-
-    pub(crate) fn page_open(&self) -> bool {
-        self.page_open
-    }
-
-    pub(crate) fn set_page_open(&mut self, open: bool) {
-        self.page_open = open;
     }
 }
 
@@ -484,22 +475,58 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
         })
 }
 
-/// The sidebar display menu's Labels page. There is no label filter in paseo-rs, so the
-/// page holds only the manager entry.
-pub(crate) fn labels_page(state: &State) -> Vec<MenuEntry> {
+/// The sidebar display menu's Labels page (upstream `LabelFilterPage`): every label as a filter
+/// toggle, the unlabelled workspaces, then the manager.
+pub(crate) fn labels_page(state: &State, t: &Theme) -> Vec<MenuEntry> {
     let lang = state.settings.lang();
-    vec![MenuEntry::item(
+    let selected = &state.sidebar_layout.label_filters;
+    let option = |key: String, name: String, id: &str, mark: El| {
+        let checked = selected.contains(&key);
+        MenuEntry::item(
+            MenuItem::new(name)
+                .key(format!("sidebar-label-filter-{id}"))
+                .lead(el().size(14.0, 14.0).center().child(mark))
+                .checked(checked)
+                .on_select(move |state: &mut State| state.toggle_sidebar_label_filter(&key)),
+        )
+    };
+    let mut entries: Vec<_> = state
+        .labels
+        .catalog
+        .iter()
+        .map(|(key, label)| {
+            let (_, _, ink) = swatch(label.color, t.dark);
+            let mark = el().size(10.0, 10.0).radius(5.0).fill(ink);
+            option(key.clone(), label.name.clone(), key, mark)
+        })
+        .collect();
+    entries.push(option(
+        String::new(),
+        tr(lang, "ラベルなし").to_owned(),
+        "unlabelled",
+        icon(&icons::CIRCLE, 11.0).color(t.foreground_muted),
+    ));
+    if !selected.is_empty() {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::item(
+            MenuItem::new(tr(lang, "フィルターをクリア"))
+                .key("sidebar-label-filter-clear")
+                .on_select(|state: &mut State| state.set_sidebar_label_filters(Vec::new())),
+        ));
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::item(
         MenuItem::new(tr(lang, "ラベルを管理…"))
             .key("sidebar-label-manage")
             .on_select(|state: &mut State| {
                 set_open_menu(state, None);
                 open_manager(state);
             }),
-    )]
+    ));
+    entries
 }
 
 fn open_manager(state: &mut State) {
-    state.labels.page_open = false;
     state.labels.manager = Manager {
         open: true,
         ..Manager::default()

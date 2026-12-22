@@ -2,6 +2,9 @@
 
 use rune::Tx;
 
+/// The composer element whose details share this overlay; split panes prefix it.
+pub(crate) const CONTEXT_DETAILS: &str = "composer-context";
+
 #[derive(Clone, Debug, Default)]
 pub(crate) enum TurnOverlay {
     #[default]
@@ -27,6 +30,14 @@ pub(crate) enum StatsSource {
 impl TurnOverlay {
     pub(crate) fn dismiss(&mut self) -> bool {
         !matches!(std::mem::take(self), Self::Closed)
+    }
+
+    /// Closes what is open for Escape. `false` lets the key go on: the context details open
+    /// under a pointer that merely rests beside Stop, and Escape there still means the agent.
+    pub(crate) fn escape(&mut self) -> bool {
+        let hovered = matches!(self, Self::Stats { key, focused: false, .. }
+            if key.ends_with(CONTEXT_DETAILS));
+        self.dismiss() && !hovered
     }
 
     pub(crate) fn shows_stats(&self, footer: &str) -> bool {

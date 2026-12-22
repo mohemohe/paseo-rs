@@ -120,7 +120,10 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
             (state.manager_supports("connectedHosts") && state.managed_host.is_none())
                 .then(|| connected_hosts::host_card(state, t)),
         )
-        .child(host_controls(state, t, kit));
+        .child(host_controls(state, t, kit))
+        .children(host_appearance::host_appearance_section(
+            state, t, kit, layer,
+        ));
     if remote.is_some() && !online {
         return page;
     }
@@ -542,6 +545,7 @@ mod tests {
         state.live_mode = true;
         state.bridge_commands = Some(tx);
         state.server_info = Some(ServerInfoView {
+            machine_kind: None,
             server_id: "test-host".into(),
             hostname: Some("desktop".into()),
             desktop_managed: false,
@@ -739,7 +743,7 @@ mod tests {
                 config: Ok(serde_json::json!({"pluginsEnabled": false})),
             },
         );
-        rt.click("plugin-global-toggle");
+        rt.click("plugin-plugins-enable");
         assert_eq!(
             next().unwrap(),
             BridgeCommand::SetRemotePluginsEnabled {

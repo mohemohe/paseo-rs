@@ -3,7 +3,7 @@
 //! composer for that host, permission cards and rewinds; Back returns to the previous workspace
 //! view.
 
-use rune::{El, col, icon, row, spacer, text};
+use rune::{El, col, row, spacer, text};
 
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{RemoteAgentView, State};
@@ -52,9 +52,12 @@ pub(crate) fn panel(
         )
         .on_press(State::close_remote_agent),
     );
-    header.push_child(
-        icon(crate::view::provider_icon(&view.session.provider), 16.0).color(t.foreground_muted),
-    );
+    header.push_child(crate::plugin_icons::agent_provider_glyph(
+        &view.session.provider,
+        Some(&view.server_id),
+        16.0,
+        t.foreground_muted,
+    ));
     header.push_child(
         col()
             .shrink()

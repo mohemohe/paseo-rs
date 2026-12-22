@@ -1444,7 +1444,7 @@ async fn draft_retry_joins_creation_during_provider_startup() {
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn bridge_history_reopens_an_archived_agent() {
-    use paseo_desktop::state::{ActiveTab, HistoryState, Page, State};
+    use paseo_desktop::state::{ActiveTab, Page, State};
     use rune::{Env, Runtime};
 
     let Some(fixture) = Fixture::start().await else {
@@ -1498,15 +1498,12 @@ async fn bridge_history_reopens_an_archived_agent() {
     while !matches!(rt.state.connection, ConnectionStatus::Connected { .. }) {
         pump(&mut rt);
     }
-    rt.click("sidebar-history");
-    assert_eq!(rt.state.history, HistoryState::Loading);
-    let row = format!("history-entry-{id}");
+    rt.click("sidebar-archive");
+    let row = format!("command-center-archived-agent-{id}");
     while rt.find(&row).is_none() {
         pump(&mut rt);
     }
-    assert!(matches!(&rt.state.history, HistoryState::Loaded(entries)
-        if entries.iter().any(|entry| entry.agent_id == id && entry.archived)));
-    rt.click(&row);
+    rt.click(&format!("{row}-unarchive"));
     while rt.state.page != Page::Workspace || rt.state.selected_agent != id {
         pump(&mut rt);
     }

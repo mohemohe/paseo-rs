@@ -340,6 +340,7 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
     bridge
         .commands
         .send(BridgeCommand::DispatchPluginUiEvent {
+            payload: None,
             plugin_id: "local-example".to_owned(),
             panel_id: "counter".to_owned(),
             revision: initial_tree.revision,
@@ -354,33 +355,15 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
         "RPC result should be rendered by the plugin panel: {incremented_text}"
     );
 
-    // A composer pill press the plugin worker refuses surfaces as the plugin's error.
-    while bridge.events.try_recv().is_ok() {}
+    // A pill can go away between its press and the delivery, which is not the plugin's error.
     bridge
         .commands
         .send(BridgeCommand::PressPluginComposerPill {
             plugin_id: "local-example".to_owned(),
             pill_key: "no-such-pill".to_owned(),
+            path: Vec::new(),
         })
         .expect("press an unknown composer pill");
-    let failed = wait_for_event(&bridge.events, |event| {
-        matches!(event, BridgeEvent::PluginPanelsUpdated { plugins } if plugins.iter().any(|plugin| {
-            plugin.plugin_id == "local-example" && plugin.error.is_some()
-        }))
-    });
-    let BridgeEvent::PluginPanelsUpdated { plugins } = failed else {
-        unreachable!("matched above");
-    };
-    let error = plugins
-        .iter()
-        .find(|plugin| plugin.plugin_id == "local-example")
-        .and_then(|plugin| plugin.error.clone())
-        .expect("plugin error");
-    assert!(
-        error.starts_with("プラグインの入力欄ボタンの処理に失敗しました:")
-            && error.contains("no-such-pill"),
-        "unexpected pill error: {error}"
-    );
 
     while bridge.events.try_recv().is_ok() {}
     bridge
@@ -421,7 +404,7 @@ async fn app_requirements_gate_client_evaluation() {
         )
         .unwrap();
     };
-    write_requirements(serde_json::json!({"paseo": "<0.21.0", "app": ">=99.0.0"}));
+    write_requirements(serde_json::json!({"paseo": "<0.23.0", "app": ">=99.0.0"}));
     let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path).await;
 
     let expect_blocked = |expected: &str| {
@@ -450,19 +433,19 @@ async fn app_requirements_gate_client_evaluation() {
             .unwrap();
     };
     expect_blocked(
-        "プラグイン「local-example」には Paseo アプリ >=99.0.0 が必要です。現在のアプリのバージョンは 0.21.1 です。互換性のあるバージョンのプラグインを使うか、アプリを更新してください。",
+        "プラグイン「local-example」には Paseo アプリ >=99.0.0 が必要です。現在のアプリのバージョンは 0.22.0 です。互換性のあるバージョンのプラグインを使うか、アプリを更新してください。",
     );
 
-    // The daemon accepts <0.21.0. An explicit app range overrides it on desktop.
-    write_requirements(serde_json::json!({"paseo": "<0.21.0", "app": ">=0.21.0"}));
+    // The daemon accepts <0.23.0. An explicit app range overrides it on desktop.
+    write_requirements(serde_json::json!({"paseo": "<0.23.0", "app": ">=0.22.0"}));
     reload();
     let running = wait_for_counter_plugin(&bridge.events, "RPC counter: 0", false);
     assert!(running.error.is_none());
 
-    write_requirements(serde_json::json!({"paseo": "<0.21.0"}));
+    write_requirements(serde_json::json!({"paseo": "<0.23.0", "app": "<0.22.0"}));
     reload();
     expect_blocked(
-        "プラグイン「local-example」には Paseo <0.21.0 が必要です。現在のアプリのバージョンは 0.21.1 です。互換性のあるバージョンのプラグインを使うか、アプリを更新してください。",
+        "プラグイン「local-example」には Paseo アプリ <0.22.0 が必要です。現在のアプリのバージョンは 0.22.0 です。互換性のあるバージョンのプラグインを使うか、アプリを更新してください。",
     );
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;

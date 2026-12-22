@@ -457,7 +457,7 @@ fn schedule_row(
         .gap(12.)
         .py(14.)
         .children(provider.as_deref().filter(|p| !p.is_empty()).map(|p| {
-            crate::plugin_icons::provider_glyph(
+            crate::plugin_icons::agent_provider_glyph(
                 p,
                 Some(&hosted.key.server_id),
                 16.,

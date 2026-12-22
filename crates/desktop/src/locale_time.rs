@@ -1,5 +1,6 @@
 //! Local calendar timestamps for prompts and turn completion.
 
+use crate::i18n::Lang;
 use crate::timeline::format_message_timestamp;
 use rune::LocalTime;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,55 @@ pub(crate) fn format_prompt_timestamp(millis: i64, now_millis: i64) -> String {
         );
     }
     format_message_timestamp(millis, now_millis, LocalTime::at)
+}
+
+/// Upstream `formatResetTime`: the time today, with the weekday for the next six days and with
+/// the date after that. Names follow the app language and the clock the system's 12/24h setting.
+/// `None` once the time has passed.
+pub(crate) fn format_reset_time(millis: i64, now_millis: i64, lang: Lang) -> Option<String> {
+    if millis <= now_millis {
+        return None;
+    }
+    let (at, now) = (LocalTime::at(millis), LocalTime::at(now_millis));
+    let day = |ms: i64, local: &LocalTime| {
+        (ms.div_euclid(1000) + i64::from(local.offset)).div_euclid(86_400)
+    };
+    let date = day(millis, &at);
+    let time = clock(millis, now_millis, &at);
+    // 1970-01-01 was a Thursday.
+    let index = usize::try_from((date + 4).rem_euclid(7)).unwrap_or_default();
+    let weekday = match lang {
+        Lang::Ja => ["日", "月", "火", "水", "木", "金", "土"][index],
+        Lang::En => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][index],
+    };
+    Some(match (date - day(now_millis, &now), lang) {
+        (0, _) => time,
+        (..=6, _) => format!("{weekday} {time}"),
+        (_, Lang::Ja) => format!("{}月{}日({weekday}) {time}", at.month, at.day),
+        (_, Lang::En) => {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let month = MONTHS[(at.month as usize + 11) % 12];
+            format!("{weekday}, {month} {}, {time}", at.day)
+        }
+    })
+}
+
+/// Upstream `formatHeartbeatRunTime`: like [`format_reset_time`], and only the time of day for a
+/// run that is due.
+pub(crate) fn format_run_time(millis: i64, now_millis: i64, lang: Lang) -> String {
+    format_reset_time(millis, now_millis, lang)
+        .unwrap_or_else(|| clock(millis, now_millis, &LocalTime::at(millis)))
+}
+
+fn clock(millis: i64, now_millis: i64, at: &LocalTime) -> String {
+    #[cfg(target_os = "macos")]
+    if !FIXED.load(Ordering::Relaxed) {
+        return system_time(millis, "jmm", now_millis);
+    }
+    let _ = (millis, now_millis);
+    format!("{}:{:02}", at.hour, at.minute)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -124,6 +174,25 @@ mod tests {
                 format_message_timestamp(at, now, LocalTime::at)
             );
         }
+    }
+
+    #[test]
+    fn reset_times_add_the_weekday_then_the_date() {
+        set_fixed_locale_for_tests();
+        // Local noon on Friday, 2027-01-15, whatever the zone.
+        let noon = 1_800_014_400_000;
+        let now = noon - i64::from(LocalTime::at(noon).offset) * 1000;
+        let reset = |ms, lang| format_reset_time(ms, now, lang);
+        assert_eq!(reset(now, Lang::Ja), None);
+        assert_eq!(reset(now + 300_000, Lang::En).as_deref(), Some("12:05"));
+        let (days, later) = (now + 3 * DAY, now + 7 * DAY);
+        assert_eq!(reset(days, Lang::En).as_deref(), Some("Mon 12:00"));
+        assert_eq!(reset(days, Lang::Ja).as_deref(), Some("月 12:00"));
+        assert_eq!(
+            reset(later, Lang::En).as_deref(),
+            Some("Fri, Jan 22, 12:00")
+        );
+        assert_eq!(reset(later, Lang::Ja).as_deref(), Some("1月22日(金) 12:00"));
     }
 
     #[test]

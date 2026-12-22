@@ -350,7 +350,7 @@ mod tests {
         rt.click("settings-back");
         assert!(rt.find("usage-value-claude:mock/five_hour").is_none());
         assert!(rt.find("usage-value-claude:other/five_hour").is_some());
-        rt.click("sidebar-usage");
+        rt.click("sidebar-usage-row");
         assert!(rt.find("usage-report-claude:mock").is_none());
         assert!(rt.find("usage-report-claude:other").is_some());
     }

@@ -142,6 +142,10 @@ pub fn select_workspace(state: &mut State, id: &str) {
     state::select_workspace(state, id)
 }
 
+pub fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str) {
+    crate::state::select_agent(state, workspace_id, agent_id);
+}
+
 /// Open a plugin's panel in a tab.
 pub fn open_plugin_panel_tab(state: &mut State, plugin: &str, panel: &str) {
     state::open_plugin_panel_tab(state, plugin, panel)

@@ -1,4 +1,6 @@
-//! Shared row order for the composer model popover and keyboard navigation.
+//! The composer model picker (upstream `model-browser-panes-view`): a rail of Profiles and
+//! providers beside the open entry's list, or one list when there is a single provider. A query
+//! replaces both panes with ranked results from every provider, folded models included.
 use std::collections::BTreeMap;
 
 use crate::State;
@@ -7,26 +9,109 @@ use crate::composer::{
     ControlTarget, ControlsView, ModelChoice, ProviderCatalog, profile_summary, provider_label,
 };
 
+/// The rail key of the Profiles entry; every other rail key is a provider id.
+pub(crate) const PROFILES_RAIL: &str = "profiles";
+
+/// The two-pane height, and the most a single pane grows to.
+pub(crate) const MAX_HEIGHT: f32 = 392.;
+const SINGLE_PANE_MIN_HEIGHT: f32 = 220.;
+const SINGLE_PANE_CHROME_HEIGHT: f32 = 96.;
+const LIST_ROW_HEIGHT: f32 = 36.;
+
+/// The fold a provider's hidden models sit behind (upstream `ModelFoldKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FoldKind {
+    /// Legacy releases behind 以前のモデル.
+    Older,
+    /// Models left out of the provider's shown list, behind すべてのモデル.
+    All,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ModelRow {
-    Favorites,
+pub(crate) enum Status {
+    Ready,
+    Loading,
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RailItem {
+    Profiles,
     Provider {
         provider: String,
         label: String,
+        status: Status,
+        /// The first errored provider after working ones; the rail draws a divider above it.
+        starts_error_group: bool,
     },
+}
+
+impl RailItem {
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            RailItem::Profiles => PROFILES_RAIL,
+            RailItem::Provider { provider, .. } => provider,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
     Model {
         provider: String,
+        provider_label: String,
         id: String,
         label: String,
-        favorite: bool,
+        description: Option<String>,
+        /// Search only: the fold this model sits behind while browsing.
+        tag: Option<FoldKind>,
         selected: bool,
     },
     Fold {
         provider: String,
+        kind: FoldKind,
         count: usize,
-        curated: bool,
         expanded: bool,
     },
+    Profile(ProfileRow),
+    CreateProfile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Pane {
+    Provider {
+        provider: String,
+        label: String,
+        status: Status,
+        /// Single-pane only: profiles listed above the provider's models.
+        profiles: Vec<Item>,
+        models: Vec<Item>,
+    },
+    Profiles(Vec<Item>),
+    Search {
+        profiles: Vec<Item>,
+        models: Vec<Item>,
+    },
+    NoMatches(String),
+}
+
+/// What the picker draws for the current query, rail entry and folds.
+#[derive(Debug)]
+pub(crate) struct Projection {
+    pub two_pane: bool,
+    pub rail: Vec<RailItem>,
+    pub rail_key: String,
+    /// Whether the rail has keyboard focus; never while searching or in a single pane.
+    pub rail_focus: bool,
+    pub pane: Pane,
+    /// The popover keeps one height while open, so switching providers never moves it.
+    pub height: f32,
+}
+
+impl Projection {
+    pub(crate) fn searching(&self) -> bool {
+        matches!(self.pane, Pane::Search { .. } | Pane::NoMatches(_))
+    }
 }
 
 pub(crate) fn can_switch(state: &State, view: &ControlsView) -> bool {
@@ -64,6 +149,7 @@ pub(crate) fn has_profiles(state: &State, view: &ControlsView) -> bool {
     can_switch(state, view) && state.compose.applicable_profiles().next().is_some()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProfileRow {
     pub id: String,
     pub name: String,
@@ -132,6 +218,16 @@ struct Partition<'a> {
     curated: bool,
 }
 
+impl Partition<'_> {
+    fn fold(&self) -> Option<FoldKind> {
+        match (self.folded.is_empty(), self.curated) {
+            (true, _) => None,
+            (false, true) => Some(FoldKind::All),
+            (false, false) => Some(FoldKind::Older),
+        }
+    }
+}
+
 fn partition_models(catalog: &ProviderCatalog) -> Partition<'_> {
     let mut primary = Vec::new();
     let mut folded = Vec::new();
@@ -163,98 +259,279 @@ fn partition_models(catalog: &ProviderCatalog) -> Partition<'_> {
     }
 }
 
-pub(crate) fn rows(
-    state: &State,
+fn status(catalog: &ProviderCatalog) -> Status {
+    match &catalog.error {
+        Some(message) => Status::Error(message.clone()),
+        None if catalog.loading && catalog.models.is_empty() => Status::Loading,
+        None => Status::Ready,
+    }
+}
+
+/// The providers the picker lists: every provider while a draft can switch, otherwise only the
+/// current one. Working providers come first and errored ones last (upstream
+/// `orderProvidersForPicker`).
+fn listed<'a>(state: &'a State, view: &ControlsView) -> Vec<&'a ProviderCatalog> {
+    let switch = can_switch(state, view);
+    let (working, errored): (Vec<_>, Vec<_>) = state
+        .compose
+        .provider_catalogues()
+        .iter()
+        .filter(|catalog| switch || catalog.provider == view.provider)
+        .partition(|catalog| catalog.error.is_none());
+    working.into_iter().chain(errored).collect()
+}
+
+/// The picker's transient state, owned by the composer's `Picker`.
+pub(crate) struct PickerInput<'a> {
+    pub query: &'a str,
+    /// The open rail entry the user chose; `None` follows the current selection.
+    pub rail: Option<&'a str>,
+    pub rail_focus: bool,
+    pub folds: &'a BTreeMap<String, bool>,
+}
+
+pub(crate) fn project(state: &State, view: &ControlsView, input: &PickerInput) -> Projection {
+    let providers = listed(state, view);
+    let profiles = can_switch(state, view).then(|| profile_rows(state, view, ""));
+    let two_pane = providers.len() > 1;
+    let rail: Vec<RailItem> = if two_pane {
+        let working = providers.iter().any(|c| c.error.is_none());
+        let first_error = providers.iter().position(|c| c.error.is_some());
+        profiles
+            .as_ref()
+            .map(|_| RailItem::Profiles)
+            .into_iter()
+            .chain(
+                providers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| RailItem::Provider {
+                        provider: c.provider.clone(),
+                        label: provider_label(Some(c)),
+                        status: status(c),
+                        starts_error_group: working && Some(i) == first_error,
+                    }),
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let rail_key = if !two_pane {
+        providers
+            .first()
+            .map_or(PROFILES_RAIL, |c| c.provider.as_str())
+            .to_owned()
+    } else {
+        match input.rail {
+            Some(key) if rail.iter().any(|item| item.key() == key) => key.to_owned(),
+            Some(_) => rail.first().map_or(PROFILES_RAIL, RailItem::key).to_owned(),
+            None => initial_rail(view, &providers, profiles.as_deref()),
+        }
+    };
+    let query = input.query.trim().to_lowercase();
+    let pane = if query.is_empty() {
+        browse_pane(view, &providers, profiles, two_pane, &rail_key, input.folds)
+    } else {
+        search_pane(
+            state,
+            view,
+            &providers,
+            profiles.is_some(),
+            &query,
+            input.query.trim(),
+        )
+    };
+    let height = if two_pane {
+        MAX_HEIGHT
+    } else {
+        single_pane_height(state, view, &providers)
+    };
+    Projection {
+        two_pane,
+        rail_focus: two_pane && query.is_empty() && input.rail_focus,
+        rail,
+        rail_key,
+        pane,
+        height,
+    }
+}
+
+fn initial_rail(
     view: &ControlsView,
-    query: &str,
+    providers: &[&ProviderCatalog],
+    profiles: Option<&[ProfileRow]>,
+) -> String {
+    if providers.iter().any(|c| c.provider == view.provider) {
+        return view.provider.clone();
+    }
+    if profiles.is_some_and(|rows| !rows.is_empty()) {
+        return PROFILES_RAIL.to_owned();
+    }
+    providers
+        .iter()
+        .find(|c| status(c) == Status::Ready)
+        .or(providers.first())
+        .map_or_else(|| PROFILES_RAIL.to_owned(), |c| c.provider.clone())
+}
+
+fn model_item(
+    catalog: &ProviderCatalog,
+    view: &ControlsView,
+    model: &ModelChoice,
+    tag: Option<FoldKind>,
+) -> Item {
+    Item::Model {
+        provider: catalog.provider.clone(),
+        provider_label: provider_label(Some(catalog)),
+        id: model.id.clone(),
+        label: model.label.clone(),
+        description: model.description.clone(),
+        tag,
+        selected: catalog.provider == view.provider && view.model_id.as_ref() == Some(&model.id),
+    }
+}
+
+fn browse_pane(
+    view: &ControlsView,
+    providers: &[&ProviderCatalog],
+    profiles: Option<Vec<ProfileRow>>,
+    two_pane: bool,
+    rail_key: &str,
     folds: &BTreeMap<String, bool>,
-) -> Vec<ModelRow> {
-    let query = query.trim().to_lowercase();
-    let favorites: BTreeMap<_, _> = state
-        .prefs
-        .favorite_models()
-        .enumerate()
-        .map(|(i, key)| (key, i))
-        .collect();
-    let mut pinned = BTreeMap::new();
-    let mut sections = Vec::new();
-    let mut matches = Vec::new();
-    for catalog in providers(state, view) {
-        let provider = &catalog.provider;
-        let label = provider_label(Some(catalog));
-        let selected = |model: &ModelChoice| {
-            provider == &view.provider && view.model_id.as_ref() == Some(&model.id)
-        };
-        let favorite = |model: &ModelChoice| {
-            favorites
-                .get(&(provider.as_str(), model.id.as_str()))
-                .copied()
-        };
-        let row = |model: &ModelChoice| ModelRow::Model {
-            provider: provider.clone(),
-            id: model.id.clone(),
-            label: model.label.clone(),
-            favorite: favorite(model).is_some(),
-            selected: selected(model),
-        };
-        let Partition {
-            primary,
-            folded,
-            curated,
-        } = partition_models(catalog);
-        if !query.is_empty() {
-            for (model, hidden) in primary
-                .into_iter()
-                .map(|m| (m, false))
-                .chain(folded.into_iter().map(|m| (m, true)))
-            {
-                if let Some(score) = search_score(
-                    &query,
-                    [&model.label, &model.id, &label],
-                    model.description.as_deref(),
-                ) {
-                    matches.push(((score, hidden, model.label.to_lowercase()), row(model)));
-                }
-            }
-            continue;
+) -> Pane {
+    let profile_items = |rows: Vec<ProfileRow>| -> Vec<Item> {
+        if rows.is_empty() {
+            vec![Item::CreateProfile]
+        } else {
+            rows.into_iter().map(Item::Profile).collect()
         }
-        sections.push(ModelRow::Provider {
-            provider: provider.clone(),
-            label,
-        });
-        for model in primary.iter().chain(&folded) {
-            if let Some(index) = favorite(model) {
-                pinned.insert(index, row(model));
-            }
-        }
-        sections.extend(primary.into_iter().map(row));
-        if !folded.is_empty() {
-            let expanded = folds
-                .get(provider)
-                .copied()
-                .unwrap_or_else(|| folded.iter().any(|m| selected(m)));
-            sections.push(ModelRow::Fold {
-                provider: provider.clone(),
-                count: folded.len(),
-                curated,
+    };
+    let Some(catalog) = providers.iter().find(|c| c.provider == rail_key) else {
+        return Pane::Profiles(profiles.map(profile_items).unwrap_or_default());
+    };
+    let mut inline = Vec::new();
+    let mut create = false;
+    if !two_pane && let Some(rows) = profiles {
+        create = rows.is_empty();
+        inline = rows.into_iter().map(Item::Profile).collect();
+    }
+    let label = provider_label(Some(catalog));
+    let status = status(catalog);
+    let mut models = Vec::new();
+    if status == Status::Ready {
+        let partition = partition_models(catalog);
+        let fold = partition.fold();
+        models.extend(
+            partition
+                .primary
+                .iter()
+                .map(|m| model_item(catalog, view, m, None)),
+        );
+        if let Some(kind) = fold {
+            let expanded = folds.get(&catalog.provider).copied().unwrap_or_else(|| {
+                catalog.provider == view.provider
+                    && partition
+                        .folded
+                        .iter()
+                        .any(|m| view.model_id.as_ref() == Some(&m.id))
+            });
+            models.push(Item::Fold {
+                provider: catalog.provider.clone(),
+                kind,
+                count: partition.folded.len(),
                 expanded,
             });
             if expanded {
-                sections.extend(folded.into_iter().map(row));
+                models.extend(
+                    partition
+                        .folded
+                        .iter()
+                        .map(|m| model_item(catalog, view, m, None)),
+                );
+            }
+        }
+        if create {
+            models.push(Item::CreateProfile);
+        }
+    }
+    Pane::Provider {
+        provider: catalog.provider.clone(),
+        label,
+        status,
+        profiles: inline,
+        models,
+    }
+}
+
+fn search_pane(
+    state: &State,
+    view: &ControlsView,
+    providers: &[&ProviderCatalog],
+    offers_profiles: bool,
+    query: &str,
+    display: &str,
+) -> Pane {
+    let profiles: Vec<Item> = if offers_profiles {
+        profile_rows(state, view, query)
+            .into_iter()
+            .map(Item::Profile)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut matches = Vec::new();
+    for catalog in providers {
+        if status(catalog) != Status::Ready {
+            continue;
+        }
+        let label = provider_label(Some(catalog));
+        let partition = partition_models(catalog);
+        let fold = partition.fold();
+        let candidates = partition
+            .primary
+            .iter()
+            .map(|m| (*m, None))
+            .chain(partition.folded.iter().map(|m| (*m, fold)));
+        for (model, tag) in candidates {
+            // The closer match wins wherever the model sits; equal matches put shown models first.
+            if let Some(score) = search_score(
+                query,
+                [&model.label, &model.id, &label],
+                model.description.as_deref(),
+            ) {
+                matches.push((
+                    (score, tag.is_some(), model.label.to_lowercase()),
+                    model_item(catalog, view, model, tag),
+                ));
             }
         }
     }
-    if !query.is_empty() {
-        matches.sort_by(|a, b| a.0.cmp(&b.0));
-        return matches.into_iter().map(|(_, row)| row).collect();
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    let models: Vec<Item> = matches.into_iter().map(|(_, item)| item).collect();
+    if profiles.is_empty() && models.is_empty() {
+        return Pane::NoMatches(display.to_owned());
     }
-    if !pinned.is_empty() {
-        sections.splice(
-            0..0,
-            std::iter::once(ModelRow::Favorites).chain(pinned.into_values()),
-        );
-    }
-    sections
+    Pane::Search { profiles, models }
+}
+
+/// A single pane sizes to all its rows, profiles and folded models included.
+fn single_pane_height(state: &State, view: &ControlsView, providers: &[&ProviderCatalog]) -> f32 {
+    let provider_rows = providers.first().map_or(0, |catalog| {
+        if status(catalog) != Status::Ready {
+            return 0;
+        }
+        catalog.models.len() + usize::from(partition_models(catalog).fold().is_some())
+    });
+    let profile_rows = if can_switch(state, view) {
+        match state.compose.applicable_profiles().count() {
+            0 => 1,
+            n => n + 2,
+        }
+    } else {
+        0
+    };
+    (SINGLE_PANE_CHROME_HEIGHT + (provider_rows + profile_rows) as f32 * LIST_ROW_HEIGHT)
+        .clamp(SINGLE_PANE_MIN_HEIGHT, MAX_HEIGHT)
 }
 
 #[cfg(test)]

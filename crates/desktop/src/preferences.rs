@@ -30,6 +30,7 @@ pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences"
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
 pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
+pub const HOST_APPEARANCE_KEY: &str = "@paseo:host-appearance";
 pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
 const PLUGIN_APPROVALS_KEY: &str = "@paseo:plugin-execution-approvals";
 const PANEL_STATE_KEY: &str = "panel-state";
@@ -183,36 +184,6 @@ impl PreferenceStore {
     pub(crate) fn create_agent_preferences(&self) -> &Value {
         self.get(CREATE_AGENT_PREFERENCES_KEY)
             .unwrap_or(&Value::Null)
-    }
-
-    pub(crate) fn favorite_models(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.create_agent_preferences()["favoriteModels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| Some((entry["provider"].as_str()?, entry["modelId"].as_str()?)))
-    }
-
-    pub(crate) fn toggle_favorite_model(&mut self, provider: &str, model_id: &str) {
-        if self.corrupt {
-            return;
-        }
-        let mut value = self.create_agent_preferences().clone();
-        if !value.is_null() && !value.is_object() {
-            return;
-        }
-        if value["favoriteModels"].is_null() {
-            value["favoriteModels"] = json!([]);
-        }
-        let Some(entries) = value["favoriteModels"].as_array_mut() else {
-            return;
-        };
-        let before = entries.len();
-        entries.retain(|entry| entry["provider"] != provider || entry["modelId"] != model_id);
-        if entries.len() == before {
-            entries.push(json!({"provider":provider,"modelId":model_id}));
-        }
-        self.set(CREATE_AGENT_PREFERENCES_KEY, value);
     }
 
     // Merge only explicit picks. The live effort picker also remembers the current
@@ -423,6 +394,15 @@ impl PreferenceStore {
             sort: serde_json::from_value(view["workspaceSort"].clone()).unwrap_or_default(),
             show_background: view["showBackground"].as_bool().unwrap_or_default(),
             host_filters: sidebar_host_filters(view),
+            project_filters: serde_json::from_value(view["projectFilters"].clone())
+                .unwrap_or_default(),
+            label_filters: serde_json::from_value::<Vec<String>>(
+                view["labelFilter"]["labels"].clone(),
+            )
+            .unwrap_or_default()
+            .iter()
+            .map(|label| paseo_protocol::workspace_label_key(label))
+            .collect(),
             collapsed: Collapsed {
                 projects: serde_json::from_value(collapsed["collapsedProjectKeys"].clone())
                     .unwrap_or_default(),
@@ -491,6 +471,18 @@ impl PreferenceStore {
 
     pub(crate) fn set_sidebar_host_filters(&mut self, filters: &[String]) {
         self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "hostFilters": filters }));
+    }
+
+    pub(crate) fn set_sidebar_project_filters(&mut self, filters: &[String]) {
+        self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "projectFilters": filters }));
+    }
+
+    pub(crate) fn set_sidebar_label_filters(&mut self, filters: &[String]) {
+        self.update_persisted_state(
+            SIDEBAR_VIEW_KEY,
+            8,
+            json!({ "labelFilter": { "labels": filters } }),
+        );
     }
 
     pub(crate) fn set_sidebar_collapsed(&mut self, layout: &SidebarLayout) {
@@ -589,6 +581,8 @@ pub struct SidebarRowItems {
     pub change_request: bool,
     pub services: bool,
     pub labels: bool,
+    pub waiting_count: bool,
+    pub heartbeats: bool,
 }
 
 impl SidebarRowItems {
@@ -603,6 +597,8 @@ impl SidebarRowItems {
                 .or_else(|| v["scripts"].as_bool())
                 .unwrap_or(true),
             labels: v["labels"].as_bool().unwrap_or(true),
+            waiting_count: v["waitingCount"].as_bool().unwrap_or(true),
+            heartbeats: v["heartbeats"].as_bool().unwrap_or(true),
         }
     }
 }
@@ -887,6 +883,8 @@ pub struct AppSettings {
     pub sidebar_checks_display: SidebarChecksDisplay,
     pub sidebar_workspace_trailing: SidebarWorkspaceTrailing,
     pub sidebar_row_items: SidebarRowItems,
+    /// Plugin row badges by `<plugin>/<item>`. One that was never toggled shows.
+    pub sidebar_plugin_row_badge_items: BTreeMap<String, bool>,
     pub sidebar_footer_items: Vec<SidebarFooterItem>,
 }
 
@@ -932,6 +930,12 @@ impl AppSettings {
                 &v["sidebarWorkspaceTrailing"],
             ),
             sidebar_row_items: SidebarRowItems::parse(&v["sidebarRowItems"]),
+            sidebar_plugin_row_badge_items: v["sidebarPluginRowBadgeItems"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, shown)| Some((key.clone(), shown.as_bool()?)))
+                .collect(),
             sidebar_footer_items: v["sidebarFooterItems"]
                 .as_array()
                 .and_then(|a| a.iter().map(SidebarFooterItem::parse).collect())
@@ -969,9 +973,25 @@ impl AppSettings {
                 "changeRequest": self.sidebar_row_items.change_request,
                 "services": self.sidebar_row_items.services,
                 "labels": self.sidebar_row_items.labels,
+                "waitingCount": self.sidebar_row_items.waiting_count,
+                "heartbeats": self.sidebar_row_items.heartbeats,
             },
+            "sidebarPluginRowBadgeItems": self.sidebar_plugin_row_badge_items,
             "sidebarFooterItems": self.sidebar_footer_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
         })
+    }
+
+    pub(crate) fn plugin_row_badge_visible(&self, key: &str) -> bool {
+        self.sidebar_plugin_row_badge_items.get(key) != Some(&false)
+    }
+
+    /// The slot right of a title holds one thing; picking what it shows empties it.
+    pub(crate) fn toggle_sidebar_trailing(&mut self, choice: SidebarWorkspaceTrailing) {
+        self.sidebar_workspace_trailing = if self.sidebar_workspace_trailing == choice {
+            SidebarWorkspaceTrailing::None
+        } else {
+            choice
+        };
     }
 
     pub(crate) fn sanitize(&mut self) {
@@ -1072,6 +1092,8 @@ mod tests {
                 change_request: true,
                 services: true,
                 labels: true,
+                waiting_count: true,
+                heartbeats: true,
             }
         );
         assert_eq!(s.sidebar_checks_display, SidebarChecksDisplay::IconAndText);
@@ -1203,6 +1225,8 @@ mod tests {
             sort: Sort::StatusChange,
             show_background: true,
             host_filters: vec!["h".to_owned()],
+            project_filters: vec!["p".to_owned()],
+            label_filters: vec!["bug".to_owned(), String::new()],
             collapsed: Collapsed {
                 projects: ["p".to_owned()].into(),
                 groups: ["running".to_owned()].into(),
@@ -1213,6 +1237,8 @@ mod tests {
         store.set_sidebar_grouping(layout.grouping);
         store.set_sidebar_sort(layout.sort);
         store.set_sidebar_background(layout.show_background);
+        store.set_sidebar_project_filters(&layout.project_filters);
+        store.set_sidebar_label_filters(&layout.label_filters);
         store.set_sidebar_collapsed(&layout);
         assert_eq!(store.sidebar_layout().width, 320.);
         store.set_sidebar_width(&layout);
@@ -1226,7 +1252,8 @@ mod tests {
             restored.get("sidebar-view").unwrap(),
             &json!({"state": {
                 "groupMode": "project", "workspaceSort": "statusChange",
-                "showBackground": true, "hostFilters": ["h"]
+                "showBackground": true, "hostFilters": ["h"], "projectFilters": ["p"],
+                "labelFilter": {"labels": ["bug", ""]}
             }})
         );
         assert_eq!(

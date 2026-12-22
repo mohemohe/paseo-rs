@@ -514,7 +514,7 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             close_row_menu(state);
             return true;
         }
-        if state.turn_overlay.dismiss() {
+        if state.turn_overlay.escape() {
             return true;
         }
         if let Some((id, _)) = state

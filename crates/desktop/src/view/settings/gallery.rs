@@ -9,13 +9,17 @@ fn can_manage(state: &State) -> bool {
     state.live_mode && state.is_connected() && !state.plugin_busy
 }
 
-pub(super) fn controls(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let lang = state.settings.lang();
+pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     if let Some(id) = &state.pending_plugin_removal
         && let Some(plugin) = state.plugins.iter().find(|plugin| plugin.id == *id)
     {
         removal_dialog(state, plugin, t, kit, layer);
     }
+}
+
+pub(super) fn controls(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
+    dialogs(state, t, kit, layer);
 
     let (index, placeholder) = match state.plugin_tab {
         PluginTab::Installed => (0, tr(lang, "インストール済みを検索")),
@@ -67,8 +71,8 @@ pub(super) fn controls(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>)
             .child(tabs)
             .child(search),
     );
-    if let Some(enabled) = state.plugins_enabled {
-        controls.push_child(global_toggle(state, enabled, !can_manage(state), t));
+    if state.plugins_enabled == Some(false) {
+        controls.push_child(plugins_off_alert(state, t));
     }
     if let Some(error) = &state.plugin_error {
         controls.push_child(message_row(
@@ -81,33 +85,27 @@ pub(super) fn controls(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>)
     controls
 }
 
-fn global_toggle(state: &State, enabled: bool, disabled: bool, t: &Theme) -> El {
+pub(super) fn plugins_off_alert(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
-    let toggle = switch(
-        "plugin-global-toggle",
-        "Plugins enabled",
+    let enabled = state.managed_host.is_none() || remote_idle(state);
+    let button = action_button(
+        "plugin-plugins-enable",
+        tr(lang, "プラグインを有効化"),
+        "Enable plugins",
         enabled,
-        disabled,
-        t,
-        move |s| s.set_plugins_enabled(!enabled),
+        t.surface3,
+        t.foreground,
+        |s, _| s.set_plugins_enabled(true),
     );
-    let hint = if !enabled
-        && state.managed_host.is_none()
-        && state.plugin_tab == PluginTab::Discover
-    {
-        tr(
-            lang,
-            "プラグインはサンドボックス化されていません。インストールするとプラグインもオンになります。",
-        )
-    } else {
-        tr(lang, "設定済みプラグインすべての共通スイッチ")
-    };
     card(
-        "plugin-global",
+        "plugin-plugins-off",
         vec![setting_row(
-            tr(lang, "プラグインを有効化"),
-            Some(hint.into()),
-            Some(toggle),
+            tr(lang, "プラグインが無効になっています"),
+            Some(tr(
+                lang,
+                "プラグインはサンドボックス化されていません。信頼できるコードのみインストールしてください。",
+            ).into()),
+            Some(button),
             t,
         )],
         t,
@@ -213,14 +211,15 @@ pub(super) fn remote_controls(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let settings = &state.remote_settings;
     let mut controls = col().w_full().gap(16.0).mb(24.0);
-    if let Some(enabled) = settings.plugins_enabled {
-        controls.push_child(global_toggle(state, enabled, !remote_idle(state), t));
-    } else if settings.busy {
+    if settings.busy && settings.plugins_enabled.is_none() {
         controls.push_child(value_text(
             "plugin-global-loading",
             tr(lang, "読み込み中…"),
             t,
         ));
+    }
+    if settings.plugins_enabled == Some(false) {
+        controls.push_child(plugins_off_alert(state, t));
     }
     if let Some(error) = &settings.error {
         controls.push_child(message_row(
@@ -311,7 +310,7 @@ pub(super) fn remote_installed(state: &State, t: &Theme) -> El {
             }
             if !updates.is_empty() {
                 content.push_child(
-                    section("plugin-updates", tr(lang, "アップデート一覧"), t)
+                    section("plugin-updates", tr(lang, "アップデート"), t)
                         .child(update_button(
                             state,
                             "plugin-updates-all".into(),
@@ -415,7 +414,13 @@ fn remote_actions(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     actions
 }
 
-pub(super) fn remote_row(lang: Lang, plugin: &PluginInstallation, title: El, t: &Theme) -> El {
+pub(super) fn remote_row(
+    state: &State,
+    lang: Lang,
+    plugin: &PluginInstallation,
+    title: El,
+    t: &Theme,
+) -> El {
     let enabled = if plugin.enabled {
         tr(lang, "有効")
     } else {
@@ -429,7 +434,9 @@ pub(super) fn remote_row(lang: Lang, plugin: &PluginInstallation, title: El, t: 
         .padding(16.0)
         .gap(12.0)
         .center_y()
-        .child(plugin_tile(plugin, 32.0, t))
+        .child(
+            plugin_tile(state, plugin, 32.0, t).key(format!("plugin-installed-icon-{}", plugin.id)),
+        )
         .child(
             title.child(
                 text(plugin.id.clone())
@@ -448,6 +455,7 @@ pub(super) fn remote_row(lang: Lang, plugin: &PluginInstallation, title: El, t: 
 
 pub(super) fn discover(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
+    let locale = crate::state::registry_locale(lang);
     let mut content = col()
         .key("plugin-discover")
         .role("tabpanel")
@@ -458,9 +466,14 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
         let rows: Vec<_> = entries
             .iter()
             .filter(|entry| {
-                state.matches_plugin_search(&entry.id, &entry.title, &entry.description)
+                state.matches_plugin_search(
+                    &entry.id,
+                    entry.localized_title(locale),
+                    entry.localized_description(locale),
+                )
             })
             .map(|entry| {
+                let title = entry.localized_title(locale);
                 let installed = state
                     .plugins
                     .iter()
@@ -474,18 +487,44 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
                 let install = action_button(
                     format!("plugin-install-{}", entry.id),
                     label,
-                    format!("{} · {label}", entry.title),
+                    format!("{title} · {label}"),
                     can_manage(state) && !installed,
                     t.surface3,
                     t.foreground,
                     move |s, _| s.install_plugin(source.clone()),
                 );
-                setting_row(
-                    &entry.title,
-                    Some(entry.description.clone()),
-                    Some(install),
-                    t,
-                )
+                row()
+                    .key(format!("plugin-registry-row-{}", entry.id))
+                    .w_full()
+                    .padding(16.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(
+                        plugin_tile_url(state, title, entry.icon.as_deref(), 32.0, t)
+                            .key(format!("plugin-registry-icon-{}", entry.id)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(
+                                text(title.to_owned())
+                                    .font(type_scale::base())
+                                    .color(t.foreground)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(
+                                text(entry.localized_description(locale).to_owned())
+                                    .font(type_scale::sm())
+                                    .color(t.foreground_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+                    .child(install)
             })
             .collect();
         if rows.is_empty() {
@@ -707,7 +746,8 @@ mod tests {
             }]));
         });
         rt.frame(0.);
-        assert!(rt.find("plugin-global-toggle").is_some());
+        assert!(rt.find("plugin-global-toggle").is_none());
+        assert!(rt.find("plugin-plugins-off").is_none());
         assert!(rt.find("plugin-card-remote").is_some());
         for value in ["Remote example · 2.1.0", "remote", "無効"] {
             assert!(
@@ -953,7 +993,7 @@ mod tests {
         rt.update(|s, _| s.remote_settings.data.plugins = Some(Err("list failed".into())));
         rt.frame(0.);
         assert!(rt.find("plugin-list-error").is_some());
-        assert!(rt.find("plugin-global-toggle").is_some());
+        assert!(rt.find("plugin-global-toggle").is_none());
         rt.update(|s, _| s.remote_settings.data.plugins = Some(Ok(vec![])));
         rt.frame(0.);
         assert!(rt.find("plugin-list-empty").is_some());

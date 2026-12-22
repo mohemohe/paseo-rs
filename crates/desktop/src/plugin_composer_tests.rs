@@ -1,0 +1,323 @@
+//! Plugin pills above the composer, driven through Rune and a local bridge channel.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+
+use paseo_plugin_ui::{
+    ComposerPillBehavior, ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface,
+    HostComponentKind, NeutralNode, NeutralUiTree, PluginComposerPillItem,
+};
+use rune::{Env, Runtime};
+use serde_json::json;
+
+use crate::bridge::BridgeCommand;
+use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
+use crate::state::{PluginRuntimeSnapshot, State};
+
+const WORKSPACE: &str = "ws-paseo";
+const AGENT: &str = "agent-claude";
+const PLUGIN: &str = "cache";
+
+fn tree(instance_id: u64, root: NeutralNode) -> Arc<NeutralUiTree> {
+    Arc::new(NeutralUiTree {
+        panel_id: format!("surface-{instance_id}"),
+        instance_id,
+        revision: 1,
+        root,
+    })
+}
+
+fn node(
+    component: HostComponentKind,
+    props: serde_json::Value,
+    events: &[(&str, u64)],
+    children: Vec<NeutralNode>,
+) -> NeutralNode {
+    NeutralNode::Element {
+        component,
+        key: None,
+        props: serde_json::from_value(props).unwrap(),
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: events
+            .iter()
+            .map(|(name, id)| ((*name).to_owned(), *id))
+            .collect(),
+        children,
+    }
+}
+
+fn words(value: &str) -> NeutralNode {
+    let child = NeutralNode::Text { text: value.into() };
+    node(HostComponentKind::Text, json!({}), &[], vec![child])
+}
+
+fn contribution(id: &str, behavior: ComposerPillBehavior) -> ComposerPillContribution {
+    ComposerPillContribution {
+        key: format!("key-{id}"),
+        id: id.into(),
+        workspace_id: WORKSPACE.into(),
+        agent_id: AGENT.into(),
+        title: format!("{id} title"),
+        label: Some(id.into()),
+        behavior,
+        ..Default::default()
+    }
+}
+
+fn snapshot(pills: Vec<ComposerPillContribution>) -> PluginRuntimeSnapshot {
+    PluginRuntimeSnapshot {
+        plugin_id: PLUGIN.into(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        timeline: BTreeMap::new(),
+        panels: Vec::new(),
+        row_badges: Vec::new(),
+        diagnostics: Vec::new(),
+        command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
+        composer_pills: pills,
+        composer: ComposerSnapshot::default(),
+    }
+}
+
+fn runtime(plugin: PluginRuntimeSnapshot) -> (Runtime<State>, Receiver<BridgeCommand>) {
+    let (tx, rx) = channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.bridge_commands = Some(tx);
+    state.plugin_runtime_snapshots = vec![plugin];
+    assert_eq!(state.selected_workspace, WORKSPACE);
+    assert_eq!(state.selected_agent, AGENT);
+    let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    (rt, rx)
+}
+
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn mounts(rx: &Receiver<BridgeCommand>) -> Vec<Option<ComposerSurface>> {
+    rx.try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::PluginComposer(ComposerMount {
+                workspace_id,
+                agent_id,
+                popover,
+            }) => {
+                assert_eq!(workspace_id, WORKSPACE);
+                assert_eq!(agent_id.as_deref(), Some(AGENT));
+                Some(popover.map(|(plugin, surface)| {
+                    assert_eq!(plugin, PLUGIN);
+                    surface
+                }))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn shows(rt: &Runtime<State>, expected: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|el| !el.exiting && el.text.as_deref() == Some(expected))
+}
+
+const POPOVER_PILL: &str = "composer-plugin-pill-cache-countdown";
+
+#[test]
+fn a_popover_pill_mounts_its_content_and_closes_on_request() {
+    let mut plugin = snapshot(vec![ComposerPillContribution {
+        component_icon: true,
+        ..contribution("countdown", ComposerPillBehavior::Popover)
+    }]);
+    plugin.composer.surfaces.insert(
+        ComposerSurface::Icon {
+            key: "key-countdown".into(),
+        },
+        Ok(tree(1, words("o"))),
+    );
+    let (mut rt, rx) = runtime(plugin.clone());
+    assert_eq!(mounts(&rx), [None]);
+    assert!(shows(&rt, "countdown") && shows(&rt, "o"));
+
+    rt.click(POPOVER_PILL);
+    settle(&mut rt);
+    let surface = ComposerSurface::PillPopover {
+        key: "key-countdown".into(),
+        path: vec![],
+    };
+    assert_eq!(mounts(&rx), [Some(surface.clone())]);
+    let details = tree(2, words("Prompt cache"));
+    plugin
+        .composer
+        .surfaces
+        .insert(surface.clone(), Ok(details));
+    rt.update(move |state, _| state.replace_plugin_runtime_snapshots(vec![plugin]));
+    settle(&mut rt);
+    assert!(shows(&rt, "Prompt cache"));
+
+    rt.update(move |state, _| {
+        state.apply_plugin_composer(PluginComposerEvent::Popover {
+            plugin_id: PLUGIN.into(),
+            surface,
+            workspace_id: WORKSPACE.into(),
+            agent_id: AGENT.into(),
+            open: false,
+        });
+    });
+    settle(&mut rt);
+    assert!(!shows(&rt, "Prompt cache"));
+    assert_eq!(mounts(&rx), [None]);
+    // The pill toggles its own popover, and losing the pill closes it.
+    rt.click(POPOVER_PILL);
+    settle(&mut rt);
+    assert!(rt.state.open_plugin_pill().is_some());
+    rt.update(|state, _| state.replace_plugin_runtime_snapshots(vec![snapshot(vec![])]));
+    assert!(rt.state.open_plugin_pill().is_none());
+}
+
+#[test]
+fn a_menu_pill_runs_items_and_swaps_to_an_items_popover() {
+    let item = |id: &str, disabled, behavior| ComposerPillMenuEntry::Item {
+        id: id.into(),
+        title: format!("{id} item"),
+        icon: None,
+        hidden: false,
+        disabled,
+        behavior,
+    };
+    let line = || ComposerPillMenuEntry::Separator { id: "line".into() };
+    let items = vec![
+        line(),
+        item("run", false, ComposerPillBehavior::Action),
+        item("off", true, ComposerPillBehavior::Action),
+        line(),
+        item("about", false, ComposerPillBehavior::Popover),
+    ];
+    let menu = contribution("menu", ComposerPillBehavior::Menu { items });
+    let (mut rt, rx) = runtime(snapshot(vec![menu]));
+    let pill = "composer-plugin-pill-cache-menu";
+    rt.click(pill);
+    settle(&mut rt);
+    rt.click("plugin-pill-item-cache-off");
+    settle(&mut rt);
+    rt.click("plugin-pill-item-cache-run");
+    settle(&mut rt);
+    let pressed: Vec<_> = rx
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::PressPluginComposerPill { pill_key, path, .. } => Some((pill_key, path)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pressed, [("key-menu".into(), vec!["run".to_owned()])]);
+    assert!(rt.state.open_plugin_pill().is_none());
+
+    rt.click(pill);
+    settle(&mut rt);
+    rt.click("plugin-pill-item-cache-about");
+    settle(&mut rt);
+    assert_eq!(
+        mounts(&rx),
+        [Some(ComposerSurface::PillPopover {
+            key: "key-menu".into(),
+            path: vec!["about".into()],
+        })]
+    );
+}
+
+#[test]
+fn item_pills_press_their_handler_and_anchor_the_popover_it_opens() {
+    let mut plugin = snapshot(vec![]);
+    plugin.composer.items = vec![PluginComposerPillItem {
+        id: "branch".into(),
+        title: "Branch".into(),
+    }];
+    let kit = |label: &str, handler| {
+        node(
+            HostComponentKind::ComposerPill,
+            json!({ "label": label, "disabled": false, "pending": false }),
+            &[("onPress", handler)],
+            vec![],
+        )
+    };
+    let two = node(
+        HostComponentKind::View,
+        json!({}),
+        &[],
+        vec![kit("one", 11), kit("two", 12)],
+    );
+    plugin.composer.surfaces.insert(
+        ComposerSurface::Item {
+            id: "branch".into(),
+        },
+        Ok(tree(3, two)),
+    );
+    let (mut rt, rx) = runtime(plugin);
+    let second = "composer-plugin-pill-cache-branch-1";
+    rt.click(second);
+    assert!(rx.try_iter().any(|command| matches!(
+        command,
+        BridgeCommand::DispatchPluginUiEvent { panel_id, handler_id: 12, .. }
+            if panel_id == "surface-3"
+    )));
+    let surface = ComposerSurface::ItemPopover {
+        id: "branch".into(),
+    };
+    let open = |agent: &str| PluginComposerEvent::Popover {
+        plugin_id: PLUGIN.into(),
+        surface: surface.clone(),
+        workspace_id: WORKSPACE.into(),
+        agent_id: agent.into(),
+        open: true,
+    };
+    let (other, this) = (open("other"), open(AGENT));
+    rt.update(move |state, _| state.apply_plugin_composer(other));
+    assert!(rt.state.open_plugin_pill().is_none());
+    rt.update(move |state, _| state.apply_plugin_composer(this));
+    settle(&mut rt);
+    assert_eq!(mounts(&rx), [Some(surface)]);
+    let anchor = &rt.state.open_plugin_pill().unwrap().anchor;
+    assert_eq!(anchor.as_deref(), Some(second));
+}
+
+#[test]
+fn hidden_disabled_and_other_agents_pills_do_not_act() {
+    let action = |id: &str| contribution(id, ComposerPillBehavior::Action);
+    let (mut rt, rx) = runtime(snapshot(vec![
+        ComposerPillContribution {
+            hidden: true,
+            ..action("hidden")
+        },
+        ComposerPillContribution {
+            agent_id: "other".into(),
+            ..action("elsewhere")
+        },
+        ComposerPillContribution {
+            pending: true,
+            ..action("busy")
+        },
+    ]));
+    assert!(rt.find("composer-plugin-pill-cache-hidden").is_none());
+    assert!(rt.find("composer-plugin-pill-cache-elsewhere").is_none());
+    rt.click("composer-plugin-pill-cache-busy");
+    assert!(
+        rt.find("composer-plugin-pill-cache-busy-spinner").is_some(),
+        "a pending press shows a spinner"
+    );
+    assert!(
+        !rx.try_iter()
+            .any(|command| matches!(command, BridgeCommand::PressPluginComposerPill { .. }))
+    );
+    rt.update(|state, _| {
+        state.apply_plugin_composer(PluginComposerEvent::Failed("too slow".into()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(shows(&rt, "too slow"));
+}

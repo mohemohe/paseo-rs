@@ -1,0 +1,241 @@
+//! A plugin's composer pill through the real view, bridge and daemon: the plugin follows the
+//! agent directory, streams the agent's timeline and reads its history into a popover.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use paseo_client::{DaemonClient, new_request_id};
+use paseo_desktop::bridge::{self, BridgeOptions};
+use paseo_desktop::state::State;
+use paseo_desktop::{test_support as support, view};
+use paseo_protocol::{SessionInboundMessage, SessionOutboundMessage};
+use rune::{Env, Runtime};
+use serde_json::json;
+
+use crate::plugin_panel::counter_plugin;
+use crate::{fake_claude, offline_daemon};
+
+const ID: &str = "local-example";
+const PILL: &str = "composer-plugin-pill-local-example-activity";
+
+const CLIENT: &str = r#"
+import { Pressable, Text } from "react-native";
+import { useEffect, useState } from "react";
+
+export default (client) => {
+    const pills = new Map();
+    function attach(agent) {
+        if (!agent.workspaceId || pills.has(agent.id)) return;
+        const { timeline } = client.paseo.agents.ref(agent.id);
+        const Content = ({ close }) => {
+            const [text, setText] = useState("loading");
+            useEffect(() => {
+                timeline.refetch({ direction: "tail", limit: 50 }).then((page) => {
+                    const users = page.entries.filter(({ item }) => item.type === "user_message");
+                    setText("history " + users.map(({ item }) => item.text).join());
+                });
+            }, []);
+            return <Pressable accessibilityLabel="Close activity" onPress={close}><Text>{text}</Text></Pressable>;
+        };
+        const pill = client.addComposerPill({
+            id: "activity", workspaceId: agent.workspaceId, agentId: agent.id,
+            button: {
+                title: "Activity", icon: () => <Text>i</Text>, label: "quiet " + agent.provider,
+                behavior: { kind: "popover", Content },
+            },
+        });
+        const stream = timeline.subscribe(({ event }) => {
+            if (event.type === "error") console.error(event.error);
+            if (event.type === "timeline" && event.item.type === "assistant_message")
+                pill.update({ label: "replied" });
+        });
+        stream.ready.then(() => pill.update({ label: "watching " + agent.provider }));
+        pills.set(agent.id, () => { stream(); pill.remove(); });
+    }
+    client.paseo.agents.list({ scope: "active", subscribe: {} }).then(({ subscription }) => {
+        subscription.subscribe({
+            snapshot: ({ entries }) => entries.forEach(({ agent }) => attach(agent)),
+            update: ({ payload }) => { if (payload.kind === "upsert") attach(payload.agent); },
+            error: (error) => console.error(error),
+        });
+    });
+    return () => { for (const detach of pills.values()) detach(); };
+};
+"#;
+
+#[test]
+fn a_plugin_pill_follows_the_agent_and_opens_its_history() {
+    let fake = match fake_claude::find() {
+        Ok(fake) => fake,
+        Err(error) => {
+            eprintln!("skipping plugin pill test: {error}");
+            return;
+        }
+    };
+    let home = tempfile::tempdir().unwrap();
+    let config = json!({
+        "version": 1,
+        "pluginsEnabled": true,
+        "agents": { "providers": { "claude": {
+            "command": [fake.to_string_lossy()],
+            "env": { "PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS": "0" },
+        } } },
+    });
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(ID);
+    let plugin = counter_plugin::copy_local_plugin(&path);
+    fs::write(path.join("index.client.tsx"), CLIENT).unwrap();
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (daemon, workspace, _, server) =
+        executor.block_on(counter_plugin::start_counter_daemon(&home, &plugin));
+    let mut state = State::default();
+    support::enter_live_mode(&mut state);
+    let handle = bridge::spawn(
+        BridgeOptions {
+            home: home.path().into(),
+            auto_start_daemon: false,
+            connect_timeout: Duration::from_secs(5),
+            reconnect_initial: Duration::from_millis(50),
+            reconnect_max: Duration::from_millis(200),
+            daemon_shutdown_timeout: Duration::from_secs(1),
+            usage_reports: false,
+            daemon_launcher: offline_daemon::launcher(),
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    support::attach_bridge(&mut state, handle.commands.clone(), handle.events);
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    let start = Instant::now();
+    let wait = |rt: &mut Runtime<State>, what: &str, ready: &dyn Fn(&Runtime<State>) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            rt.update(|state, tx| {
+                support::poll(state, start.elapsed().as_secs_f64(), tx);
+            });
+            rt.frame(1.0 / 60.0);
+            if ready(rt) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}, runtimes {:?}",
+                rt.state.visible_error,
+                rt.state.plugin_runtime_snapshots,
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let shows = |rt: &Runtime<State>, words: &str| {
+        rt.elements()
+            .iter()
+            .any(|el| !el.exiting && el.text.as_deref() == Some(words))
+    };
+    wait(&mut rt, "installed plugin and workspace", &|rt| {
+        support::host_id(&rt.state) == Some(server.as_str())
+            && rt.state.plugins.iter().any(|p| p.id == ID)
+            && rt.state.workspaces.iter().any(|w| w.id == workspace)
+    });
+    rt.update(|state, _| {
+        support::select_workspace(state, &workspace);
+        state.set_plugin_approval(ID, true);
+    });
+    wait(&mut rt, "plugin runtime", &|rt| {
+        rt.state
+            .plugin_runtime_snapshots
+            .iter()
+            .any(|p| p.plugin_id == ID && p.error.is_none())
+    });
+
+    let endpoint = daemon.local_addr().to_string();
+    let cwd = home.path().join("workspace");
+    let agent = executor.block_on(async {
+        let mut client = DaemonClient::connect(
+            &endpoint,
+            home.path(),
+            Duration::from_secs(5),
+            &support::desktop_identity(),
+        )
+        .await
+        .unwrap();
+        let request_id = new_request_id();
+        let mut request = crate::vertical_slice::agent_create_request(
+            request_id.clone(),
+            &workspace,
+            &cwd,
+            "stream",
+            home.path(),
+        );
+        let SessionInboundMessage::AgentCreate(create) = &mut request else {
+            unreachable!()
+        };
+        create.fields.env = Some(BTreeMap::new());
+        let response = client.request(request, &request_id).await.unwrap();
+        let SessionOutboundMessage::AgentCreateResponse { payload } = response else {
+            panic!("unexpected response {response:?}")
+        };
+        payload.agent.into_option().expect("created agent").id
+    });
+    wait(&mut rt, "the agent", &|rt| {
+        rt.state
+            .workspaces
+            .iter()
+            .any(|w| w.agents.iter().any(|a| a.id == agent))
+    });
+    rt.update(|state, _| support::select_agent(state, &workspace, &agent));
+    wait(&mut rt, "the watching pill and its component icon", &|rt| {
+        rt.find(PILL).is_some() && shows(rt, "watching claude") && shows(rt, "i")
+    });
+    executor.block_on(async {
+        let mut client = DaemonClient::connect(
+            &endpoint,
+            home.path(),
+            Duration::from_secs(5),
+            &support::desktop_identity(),
+        )
+        .await
+        .unwrap();
+        let request_id = new_request_id();
+        let request = serde_json::from_value(json!({
+            "type": "send_agent_message_request", "requestId": request_id,
+            "agentId": agent, "text": "say hello",
+        }))
+        .unwrap();
+        client.request(request, &request_id).await.unwrap();
+    });
+    wait(&mut rt, "the live reply on the pill", &|rt| {
+        shows(rt, "replied")
+    });
+    rt.click(PILL);
+    wait(&mut rt, "history in the popover", &|rt| {
+        shows(rt, "history say hello")
+    });
+    // The plugin's own `close` dismisses it.
+    let close = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.label.as_deref() == Some("Close activity"))
+        .and_then(|el| el.key)
+        .expect("popover content key");
+    rt.click(&close);
+    wait(&mut rt, "the closed popover", &|rt| {
+        !shows(rt, "history say hello")
+    });
+
+    handle
+        .commands
+        .send(bridge::BridgeCommand::Shutdown)
+        .unwrap();
+    handle
+        .done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bridge shutdown");
+    executor.block_on(counter_plugin::shutdown_daemon(daemon));
+}

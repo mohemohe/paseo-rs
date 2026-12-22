@@ -11,6 +11,7 @@ pub(super) fn server_info_view(client: &DaemonClient) -> ServerInfoView {
         hostname: info.hostname.clone(),
         desktop_managed: info.desktop_managed.unwrap_or(false),
         version: info.version.clone(),
+        machine_kind: info.machine_kind.as_value().cloned(),
         features: info
             .features
             .iter()

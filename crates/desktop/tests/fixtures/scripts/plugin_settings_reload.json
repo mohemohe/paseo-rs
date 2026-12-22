@@ -1,17 +1,92 @@
 {
   "events": [
-    { "type": "tap", "key": "sidebar-settings", "t": 0.05, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "tap", "key": "settings-nav-plugins", "t": 0.10, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "tap", "key": "plugin-select-local-example", "t": 0.15, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "mark", "name": "selected", "t": 0.25 },
-    { "type": "tap", "key": "plugin-reload-local-example", "t": 0.30, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "mark", "name": "reload-pending", "t": 0.38 },
-    { "type": "tap", "key": "settings-back", "t": 0.42, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "mark", "name": "pending-panel", "t": 0.52 },
-    { "type": "tap", "key": "sidebar-settings", "t": 0.70, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "tap", "key": "settings-nav-plugins", "t": 0.75, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "mark", "name": "reloaded", "t": 0.85 },
-    { "type": "tap", "key": "settings-back", "t": 0.90, "hold": 0.03, "wait_s": 1.0 },
-    { "type": "mark", "name": "panel", "t": 1.40 }
+    {
+      "type": "tap",
+      "key": "sidebar-settings",
+      "t": 0.05,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "tap",
+      "key": "settings-nav-plugins",
+      "t": 0.1,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "tap",
+      "key": "plugin-select-local-example",
+      "t": 0.15,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "mark",
+      "name": "selected",
+      "t": 0.25
+    },
+    {
+      "type": "tap",
+      "key": "plugin-reload-local-example",
+      "t": 0.3,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "mark",
+      "name": "reload-pending",
+      "t": 0.38
+    },
+    {
+      "type": "tap",
+      "key": "settings-back",
+      "t": 0.42,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "mark",
+      "name": "pending-panel",
+      "t": 0.52
+    },
+    {
+      "type": "tap",
+      "key": "sidebar-settings",
+      "t": 0.7,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "tap",
+      "key": "settings-nav-plugins",
+      "t": 0.75,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "tap",
+      "key": "plugin-select-local-example",
+      "t": 0.8,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "mark",
+      "name": "reloaded",
+      "t": 0.95
+    },
+    {
+      "type": "tap",
+      "key": "settings-back",
+      "t": 1.0,
+      "hold": 0.03,
+      "wait_s": 1.0
+    },
+    {
+      "type": "mark",
+      "name": "panel",
+      "t": 1.5
+    }
   ]
 }

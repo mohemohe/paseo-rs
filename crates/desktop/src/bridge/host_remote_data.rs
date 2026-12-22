@@ -1,6 +1,7 @@
 //! Read-only snapshots on a short-lived route, plus the live workspace subscription that
 //! keeps a non-displayed host's sidebar directory current.
 use super::*;
+use crate::agent_usage::AgentRef;
 use crate::state::HostWorkspaceDirectory;
 use crate::state::host_remote_data::{HostRemoteData, RemoteProject, TIMEOUT, UNEXPECTED};
 use paseo_protocol::FetchAgentsResponsePayload;
@@ -379,6 +380,7 @@ async fn read_directory(
             workspaces,
             projects,
             loaded: true,
+            machine_kind: client.server_info().machine_kind.as_value().cloned(),
         },
         subscription_id,
     ))
@@ -408,6 +410,8 @@ fn workspace_from_descriptor(
         labels: workspace.labels.clone().unwrap_or_default(),
         archiving_at: workspace.archiving_at.clone(),
         server_status: facts.server_status,
+        waiting_on: workspace.waiting_on.unwrap_or(0),
+        heartbeat_count: workspace.heartbeat_count.unwrap_or(0),
         status_entered_at: workspace.status_entered_at.clone(),
         last_user_message_at: workspace.last_user_message_at.clone(),
         created_at: workspace.created_at.clone(),
@@ -651,5 +655,96 @@ async fn usage(
                 _ => Err(UNEXPECTED.into()),
             };
         }
+    }
+}
+
+/// Reads the usage of the account an agent of another host runs under, streaming each report.
+pub(super) async fn agent_usage(
+    connector: &ComposerConnector,
+    agent: AgentRef,
+    request_id: u64,
+    force: bool,
+    mut emit: impl FnMut(BridgeEvent),
+) {
+    // A source may spend its whole fetch deadline on the vendor.
+    let timeout = connector.timeout.max(Duration::from_secs(30));
+    let read = agent_usage_reports(connector, agent.clone(), request_id, force, &mut emit);
+    let error = match time::timeout(timeout, read).await {
+        Ok(Ok(error)) => error,
+        Ok(Err(message)) => Some(message),
+        Err(_) => Some(tr(connector.lang.get(), TIMEOUT).to_owned()),
+    };
+    emit(BridgeEvent::AgentUsageFinished {
+        agent,
+        request_id,
+        error,
+    });
+}
+
+/// The host's own error, if it sent one.
+async fn agent_usage_reports(
+    connector: &ComposerConnector,
+    agent: AgentRef,
+    request_id: u64,
+    force: bool,
+    emit: &mut impl FnMut(BridgeEvent),
+) -> Result<Option<String>, String> {
+    let lang = &connector.lang;
+    let server_id = agent.server_id.clone().unwrap_or_default();
+    let mut client = host_client(connector, &server_id).await?;
+    if !client.supports_usage_sources() {
+        client.completed();
+        return Ok(None);
+    }
+    let mut reads = SidebarRequests::new(lang.clone());
+    client
+        .send(reads.agent_usage_request(agent, request_id, force))
+        .await
+        .map_err(|e| connected_host_error(lang.get(), e))?;
+    loop {
+        let message = client
+            .next_session_message()
+            .await
+            .map_err(|e| connected_host_error(lang.get(), e))?;
+        for event in reads.observe(&message).into_iter().flat_map(|o| o.events) {
+            if let BridgeEvent::AgentUsageFinished { error, .. } = event {
+                client.completed();
+                return Ok(error);
+            }
+            emit(event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidebar_model::{CheckSummary, PrState};
+
+    #[test]
+    fn remote_rows_carry_git_pull_request_and_counts() {
+        let path = crate::test_paths::manifest_dir()
+            .join("../../tests/fixtures/protocol/workspace_update_git_runtime.json");
+        let mut frame: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut value = frame["message"]["payload"]["workspace"].take();
+        value["waitingOn"] = 2.into();
+        value["heartbeatCount"] = 1.into();
+        let descriptor: WorkspaceDescriptor = serde_json::from_value(value.clone()).unwrap();
+        let row = workspace_from_descriptor("remote", &descriptor, Vec::new());
+        assert_eq!(row.branch.as_deref(), Some("feature/libesim-317"));
+        let pull_request = row.pull_request.unwrap();
+        assert_eq!(pull_request.number, Some(366));
+        assert_eq!(pull_request.state, PrState::Merged);
+        assert_eq!(pull_request.checks, Some(CheckSummary::Passed));
+        assert_eq!((row.waiting_on, row.heartbeat_count), (2, 1));
+
+        // Hosts that predate the counts leave them out.
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("waitingOn");
+        fields.remove("heartbeatCount");
+        let descriptor: WorkspaceDescriptor = serde_json::from_value(value).unwrap();
+        let row = workspace_from_descriptor("remote", &descriptor, Vec::new());
+        assert_eq!((row.waiting_on, row.heartbeat_count), (0, 0));
     }
 }

@@ -79,7 +79,7 @@ fn tracks_hide_when_empty_and_count_both_kinds_of_children() {
     assert!(rt.find(WORK).is_none());
     receive(&mut rt, provider());
     receive(&mut rt, work(&["job"]));
-    assert_label(&rt, CHILDREN, "サブエージェント 1 件");
+    assert_label(&rt, CHILDREN, "1 件実行中");
     assert_label(&rt, WORK, "バックグラウンドタスク1件");
     rt.update(|state, _| {
         state
@@ -89,7 +89,7 @@ fn tracks_hide_when_empty_and_count_both_kinds_of_children() {
     });
     receive(&mut rt, provider());
     receive(&mut rt, work(&["job", "build"]));
-    assert_label(&rt, CHILDREN, "サブエージェント 2 件");
+    assert_label(&rt, CHILDREN, "1 件実行中");
     assert_label(&rt, WORK, "バックグラウンドタスク2件");
     receive(
         &mut rt,
@@ -142,7 +142,7 @@ fn host_flags_gate_track_lists_and_actions_independently() {
         child.parent_agent_id = Some(PARENT.into());
         child.status = crate::state::AgentStatus::Idle;
         child.turn_open = false;
-        child.background_work = true;
+        child.waiting_on = 1;
     });
     rt.click(CHILDREN);
     assert_eq!(rt.state.track_rows()[1].status, "waiting");
@@ -204,7 +204,7 @@ fn detach_targets_only_a_paseo_child_and_preserves_selection() {
             .iter()
             .any(|el| el.label.as_deref() == Some("Detach failed"))
     );
-    assert_label(&rt, "detach-agent-review", "切り離す");
+    assert_label(&rt, "detach-agent-review", "サブエージェントを切り離す");
 }
 
 #[test]
@@ -240,8 +240,8 @@ fn opening_work_refreshes_and_stopping_uses_the_matching_token_once() {
     receive(&mut rt, work(&["build", "job"]));
     rt.click("stop-job");
     rt.frame(1.0 / 60.0);
-    assert_label(&rt, "stop-job", "停止中…");
-    assert_label(&rt, "stop-build", "停止");
+    assert_label(&rt, "stop-job", "停止中… echo hello");
+    assert_label(&rt, "stop-build", "停止 echo hello");
     let command = TrackCommand::Stop {
         parent: PARENT.into(),
         item: "job".into(),
@@ -262,7 +262,7 @@ fn opening_work_refreshes_and_stopping_uses_the_matching_token_once() {
             .iter()
             .any(|el| el.label.as_deref() == Some("Stop failed"))
     );
-    assert_label(&rt, "stop-job", "停止");
+    assert_label(&rt, "stop-job", "停止 echo hello");
 }
 
 fn cursor(seq: u64) -> AgentTimelineCursor {
@@ -507,4 +507,127 @@ fn reconnect_clears_the_child_and_refreshes_only_supported_tracks() {
         })
         .collect();
     assert_eq!(reads, [TrackCommand::List(PARENT.into())]);
+}
+
+fn segments(rt: &Runtime<State>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .and_then(|el| el.label.clone())
+}
+
+fn child_of_parent(state: &mut State, status: crate::state::AgentStatus) {
+    let child = state.agent_by_id_mut("agent-review").unwrap();
+    child.parent_agent_id = Some(PARENT.into());
+    child.status = status;
+    child.turn_open = false;
+    child.waiting_on = 0;
+}
+
+#[test]
+fn the_subagent_pill_marks_every_state_and_archives_the_finished() {
+    let (mut rt, rx) = runtime();
+    rt.update(|state, _| child_of_parent(state, crate::state::AgentStatus::Error));
+    receive(&mut rt, provider());
+    assert_label(&rt, CHILDREN, "1 件失敗, 1 件実行中");
+    assert!(
+        rt.find("composer-subagents-pill-1-running-arc").is_some(),
+        "a working child turns the ring"
+    );
+    rt.click(CHILDREN);
+    rt.frame(1.0 / 60.0);
+    rt.click("subagents-archive-finished");
+    rt.frame(1.0 / 60.0);
+    let archived = |rx: &Receiver<BridgeCommand>| {
+        rx.try_iter()
+            .filter(|cmd| *cmd == BridgeCommand::ArchiveAgents(vec!["agent-review".into()]))
+            .count()
+    };
+    assert_eq!(archived(&rx), 1);
+    assert_label(&rt, CHILDREN, "1 件実行中");
+    // A failure brings the child back and leaves a retry on the action.
+    rt.update(|state, _| state.finish_child_archive("agent-review", Some("offline")));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("child-row-agent-review").is_some());
+    assert_eq!(rt.state.archive_finished().unwrap().failed, 1);
+    rt.click("subagents-archive-finished");
+    assert_eq!(archived(&rx), 1);
+    rt.update(|state, _| state.finish_child_archive("agent-review", None));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.archive_finished().is_none());
+    assert!(rt.state.agent_by_id_mut("agent-review").is_none());
+}
+
+#[test]
+fn a_finished_provider_child_leaves_the_list_without_a_request() {
+    let (mut rt, rx) = runtime();
+    let TrackEvent::Upsert(mut row) = provider() else {
+        unreachable!()
+    };
+    row.status = paseo_protocol::ProviderSubagentStatus::Completed;
+    receive(&mut rt, TrackEvent::Upsert(row.clone()));
+    assert_label(&rt, CHILDREN, "サブエージェント 1 件");
+    rt.update(|state, _| state.archive_finished_children());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(CHILDREN).is_none());
+    assert!(
+        !rx.try_iter()
+            .any(|cmd| matches!(cmd, BridgeCommand::ArchiveAgents(_)))
+    );
+    receive(&mut rt, TrackEvent::Upsert(row));
+    assert!(rt.find(CHILDREN).is_none());
+}
+
+#[test]
+fn background_work_shows_whether_the_agent_works_or_waits() {
+    let (mut rt, _rx) = runtime();
+    receive(&mut rt, work(&["job"]));
+    let mark = |rt: &mut Runtime<State>, turn_open: bool, waiting_on: u64| {
+        rt.update(move |state, _| {
+            let agent = state.agent_by_id_mut(PARENT).unwrap();
+            agent.status = crate::state::AgentStatus::Idle;
+            agent.turn_open = turn_open;
+            agent.waiting_on = waiting_on;
+        });
+        rt.frame(1.0 / 60.0);
+        (
+            rt.find("composer-background-pill-0-mark").is_some(),
+            rt.find("composer-background-pill-0-running-arc").is_some(),
+        )
+    };
+    assert_eq!(mark(&mut rt, true, 1), (true, true));
+    assert_eq!(mark(&mut rt, false, 1), (true, false));
+    assert_eq!(mark(&mut rt, false, 0), (false, false));
+}
+
+#[test]
+fn a_subagent_leads_back_to_its_parent_and_tasks_count_progress() {
+    let (mut rt, _rx) = runtime();
+    let parent = "composer-parent-agent-pill";
+    assert!(rt.find(parent).is_none());
+    rt.update(|state, _| {
+        child_of_parent(state, crate::state::AgentStatus::Idle);
+        state.open_listed_agent("agent-review");
+        let child = state.agent_by_id_mut("agent-review").unwrap();
+        child.timeline.push(TimelineEntry {
+            id: "tasks".into(),
+            kind: TimelineKind::Todo,
+            todos: serde_json::from_value(serde_json::json!([
+                {"text": "one", "completed": true},
+                {"text": "two", "completed": false, "status": "in_progress", "activeForm": "doing two"}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert_label(&rt, "composer-tasks-pill", "1/2タスク");
+    rt.click("composer-tasks-pill");
+    rt.frame(1.0 / 60.0);
+    assert_label(&rt, "task-row-1", "doing two");
+    rt.update(|state, _| state.open_menu = None);
+    rt.frame(1.0 / 60.0);
+    assert!(segments(&rt, parent).unwrap().ends_with("に戻る"));
+    rt.click(parent);
+    assert_eq!(rt.state.selected_agent, PARENT);
 }

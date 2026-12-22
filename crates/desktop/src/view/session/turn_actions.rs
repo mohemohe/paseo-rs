@@ -232,7 +232,8 @@ pub(super) fn stats_button(
     card.build(&kit, layer).size(BUTTON, BUTTON)
 }
 
-fn metric_rows(metrics: &[AgentMetric], t: &Theme) -> El {
+/// Upstream `MetricsList`.
+pub(in crate::view) fn metric_rows(metrics: &[AgentMetric], t: &Theme) -> El {
     let font = type_scale::sm().lh(type_scale::sm().size * 1.4);
     let mut list = col().gap(6.0);
     for metric in metrics {

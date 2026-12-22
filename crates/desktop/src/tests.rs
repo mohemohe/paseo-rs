@@ -1294,6 +1294,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "timeline-long-prompt",
             "timeline-peer-message",
             "turn-stats",
+            "context-details",
             "pending-permission",
             "plugin-counter",
             "live-plugin-panel",
@@ -1323,6 +1324,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "schedules-logs",
             "command-center",
             "command-center-plugins",
+            "command-center-archived",
             "import-session",
             "composer-attachments",
             "composer-workspace-file",
@@ -1330,6 +1332,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-forge-picker",
             "composer-autocomplete",
             "composer-tracks",
+            "composer-plugin-popover",
+            "composer-subagents",
             "composer-queue",
             "composer-cancelling",
             "provider-toast",
@@ -1337,6 +1341,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "mode-menu",
             "git-menu",
             "sidebar-row-menu",
+            "sidebar-display-menu",
+            "sidebar-badges",
             "sidebar-label-create",
             "sidebar-selection",
             "sidebar-archived",
@@ -1374,10 +1380,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 assert!(rt.find("plugin-card-local-example").is_some());
                 assert!(rt.find("plugin-failed-scratch-notes").is_some());
                 assert!(rt.find("plugin-error-scratch-notes").is_some());
-                assert!(rt.find("plugin-detail-local-example").is_some());
-                assert!(rt.find("plugin-directory-local-example").is_some());
-                assert!(rt.find("plugin-runtime-panels-local-example").is_some());
-                assert!(rt.find("plugin-log-local-example-2").is_some());
+                assert!(rt.find("plugin-detail-local-example").is_none());
+                assert!(rt.find("plugin-chevron-local-example").is_some());
             } else {
                 let expected = match name {
                     "settings-host-picker" => "settings-host-option-self",
@@ -1508,6 +1512,17 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 assert!(rt.find("composer-track-scroll").is_some());
                 assert!(rt.find("composer-subagents-pill").is_some());
                 assert!(rt.find("composer-background-pill").is_some());
+            }
+            "composer-plugin-popover" => {
+                assert!(rt.find("composer-tasks-pill").is_some());
+                assert!(
+                    rt.find("composer-plugin-pill-checks-countdown-body")
+                        .is_some()
+                );
+            }
+            "composer-subagents" => {
+                assert!(rt.find("provider-row-research").is_some());
+                assert!(rt.find("subagents-archive-finished").is_some());
             }
             "composer-cancelling" => assert!(rt.find("interrupt-spinner").is_some()),
             "timeline-find" => {
@@ -2644,6 +2659,8 @@ fn settings_plugins_shows_the_whole_installation_error_in_the_details() {
     scenes::settings_plugins_scene(&mut state);
     let mut rt = runtime(state);
     rt.frame(0.0);
+    // The gallery row keeps its two-line summary.
+    assert!(rt.find("plugin-error-scratch-notes").is_some());
     rt.click("plugin-select-scratch-notes");
     let elements = rt.elements();
     let error = elements
@@ -2656,8 +2673,6 @@ fn settings_plugins_shows_the_whole_installation_error_in_the_details() {
         Some("server entry failed to load: SyntaxError: Unexpected token (3:14)")
     );
     assert!(!error.text_cut);
-    // The row keeps its two-line summary.
-    assert!(rt.find("plugin-error-scratch-notes").is_some());
 }
 
 #[test]
@@ -2698,6 +2713,7 @@ fn plugin_client_console_and_cleanup_error_are_scoped_to_selection() {
     rt.frame(0.0);
     rt.click("sidebar-settings");
     rt.click("settings-nav-plugins");
+    rt.click("plugin-select-local-example");
     assert!(rt.find("plugin-client-console-local-example").is_some());
     assert!(rt.find("plugin-client-console-scratch-notes").is_none());
     let lines = rt
@@ -2762,6 +2778,7 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
         title: "Counter pill".to_owned(),
         icon: None,
         label: None,
+        ..Default::default()
     }];
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -2778,6 +2795,7 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
 
     rt.click("sidebar-settings");
     rt.click("settings-nav-plugins");
+    rt.click("plugin-select-local-example");
     assert!(rt.find("plugin-host-offline").is_none());
     let error = info(&rt, "plugin-runtime-error-local-example");
     assert_eq!(error.role, "alert");
@@ -2809,7 +2827,7 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
             .as_deref(),
         Some("Plugin counter、explorer")
     );
-    assert!(rt.find("plugin-logs-unrequested-local-example").is_some());
+    assert!(rt.find("plugin-logs-error-local-example").is_some());
 
     // A dropped connection takes the plugin host offline.
     rt.update(|state, _| {
@@ -3425,11 +3443,6 @@ fn interactive_controls_expose_stable_elements_roles_labels_and_accessibility_st
     assert_eq!(info("settings-sections").role, "listbox");
     assert_eq!(info("settings-nav-plugins").role, "option");
     assert_eq!(info("plugin-select-local-example").role, "option");
-    assert_eq!(info("plugin-reload-local-example").role, "button");
-    assert_eq!(
-        info("plugin-reload-local-example").label.as_deref(),
-        Some("Reload Local example (mock)")
-    );
     let tree = rt.accessibility_tree();
     let selected = |key: &str| {
         tree.nodes
@@ -3439,7 +3452,19 @@ fn interactive_controls_expose_stable_elements_roles_labels_and_accessibility_st
     };
     assert_eq!(selected("settings-nav-plugins"), Some(true));
     assert_eq!(selected("settings-nav-general"), Some(false));
-    assert_eq!(selected("plugin-select-local-example"), Some(true));
+    rt.click("plugin-select-local-example");
+    let elements = rt.elements();
+    let info = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing settings element {key}"))
+    };
+    assert_eq!(info("plugin-reload-local-example").role, "button");
+    assert_eq!(
+        info("plugin-reload-local-example").label.as_deref(),
+        Some("Reload Local example (mock)")
+    );
     let toggle = elements
         .iter()
         .find(|element| element.key.as_deref() == Some("plugin-toggle-local-example"))
@@ -3578,7 +3603,7 @@ fn plugin_screen_close_restores_nested_routes_without_sidebar() {
     state.open_plugin_screen(detail);
     let mut rt = runtime(state);
     rt.frame(0.016);
-    assert!(rt.find("sidebar-history").is_none());
+    assert!(rt.find("sidebar-archive").is_none());
     for expected in [Page::PluginScreen(route), Page::History] {
         rt.click("plugin-surface-close");
         rt.frame(0.016);
@@ -3614,9 +3639,9 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     assert_eq!(
         keys,
         [
-            "sidebar-schedules",
             "sidebar-plugin-greeting-example-greeting",
-            "sidebar-plugin-greeting-example-another"
+            "sidebar-plugin-greeting-example-another",
+            "sidebar-schedules"
         ]
     );
     let poll = |rt: &mut Runtime<State>| {
@@ -3637,8 +3662,9 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
         .unwrap();
     poll(&mut rt);
     assert!(rt.find("plugin-screen-unavailable").is_some());
-    assert!(rt.find(&keys[1]).is_none());
-    rt.click("sidebar-history");
+    assert!(rt.find(&keys[0]).is_none());
+    assert!(rt.find("sidebar-nav").is_none());
+    rt.update(|state, _| crate::sidebar_actions::open_history(state));
     rt.frame(0.016);
     assert_eq!(rt.state.page, Page::History);
     assert!(inputs.try_iter().any(|c| matches!(
@@ -4471,6 +4497,7 @@ mod script_replay {
                     panel_id,
                     revision,
                     handler_id,
+                    ..
                 } => Some((plugin_id, panel_id, revision, handler_id)),
                 _ => None,
             })
@@ -4512,6 +4539,9 @@ mod script_replay {
             status: PluginStatus::Running,
             directory: "plugin-examples/local-plugin".to_owned(),
             error: None,
+            description: None,
+            icon: None,
+            media: Vec::new(),
         }
     }
 
@@ -4526,6 +4556,9 @@ mod script_replay {
             status: PluginStatus::Running,
             directory: "plugins/scratch-notes".to_owned(),
             error: None,
+            description: Some("Markdown notes".to_owned()),
+            icon: None,
+            media: Vec::new(),
         }
     }
 
@@ -4659,13 +4692,9 @@ mod script_replay {
             "Reload is disabled while the reload is in flight"
         );
         assert!(!focusable(pending, "plugin-toggle-local-example"));
-        assert!(
-            focusable(pending, "plugin-reload-scratch-notes"),
-            "only the reloading plugin's controls are disabled"
-        );
         assert_eq!(
-            label(pending, "plugin-select-local-example"),
-            Some("Local example · 0.1.0, plugin-examples/local-plugin")
+            text(pending, "plugin-detail-meta-local-example"),
+            Some("plugin-examples/local-plugin")
         );
         // While the reload is in flight the tab keeps showing the old runtime's last render.
         let pending_panel = &replay.trees_at[2];
@@ -4691,9 +4720,9 @@ mod script_replay {
         );
         assert!(focusable(reloaded, "plugin-reload-local-example"));
         assert_eq!(
-            label(reloaded, "plugin-select-local-example"),
-            Some("Local example · 0.2.0, plugin-examples/local-plugin"),
-            "the row shows the daemon-refreshed installation"
+            text(reloaded, "plugin-detail-meta-local-example"),
+            Some("plugin-examples/local-plugin"),
+            "the detail page shows the daemon-refreshed installation"
         );
         assert_eq!(
             text(reloaded, "plugin-status-local-example"),
@@ -5436,6 +5465,7 @@ fn discover_only_marks_the_installed_registry_listing() {
                 title: id.into(),
                 description: String::new(),
                 source: state.plugins[0].source.clone(),
+                ..Default::default()
             })
             .collect(),
     );
@@ -5477,12 +5507,14 @@ fn plugin_gallery_filters_both_tabs_with_the_same_search_field() {
                 title: "Viewer".into(),
                 description: "Markdown preview".into(),
                 source: "preview".into(),
+                ..Default::default()
             },
             PluginRegistryEntry {
                 id: "timer".into(),
                 title: "Clock".into(),
                 description: "Track elapsed time".into(),
                 source: "timer".into(),
+                ..Default::default()
             },
         ]);
     });
@@ -5519,8 +5551,12 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     let mut rt = runtime(state);
     rt.frame(0.0);
     assert!(rt.find("plugin-global-toggle").is_none());
+    rt.click("plugin-select-local-example");
     assert!(rt.find("plugin-deny-local-example").is_some());
-    assert!(received.try_recv().is_err());
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::FetchPluginLogs { plugin_id }) if plugin_id == "local-example"
+    ));
     rt.click("plugin-allow-local-example");
     assert!(matches!(
         received.try_recv(),
@@ -5545,6 +5581,869 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     ));
 }
 
+fn approval_plugin(id: &str, title: &str) -> crate::state::PluginInstallation {
+    crate::state::PluginInstallation {
+        id: id.to_owned(),
+        registry_id: None,
+        title: title.to_owned(),
+        version: "1.0.0".to_owned(),
+        source: format!("plugins/{id}"),
+        enabled: true,
+        status: crate::state::PluginStatus::Running,
+        directory: format!("plugins/{id}"),
+        error: None,
+        description: None,
+        icon: None,
+        media: Vec::new(),
+    }
+}
+
+fn plugin_approval_live_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
+    use crate::state::{ConnectionStatus, ServerInfoView};
+
+    let mut state = State::default();
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "local".into(),
+    };
+    state.server_info = Some(ServerInfoView {
+        server_id: "srv_test".into(),
+        hostname: Some("arietta.local".into()),
+        ..Default::default()
+    });
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    (state, received)
+}
+
+fn approval_decisions(
+    received: &std::sync::mpsc::Receiver<BridgeCommand>,
+) -> Vec<std::collections::BTreeSet<String>> {
+    received
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::SetPluginApprovals { server_id, allowed } => {
+                assert_eq!(server_id, "srv_test");
+                Some(allowed)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn installing_a_client_plugin_prompts_for_execution_approval() {
+    use crate::bridge::PluginGalleryUpdate;
+    use std::collections::BTreeSet;
+
+    let (mut state, received) = plugin_approval_live_state();
+    state.replace_live_plugins(vec![approval_plugin("paseo-harness", "Paseo Harness")]);
+    assert!(state.plugin_approval_request().is_none());
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::from([
+        "paseo-harness".to_owned(),
+    ])));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let texts: Vec<String> = elements
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect();
+    for expected in [
+        "このアプリでプラグインを許可しますか？",
+        "このプラグインは Paseo 内で分離されずにコードを実行し、接続中のホストにアクセスできます。信頼できるプラグインのみ許可してください。",
+        "プラグイン",
+        "Paseo Harness (paseo-harness)",
+        "ホスト",
+        "arietta.local (srv_test)",
+        "許可しない",
+        "許可",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "{expected}: {texts:?}"
+        );
+    }
+    for key in [
+        "plugin-execution-approval-dialog",
+        "plugin-execution-approval-title",
+        "plugin-execution-approval-description",
+        "plugin-execution-approval-card",
+        "plugin-execution-approval-plugin",
+        "plugin-execution-approval-host",
+        "plugin-execution-approval-close",
+        "plugin-execution-approval-decline",
+        "plugin-execution-approval-allow",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("plugin-execution-approval-progress").is_none());
+
+    let t = crate::theme::theme(true);
+    let dialog = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("plugin-execution-approval-dialog"))
+        .unwrap();
+    assert_eq!(dialog.fill, t.surface0);
+    assert_eq!(dialog.border_color, Some(t.border_accent));
+    assert_eq!(dialog.radius, 12.0);
+    assert_eq!(dialog.rect[2], 520.0);
+    assert!((dialog.rect[0] - (1280.0 - 520.0) / 2.0).abs() < 0.5);
+    let card = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("plugin-execution-approval-card"))
+        .unwrap();
+    assert_eq!(card.fill, t.surface1);
+    assert_eq!(card.border_color, Some(t.border));
+    assert_eq!(card.radius, 8.0);
+    let decline = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("plugin-execution-approval-decline"))
+        .unwrap();
+    let allow = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("plugin-execution-approval-allow"))
+        .unwrap();
+    assert_eq!(decline.fill, t.surface3);
+    assert_eq!(decline.border_color, Some(t.surface3));
+    assert_eq!(decline.radius, 16.0);
+    assert_eq!(decline.rect[3], 32.0);
+    assert_eq!(allow.fill, t.accent);
+    assert_eq!(allow.border_color, Some(t.accent));
+    assert_eq!(allow.radius, 16.0);
+    assert_eq!(allow.rect[3], 32.0);
+    assert!((decline.rect[2] - allow.rect[2]).abs() < 0.5);
+    assert!((allow.rect[0] - (decline.rect[0] + decline.rect[2]) - 8.0).abs() < 0.5);
+
+    rt.click("plugin-execution-approval-allow");
+    assert_eq!(rt.state.plugin_approval("paseo-harness"), Some(true));
+    assert!(rt.state.plugin_approval_request().is_none());
+    assert!(rt.find("plugin-execution-approval-dialog").is_none());
+    assert_eq!(
+        approval_decisions(&received),
+        [BTreeSet::from(["paseo-harness".to_owned()])]
+    );
+}
+
+#[test]
+fn plugin_approval_queue_advances_and_close_declines_remaining_prompts() {
+    use crate::bridge::PluginGalleryUpdate;
+    use std::collections::BTreeSet;
+
+    let (mut state, received) = plugin_approval_live_state();
+    state.replace_live_plugins(vec![
+        approval_plugin("alpha", "Alpha"),
+        approval_plugin("beta", "Beta"),
+    ]);
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::from([
+        "alpha".to_owned(),
+        "beta".to_owned(),
+    ])));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(rt.state.plugin_approval_progress(), Some((1, 2)));
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("plugin-execution-approval-progress"))
+            .and_then(|element| element.text),
+        Some("1 / 2".to_owned())
+    );
+    assert!(rt.find("plugin-execution-approval-plugin").is_some());
+    rt.click("plugin-execution-approval-decline");
+    rt.frame(0.0);
+    assert_eq!(rt.state.plugin_approval("alpha"), Some(false));
+    assert_eq!(rt.state.plugin_approval("beta"), None);
+    assert_eq!(rt.state.plugin_approval_progress(), Some((2, 2)));
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("plugin-execution-approval-plugin"))
+            .and_then(|element| element.text),
+        Some("Beta (beta)".to_owned())
+    );
+    rt.click("plugin-execution-approval-close");
+    assert_eq!(rt.state.plugin_approval("alpha"), Some(false));
+    assert_eq!(rt.state.plugin_approval("beta"), Some(false));
+    assert!(rt.state.plugin_approval_request().is_none());
+    assert!(rt.find("plugin-execution-approval-dialog").is_none());
+    let decisions = approval_decisions(&received);
+    assert!(!decisions.is_empty());
+    assert!(decisions.iter().all(|allowed| allowed.is_empty()));
+
+    // Escape dismisses the active batch and declines everything still queued.
+    let (mut state, _received) = plugin_approval_live_state();
+    state.replace_live_plugins(vec![
+        approval_plugin("alpha", "Alpha"),
+        approval_plugin("beta", "Beta"),
+    ]);
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::from([
+        "alpha".to_owned(),
+        "beta".to_owned(),
+    ])));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.plugin_approval("alpha"), Some(false));
+    assert_eq!(rt.state.plugin_approval("beta"), Some(false));
+    assert!(rt.find("plugin-execution-approval-dialog").is_none());
+}
+
+#[test]
+fn plugin_approval_skips_decided_and_server_only_plugins_and_clears_on_removal() {
+    use crate::bridge::PluginGalleryUpdate;
+    use std::collections::BTreeSet;
+
+    let (mut state, _received) = plugin_approval_live_state();
+    state.replace_live_plugins(vec![
+        approval_plugin("alpha", "Alpha"),
+        approval_plugin("beta", "Beta"),
+        approval_plugin("server-only", "Server only"),
+    ]);
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::from([
+        "alpha".to_owned(),
+        "beta".to_owned(),
+        "missing".to_owned(),
+    ])));
+    assert_eq!(
+        state
+            .plugin_approval_request()
+            .map(|r| r.plugin_id.as_str()),
+        Some("alpha")
+    );
+    assert_eq!(state.plugin_approval_queue.len(), 2);
+
+    // A direct decision clears that plugin's pending prompt and is not re-queued.
+    state.set_plugin_approval("alpha", true);
+    assert_eq!(
+        state
+            .plugin_approval_request()
+            .map(|r| r.plugin_id.as_str()),
+        Some("beta")
+    );
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::from([
+        "alpha".to_owned(),
+        "beta".to_owned(),
+        "missing".to_owned(),
+    ])));
+    assert_eq!(state.plugin_approval_queue.len(), 1);
+
+    // Removing a plugin drops both its decision and its pending prompt.
+    state.apply_plugin_gallery(PluginGalleryUpdate::Removed("beta".into()));
+    assert!(state.plugin_approval_request().is_none());
+    assert_eq!(state.plugin_approval("beta"), None);
+    assert_eq!(state.plugin_approval("alpha"), Some(true));
+}
+
+#[test]
+fn plugin_approval_reconciles_only_when_both_plugin_list_and_client_bundle_exist() {
+    use crate::bridge::PluginGalleryUpdate;
+    use std::collections::BTreeSet;
+
+    let (mut state, _received) = plugin_approval_live_state();
+    state.replace_live_plugins(Vec::new());
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::from([
+        "paseo-harness".to_owned(),
+    ])));
+    assert!(state.plugin_approval_request().is_none());
+    state.replace_live_plugins(vec![approval_plugin("paseo-harness", "Paseo Harness")]);
+    assert_eq!(
+        state
+            .plugin_approval_request()
+            .map(|r| r.plugin_id.as_str()),
+        Some("paseo-harness")
+    );
+
+    // Catalog refresh without a client bundle prunes an unreviewed prompt.
+    let (mut state, _received) = plugin_approval_live_state();
+    state.replace_live_plugins(vec![approval_plugin("paseo-harness", "Paseo Harness")]);
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::from([
+        "paseo-harness".to_owned(),
+    ])));
+    assert!(state.plugin_approval_request().is_some());
+    state.apply_plugin_gallery(PluginGalleryUpdate::Clients(BTreeSet::new()));
+    assert!(state.plugin_approval_request().is_none());
+}
+
+#[test]
+fn plugin_list_rows_show_configured_icons() {
+    use crate::state::{PluginInstallation, PluginRegistryEntry, PluginTab};
+    use base64::prelude::*;
+
+    const PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.plugins[0].registry_id = Some("supermomonga/paseo-harness".into());
+    state.plugins[0].title = "Paseo Harness".into();
+    state.plugins[0].icon = Some("assets/missing.png".into());
+    state.plugin_registry = Some(vec![PluginRegistryEntry {
+        id: "supermomonga/paseo-harness".into(),
+        title: "Paseo Harness".into(),
+        description: "An agent harness built for Paseo.".into(),
+        source: "supermomonga/paseo-harness".into(),
+        icon: Some(PNG_DATA_URL.into()),
+        ..Default::default()
+    }]);
+    let preview: paseo_protocol::PluginUpdatePreview = serde_json::from_value(serde_json::json!({
+        "id": "local-example",
+        "outcome": "update",
+        "proposal": {"id":"local-example"},
+        "links": [],
+        "current": {"currentRevision": "0123456789abcdef0123456789abcdef01234567"},
+        "target": {"kind": "npm", "version": "2.0.0"}
+    }))
+    .unwrap();
+    state.plugin_updates.insert("local-example".into(), preview);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let t = crate::theme::theme(true);
+    let elements = rt.elements();
+    let tile = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    // The listing icon wins over the manifest icon in both the update and installed lists.
+    assert_ne!(tile("plugin-update-icon-local-example").fill, t.surface2);
+    assert_ne!(tile("plugin-installed-icon-local-example").fill, t.surface2);
+    rt.click("segment1");
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let discover = elements
+        .iter()
+        .find(|element| {
+            element.key.as_deref() == Some("plugin-registry-icon-supermomonga/paseo-harness")
+        })
+        .expect("discover listing tile");
+    assert_ne!(discover.fill, t.surface2);
+
+    // A directory-installed plugin without a listing uses its manifest icon file.
+    let plugin_root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(plugin_root.path().join("assets")).unwrap();
+    let png = BASE64_STANDARD
+        .decode(PNG_DATA_URL.split_once(',').unwrap().1)
+        .unwrap();
+    std::fs::write(plugin_root.path().join("assets/icon.png"), png).unwrap();
+    let mut state = State::default();
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    state.plugin_tab = PluginTab::Installed;
+    state.plugins = vec![PluginInstallation {
+        id: "local-example".into(),
+        registry_id: None,
+        title: "Local example".into(),
+        version: "0.1.0".into(),
+        source: "directory · test".into(),
+        enabled: true,
+        status: crate::state::PluginStatus::Running,
+        directory: plugin_root.path().to_string_lossy().into_owned(),
+        error: None,
+        description: None,
+        icon: Some("assets/icon.png".into()),
+        media: Vec::new(),
+    }];
+    state.plugin_registry = None;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let icon = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("plugin-installed-icon-local-example"))
+        .expect("installed plugin icon tile");
+    assert_ne!(icon.fill, t.surface2);
+
+    // Without either icon the neutral initial tile stays.
+    let mut state = std::mem::take(&mut rt.state);
+    state.plugins[0].icon = None;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let initial = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("plugin-installed-icon-local-example"))
+        .expect("installed plugin initial tile");
+    assert_eq!(initial.fill, t.surface2);
+    assert_eq!(initial.border_color, Some(t.border));
+    rt.update(|state, _| state.plugins[0].icon = Some("assets/icon.png".into()));
+    rt.frame(0.0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        rt.update(|state, _| {
+            let _ = state
+                .compose
+                .plugin_media_images
+                .poll(&state.compose.image_cache);
+        });
+        if rt.state.compose.plugin_media_images.version(9_100_000) > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "icon did not decode");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    rt.frame(0.0);
+    let loaded = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("plugin-installed-icon-local-example"))
+        .expect("installed plugin loaded icon tile");
+    assert_ne!(loaded.fill, t.surface2);
+}
+
+#[test]
+fn plugin_gallery_opens_plugin_page_and_back_link_returns_to_the_list() {
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("plugin-global-toggle").is_none());
+    assert!(rt.find("plugin-list-section").is_some());
+    assert!(rt.find("plugin-chevron-local-example").is_some());
+    assert!(rt.find("plugin-detail-local-example").is_none());
+    rt.click("plugin-select-scratch-notes");
+    assert!(rt.find("plugin-detail-scratch-notes").is_some());
+    assert!(rt.find("plugin-list-section").is_none());
+    assert_eq!(rt.state.selected_plugin, "scratch-notes");
+    assert!(rt.state.plugin_page);
+    rt.click("plugin-page-back");
+    assert!(rt.find("plugin-detail-scratch-notes").is_none());
+    assert!(rt.find("plugin-list-section").is_some());
+    assert!(!rt.state.plugin_page);
+}
+
+#[test]
+fn local_plugin_updates_render_and_apply_through_the_bridge() {
+    use crate::state::{ConnectionStatus, Page};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let proposal = serde_json::json!({"id":"local-example","future":{"unchanged":true}});
+    let preview: paseo_protocol::PluginUpdatePreview = serde_json::from_value(serde_json::json!({
+        "id": "local-example",
+        "outcome": "update",
+        "proposal": proposal,
+        "links": [],
+        "current": {"currentRevision": "0123456789abcdef0123456789abcdef01234567"},
+        "target": {"kind": "npm", "version": "2.0.0"}
+    }))
+    .unwrap();
+    rt.update(|state, tx| {
+        state.plugin_update_preview_pending = false;
+        crate::live::poll(state, 0.0, tx);
+    });
+    // Deliver the preview event through the normal live poll path.
+    let (events, incoming) = std::sync::mpsc::channel();
+    rt.update(|state, _| state.bridge_events = Some(incoming));
+    events
+        .send(crate::bridge::BridgeEvent::PluginUpdatePreview {
+            result: Ok(vec![preview]),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("plugin-updates").is_some());
+    assert!(rt.find("plugin-update-local-example").is_some());
+    assert!(rt.find("plugin-updates-all").is_some());
+    let next_command = || {
+        received.try_iter().find(|command| {
+            !matches!(
+                command,
+                BridgeCommand::Heartbeat(_) | BridgeCommand::Terminal(_)
+            )
+        })
+    };
+    rt.click("plugin-update-local-example");
+    assert!(matches!(
+        next_command(),
+        Some(BridgeCommand::ApplyPluginUpdates { proposals })
+            if proposals == vec![serde_json::json!({"id":"local-example","future":{"unchanged":true}})]
+    ));
+    assert!(rt.state.plugin_update_pending);
+}
+
+#[test]
+fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() {
+    use crate::state::{
+        PluginHealthDetail, PluginHealthSignalDetail, PluginPageTab, PluginRegistryDetail,
+        PluginRegistryEntry, PluginReviewDetail, PluginReviewItemDetail, PluginRevisionDetail,
+        PluginRuntimeSnapshot, PluginWorkspacePanelSnapshot,
+    };
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    state.selected_plugin = "local-example".into();
+    state.plugin_page = true;
+    state.plugin_page_tab = PluginPageTab::Settings;
+    state.plugins[0].registry_id = Some("supermomonga/paseo-harness".into());
+    state.plugins[0].title = "Paseo Harness".into();
+    state.plugins[0].version = "0.4.0".into();
+    let mut entry = PluginRegistryEntry {
+        id: "supermomonga/paseo-harness".into(),
+        title: "Paseo Harness".into(),
+        description: "An agent harness built for Paseo.".into(),
+        source: "supermomonga/paseo-harness".into(),
+        author: Some("supermomonga".into()),
+        author_github: Some("supermomonga".into()),
+        author_npm: Some("supermomonga".into()),
+        author_bio: Some("Builds tools for Paseo.".into()),
+        author_website: Some("https://example.com".into()),
+        media: vec!["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lk3M0wAAAABJRU5ErkJggg==".into()],
+        installs: Some(32),
+        version: Some("0.4.0".into()),
+        repository_url: Some("https://github.com/supermomonga/paseo-harness".into()),
+        license: Some("MIT".into()),
+        requirements_paseo: Some(">=0.18.1".into()),
+        categories: vec!["Providers".into(), "Orchestration".into()],
+        artifact_kind: "npm".into(),
+        review_policy_url: Some("https://example.com/review".into()),
+        scorecard_health_grade: Some("excellent".into()),
+        review_status: Some("passed".into()),
+        review_score: Some(4),
+        review_note_count: Some(0),
+        published_at: Some("2026-12-15T00:00:00Z".into()),
+        updated_at: Some("2026-12-16T00:00:00Z".into()),
+        ..Default::default()
+    };
+    let mut related = entry.clone();
+    related.id = "supermomonga/other-plugin".into();
+    related.title = "Other plugin".into();
+    related.description = "Another plugin by the same author.".into();
+    related.installs = Some(7);
+    entry.review_status = Some("passed".into());
+    let detail = PluginRegistryDetail {
+        readme: "# Paseo Harness\n\nAgent harness overview.".into(),
+        health: Some(PluginHealthDetail {
+            grade: "excellent".into(),
+            summary: "Well maintained.".into(),
+            signals: vec![PluginHealthSignalDetail {
+                id: "hygiene".into(),
+                label: None,
+                summary: "Clean packaging.".into(),
+            }],
+        }),
+        review: Some(PluginReviewDetail {
+            status: "passed".into(),
+            score: 4,
+            reviewed_at: Some("2026-12-15T00:00:00Z".into()),
+            review_url: None,
+            policy_url: None,
+            platforms: vec!["desktop".into(), "web".into()],
+            notes: vec![],
+            passed: vec![PluginReviewItemDetail {
+                id: "manifest".into(),
+                label: Some("Manifest".into()),
+                summary: "Valid manifest".into(),
+                details: None,
+            }],
+            capabilities: vec![PluginReviewItemDetail {
+                id: "network".into(),
+                label: None,
+                summary: "Uses network access".into(),
+                details: None,
+            }],
+        }),
+        history: vec![
+            PluginRevisionDetail {
+                label: "0.4.0".into(),
+                kind: "npm".into(),
+                version: Some("0.4.0".into()),
+                commit: None,
+                tag: None,
+                published_at: "2026-12-16T00:00:00Z".into(),
+                url: Some(
+                    "https://www.npmjs.com/package/@supermomonga/paseo-harness-provider/v/0.4.0"
+                        .into(),
+                ),
+                review_url: None,
+            },
+            PluginRevisionDetail {
+                label: "0.3.0".into(),
+                kind: "npm".into(),
+                version: Some("0.3.0".into()),
+                commit: None,
+                tag: None,
+                published_at: "2026-12-01T00:00:00Z".into(),
+                url: None,
+                review_url: None,
+            },
+        ],
+        ..Default::default()
+    };
+    state.plugin_registry = Some(vec![entry.clone(), related]);
+    state
+        .plugin_registry_details
+        .insert(entry.id.clone(), Ok(detail));
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        row_badges: Vec::new(),
+        plugin_id: "local-example".into(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        timeline: Default::default(),
+        panels: vec![PluginWorkspacePanelSnapshot {
+            locations: vec!["settings".into()],
+            location: "settings".into(),
+            icon: None,
+            plugin_id: "local-example".into(),
+            panel_id: "runtime".into(),
+            agent_id: None,
+            workspace_id: String::new(),
+            title: "Runtime".into(),
+            tree: None,
+            error: None,
+        }],
+        diagnostics: Vec::new(),
+        command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
+        composer_pills: Vec::new(),
+        composer: Default::default(),
+    }];
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let tabs = elements
+        .iter()
+        .find(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.ends_with("plugin-page-tabs"))
+        })
+        .expect("plugin page tab track");
+    assert_eq!(tabs.fill, crate::theme::theme(true).surface2);
+    assert!(
+        tabs.rect[2] < 700.0,
+        "tab track should hug its tabs: {:?}",
+        tabs.rect
+    );
+    for key in [
+        "plugin-page-tab-settings",
+        "plugin-page-tab-overview",
+        "plugin-page-tab-scorecard",
+        "plugin-page-tab-updates",
+        "plugin-media-0",
+        "plugin-glance-card",
+        "plugin-details-local-example",
+        "plugin-author-card-supermomonga/paseo-harness",
+        "plugin-tags-local-example",
+        "plugin-related-supermomonga/other-plugin",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+    for expected in [
+        "Paseo Harness",
+        "0.4.0",
+        "Paseo >=0.18.1",
+        "MIT",
+        "Providers",
+        "Orchestration",
+        "関連プラグイン",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "{expected}: {texts:?}"
+        );
+    }
+    rt.click("plugin-page-tab-overview");
+    rt.frame(0.0);
+    assert_eq!(rt.state.plugin_page_tab, PluginPageTab::Overview);
+    assert!(rt.find("plugin-overview-panel").is_some());
+    rt.click("plugin-page-tab-scorecard");
+    rt.frame(0.0);
+    assert!(rt.find("plugin-scorecard-health").is_some());
+    assert!(rt.find("plugin-scorecard-review").is_some());
+    rt.click("plugin-page-tab-updates");
+    rt.frame(0.0);
+    assert!(rt.find("plugin-revisions").is_some());
+    assert!(rt.find("plugin-revision-0").is_some());
+    assert!(rt.find("plugin-revision-1").is_some());
+}
+
+#[test]
+fn registry_listing_text_and_media_follow_upstream_locale_fallback() {
+    use crate::state::{PluginListingTranslation, PluginRegistryEntry, plugin_media_is_video};
+
+    let translation = |name: Option<&str>, description: Option<&str>, media: Option<&[&str]>| {
+        PluginListingTranslation {
+            name: name.map(str::to_owned),
+            description: description.map(str::to_owned),
+            media: media.map(|urls| urls.iter().map(|url| (*url).to_owned()).collect()),
+        }
+    };
+    let entry = PluginRegistryEntry {
+        title: "Tunnel".into(),
+        description: "Expose a port".into(),
+        media: vec![
+            "https://example.com/demo.mp4".into(),
+            "https://example.com/shot.png".into(),
+        ],
+        translations: std::collections::BTreeMap::from([
+            ("en".into(), translation(Some("EN"), Some("EN"), None)),
+            (
+                "zh".into(),
+                translation(Some("隧道"), None, Some(&["https://example.com/zh.webm"])),
+            ),
+            ("zh-TW".into(), translation(None, Some("公開連接埠"), None)),
+            ("ja".into(), translation(None, None, Some(&[]))),
+        ]),
+        ..Default::default()
+    };
+    // English locales always use the default fields.
+    assert_eq!(entry.localized_title("en"), "Tunnel");
+    assert_eq!(entry.localized_description("en-US"), "Expose a port");
+    // Exact tag, then base tag, then the default.
+    assert_eq!(entry.localized_title("zh-TW"), "隧道");
+    assert_eq!(entry.localized_description("zh-TW"), "公開連接埠");
+    assert_eq!(entry.localized_description("zh"), "Expose a port");
+    assert_eq!(entry.localized_title("fr"), "Tunnel");
+    // An empty localized media list falls back to the default media.
+    assert_eq!(entry.localized_media("ja"), entry.media.as_slice());
+    // Only images are shown; video-only localized media falls back to the default images.
+    assert_eq!(
+        entry.localized_media("zh"),
+        ["https://example.com/zh.webm".to_owned()].as_slice()
+    );
+    assert_eq!(entry.images("zh"), vec!["https://example.com/shot.png"]);
+    assert_eq!(entry.images("en"), vec!["https://example.com/shot.png"]);
+
+    assert!(plugin_media_is_video("https://example.com/a.MP4?x=1"));
+    assert!(plugin_media_is_video("https://example.com/v/a.webm#t=2"));
+    assert!(!plugin_media_is_video("https://example.com/mp4"));
+    assert!(!plugin_media_is_video("https://cdn.mp4/a.png"));
+    assert!(!plugin_media_is_video("https://example.com/a.png?f=.mp4"));
+}
+
+#[test]
+fn listed_plugins_show_localized_listing_text_images_and_the_installed_version() {
+    use crate::state::{PluginListingTranslation, PluginRegistryEntry, PluginTab};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.plugins[0].registry_id = Some("acme/tunnel".into());
+    state.plugins[0].title = "Tunnel".into();
+    state.plugins[0].version = "abc1234".into();
+    state.plugins[0].description = Some("Manifest description".into());
+    state.plugin_registry = Some(vec![PluginRegistryEntry {
+        id: "acme/tunnel".into(),
+        title: "Tunnel".into(),
+        description: "Expose a port".into(),
+        source: "acme/tunnel".into(),
+        author: Some("acme".into()),
+        version: Some("def5678".into()),
+        media: vec![
+            "https://example.com/demo.mp4".into(),
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lk3M0wAAAABJRU5ErkJggg==".into(),
+        ],
+        translations: std::collections::BTreeMap::from([(
+            "ja".into(),
+            PluginListingTranslation {
+                name: Some("トンネル".into()),
+                description: Some("ポートを公開します".into()),
+                media: None,
+            },
+        )]),
+        ..Default::default()
+    }]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let texts = |rt: &Runtime<State>| -> Vec<String> {
+        rt.elements().into_iter().filter_map(|el| el.text).collect()
+    };
+    let installed = texts(&rt);
+    // Upstream `installedPluginDescription` and `installedMeta`.
+    assert!(
+        installed.iter().any(|text| text == "ポートを公開します"),
+        "{installed:?}"
+    );
+    assert!(!installed.iter().any(|text| text == "Manifest description"));
+    assert!(
+        installed.iter().any(|text| text == "acme · abc1234"),
+        "{installed:?}"
+    );
+    assert!(!installed.iter().any(|text| text.contains("def5678")));
+    // Upstream `matchesInstalledQuery` searches the localized listing text.
+    rt.update(|state, _| state.plugin_search = TextEdit::new("公開"));
+    rt.frame(0.0);
+    assert!(rt.find("plugin-select-local-example").is_some());
+    assert!(rt.find("plugin-select-scratch-notes").is_none());
+
+    rt.update(|state, _| {
+        state.plugin_search = TextEdit::new("トンネル");
+        state.set_plugin_tab(PluginTab::Discover);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("plugin-install-acme/tunnel").is_some());
+    let discover = texts(&rt);
+    assert!(
+        discover.iter().any(|text| text == "トンネル"),
+        "{discover:?}"
+    );
+    assert!(discover.iter().any(|text| text == "ポートを公開します"));
+
+    rt.update(|state, _| {
+        state.plugin_search = TextEdit::new("");
+        state.set_plugin_tab(PluginTab::Installed);
+        crate::state::select_plugin(state, "local-example");
+    });
+    rt.frame(0.0);
+    // Upstream `listingImages`: the video is left out of the media strip.
+    assert!(rt.find("plugin-media-0").is_some());
+    assert!(rt.find("plugin-media-1").is_none());
+}
+
+#[test]
+fn plugin_page_mounts_its_settings_screen_whatever_the_installed_search() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.selected_workspace.clear();
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut snapshots = state.plugin_runtime_snapshots.clone();
+    let screen = &mut snapshots[0].panels[0];
+    screen.location = "settings".into();
+    screen.locations = vec![screen.location.clone()];
+    screen.workspace_id.clear();
+    state.replace_plugin_runtime_snapshots(snapshots);
+    // A word that matches neither the plugin's id, title nor manifest description, such as one
+    // only found in its registry listing.
+    state.plugin_search = TextEdit::new("only-in-the-listing");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|state, _| crate::state::select_plugin(state, "local-example"));
+    rt.frame(0.0);
+    let mounted = received
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(
+                open_panels
+                    .into_iter()
+                    .find(|p| p.2 == "settings")
+                    .map(|p| p.1.panel_id),
+            ),
+            _ => None,
+        })
+        .last();
+    assert_eq!(mounted, Some(Some("counter".to_owned())));
+}
+
 #[test]
 fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() {
     let mut state = State::default();
@@ -5562,6 +6461,7 @@ fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() 
     state.replace_plugin_runtime_snapshots(snapshots.clone());
     let mut rt = runtime(state);
     rt.frame(0.0);
+    rt.click("plugin-select-local-example");
     assert!(rt.find("plugin-settings-local-example").is_some());
     assert!(rt.find("plugin-settings-tabs").is_none());
     let mounted = || {
@@ -5592,6 +6492,67 @@ fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() 
     assert_eq!(mounted().as_deref(), Some("advanced"));
     rt.update(|state, _| crate::sidebar_actions::open_workspace(state, "workspace"));
     assert_eq!(mounted(), None);
+}
+
+#[test]
+fn plugin_open_settings_shows_the_requested_settings_screen_on_the_plugin_page() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    let (commands, received) = std::sync::mpsc::channel();
+    let (events, bridge_events) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(bridge_events);
+    let mut snapshots = state.plugin_runtime_snapshots.clone();
+    let screen = &mut snapshots[0].panels[0];
+    screen.location = "settings".into();
+    screen.locations = vec![screen.location.clone()];
+    screen.workspace_id.clear();
+    let mut second = screen.clone();
+    second.panel_id = "advanced".into();
+    second.title = "Advanced".into();
+    second.tree = None;
+    snapshots[0].panels.push(second);
+    state.replace_plugin_runtime_snapshots(snapshots);
+    // Upstream `buildPluginSettingsRoute` replaces whatever page and tab were shown.
+    state.set_plugin_tab(crate::state::PluginTab::Discover);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(rt.state.page, Page::Workspace);
+    events
+        .send(BridgeEvent::OpenPluginSettings {
+            plugin_id: "local-example".into(),
+            screen_id: "advanced".into(),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.page, Page::Settings);
+    assert_eq!(rt.state.settings_section, SettingsSection::Plugins);
+    assert_eq!(rt.state.plugin_tab, crate::state::PluginTab::Installed);
+    assert!(rt.state.plugin_page);
+    assert_eq!(rt.state.selected_plugin, "local-example");
+    assert_eq!(
+        rt.state
+            .active_settings_screen()
+            .map(|screen| screen.panel_id.as_str()),
+        Some("advanced")
+    );
+    assert!(rt.find("plugin-settings-local-example").is_some());
+    let mounted = received
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(
+                open_panels
+                    .into_iter()
+                    .find(|p| p.2 == "settings")
+                    .map(|p| p.1.panel_id),
+            ),
+            _ => None,
+        })
+        .last();
+    assert_eq!(mounted, Some(Some("advanced".to_owned())));
 }
 
 mod permission_cards {
@@ -6760,6 +7721,7 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
     state.host_directories.insert(
         "remote".into(),
         crate::state::HostWorkspaceDirectory {
+            machine_kind: None,
             workspaces: vec![Workspace {
                 id: "ws-remote".into(),
                 name: "remote".into(),

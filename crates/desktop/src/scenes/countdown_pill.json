@@ -1,0 +1,379 @@
+{
+ "icon": {
+  "kind": "element",
+  "component": "view",
+  "key": null,
+  "props": {
+   "accessible": false
+  },
+  "style": {
+   "height": 14,
+   "width": 14
+  },
+  "accessibility_role": null,
+  "accessibility_label": null,
+  "events": {},
+  "children": [
+   {
+    "kind": "element",
+    "component": "view",
+    "key": null,
+    "props": {},
+    "style": {
+     "borderColor": "#36414d",
+     "borderRadius": 7,
+     "borderWidth": 2.0,
+     "height": 14,
+     "position": "absolute",
+     "width": 14
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": []
+   },
+   {
+    "kind": "element",
+    "component": "view",
+    "key": null,
+    "props": {},
+    "style": {
+     "height": 14,
+     "left": 7,
+     "overflow": "hidden",
+     "position": "absolute",
+     "width": 7
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": [
+     {
+      "kind": "element",
+      "component": "view",
+      "key": null,
+      "props": {},
+      "style": {
+       "borderColor": "transparent",
+       "borderRadius": 7,
+       "borderRightColor": "#66cb9f",
+       "borderTopColor": "#66cb9f",
+       "borderWidth": 2.0,
+       "height": 14,
+       "left": -7.0,
+       "position": "absolute",
+       "transform": [
+        {
+         "rotate": "45deg"
+        }
+       ],
+       "width": 14
+      },
+      "accessibility_role": null,
+      "accessibility_label": null,
+      "events": {},
+      "children": []
+     }
+    ]
+   },
+   {
+    "kind": "element",
+    "component": "view",
+    "key": null,
+    "props": {},
+    "style": {
+     "height": 14,
+     "overflow": "hidden",
+     "position": "absolute",
+     "width": 7
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": [
+     {
+      "kind": "element",
+      "component": "view",
+      "key": null,
+      "props": {},
+      "style": {
+       "borderColor": "transparent",
+       "borderRadius": 7,
+       "borderRightColor": "#66cb9f",
+       "borderTopColor": "#66cb9f",
+       "borderWidth": 2.0,
+       "height": 14,
+       "position": "absolute",
+       "transform": [
+        {
+         "rotate": "134.99970000000002deg"
+        }
+       ],
+       "width": 14
+      },
+      "accessibility_role": null,
+      "accessibility_label": null,
+      "events": {},
+      "children": []
+     }
+    ]
+   }
+  ]
+ },
+ "popover": {
+  "kind": "element",
+  "component": "view",
+  "key": null,
+  "props": {},
+  "style": {
+   "gap": 12
+  },
+  "accessibility_role": null,
+  "accessibility_label": null,
+  "events": {},
+  "children": [
+   {
+    "kind": "element",
+    "component": "text",
+    "key": null,
+    "props": {},
+    "style": {
+     "color": "#f3f6f8",
+     "fontSize": 16,
+     "fontWeight": "600"
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": [
+     {
+      "kind": "text",
+      "text": "Prompt cache · "
+     },
+     {
+      "kind": "text",
+      "text": "Claude Code"
+     }
+    ]
+   },
+   {
+    "kind": "element",
+    "component": "view",
+    "key": null,
+    "props": {},
+    "style": {
+     "alignItems": "center",
+     "flexDirection": "row",
+     "gap": 12
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": [
+     {
+      "kind": "element",
+      "component": "view",
+      "key": null,
+      "props": {
+       "accessible": false
+      },
+      "style": {
+       "height": 32,
+       "width": 32
+      },
+      "accessibility_role": null,
+      "accessibility_label": null,
+      "events": {},
+      "children": [
+       {
+        "kind": "element",
+        "component": "view",
+        "key": null,
+        "props": {},
+        "style": {
+         "borderColor": "#36414d",
+         "borderRadius": 16,
+         "borderWidth": 4.0,
+         "height": 32,
+         "position": "absolute",
+         "width": 32
+        },
+        "accessibility_role": null,
+        "accessibility_label": null,
+        "events": {},
+        "children": []
+       },
+       {
+        "kind": "element",
+        "component": "view",
+        "key": null,
+        "props": {},
+        "style": {
+         "height": 32,
+         "left": 16,
+         "overflow": "hidden",
+         "position": "absolute",
+         "width": 16
+        },
+        "accessibility_role": null,
+        "accessibility_label": null,
+        "events": {},
+        "children": [
+         {
+          "kind": "element",
+          "component": "view",
+          "key": null,
+          "props": {},
+          "style": {
+           "borderColor": "transparent",
+           "borderRadius": 16,
+           "borderRightColor": "#66cb9f",
+           "borderTopColor": "#66cb9f",
+           "borderWidth": 4.0,
+           "height": 32,
+           "left": -16.0,
+           "position": "absolute",
+           "transform": [
+            {
+             "rotate": "45deg"
+            }
+           ],
+           "width": 32
+          },
+          "accessibility_role": null,
+          "accessibility_label": null,
+          "events": {},
+          "children": []
+         }
+        ]
+       },
+       {
+        "kind": "element",
+        "component": "view",
+        "key": null,
+        "props": {},
+        "style": {
+         "height": 32,
+         "overflow": "hidden",
+         "position": "absolute",
+         "width": 16
+        },
+        "accessibility_role": null,
+        "accessibility_label": null,
+        "events": {},
+        "children": [
+         {
+          "kind": "element",
+          "component": "view",
+          "key": null,
+          "props": {},
+          "style": {
+           "borderColor": "transparent",
+           "borderRadius": 16,
+           "borderRightColor": "#66cb9f",
+           "borderTopColor": "#66cb9f",
+           "borderWidth": 4.0,
+           "height": 32,
+           "position": "absolute",
+           "transform": [
+            {
+             "rotate": "134.99970000000002deg"
+            }
+           ],
+           "width": 32
+          },
+          "accessibility_role": null,
+          "accessibility_label": null,
+          "events": {},
+          "children": []
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "kind": "element",
+      "component": "text",
+      "key": null,
+      "props": {},
+      "style": {
+       "color": "#66cb9f",
+       "fontSize": 28,
+       "fontVariant": [
+        "tabular-nums"
+       ]
+      },
+      "accessibility_role": null,
+      "accessibility_label": null,
+      "events": {},
+      "children": [
+       {
+        "kind": "text",
+        "text": "45:00"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "kind": "element",
+    "component": "text",
+    "key": null,
+    "props": {},
+    "style": {
+     "color": "#9aa7b2"
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": [
+     {
+      "kind": "text",
+      "text": "Counting down 60 minutes from the last message or tool completion or failure."
+     }
+    ]
+   },
+   {
+    "kind": "element",
+    "component": "text",
+    "key": null,
+    "props": {},
+    "style": {
+     "color": "#9aa7b2"
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": [
+     {
+      "kind": "text",
+      "text": "Last updated: "
+     },
+     {
+      "kind": "text",
+      "text": "2026/12/22 11:58:20"
+     }
+    ]
+   },
+   {
+    "kind": "element",
+    "component": "text",
+    "key": null,
+    "props": {},
+    "style": {
+     "color": "#9aa7b2",
+     "fontSize": 12
+    },
+    "accessibility_role": null,
+    "accessibility_label": null,
+    "events": {},
+    "children": [
+     {
+      "kind": "text",
+      "text": "The remaining time is an estimate based on message and tool result timestamps."
+     }
+    ]
+   }
+  ]
+ }
+}

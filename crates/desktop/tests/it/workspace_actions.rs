@@ -270,7 +270,7 @@ async fn create_from_ref(pr: bool, branch: &str) {
         );
         rt.update(poll);
         rt.frame(0.0);
-        rt.click("sidebar-new-workspace-checkout");
+        rt.click("sidebar-new-workspace");
         rt.click("new-workspace-worktree");
         let forward = || {
             let command = outgoing
@@ -653,7 +653,7 @@ async fn selected_checkout_projects_remote_availability() {
 async fn history_recovers_an_agentless_worktree_without_undo() {
     use paseo_client::{ClientIdentity, DaemonClient};
     use paseo_desktop::bridge::composer_test_channels;
-    use paseo_desktop::state::{ConnectionStatus, Page, State};
+    use paseo_desktop::state::{ConnectionStatus, State};
     use paseo_protocol::ClientType;
     use rune::{Env, Runtime};
     use std::path::Path;
@@ -734,8 +734,8 @@ async fn history_recovers_an_agentless_worktree_without_undo() {
     wait(&mut rt, &|rt| {
         matches!(rt.state.connection, ConnectionStatus::Connected { .. })
     });
-    rt.click("sidebar-history");
-    let button = format!("history-restore-workspace-{id}");
+    rt.click("sidebar-archive");
+    let button = format!("command-center-archived-{id}-unarchive");
     wait(&mut rt, &|rt| rt.find(&button).is_some());
     assert!(rt.find("workspace-archived-toast-undo").is_none());
 
@@ -753,10 +753,9 @@ async fn history_recovers_an_agentless_worktree_without_undo() {
     std::fs::rename(&moved, &cwd).unwrap();
     rt.click(&button);
     wait(&mut rt, &|rt| {
-        rt.state.page == Page::Workspace
-            && rt.state.selected_workspace == id
-            && rt.state.workspaces.iter().any(|w| w.id == id)
+        rt.state.workspaces.iter().any(|w| w.id == id) && rt.find(&button).is_none()
     });
+    assert!(rt.find("command-center").is_some(), "restores in place");
     assert!(path.is_dir());
     assert!(path.join(".git").is_file());
     handle.commands.send(BridgeCommand::Shutdown).unwrap();

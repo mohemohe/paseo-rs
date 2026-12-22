@@ -32,6 +32,7 @@ mod plugin_e2e_tests;
 mod plugin_greeting;
 mod plugin_panel;
 mod plugin_panel_workspace;
+mod plugin_pills_e2e;
 mod plugin_settings;
 mod project_actions;
 mod project_sync;

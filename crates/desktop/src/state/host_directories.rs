@@ -6,6 +6,7 @@ pub struct HostWorkspaceDirectory {
     pub workspaces: Vec<Workspace>,
     pub projects: Vec<ProjectInfo>,
     pub loaded: bool,
+    pub machine_kind: Option<String>,
 }
 
 impl State {

@@ -1,6 +1,6 @@
 //! The left sidebar (upstream `components/left-sidebar.tsx`): titlebar row with the sidebar
-//! toggle, the navigation rows, the 固定済み section, the project-grouped workspace list, the
-//! usage meters and the footer icon row.
+//! toggle, search and new workspace, the plugins' navigation rows, the 固定済み section, the
+//! project-grouped workspace list, the usage meters and the footer icon row.
 
 use rune::color::hex;
 use rune::{
@@ -9,7 +9,8 @@ use rune::{
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, context_menu};
 
 use super::{Chrome, ScrollBarExt, icon_button};
-use crate::i18n::{Lang, tr, trf};
+use crate::command_center::{self, CommandTab};
+use crate::i18n::{Lang, tr, tr_en, trf};
 use crate::preferences::{
     SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing, UsageDisplay, UsagePin,
     WorkspaceTitleSource,
@@ -19,7 +20,9 @@ use crate::sidebar_actions::{
     open_row_menu, open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
     toggle_usage_popover,
 };
-use crate::sidebar_layout::{Header, Section, SidebarDrag, display_blocks, reorder};
+use crate::sidebar_layout::{
+    DisplayMenu, DisplayPage, Header, Section, SidebarDrag, display_blocks, reorder,
+};
 use crate::sidebar_model::{
     CheckSummary, GroupVisibility, IDENTITY_COLORS, PinnedUsageSource, PrState, ProjectGroup,
     StatusBucket, UsageGlyph, UsageReportView, UsageTone, compact_count, effective_status,
@@ -47,6 +50,10 @@ pub(super) fn sidebar(
 ) -> El {
     project_menu::dialog(state, t, kit, layer);
     let width = state.visible_sidebar_width();
+    let nav = nav_rows(state, t);
+    // Without navigation rows the list starts under the titlebar row (upstream
+    // `desktopListTopGap`).
+    let list_top = if nav.is_some() { 2.0 } else { 10.0 };
     col()
         .key("navigation-pane")
         .role("navigation")
@@ -56,12 +63,11 @@ pub(super) fn sidebar(
         .fill(t.surface_sidebar)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
         .child(chrome_row(state, t, chrome))
-        .child(nav_rows(state, t))
-        .child(separator(t))
+        .children(nav.map(|rows| col().w_full().child(rows).child(separator(t))))
         .child(archive::stage(
             state,
             t,
-            workspace_list(state, t, kit, layer),
+            workspace_list(state, t, kit, list_top, layer),
         ))
         .child(footer(state, t, kit, layer))
         .child(resize_handle(width, t, state.settings.lang()))
@@ -120,16 +126,58 @@ pub(super) fn sidebar_toggle(state: &State, t: &Theme) -> El {
     .on_press(toggle_sidebar)
 }
 
-/// The band under the traffic lights: a window drag surface holding the sidebar toggle.
+/// The band beside the traffic lights: a window drag surface holding the sidebar toggle, then
+/// 検索 and 新しいワークスペース at its end (upstream `DesktopSidebarTopChrome`).
 fn chrome_row(state: &State, t: &Theme, chrome: Chrome) -> El {
+    let lang = state.settings.lang();
+    let button = |key: &str, glyph: &'static Icon, label: &'static str| {
+        icon_button(
+            key,
+            glyph,
+            label,
+            metrics::HEADER_BUTTON,
+            metrics::ICON_MD,
+            t.foreground_muted,
+            t,
+        )
+    };
+    let search = button("sidebar-search", &icons::SEARCH, tr(lang, "検索"))
+        .help_keys(crate::shortcuts::caps(
+            crate::shortcuts::COMMAND_CENTER,
+            state,
+        ))
+        .expanded(state.command_center.is_some())
+        .on_press(toggle_command_center);
+    let creating = state.creating_workspace.is_some();
+    let new_workspace = button(
+        "sidebar-new-workspace",
+        &icons::PLUS,
+        if creating {
+            tr(lang, "作成中...")
+        } else {
+            tr(lang, "新しいワークスペース")
+        },
+    )
+    .help_keys(crate::shortcuts::caps(
+        crate::shortcuts::NEW_WORKSPACE,
+        state,
+    ))
+    .disabled(creating)
+    .on_press(sidebar_actions::new_workspace);
     row()
         .key("sidebar-chrome")
         .w_full()
         .h(metrics::HEADER_HEIGHT)
         .center_y()
+        .gap(2.0)
         .pl(chrome.content_start())
+        // Centres the last button on the rows' trailing glyph rail.
+        .pr(9.0)
         .window_drag()
         .child(sidebar_toggle(state, t))
+        .child(spacer())
+        .child(search)
+        .child(new_workspace)
 }
 
 /// Upstream's compact `SidebarHeaderRow`: a 28 pt row (4 pt vertical padding) with a 14 pt icon,
@@ -186,83 +234,8 @@ pub(crate) fn nav_row_with_icon(
         )
 }
 
-fn nav_rows(state: &State, t: &Theme) -> El {
-    let lang = state.settings.lang();
-    let creating = state.creating_workspace.is_some();
-    // Worktrees already open the picker on the main action.
-    let checkout = state
-        .selected_workspace()
-        .filter(|ws| ws.kind != WorkspaceKind::Worktree && ws.supports_worktrees())
-        .map(|_| {
-            icon_button(
-                "sidebar-new-workspace-checkout",
-                &icons::GIT_BRANCH,
-                tr(lang, "分離方法"),
-                20.0,
-                metrics::ICON_SM,
-                t.foreground_muted,
-                t,
-            )
-            .help("Choose the isolation level")
-            .disabled(creating)
-            .group_opacity(0.0, 1.0)
-            .on_press(crate::composer::open_workspace_form)
-        });
-    let new_workspace = nav_row(
-        "sidebar-new-workspace",
-        &icons::PLUS,
-        if creating {
-            tr(lang, "作成中...")
-        } else {
-            tr(lang, "新しいワークスペース")
-        },
-        false,
-        t,
-    )
-    .disabled(creating)
-    .help(tr(lang, "新しいワークスペース"))
-    .help_keys(crate::shortcuts::caps(
-        crate::shortcuts::NEW_WORKSPACE,
-        state,
-    ))
-    .children(checkout)
-    .children(
-        crate::shortcuts::binding(crate::shortcuts::NEW_WORKSPACE)
-            .labels(&state.prefs)
-            .map(|keys| shortcut_chord(keys, t).group_opacity(0.0, 1.0)),
-    )
-    .on_press(sidebar_actions::new_workspace);
-    let history = nav_row(
-        "sidebar-history",
-        &icons::ROTATE_CCW_CLOCK,
-        tr(lang, "履歴"),
-        state.page == Page::History,
-        t,
-    )
-    .expanded(state.page == Page::History)
-    .on_press(open_history);
-    let search = nav_row("sidebar-search", &icons::SEARCH, tr(lang, "検索"), false, t)
-        .help(tr(lang, "検索"))
-        .help_keys(crate::shortcuts::caps(
-            crate::shortcuts::COMMAND_CENTER,
-            state,
-        ))
-        .expanded(state.command_center.is_some())
-        .children(
-            crate::shortcuts::binding(crate::shortcuts::COMMAND_CENTER)
-                .labels(&state.prefs)
-                .map(|keys| shortcut_chord(keys, t).group_opacity(0.0, 1.0)),
-        )
-        .on_press(toggle_command_center);
-    let schedules = nav_row(
-        "sidebar-schedules",
-        &icons::CALENDAR_CLOCK,
-        tr(lang, "スケジュール"),
-        state.page == Page::Schedules,
-        t,
-    )
-    .expanded(state.page == Page::Schedules)
-    .on_press(State::open_schedules);
+/// The plugins' sidebar items (upstream `SidebarNavRows`), or `None` when there are none.
+fn nav_rows(state: &State, t: &Theme) -> Option<El> {
     // Follow installation order, retaining registration order within each plugin.
     let mut items: Vec<_> = state
         .plugin_surfaces
@@ -270,25 +243,22 @@ fn nav_rows(state: &State, t: &Theme) -> El {
         .filter(|panel| panel.location == "sidebar")
         .collect();
     items.sort_by_key(|panel| state.plugins.iter().position(|p| p.id == panel.plugin_id));
-    col()
-        .key("sidebar-nav")
-        .w_full()
-        .px(8.0)
-        .pb(6.0)
-        .gap(2.0)
-        .child(new_workspace)
-        .child(history)
-        .child(search)
-        .child(schedules)
-        .children(
-            items
-                .into_iter()
-                .filter_map(|panel| crate::plugin_view::sidebar_item(state, panel, t)),
-        )
+    let rows: Vec<_> = items
+        .into_iter()
+        .filter_map(|panel| crate::plugin_view::sidebar_item(state, panel, t))
+        .collect();
+    (!rows.is_empty()).then(|| {
+        col()
+            .key("sidebar-nav")
+            .w_full()
+            .px(8.0)
+            .pb(6.0)
+            .gap(2.0)
+            .children(rows)
+    })
 }
 
-/// A nav row's shortcut, shown while the row is hovered (upstream `SidebarHeaderRow`
-/// `shortcutKeys`) as upstream's `Shortcut` badge: `surface3` at half opacity, radius 6, 4/2 pt
+/// A shortcut as upstream's `Shortcut` badge: `surface3` at half opacity, radius 6, 4/2 pt
 /// padding, small muted text.
 pub(super) fn shortcut_chord(mut labels: Vec<String>, t: &Theme) -> El {
     if labels.len() == 1 {
@@ -309,7 +279,6 @@ fn shortcut_badge(chord: String, t: &Theme) -> El {
 
 fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
-    let layout = &state.sidebar_layout;
     let open = state.open_menu == Some(ShellMenu::SidebarDisplay);
     let trigger = el()
         .key("sidebar-display")
@@ -324,31 +293,154 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         .hover_fill(t.interaction_highlight)
         .child(icon(&icons::SETTINGS_2, 15.).color(t.foreground_muted))
         .on_press(move |s: &mut State| {
-            s.labels.set_page_open(false);
             set_open_menu(s, (!open).then_some(ShellMenu::SidebarDisplay))
         });
     let mut menu = Menu::new("sidebar-display-menu")
         .label(tr(lang, "表示設定"))
         .trigger(trigger)
         .open(open)
-        .min_width(236.)
-        .group_label(tr(lang, "グループ化"));
-    for &(value, slug, label) in super::settings::SIDEBAR_GROUPINGS {
+        .min_width(232.);
+    if open {
+        menu = display_menu_root(state, t, menu);
+    }
+    menu.on_close(|s: &mut State| set_open_menu(s, None))
+        .build(kit, layer)
+}
+
+/// The menu's root (upstream `SidebarDisplayPreferencesMenu`): one row per decision with its
+/// current value, the options a level down.
+fn display_menu_root(state: &State, t: &Theme, mut menu: Menu) -> Menu {
+    use super::settings::{SIDEBAR_GROUPINGS, SIDEBAR_TITLE_SOURCES, sidebar_sorts};
+    let lang = state.settings.lang();
+    let layout = &state.sidebar_layout;
+    let page = |page: DisplayPage, key: &str, label: &str, entries: fn(&State, &Theme) -> _| {
+        let open = state.sidebar_menu.page == Some(page);
+        let entries = if open { entries(state, t) } else { Vec::new() };
+        MenuItem::new(label)
+            .key(format!("sidebar-display-{key}"))
+            .submenu(entries, open)
+            .submenu_min_width(180.)
+            .on_select(move |s: &mut State| s.sidebar_menu.set(page, true))
+            .on_submenu(move |s: &mut State, open| s.sidebar_menu.set(page, open))
+    };
+    // A filtered sidebar looks like workspaces went missing, so the root marks an active filter.
+    let filter = |item: MenuItem, active: bool| if active { item.shortcut("●") } else { item };
+
+    if let Some((_, _, value)) = SIDEBAR_GROUPINGS.iter().find(|o| o.0 == layout.grouping) {
         menu = menu.item(
-            MenuItem::new(tr(lang, label))
-                .key(format!("sidebar-grouping-{slug}"))
-                .checked(layout.grouping == value)
-                .on_select(move |s: &mut State| {
-                    s.set_sidebar_grouping(value);
-                    set_open_menu(s, None);
-                }),
+            page(
+                DisplayPage::Grouping,
+                "grouping",
+                tr(lang, "グループ化"),
+                grouping_page,
+            )
+            .shortcut(tr(lang, value)),
         );
     }
-    let sorts = super::settings::sidebar_sorts(layout.grouping);
-    if !sorts.is_empty() {
-        menu = menu.separator().group_label(tr(lang, "並び順"));
-        for &(value, slug, label) in sorts {
-            menu = menu.item(
+    let sort = layout.effective_sort();
+    if let Some((_, _, value)) = sidebar_sorts(layout.grouping).iter().find(|o| o.0 == sort) {
+        menu = menu.item(
+            page(DisplayPage::Sort, "sort", tr(lang, "並び順"), sort_page)
+                .shortcut(tr(lang, value)),
+        );
+    }
+    let source = state.settings.workspace_title_source;
+    if let Some((_, _, value)) = SIDEBAR_TITLE_SOURCES.iter().find(|o| o.0 == source) {
+        menu = menu.item(
+            page(
+                DisplayPage::Title,
+                "title",
+                tr(lang, "タイトル"),
+                title_page,
+            )
+            .shortcut(tr(lang, value)),
+        );
+    }
+    menu = menu.item(page(
+        DisplayPage::Show,
+        "show",
+        tr(lang, "表示項目"),
+        show_page,
+    ));
+    let hosts = crate::sidebar_layout::sidebar_host_entries(state).len() > 1;
+    let projects = crate::sidebar_layout::sidebar_project_entries(state).len() > 1;
+    if hosts || projects {
+        menu = menu.separator();
+    }
+    if hosts {
+        menu = menu.item(filter(
+            page(
+                DisplayPage::Hosts,
+                "host-filter",
+                tr(lang, "ホスト"),
+                host_filter_page,
+            ),
+            !layout.host_filters.is_empty(),
+        ));
+    }
+    if projects {
+        menu = menu.item(filter(
+            page(
+                DisplayPage::Projects,
+                "project-filter",
+                tr_en(lang, "プロジェクト", "Project"),
+                project_filter_page,
+            ),
+            !crate::sidebar_layout::active_project_filters(state).is_empty(),
+        ));
+    }
+    if state.labels.has_catalog() || !layout.label_filters.is_empty() {
+        menu = menu.separator().item(filter(
+            page(
+                DisplayPage::Labels,
+                "labels",
+                tr(lang, "ラベル"),
+                sidebar_labels::labels_page,
+            ),
+            !layout.label_filters.is_empty(),
+        ));
+    }
+    menu.separator().item(
+        MenuItem::new(tr(lang, "バックグラウンドを表示"))
+            .key("sidebar-show-background")
+            .checked(layout.show_background)
+            .on_select(|s: &mut State| {
+                s.set_sidebar_background(!s.sidebar_layout.show_background);
+            }),
+    )
+}
+
+fn grouping_page(state: &State, _: &Theme) -> Vec<MenuEntry> {
+    use crate::sidebar_layout::Grouping;
+    let lang = state.settings.lang();
+    super::settings::SIDEBAR_GROUPINGS
+        .iter()
+        .map(|&(value, slug, label)| {
+            MenuEntry::item(
+                MenuItem::new(tr(lang, label))
+                    .key(format!("sidebar-grouping-{slug}"))
+                    .icon(icons::named(match value {
+                        Grouping::Project => "folder",
+                        Grouping::Status => "circle-dashed",
+                        Grouping::None => "list",
+                    }))
+                    .checked(state.sidebar_layout.grouping == value)
+                    .on_select(move |s: &mut State| {
+                        s.set_sidebar_grouping(value);
+                        set_open_menu(s, None);
+                    }),
+            )
+        })
+        .collect()
+}
+
+fn sort_page(state: &State, _: &Theme) -> Vec<MenuEntry> {
+    let lang = state.settings.lang();
+    let layout = &state.sidebar_layout;
+    super::settings::sidebar_sorts(layout.grouping)
+        .iter()
+        .map(|&(value, slug, label)| {
+            MenuEntry::item(
                 MenuItem::new(tr(lang, label))
                     .key(format!("sidebar-sort-{slug}"))
                     .checked(layout.effective_sort() == value)
@@ -356,43 +448,137 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                         s.set_sidebar_sort(value);
                         set_open_menu(s, None);
                     }),
-            );
-        }
+            )
+        })
+        .collect()
+}
+
+fn title_page(state: &State, _: &Theme) -> Vec<MenuEntry> {
+    let lang = state.settings.lang();
+    super::settings::SIDEBAR_TITLE_SOURCES
+        .iter()
+        .map(|&(value, slug, label)| {
+            MenuEntry::item(
+                MenuItem::new(tr(lang, label))
+                    .key(format!("sidebar-title-{slug}"))
+                    .icon(icons::named(match value {
+                        WorkspaceTitleSource::Title => "type",
+                        WorkspaceTitleSource::Branch => "git-branch",
+                    }))
+                    .checked(state.settings.workspace_title_source == value)
+                    .on_select(move |s: &mut State| {
+                        update_settings(s, |s| s.workspace_title_source = value);
+                        set_open_menu(s, None);
+                    }),
+            )
+        })
+        .collect()
+}
+
+/// The 表示項目 page (upstream `ShowPage`): the row items, the Checks page, then the one thing
+/// the slot right of the title holds.
+fn show_page(state: &State, t: &Theme) -> Vec<MenuEntry> {
+    use super::settings::{SIDEBAR_CHECKS, SIDEBAR_ROW_ITEMS, SIDEBAR_TRAILING};
+    let lang = state.settings.lang();
+    let mut items = state.settings.sidebar_row_items;
+    let mut entries: Vec<_> = SIDEBAR_ROW_ITEMS
+        .iter()
+        .map(|&(slug, (ja, en), glyph, item)| {
+            MenuEntry::item(
+                MenuItem::new(tr_en(lang, ja, en))
+                    .key(format!("sidebar-row-item-{slug}"))
+                    .icon(icons::named(glyph))
+                    .checked(*item(&mut items))
+                    .on_select(move |s: &mut State| {
+                        update_settings(s, |s| {
+                            let shown = item(&mut s.sidebar_row_items);
+                            *shown = !*shown;
+                        });
+                    }),
+            )
+        })
+        .collect();
+    let checks = SIDEBAR_CHECKS
+        .iter()
+        .map(|&(value, slug, (ja, en))| {
+            MenuEntry::item(
+                MenuItem::new(tr_en(lang, ja, en))
+                    .key(format!("sidebar-checks-{slug}"))
+                    .icon(icons::named(match value {
+                        Checks::IconAndText => "captions",
+                        Checks::Icon => "circle-check",
+                        Checks::None => "eye-off",
+                    }))
+                    .checked(state.settings.sidebar_checks_display == value)
+                    .on_select(move |s: &mut State| {
+                        update_settings(s, |s| s.sidebar_checks_display = value);
+                        set_open_menu(s, None);
+                    }),
+            )
+        })
+        .collect();
+    entries.push(MenuEntry::item(
+        MenuItem::new(tr(lang, "チェック"))
+            .key("sidebar-display-checks")
+            .icon(&icons::CIRCLE_CHECK)
+            .submenu(checks, state.sidebar_menu.checks)
+            .on_select(|s: &mut State| {
+                s.sidebar_menu = DisplayMenu {
+                    page: Some(DisplayPage::Show),
+                    checks: true,
+                }
+            })
+            .on_submenu(|s: &mut State, open| s.sidebar_menu.checks = open),
+    ));
+    entries.push(MenuEntry::Separator);
+    let plugin_items: Vec<_> = plugin_row_badges(state)
+        .map(|(plugin, badge)| {
+            let key = format!("{plugin}/{}", badge.item.id);
+            MenuEntry::item(
+                MenuItem::new(badge.item.title.clone())
+                    .key(format!(
+                        "sidebar-row-item-plugin-{plugin}-{}",
+                        badge.item.id
+                    ))
+                    .lead(crate::plugin_icons::glyph(
+                        state,
+                        badge.item.icon.as_ref(),
+                        metrics::ICON_SM,
+                        t.foreground_muted,
+                    ))
+                    .checked(state.settings.plugin_row_badge_visible(&key))
+                    .on_select(move |s: &mut State| {
+                        update_settings(s, |s| {
+                            let shown = s.plugin_row_badge_visible(&key);
+                            s.sidebar_plugin_row_badge_items.insert(key.clone(), !shown);
+                        });
+                    }),
+            )
+        })
+        .collect();
+    if !plugin_items.is_empty() {
+        entries.extend(plugin_items);
+        entries.push(MenuEntry::Separator);
     }
-    if crate::sidebar_layout::sidebar_host_entries(state).len() > 1 {
-        menu = menu.separator().item(
-            MenuItem::new(tr(lang, "ホスト"))
-                .key("sidebar-display-host-filter")
-                .submenu(host_filter_page(state), state.host_filter_page_open)
-                .on_select(|s: &mut State| s.host_filter_page_open = true)
-                .on_submenu(|s: &mut State, open| s.host_filter_page_open = open),
-        );
-    }
-    if state.labels.has_catalog() {
-        menu = menu.separator().item(
-            MenuItem::new(tr(lang, "ラベル"))
-                .key("sidebar-display-labels")
-                .submenu(sidebar_labels::labels_page(state), state.labels.page_open())
-                .on_select(|s: &mut State| s.labels.set_page_open(true))
-                .on_submenu(|s: &mut State, open| s.labels.set_page_open(open)),
-        );
-    }
-    menu.separator()
-        .item(
-            MenuItem::new(tr(lang, "バックグラウンドを表示"))
-                .key("sidebar-show-background")
-                .checked(layout.show_background)
-                .on_select(|s: &mut State| {
-                    s.set_sidebar_background(!s.sidebar_layout.show_background);
-                    set_open_menu(s, None);
+    for &(value, slug, label) in SIDEBAR_TRAILING {
+        entries.push(MenuEntry::item(
+            MenuItem::new(tr(lang, label))
+                .key(format!("sidebar-trailing-{slug}"))
+                .icon(icons::named(match value {
+                    Trailing::Diff => "diff",
+                    _ => "clock",
+                }))
+                .checked(state.settings.sidebar_workspace_trailing == value)
+                .on_select(move |s: &mut State| {
+                    update_settings(s, |s| s.toggle_sidebar_trailing(value));
                 }),
-        )
-        .on_close(|s: &mut State| set_open_menu(s, None))
-        .build(kit, layer)
+        ));
+    }
+    entries
 }
 
 /// The display menu's Host page: "All hosts" plus each host, toggled as a multi-select.
-fn host_filter_page(state: &State) -> Vec<MenuEntry> {
+fn host_filter_page(state: &State, t: &Theme) -> Vec<MenuEntry> {
     let lang = state.settings.lang();
     let mut entries = vec![MenuEntry::item(
         MenuItem::new(tr(lang, "すべてのホスト"))
@@ -406,11 +592,98 @@ fn host_filter_page(state: &State) -> Vec<MenuEntry> {
         entries.push(MenuEntry::item(
             MenuItem::new(label)
                 .key(format!("sidebar-host-filter-{server_id}"))
+                .lead(host_status_icon(state, &server_id, t))
                 .checked(selected)
                 .on_select(move |state: &mut State| state.toggle_sidebar_host_filter(&id)),
         ));
     }
     entries
+}
+
+/// A host's icon, with the status of the connection to it.
+fn host_status_icon(state: &State, server_id: &str, t: &Theme) -> El {
+    use paseo_protocol::HostStatus;
+    let connected = state
+        .connected_hosts
+        .iter()
+        .find(|host| host.server_id.as_option().is_some_and(|id| id == server_id));
+    let dot = match (connected.map(|host| host.status), &state.connection) {
+        (Some(HostStatus::Online), _) | (None, ConnectionStatus::Connected { .. }) => {
+            t.status_dot_success
+        }
+        (Some(HostStatus::Connecting), _) | (None, ConnectionStatus::Connecting { .. }) => {
+            t.status_dot_warning
+        }
+        _ => t.status_dot_danger,
+    };
+    crate::host_appearance::status_icon(state, server_id, dot, t)
+}
+
+/// The display menu's Project page (upstream `ProjectFilterPage`): the check follows the filter
+/// as it applies, so a stored key without a visible project never reads as chosen.
+fn project_filter_page(state: &State, _: &Theme) -> Vec<MenuEntry> {
+    let lang = state.settings.lang();
+    let active = crate::sidebar_layout::active_project_filters(state);
+    let mut entries = vec![MenuEntry::item(
+        MenuItem::new(tr(lang, "すべてのプロジェクト"))
+            .key("sidebar-project-filter-all")
+            .checked(active.is_empty())
+            .on_select(|state: &mut State| state.set_sidebar_project_filters(Vec::new())),
+    )];
+    for project in crate::sidebar_layout::sidebar_project_entries(state) {
+        let key = project.avatar_key.clone();
+        entries.push(MenuEntry::item(
+            MenuItem::new(project.name.clone())
+                .key(format!("sidebar-project-filter-{key}"))
+                .lead(project_icon(
+                    state,
+                    &project.server_id,
+                    &project.key,
+                    &key,
+                    &project.name,
+                ))
+                .checked(active.contains(&key))
+                .on_select(move |state: &mut State| state.toggle_sidebar_project_filter(&key)),
+        ));
+    }
+    entries
+}
+
+/// Shown in place of the groups when the project or label filter hides them all (upstream
+/// `SidebarFilterEmptyState`); it clears both, since it names neither.
+fn filter_empty_row(lang: Lang, t: &Theme) -> El {
+    let title = tr(lang, "フィルターをクリア");
+    row()
+        .key("sidebar-empty-clear-filters")
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .w_full()
+        .min_h(36.)
+        .py(8.)
+        .pl(8.)
+        .pr(12.)
+        .gap(8.)
+        .radius(8.)
+        .hover_fill(t.surface_sidebar_hover)
+        .press_fill(t.surface_sidebar_selected)
+        .child(
+            el().size(16., 20.)
+                .center()
+                .child(icon(icons::named("funnel-x"), metrics::ICON_MD).color(t.foreground_muted)),
+        )
+        .child(
+            col()
+                .child(text(title).font(type_scale::base()).color(t.foreground))
+                .child(meta_text(
+                    tr(lang, "一致するワークスペースがありません").to_owned(),
+                    t.foreground_muted,
+                )),
+        )
+        .on_press(|state: &mut State| {
+            state.set_sidebar_label_filters(Vec::new());
+            state.set_sidebar_project_filters(Vec::new());
+        })
 }
 
 fn chevron(collapsed: bool, t: &Theme) -> El {
@@ -451,7 +724,7 @@ fn section_header(
         .on_press(move |s: &mut State| s.toggle_sidebar_section(&section))
 }
 
-fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+fn workspace_list(state: &State, t: &Theme, kit: &Kit, top: f32, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let mut list = col()
         .key("workspace-agent-list")
@@ -472,7 +745,9 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         show_hosts: crate::state::multiple_hosts_visible(state),
     };
     let displayed_host = crate::state::displayed_host(state).unwrap_or("");
-    for block in display_blocks(state) {
+    let blocks = display_blocks(state);
+    let filtered_empty = crate::sidebar_layout::filtered_empty(state, &blocks);
+    for block in blocks {
         match block.header {
             Header::Pinned => {
                 list.push_child(
@@ -550,6 +825,10 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         }
     }
 
+    if filtered_empty {
+        list.push_child(filter_empty_row(lang, t));
+    }
+
     let menu_target = state
         .row_menu
         .as_ref()
@@ -563,7 +842,7 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         .shrink()
         .min_h(0.0)
         .px(8.0)
-        .pt(2.0)
+        .pt(top)
         .pb(16.0)
         .scroll(ScrollSpec::default())
         .child(list)
@@ -831,6 +1110,15 @@ fn project_avatar(key: &str, name: &str) -> El {
         )
 }
 
+/// A project's uploaded icon once the displayed host sent it, else its letter avatar.
+fn project_icon(state: &State, server_id: &str, id: &str, avatar_key: &str, name: &str) -> El {
+    (server_id.is_empty() || server_id == crate::state::displayed_host_id(state))
+        .then(|| state.row_actions.project.icons.image(id))
+        .flatten()
+        .map(|image| el().size(16., 16.).radius(4.).pixels(image.pixels()))
+        .unwrap_or_else(|| project_avatar(avatar_key, name))
+}
+
 fn project_block(
     cx: &ListCx<'_>,
     group: &ProjectGroup<'_>,
@@ -873,21 +1161,13 @@ fn project_block(
                 .child(chevron(collapsed, t))
                 .on_press(move |s: &mut State| s.toggle_sidebar_section(&section)),
         )
-        .child(
-            el().size(16.0, 20.0).center().child(
-                current_group
-                    .then(|| {
-                        state
-                            .row_actions
-                            .project
-                            .icons
-                            .image(&group.key)
-                            .map(|image| el().size(16., 16.).radius(4.).pixels(image.pixels()))
-                    })
-                    .flatten()
-                    .unwrap_or_else(|| project_avatar(&group.avatar_key, &group.name)),
-            ),
-        )
+        .child(el().size(16.0, 20.0).center().child(project_icon(
+            state,
+            &group.server_id,
+            &group.key,
+            &group.avatar_key,
+            &group.name,
+        )))
         .child(editor.unwrap_or_else(|| {
             text(group.name.clone())
                 .font(type_scale::base())
@@ -1003,6 +1283,7 @@ fn status_glyph(key: &str, bucket: StatusBucket, kind: WorkspaceKind, t: &Theme)
             .fill(t.foreground_extra_muted)
             .opacity(0.3),
         StatusBucket::Running => super::workspace::running_ring(key, 12.0, t),
+        StatusBucket::Waiting => super::workspace::waiting_ring(t),
         StatusBucket::NeedsInput => el()
             .size(12.0, 12.0)
             .center()
@@ -1028,6 +1309,7 @@ fn avatar_badge(key: &str, bucket: StatusBucket, backdrop: Color, t: &Theme) -> 
     let inner = match bucket {
         StatusBucket::Done => return None,
         StatusBucket::Running => super::workspace::running_ring(key, 10.0, t),
+        StatusBucket::Waiting => super::workspace::waiting_ring(t),
         StatusBucket::NeedsInput => icon(&icons::CIRCLE_ALERT, 10.0).color(t.status_dot_warning),
         StatusBucket::Attention => el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_success),
         StatusBucket::Failed => el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_danger),
@@ -1046,60 +1328,74 @@ fn meta_text(value: String, color: Color) -> El {
     text(value).font(type_scale::sm()).color(color)
 }
 
-fn meta_separator(t: &Theme) -> El {
-    text("·")
-        .font(type_scale::sm())
-        .color(t.foreground_extra_muted)
+/// A glyph and a name that truncates when the line runs out of room.
+fn meta_item(key: String, glyph: &'static Icon, glyph_ink: Color, name: String, ink: Color) -> El {
+    row()
+        .key(key)
+        .gap(3.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .child(icon(glyph, metrics::ICON_XS).color(glyph_ink))
+        .child(meta_text(name, ink).shrink().min_w(0.0).truncate())
 }
 
-/// The meta line: branch, pull request and checks, separated by dots (upstream
-/// `WorkspaceMetaRow`). `None` when it has nothing to show.
+/// Every plugin's row badge items: plugins in install order, items as they were registered.
+fn plugin_row_badges(
+    state: &State,
+) -> impl Iterator<Item = (&str, &crate::state::PluginRowBadgeSnapshot)> {
+    let mut plugins: Vec<_> = state
+        .plugin_runtime_snapshots
+        .iter()
+        .filter(|plugin| !plugin.row_badges.is_empty())
+        .collect();
+    plugins.sort_by_key(|plugin| state.plugins.iter().position(|p| p.id == plugin.plugin_id));
+    plugins.into_iter().flat_map(|plugin| {
+        let id = plugin.plugin_id.as_str();
+        plugin.row_badges.iter().map(move |badge| (id, badge))
+    })
+}
+
+/// The meta line: branch, project, host, pull request, checks, service and labels, set apart by
+/// space alone (upstream `WorkspaceMetaRow`). `hoisted` rows sit outside their project's group,
+/// the only place its name is news. `None` when it has nothing to show.
 fn meta_row(
     state: &State,
     workspace: &Workspace,
     row_key: &str,
-    host_label: Option<&str>,
+    host: &str,
+    show_host: bool,
+    hoisted: bool,
     t: &Theme,
 ) -> Option<El> {
     let lang = state.settings.lang();
     let mut items: Vec<El> = Vec::new();
     let prefs = state.settings.sidebar_row_items;
     if let Some(branch) = workspace.branch.as_ref().filter(|_| prefs.branch) {
-        items.push(
-            row()
-                .key(format!("{row_key}-branch"))
-                .gap(3.0)
-                .center_y()
-                .shrink()
-                .min_w(0.0)
-                .child(icon(&icons::GIT_BRANCH, metrics::ICON_XS).color(t.foreground_muted))
-                .child(
-                    meta_text(branch.clone(), t.foreground_muted)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
+        items.push(meta_item(
+            format!("{row_key}-branch"),
+            &icons::GIT_BRANCH,
+            t.foreground_muted,
+            branch.clone(),
+            t.foreground_muted,
+        ));
     }
-    if prefs.project && !workspace.project_name.is_empty() {
-        items.push(
-            meta_text(workspace.project_name.clone(), t.foreground_muted)
-                .key(format!("{row_key}-project"))
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
+    if prefs.project && hoisted && !workspace.project_name.is_empty() {
+        items.push(meta_item(
+            format!("{row_key}-project"),
+            &icons::FOLDER,
+            t.foreground_muted,
+            workspace.project_name.clone(),
+            t.foreground_muted,
+        ));
     }
-    if prefs.host
-        && let Some(host_label) = host_label.filter(|label| !label.is_empty())
-    {
-        items.push(
-            meta_text(host_label.to_owned(), t.foreground_muted)
-                .key(format!("{row_key}-host"))
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
+    if prefs.host && show_host {
+        items.extend(crate::host_appearance::host_badge(
+            state,
+            host,
+            format!("{row_key}-host"),
+            t,
+        ));
     }
     if let Some(pull_request) = &workspace.pull_request {
         if prefs.change_request {
@@ -1120,8 +1416,7 @@ fn meta_row(
                     .role("link")
                     .focusable(true)
                     .cursor(rune::Cursor::Pointer)
-                    .radius(4.0)
-                    .hover_fill(t.interaction_highlight)
+                    .hover_group()
                     .on_press(move |state: &mut State| {
                         sidebar_actions::open_pr_link(state, &url);
                     })
@@ -1132,7 +1427,21 @@ fn meta_row(
                     ))
                     .gap(3.0)
                     .center_y()
-                    .child(icon(glyph, metrics::ICON_XS).color(color))
+                    // The one item that navigates: hovering says where the click goes.
+                    .child(
+                        el().size(metrics::ICON_XS, metrics::ICON_XS)
+                            .child(
+                                icon(glyph, metrics::ICON_XS)
+                                    .color(color)
+                                    .group_opacity(1.0, 0.0),
+                            )
+                            .child(
+                                icon(&icons::EXTERNAL_LINK, metrics::ICON_XS)
+                                    .color(t.foreground)
+                                    .group_opacity(0.0, 1.0)
+                                    .pin(Some(0.0), Some(0.0), None, None),
+                            ),
+                    )
                     .child(meta_text(label, t.foreground_muted).group_color(t.foreground)),
             );
         }
@@ -1141,7 +1450,10 @@ fn meta_row(
             let (glyph, color) = match checks {
                 CheckSummary::Passed => (&icons::CIRCLE_CHECK, t.status_success),
                 CheckSummary::Failed => (&icons::CIRCLE_X, t.status_danger),
-                CheckSummary::Running => (&icons::LOADER_CIRCLE, t.status_warning),
+                CheckSummary::Running => (
+                    &icons::CHECK_PIE[usize::from(pull_request.checks_quarters.min(4))],
+                    t.status_warning,
+                ),
             };
             items.push(
                 row()
@@ -1173,27 +1485,21 @@ fn meta_row(
             })
             .min_by_key(|s| s.health.0 != unhealthy)
         {
-            let (label, glyph, name) = if service.health.0 == unhealthy {
-                ("サービス {0} 異常", t.status_danger, t.status_danger)
+            let (label, ink) = if service.health.0 == unhealthy {
+                ("サービス {0} 異常", t.status_danger)
             } else {
-                ("サービス {0} 実行中", t.status_success, t.foreground_muted)
+                ("サービス {0} 実行中", t.status_success)
             };
             items.push(
-                row()
-                    .key(format!("{row_key}-service"))
-                    .role("text")
-                    .label(trf(lang, label, &[&service.script_name]))
-                    .gap(3.0)
-                    .center_y()
-                    .shrink()
-                    .min_w(0.0)
-                    .child(icon(&icons::GLOBE, metrics::ICON_XS).color(glyph))
-                    .child(
-                        meta_text(service.script_name.clone(), name)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
-                    ),
+                meta_item(
+                    format!("{row_key}-service"),
+                    &icons::GLOBE,
+                    ink,
+                    service.script_name.clone(),
+                    ink,
+                )
+                .role("text")
+                .label(trf(lang, label, &[&service.script_name])),
             );
         }
     }
@@ -1214,27 +1520,52 @@ fn meta_row(
                 .children(chips),
         );
     }
+    // Plugins run for the managing host, so only its rows carry their badges.
+    if crate::state::host_id(state).is_none_or(|manager| manager == host) {
+        for (plugin, badge) in plugin_row_badges(state) {
+            let key = format!("{plugin}/{}", badge.item.id);
+            if state.settings.plugin_row_badge_visible(&key)
+                && let Some(tree) = badge.trees.get(&workspace.id)
+            {
+                items.extend(crate::plugin_view::row_badges(
+                    state,
+                    tree,
+                    plugin,
+                    &format!("{row_key}-plugin-{plugin}-{}", badge.item.id),
+                    t,
+                ));
+            }
+        }
+    }
     if items.is_empty() {
         return None;
     }
-    let mut line = row()
-        .key(format!("{row_key}-meta"))
-        .w_full()
-        .min_w(0.0)
-        .h(16.0_f32.max(type_scale::sm().line_height))
-        .gap(6.0)
-        .center_y();
-    for (index, item) in items.into_iter().enumerate() {
-        if index > 0 {
-            line.push_child(meta_separator(t));
-        }
-        line.push_child(item);
-    }
-    Some(line)
+    Some(
+        row()
+            .key(format!("{row_key}-meta"))
+            .w_full()
+            .min_w(0.0)
+            .h(16.0_f32.max(type_scale::sm().line_height))
+            .gap(8.0)
+            .center_y()
+            .children(items),
+    )
 }
 
-/// A workspace row (upstream `SidebarWorkspaceRowContent`): status slot (or, pinned, the project
-/// avatar with a status badge), title, trailing diff stat, then the meta line. The "…" menu
+/// Upstream `WorkspaceRowBadgeView`: a count with a glyph before it, on the title line.
+fn row_badge(key: String, glyph: &'static Icon, count: u64, color: Color) -> El {
+    row()
+        .key(key)
+        .role("text")
+        .h(20.0)
+        .gap(3.0)
+        .center_y()
+        .child(icon(glyph, metrics::ICON_XS).color(color))
+        .child(meta_text(count.to_string(), color))
+}
+
+/// A workspace row (upstream `SidebarWorkspaceRowContent`): status slot (or, outside its project's
+/// group, the project icon with a status badge), title, trailing diff stat, then the meta line. The "…" menu
 /// shows while hovered; a secondary press opens the same menu at the pointer.
 fn workspace_row(
     cx: &ListCx<'_>,
@@ -1245,7 +1576,7 @@ fn workspace_row(
 ) -> El {
     let (state, t, kit) = (cx.state, cx.t, cx.kit);
     let lang = state.settings.lang();
-    let pinned = matches!(group, RowGroup::Pins(_));
+    let hoisted = !matches!(group, RowGroup::Project(_));
     let fallback_host = match group {
         RowGroup::Pins(host) => host,
         RowGroup::Project(project) => project.server_id.as_str(),
@@ -1313,12 +1644,24 @@ fn workspace_row(
                 .child(icon(&icons::SELECTION_CHECK, 11.0).color(Color::WHITE));
         }
         slot.push_child(check);
-    } else if pinned {
+    } else if hoisted && !workspace.project_name.is_empty() {
+        let id = crate::sidebar_model::project_key(workspace);
+        let projects = if current {
+            Some(&state.projects)
+        } else {
+            state.host_directories.get(host).map(|host| &host.projects)
+        };
         let key = crate::sidebar_model::project_avatar_key(
-            &crate::sidebar_model::project_key(workspace),
-            &state.projects,
+            &id,
+            projects.map_or(&[][..], |projects| projects),
         );
-        let mut avatar = project_avatar(&key, &workspace.project_name);
+        let mut avatar = el().size(16.0, 16.0).child(project_icon(
+            state,
+            host,
+            &id,
+            &key,
+            &workspace.project_name,
+        ));
         if let Some(badge) = avatar_badge(&status_key, bucket, backdrop, t) {
             avatar.push_child(badge);
         }
@@ -1353,6 +1696,33 @@ fn workspace_row(
             .min_w(0.0)
             .truncate()
     }));
+    let items = state.settings.sidebar_row_items;
+    let badge_opacity = if busy { 0.0 } else { 1.0 };
+    if items.waiting_count && workspace.waiting_on > 0 {
+        title_row.push_child(
+            row_badge(
+                format!("{row_key}-waiting-count"),
+                &icons::WAITING_RING,
+                workspace.waiting_on,
+                t.status_dot_running,
+            )
+            .label(format!("{} {}", tr(lang, "待機数"), workspace.waiting_on))
+            .opacity(badge_opacity),
+        );
+    }
+    if items.heartbeats && workspace.heartbeat_count > 0 {
+        let count = workspace.heartbeat_count.to_string();
+        title_row.push_child(
+            row_badge(
+                format!("{row_key}-heartbeat-count"),
+                icons::named("heart-pulse"),
+                workspace.heartbeat_count,
+                t.foreground_muted,
+            )
+            .label(trf(lang, "ハートビート {0} 件", &[&count]))
+            .opacity(badge_opacity),
+        );
+    }
     let shortcut = current
         .then(|| {
             cx.shortcuts
@@ -1382,16 +1752,20 @@ fn workspace_row(
             .and_then(|at| crate::sidebar_model::compact_age(at, state.sidebar_now_ms))
         {
             title_row.push_child(
-                text(age)
+                row()
                     .key(format!("{row_key}-timestamp"))
-                    .font(type_scale::sm())
                     .h(20.0)
-                    .color(if selected {
-                        t.foreground
-                    } else {
-                        t.foreground_extra_muted
-                    })
-                    .group_color(t.foreground)
+                    .center_y()
+                    .child(
+                        text(age)
+                            .font(type_scale::sm())
+                            .color(if selected {
+                                t.foreground
+                            } else {
+                                t.foreground_extra_muted
+                            })
+                            .group_color(t.foreground),
+                    )
                     .opacity(if busy { 0.0 } else { 1.0 }),
             );
         }
@@ -1437,10 +1811,7 @@ fn workspace_row(
                 .wrap(),
         );
     }
-    let host_label = cx
-        .show_hosts
-        .then(|| crate::state::host_label_for(state, host));
-    if let Some(meta) = meta_row(state, workspace, &row_key, host_label.as_deref(), t) {
+    if let Some(meta) = meta_row(state, workspace, &row_key, host, cx.show_hosts, hoisted, t) {
         content.push_child(meta);
     }
 
@@ -1614,7 +1985,7 @@ fn row_menu_button(
 }
 
 /// Upstream `UsageMeter`'s tone fill: success until the window warns.
-fn tone_color(tone: UsageTone, t: &Theme) -> Color {
+pub(super) fn tone_color(tone: UsageTone, t: &Theme) -> Color {
     match tone {
         UsageTone::Default => t.status_success,
         UsageTone::Warning => t.status_warning,
@@ -1622,15 +1993,42 @@ fn tone_color(tone: UsageTone, t: &Theme) -> Color {
     }
 }
 
-fn usage_glyph(glyph: UsageGlyph) -> &'static Icon {
-    match glyph {
-        UsageGlyph::Claude => &icons::ASTERISK,
-        UsageGlyph::Generic => &icons::GAUGE,
+/// The SVG icon of a usage source: its bundled provider logo, else the source's own
+/// valid SVG, else upstream's fallback gauge.
+pub(super) fn usage_source_glyph(
+    state: &State,
+    glyph: &UsageGlyph,
+    icon_svg: Option<&str>,
+    host: Option<&str>,
+    size: f32,
+    ink: Color,
+) -> El {
+    if let UsageGlyph::Provider(provider) = glyph
+        && crate::plugin_icons::has_agent_provider_icon(provider)
+    {
+        return crate::plugin_icons::agent_provider_glyph_or(
+            provider,
+            host,
+            size,
+            ink,
+            &icons::GAUGE,
+        );
     }
+    if let Some(svg) = icon_svg.filter(|svg| paseo_plugin_ui::validate_icon_svg(svg)) {
+        let source = paseo_plugin_ui::PluginIcon::InlineSvg(svg.to_owned());
+        return crate::plugin_icons::glyph_with_fallback(
+            state,
+            Some(&source),
+            size,
+            ink,
+            &icons::GAUGE,
+        );
+    }
+    icon(&icons::GAUGE, size).color(ink)
 }
 
 /// A 6 pt usage meter (upstream `UsageMeter`): `surface3` track with a `fill` bar.
-fn meter(percent: f64, fill: Color, t: &Theme) -> El {
+pub(super) fn meter(percent: f64, fill: Color, t: &Theme) -> El {
     let fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
     let mut track = row().h(6.0).radius(3.0).fill(t.surface3).clip_rounded(3.0);
     if fraction > 0.0 {
@@ -1673,6 +2071,7 @@ fn footer_layout(sources: &[PinnedUsageSource], available: f32) -> UsageLayout {
 
 fn push_usage_source(
     line: &mut El,
+    state: &State,
     first: bool,
     source: &PinnedUsageSource,
     layout: UsageLayout,
@@ -1682,7 +2081,14 @@ fn push_usage_source(
         .key(format!("usage-source-{}", source.key))
         .gap(4.0)
         .center_y()
-        .child(icon(usage_glyph(source.glyph), metrics::ICON_SM).color(t.foreground_muted));
+        .child(usage_source_glyph(
+            state,
+            &source.glyph,
+            source.icon.as_deref(),
+            crate::state::displayed_host(state),
+            metrics::ICON_SM,
+            t.foreground_muted,
+        ));
     if !first {
         lead = lead.ml(12.0);
     }
@@ -1728,7 +2134,8 @@ fn push_usage_source(
     }
 }
 
-/// The footer's usage row (upstream `UsageSidebarItem`). Hidden when no report has a window.
+/// The footer's usage row (upstream `UsageSidebarItem`): the pinned values, or a plain 使用状況
+/// row when no report has a window. It opens the usage popover.
 fn usage_row(state: &State, t: &Theme) -> Option<El> {
     let lang = state.settings.lang();
     if !state.settings.usage_in_sidebar() {
@@ -1736,7 +2143,16 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
     }
     let sources = pinned_usage(&state.usage_reports, &state.settings.usage, lang);
     if sources.is_empty() {
-        return None;
+        return Some(
+            nav_row(
+                "sidebar-usage-row",
+                &icons::CIRCLE_GAUGE,
+                tr(lang, "使用状況"),
+                false,
+                t,
+            )
+            .on_press(toggle_usage_popover),
+        );
     }
     let summary = sources
         .iter()
@@ -1777,13 +2193,13 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
             .clip_rounded(0.);
         for source in &sources {
             let mut group = row().h(16.).center_y();
-            push_usage_source(&mut group, true, source, layout, t);
+            push_usage_source(&mut group, state, true, source, layout, t);
             groups.push_child(group);
         }
         return Some(line.child(groups));
     }
     for (index, source) in sources.iter().enumerate() {
-        push_usage_source(&mut line, index == 0, source, layout, t);
+        push_usage_source(&mut line, state, index == 0, source, layout, t);
     }
     Some(line)
 }
@@ -1814,7 +2230,7 @@ fn usage_pin_button(lang: Lang, key: String, pin: UsagePin, pins: &[UsagePin], t
     })
 }
 
-fn usage_pair(label: String, value: String, color: Color, t: &Theme) -> El {
+pub(super) fn usage_pair(label: String, value: String, color: Color, t: &Theme) -> El {
     row()
         .w_full()
         .center_y()
@@ -1862,6 +2278,7 @@ fn usage_metric(
 }
 
 fn usage_report_detail(
+    state: &State,
     lang: Lang,
     report: &UsageReportView,
     display: UsageDisplay,
@@ -1872,7 +2289,14 @@ fn usage_report_detail(
     let mut title = row()
         .gap(6.0)
         .center_y()
-        .child(icon(usage_glyph(report.glyph), metrics::ICON_SM).color(t.foreground_muted))
+        .child(usage_source_glyph(
+            state,
+            &report.glyph,
+            report.icon.as_deref(),
+            crate::state::displayed_host(state),
+            metrics::ICON_SM,
+            t.foreground_muted,
+        ))
         .child(
             text(report.source_label.clone())
                 .font(type_scale::base_medium())
@@ -2051,15 +2475,38 @@ fn usage_options(state: &State, t: &Theme) -> El {
                     ),
             )
             .on_press(|state: &mut State| {
+                // Hiding the summary removes the popover's trigger with it.
+                set_open_menu(state, None);
                 update_settings(state, |s| s.set_usage_in_sidebar(!s.usage_in_sidebar()))
             }),
+    )
+}
+
+/// The usage row as the trigger of the usage popover.
+fn usage_item(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let trigger = usage_row(state, t)?;
+    let open = state.open_menu == Some(ShellMenu::Usage);
+    let mut usage = Popover::new("usage-popover")
+        .label(tr(state.settings.lang(), "使用状況"))
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .width(320.0);
+    if open {
+        usage = usage.child(usage_details(state, t));
+    }
+    Some(
+        usage
+            .on_close(|state: &mut State| set_open_menu(state, None))
+            .build(kit, layer)
+            .w_full(),
     )
 }
 
 fn usage_details(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     // Leave room above the trigger for the surface padding, gutter and screen edge.
-    let available = rune::memo::layout_with("sidebar-footer-icons", |r| r[1]).unwrap_or(520.);
+    let available = rune::memo::layout_with("sidebar-usage-row", |r| r[1]).unwrap_or(520.);
     let mut body = col()
         .max_h((available - 48.).max(0.))
         .key("usage-details")
@@ -2124,6 +2571,7 @@ fn usage_details(state: &State, t: &Theme) -> El {
     let mut list = col().w_full().gap(14.);
     for report in reports {
         list.push_child(usage_report_detail(
+            state,
             lang,
             report,
             state.settings.usage.display_as,
@@ -2196,11 +2644,10 @@ fn footer_button(key: &str, glyph: &'static Icon, label: &str, size: f32, t: &Th
         )
 }
 
-/// The footer: the usage row over a separator, then upstream's icon line (add project, usage
-/// and hosts on the left; help and settings on the right).
+/// The footer: the usage row, then upstream's icon line (add project, hosts, schedules and
+/// archived on the left; help and settings on the right).
 fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
-    let usage_open = state.open_menu == Some(ShellMenu::Usage);
     let add_project = footer_button(
         "sidebar-add-project",
         &icons::FOLDER_PLUS,
@@ -2209,29 +2656,30 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         t,
     )
     .on_press(sidebar_actions::add_project);
-    let usage_button = footer_button(
-        "sidebar-usage",
-        &icons::CIRCLE_GAUGE,
-        tr(lang, "使用状況"),
+    let schedules = footer_button(
+        "sidebar-schedules",
+        &icons::CALENDAR_CLOCK,
+        tr(lang, "スケジュール"),
         metrics::ICON_MD,
         t,
     )
-    .expanded(usage_open)
-    .on_press(toggle_usage_popover);
-    let usage = Popover::new("usage-popover")
-        .label(tr(lang, "使用状況"))
-        .trigger(usage_button)
-        .open(usage_open)
-        .placement(Placement::TopStart)
-        .width(320.0);
-    let usage = if usage_open {
-        usage.child(usage_details(state, t))
-    } else {
-        usage
-    };
-    let usage = usage
-        .on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer);
+    .expanded(state.page == Page::Schedules)
+    .on_press(State::open_schedules);
+    let archived = footer_button(
+        "sidebar-archive",
+        &icons::ARCHIVE,
+        tr(lang, "アーカイブ済み"),
+        metrics::ICON_MD,
+        t,
+    )
+    .expanded(
+        state
+            .command_center
+            .as_ref()
+            .is_some_and(|center| center.tab == CommandTab::Archived),
+    )
+    .on_press_tx(command_center::open_archived);
+    let usage = usage_item(state, t, kit, layer);
     let help = help_menu(state, t, kit, layer);
     let icons_line = row()
         .key("sidebar-footer-icons")
@@ -2242,8 +2690,9 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .gap(2.0)
         .center_y()
         .child(add_project)
-        .child(usage)
         .child(host_picker(state, t, kit, layer))
+        .child(schedules)
+        .child(archived)
         .child(spacer())
         .child(help)
         .child(
@@ -2256,32 +2705,13 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             )
             .on_press(open_settings),
         );
-    let mut footer = col()
-        .key("sidebar-footer")
-        .w_full()
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
-    if let Some(usage_row) = usage_row(state, t) {
-        footer.push_child(
-            col()
-                .key("sidebar-footer-rows")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .gap(2.0)
-                .child(usage_row),
-        );
-        footer.push_child(separator(t));
+    let mut footer = col().key("sidebar-footer").w_full().pt(1.0);
+    let rows = |key: &str, child: El| col().key(key).w_full().px(8.0).py(6.0).mb(1.0).child(child);
+    if let Some(usage) = usage {
+        footer.push_child(rows("sidebar-footer-rows", usage));
     }
     if let Some(update_row) = update_row(state, t) {
-        footer.push_child(
-            col()
-                .key("sidebar-footer-update")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .child(update_row),
-        );
-        footer.push_child(separator(t));
+        footer.push_child(rows("sidebar-footer-update", update_row));
     }
     footer.child(icons_line)
 }

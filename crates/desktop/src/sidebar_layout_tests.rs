@@ -166,6 +166,7 @@ fn two_host_state() -> State {
     state.host_directories.insert(
         "remote".into(),
         HostWorkspaceDirectory {
+            machine_kind: None,
             workspaces: vec![Workspace {
                 id: "ws-remote".into(),
                 name: "remote".into(),
@@ -295,14 +296,17 @@ fn collapsed_sections_hide_rows_but_allow_external_selection() {
 fn display_menu_and_settings_share_preferences() {
     let mut rt = runtime(State::default());
     click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-sort");
     assert!(rt.find("sidebar-sort-status").is_none());
     click(&mut rt, "sidebar-sort-manual");
     assert_eq!(rt.state.sidebar_layout.effective_sort(), Sort::Manual);
     click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-grouping");
     click(&mut rt, "sidebar-grouping-none");
     assert_eq!(rt.state.sidebar_layout.effective_sort(), Sort::Created);
     assert_eq!(rt.state.prefs.sidebar_layout().sort, Sort::Manual);
     click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-sort");
     assert!(rt.find("sidebar-sort-manual").is_none());
     click(&mut rt, "sidebar-sort-status-change");
     assert_eq!(rt.state.sidebar_layout.sort, Sort::StatusChange);
@@ -340,6 +344,122 @@ fn display_menu_and_settings_share_preferences() {
     assert_eq!(saved.width, 320.);
     assert!(saved.show_background);
     assert_eq!(saved.sort, Sort::StatusChange);
+}
+
+#[test]
+fn display_menu_switches_row_items_checks_title_and_trailing() {
+    use crate::preferences::{
+        SidebarChecksDisplay, SidebarWorkspaceTrailing, WorkspaceTitleSource,
+    };
+    let mut rt = runtime(State::default());
+    assert!(rt.find("workspace-ws-paseo-branch").is_none());
+    click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-show");
+    for item in [
+        "branch",
+        "project",
+        "host",
+        "changeRequest",
+        "services",
+        "labels",
+        "waitingCount",
+        "heartbeats",
+    ] {
+        let key = format!("sidebar-row-item-{item}");
+        assert!(rt.find(&key).is_some(), "{key}");
+    }
+
+    // A row item toggles in place: the page stays open for the next one.
+    click(&mut rt, "sidebar-row-item-branch");
+    assert!(rt.state.prefs.app_settings().sidebar_row_items.branch);
+    assert!(rt.find("workspace-ws-paseo-branch").is_some());
+    click(&mut rt, "sidebar-row-item-changeRequest");
+    assert!(rt.find("workspace-ws-awayuki-spec-pr").is_none());
+
+    // The trailing slot holds one thing; choosing it again empties the slot.
+    click(&mut rt, "sidebar-trailing-diff");
+    assert!(rt.find("workspace-ws-paseo-diff").is_some());
+    click(&mut rt, "sidebar-trailing-diff");
+    assert_eq!(
+        rt.state.prefs.app_settings().sidebar_workspace_trailing,
+        SidebarWorkspaceTrailing::None
+    );
+
+    click(&mut rt, "sidebar-display-checks");
+    click(&mut rt, "sidebar-checks-none");
+    assert_eq!(
+        rt.state.prefs.app_settings().sidebar_checks_display,
+        SidebarChecksDisplay::None
+    );
+    assert!(rt.state.open_menu.is_none());
+    assert!(rt.find("workspace-ws-awayuki-spec-checks").is_none());
+
+    click(&mut rt, "sidebar-display");
+    assert!(rt.find("sidebar-row-item-branch").is_none());
+    click(&mut rt, "sidebar-display-title");
+    click(&mut rt, "sidebar-title-branch");
+    assert_eq!(
+        rt.state.prefs.app_settings().workspace_title_source,
+        WorkspaceTitleSource::Branch
+    );
+}
+
+#[test]
+fn project_filter_narrows_pinned_rows_and_ignores_hidden_projects() {
+    let mut state = two_host_state();
+    state.workspaces[0].pinned_at = Some("2026-01-01T00:00:00Z".into());
+    let mut rt = runtime(state);
+    click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-project-filter");
+    click(&mut rt, "sidebar-project-filter-remote-view-key");
+    assert_eq!(
+        rt.state.prefs.sidebar_layout().project_filters,
+        ["remote-view-key"]
+    );
+    assert!(rt.find("workspace-ws-local").is_none());
+    assert!(rt.find("workspace-remote-ws-remote").is_some());
+
+    // A stored project that is no longer visible filters nothing but stays stored.
+    rt.state.set_sidebar_project_filters(vec!["gone".into()]);
+    rt.frame(0.016);
+    assert_eq!(visible_row_ids(&rt.state), ["ws-local", "ws-remote"]);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert!(rt.find("workspace-ws-local").is_some());
+    assert!(rt.find("workspace-remote-ws-remote").is_some());
+    assert_eq!(rt.state.sidebar_layout.project_filters, ["gone"]);
+
+    click(&mut rt, "sidebar-project-filter-all");
+    assert!(rt.state.sidebar_layout.project_filters.is_empty());
+}
+
+#[test]
+fn label_filter_narrows_rows_and_the_empty_state_clears_it() {
+    let mut state = two_host_state();
+    crate::sidebar_labels::scene(&mut state, "ws-local", false);
+    state.open_menu = None;
+    state.workspaces[0].labels = vec!["test".into()];
+    let mut rt = runtime(state);
+    click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-labels");
+    click(&mut rt, "sidebar-label-filter-test");
+    assert!(rt.find("workspace-ws-local").is_some());
+    assert!(rt.find("workspace-remote-ws-remote").is_none());
+    click(&mut rt, "sidebar-label-filter-test");
+    click(&mut rt, "sidebar-label-filter-unlabelled");
+    assert!(rt.find("workspace-ws-local").is_none());
+    assert!(rt.find("workspace-remote-ws-remote").is_some());
+
+    crate::state::set_open_menu(&mut rt.state, None);
+    rt.state.set_sidebar_label_filters(vec!["nobody".into()]);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert!(visible_row_ids(&rt.state).is_empty());
+    click(&mut rt, "sidebar-empty-clear-filters");
+    assert!(rt.state.prefs.sidebar_layout().label_filters.is_empty());
+    assert_eq!(visible_row_ids(&rt.state), ["ws-local", "ws-remote"]);
+    assert!(rt.find("sidebar-empty-clear-filters").is_none());
 }
 
 #[test]
@@ -451,6 +571,7 @@ fn rows_with_the_same_workspace_id_on_two_hosts_keep_distinct_keys() {
     state.host_directories.insert(
         "remote".into(),
         HostWorkspaceDirectory {
+            machine_kind: None,
             workspaces: vec![Workspace {
                 id: "shared".into(),
                 name: "remote".into(),

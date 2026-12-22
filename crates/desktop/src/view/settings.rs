@@ -13,6 +13,7 @@ mod devices;
 mod gallery;
 mod general;
 pub(super) mod host;
+mod host_appearance;
 mod notifications;
 mod projects;
 mod providers;
@@ -24,21 +25,25 @@ mod workspaces;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 
-use super::{Chrome, ScrollBarExt, error_banner};
+use super::{Chrome, ScrollBarExt, action_button, error_banner};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::plugin_view::contribution_lines;
 use crate::sidebar_layout::{Grouping, Sort};
 use crate::state::{
     ConnectionStatus, MOCK_COUNTER_PANEL_TITLE, MOCK_COUNTER_PLUGIN_ID, PluginActionKind,
-    PluginActionState, PluginActionStatus, PluginInstallation, PluginLogRequestState,
-    PluginLogStream, PluginStatus, SettingsSection, State, close_settings, reload_plugin,
-    select_plugin, select_settings_section, toggle_plugin,
+    PluginActionState, PluginActionStatus, PluginHealthDetail, PluginHealthSignalDetail,
+    PluginInstallation, PluginLogRequestState, PluginLogStream, PluginPageTab,
+    PluginRegistryDetail, PluginRegistryEntry, PluginReviewDetail, PluginReviewItemDetail,
+    PluginRevisionDetail, PluginStatus, SettingsSection, State, close_plugin_page, close_settings,
+    reload_plugin, select_plugin, select_settings_section, toggle_plugin,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
 /// Upstream `PageLayout`'s maximum width for a settings detail page.
 const PAGE_MAX_WIDTH: f32 = 720.0;
+const PLUGIN_PAGE_WIDE_MAX_WIDTH: f32 = 1080.0;
+const PLUGIN_PAGE_SIDEBAR_WIDTH: f32 = 284.0;
 
 pub(super) fn settings_page(
     state: &State,
@@ -121,9 +126,14 @@ pub(super) fn settings_page(
     if let Some(error) = &state.visible_error {
         detail.push_child(error_banner(error, t));
     }
+    let scroll_key = if state.settings_section == SettingsSection::Plugins && state.plugin_page {
+        "plugin-page-scroll"
+    } else {
+        "settings-scroll"
+    };
     detail.push_child(
         col()
-            .key("settings-scroll")
+            .key(scroll_key)
             .w_full()
             .grow(1.0)
             .shrink()
@@ -504,6 +514,71 @@ pub(crate) fn sidebar_sorts(grouping: Grouping) -> &'static [(Sort, &'static str
     }
 }
 
+use crate::preferences::{
+    SidebarChecksDisplay as Checks, SidebarRowItems, SidebarWorkspaceTrailing as Trailing,
+    WorkspaceTitleSource,
+};
+
+pub(crate) const SIDEBAR_TITLE_SOURCES: &[(WorkspaceTitleSource, &str, &str)] = &[
+    (WorkspaceTitleSource::Title, "title", "タイトル"),
+    (WorkspaceTitleSource::Branch, "branch", "ブランチ名"),
+];
+
+/// A label whose English differs from the shared table's ("Projects", "Pull requests").
+type Label = (&'static str, &'static str);
+type RowItem = fn(&mut SidebarRowItems) -> &mut bool;
+
+/// Each row item's key, label, icon and preference, in upstream's `SIDEBAR_ROW_ITEMS` order.
+pub(crate) const SIDEBAR_ROW_ITEMS: &[(&str, Label, &str, RowItem)] = &[
+    ("branch", ("ブランチ", "Branch"), "git-branch", |i| {
+        &mut i.branch
+    }),
+    (
+        "project",
+        ("プロジェクト", "Project"),
+        "folder",
+        |i| &mut i.project,
+    ),
+    ("host", ("ホスト", "Host"), "server", |i| &mut i.host),
+    (
+        "changeRequest",
+        ("プルリクエスト", "Pull request"),
+        "git-pull-request",
+        |i| &mut i.change_request,
+    ),
+    ("services", ("サービス", "Services"), "globe", |i| {
+        &mut i.services
+    }),
+    ("labels", ("ラベル", "Labels"), "tag", |i| &mut i.labels),
+    (
+        "waitingCount",
+        ("待機数", "Waiting count"),
+        "hourglass",
+        |i| &mut i.waiting_count,
+    ),
+    (
+        "heartbeats",
+        ("ハートビート", "Heartbeats"),
+        "heart-pulse",
+        |i| &mut i.heartbeats,
+    ),
+];
+
+pub(crate) const SIDEBAR_CHECKS: &[(Checks, &str, Label)] = &[
+    (
+        Checks::IconAndText,
+        "iconAndText",
+        ("アイコンとテキスト", "Icon and text"),
+    ),
+    (Checks::Icon, "icon", ("アイコンのみ", "Icon only")),
+    (Checks::None, "none", ("非表示", "Hidden")),
+];
+
+pub(crate) const SIDEBAR_TRAILING: &[(Trailing, &str, &str)] = &[
+    (Trailing::Diff, "diff", "差分統計"),
+    (Trailing::Timestamp, "timestamp", "最終アクティビティ"),
+];
+
 fn sidebar_choices<T: Copy + Eq + 'static>(
     lang: Lang,
     key: &str,
@@ -615,35 +690,21 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
         t,
     ));
 
-    use crate::preferences::{
-        SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing,
-        WorkspaceTitleSource as Title,
-    };
+    use crate::i18n::tr_en;
     use crate::state::update_settings;
     let settings = &state.settings;
     rows.push(sidebar_choices(
         lang,
         "settings-sidebar-title",
-        "Title",
+        tr(lang, "タイトル"),
         settings.workspace_title_source,
-        &[
-            (Title::Title, "title", "Title"),
-            (Title::Branch, "branch", "Branch name"),
-        ],
+        SIDEBAR_TITLE_SOURCES,
         |state, value| update_settings(state, |s| s.workspace_title_source = value),
         t,
     ));
-    type Item = fn(&mut crate::preferences::SidebarRowItems) -> &mut bool;
-    let items: [(&str, &str, Item); 6] = [
-        ("branch", "Branch", |i| &mut i.branch),
-        ("project", "Project", |i| &mut i.project),
-        ("host", "Host", |i| &mut i.host),
-        ("changeRequest", "Pull request", |i| &mut i.change_request),
-        ("services", "Services", |i| &mut i.services),
-        ("labels", "Labels", |i| &mut i.labels),
-    ];
     let mut current = settings.sidebar_row_items;
-    for (key, label, item) in items {
+    for &(key, (ja, en), _, item) in SIDEBAR_ROW_ITEMS {
+        let label = tr_en(lang, ja, en);
         let enabled = *item(&mut current);
         let control = switch(
             format!("settings-sidebar-{key}"),
@@ -657,35 +718,28 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
         );
         rows.push(setting_row(label, None, Some(control), t));
     }
+    let checks: Vec<_> = SIDEBAR_CHECKS
+        .iter()
+        .map(|&(value, slug, (ja, en))| (value, slug, tr_en(lang, ja, en)))
+        .collect();
     rows.push(sidebar_choices(
         lang,
         "settings-sidebar-checks",
-        "Checks",
+        tr(lang, "チェック"),
         settings.sidebar_checks_display,
-        &[
-            (Checks::IconAndText, "iconAndText", "Icon and text"),
-            (Checks::Icon, "icon", "Icon only"),
-            (Checks::None, "none", "Hidden"),
-        ],
+        &checks,
         |state, value| update_settings(state, |s| s.sidebar_checks_display = value),
         t,
     ));
-    for (choice, key, label) in [
-        (Trailing::Timestamp, "timestamp", "Last activity"),
-        (Trailing::Diff, "diff", "Diff stats"),
-    ] {
-        let enabled = settings.sidebar_workspace_trailing == choice;
+    for &(choice, key, label) in SIDEBAR_TRAILING {
+        let label = tr(lang, label);
         let control = switch(
             format!("settings-sidebar-{key}"),
             label,
-            enabled,
+            settings.sidebar_workspace_trailing == choice,
             false,
             t,
-            move |state| {
-                update_settings(state, |s| {
-                    s.sidebar_workspace_trailing = if enabled { Trailing::None } else { choice };
-                });
-            },
+            move |state| update_settings(state, |s| s.toggle_sidebar_trailing(choice)),
         );
         rows.push(setting_row(label, None, Some(control), t));
     }
@@ -812,6 +866,27 @@ fn remote_placeholder(message: &str, t: &Theme) -> El {
 
 fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
+    if state.managed_host.is_some() {
+        let mut page = page(
+            "plugin-panel",
+            tr(lang, "プラグイン"),
+            Some(tr(lang, "プラグインはホストとアプリ内で分離されずに実行されます。信頼できるコードのみインストールしてください。")),
+            t,
+        )
+        .label(tr(lang, "プラグイン設定"));
+        page = page.child(gallery::remote_controls(state, t));
+        return page.child(gallery::remote_installed(state, t));
+    }
+
+    if state.plugin_page
+        && let Some(plugin) = state
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == state.selected_plugin)
+    {
+        return plugin_detail_page(state, plugin, t, kit, layer);
+    }
+
     let mut page = page(
         "plugin-panel",
         tr(lang, "プラグイン"),
@@ -819,12 +894,6 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
         t,
     )
     .label(tr(lang, "プラグイン設定"));
-
-    if state.managed_host.is_some() {
-        return page
-            .child(gallery::remote_controls(state, t))
-            .child(gallery::remote_installed(state, t));
-    }
 
     if state.live_mode && !state.is_connected() {
         page.push_child(
@@ -861,33 +930,227 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
         return page.child(gallery::discover(state, t));
     }
 
-    let mut selected = None;
-    let rows: Vec<_> = state
+    let matching: Vec<&PluginInstallation> = state
         .plugins
         .iter()
-        .filter(|plugin| {
-            let description = state
-                .plugin_descriptions
-                .get(&plugin.id)
-                .map_or("", String::as_str);
-            state.matches_plugin_search(&plugin.id, &plugin.title, description)
-        })
-        .map(|plugin| {
-            let is_selected = state.selected_plugin == plugin.id;
-            if is_selected {
-                selected = Some(plugin);
-            }
-            plugin_row(state, plugin, is_selected, t)
+        .filter(|plugin| matches_installed_query(state, plugin))
+        .collect();
+    let updates: Vec<(&PluginInstallation, &paseo_protocol::PluginUpdatePreview)> = matching
+        .iter()
+        .filter_map(|plugin| {
+            let preview = local_plugin_update(state, plugin)?;
+            Some((*plugin, preview))
         })
         .collect();
-    let mut installed = col()
+    if !updates.is_empty() {
+        page.push_child(plugin_updates_section(state, &updates, t));
+    }
+    if let Some(error) = &state.plugin_update_preview_error {
+        page.push_child(message_row(
+            "plugin-update-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    }
+    page.push_child(plugin_installed_section(state, &matching, t));
+    page
+}
+
+fn local_plugin_update<'a>(
+    state: &'a State,
+    plugin: &PluginInstallation,
+) -> Option<&'a paseo_protocol::PluginUpdatePreview> {
+    state
+        .plugin_updates
+        .get(&plugin.id)
+        .filter(|preview| preview.outcome == paseo_protocol::PluginUpdatePreviewOutcome::Update)
+}
+
+fn can_manage_plugins(state: &State) -> bool {
+    state.live_mode
+        && state.is_connected()
+        && !state.plugin_busy
+        && !state.plugin_update_pending
+        && !state
+            .plugin_actions
+            .values()
+            .any(PluginActionState::in_flight)
+}
+
+fn short_plugin_revision(revision: &str) -> String {
+    if revision.len() >= 40 && revision.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        revision[..7].to_owned()
+    } else {
+        revision.to_owned()
+    }
+}
+
+fn update_target_label(target: Option<&serde_json::Value>) -> Option<String> {
+    let target = target?;
+    target
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            target
+                .get("commit")
+                .and_then(serde_json::Value::as_str)
+                .map(short_plugin_revision)
+        })
+}
+
+fn plugin_updates_section(
+    state: &State,
+    updates: &[(&PluginInstallation, &paseo_protocol::PluginUpdatePreview)],
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let proposals: Vec<serde_json::Value> = updates
+        .iter()
+        .filter_map(|(_, preview)| preview.proposal.clone())
+        .collect();
+    let can_update = can_manage_plugins(state) && !proposals.is_empty();
+    let all_proposals = proposals.clone();
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .mb(12.0)
+        .child(
+            text(tr(lang, "アップデート"))
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .grow(1.0),
+        )
+        .child(action_button(
+            "plugin-updates-all",
+            tr(lang, "すべてアップデート"),
+            "Update all",
+            can_update,
+            t.surface3,
+            t.foreground,
+            move |s, _| s.apply_plugin_updates(all_proposals.clone()),
+        ));
+    let rows: Vec<El> = updates
+        .iter()
+        .map(|(plugin, preview)| plugin_update_row(state, plugin, preview, t))
+        .collect();
+    col()
+        .key("plugin-updates")
+        .w_full()
+        .mb(24.0)
+        .child(header)
+        .child(card("plugin-update-list", rows, t).role("list"))
+}
+
+fn plugin_update_row(
+    state: &State,
+    plugin: &PluginInstallation,
+    preview: &paseo_protocol::PluginUpdatePreview,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let select_id = plugin.id.clone();
+    let current = preview
+        .current
+        .as_ref()
+        .and_then(|value| value.get("currentRevision"))
+        .and_then(serde_json::Value::as_str)
+        .map(short_plugin_revision);
+    let target = update_target_label(preview.target.as_ref());
+    let meta = match (current, target) {
+        (Some(current), Some(target)) => format!("{current} → {target}"),
+        (None, Some(target)) => target,
+        (Some(current), None) => current,
+        (None, None) => plugin.source.clone(),
+    };
+    let description = plugin_description(state, plugin);
+    let mut text_column = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(plugin.title.clone())
+            .font(type_scale::base())
+            .color(t.foreground)
+            .w_full()
+            .truncate(),
+    );
+    if let Some(description) = description {
+        text_column.push_child(
+            text(description)
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .w_full()
+                .truncate(),
+        );
+    }
+    text_column.push_child(
+        text(meta)
+            .font(type_scale::sm())
+            .color(t.foreground_extra_muted)
+            .w_full()
+            .truncate(),
+    );
+    let proposal = preview.proposal.clone();
+    let button = action_button(
+        format!("plugin-update-{}", plugin.id),
+        tr(lang, "アップデート"),
+        "Update",
+        can_manage_plugins(state) && proposal.is_some(),
+        t.surface3,
+        t.foreground,
+        move |s, _| {
+            if let Some(proposal) = proposal.clone() {
+                s.apply_plugin_updates(vec![proposal]);
+            }
+        },
+    );
+    row()
+        .key(format!("plugin-update-row-{}", plugin.id))
+        .role("group")
+        .label(trf(lang, "プラグイン {0}", &[&plugin.title]))
+        .w_full()
+        .pr(12.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            row()
+                .key(format!("plugin-update-open-{}", plugin.id))
+                .role("button")
+                .label(plugin.title.clone())
+                .focusable(true)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .py(16.0)
+                .pl(16.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    plugin_tile(state, plugin, 32.0, t)
+                        .key(format!("plugin-update-icon-{}", plugin.id)),
+                )
+                .child(text_column)
+                .on_press(move |state: &mut State| select_plugin(state, &select_id)),
+        )
+        .child(button)
+        .child(icon(&icons::CHEVRON_RIGHT, metrics::ICON_MD).color(t.foreground_extra_muted))
+}
+
+fn plugin_installed_section(state: &State, plugins: &[&PluginInstallation], t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let mut section_col = col()
         .key("plugin-list-section")
         .role("tabpanel")
         .label(tr(lang, "インストール済み"))
         .w_full()
-        .mb(24.0);
-    if rows.is_empty() {
-        installed.push_child(
+        .mb(24.0)
+        .child(
+            text(tr(lang, "インストール済み"))
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .mb(12.0),
+        );
+    if plugins.is_empty() {
+        section_col.push_child(
             text(if state.plugins.is_empty() {
                 tr(lang, "設定済みプラグインはありません")
             } else {
@@ -900,17 +1163,17 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
             .wrap(),
         );
     } else {
-        installed.push_child(
+        let rows: Vec<_> = plugins
+            .iter()
+            .map(|plugin| plugin_row(state, plugin, false, t))
+            .collect();
+        section_col.push_child(
             card("plugin-list", rows, t)
                 .role("list")
                 .label(tr(lang, "インストール済みプラグイン")),
         );
     }
-    page.push_child(installed);
-    if let Some(plugin) = selected {
-        page.push_child(plugin_detail(state, plugin, t));
-    }
-    page
+    section_col
 }
 
 fn status_label(lang: Lang, status: PluginStatus) -> &'static str {
@@ -921,19 +1184,95 @@ fn status_label(lang: Lang, status: PluginStatus) -> &'static str {
     }
 }
 
-/// A 32 pt (or 48 pt on the detail header) tile with the plugin's initial, as upstream draws a
-/// plugin without a listing icon.
-fn plugin_tile(plugin: &PluginInstallation, size: f32, t: &Theme) -> El {
-    let initial = plugin
-        .title
+/// A 32 pt (or 48 pt on the detail header) plugin tile. Shows the registry listing icon when one
+/// exists, then the plugin manifest's icon, and falls back to the initial on a neutral tile.
+fn plugin_tile(state: &State, plugin: &PluginInstallation, size: f32, t: &Theme) -> El {
+    let icon = plugin_registry_entry(state, plugin)
+        .and_then(|entry| entry.icon.as_deref())
+        .map(str::trim)
+        .filter(|icon| !icon.is_empty())
+        .or_else(|| {
+            plugin
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|icon| !icon.is_empty())
+        });
+    plugin_icon_tile(state, &plugin.title, icon, Some(&plugin.directory), size, t)
+}
+
+fn plugin_host_id(state: &State) -> Option<&str> {
+    state
+        .managed_host
+        .as_deref()
+        .or_else(|| crate::state::host_id(state))
+}
+
+fn plugin_icon_tile(
+    state: &State,
+    name: &str,
+    icon: Option<&str>,
+    directory: Option<&str>,
+    size: f32,
+    t: &Theme,
+) -> El {
+    let radius = if size > 40.0 { 12.0 } else { 8.0 };
+    if let Some(icon) = icon.map(str::trim).filter(|icon| !icon.is_empty()) {
+        let web = icon.starts_with("https://")
+            || icon.starts_with("http://")
+            || icon.starts_with("data:image/");
+        let image = if web {
+            state
+                .compose
+                .plugin_media_images
+                .resolver(9_100_000, None, "", state)(icon)
+        } else if let Some(directory) = directory {
+            let relative = std::path::Path::new(icon);
+            let safe_relative = !relative.is_absolute()
+                && relative.components().all(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                });
+            let local = (safe_relative && state.managed_host.is_none())
+                .then(|| std::path::Path::new(directory).join(relative))
+                .filter(|path| path.is_file())
+                .map(|path| path.to_string_lossy().into_owned());
+            if let Some(path) = local {
+                state
+                    .compose
+                    .plugin_media_images
+                    .local_resolver(9_100_000, state)(&path)
+            } else {
+                plugin_host_id(state).and_then(|server_id| {
+                    state.compose.plugin_media_images.resolver(
+                        9_100_000,
+                        Some(server_id),
+                        directory,
+                        state,
+                    )(icon)
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(image) = image {
+            return el()
+                .size(size, size)
+                .radius(radius)
+                .clip_rounded(radius)
+                .pixels(image.pixels());
+        }
+    }
+    let initial = name
         .chars()
         .next()
-        .or_else(|| plugin.id.chars().next())
         .map(|ch| ch.to_uppercase().collect::<String>())
         .unwrap_or_default();
     el().size(size, size)
         .center()
-        .radius(if size > 40.0 { 12.0 } else { 8.0 })
+        .radius(radius)
         .fill(t.surface2)
         .border(1.0, t.border)
         .child(
@@ -957,8 +1296,84 @@ fn compatibility_error<'a>(state: &'a State, plugin: &PluginInstallation) -> Opt
         .filter(|message| crate::plugin_panel::is_app_requirement_error(message))
 }
 
-/// Upstream `PluginRow`: tile, name with a 失敗 badge, the source (or the error) and the
-/// operation status, then the reload button and the enable switch.
+fn plugin_registry_entry<'a>(
+    state: &'a State,
+    plugin: &PluginInstallation,
+) -> Option<&'a PluginRegistryEntry> {
+    let registry_id = plugin.registry_id.as_deref()?;
+    state
+        .plugin_registry
+        .as_ref()?
+        .iter()
+        .find(|entry| entry.id == registry_id)
+}
+
+/// Upstream `installedPluginDescription`: the listing's localized description first, then the
+/// plugin's own.
+pub(crate) fn plugin_description(state: &State, plugin: &PluginInstallation) -> Option<String> {
+    let locale = crate::state::registry_locale(state.settings.lang());
+    plugin_registry_entry(state, plugin)
+        .map(|entry| entry.localized_description(locale).to_owned())
+        .filter(|description| !description.trim().is_empty())
+        .or_else(|| {
+            plugin
+                .description
+                .clone()
+                .filter(|description| !description.trim().is_empty())
+        })
+        .or_else(|| {
+            state
+                .plugin_descriptions
+                .get(&plugin.id)
+                .cloned()
+                .filter(|description| !description.trim().is_empty())
+        })
+}
+
+/// Upstream `matchesInstalledQuery`: the plugin's id, name and description, plus the listing's
+/// localized name and description.
+pub(crate) fn matches_installed_query(state: &State, plugin: &PluginInstallation) -> bool {
+    let own_description = plugin
+        .description
+        .as_deref()
+        .or_else(|| {
+            state
+                .plugin_descriptions
+                .get(&plugin.id)
+                .map(String::as_str)
+        })
+        .unwrap_or_default();
+    if state.matches_plugin_search(&plugin.id, &plugin.title, own_description) {
+        return true;
+    }
+    let locale = crate::state::registry_locale(state.settings.lang());
+    plugin_registry_entry(state, plugin).is_some_and(|entry| {
+        state.matches_plugin_search(
+            "",
+            entry.localized_title(locale),
+            entry.localized_description(locale),
+        )
+    })
+}
+
+pub(crate) fn plugin_meta(state: &State, plugin: &PluginInstallation) -> String {
+    if let Some(entry) = plugin_registry_entry(state, plugin) {
+        // Upstream `installedMeta`: the installed revision, never the registry's pin.
+        let author = entry.author.as_deref();
+        let version = (!plugin.version.is_empty()).then_some(plugin.version.as_str());
+        return match (author, version) {
+            (Some(author), Some(version)) => format!("{author} · {version}"),
+            (Some(author), None) => author.to_owned(),
+            (None, Some(version)) => version.to_owned(),
+            (None, None) => plugin.source.clone(),
+        };
+    }
+    plugin.source.clone()
+}
+
+/// Upstream `PluginRow`: tile, name with a 失敗 badge, the description, the source (or the
+/// error) and the operation status, then the reload button, the enable switch and the chevron
+/// that opens the plugin's own page.
 fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Theme) -> El {
     let lang = state.settings.lang();
     let (compatibility_error, operation) = if state.managed_host.is_some() {
@@ -982,8 +1397,13 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
     let error = compatibility_error.or(plugin.error.as_ref());
     let failed = plugin.status == PluginStatus::Failed || error.is_some();
 
+    let name_text = if state.managed_host.is_some() {
+        display_title.clone()
+    } else {
+        plugin.title.clone()
+    };
     let mut name_line = row().w_full().gap(8.0).center_y().child(
-        text(display_title.clone())
+        text(name_text)
             .font(type_scale::base())
             .color(t.foreground)
             .shrink()
@@ -1011,7 +1431,17 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
         .gap(2.0)
         .child(name_line);
     if state.managed_host.is_some() {
-        return gallery::remote_row(lang, plugin, text_column, t);
+        return gallery::remote_row(state, lang, plugin, text_column, t);
+    }
+    if let Some(description) = plugin_description(state, plugin) {
+        text_column.push_child(
+            text(description)
+                .key(format!("plugin-description-{}", plugin.id))
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .w_full()
+                .truncate(),
+        );
     }
     match error {
         Some(error) => text_column.push_child(
@@ -1025,7 +1455,8 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
                 .max_lines(2),
         ),
         None => text_column.push_child(
-            text(plugin.source.clone())
+            text(plugin_meta(state, plugin))
+                .key(format!("plugin-meta-{}", plugin.id))
                 .font(type_scale::sm())
                 .color(t.foreground_extra_muted)
                 .w_full()
@@ -1051,7 +1482,7 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
         .role("group")
         .label(trf(lang, "プラグイン {0}", &[&plugin.title]))
         .w_full()
-        .pr(16.0)
+        .pr(12.0)
         .gap(12.0)
         .center_y()
         .fill(if selected {
@@ -1074,12 +1505,20 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
                 .pl(16.0)
                 .gap(12.0)
                 .center_y()
-                .child(plugin_tile(plugin, 32.0, t))
+                .child(
+                    plugin_tile(state, plugin, 32.0, t)
+                        .key(format!("plugin-installed-icon-{}", plugin.id)),
+                )
                 .child(text_column)
                 .on_press(move |state: &mut State| select_plugin(state, &select_id)),
         )
         .child(reload_button(lang, plugin, live_mode, controls_disabled, t))
         .child(plugin_switch(lang, plugin, controls_disabled, t))
+        .child(
+            icon(&icons::CHEVRON_RIGHT, metrics::ICON_MD)
+                .key(format!("plugin-chevron-{}", plugin.id))
+                .color(t.foreground_extra_muted),
+        )
 }
 
 fn operation_status(
@@ -1195,7 +1634,7 @@ pub(crate) fn switch(
         .checked(enabled)
         .disabled(disabled)
         .focusable(!disabled)
-        .w(36.0)
+        .w(34.0)
         .h(20.0)
         .padding(2.0)
         .radius(10.0)
@@ -1206,7 +1645,7 @@ pub(crate) fn switch(
             el().size(16.0, 16.0)
                 .radius(8.0)
                 .fill(Color::WHITE)
-                .ml(if enabled { 16.0 } else { 0.0 }),
+                .ml(if enabled { 14.0 } else { 0.0 }),
         );
     if disabled {
         toggle
@@ -1215,7 +1654,1835 @@ pub(crate) fn switch(
     }
 }
 
-/// The selected plugin: its identity, installation details, client runtime and log tail.
+fn plugin_detail_page(
+    state: &State,
+    plugin: &PluginInstallation,
+    t: &Theme,
+    kit: &rune_kit::Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let lang = state.settings.lang();
+    gallery::dialogs(state, t, kit, layer);
+    let registry = plugin_registry_entry(state, plugin).cloned();
+    let max_width = if registry.is_some() {
+        PLUGIN_PAGE_WIDE_MAX_WIDTH
+    } else {
+        PAGE_MAX_WIDTH
+    };
+    let back = row()
+        .key("plugin-page-back")
+        .role("button")
+        .label(tr(lang, "プラグインに戻る"))
+        .focusable(true)
+        .center_y()
+        .gap(6.0)
+        .mb(16.0)
+        .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
+        .child(
+            text(tr(lang, "プラグインに戻る"))
+                .font(type_scale::base())
+                .color(t.foreground_muted),
+        )
+        .on_press(|state: &mut State| close_plugin_page(state));
+    let mut page = col()
+        .key("plugin-panel")
+        .role("region")
+        .label(tr(lang, "プラグイン"))
+        .w_full()
+        .max_w(max_width)
+        .px(16.0)
+        .pt(24.0)
+        .pb(16.0)
+        .child(back);
+    if state.live_mode && !state.is_connected() {
+        page.push_child(plugin_host_offline_alert(state, t));
+    }
+    match registry {
+        Some(entry) => page.child(listed_plugin_page(state, plugin, &entry, t)),
+        None => page.child(plugin_detail(state, plugin, t)),
+    }
+}
+
+fn plugin_host_offline_alert(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    col()
+        .key("plugin-host-offline")
+        .role("alert")
+        .label(tr(lang, "プラグインホストはオフラインです"))
+        .w_full()
+        .mb(24.0)
+        .padding(16.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(t.status_warning_tint)
+        .child(
+            text(tr(lang, "プラグインホストはオフラインです"))
+                .font(type_scale::base_medium())
+                .color(t.foreground),
+        )
+        .child(
+            text(tr(
+                lang,
+                "プラグインを管理するにはホストに再接続してください。",
+            ))
+            .font(type_scale::sm())
+            .color(t.foreground_muted)
+            .w_full()
+            .wrap(),
+        )
+}
+
+fn plugin_tile_url(state: &State, name: &str, icon_url: Option<&str>, size: f32, t: &Theme) -> El {
+    plugin_icon_tile(state, name, icon_url, None, size, t)
+}
+
+fn listed_plugin_page(
+    state: &State,
+    plugin: &PluginInstallation,
+    entry: &PluginRegistryEntry,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let detail_result = state.plugin_registry_details.get(&entry.id);
+    let detail = detail_result.and_then(|result| result.as_ref().ok());
+    let detail_error = detail_result.and_then(|result| result.as_ref().err());
+    let detail_loading = state.plugin_registry_detail_pending.contains(&entry.id)
+        || (detail_result.is_none() && state.live_mode && state.is_connected());
+    let screens = state.plugin_settings_screens();
+    let has_settings = !screens.is_empty();
+    let active_tab = if state.plugin_page_tab == PluginPageTab::Settings && !has_settings {
+        PluginPageTab::Overview
+    } else {
+        state.plugin_page_tab
+    };
+    let history_count = detail.map(|detail| detail.history.len()).unwrap_or(0);
+    let appearance = crate::theme::appearance_revision();
+    let mut root = col()
+        .key(format!("plugin-detail-{}", plugin.id))
+        .role("group")
+        .label(trf(lang, "{0} の詳細", &[&plugin.title]))
+        .w_full()
+        .gap(24.0);
+
+    let runtime_error = state
+        .plugin_runtime_snapshots
+        .iter()
+        .find(|runtime| runtime.plugin_id == plugin.id)
+        .and_then(|runtime| runtime.error.clone());
+    let operation = state
+        .plugin_actions
+        .get(&plugin.id)
+        .map(|operation| format!("{:?}", operation));
+    let update = state
+        .plugin_updates
+        .get(&plugin.id)
+        .map(|preview| format!("{:?}", preview));
+    let hero_version = (
+        (
+            lang,
+            t.dark,
+            appearance,
+            plugin.id.clone(),
+            plugin.title.clone(),
+            plugin.version.clone(),
+            plugin.source.clone(),
+            plugin.enabled,
+            format!("{:?}", plugin.status),
+            plugin.error.clone(),
+            plugin.description.clone(),
+            plugin.icon.clone(),
+        ),
+        (
+            plugin.media.clone(),
+            entry.clone(),
+            runtime_error,
+            operation,
+            update,
+            state.plugins_enabled,
+            state.plugin_busy,
+            state.plugin_update_pending,
+            state.is_connected(),
+            state.live_mode,
+            state.plugin_approval(&plugin.id),
+            state.compose.plugin_media_images.version(9_100_000),
+        ),
+    );
+    let hero = rune::memo(format!("plugin-hero-{}", plugin.id), hero_version, || {
+        col()
+            .w_full()
+            .child(listed_plugin_hero(state, plugin, entry, t))
+    });
+    root.push_child(hero);
+
+    // Upstream `listingImages`: localized image media only; videos are not shown.
+    let images = entry.images(crate::state::registry_locale(lang));
+    if !images.is_empty() {
+        let media_versions: Vec<u64> = (0..images.len())
+            .map(|index| {
+                state
+                    .compose
+                    .plugin_media_images
+                    .version(9_200_000 + index as u64)
+            })
+            .collect();
+        let media_version = (
+            entry.id.clone(),
+            images.clone(),
+            media_versions,
+            t.dark,
+            appearance,
+        );
+        root.push_child(rune::memo(
+            format!("plugin-media-{}", entry.id),
+            media_version,
+            || col().w_full().child(plugin_media_strip(state, &images, t)),
+        ));
+    }
+
+    let tabs_version = (
+        lang,
+        active_tab,
+        has_settings,
+        history_count,
+        t.dark,
+        appearance,
+    );
+    let tabs = rune::memo(
+        format!("plugin-page-tabs-{}", plugin.id),
+        tabs_version,
+        || {
+            col().w_full().child(plugin_page_tabs(
+                lang,
+                active_tab,
+                has_settings,
+                history_count,
+                t,
+            ))
+        },
+    );
+
+    let content = match active_tab {
+        PluginPageTab::Settings => plugin_settings_tab_content(state, plugin, t),
+        PluginPageTab::Overview => {
+            let version = (
+                lang,
+                t.dark,
+                appearance,
+                plugin.id.clone(),
+                entry.clone(),
+                detail.cloned(),
+                detail_loading,
+                detail_error.cloned(),
+                plugin.description.clone(),
+                state.compose.plugin_media_images.version(9_300_000),
+            );
+            rune::memo(
+                format!("plugin-overview-content-{}", plugin.id),
+                version,
+                || {
+                    col().w_full().child(plugin_overview_panel(
+                        state,
+                        plugin,
+                        entry,
+                        detail,
+                        detail_loading,
+                        detail_error,
+                        t,
+                    ))
+                },
+            )
+        }
+        PluginPageTab::Scorecard => {
+            let version = (
+                lang,
+                t.dark,
+                appearance,
+                plugin.id.clone(),
+                entry.clone(),
+                detail.cloned(),
+                detail_loading,
+                detail_error.cloned(),
+            );
+            rune::memo(
+                format!("plugin-scorecard-content-{}", plugin.id),
+                version,
+                || {
+                    col().w_full().child(plugin_scorecard_panel(
+                        state,
+                        plugin,
+                        entry,
+                        detail,
+                        detail_loading,
+                        detail_error,
+                        t,
+                    ))
+                },
+            )
+        }
+        PluginPageTab::Updates => {
+            let version = (
+                lang,
+                t.dark,
+                appearance,
+                plugin.id.clone(),
+                entry.clone(),
+                detail.cloned(),
+                detail_loading,
+            );
+            rune::memo(
+                format!("plugin-updates-content-{}", plugin.id),
+                version,
+                || {
+                    col().w_full().child(plugin_updates_panel(
+                        state,
+                        plugin,
+                        entry,
+                        detail,
+                        detail_loading,
+                        t,
+                    ))
+                },
+            )
+        }
+    };
+    let main = col()
+        .key("plugin-page-main")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(tabs)
+        .child(content);
+
+    let sidebar_version = (
+        (
+            lang,
+            t.dark,
+            appearance,
+            active_tab,
+            plugin.id.clone(),
+            plugin.title.clone(),
+            plugin.version.clone(),
+            plugin.enabled,
+            format!("{:?}", plugin.status),
+            plugin.error.clone(),
+            plugin.directory.clone(),
+            entry.clone(),
+        ),
+        (
+            detail.cloned(),
+            state.client_plugins.contains(&plugin.id),
+            state.plugin_approval(&plugin.id),
+        ),
+    );
+    let sidebar = rune::memo(
+        format!("plugin-page-sidebar-{}", plugin.id),
+        sidebar_version,
+        || {
+            let mut sidebar = col()
+                .key(format!("plugin-page-sidebar-{}", plugin.id))
+                .w(PLUGIN_PAGE_SIDEBAR_WIDTH)
+                .shrink()
+                .gap(16.0);
+            if let Some(glance) = scorecard_glance_card(state, entry, detail, active_tab, t) {
+                sidebar.push_child(glance);
+            }
+            sidebar.push_child(listed_details_card(state, plugin, entry, detail, t));
+            if let Some(author) = author_card(state, entry, t) {
+                sidebar.push_child(author);
+            }
+            sidebar
+        },
+    );
+    root.push_child(
+        row()
+            .key("plugin-page-columns")
+            .w_full()
+            .gap(24.0)
+            .items_start()
+            .child(main)
+            .child(sidebar),
+    );
+
+    let installed_plugins: Vec<(String, Option<String>)> = state
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.id.clone(), plugin.registry_id.clone()))
+        .collect();
+    let related_version = (
+        lang,
+        t.dark,
+        appearance,
+        entry.clone(),
+        state.plugin_registry.clone(),
+        installed_plugins,
+        state.compose.plugin_media_images.version(9_100_000),
+    );
+    root.push_child(rune::memo(
+        format!("plugin-related-{}", entry.id),
+        related_version,
+        || {
+            col()
+                .key(format!("plugin-related-{}", entry.id))
+                .w_full()
+                .children(related_plugins_section(state, entry, t))
+        },
+    ));
+    root
+}
+
+fn plugin_detail_controls(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let connected = state.is_connected() && !state.plugin_busy;
+    let operation = state.plugin_actions.get(&plugin.id);
+    let in_flight = operation.is_some_and(PluginActionState::in_flight);
+    let controls_disabled =
+        state.live_mode && (!connected || in_flight || state.plugin_update_pending);
+    let mut controls = row().gap(8.0).center_y();
+    if let Some(preview) = local_plugin_update(state, plugin) {
+        let proposal = preview.proposal.clone();
+        controls.push_child(action_button(
+            format!("plugin-update-{}", plugin.id),
+            tr(lang, "アップデート"),
+            "Update",
+            can_manage_plugins(state) && proposal.is_some(),
+            t.surface3,
+            t.foreground,
+            move |s, _| {
+                if let Some(proposal) = proposal.clone() {
+                    s.apply_plugin_updates(vec![proposal]);
+                }
+            },
+        ));
+    }
+    controls.push_child(reload_button(
+        lang,
+        plugin,
+        state.live_mode,
+        controls_disabled,
+        t,
+    ));
+    controls.push_child(plugin_switch(lang, plugin, controls_disabled, t));
+    if state.live_mode {
+        controls.push_child(gallery::remove_button(state, plugin, t));
+    }
+    controls
+}
+
+fn listed_plugin_hero(
+    state: &State,
+    plugin: &PluginInstallation,
+    entry: &PluginRegistryEntry,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let operation = state.plugin_actions.get(&plugin.id);
+    let error = compatibility_error(state, plugin)
+        .or(plugin.error.as_ref())
+        .cloned()
+        .or_else(|| {
+            state
+                .plugin_runtime_snapshots
+                .iter()
+                .find(|runtime| runtime.plugin_id == plugin.id)
+                .and_then(|runtime| runtime.error.clone())
+        });
+    let failed = plugin.status == PluginStatus::Failed || error.is_some();
+    let mut name_row = row().w_full().gap(8.0).center_y().child(
+        text(plugin.title.clone())
+            .key(format!("plugin-detail-title-{}", plugin.id))
+            .font(type_scale::xl())
+            .color(t.foreground)
+            .shrink()
+            .truncate(),
+    );
+    if failed {
+        name_row.push_child(
+            text(tr(lang, "失敗"))
+                .font(type_scale::sm_medium())
+                .color(t.status_danger)
+                .px(6.0)
+                .radius(4.0)
+                .fill(t.status_danger_tint),
+        );
+    }
+    let mut meta = row().w_full().gap(6.0).center_y();
+    if let Some(author) = &entry.author {
+        let initial = author
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().collect::<String>())
+            .unwrap_or_default();
+        meta.push_child(
+            el().size(16.0, 16.0)
+                .radius(8.0)
+                .fill(t.surface2)
+                .border(1.0, t.border)
+                .center()
+                .child(
+                    text(initial)
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted),
+                ),
+        );
+        meta.push_child(
+            text(author.clone())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .truncate(),
+        );
+    }
+    if let Some(installs) = entry.installs {
+        meta.push_child(
+            text("·")
+                .font(type_scale::sm())
+                .color(t.foreground_extra_muted),
+        );
+        meta.push_child(icon(&icons::DOWNLOAD, 12.0).color(t.foreground_extra_muted));
+        meta.push_child(
+            text(installs.to_string())
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        );
+    }
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(plugin_tile(state, plugin, 48.0, t).key(format!("plugin-detail-icon-{}", plugin.id)))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(name_row)
+                .child(meta),
+        )
+        .child(plugin_detail_controls(state, plugin, t));
+    let mut hero = col()
+        .key("plugin-page-hero")
+        .w_full()
+        .gap(16.0)
+        .child(header);
+    if let Some(description) = plugin_description(state, plugin) {
+        hero.push_child(
+            text(description)
+                .key(format!("plugin-detail-description-{}", plugin.id))
+                .font(type_scale::base())
+                .color(t.foreground)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if state.plugins_enabled == Some(false) {
+        hero.push_child(gallery::plugins_off_alert(state, t));
+    }
+    if let Some(operation) = operation {
+        let (status_text, status_color) = operation_status(lang, plugin, operation, t);
+        hero.push_child(
+            text(status_text.clone())
+                .key(format!("plugin-operation-{}", plugin.id))
+                .role("status")
+                .label(trf(lang, "プラグインの操作状況: {0}", &[&status_text]))
+                .font(type_scale::sm())
+                .color(status_color)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(error) = error {
+        hero.push_child(
+            col()
+                .key(format!("plugin-detail-error-card-{}", plugin.id))
+                .w_full()
+                .padding(12.0)
+                .radius(8.0)
+                .fill(t.status_danger_tint)
+                .child(
+                    text(trf(lang, "プラグインクライアントのエラー: {0}", &[&error]))
+                        .key(format!("plugin-detail-error-{}", plugin.id))
+                        .role("alert")
+                        .label(trf(lang, "最後のエラー: {0}", &[&error]))
+                        .font(type_scale::sm())
+                        .color(t.status_danger)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+    if state.plugin_approval(&plugin.id) != Some(true)
+        && (state.client_plugins.contains(&plugin.id)
+            || state.plugin_approval(&plugin.id).is_some())
+    {
+        hero.push_child(gallery::approval_row(state, plugin, t));
+    }
+    hero
+}
+
+fn plugin_media_strip(state: &State, urls: &[String], t: &Theme) -> El {
+    let mut strip = row().key("plugin-media-strip").gap(12.0).scroll_x();
+    for (index, url) in urls.iter().enumerate() {
+        let resolver =
+            state
+                .compose
+                .plugin_media_images
+                .resolver(9_200_000 + index as u64, None, "", state);
+        let card = if let Some(image) = resolver(url) {
+            el().w(300.0)
+                .h(170.0)
+                .radius(12.0)
+                .clip_rounded(12.0)
+                .pixels(image.pixels())
+        } else {
+            col()
+                .w(300.0)
+                .h(170.0)
+                .radius(12.0)
+                .fill(t.surface1)
+                .border(1.0, t.border)
+                .center()
+                .child(icon(&icons::IMAGE, 24.0).color(t.foreground_extra_muted))
+        };
+        strip.push_child(card.key(format!("plugin-media-{index}")));
+    }
+    strip.with_scroll_bar_x(t)
+}
+
+fn segmented_tab_thumb(t: &Theme) -> (Color, Color) {
+    if t.dark {
+        (t.surface3, t.interaction_highlight)
+    } else {
+        (t.surface0, Color::TRANSPARENT)
+    }
+}
+
+fn plugin_page_tabs(
+    lang: Lang,
+    active: PluginPageTab,
+    has_settings: bool,
+    history_count: usize,
+    t: &Theme,
+) -> El {
+    let mut tabs: Vec<(PluginPageTab, String, &'static str)> = Vec::new();
+    if has_settings {
+        tabs.push((
+            PluginPageTab::Settings,
+            tr(lang, "設定").to_owned(),
+            "settings",
+        ));
+    }
+    tabs.push((
+        PluginPageTab::Overview,
+        tr(lang, "概要").to_owned(),
+        "overview",
+    ));
+    tabs.push((
+        PluginPageTab::Scorecard,
+        tr(lang, "スコアカード").to_owned(),
+        "scorecard",
+    ));
+    let updates = if history_count > 0 {
+        trf(lang, "更新履歴 · {0}", &[&history_count.to_string()])
+    } else {
+        tr(lang, "更新履歴").to_owned()
+    };
+    tabs.push((PluginPageTab::Updates, updates, "updates"));
+    let mut tabs_row = row()
+        .key("plugin-page-tabs")
+        .role("tablist")
+        .self_start()
+        .padding(2.0)
+        .gap(2.0)
+        .radius(16.0)
+        .fill(t.surface2)
+        .mb(16.0);
+    for (tab, label, slug) in tabs {
+        let selected = tab == active;
+        let ink = if selected {
+            t.foreground
+        } else {
+            t.foreground_muted
+        };
+        tabs_row.push_child(
+            row()
+                .key(format!("plugin-page-tab-{slug}"))
+                .role("tab")
+                .label(label.clone())
+                .checked(selected)
+                .focusable(true)
+                .center_y()
+                .justify_center()
+                .h(28.0)
+                .px(12.0)
+                .radius(14.0)
+                .border(
+                    1.0,
+                    if selected {
+                        segmented_tab_thumb(t).1
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .fill(if selected {
+                    segmented_tab_thumb(t).0
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if selected {
+                    segmented_tab_thumb(t).0
+                } else {
+                    t.interaction_highlight
+                })
+                .child(text(label).font(type_scale::base()).color(ink))
+                .on_press(move |state: &mut State| state.select_plugin_page_tab(tab)),
+        );
+    }
+    tabs_row
+}
+
+fn localized_overview<'a>(state: &State, detail: &'a PluginRegistryDetail) -> &'a str {
+    let locale = crate::state::registry_locale(state.settings.lang());
+    if locale != "en"
+        && let Some(translated) = detail
+            .overview_translations
+            .get(locale)
+            .filter(|text| !text.trim().is_empty())
+    {
+        return translated.as_str();
+    }
+    detail.readme.as_str()
+}
+
+fn plugin_overview_panel(
+    state: &State,
+    plugin: &PluginInstallation,
+    entry: &PluginRegistryEntry,
+    detail: Option<&PluginRegistryDetail>,
+    loading: bool,
+    error: Option<&String>,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    if let Some(detail) = detail {
+        let overview = localized_overview(state, detail).trim();
+        if !overview.is_empty() {
+            let resolver = state
+                .compose
+                .plugin_media_images
+                .resolver(9_300_000, None, "", state);
+            let markdown = rune_kit::Markdown::new(overview.to_owned())
+                .images(resolver)
+                .hard_breaks(true)
+                .selectable(true)
+                .on_link_tx(|state: &mut State, url: &str, tx: &mut rune::Tx| {
+                    crate::sidebar_actions::open_plugin_link(state, tx, url);
+                })
+                .render(&crate::theme::markdown_style(t, &crate::theme::kit(t.dark)));
+            return col()
+                .key("plugin-overview-panel")
+                .w_full()
+                .radius(8.0)
+                .fill(t.surface1)
+                .border(1.0, t.border)
+                .padding(16.0)
+                .child(markdown);
+        }
+    }
+    if loading {
+        return col()
+            .key("plugin-overview-panel")
+            .w_full()
+            .child(value_text(
+                "plugin-overview-loading",
+                tr(lang, "概要を読み込み中…"),
+                t,
+            ));
+    }
+    if let Some(error) = error {
+        return col()
+            .key("plugin-overview-panel")
+            .w_full()
+            .gap(12.0)
+            .child(message_row(
+                "plugin-overview-error".into(),
+                error.clone(),
+                t.status_danger,
+                true,
+            ))
+            .child(
+                text(
+                    plugin_description(state, plugin)
+                        .or_else(|| {
+                            Some(
+                                entry
+                                    .localized_description(crate::state::registry_locale(lang))
+                                    .to_owned(),
+                            )
+                        })
+                        .unwrap_or_default(),
+                )
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+            );
+    }
+    col().key("plugin-overview-panel").w_full().child(
+        text(plugin_description(state, plugin).unwrap_or_else(|| {
+            entry
+                .localized_description(crate::state::registry_locale(lang))
+                .to_owned()
+        }))
+        .font(type_scale::base())
+        .color(t.foreground)
+        .w_full()
+        .wrap(),
+    )
+}
+
+fn plugin_health_grade_label(lang: Lang, grade: &str) -> String {
+    match grade {
+        "excellent" => tr(lang, "優秀").to_owned(),
+        "good" => tr(lang, "良好").to_owned(),
+        "fair" => tr(lang, "普通").to_owned(),
+        "low" => tr(lang, "低").to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn plugin_review_status_label(lang: Lang, status: &str) -> String {
+    match status {
+        "passed" => tr(lang, "通過").to_owned(),
+        "passed_with_notes" => tr(lang, "注記付きで通過").to_owned(),
+        "unreviewed" => tr(lang, "未レビュー").to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn health_score(grade: &str) -> u8 {
+    match grade {
+        "excellent" => 4,
+        "good" => 3,
+        "fair" => 2,
+        "low" => 1,
+        _ => 2,
+    }
+}
+
+fn health_tone(grade: &str, t: &Theme) -> Color {
+    match grade {
+        "excellent" | "good" => t.status_success,
+        "low" => t.status_danger,
+        _ => t.status_warning,
+    }
+}
+
+fn review_tone(status: &str, t: &Theme) -> Color {
+    match status {
+        "passed" => t.status_success,
+        "passed_with_notes" => t.status_warning,
+        _ => t.status_danger,
+    }
+}
+
+fn semaphore_bar(score: u8, tone: Color, t: &Theme) -> El {
+    let score = score.min(4);
+    let mut bar = row().gap(4.0).w_full();
+    for index in 1..=4u8 {
+        bar.push_child(el().grow(1.0).h(4.0).radius(2.0).fill(if index <= score {
+            tone
+        } else {
+            t.surface3
+        }));
+    }
+    bar
+}
+
+fn scorecard_glance_card(
+    state: &State,
+    entry: &PluginRegistryEntry,
+    detail: Option<&PluginRegistryDetail>,
+    active: PluginPageTab,
+    t: &Theme,
+) -> Option<El> {
+    let lang = state.settings.lang();
+    let health_grade = detail
+        .and_then(|detail| detail.health.as_ref().map(|health| health.grade.clone()))
+        .or_else(|| entry.scorecard_health_grade.clone());
+    let review = detail
+        .and_then(|detail| detail.review.as_ref())
+        .map(|review| (review.status.clone(), review.score))
+        .or_else(|| {
+            entry
+                .review_status
+                .clone()
+                .map(|status| (status, entry.review_score.unwrap_or(2)))
+        });
+    if health_grade.is_none() && review.is_none() {
+        return None;
+    }
+    let mut card = col()
+        .key("plugin-glance-card")
+        .role("button")
+        .label(tr(lang, "スコアカード"))
+        .focusable(true)
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(8.0)
+        .fill(t.surface1)
+        .border(
+            1.0,
+            if active == PluginPageTab::Scorecard {
+                t.accent
+            } else {
+                t.border
+            },
+        )
+        .hover_fill(t.surface2)
+        .on_press(|state: &mut State| state.select_plugin_page_tab(PluginPageTab::Scorecard));
+    if let Some(grade) = health_grade {
+        let tone = health_tone(&grade, t);
+        card.push_child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            text(tr(lang, "健全性"))
+                                .font(type_scale::sm())
+                                .color(t.foreground_muted),
+                        )
+                        .child(
+                            text(plugin_health_grade_label(lang, &grade))
+                                .font(type_scale::sm_medium())
+                                .color(tone),
+                        ),
+                )
+                .child(semaphore_bar(health_score(&grade), tone, t)),
+        );
+    }
+    if let Some((status, score)) = review {
+        let tone = review_tone(&status, t);
+        card.push_child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            text(tr(lang, "レビュー"))
+                                .font(type_scale::sm())
+                                .color(t.foreground_muted),
+                        )
+                        .child(
+                            text(plugin_review_status_label(lang, &status))
+                                .font(type_scale::sm_medium())
+                                .color(tone),
+                        ),
+                )
+                .child(semaphore_bar(score, tone, t)),
+        );
+    }
+    Some(card)
+}
+
+fn scorecard_item_row(item: &PluginReviewItemDetail, t: &Theme) -> El {
+    let mut col = col().w_full().gap(2.0).child(
+        text(match &item.label {
+            Some(label) => format!("{label}: {}", item.summary),
+            None => item.summary.clone(),
+        })
+        .font(type_scale::sm())
+        .color(t.foreground)
+        .w_full()
+        .wrap(),
+    );
+    if let Some(details) = &item.details {
+        col.push_child(
+            text(details.clone())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+    col
+}
+
+fn scorecard_group(
+    key: String,
+    title: String,
+    items: &[PluginReviewItemDetail],
+    t: &Theme,
+) -> Option<El> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut col = col()
+        .key(key)
+        .w_full()
+        .padding(16.0)
+        .gap(8.0)
+        .child(text(title).font(type_scale::sm()).color(t.foreground_muted));
+    for item in items {
+        col.push_child(scorecard_item_row(item, t));
+    }
+    Some(col)
+}
+
+fn plugin_scorecard_panel(
+    state: &State,
+    _plugin: &PluginInstallation,
+    entry: &PluginRegistryEntry,
+    detail: Option<&PluginRegistryDetail>,
+    loading: bool,
+    error: Option<&String>,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let mut root = col().key("plugin-scorecard-panel").w_full().gap(24.0);
+    if let Some(detail) = detail {
+        if let Some(health) = &detail.health {
+            root.push_child(health_card(lang, health, t));
+        }
+        if let Some(review) = &detail.review {
+            let policy_url = review
+                .policy_url
+                .as_deref()
+                .or(entry.review_policy_url.as_deref());
+            root.push_child(review_card(lang, review, policy_url, t));
+        }
+        if detail.health.is_none() && detail.review.is_none() {
+            root.push_child(message_row(
+                "plugin-scorecard-empty".into(),
+                tr(lang, "スコアカードはありません").to_owned(),
+                t.foreground_muted,
+                false,
+            ));
+        }
+        return root;
+    }
+    if loading {
+        root.push_child(value_text(
+            "plugin-scorecard-loading",
+            tr(lang, "スコアカードを読み込み中…"),
+            t,
+        ));
+    } else if let Some(error) = error {
+        root.push_child(message_row(
+            "plugin-scorecard-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    } else if entry.scorecard_health_grade.is_none() && entry.review_status.is_none() {
+        root.push_child(message_row(
+            "plugin-scorecard-empty".into(),
+            tr(lang, "スコアカードはありません").to_owned(),
+            t.foreground_muted,
+            false,
+        ));
+    }
+    root
+}
+
+fn health_card(lang: Lang, health: &PluginHealthDetail, t: &Theme) -> El {
+    let tone = health_tone(&health.grade, t);
+    let mut rows = Vec::new();
+    rows.push(
+        col()
+            .w_full()
+            .padding(16.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        text(tr(lang, "健全性"))
+                            .font(type_scale::base())
+                            .color(t.foreground),
+                    )
+                    .child(
+                        text(plugin_health_grade_label(lang, &health.grade))
+                            .font(type_scale::base_medium())
+                            .color(tone),
+                    ),
+            )
+            .child(semaphore_bar(health_score(&health.grade), tone, t))
+            .child(
+                text(health.summary.clone())
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .w_full()
+                    .wrap(),
+            ),
+    );
+    for signal in &health.signals {
+        rows.push(scorecard_signal_row(lang, signal, t));
+    }
+    card("plugin-scorecard-health", rows, t)
+}
+
+fn scorecard_signal_row(lang: Lang, signal: &PluginHealthSignalDetail, t: &Theme) -> El {
+    let label = match signal.id.as_str() {
+        "hygiene" => tr(lang, "整備状況").to_owned(),
+        "maintenance" => tr(lang, "メンテナンス").to_owned(),
+        "responsiveness" => tr(lang, "対応速度").to_owned(),
+        "adoption" => tr(lang, "採用状況").to_owned(),
+        _ => signal.label.clone().unwrap_or_else(|| signal.id.clone()),
+    };
+    col()
+        .w_full()
+        .padding(16.0)
+        .gap(2.0)
+        .child(
+            text(label)
+                .font(type_scale::sm_medium())
+                .color(t.foreground),
+        )
+        .child(
+            text(signal.summary.clone())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn review_card(lang: Lang, review: &PluginReviewDetail, policy_url: Option<&str>, t: &Theme) -> El {
+    let tone = review_tone(&review.status, t);
+    let mut rows = Vec::new();
+    let mut header = col()
+        .w_full()
+        .padding(16.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text(tr(lang, "レビュー"))
+                        .font(type_scale::base())
+                        .color(t.foreground),
+                )
+                .child(
+                    text(plugin_review_status_label(lang, &review.status))
+                        .font(type_scale::base_medium())
+                        .color(tone),
+                ),
+        )
+        .child(semaphore_bar(review.score, tone, t));
+    if let Some(date) = &review.reviewed_at {
+        header.push_child(
+            text(format_plugin_date(lang, date))
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        );
+    }
+    rows.push(header);
+    if let Some(group) = scorecard_group(
+        "plugin-review-notes".into(),
+        tr(lang, "レビュー注記").to_owned(),
+        &review.notes,
+        t,
+    ) {
+        rows.push(group);
+    }
+    if let Some(group) = scorecard_group(
+        "plugin-review-passed".into(),
+        tr(lang, "通過したチェック").to_owned(),
+        &review.passed,
+        t,
+    ) {
+        rows.push(group);
+    }
+    if let Some(group) = scorecard_group(
+        "plugin-review-capabilities".into(),
+        tr(lang, "機能とアクセス").to_owned(),
+        &review.capabilities,
+        t,
+    ) {
+        rows.push(group);
+    }
+    if let Some(url) = policy_url.filter(|url| url.starts_with("https://")) {
+        let url = url.to_owned();
+        rows.push(
+            row()
+                .key("plugin-review-policy")
+                .role("button")
+                .label(tr(lang, "レビューポリシー"))
+                .focusable(true)
+                .padding(16.0)
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "レビューポリシー"))
+                        .font(type_scale::sm())
+                        .color(t.accent),
+                )
+                .child(icon(&icons::EXTERNAL_LINK, 12.0).color(t.accent))
+                .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
+                    crate::sidebar_actions::open_plugin_link(state, tx, &url);
+                }),
+        );
+    }
+    card("plugin-scorecard-review", rows, t)
+}
+
+fn plugin_revision_destination(lang: Lang, revision: &PluginRevisionDetail) -> &'static str {
+    if revision.kind == "npm" {
+        tr(lang, "npm パッケージ")
+    } else if revision.tag.is_some() {
+        tr(lang, "GitHub リリース")
+    } else if revision.commit.is_some() {
+        tr(lang, "コミットスナップショット")
+    } else {
+        tr(lang, "リポジトリを見る")
+    }
+}
+
+fn plugin_revision_badge(revision: &PluginRevisionDetail) -> String {
+    if revision.kind == "git"
+        && revision.tag.is_some()
+        && let Some(commit) = &revision.commit
+    {
+        return format!("git · {}", short_plugin_revision(commit));
+    }
+    revision.kind.clone()
+}
+
+fn plugin_revisions(
+    entry: &PluginRegistryEntry,
+    detail: Option<&PluginRegistryDetail>,
+) -> Vec<PluginRevisionDetail> {
+    if let Some(detail) = detail
+        && !detail.history.is_empty()
+    {
+        return detail.history.clone();
+    }
+    vec![PluginRevisionDetail {
+        label: entry
+            .version
+            .clone()
+            .or_else(|| entry.artifact_commit.as_deref().map(short_plugin_revision))
+            .unwrap_or_else(|| entry.artifact_kind.clone()),
+        kind: entry.artifact_kind.clone(),
+        version: entry.version.clone(),
+        commit: entry.artifact_commit.clone(),
+        tag: None,
+        published_at: entry.updated_at.clone().unwrap_or_default(),
+        url: entry.repository_url.clone(),
+        review_url: None,
+    }]
+}
+
+fn plugin_updates_panel(
+    state: &State,
+    plugin: &PluginInstallation,
+    entry: &PluginRegistryEntry,
+    detail: Option<&PluginRegistryDetail>,
+    loading: bool,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let _ = plugin;
+    if detail.is_none() && loading {
+        return col().key("plugin-updates-panel").w_full().child(value_text(
+            "plugin-updates-loading",
+            tr(lang, "更新履歴を読み込み中…"),
+            t,
+        ));
+    }
+    let revisions = plugin_revisions(entry, detail);
+    let mut rows = Vec::new();
+    for (index, revision) in revisions.iter().enumerate() {
+        let mut top = row().gap(8.0).center_y().child(
+            text(revision.label.clone())
+                .font(type_scale::base_medium())
+                .color(t.foreground),
+        );
+        let badge = plugin_revision_badge(revision);
+        if !badge.is_empty() {
+            top.push_child(
+                text(badge)
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .fill(t.surface2)
+                    .border(1.0, t.border),
+            );
+        }
+        if index == 0 {
+            top.push_child(
+                text(tr(lang, "現在のピン"))
+                    .font(type_scale::sm_medium())
+                    .color(t.status_success)
+                    .px(8.0)
+                    .py(1.0)
+                    .radius(8.0)
+                    .fill(t.surface2),
+            );
+        }
+        let date = if revision.published_at.is_empty() {
+            String::new()
+        } else {
+            format_plugin_date(lang, &revision.published_at)
+        };
+        let mut left = col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(top);
+        if !date.is_empty() {
+            left.push_child(text(date).font(type_scale::sm()).color(t.foreground_muted));
+        }
+        let destination = row()
+            .gap(4.0)
+            .center_y()
+            .child(
+                text(plugin_revision_destination(lang, revision))
+                    .font(type_scale::sm())
+                    .color(t.foreground_extra_muted),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(t.foreground_extra_muted));
+        rows.push(
+            row()
+                .key(format!("plugin-revision-{index}"))
+                .w_full()
+                .padding(16.0)
+                .gap(12.0)
+                .center_y()
+                .child(left)
+                .child(destination),
+        );
+    }
+    let list = card("plugin-revisions", rows, t);
+    let mut root = col()
+        .key("plugin-updates-panel")
+        .w_full()
+        .gap(16.0)
+        .child(list);
+    if let Some(url) = entry.repository_url.clone() {
+        root.push_child(
+            row()
+                .key("plugin-repository-link")
+                .role("button")
+                .label(tr(lang, "リポジトリを見る"))
+                .focusable(true)
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "リポジトリを見る"))
+                        .font(type_scale::sm())
+                        .color(t.accent),
+                )
+                .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
+                    crate::sidebar_actions::open_plugin_link(state, tx, &url);
+                }),
+        );
+    }
+    root
+}
+
+fn format_plugin_date(lang: Lang, iso: &str) -> String {
+    let date = iso.get(..10).unwrap_or(iso);
+    let parts: Vec<&str> = date.split('-').collect();
+    if parts.len() == 3
+        && let (Ok(year), Ok(month), Ok(day)) = (
+            parts[0].parse::<u32>(),
+            parts[1].parse::<u32>(),
+            parts[2].parse::<u32>(),
+        )
+    {
+        return match lang {
+            Lang::Ja => format!("{year}年{month}月{day}日"),
+            Lang::En => {
+                const MONTHS: [&str; 12] = [
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                    "Dec",
+                ];
+                let month = MONTHS
+                    .get(month.saturating_sub(1) as usize)
+                    .copied()
+                    .unwrap_or("");
+                format!("{month} {day}, {year}")
+            }
+        };
+    }
+    iso.to_owned()
+}
+
+fn listed_details_card(
+    state: &State,
+    plugin: &PluginInstallation,
+    entry: &PluginRegistryEntry,
+    detail: Option<&PluginRegistryDetail>,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let mut rows = Vec::new();
+    let version = if !plugin.version.is_empty() {
+        Some(plugin.version.clone())
+    } else {
+        entry.version.clone()
+    };
+    if let Some(version) = version {
+        rows.push(detail_kv_row(
+            lang,
+            "plugin-version",
+            tr(lang, "バージョン"),
+            &version,
+            t,
+        ));
+    }
+    if let Some(requirement) = &entry.requirements_paseo {
+        rows.push(detail_kv_row(
+            lang,
+            "plugin-compatibility",
+            tr(lang, "互換性"),
+            &format!("Paseo {requirement}"),
+            t,
+        ));
+    }
+    if let Some(requirement) = &entry.requirements_app {
+        rows.push(detail_kv_row(
+            lang,
+            "plugin-app-compatibility",
+            tr(lang, "アプリの互換性"),
+            &format!("Paseo {requirement}"),
+            t,
+        ));
+    }
+    if let Some(license) = &entry.license {
+        rows.push(detail_kv_row(
+            lang,
+            "plugin-license",
+            tr(lang, "ライセンス"),
+            license,
+            t,
+        ));
+    }
+    if let Some(published) = &entry.published_at {
+        rows.push(detail_kv_row(
+            lang,
+            "plugin-published",
+            tr(lang, "公開日"),
+            &format_plugin_date(lang, published),
+            t,
+        ));
+    }
+    if let Some(updated) = &entry.updated_at {
+        rows.push(detail_kv_row(
+            lang,
+            "plugin-updated",
+            tr(lang, "更新日"),
+            &format_plugin_date(lang, updated),
+            t,
+        ));
+    }
+    if let Some(platforms) = detail
+        .and_then(|detail| detail.review.as_ref())
+        .map(|review| review.platforms.clone())
+        .filter(|platforms| !platforms.is_empty())
+    {
+        let labels: Vec<String> = platforms
+            .iter()
+            .map(|platform| match platform.to_ascii_lowercase().as_str() {
+                "desktop" => tr(lang, "デスクトップ").to_owned(),
+                "web" => "Web".to_owned(),
+                "ios" => "iOS".to_owned(),
+                "android" => "Android".to_owned(),
+                _ => platform.clone(),
+            })
+            .collect();
+        rows.push(detail_kv_row(
+            lang,
+            "plugin-platforms",
+            tr(lang, "プラットフォーム"),
+            &labels.join(" · "),
+            t,
+        ));
+    }
+    let mut card = col()
+        .key(format!("plugin-details-{}", plugin.id))
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(8.0)
+        .fill(t.surface1)
+        .border(1.0, t.border)
+        .children(rows);
+    if !entry.categories.is_empty() {
+        let mut tags = row()
+            .key(format!("plugin-tags-{}", plugin.id))
+            .w_full()
+            .flex_wrap()
+            .gap(6.0);
+        for category in &entry.categories {
+            tags.push_child(
+                text(category.clone())
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(t.surface2)
+                    .border(1.0, t.border),
+            );
+        }
+        card.push_child(tags);
+    }
+    card
+}
+
+fn detail_kv_row(_lang: Lang, key: &str, label: &str, value: &str, t: &Theme) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            text(label.to_owned())
+                .font(type_scale::sm())
+                .color(t.foreground_extra_muted)
+                .shrink(),
+        )
+        .child(
+            text(value.to_owned())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(type_scale::sm())
+                .color(t.foreground)
+                .truncate(),
+        )
+}
+
+fn author_plugin_count(state: &State, entry: &PluginRegistryEntry) -> usize {
+    let Some(entries) = &state.plugin_registry else {
+        return 1;
+    };
+    let owner = entry.id.split('/').next().unwrap_or("");
+    let count = entries
+        .iter()
+        .filter(|candidate| candidate.id.split('/').next() == Some(owner))
+        .count();
+    count.max(1)
+}
+
+fn author_card(state: &State, entry: &PluginRegistryEntry, t: &Theme) -> Option<El> {
+    let lang = state.settings.lang();
+    let author = entry.author.clone()?;
+    let handle = entry
+        .author_github
+        .clone()
+        .unwrap_or_else(|| entry.id.split('/').next().unwrap_or("").to_owned());
+    let count = author_plugin_count(state, entry);
+    let initial = author
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_default();
+    let mut card = col()
+        .key(format!("plugin-author-card-{}", entry.id))
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(t.surface1)
+        .border(1.0, t.border)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    el().size(32.0, 32.0)
+                        .radius(16.0)
+                        .fill(t.surface2)
+                        .border(1.0, t.border)
+                        .center()
+                        .child(
+                            text(initial)
+                                .font(type_scale::base())
+                                .color(t.foreground_muted),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(author)
+                                .font(type_scale::base_medium())
+                                .color(t.foreground)
+                                .truncate(),
+                        )
+                        .child(
+                            text(if count > 1 {
+                                format!(
+                                    "@{handle} · {}",
+                                    trf(lang, "{0} 件のプラグイン", &[&count.to_string()])
+                                )
+                            } else {
+                                format!("@{handle}")
+                            })
+                            .font(type_scale::sm())
+                            .color(t.foreground_extra_muted)
+                            .truncate(),
+                        ),
+                ),
+        );
+    if let Some(bio) = &entry.author_bio {
+        card.push_child(
+            text(bio.clone())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+    let mut links = row().w_full().gap(10.0).flex_wrap();
+    let mut has_links = false;
+    if let Some(github) = &entry.author_github {
+        has_links = true;
+        links.push_child(author_link(
+            format!("plugin-author-github-{}", entry.id),
+            "GitHub".to_owned(),
+            format!("https://github.com/{github}"),
+            t,
+        ));
+    }
+    if let Some(npm) = &entry.author_npm {
+        has_links = true;
+        links.push_child(author_link(
+            format!("plugin-author-npm-{}", entry.id),
+            "npm".to_owned(),
+            format!("https://www.npmjs.com/~{npm}"),
+            t,
+        ));
+    }
+    if let Some(website) = &entry.author_website
+        && website.starts_with("https://")
+    {
+        has_links = true;
+        links.push_child(author_link(
+            format!("plugin-author-website-{}", entry.id),
+            website
+                .trim_start_matches("https://")
+                .trim_start_matches("www.")
+                .trim_end_matches('/')
+                .to_owned(),
+            website.clone(),
+            t,
+        ));
+    }
+    if has_links {
+        card.push_child(links);
+    }
+    Some(card)
+}
+
+fn author_link(key: String, label: String, url: String, t: &Theme) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .gap(3.0)
+        .center_y()
+        .child(text(label).font(type_scale::sm()).color(t.foreground_muted))
+        .child(icon(&icons::EXTERNAL_LINK, 12.0).color(t.foreground_extra_muted))
+        .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
+            crate::sidebar_actions::open_plugin_link(state, tx, &url);
+        })
+}
+
+fn related_plugins_section(state: &State, entry: &PluginRegistryEntry, t: &Theme) -> Option<El> {
+    let lang = state.settings.lang();
+    let entries = state.plugin_registry.as_ref()?;
+    let current_categories: std::collections::BTreeSet<&str> =
+        entry.categories.iter().map(String::as_str).collect();
+    let current_owner = entry.id.split('/').next().unwrap_or("");
+    let mut scored: Vec<(usize, u64, usize, &PluginRegistryEntry)> = entries
+        .iter()
+        .filter(|candidate| candidate.id != entry.id)
+        .enumerate()
+        .map(|(index, candidate)| {
+            let shared = candidate
+                .categories
+                .iter()
+                .filter(|category| current_categories.contains(category.as_str()))
+                .count();
+            let same_owner = usize::from(candidate.id.split('/').next() == Some(current_owner));
+            let relevance = shared * 4 + same_owner * 2;
+            let installs = candidate.installs.unwrap_or(0);
+            (relevance, installs, index, candidate)
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    let related: Vec<&PluginRegistryEntry> =
+        scored.into_iter().take(6).map(|item| item.3).collect();
+    if related.is_empty() {
+        return None;
+    }
+    let mut grid = col().w_full().gap(12.0);
+    for pair in related.chunks(2) {
+        let mut row = row()
+            .key(format!("plugin-related-row-{}", pair[0].id))
+            .w_full()
+            .gap(12.0);
+        for candidate in pair {
+            row.push_child(related_plugin_card(state, candidate, t));
+        }
+        if pair.len() == 1 {
+            row.push_child(el().grow(1.0).shrink().min_w(0.0));
+        }
+        grid.push_child(row);
+    }
+    Some(section("plugin-related", tr(lang, "関連プラグイン"), t).child(grid))
+}
+
+fn related_plugin_card(state: &State, entry: &PluginRegistryEntry, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let locale = crate::state::registry_locale(lang);
+    let title = entry.localized_title(locale);
+    let installed_id = state
+        .plugins
+        .iter()
+        .find(|plugin| plugin.registry_id.as_deref() == Some(entry.id.as_str()))
+        .map(|plugin| plugin.id.clone());
+    let mut card = col()
+        .key(format!("plugin-related-{}", entry.id))
+        .role("button")
+        .label(title.to_owned())
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .padding(14.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(t.surface1)
+        .border(1.0, t.border)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    plugin_tile_url(state, title, entry.icon.as_deref(), 32.0, t)
+                        .key(format!("plugin-related-icon-{}", entry.id)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(title.to_owned())
+                                .font(type_scale::base_medium())
+                                .color(t.foreground)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "@{}",
+                                entry.author.clone().unwrap_or_else(|| {
+                                    entry.id.split('/').next().unwrap_or("").to_owned()
+                                })
+                            ))
+                            .font(type_scale::sm())
+                            .color(t.foreground_extra_muted)
+                            .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            text(entry.localized_description(locale).to_owned())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .w_full()
+                .max_lines(2),
+        );
+    let mut footer = row().w_full().justify_between().center_y();
+    if let Some(status) = &entry.review_status {
+        let tone = review_tone(status, t);
+        footer.push_child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(tone))
+                .child(
+                    text(plugin_review_status_label(lang, status))
+                        .font(type_scale::sm())
+                        .color(t.foreground_extra_muted),
+                ),
+        );
+    } else {
+        footer.push_child(row());
+    }
+    if let Some(installs) = entry.installs {
+        footer.push_child(
+            text(trf(lang, "{0} 件のインストール", &[&installs.to_string()]))
+                .font(type_scale::sm())
+                .color(t.foreground_extra_muted),
+        );
+    }
+    card.push_child(footer);
+    if let Some(plugin_id) = installed_id {
+        card = card
+            .focusable(true)
+            .hover_fill(t.surface2)
+            .on_press(move |state: &mut State| select_plugin(state, &plugin_id));
+    }
+    card
+}
+fn plugin_settings_tab_content(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let screens = state.plugin_settings_screens();
+    if screens.is_empty() && plugin.enabled && state.plugins_enabled != Some(false) {
+        return col();
+    }
+    // Plugin settings screens carry live form controls, including secure text fields. Rune's
+    // memo reuse skips secure inputs, so wrapping this subtree in `rune::memo` would drop click
+    // focus for API-key fields.
+    let inner = plugin_settings_content(state, plugin, t).unwrap_or_else(|| {
+        if plugin.enabled && state.plugins_enabled != Some(false) {
+            return col();
+        }
+        card(
+            format!("plugin-settings-empty-{}", plugin.id),
+            vec![message_row(
+                format!("plugin-settings-empty-row-{}", plugin.id),
+                tr(lang, "設定画面はありません").to_owned(),
+                t.foreground_muted,
+                false,
+            )],
+            t,
+        )
+    });
+    col()
+        .key(format!("plugin-settings-content-{}", plugin.id))
+        .w_full()
+        .child(inner)
+}
+
+/// The selected plugin: its identity, plugin-supplied settings screens, installation details,
+/// client runtime and log tail.
 fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme) -> Option<El> {
     use crate::plugin_view::{PluginPalette, render_panel_tree};
     if !plugin.enabled || state.plugins_enabled == Some(false) {
@@ -1224,19 +3491,17 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
     let active = state.active_settings_screen()?;
     let screens = state.plugin_settings_screens();
     let lang = state.settings.lang();
-    let mut content = section(
-        format!("plugin-settings-{}", plugin.id),
-        tr(lang, "設定"),
-        t,
-    );
+    let mut content = col().key(format!("plugin-settings-{}", plugin.id)).w_full();
     if screens.len() > 1 {
         let mut tabs = row()
             .key("plugin-settings-tabs")
             .role("tablist")
-            .w_full()
-            .flex_wrap()
-            .gap(6.0)
-            .mb(12.0);
+            .self_start()
+            .padding(2.0)
+            .gap(2.0)
+            .radius(16.0)
+            .fill(t.surface2)
+            .mb(16.0);
         for screen in screens {
             let id = screen.panel_id.clone();
             let selected = id == active.panel_id;
@@ -1253,20 +3518,33 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
                     .checked(selected)
                     .focusable(true)
                     .center_y()
-                    .gap(6.0)
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(8.0)
+                    .justify_center()
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(4.0)
+                    .radius(14.0)
+                    .border(
+                        1.0,
+                        if selected {
+                            segmented_tab_thumb(t).1
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
                     .fill(if selected {
-                        t.surface_sidebar_selected
+                        segmented_tab_thumb(t).0
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover_fill(t.surface_sidebar_hover)
+                    .hover_fill(if selected {
+                        segmented_tab_thumb(t).0
+                    } else {
+                        t.interaction_highlight
+                    })
                     .child(crate::plugin_icons::glyph(
                         state,
                         screen.icon.as_ref(),
-                        16.0,
+                        metrics::ICON_SM,
                         ink,
                     ))
                     .child(
@@ -1288,6 +3566,7 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
         );
     } else if let Some(tree) = &active.tree {
         content.push_child(render_panel_tree(
+            state,
             tree,
             &plugin.id,
             &PluginPalette::new(t),
@@ -1299,38 +3578,138 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
 
 fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     let lang = state.settings.lang();
+    let registry = plugin_registry_entry(state, plugin);
+    let description = plugin_description(state, plugin);
+    let connected = state.is_connected() && !state.plugin_busy;
+    let operation = state.plugin_actions.get(&plugin.id);
+    let in_flight = operation.is_some_and(PluginActionState::in_flight);
+    let controls_disabled =
+        state.live_mode && (!connected || in_flight || state.plugin_update_pending);
+    let error = compatibility_error(state, plugin).or(plugin.error.as_ref());
+    let failed = plugin.status == PluginStatus::Failed || error.is_some();
+
+    let mut name_row = row().w_full().gap(8.0).center_y().child(
+        text(plugin.title.clone())
+            .key(format!("plugin-detail-title-{}", plugin.id))
+            .font(type_scale::xl())
+            .color(t.foreground)
+            .shrink()
+            .truncate(),
+    );
+    if failed {
+        name_row.push_child(
+            text(if compatibility_error(state, plugin).is_some() {
+                PluginStatus::Failed.label(lang)
+            } else {
+                tr(lang, "失敗")
+            })
+            .font(type_scale::sm_medium())
+            .color(t.status_danger)
+            .px(6.0)
+            .radius(4.0)
+            .fill(t.status_danger_tint),
+        );
+    }
     let mut header = row()
         .w_full()
         .gap(12.0)
-        .mb(24.0)
+        .mb(16.0)
         .center_y()
-        .child(plugin_tile(plugin, 48.0, t))
+        .child(plugin_tile(state, plugin, 48.0, t).key(format!("plugin-detail-icon-{}", plugin.id)))
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
+                .child(name_row)
                 .child(
-                    text(plugin.title.clone())
-                        .key(format!("plugin-detail-title-{}", plugin.id))
-                        .font(type_scale::xl())
-                        .color(t.foreground)
-                        .w_full()
-                        .truncate(),
-                )
-                .child(
-                    text(plugin.id.clone())
+                    text(plugin_meta(state, plugin))
+                        .key(format!("plugin-detail-meta-{}", plugin.id))
                         .font(type_scale::sm())
                         .color(t.foreground_extra_muted)
                         .w_full()
                         .truncate(),
                 ),
         );
-
-    if state.live_mode {
-        header.push_child(gallery::remove_button(state, plugin, t));
+    let mut controls = row().gap(8.0).center_y();
+    if let Some(preview) = local_plugin_update(state, plugin) {
+        let proposal = preview.proposal.clone();
+        controls.push_child(action_button(
+            format!("plugin-update-{}", plugin.id),
+            tr(lang, "アップデート"),
+            "Update",
+            can_manage_plugins(state) && proposal.is_some(),
+            t.surface3,
+            t.foreground,
+            move |s, _| {
+                if let Some(proposal) = proposal.clone() {
+                    s.apply_plugin_updates(vec![proposal]);
+                }
+            },
+        ));
     }
+    controls.push_child(reload_button(
+        lang,
+        plugin,
+        state.live_mode,
+        controls_disabled,
+        t,
+    ));
+    controls.push_child(plugin_switch(lang, plugin, controls_disabled, t));
+    if state.live_mode {
+        controls.push_child(gallery::remove_button(state, plugin, t));
+    }
+    header.push_child(controls);
+
+    let mut root = col()
+        .key(format!("plugin-detail-{}", plugin.id))
+        .role("group")
+        .label(trf(lang, "{0} の詳細", &[&plugin.title]))
+        .w_full()
+        .child(header);
+    if let Some(description) = description {
+        root.push_child(
+            text(description)
+                .key(format!("plugin-detail-description-{}", plugin.id))
+                .font(type_scale::base())
+                .color(t.foreground)
+                .w_full()
+                .wrap()
+                .mb(16.0),
+        );
+    }
+    if state.plugins_enabled == Some(false) {
+        root.push_child(gallery::plugins_off_alert(state, t));
+    }
+    if let Some(operation) = operation {
+        let (status_text, status_color) = operation_status(lang, plugin, operation, t);
+        root.push_child(
+            text(status_text.clone())
+                .key(format!("plugin-operation-{}", plugin.id))
+                .role("status")
+                .label(trf(lang, "プラグインの操作状況: {0}", &[&status_text]))
+                .font(type_scale::sm())
+                .color(status_color)
+                .w_full()
+                .wrap()
+                .mb(12.0),
+        );
+    }
+    let settings = plugin_settings_tab_content(state, plugin, t);
+    if !plugin.enabled {
+        root.push_child(
+            section(
+                format!("plugin-settings-{}", plugin.id),
+                tr(lang, "設定"),
+                t,
+            )
+            .child(settings),
+        );
+    } else if !state.plugin_settings_screens().is_empty() {
+        root.push_child(settings);
+    }
+
     let mut details = vec![
         setting_row(
             tr(lang, "ステータス"),
@@ -1376,6 +3755,56 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             t,
         ));
     }
+    if let Some(entry) = registry {
+        if let Some(author) = &entry.author {
+            details.push(setting_row(
+                tr(lang, "作者"),
+                None,
+                Some(value_text(
+                    format!("plugin-author-{}", plugin.id),
+                    author,
+                    t,
+                )),
+                t,
+            ));
+        }
+        if let Some(requirement) = &entry.requirements_paseo {
+            details.push(setting_row(
+                tr(lang, "互換性"),
+                None,
+                Some(value_text(
+                    format!("plugin-compatibility-{}", plugin.id),
+                    format!("Paseo {requirement}"),
+                    t,
+                )),
+                t,
+            ));
+        }
+        if let Some(requirement) = &entry.requirements_app {
+            details.push(setting_row(
+                tr(lang, "アプリの互換性"),
+                None,
+                Some(value_text(
+                    format!("plugin-app-compatibility-{}", plugin.id),
+                    format!("Paseo {requirement}"),
+                    t,
+                )),
+                t,
+            ));
+        }
+        if let Some(license) = &entry.license {
+            details.push(setting_row(
+                tr(lang, "ライセンス"),
+                None,
+                Some(value_text(
+                    format!("plugin-license-{}", plugin.id),
+                    license,
+                    t,
+                )),
+                t,
+            ));
+        }
+    }
     details.push(setting_row(
         tr(lang, "ソース"),
         None,
@@ -1386,8 +3815,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
         )),
         t,
     ));
-    if let Some(error) = compatibility_error(state, plugin).or(plugin.error.as_ref()) {
-        // The row above shows two lines of it; the whole error is here.
+    if let Some(error) = error {
         details.push(
             col()
                 .w_full()
@@ -1430,38 +3858,31 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             ),
     );
 
-    col()
-        .key(format!("plugin-detail-{}", plugin.id))
-        .role("group")
-        .label(trf(lang, "{0} の詳細", &[&plugin.title]))
-        .w_full()
-        .child(header)
-        .children(plugin_settings_content(state, plugin, t))
-        .child(
-            section(
-                format!("plugin-details-section-{}", plugin.id),
-                tr(lang, "詳細"),
-                t,
-            )
-            .child(card(format!("plugin-details-{}", plugin.id), details, t)),
+    root.child(
+        section(
+            format!("plugin-details-section-{}", plugin.id),
+            tr(lang, "詳細"),
+            t,
         )
-        .child(
-            section(
-                format!("plugin-runtime-section-{}", plugin.id),
-                tr(lang, "クライアントランタイム"),
-                t,
-            )
-            .child(card(
-                format!("plugin-runtime-{}", plugin.id),
-                runtime_rows(state, plugin, t),
-                t,
-            )),
+        .child(card(format!("plugin-details-{}", plugin.id), details, t)),
+    )
+    .child(
+        section(
+            format!("plugin-runtime-section-{}", plugin.id),
+            tr(lang, "クライアントランタイム"),
+            t,
         )
-        .children(client_console(state, plugin, t))
-        .child(
-            section("plugin-logs-section", tr(lang, "最近のログ"), t)
-                .child(plugin_logs_panel(state, plugin, t)),
-        )
+        .child(card(
+            format!("plugin-runtime-{}", plugin.id),
+            runtime_rows(state, plugin, t),
+            t,
+        )),
+    )
+    .children(client_console(state, plugin, t))
+    .child(
+        section("plugin-logs-section", tr(lang, "最近のログ"), t)
+            .child(plugin_logs_panel(state, plugin, t)),
+    )
 }
 
 /// The plugin's live client runtime: its workspace panels (opened as tabs from the tab bar's "+"
@@ -1838,6 +4259,7 @@ fn config_runtime(
     state.live_mode = true;
     state.bridge_commands = Some(tx);
     state.server_info = Some(crate::state::ServerInfoView {
+        machine_kind: None,
         server_id: "test-host".into(),
         hostname: Some("desktop".into()),
         desktop_managed: false,

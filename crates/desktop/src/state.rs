@@ -128,8 +128,8 @@ pub struct AgentSession {
     pub requires_attention: bool,
     /// Upstream `attentionReason` (`finished`, `error` or `permission`).
     pub attention_reason: Option<String>,
-    /// Whether background work of the agent is still running (`backgroundWork`).
-    pub background_work: bool,
+    /// Its running background work plus the agents whose finish it awaits (`waitingOn`).
+    pub waiting_on: u64,
     /// Upstream `turn.phase === "open"`: a turn is in progress (`activeTurn`). The sidebar
     /// counts only these as running; a lifecycle `running` without an open turn is idle there
     /// (upstream `workspaceAgentStatus`).
@@ -143,6 +143,8 @@ pub struct AgentSession {
     pub subagent: bool,
     pub parent_agent_id: Option<String>,
     pub background_count: usize,
+    /// Background work that is alive without running. Active heartbeats are always among it.
+    pub idle_work: u64,
     /// The model, effort, permission mode and toggles the composer's controls show.
     pub config: AgentConfig,
 }
@@ -255,6 +257,10 @@ pub struct Workspace {
     pub archiving_at: Option<String>,
     /// The daemon's own status bucket (`status`).
     pub server_status: StatusBucket,
+    /// How much the workspace's agents are waiting on (`waitingOn`).
+    pub waiting_on: u64,
+    /// The active heartbeats of the workspace's agents (`heartbeatCount`).
+    pub heartbeat_count: u64,
     pub status_entered_at: Option<String>,
     /// Only a missing field allows estimating the last prompt from loaded timelines.
     pub last_user_message_at: paseo_protocol::OptionalNullable<String>,
@@ -518,6 +524,12 @@ pub enum ShellMenu {
     Subagents,
     /// The active agent's running background tasks.
     BackgroundWork,
+    /// The active agent's task list.
+    Tasks,
+    /// The schedules that prompt the active agent.
+    Heartbeats,
+    /// A plugin pill's menu or popover ([`crate::plugin_composer::OpenPill`]).
+    PluginPill,
 }
 
 /// Stages of the header branch switcher.
@@ -713,6 +725,8 @@ pub struct ServerInfoView {
     pub server_id: String,
     pub hostname: Option<String>,
     pub version: Option<String>,
+    /// What the daemon runs on (`machineKind`), such as `laptop`.
+    pub machine_kind: Option<String>,
     pub features: BTreeSet<String>,
 }
 
@@ -803,7 +817,7 @@ pub enum HistoryState {
     Failed(String),
 }
 
-type HistoryReply<T> = std::sync::mpsc::Receiver<Result<T, String>>;
+pub(crate) type HistoryReply<T> = std::sync::mpsc::Receiver<Result<T, String>>;
 
 #[derive(Default)]
 pub(crate) struct WorkspaceRecovery {
@@ -1129,6 +1143,38 @@ impl PluginStatus {
     }
 }
 
+/// One queued client-plugin execution consent prompt (upstream
+/// `PluginExecutionApprovalRequest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginApprovalRequest {
+    /// Monotonic ID so an answer for an older prompt can never answer a newer one.
+    pub id: u64,
+    pub server_id: String,
+    pub plugin_id: String,
+}
+
+/// Per-input editing state for a live plugin settings screen.
+#[derive(Clone, Debug)]
+pub(crate) struct PluginInputTarget {
+    pub plugin_id: String,
+    pub panel_id: String,
+    pub revision: u64,
+    pub handler_id: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PluginTextInputState {
+    pub edit: TextEdit,
+    /// The last value supplied by the plugin tree, used to detect external resets without
+    /// overwriting in-progress typing.
+    pub plugin_value: String,
+    pub pending_edit: bool,
+    /// The latest `onChangeText` handler rendered for this field.
+    pub target: Option<PluginInputTarget>,
+    /// The event sent to the plugin worker and waiting for a newer rendered tree.
+    pub in_flight: Option<PluginInputTarget>,
+}
+
 /// Catalog/settings metadata for one installed plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginInstallation {
@@ -1141,6 +1187,9 @@ pub struct PluginInstallation {
     pub status: PluginStatus,
     pub directory: String,
     pub error: Option<String>,
+    pub description: Option<String>,
+    pub icon: Option<String>,
+    pub media: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1151,12 +1200,229 @@ pub enum PluginTab {
 }
 
 /// UI projection of a registry listing, including its daemon install source.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PluginRegistryEntry {
     pub id: String,
     pub title: String,
     pub description: String,
     pub source: String,
+    pub author: Option<String>,
+    pub author_github: Option<String>,
+    pub author_npm: Option<String>,
+    pub author_bio: Option<String>,
+    pub author_website: Option<String>,
+    pub icon: Option<String>,
+    pub media: Vec<String>,
+    pub installs: Option<u64>,
+    pub version: Option<String>,
+    pub repository_url: Option<String>,
+    pub license: Option<String>,
+    pub requirements_paseo: Option<String>,
+    pub requirements_app: Option<String>,
+    pub categories: Vec<String>,
+    pub artifact_kind: String,
+    pub artifact_commit: Option<String>,
+    pub review_policy_url: Option<String>,
+    pub scorecard_health_grade: Option<String>,
+    pub review_status: Option<String>,
+    pub review_score: Option<u8>,
+    pub review_note_count: Option<u64>,
+    pub published_at: Option<String>,
+    pub updated_at: Option<String>,
+    /// The listing's `translations`, keyed by locale tag.
+    pub translations: BTreeMap<String, PluginListingTranslation>,
+}
+
+/// One locale of a registry listing's `translations` (upstream `PluginListingTranslationSchema`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+pub struct PluginListingTranslation {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub media: Option<Vec<String>>,
+}
+
+/// The registry locale tag for the app language, as used for listing translations.
+pub fn registry_locale(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Ja => "ja",
+        Lang::En => "en",
+    }
+}
+
+/// Upstream `pluginMediaKind`: a registry media URL is a video when its path ends in `.mp4` or
+/// `.webm`, and an image otherwise.
+pub fn plugin_media_is_video(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let path = rest.find('/').map_or("", |index| &rest[index..]);
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("webm")
+}
+
+impl PluginRegistryEntry {
+    /// Upstream `resolveTranslationField`: exact tag, then base tag; English locales never
+    /// resolve a translation.
+    fn translation_field<'a, T: ?Sized>(
+        &'a self,
+        locale: &str,
+        pick: impl Fn(&'a PluginListingTranslation) -> Option<&'a T>,
+    ) -> Option<&'a T> {
+        let base = locale.split('-').next().unwrap_or(locale);
+        if base.eq_ignore_ascii_case("en") {
+            return None;
+        }
+        if let Some(value) = self.translations.get(locale).and_then(&pick) {
+            return Some(value);
+        }
+        if base != locale {
+            return self.translations.get(base).and_then(&pick);
+        }
+        None
+    }
+
+    /// Upstream `pluginLocalizedText(..).name`.
+    pub fn localized_title(&self, locale: &str) -> &str {
+        self.translation_field(locale, |entry| entry.name.as_deref())
+            .unwrap_or(&self.title)
+    }
+
+    /// Upstream `pluginLocalizedText(..).description`.
+    pub fn localized_description(&self, locale: &str) -> &str {
+        self.translation_field(locale, |entry| entry.description.as_deref())
+            .unwrap_or(&self.description)
+    }
+
+    /// Upstream `pluginLocalizedMedia`: localized media unless missing or empty.
+    pub fn localized_media(&self, locale: &str) -> &[String] {
+        self.translation_field(locale, |entry| entry.media.as_deref())
+            .filter(|media| !media.is_empty())
+            .unwrap_or(&self.media)
+    }
+
+    /// Upstream `listingImages`: image media for `locale`, falling back to the default images
+    /// when the localized media is video-only.
+    pub fn images(&self, locale: &str) -> Vec<String> {
+        let media = self.localized_media(locale);
+        let images: Vec<String> = media
+            .iter()
+            .filter(|url| !plugin_media_is_video(url))
+            .cloned()
+            .collect();
+        if !images.is_empty() || std::ptr::eq(media, self.media.as_slice()) {
+            return images;
+        }
+        self.media
+            .iter()
+            .filter(|url| !plugin_media_is_video(url))
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PluginPageTab {
+    #[default]
+    Settings,
+    Overview,
+    Scorecard,
+    Updates,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryDetail {
+    #[serde(default)]
+    pub readme: String,
+    #[serde(default)]
+    pub overview_translations: BTreeMap<String, String>,
+    #[serde(default)]
+    pub health: Option<PluginHealthDetail>,
+    #[serde(default)]
+    pub review: Option<PluginReviewDetail>,
+    #[serde(default)]
+    pub history: Vec<PluginRevisionDetail>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHealthDetail {
+    #[serde(default)]
+    pub grade: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub signals: Vec<PluginHealthSignalDetail>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHealthSignalDetail {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginReviewDetail {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score: u8,
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+    #[serde(default)]
+    pub review_url: Option<String>,
+    #[serde(default)]
+    pub policy_url: Option<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<PluginReviewItemDetail>,
+    #[serde(default)]
+    pub passed: Vec<PluginReviewItemDetail>,
+    #[serde(default)]
+    pub capabilities: Vec<PluginReviewItemDetail>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginReviewItemDetail {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub details: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRevisionDetail {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub review_url: Option<String>,
 }
 
 /// A plugin mutation explicitly requested by the user.
@@ -1302,6 +1568,14 @@ pub struct PluginRuntimeDetails {
     pub cleanup_error: Option<String>,
 }
 
+/// One workspace row badge item, with what it draws on each workspace of its host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginRowBadgeSnapshot {
+    pub item: paseo_plugin_ui::PluginWorkspaceRowBadgeItem,
+    /// By workspace; an item that draws nothing there has no entry.
+    pub trees: std::collections::BTreeMap<String, std::sync::Arc<paseo_plugin_ui::NeutralUiTree>>,
+}
+
 /// Latest owned projection for one live plugin client runtime.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginRuntimeSnapshot {
@@ -1310,10 +1584,12 @@ pub struct PluginRuntimeSnapshot {
     pub last_shutdown_cleanup_invoked: bool,
     pub timeline: std::collections::BTreeMap<PluginRowKey, PluginRowSnapshot>,
     pub panels: Vec<PluginWorkspacePanelSnapshot>,
+    pub row_badges: Vec<PluginRowBadgeSnapshot>,
     pub diagnostics: Vec<PluginUiDiagnostic>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
     pub attachment_sources: Vec<paseo_plugin_ui::AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
+    pub composer: crate::plugin_composer::ComposerSnapshot,
 }
 
 /// State backing the local-plugin counter workspace panel.
@@ -1860,7 +2136,7 @@ pub struct State {
     /// Agent ID to workspace, pane and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, u64, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
-    archived_until_removed: BTreeSet<String>,
+    pub(crate) archived_until_removed: BTreeSet<String>,
     pub(crate) tab_actions: crate::tab_menu::TabActions,
     pub(crate) switcher: Option<crate::workspace_switcher::Session>,
     layout: workspace_layout::Layout,
@@ -1885,6 +2161,11 @@ pub struct State {
     permission_render_target: std::cell::RefCell<Option<(String, String)>>,
     pub plugins: Vec<PluginInstallation>,
     pub selected_plugin: String,
+    /// Whether the settings plugin gallery shows the selected plugin's detail page.
+    pub plugin_page: bool,
+    pub plugin_page_tab: PluginPageTab,
+    pub plugin_registry_details: BTreeMap<String, Result<PluginRegistryDetail, String>>,
+    pub plugin_registry_detail_pending: BTreeSet<String>,
     selected_settings_screen: Option<(String, String)>,
     mounted_settings_screen: Option<(String, String)>,
     pub plugin_tab: PluginTab,
@@ -1892,8 +2173,21 @@ pub struct State {
     pub plugin_search: TextEdit,
     pub plugin_descriptions: BTreeMap<String, String>,
     pub client_plugins: BTreeSet<String>,
+    /// Editing buffers and dropdown state owned by rendered plugin settings screens.
+    pub(crate) plugin_text_inputs: BTreeMap<String, PluginTextInputState>,
+    pub(crate) plugin_select_open: Option<String>,
+    pub(crate) plugin_ui_revision: Cell<u64>,
+    /// Sequential client-plugin execution consent prompts (upstream
+    /// `PluginExecutionApprovals` queue).
+    pub(crate) plugin_approval_queue: Vec<PluginApprovalRequest>,
+    plugin_approval_next_id: u64,
+    plugin_approval_completed: usize,
     pub plugin_registry: Option<Vec<PluginRegistryEntry>>,
     pub plugins_enabled: Option<bool>,
+    pub plugin_updates: std::collections::HashMap<String, paseo_protocol::PluginUpdatePreview>,
+    pub plugin_update_preview_pending: bool,
+    pub plugin_update_preview_error: Option<String>,
+    pub plugin_update_pending: bool,
     pub pending_plugin_removal: Option<String>,
     pub plugin_busy: bool,
     pub plugin_error: Option<String>,
@@ -1914,6 +2208,7 @@ pub struct State {
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) plugin_navigation: std::cell::RefCell<(bool, Option<PluginScreenRoute>)>,
     plugin_compact: std::cell::Cell<bool>,
+    pub(crate) plugin_pills: crate::plugin_composer::PluginPills,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
@@ -1935,8 +2230,8 @@ pub struct State {
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
     pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
-    /// Whether the display menu's host filter page is open.
-    pub(crate) host_filter_page_open: bool,
+    /// The open pages of the sidebar's display menu.
+    pub(crate) sidebar_menu: crate::sidebar_layout::DisplayMenu,
     pub(crate) sidebar_order: crate::preferences::SidebarOrder,
     pub(crate) sidebar_drop: Option<(crate::sidebar_layout::SidebarDrag, bool)>,
     pub(crate) badge_hold: crate::shortcuts::BadgeHold,
@@ -2008,6 +2303,8 @@ pub struct State {
     pub usage_reports: Vec<UsageReportView>,
     /// Why the latest usage read failed, when it did.
     pub usage_error: Option<String>,
+    /// The usage of each agent's account, read while its context window details are open.
+    pub(crate) agent_usage: crate::agent_usage::AgentUsageStore,
     pub(crate) branch_switch: Option<BranchSwitch>,
     pub(crate) base_search: TextEdit,
     pub(crate) base_due: Option<std::time::Instant>,
@@ -2024,7 +2321,7 @@ pub struct State {
     pub setup: SetupState,
     pub server_info: Option<ServerInfoView>,
     /// The managing daemon's handshake while another host's session is displayed.
-    manager_server_info: Option<ServerInfoView>,
+    pub(crate) manager_server_info: Option<ServerInfoView>,
     /// The connected host whose session the window displays; `None` shows the manager.
     pub(crate) active_host: Option<String>,
     /// Sidebar directories of hosts that are not currently displayed, by server id.
@@ -2363,8 +2660,15 @@ impl Default for State {
                 status: PluginStatus::Running,
                 directory: "plugin-examples/local-plugin".to_owned(),
                 error: None,
+                description: None,
+                icon: None,
+                media: Vec::new(),
             }],
             selected_plugin: "local-example".to_owned(),
+            plugin_page: false,
+            plugin_page_tab: PluginPageTab::Settings,
+            plugin_registry_details: BTreeMap::new(),
+            plugin_registry_detail_pending: BTreeSet::new(),
             selected_settings_screen: None,
             mounted_settings_screen: None,
             plugin_tab: PluginTab::Installed,
@@ -2372,8 +2676,18 @@ impl Default for State {
             plugin_search: TextEdit::new(""),
             plugin_descriptions: BTreeMap::new(),
             client_plugins: BTreeSet::new(),
+            plugin_text_inputs: BTreeMap::new(),
+            plugin_select_open: None,
+            plugin_ui_revision: Cell::new(0),
+            plugin_approval_queue: Vec::new(),
+            plugin_approval_next_id: 1,
+            plugin_approval_completed: 0,
             plugin_registry: None,
             plugins_enabled: None,
+            plugin_updates: Default::default(),
+            plugin_update_preview_pending: false,
+            plugin_update_preview_error: None,
+            plugin_update_pending: false,
             pending_plugin_removal: None,
             plugin_busy: false,
             plugin_error: None,
@@ -2395,6 +2709,7 @@ impl Default for State {
             plugin_rows: Default::default(),
             plugin_navigation: std::cell::RefCell::new((true, None)),
             plugin_compact: Default::default(),
+            plugin_pills: Default::default(),
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
@@ -2416,7 +2731,7 @@ impl Default for State {
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
-            host_filter_page_open: false,
+            sidebar_menu: Default::default(),
             sidebar_order: Default::default(),
             sidebar_drop: None,
             badge_hold: Default::default(),
@@ -2483,6 +2798,7 @@ impl Default for State {
             open_created_workspace: None,
             usage_reports: mock_usage_reports(),
             usage_error: None,
+            agent_usage: Default::default(),
             branch_switch: None,
             base_search: Default::default(),
             base_due: None,
@@ -2674,6 +2990,7 @@ impl State {
         self.open_created_workspace = None;
         self.usage_reports.clear();
         self.usage_error = None;
+        self.agent_usage.clear();
         self.git_actions.clear();
         self.branch_switch = None;
         self.history = HistoryState::NotLoaded;
@@ -2695,6 +3012,7 @@ impl State {
         self.remote_permission_responses.clear();
         self.remote_agent_disconnected();
         self.branch_switch = None;
+        self.agent_usage.clear();
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
         for page in self.timeline_pages.values_mut() {
@@ -2854,6 +3172,9 @@ impl State {
 
     pub(crate) fn select_settings_screen(&mut self, id: String) {
         self.selected_settings_screen = Some((self.selected_plugin.clone(), id));
+        self.plugin_select_open = None;
+        self.plugin_ui_revision
+            .set(self.plugin_ui_revision.get().wrapping_add(1));
         self.sync_settings_screen();
     }
 
@@ -2861,20 +3182,16 @@ impl State {
         self.sync_changes();
         let visible = self.page == Page::Settings
             && self.settings_section == SettingsSection::Plugins
+            && self.plugin_page
             && self.managed_host.is_none()
             && self.plugin_tab == PluginTab::Installed
             && self.plugins_enabled != Some(false)
-            && self.plugins.iter().any(|plugin| {
-                plugin.enabled
-                    && plugin.id == self.selected_plugin
-                    && self.matches_plugin_search(
-                        &plugin.id,
-                        &plugin.title,
-                        self.plugin_descriptions
-                            .get(&plugin.id)
-                            .map_or("", String::as_str),
-                    )
-            });
+            // The plugin page is its own route upstream, so the Installed search does not
+            // hide its settings screen.
+            && self
+                .plugins
+                .iter()
+                .any(|plugin| plugin.enabled && plugin.id == self.selected_plugin);
         let next = self
             .active_settings_screen()
             .filter(|_| visible)
@@ -2902,9 +3219,21 @@ impl State {
 
     pub(crate) fn clear_plugin_snapshots(&mut self) {
         self.plugin_compact.set(false);
+        self.close_plugin_pill();
+        self.plugin_pills.reset();
         self.plugin_runtime_snapshots.clear();
         self.plugin_surfaces.clear();
         self.plugin_back_stack.clear();
+        self.plugin_text_inputs.clear();
+        self.plugin_select_open = None;
+        self.clear_plugin_approval_pending();
+    }
+
+    /// Drops transient queued prompts without forgetting saved decisions (upstream
+    /// `clearHostPending`).
+    fn clear_plugin_approval_pending(&mut self) {
+        self.plugin_approval_queue.clear();
+        self.plugin_approval_completed = 0;
     }
 
     pub(crate) fn sync_plugin_layout(&self, width: f32) {
@@ -3047,6 +3376,9 @@ impl State {
     pub fn set_plugin_tab(&mut self, tab: PluginTab) {
         self.plugin_tab = tab;
         self.plugin_tab_chosen = true;
+        if tab == PluginTab::Discover {
+            self.plugin_page = false;
+        }
         self.sync_settings_screen();
         self.pending_plugin_removal = None;
     }
@@ -3061,6 +3393,104 @@ impl State {
 
     pub fn plugin_approval(&self, plugin_id: &str) -> Option<bool> {
         self.prefs.plugin_approval(host_id(self)?, plugin_id)
+    }
+
+    /// The prompt currently at the front of the approval queue, or `None` when idle.
+    pub fn plugin_approval_request(&self) -> Option<&PluginApprovalRequest> {
+        self.plugin_approval_queue.first()
+    }
+
+    /// The 1-based step and batch total while more than one prompt waits, matching upstream's
+    /// `PluginExecutionApprovalQueueState`.
+    pub fn plugin_approval_progress(&self) -> Option<(usize, usize)> {
+        let total = self.plugin_approval_completed + self.plugin_approval_queue.len();
+        (!self.plugin_approval_queue.is_empty() && total > 1)
+            .then(|| (self.plugin_approval_completed + 1, total))
+    }
+
+    /// Aligns queued prompts with the host's current compatible client plugins (upstream
+    /// `reconcileHostPlugins`). Unreviewed plugins are enqueued in list order; plugins no longer
+    /// present are pruned without recording a decision.
+    pub(crate) fn reconcile_plugin_approvals(&mut self) {
+        let Some(server_id) = host_id(self).map(str::to_owned) else {
+            self.clear_plugin_approval_pending();
+            return;
+        };
+        let promptable: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|plugin| self.client_plugins.contains(&plugin.id))
+            .map(|plugin| plugin.id.clone())
+            .collect();
+        let active: BTreeSet<&str> = promptable.iter().map(String::as_str).collect();
+        self.plugin_approval_queue
+            .retain(|item| item.server_id != server_id || active.contains(item.plugin_id.as_str()));
+        if self.plugin_approval_queue.is_empty() {
+            self.plugin_approval_completed = 0;
+        }
+        for plugin_id in promptable {
+            if self.prefs.plugin_approval(&server_id, &plugin_id).is_some() {
+                continue;
+            }
+            if self
+                .plugin_approval_queue
+                .iter()
+                .any(|item| item.server_id == server_id && item.plugin_id == plugin_id)
+            {
+                continue;
+            }
+            let id = self.plugin_approval_next_id;
+            self.plugin_approval_next_id += 1;
+            self.plugin_approval_queue.push(PluginApprovalRequest {
+                id,
+                server_id: server_id.clone(),
+                plugin_id,
+            });
+        }
+    }
+
+    /// Answers the active prompt with `request_id`; answers for any other ID are ignored
+    /// (upstream `PluginExecutionApprovals.answer`).
+    pub fn answer_plugin_approval(&mut self, request_id: u64, allowed: bool) {
+        let Some(current) = self.plugin_approval_queue.first().cloned() else {
+            return;
+        };
+        if current.id != request_id {
+            return;
+        }
+        self.plugin_approval_queue.remove(0);
+        if self.plugin_approval_queue.is_empty() {
+            self.plugin_approval_completed = 0;
+        } else {
+            self.plugin_approval_completed += 1;
+        }
+        if host_id(self) == Some(current.server_id.as_str()) {
+            self.update_plugin_approval(&current.plugin_id, Some(allowed));
+        } else {
+            self.prefs
+                .set_plugin_approval(&current.server_id, &current.plugin_id, Some(allowed));
+        }
+    }
+
+    /// Declines every remaining queued prompt and empties the queue (upstream `dismissQueue`).
+    pub fn dismiss_plugin_approvals(&mut self) {
+        if self.plugin_approval_queue.is_empty() {
+            return;
+        }
+        let remaining = std::mem::take(&mut self.plugin_approval_queue);
+        self.plugin_approval_completed = 0;
+        let current_host = host_id(self).map(str::to_owned);
+        let mut touched_current = false;
+        for item in remaining {
+            self.prefs
+                .set_plugin_approval(&item.server_id, &item.plugin_id, Some(false));
+            if current_host.as_deref() == Some(item.server_id.as_str()) {
+                touched_current = true;
+            }
+        }
+        if touched_current {
+            self.sync_plugin_approvals();
+        }
     }
 
     pub(crate) fn sync_explorer_page(&mut self) {
@@ -3135,6 +3565,11 @@ impl State {
         };
         self.prefs
             .set_plugin_approval(&server_id, plugin_id, decision);
+        self.plugin_approval_queue
+            .retain(|item| !(item.server_id == server_id && item.plugin_id == plugin_id));
+        if self.plugin_approval_queue.is_empty() {
+            self.plugin_approval_completed = 0;
+        }
         self.sync_plugin_approvals();
     }
 
@@ -3240,7 +3675,10 @@ impl State {
             Config(enabled) => self.plugins_enabled = enabled,
             Registry(entries) => self.plugin_registry = entries,
             Descriptions(descriptions) => self.plugin_descriptions = descriptions,
-            Clients(clients) => self.client_plugins = clients,
+            Clients(clients) => {
+                self.client_plugins = clients;
+                self.reconcile_plugin_approvals();
+            }
             RuntimeDetails(id, pending) => {
                 if let Some(details) = pending.take(&id)
                     && (host_id(self).is_none() || self.plugin_approval(&id) == Some(true))
@@ -3300,16 +3738,25 @@ impl State {
             self.selected_plugin = next;
             changed
         };
+        if !selection_valid || self.plugins.is_empty() {
+            self.plugin_page = false;
+        }
         let plugin_ids = self
             .plugins
             .iter()
             .map(|plugin| plugin.id.clone())
             .collect::<BTreeSet<_>>();
-        if let Some(server_id) = host_id(self).map(str::to_owned)
-            && self.prefs.prune_plugin_approvals(&server_id, &plugin_ids)
-        {
-            self.sync_plugin_approvals();
+        if let Some(server_id) = host_id(self).map(str::to_owned) {
+            if self.prefs.prune_plugin_approvals(&server_id, &plugin_ids) {
+                self.sync_plugin_approvals();
+            }
+            self.plugin_approval_queue
+                .retain(|item| item.server_id != server_id || plugin_ids.contains(&item.plugin_id));
+            if self.plugin_approval_queue.is_empty() {
+                self.plugin_approval_completed = 0;
+            }
         }
+        self.reconcile_plugin_approvals();
         if self
             .pending_plugin_removal
             .as_ref()
@@ -3323,8 +3770,13 @@ impl State {
             .retain(|plugin_id, _| plugin_ids.contains(plugin_id));
         self.plugin_log_states
             .retain(|plugin_id, _| plugin_ids.contains(plugin_id));
+        self.plugin_updates
+            .retain(|plugin_id, _| plugin_ids.contains(plugin_id));
 
         self.sync_settings_screen();
+        if self.plugin_page {
+            self.request_plugin_registry_detail();
+        }
         if !self.selected_plugin.is_empty()
             && (selection_changed
                 || (!self.plugin_logs.contains_key(&self.selected_plugin)
@@ -3335,8 +3787,108 @@ impl State {
         }
     }
 
+    pub(crate) fn request_plugin_registry_detail(&mut self) {
+        if !self.live_mode || !self.is_connected() || self.managed_host.is_some() {
+            return;
+        }
+        let Some(plugin) = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == self.selected_plugin)
+        else {
+            return;
+        };
+        let Some(id) = plugin.registry_id.clone() else {
+            return;
+        };
+        if self.plugin_registry_details.contains_key(&id)
+            || self.plugin_registry_detail_pending.contains(&id)
+        {
+            return;
+        }
+        if let Some(commands) = &self.bridge_commands
+            && commands
+                .send(BridgeCommand::FetchPluginRegistryDetail { id: id.clone() })
+                .is_ok()
+        {
+            self.plugin_registry_detail_pending.insert(id);
+        }
+    }
+
+    pub fn select_plugin_page_tab(&mut self, tab: PluginPageTab) {
+        self.plugin_page_tab = tab;
+        self.request_plugin_registry_detail();
+    }
+
+    pub(crate) fn request_plugin_update_preview(&mut self) {
+        if !self.live_mode
+            || !self.is_connected()
+            || self.managed_host.is_some()
+            || self.plugin_update_preview_pending
+        {
+            return;
+        }
+        if let Some(commands) = &self.bridge_commands
+            && commands.send(BridgeCommand::PreviewPluginUpdates).is_ok()
+        {
+            self.plugin_update_preview_pending = true;
+            self.plugin_update_preview_error = None;
+        }
+    }
+
+    pub(crate) fn apply_plugin_updates(&mut self, proposals: Vec<serde_json::Value>) {
+        if !self.live_mode || self.managed_host.is_some() || proposals.is_empty() {
+            return;
+        }
+        if let Some(commands) = &self.bridge_commands
+            && commands
+                .send(BridgeCommand::ApplyPluginUpdates { proposals })
+                .is_ok()
+        {
+            self.plugin_update_pending = true;
+            self.plugin_error = None;
+        }
+    }
+
     /// Replaces the owned live plugin panel/runtime projection. Runtime data is already UI-safe
     /// when it arrives here; this method performs no plugin or daemon work.
+    /// Sends the current local text for an input when no earlier change event is still waiting.
+    /// Events sent while the plugin tree is still catching up would otherwise carry a stale
+    /// handler/revision and drop keystrokes.
+    pub(crate) fn send_plugin_text_input(&mut self, input_key: &str) {
+        let Some(entry) = self.plugin_text_inputs.get(input_key) else {
+            return;
+        };
+        if !entry.pending_edit || entry.in_flight.is_some() || entry.edit.text == entry.plugin_value
+        {
+            return;
+        }
+        let Some(target) = entry.target.clone() else {
+            return;
+        };
+        let text = entry.edit.text.clone();
+        let sent = dispatch_plugin_ui_event_with_payload(
+            self,
+            &target.plugin_id,
+            &target.panel_id,
+            target.revision,
+            target.handler_id,
+            Some(serde_json::Value::String(text)),
+        );
+        if sent && let Some(entry) = self.plugin_text_inputs.get_mut(input_key) {
+            entry.in_flight = Some(target);
+        }
+    }
+
+    /// Delivers the latest local text once the plugin echoes an earlier change or sends a new
+    /// tree revision for the field's panel.
+    fn flush_pending_plugin_text_inputs(&mut self) {
+        let keys: Vec<String> = self.plugin_text_inputs.keys().cloned().collect();
+        for key in keys {
+            self.send_plugin_text_input(&key);
+        }
+    }
+
     pub(crate) fn replace_plugin_runtime_snapshots(
         &mut self,
         snapshots: Vec<PluginRuntimeSnapshot>,
@@ -3359,6 +3911,12 @@ impl State {
                     }));
             }
             self.plugin_runtime_snapshots = snapshots;
+            self.reconcile_plugin_pill();
+            crate::plugin_view::sync_plugin_text_inputs(
+                &self.plugin_runtime_snapshots,
+                &mut self.plugin_text_inputs,
+            );
+            self.flush_pending_plugin_text_inputs();
             self.sync_settings_screen();
             self.retain_selected_workspace_plugin_panels();
             if self.explorer_open && previous != self.explorer_tab() {
@@ -5946,6 +6504,7 @@ fn mock_pull_request(number: u64) -> PullRequestHint {
         state: PrState::Merged,
         draft: false,
         checks: Some(CheckSummary::Passed),
+        checks_quarters: 4,
     }
 }
 
@@ -5977,7 +6536,7 @@ fn mock_usage_reports() -> Vec<UsageReportView> {
             source_label: "Claude".to_owned(),
             account_label: None,
             plan_label: Some("Max".to_owned()),
-            glyph: UsageGlyph::Claude,
+            glyph: UsageGlyph::Provider("claude".into()),
             windows: vec![
                 // Shaped like upstream's Claude usage source: Session and Weekly are summary
                 // windows; a model-scoped weekly limit is not.
@@ -6001,7 +6560,7 @@ fn mock_usage_reports() -> Vec<UsageReportView> {
             source_label: "Codex".to_owned(),
             account_label: None,
             plan_label: None,
-            glyph: UsageGlyph::Generic,
+            glyph: UsageGlyph::Provider("codex".into()),
             windows: vec![mock_usage_window("weekly", "Weekly", "wk", 0.0, true)],
             problem: None,
             has_error: false,
@@ -6761,12 +7320,27 @@ pub(crate) fn respond_to_permission_for(
 pub(crate) fn select_plugin(state: &mut State, plugin_id: &str) {
     if state.plugins.iter().any(|plugin| plugin.id == plugin_id) {
         state.pending_plugin_removal = None;
+        if state.selected_plugin != plugin_id {
+            state.compose.plugin_media_images.clear();
+        }
         state.selected_plugin = plugin_id.to_owned();
+        state.plugin_page = true;
+        state.plugin_page_tab = PluginPageTab::Settings;
+        state.plugin_select_open = None;
         state.sync_settings_screen();
+        state.request_plugin_registry_detail();
         if state.live_mode {
             state.request_plugin_logs(plugin_id);
         }
     }
+}
+
+pub(crate) fn close_plugin_page(state: &mut State) {
+    state.plugin_page = false;
+    state.pending_plugin_removal = None;
+    state.plugin_select_open = None;
+    state.compose.plugin_media_images.clear();
+    state.sync_settings_screen();
 }
 
 fn send_live_plugin_action(state: &mut State, plugin_id: &str, action: PluginActionKind) {
@@ -6885,8 +7459,19 @@ pub(crate) fn dispatch_plugin_ui_event(
     revision: u64,
     handler_id: u64,
 ) {
+    dispatch_plugin_ui_event_with_payload(state, plugin_id, panel_id, revision, handler_id, None);
+}
+
+pub(crate) fn dispatch_plugin_ui_event_with_payload(
+    state: &mut State,
+    plugin_id: &str,
+    panel_id: &str,
+    revision: u64,
+    handler_id: u64,
+    payload: Option<serde_json::Value>,
+) -> bool {
     if !state.live_mode {
-        return;
+        return false;
     }
     if !state.is_connected() {
         state.visible_error = Some(VisibleError {
@@ -6901,7 +7486,7 @@ pub(crate) fn dispatch_plugin_ui_event(
             )
             .to_owned(),
         });
-        return;
+        return false;
     }
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands
@@ -6910,6 +7495,7 @@ pub(crate) fn dispatch_plugin_ui_event(
                 panel_id: panel_id.to_owned(),
                 revision,
                 handler_id,
+                payload,
             })
             .is_ok()
     });
@@ -6923,11 +7509,17 @@ pub(crate) fn dispatch_plugin_ui_event(
             message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
         });
     }
+    sent
 }
 
 /// Presses a live plugin composer pill: its handler runs on the plugin worker, never on the UI
 /// thread.
-pub(crate) fn press_plugin_composer_pill(state: &mut State, plugin_id: &str, pill_key: &str) {
+pub(crate) fn press_plugin_composer_pill(
+    state: &mut State,
+    plugin_id: &str,
+    pill_key: &str,
+    path: &[String],
+) {
     if !state.live_mode {
         return;
     }
@@ -6951,6 +7543,7 @@ pub(crate) fn press_plugin_composer_pill(state: &mut State, plugin_id: &str, pil
             .send(BridgeCommand::PressPluginComposerPill {
                 plugin_id: plugin_id.to_owned(),
                 pill_key: pill_key.to_owned(),
+                path: path.to_vec(),
             })
             .is_ok()
     });
@@ -7037,6 +7630,7 @@ pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
     if state.open_menu != menu {
         state.compose.picker = Default::default();
         state.compose.menu_owner = None;
+        state.sidebar_menu = Default::default();
     }
     state.open_menu = menu;
 }
@@ -7215,6 +7809,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         state.host_directories.insert(
             previous,
             HostWorkspaceDirectory {
+                machine_kind: None,
                 workspaces: state.workspaces.clone(),
                 projects: state.projects.clone(),
                 loaded: true,
@@ -7735,12 +8330,32 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
         && state.is_connected()
         && let Some(commands) = &state.bridge_commands
     {
+        state.plugin_page = false;
         let _ = commands.send(BridgeCommand::RefreshPlugins);
+        state.request_plugin_update_preview();
+    }
+    if section == SettingsSection::Plugins {
+        state.plugin_page = false;
     }
     state.shortcut_capture = None;
     state.settings_section = section;
     state.fetch_host_remote_data();
     state.sync_settings_screen();
+}
+
+/// Opens a plugin's settings screen on its plugin page (upstream `openSettings`, which
+/// navigates to `buildPluginSettingsRoute(serverId, pluginId, screenId)`). The panel worker
+/// runs the current host's plugins, so the page is the current host's.
+pub(crate) fn open_plugin_settings(state: &mut State, plugin_id: &str, screen_id: &str) {
+    state.row_menu = None;
+    open_settings(state);
+    state.select_settings_host(None);
+    select_settings_section(state, SettingsSection::Plugins);
+    state.set_plugin_tab(PluginTab::Installed);
+    select_plugin(state, plugin_id);
+    if state.plugin_page && state.selected_plugin == plugin_id {
+        state.select_settings_screen(screen_id.to_owned());
+    }
 }
 
 /// Pins the shell's palette to light or dark, or makes it follow the system again.

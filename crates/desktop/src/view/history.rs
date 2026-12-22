@@ -3,7 +3,6 @@
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 
 use super::sidebar::{connection_status, sidebar_toggle};
-use super::workspace::provider_icon;
 use super::{Chrome, ScrollBarExt};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
@@ -440,9 +439,16 @@ fn history_row(lang: Lang, entry: &HistoryEntry, t: &Theme) -> El {
         .py(8.0)
         .gap(10.0)
         .radius(8.0)
-        .child(el().size(20.0, 20.0).center().child(
-            icon(provider_icon(&entry.provider), metrics::ICON_MD).color(t.foreground_muted),
-        ))
+        .child(
+            el().size(20.0, 20.0)
+                .center()
+                .child(crate::plugin_icons::agent_provider_glyph(
+                    &entry.provider,
+                    None,
+                    metrics::ICON_MD,
+                    t.foreground_muted,
+                )),
+        )
         .child(
             col()
                 .grow(1.0)
@@ -481,7 +487,8 @@ fn english_history() {
     state.settings.set_language("en");
     let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
     rt.frame(0.);
-    rt.click("sidebar-history");
+    rt.update(|state, _| crate::sidebar_actions::open_history(state));
+    rt.frame(0.016);
     let tree = rt.accessibility_tree();
     assert!(tree.nodes.iter().any(
         |(_, node)| node.author_id() == Some("history-pane") && node.label() == Some("History")

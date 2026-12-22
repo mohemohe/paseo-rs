@@ -51,6 +51,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinSet;
 use tokio::time;
 
+use crate::agent_usage::AgentRef;
 use crate::bridge_composer;
 use crate::bridge_sidebar::{CheckoutFacts, SidebarRequests, descriptor_facts, project_infos};
 use crate::composer::{
@@ -71,6 +72,7 @@ use crate::timeline::{
     self, MessageImage, NoticeLevel, TimelineMarker, ToolCallView, ToolKind, ToolStatus,
     UnknownDetail, UnknownValue,
 };
+use paseo_protocol::usage::UsageReportEntry;
 
 mod host_devices;
 mod host_profiles;
@@ -86,6 +88,7 @@ pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
 mod host_settings;
+mod plugin_timelines;
 mod remote_agent_live;
 mod remote_heartbeat;
 mod schedule_host;
@@ -96,6 +99,7 @@ use host_settings::{
     host_client, host_dedicated_client, manager_client, remote_settings, restart_host,
     server_info_view, update_host,
 };
+pub(crate) use plugin_timelines::PluginTimelineCommand;
 mod queue;
 
 #[cfg(test)]
@@ -229,6 +233,8 @@ pub struct HistoryQuery {
     pub cursor: Option<String>,
     pub archived_only: bool,
     pub workspace_id: Option<String>,
+    /// Rows per page, instead of the default for the kind of query.
+    pub limit: Option<u32>,
 }
 
 impl HistoryQuery {
@@ -240,6 +246,7 @@ impl HistoryQuery {
             cursor,
             archived_only: workspace_id.is_some(),
             workspace_id,
+            limit: None,
         }
     }
 }
@@ -915,6 +922,16 @@ pub enum BridgeCommand {
     FetchPluginLogs {
         plugin_id: String,
     },
+    /// Fetch one plugin registry listing detail (readme, scorecard, history).
+    FetchPluginRegistryDetail {
+        id: String,
+    },
+    /// Ask the local daemon whether installed plugin sources have updates.
+    PreviewPluginUpdates,
+    /// Apply update proposals on the local daemon.
+    ApplyPluginUpdates {
+        proposals: Vec<serde_json::Value>,
+    },
     PluginTimelineRows(crate::state::PluginRows),
     PluginCompact(bool),
     PluginNavigation {
@@ -929,22 +946,26 @@ pub enum BridgeCommand {
         workspace_name: String,
         open_panels: crate::state::OpenPluginPanels,
     },
-    /// Dispatch one press against an exact previously rendered plugin tree revision.
+    /// Dispatch one event against an exact previously rendered plugin tree revision.
     DispatchPluginUiEvent {
         plugin_id: String,
         panel_id: String,
         revision: u64,
         handler_id: u64,
+        payload: Option<serde_json::Value>,
     },
     SelectPluginCommand {
         plugin_id: String,
         item_id: String,
     },
-    /// Press one plugin composer pill (the contribution's `key`).
+    /// Press one plugin composer pill (the contribution's `key`), or the menu item at `path`.
     PressPluginComposerPill {
         plugin_id: String,
         pill_key: String,
+        path: Vec<String>,
     },
+    /// The composer plugins draw pills above.
+    PluginComposer(crate::plugin_composer::ComposerMount),
     ListImportSessions {
         generation: u64,
         options: paseo_protocol::FetchRecentProviderSessionsOptions,
@@ -1102,6 +1123,12 @@ pub enum BridgeCommand {
     RefreshUsage {
         force: bool,
     },
+    /// Read the usage of the account an agent runs under, on the agent's own host.
+    RefreshAgentUsage {
+        agent: AgentRef,
+        request_id: u64,
+        force: bool,
+    },
     /// Run a git action on a workspace's checkout.
     GitAction {
         workspace_id: String,
@@ -1235,6 +1262,15 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("FetchPluginLogs")
                 .field("plugin_id", plugin_id)
                 .finish(),
+            Self::FetchPluginRegistryDetail { id } => formatter
+                .debug_struct("FetchPluginRegistryDetail")
+                .field("id", id)
+                .finish(),
+            Self::PreviewPluginUpdates => formatter.write_str("PreviewPluginUpdates"),
+            Self::ApplyPluginUpdates { proposals } => formatter
+                .debug_struct("ApplyPluginUpdates")
+                .field("proposals", &proposals.len())
+                .finish(),
             Self::PluginCompact(_) => formatter.write_str("PluginCompact"),
             Self::PluginNavigation { .. } => formatter.write_str("PluginNavigation"),
             Self::PluginTimelineRows(rows) => formatter
@@ -1250,6 +1286,7 @@ impl std::fmt::Debug for BridgeCommand {
                 panel_id,
                 revision,
                 handler_id,
+                ..
             } => formatter
                 .debug_struct("DispatchPluginUiEvent")
                 .field("plugin_id", plugin_id)
@@ -1262,13 +1299,19 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("plugin_id", plugin_id)
                 .field("item_id", item_id)
                 .finish(),
+            Self::PluginComposer(mount) => formatter
+                .debug_tuple("PluginComposer")
+                .field(mount)
+                .finish(),
             Self::PressPluginComposerPill {
                 plugin_id,
                 pill_key,
+                path,
             } => formatter
                 .debug_struct("PressPluginComposerPill")
                 .field("plugin_id", plugin_id)
                 .field("pill_key", pill_key)
+                .field("path", path)
                 .finish(),
             Self::Setup(_) => formatter.write_str("Setup"),
             Self::WatchSetup(_) => formatter.write_str("WatchSetup"),
@@ -1475,6 +1518,16 @@ impl std::fmt::Debug for BridgeCommand {
             Self::FetchHistory | Self::FetchHistoryPage(_) => formatter.write_str("FetchHistory"),
             Self::RefreshUsage { force } => formatter
                 .debug_struct("RefreshUsage")
+                .field("force", force)
+                .finish(),
+            Self::RefreshAgentUsage {
+                agent,
+                request_id,
+                force,
+            } => formatter
+                .debug_struct("RefreshAgentUsage")
+                .field("agent", agent)
+                .field("request_id", request_id)
                 .field("force", force)
                 .finish(),
             Self::GitAction {
@@ -2912,8 +2965,27 @@ pub enum BridgeEvent {
         code: Option<String>,
         message: String,
     },
+    /// One plugin registry listing detail, keyed by registry listing ID.
+    PluginRegistryDetail {
+        id: String,
+        result: Result<crate::state::PluginRegistryDetail, String>,
+    },
+    /// Local daemon plugin update previews.
+    PluginUpdatePreview {
+        result: Result<Vec<paseo_protocol::PluginUpdatePreview>, String>,
+    },
+    /// Local daemon plugin update results.
+    PluginUpdateApplied {
+        result: Result<Vec<paseo_protocol::PluginUpdateApply>, String>,
+    },
     OpenPluginScreen(crate::state::PluginScreenRoute),
+    /// A plugin asked to open one of its own settings screens (upstream `openSettings`).
+    OpenPluginSettings {
+        plugin_id: String,
+        screen_id: String,
+    },
     OpenPluginUrl(String),
+    PluginComposer(crate::plugin_composer::PluginComposerEvent),
     OpenPluginPanel {
         plugin_id: String,
         panel_id: String,
@@ -3058,6 +3130,22 @@ pub enum BridgeEvent {
     },
     UsageFailed {
         message: String,
+    },
+    /// One report of an agent's usage read, as its host streams it.
+    AgentUsageReport {
+        agent: AgentRef,
+        request_id: u64,
+        report: Box<UsageReportEntry>,
+    },
+    /// An agent's usage read ended.
+    AgentUsageFinished {
+        agent: AgentRef,
+        request_id: u64,
+        error: Option<String>,
+    },
+    /// The displayed host updated a report some agent's usage read listed.
+    AgentUsagePushed {
+        report: Box<UsageReportEntry>,
     },
     /// The daemon answered a git action; `error` when it failed.
     GitActionFinished {
@@ -4693,6 +4781,13 @@ pub(crate) enum ControlCommand {
     FetchPluginLogs {
         plugin_id: String,
     },
+    FetchPluginRegistryDetail {
+        id: String,
+    },
+    PreviewPluginUpdates,
+    ApplyPluginUpdates {
+        proposals: Vec<serde_json::Value>,
+    },
 }
 
 /// The composer's long requests, run on composer connections ([`composer_loop`]). Their queue
@@ -6120,6 +6215,40 @@ fn drain_disconnected_commands(
                     )),
                 );
             }
+            Ok(BridgeCommand::FetchPluginRegistryDetail { id }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::PluginRegistryDetail {
+                        id,
+                        result: Err(
+                            tr(lang, "デスクトップアプリがデーモンに接続されていません").into()
+                        ),
+                    },
+                );
+            }
+            Ok(BridgeCommand::PreviewPluginUpdates) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::PluginUpdatePreview {
+                        result: Err(
+                            tr(lang, "デスクトップアプリがデーモンに接続されていません").into()
+                        ),
+                    },
+                );
+            }
+            Ok(BridgeCommand::ApplyPluginUpdates { .. }) => {
+                emit(
+                    events,
+                    waker,
+                    BridgeEvent::PluginUpdateApplied {
+                        result: Err(
+                            tr(lang, "デスクトップアプリがデーモンに接続されていません").into()
+                        ),
+                    },
+                );
+            }
             Ok(BridgeCommand::Heartbeat(_))
             | Ok(BridgeCommand::RemoteHeartbeat { .. })
             | Ok(BridgeCommand::WatchRemoteAgent { .. })
@@ -6142,6 +6271,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
+            | Ok(BridgeCommand::PluginComposer(_))
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
             | Ok(BridgeCommand::FetchPeer { .. })
@@ -6149,6 +6279,8 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshHistoryAgent { .. })
             | Ok(BridgeCommand::RefreshUsage { .. })
+            // The UI drops its agent usage reads when the connection does.
+            | Ok(BridgeCommand::RefreshAgentUsage { .. })
             | Ok(BridgeCommand::GitAction { .. }) => {}
             Ok(BridgeCommand::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 return true;
@@ -6768,6 +6900,20 @@ fn routes_manager_subscription(current: Option<&str>, received: Option<&str>) ->
     }
 }
 
+/// The plugin panel command for a `plugin_settings_changed` status (upstream
+/// catalog-sync-model invalidates that plugin's `pluginSettingsKey(settingsId)`).
+fn plugin_settings_changed_command(
+    payload: &paseo_protocol::OtherStatusPayload,
+) -> Option<PluginPanelCommand> {
+    if payload.status != "plugin_settings_changed" {
+        return None;
+    }
+    Some(PluginPanelCommand::SettingsChanged {
+        plugin_id: payload.str_field("pluginId")?.to_owned(),
+        settings_id: payload.str_field("settingsId")?.to_owned(),
+    })
+}
+
 /// The heartbeat this connection reports for the client. The displayed routed host's agent is
 /// not the manager's, so it is never reported as focused on the manager.
 fn manager_heartbeat(
@@ -7172,6 +7318,7 @@ async fn run_connected(
         checkout_connector.manager_id.as_str(),
         cache.role,
         lang.clone(),
+        plugin_timelines::spawn(checkout_connector.clone()),
     ) {
         Ok(supervisor) => Some(supervisor),
         Err(error) => {
@@ -7436,6 +7583,11 @@ async fn run_connected(
                         }
                     }
                     ManagerEvent::Status(payload) => {
+                        if let Some(command) = plugin_settings_changed_command(&payload)
+                            && let Some(supervisor) = &plugin_panels
+                        {
+                            supervisor.send(command);
+                        }
                         if payload.status == "daemon_config_changed"
                             && let Some(config) = payload.fields.get("config")
                             && !emit(
@@ -7597,6 +7749,15 @@ async fn run_connected(
                         {
                             let id = payload.str_field("subscriptionId").map(str::to_owned);
                             if live.routes_event(id.as_ref()) {
+                                // The panel worker runs the manager's plugins. While a routed
+                                // host is displayed, the manager's statuses arrive as
+                                // `ManagerEvent::Status` instead.
+                                if host.is_none()
+                                    && let Some(command) = plugin_settings_changed_command(payload)
+                                    && let Some(supervisor) = &plugin_panels
+                                {
+                                    supervisor.send(command);
+                                }
                                 if payload.status == "daemon_config_changed"
                                     && let Some(config) = payload.fields.get("config")
                                 {
@@ -8821,6 +8982,36 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::FetchPluginRegistryDetail { id }) => {
+                            queue_plugin_control_command(
+                                lang.get(),
+                                &control_commands,
+                                ControlCommand::FetchPluginRegistryDetail { id },
+                                "プラグインの詳細取得要求を送信できませんでした",
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::PreviewPluginUpdates) => {
+                            queue_plugin_control_command(
+                                lang.get(),
+                                &control_commands,
+                                ControlCommand::PreviewPluginUpdates,
+                                "プラグインのアップデート確認要求を送信できませんでした",
+                                events,
+                                waker,
+                            );
+                        }
+                        Ok(BridgeCommand::ApplyPluginUpdates { proposals }) => {
+                            queue_plugin_control_command(
+                                lang.get(),
+                                &control_commands,
+                                ControlCommand::ApplyPluginUpdates { proposals },
+                                "プラグインのアップデート要求を送信できませんでした",
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::PluginCompact(compact)) => {
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::CompactChanged(compact));
@@ -8864,6 +9055,7 @@ async fn run_connected(
                             panel_id,
                             revision,
                             handler_id,
+                            payload,
                         }) => {
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::DispatchUiEvent {
@@ -8871,6 +9063,7 @@ async fn run_connected(
                                     panel_id,
                                     revision,
                                     handler_id,
+                                    payload,
                                 });
                             }
                         }
@@ -8882,12 +9075,19 @@ async fn run_connected(
                         Ok(BridgeCommand::PressPluginComposerPill {
                             plugin_id,
                             pill_key,
+                            path,
                         }) => {
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::PressComposerPill {
                                     plugin_id,
                                     pill_key,
+                                    path,
                                 });
+                            }
+                        }
+                        Ok(BridgeCommand::PluginComposer(mount)) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::ComposerChanged(mount));
                             }
                         }
                         Ok(BridgeCommand::WatchSetup(reply)) => {
@@ -9545,6 +9745,33 @@ async fn run_connected(
                             } else if force || !sidebar.usage_pending() {
                                 usage_due = Some(time::Instant::now() + USAGE_POLL_INTERVAL);
                                 let message = sidebar.usage_request(force);
+                                if let Err(error) = events_client.send(message).await {
+                                    break 'connected LoopExit::Disconnected(
+                                        connection_lost_reason(lang.get(), error),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(BridgeCommand::RefreshAgentUsage { agent, request_id, force }) => {
+                            if agent.server_id.as_ref().is_some_and(|id| *id != directory.server_id) {
+                                let connector = checkout_connector.clone();
+                                let events = events.clone();
+                                let waker = waker.clone();
+                                cache.host_tasks.spawn(async move {
+                                    host_remote_data::agent_usage(&connector, agent, request_id, force, |event| {
+                                        emit(&events, &waker, event);
+                                    })
+                                    .await;
+                                });
+                            } else if !usage_supported || sidebar.legacy_usage {
+                                // Upstream lists nothing for an agent on hosts without usage sources.
+                                let _ = emit(events, waker, BridgeEvent::AgentUsageFinished {
+                                    agent,
+                                    request_id,
+                                    error: None,
+                                });
+                            } else {
+                                let message = sidebar.agent_usage_request(agent, request_id, force);
                                 if let Err(error) = events_client.send(message).await {
                                     break 'connected LoopExit::Disconnected(
                                         connection_lost_reason(lang.get(), error),
@@ -11253,6 +11480,98 @@ async fn control_loop(
                     }
                 }
             }
+            ControlCommand::FetchPluginRegistryDetail { id } => {
+                let result = match plugin_control_client(
+                    &mut client,
+                    &connector,
+                    routed,
+                    &mut plugin_manager,
+                )
+                .await
+                {
+                    Ok(plugin_client) => {
+                        let request_id = new_request_id();
+                        let request = SessionInboundMessage::PluginRegistryGet(Box::new(
+                            paseo_protocol::PluginRegistryGetRequestPayload {
+                                request_id: request_id.clone(),
+                                id: id.clone(),
+                            },
+                        ));
+                        match plugin_client.request(request, &request_id).await {
+                            Ok(SessionOutboundMessage::PluginRegistryGetResponse { payload }) => {
+                                plugin_registry_detail(payload.plugin)
+                            }
+                            Ok(_) => Err(tr(
+                                lang.get(),
+                                "プラグインレジストリの詳細取得に対してデーモンから予期しない応答がありました",
+                            )
+                            .into()),
+                            Err(error) => Err(plugin_error_message(lang, error)),
+                        }
+                    }
+                    Err(error) => Err(plugin_error_message(lang, error)),
+                };
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::PluginRegistryDetail { id, result },
+                ))]
+            }
+            ControlCommand::PreviewPluginUpdates => {
+                let result = match plugin_control_client(
+                    &mut client,
+                    &connector,
+                    routed,
+                    &mut plugin_manager,
+                )
+                .await
+                {
+                    Ok(plugin_client) => match plugin_client.preview_plugin_updates().await {
+                        Err(paseo_client::ClientError::Rpc { code, message, .. })
+                            if matches!(
+                                code.as_deref(),
+                                Some(
+                                    "unknown_schema"
+                                        | "unknown_request"
+                                        | "unsupported_request"
+                                        | "unsupported"
+                                )
+                            ) || (code.is_none() && {
+                                let message = message.to_ascii_lowercase();
+                                message.starts_with("unknown request")
+                                    || message.starts_with("unsupported request")
+                            }) =>
+                        {
+                            Ok(Vec::new())
+                        }
+                        result => result.map_err(|error| plugin_error_message(lang, error)),
+                    },
+                    Err(error) => Err(plugin_error_message(lang, error)),
+                };
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::PluginUpdatePreview { result },
+                ))]
+            }
+            ControlCommand::ApplyPluginUpdates { proposals } => {
+                match plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                    .await
+                {
+                    Ok(plugin_client) => {
+                        let result = plugin_client
+                            .apply_plugin_updates(proposals)
+                            .await
+                            .map_err(|error| plugin_error_message(lang, error));
+                        let mut produced = vec![ControlEvent::Emit(Box::new(
+                            BridgeEvent::PluginUpdateApplied { result },
+                        ))];
+                        produced.extend(list_plugins_control_events(lang, plugin_client).await);
+                        produced
+                    }
+                    Err(error) => vec![ControlEvent::Emit(Box::new(
+                        BridgeEvent::PluginUpdateApplied {
+                            result: Err(plugin_error_message(lang, error)),
+                        },
+                    ))],
+                }
+            }
         };
         for event in produced {
             if events.send(event).await.is_err() {
@@ -11695,17 +12014,19 @@ async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> V
     ));
     let registry = match client.request(request, &request_id).await {
         Ok(SessionOutboundMessage::PluginRegistryListResponse { payload }) => {
+            let index = payload.index;
+            let categories: BTreeMap<String, String> = index
+                .categories
+                .iter()
+                .map(|category| (category.slug.clone(), category.label.clone()))
+                .collect();
+            let review_policy_url = index.registry.review_policy_url.clone();
             Registry(Some(
-                payload
-                    .index
+                index
                     .plugins
                     .into_iter()
-                    .map(|listing| crate::state::PluginRegistryEntry {
-                        // As in the gallery install sheet, the daemon resolves the listing ID.
-                        source: listing.id.clone(),
-                        id: listing.id,
-                        title: listing.name,
-                        description: listing.description,
+                    .map(|listing| {
+                        plugin_registry_entry(listing, &categories, review_policy_url.as_deref())
                     })
                     .collect(),
             ))
@@ -12005,10 +12326,139 @@ fn plugin_log_entry(entry: paseo_protocol::PluginLogEntry) -> PluginLogEntry {
     }
 }
 
+fn plugin_registry_entry(
+    listing: paseo_protocol::PluginListing,
+    categories: &BTreeMap<String, String>,
+    review_policy_url: Option<&str>,
+) -> crate::state::PluginRegistryEntry {
+    let scorecard = listing.extra.get("scorecardSummary");
+    let review = scorecard.and_then(|value| value.get("review"));
+    crate::state::PluginRegistryEntry {
+        // As in the gallery install sheet, the daemon resolves the listing ID.
+        source: listing.id.clone(),
+        id: listing.id.clone(),
+        title: listing.name,
+        description: listing.description,
+        author: listing
+            .author
+            .name
+            .clone()
+            .or_else(|| Some(listing.author.github.clone())),
+        author_github: Some(listing.author.github.clone()),
+        author_npm: listing.author.npm.clone(),
+        author_bio: listing.author.bio.clone(),
+        author_website: listing.author.website.clone(),
+        icon: listing.icon.clone(),
+        media: listing.media.clone(),
+        installs: listing.installs,
+        version: listing
+            .artifact
+            .version
+            .clone()
+            .or_else(|| listing.artifact.commit.as_deref().map(short_revision)),
+        repository_url: Some(listing.repository.url.clone()),
+        license: listing
+            .extra
+            .get("license")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        requirements_paseo: listing
+            .extra
+            .get("requirements")
+            .and_then(|value| value.get("paseo"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        requirements_app: listing
+            .extra
+            .get("requirements")
+            .and_then(|value| value.get("app"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        categories: listing
+            .categories
+            .iter()
+            .map(|slug| {
+                categories
+                    .get(slug)
+                    .cloned()
+                    .unwrap_or_else(|| slug.clone())
+            })
+            .collect(),
+        artifact_kind: listing.artifact.kind.clone(),
+        artifact_commit: listing.artifact.commit.clone(),
+        review_policy_url: review_policy_url.map(str::to_owned),
+        scorecard_health_grade: scorecard
+            .and_then(|value| value.pointer("/health/grade"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        review_status: review
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        review_score: review
+            .and_then(|value| value.get("score"))
+            .and_then(Value::as_u64)
+            .and_then(|score| u8::try_from(score).ok()),
+        review_note_count: review
+            .and_then(|value| value.get("noteCount"))
+            .and_then(Value::as_u64),
+        translations: listing
+            .extra
+            .get("translations")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
+        published_at: Some(listing.published_at),
+        updated_at: Some(listing.updated_at),
+    }
+}
+
+fn plugin_registry_detail(
+    detail: paseo_protocol::PluginListingDetail,
+) -> Result<crate::state::PluginRegistryDetail, String> {
+    let extra = &detail.listing.extra;
+    let overview_translations = extra
+        .get("overviewTranslations")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("invalid overviewTranslations: {error}"))?
+        .unwrap_or_default();
+    let health = extra
+        .get("health")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("invalid health scorecard: {error}"))?;
+    let review = extra
+        .get("review")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("invalid review scorecard: {error}"))?;
+    let history = extra
+        .get("history")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("invalid plugin history: {error}"))?
+        .unwrap_or_default();
+    Ok(crate::state::PluginRegistryDetail {
+        readme: detail.readme,
+        overview_translations,
+        health,
+        review,
+        history,
+    })
+}
+
 fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
     let DaemonPluginListItem {
         id,
         name,
+        icon,
+        media,
+        description,
         path,
         enabled,
         status,
@@ -12059,6 +12509,159 @@ fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
         directory: path,
         error,
         id,
+        description,
+        icon,
+        media: media.unwrap_or_default(),
+    }
+}
+
+#[test]
+fn plugin_registry_listing_and_detail_map_scorecard_history_and_author_facts() {
+    let listing: paseo_protocol::PluginListing = serde_json::from_value(serde_json::json!({
+        "id": "supermomonga/paseo-harness",
+        "name": "Paseo Harness",
+        "description": "Agent harness",
+        "categories": ["providers"],
+        "author": {"github": "supermomonga", "name": "supermomonga", "npm": "supermomonga", "bio": "bio", "website": "https://example.com"},
+        "repository": {"url": "https://github.com/supermomonga/paseo-harness"},
+        "artifact": {"kind": "npm", "package": "@supermomonga/paseo-harness-provider", "version": "0.4.0"},
+        "icon": "https://example.com/icon.png",
+        "media": ["https://example.com/1.png"],
+        "submittedAt": "2026-12-01T00:00:00Z",
+        "reviewedAt": "2026-12-01T00:00:00Z",
+        "updatedAt": "2026-12-16T00:00:00Z",
+        "publishedAt": "2026-12-15T00:00:00Z",
+        "installs": 32,
+        "license": "MIT",
+        "requirements": {"paseo": ">=0.18.1"},
+        "scorecardSummary": {
+            "health": {"grade": "excellent"},
+            "review": {"status": "passed", "score": 4, "noteCount": 0}
+        }
+    }))
+    .unwrap();
+    let categories = BTreeMap::from([("providers".to_owned(), "Providers".to_owned())]);
+    let entry = plugin_registry_entry(listing, &categories, Some("https://example.com/review"));
+    assert_eq!(entry.author.as_deref(), Some("supermomonga"));
+    assert_eq!(entry.author_github.as_deref(), Some("supermomonga"));
+    assert_eq!(entry.categories, vec!["Providers".to_owned()]);
+    assert_eq!(entry.requirements_paseo.as_deref(), Some(">=0.18.1"));
+    assert_eq!(entry.license.as_deref(), Some("MIT"));
+    assert_eq!(entry.scorecard_health_grade.as_deref(), Some("excellent"));
+    assert_eq!(entry.review_status.as_deref(), Some("passed"));
+    assert_eq!(entry.review_score, Some(4));
+    assert_eq!(
+        entry.review_policy_url.as_deref(),
+        Some("https://example.com/review")
+    );
+
+    let detail: paseo_protocol::PluginListingDetail = serde_json::from_value(serde_json::json!({
+        "readme": "# Harness",
+        "id": "supermomonga/paseo-harness",
+        "name": "Paseo Harness",
+        "description": "Agent harness",
+        "categories": ["providers"],
+        "author": {"github": "supermomonga"},
+        "repository": {"url": "https://github.com/supermomonga/paseo-harness"},
+        "artifact": {"kind": "npm", "package": "pkg", "version": "0.4.0"},
+        "media": [],
+        "submittedAt": "2026-12-01T00:00:00Z",
+        "reviewedAt": "2026-12-01T00:00:00Z",
+        "updatedAt": "2026-12-16T00:00:00Z",
+        "publishedAt": "2026-12-15T00:00:00Z",
+        "overviewTranslations": {"ja": "概要"},
+        "health": {"grade": "excellent", "summary": "Good", "signals": [{"id": "hygiene", "summary": "Clean"}]},
+        "review": {
+            "status": "passed", "score": 4, "platforms": ["desktop", "web"],
+            "notes": [], "passed": [{"id": "manifest", "summary": "Valid"}], "capabilities": []
+        },
+        "history": [
+            {"label": "0.4.0", "kind": "npm", "publishedAt": "2026-12-16T00:00:00Z"},
+            {"label": "0.3.0", "kind": "npm", "publishedAt": "2026-12-01T00:00:00Z"}
+        ]
+    }))
+    .unwrap();
+    let detail = plugin_registry_detail(detail).unwrap();
+    assert_eq!(detail.readme, "# Harness");
+    assert_eq!(
+        detail.overview_translations.get("ja").map(String::as_str),
+        Some("概要")
+    );
+    assert_eq!(detail.health.as_ref().unwrap().grade, "excellent");
+    assert_eq!(
+        detail.review.as_ref().unwrap().platforms,
+        vec!["desktop", "web"]
+    );
+    assert_eq!(detail.history.len(), 2);
+}
+
+#[test]
+fn plugin_registry_entry_keeps_listing_translations() {
+    let listing: paseo_protocol::PluginListing = serde_json::from_value(serde_json::json!({
+        "id": "acme/tunnel",
+        "name": "Tunnel",
+        "description": "Expose a port",
+        "translations": {
+            "ja": {"name": "トンネル", "description": "ポートを公開", "media": ["https://example.com/ja.png"]},
+            "zh-CN": {"description": "公开端口"}
+        },
+        "categories": [],
+        "author": {"github": "acme"},
+        "repository": {"url": "https://github.com/acme/tunnel"},
+        "artifact": {"kind": "git", "commit": "0123456789abcdef0123456789abcdef01234567"},
+        "media": ["https://example.com/demo.mp4", "https://example.com/1.png"],
+        "submittedAt": "2026-12-01T00:00:00Z",
+        "reviewedAt": "2026-12-01T00:00:00Z",
+        "updatedAt": "2026-12-16T00:00:00Z",
+        "publishedAt": "2026-12-15T00:00:00Z"
+    }))
+    .unwrap();
+    let entry = plugin_registry_entry(listing, &BTreeMap::new(), None);
+    let ja = entry.translations.get("ja").unwrap();
+    assert_eq!(ja.name.as_deref(), Some("トンネル"));
+    assert_eq!(ja.description.as_deref(), Some("ポートを公開"));
+    assert_eq!(
+        ja.media.as_deref(),
+        Some(&["https://example.com/ja.png".to_owned()][..])
+    );
+    let zh = entry.translations.get("zh-CN").unwrap();
+    assert_eq!(zh.name, None);
+    assert_eq!(zh.description.as_deref(), Some("公开端口"));
+    assert_eq!(entry.localized_title("ja"), "トンネル");
+    assert_eq!(entry.localized_title("en"), "Tunnel");
+}
+
+#[test]
+fn plugin_settings_changed_status_reloads_only_that_plugins_settings() {
+    let status = |status: &str, fields: &[(&str, &str)]| paseo_protocol::OtherStatusPayload {
+        status: status.to_owned(),
+        fields: fields
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), Value::from(*value)))
+            .collect(),
+    };
+    let Some(PluginPanelCommand::SettingsChanged {
+        plugin_id,
+        settings_id,
+    }) = plugin_settings_changed_command(&status(
+        "plugin_settings_changed",
+        &[("pluginId", "acme"), ("settingsId", "display")],
+    ))
+    else {
+        panic!("expected a settings reload");
+    };
+    assert_eq!(
+        (plugin_id.as_str(), settings_id.as_str()),
+        ("acme", "display")
+    );
+    for payload in [
+        status("plugin_settings_changed", &[("pluginId", "acme")]),
+        status(
+            "plugin_catalog_changed",
+            &[("pluginId", "acme"), ("settingsId", "display")],
+        ),
+    ] {
+        assert!(plugin_settings_changed_command(&payload).is_none());
     }
 }
 
@@ -12814,6 +13417,31 @@ fn upsert_agent(
         .insert(snapshot.id.clone(), BridgeAgentRecord { snapshot, project });
 }
 
+fn plugin_agent(record: &BridgeAgentRecord, workspace_id: Option<String>) -> PluginAgent {
+    let agent = &record.snapshot;
+    PluginAgent {
+        id: agent.id.clone(),
+        workspace_id,
+        provider: agent.provider.clone(),
+        cwd: agent.cwd.clone(),
+        title: agent.title.as_option().cloned(),
+        model: agent.model.as_option().cloned(),
+        status: serde_json::to_value(agent.status)
+            .ok()
+            .and_then(|status| status.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        created_at: agent.created_at.clone(),
+        updated_at: agent.updated_at.clone(),
+        archived_at: agent.archived_at.as_value().cloned(),
+        parent_agent_id: parent_agent_id(agent),
+        labels: agent.labels.clone(),
+        project: record
+            .project
+            .as_ref()
+            .and_then(|project| serde_json::to_value(project).ok()),
+    }
+}
+
 fn plugin_agents(directory: &DirectoryState) -> Vec<PluginAgent> {
     directory
         .agents
@@ -12829,10 +13457,7 @@ fn plugin_agents(directory: &DirectoryState) -> Vec<PluginAgent> {
             {
                 return None;
             }
-            Some(PluginAgent {
-                id: record.snapshot.id.clone(),
-                workspace_id,
-            })
+            Some(plugin_agent(record, workspace_id))
         })
         .collect()
 }
@@ -13594,6 +14219,8 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 labels: workspace.labels.clone().unwrap_or_default(),
                 archiving_at: workspace.archiving_at.clone(),
                 server_status: facts.server_status,
+                waiting_on: workspace.waiting_on.unwrap_or(0),
+                heartbeat_count: workspace.heartbeat_count.unwrap_or(0),
                 status_entered_at: workspace.status_entered_at.clone(),
                 last_user_message_at: workspace.last_user_message_at.clone(),
                 created_at: workspace.created_at.clone(),
@@ -13712,6 +14339,15 @@ fn agent_workspace_id(
         .or_else(|| by_cwd(&record.snapshot.cwd))
 }
 
+fn parent_agent_id(snapshot: &AgentSnapshot) -> Option<String> {
+    snapshot
+        .labels
+        .get("paseo.parent-agent-id")
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 fn agent_session(lang: Lang, snapshot: &AgentSnapshot) -> AgentSession {
     let title = snapshot
         .title
@@ -13754,14 +14390,13 @@ fn agent_session(lang: Lang, snapshot: &AgentSnapshot) -> AgentSession {
             }
             .to_owned()
         }),
-        parent_agent_id: snapshot
-            .labels
-            .get("paseo.parent-agent-id")
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned),
+        parent_agent_id: parent_agent_id(snapshot),
         background_count,
-        background_work: background_count > 0,
+        idle_work: snapshot.background_work.as_ref().map_or(0, |work| {
+            work.count
+                .saturating_sub(work.running_count.unwrap_or(work.count))
+        }),
+        waiting_on: snapshot.waiting_on.unwrap_or(background_count as u64),
         activity_at: snapshot
             .attention_timestamp
             .as_value()
@@ -17493,7 +18128,7 @@ mod sidebar_projection_tests {
         let session = agent_session(Lang::Ja, &snapshot);
         assert!(session.requires_attention);
         assert_eq!(session.attention_reason.as_deref(), Some("finished"));
-        assert!(session.background_work);
+        assert!(session.waiting_on > 0);
         assert_eq!(session.background_count, 1);
         snapshot.background_work.as_mut().unwrap().running_count = None;
         assert_eq!(agent_session(Lang::Ja, &snapshot).background_count, 2);

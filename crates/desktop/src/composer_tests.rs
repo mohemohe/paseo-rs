@@ -571,7 +571,7 @@ fn fork_workspace_form_is_shared_with_sidebar_and_limits_non_git_sources() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
     rt.frame(0.0);
-    rt.click("sidebar-new-workspace-checkout");
+    rt.click("sidebar-new-workspace");
     assert!(rt.find("new-workspace-form").is_some());
     assert!(rt.find("new-workspace-worktree").is_some());
     assert!(rt.find("composer-chat-history-attachment-pill").is_none());
@@ -3886,6 +3886,7 @@ fn pasting_an_image_or_files_into_the_composer_attaches_them() {
 fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
     let (mut state, received) = live_state();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        row_badges: Vec::new(),
         plugin_id: "local-example".to_owned(),
         error: None,
         last_shutdown_cleanup_invoked: false,
@@ -3894,14 +3895,16 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
         command_center_items: Vec::new(),
         attachment_sources: Vec::new(),
         timeline: Default::default(),
+        composer: Default::default(),
         composer_pills: vec![ComposerPillContribution {
             key: "pill-1".to_owned(),
             id: "counter-pill".to_owned(),
             workspace_id: state.selected_workspace.clone(),
-            agent_id: String::new(),
+            agent_id: state.selected_agent.clone(),
             title: "Counter pill".to_owned(),
             icon: Some(paseo_plugin_ui::PluginIcon::Named("Blocks".into())),
             label: Some("Count".to_owned()),
+            ..Default::default()
         }],
     }];
     let mut rt = runtime(state);
@@ -3927,8 +3930,10 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
             BridgeCommand::PressPluginComposerPill {
                 plugin_id,
                 pill_key,
+                path,
             },
         ] => {
+            assert!(path.is_empty());
             assert_eq!(plugin_id, "local-example");
             assert_eq!(pill_key, "pill-1");
         }
@@ -4044,20 +4049,22 @@ fn folding_an_open_toolbar_menu_dismisses_it() {
 }
 
 #[test]
-fn missing_context_usage_frees_toolbar_space_for_agent_settings() {
-    let mut state = State::default();
-    stream_selected(&mut state);
-    let agent_id = state.selected_agent.clone();
-    state.agent_by_id_mut(&agent_id).unwrap().config.usage = None;
-    // At 300 pt these settings fold into the model menu when the ring is present.
-    state.sidebar_open = false;
-    let window = 300.0 + 32.0;
-    let mut rt = Runtime::new(state, view, (window, 900.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("composer-context").is_none());
-    assert!(rt.find("composer-thinking").is_some());
-    assert!(rt.find("composer-mode").is_some());
+fn the_context_ring_keeps_its_place_without_usage() {
+    let toolbar = |usage: bool| {
+        let mut state = State::default();
+        stream_selected(&mut state);
+        let agent_id = state.selected_agent.clone();
+        if !usage {
+            state.agent_by_id_mut(&agent_id).unwrap().config.usage = None;
+        }
+        state.sidebar_open = false;
+        let mut rt = Runtime::new(state, view, (332.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        ["composer-context", "composer-thinking", "composer-model"].map(|key| rt.find(key))
+    };
+    assert!(toolbar(false)[0].is_some());
+    assert_eq!(toolbar(false), toolbar(true));
 }
 
 #[test]
@@ -4142,6 +4149,10 @@ fn folded_model_menu_keeps_agent_settings_reachable() {
         ] {
             rt.click("composer-model");
             assert!(rt.find("composer-model-claude-opus-5-5").is_some());
+            // The settings follow the models in a list that scrolls.
+            rt.update(|_, tx| tx.scroll_into_view(key));
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
             rt.click(key);
             assert!(rt.state.open_menu.is_none(), "{key}");
         }
@@ -4394,47 +4405,68 @@ fn snapshot_with_usage(usage: serde_json::Value) -> paseo_protocol::AgentSnapsho
     serde_json::from_value(snapshot).expect("agent snapshot")
 }
 
-/// The context ring's label, help and colour for the selected agent with `snapshot`'s usage.
-fn context_ring(snapshot: &paseo_protocol::AgentSnapshot) -> Option<(String, String, rune::Color)> {
-    let config = crate::bridge_composer::agent_config(snapshot);
+/// The hovered context ring for the selected agent with `snapshot`'s usage: its label, its
+/// colour and the texts it opens.
+fn context_ring(snapshot: &paseo_protocol::AgentSnapshot) -> (String, rune::Color, Vec<String>) {
     let mut state = State::default();
     let agent_id = state.selected_agent.clone();
     state
         .agent_by_id_mut(&agent_id)
         .expect("selected agent")
-        .config = config;
+        .config = crate::bridge_composer::agent_config(snapshot);
     let mut rt = runtime(state);
     rt.frame(0.0);
+    let (x, y) = rt.find("composer-context").expect("context ring");
     let elements = rt.elements();
     let ring = elements
         .iter()
-        .find(|element| element.key.as_deref() == Some("composer-context"))?;
+        .find(|element| element.key.as_deref() == Some("composer-context"))
+        .expect("context ring");
     let arc = elements
         .iter()
         .filter(|element| element.path.starts_with(&ring.path) && element.path != ring.path)
         .filter_map(|element| element.text_color)
         .next_back()
         .unwrap_or(rune::Color::TRANSPARENT);
-    Some((
-        ring.label.clone().unwrap_or_default(),
-        ring.help.clone().unwrap_or_default(),
-        arc,
-    ))
+    let label = ring.label.clone().unwrap_or_default();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    (label, arc, context_details(&rt))
+}
+
+/// The texts of the open context details, in order.
+fn context_details(rt: &Runtime<State>) -> Vec<String> {
+    let elements = rt.elements();
+    let Some(details) = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("composer-context-details"))
+    else {
+        return Vec::new();
+    };
+    elements
+        .iter()
+        .filter(|element| element.path.starts_with(&details.path))
+        .filter_map(|element| element.text.clone())
+        .collect()
 }
 
 #[test]
 fn the_context_ring_reads_the_agents_last_usage() {
     let t = crate::theme::theme(true);
-    let (label, help, warning) = context_ring(&snapshot_with_usage(serde_json::json!({
+    let (label, warning, details) = context_ring(&snapshot_with_usage(serde_json::json!({
         "contextWindowMaxTokens": 1_000_000,
         "contextWindowUsedTokens": 750_000,
         "totalCostUsd": 1.234
-    })))
-    .expect("usage should show the context ring");
+    })));
     assert_eq!(label, "コンテキストウィンドウ75%使用");
     assert_eq!(
-        help,
-        "コンテキストウィンドウ · 75%使用 · 750k / 1mトークン · セッションコスト: $1.23"
+        details,
+        [
+            "コンテキストウィンドウ",
+            "75%使用",
+            "750k / 1mトークン",
+            "セッションコスト: $1.23"
+        ]
     );
 
     let mut closed = snapshot_with_usage(serde_json::json!({
@@ -4442,11 +4474,11 @@ fn the_context_ring_reads_the_agents_last_usage() {
         "contextWindowUsedTokens": 190_000
     }));
     closed.status = paseo_protocol::AgentStatus::Closed;
-    let (label, help, danger) = context_ring(&closed).expect("closed agent retains last usage");
+    let (label, danger, details) = context_ring(&closed);
     assert_eq!(label, "コンテキストウィンドウ95%使用");
     assert_eq!(
-        help,
-        "コンテキストウィンドウ · 95%使用 · 190k / 200kトークン"
+        details,
+        ["コンテキストウィンドウ", "95%使用", "190k / 200kトークン"]
     );
     assert_eq!(danger, t.destructive, "above 90% the ring is destructive");
     assert_ne!(warning, danger, "from 70% the ring is amber");
@@ -4456,8 +4488,131 @@ fn the_context_ring_reads_the_agents_last_usage() {
         serde_json::Value::Null,
         serde_json::json!({ "inputTokens": 10, "outputTokens": 2 }),
     ] {
-        assert!(context_ring(&snapshot_with_usage(usage)).is_none());
+        let (label, _, details) = context_ring(&snapshot_with_usage(usage));
+        assert_eq!(
+            label,
+            "コンテキストウィンドウ：コンテキストデータがありません"
+        );
+        assert_eq!(
+            details,
+            ["コンテキストウィンドウ", "コンテキストデータがありません"]
+        );
     }
+}
+
+#[test]
+fn a_reported_cost_metric_replaces_the_session_cost() {
+    let mut snapshot = snapshot_with_usage(serde_json::json!({"totalCostUsd": 1.234}));
+    let metric = |label: &str| -> paseo_protocol::AgentMetric {
+        serde_json::from_value(serde_json::json!({"label": label, "value": "$2"})).unwrap()
+    };
+    snapshot.session_metrics = Some(vec![metric("Tokens")]);
+    let (_, _, details) = context_ring(&snapshot);
+    assert_eq!(
+        details[2..],
+        ["セッションコスト: $1.23", "Tokens", "$2"],
+        "{details:?}"
+    );
+    snapshot.session_metrics = Some(vec![metric("COST")]);
+    let (_, _, details) = context_ring(&snapshot);
+    assert_eq!(details[2..], ["COST", "$2"], "{details:?}");
+}
+
+#[test]
+fn context_details_open_on_hover_or_focus_and_close_on_escape() {
+    let mut state = State::default();
+    crate::scenes::context_details_scene(&mut state);
+    state.turn_overlay.dismiss();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(context_details(&rt).is_empty());
+    let (x, y) = rt.find("composer-context").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    let details = context_details(&rt);
+    for expected in [
+        "75%使用",
+        "Cache",
+        "Acme",
+        "Team",
+        "セッション",
+        "週間",
+        "Extra",
+        "Premium",
+        "work@example.com",
+        "Quota",
+    ] {
+        assert!(
+            details.iter().any(|text| text == expected),
+            "{expected}: {details:?}"
+        );
+    }
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(0.0);
+    assert!(context_details(&rt).is_empty());
+    rt.pointer_move(0.0, 0.0);
+    rt.update(|_, tx| tx.focus("composer-context", true));
+    rt.frame(0.0);
+    assert!(!context_details(&rt).is_empty());
+}
+
+#[test]
+fn opening_the_context_details_reads_the_agents_usage_and_cards_refresh() {
+    let (state, received) = live_state();
+    let agent = crate::agent_usage::AgentRef {
+        server_id: None,
+        agent_id: state.selected_agent.clone(),
+    };
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let requests = || {
+        drain(&received)
+            .into_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::RefreshAgentUsage {
+                    agent,
+                    request_id,
+                    force,
+                } => Some((agent, request_id, force)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(requests().is_empty());
+    let (x, y) = rt.find("composer-context").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    let sent = requests();
+    let [(asked, request_id, false)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(*asked, agent);
+    assert!(
+        context_details(&rt)
+            .iter()
+            .any(|text| text == "使用状況を読み込み中...")
+    );
+    let entry: paseo_protocol::UsageReportEntry = serde_json::from_value(serde_json::json!({
+        "id": "acme:work", "sourceId": "acme", "sourceLabel": "Acme", "account": {},
+        "fetchedAt": "2026-12-22T00:00:00.000Z",
+        "report": {"status": "available", "windows": [
+            {"id": "weekly", "label": "Weekly", "usedPct": 10.0}
+        ]}
+    }))
+    .unwrap();
+    let request_id = *request_id;
+    rt.update(|state, _| {
+        state.agent_usage.report(&agent, request_id, entry);
+        state.agent_usage.finish(&agent, request_id, None);
+    });
+    rt.frame(0.0);
+    assert!(context_details(&rt).iter().any(|text| text == "週間"));
+    rt.click("composer-context-usage-acme:work-refresh");
+    let sent = requests();
+    assert!(
+        matches!(sent.as_slice(), [(asked, _, true)] if *asked == agent),
+        "{sent:?}"
+    );
 }
 
 #[test]
@@ -5500,7 +5655,7 @@ fn provider_disable_clears_memory_and_disk_while_failure_preserves_both() {
 
 #[test]
 fn model_picker_searches_descriptions_after_names() {
-    use crate::model_browser::{ModelRow, rows};
+    use crate::model_browser::{Item, Pane, PickerInput, project};
     let mut state = State::default();
     let entry = serde_json::from_value(serde_json::json!({
         "provider":"claude", "status":"ready", "enabled":true,
@@ -5512,14 +5667,24 @@ fn model_picker_searches_descriptions_after_names() {
     .unwrap();
     state.compose.catalogs = vec![crate::bridge_composer::provider_catalog(entry, None)];
     let view = view_of(&state);
+    let folds = Default::default();
     let ids = |query| {
-        rows(&state, &view, query, &Default::default())
-            .into_iter()
-            .filter_map(|row| match row {
-                ModelRow::Model { id, .. } => Some(id),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+        let input = PickerInput {
+            query,
+            rail: None,
+            rail_focus: false,
+            folds: &folds,
+        };
+        match project(&state, &view, &input).pane {
+            Pane::Search { models, .. } => models
+                .into_iter()
+                .filter_map(|item| match item {
+                    Item::Model { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }
     };
     assert_eq!(ids("PRECISION"), ["a"]);
     assert_eq!(ids("alpha precision"), ["a"]);
@@ -5558,7 +5723,11 @@ fn model_picker_filters_legacy_and_restricts_provider_switching() {
     rt.update(|s, _| open_new_agent_tab(s));
     rt.frame(0.);
     rt.click("composer-model");
+    assert!(rt.find("composer-model-rail-claude").is_some());
+    assert!(rt.find("composer-model-codex-gpt-b").is_none());
+    rt.click("composer-model-rail-codex");
     assert!(rt.find("composer-model-codex-gpt-b").is_some());
+    assert!(rt.find("composer-model-claude-haiku-5-5").is_none());
     rt.paste("GPT-B");
     rt.frame(0.);
     rt.key(Key::Enter.into());
@@ -5569,36 +5738,48 @@ fn model_picker_filters_legacy_and_restricts_provider_switching() {
 }
 
 #[test]
-fn model_picker_star_merges_and_unpins_without_selecting() {
-    use crate::preferences::{CREATE_AGENT_PREFERENCES_KEY, PreferenceStore};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("storage.json");
+fn model_picker_rail_switches_panes_by_keyboard_and_searches_every_provider() {
     let mut state = State::default();
-    state.prefs = PreferenceStore::load(path.clone());
-    state.prefs.set(CREATE_AGENT_PREFERENCES_KEY,serde_json::json!({"other":42,"favoriteModels":[{"provider":"other","modelId":"claude-haiku-5-5"}]}));
-    let before = view_of(&state);
+    state.compose.catalogs.push(codex_catalog());
+    open_new_agent_tab(&mut state);
     let mut rt = runtime(state);
     rt.frame(0.);
     rt.click("composer-model");
-    rt.click("composer-model-claude-haiku-5-5-star");
-    assert_eq!(view_of(&rt.state), before);
-    let stored = PreferenceStore::load(path.clone());
-    assert_eq!(stored.create_agent_preferences()["other"], 42);
-    assert_eq!(
-        stored.favorite_models().collect::<Vec<_>>(),
-        [
-            ("other", "claude-haiku-5-5"),
-            ("claude", "claude-haiku-5-5")
-        ]
+    // The list opens on the current provider with its selected model highlighted.
+    assert!(rt.find("composer-model-rail-profiles").is_some());
+    assert!(rt.find("composer-model-codex-gpt-b").is_none());
+    let fill = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.fill)
+    };
+    assert_ne!(
+        fill(&rt, "composer-model-claude-opus-5-5"),
+        fill(&rt, "composer-model-claude-haiku-5-5")
     );
-    rt.click("composer-favorite-claude-claude-haiku-5-5-star");
-    assert_eq!(
-        PreferenceStore::load(path)
-            .favorite_models()
-            .collect::<Vec<_>>(),
-        [("other", "claude-haiku-5-5")]
-    );
-    assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+    rt.key(Key::Left.into());
+    rt.frame(0.);
+    assert!(rt.state.compose.picker.rail_focus);
+    rt.key(Key::Down.into());
+    rt.frame(0.);
+    assert_eq!(rt.state.compose.picker.rail.as_deref(), Some("codex"));
+    assert!(rt.find("composer-model-codex-gpt-a").is_some());
+    for key in [Key::Right, Key::Down, Key::Enter] {
+        rt.key(key.into());
+        rt.frame(0.);
+    }
+    let picked = view_of(&rt.state);
+    assert_eq!(picked.provider, "codex");
+    assert_eq!(picked.model_id.as_deref(), Some("gpt-b"));
+    // A query lists matches from every provider in one pane without the rail.
+    rt.click("composer-model");
+    rt.paste("fable");
+    rt.frame(0.);
+    assert!(rt.find("composer-model-rail-claude").is_none());
+    assert!(rt.find("composer-model-gpt-b").is_some());
+    assert!(rt.find("composer-model-claude-claude-fable-5-2").is_some());
+    assert!(rt.find("composer-model-gpt-a").is_none());
 }
 
 #[test]
@@ -5888,16 +6069,18 @@ fn folded_picker_search_selects_matching_mode() {
 }
 
 #[test]
-fn escape_dismisses_picker_from_favorite_star() {
+fn escape_dismisses_picker_from_settings_pencil() {
     let mut rt = runtime(State::default());
     rt.frame(0.);
     rt.click("composer-model");
-    rt.paste("opus 5");
     rt.frame(0.);
     let star_focused = |rt: &Runtime<State>| {
-        rt.elements()
-            .iter()
-            .any(|e| e.focused && e.key.as_deref().is_some_and(|key| key.ends_with("-star")))
+        rt.elements().iter().any(|e| {
+            e.focused
+                && e.key
+                    .as_deref()
+                    .is_some_and(|key| key.contains("composer-model-settings-"))
+        })
     };
     for _ in 0..3 {
         rt.key(Key::Tab.into());

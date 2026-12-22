@@ -276,6 +276,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
                     |id| format!("explorer-root-agent-{id}"),
                 );
                 body.push_child(crate::plugin_view::render_panel_tree(
+                    s,
                     tree,
                     plugin_id,
                     &PluginPalette::new(t),

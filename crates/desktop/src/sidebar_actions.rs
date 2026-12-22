@@ -12,7 +12,7 @@ use crate::state::{
     AgentStatus, BranchStep, BranchSwitch, GitAction, GitActionState, GitActionStatus, GitRequest,
     GitSummary, HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page,
     PendingHostFile, PendingHostWorkspace, RowMenu, SettingsSection, ShellMenu, State,
-    VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings, select_agent,
+    VisibleError, Workspace, open_new_agent_tab, open_settings, select_agent,
     select_settings_section, select_workspace,
 };
 use crate::{editors, file_links};
@@ -266,16 +266,16 @@ fn project_of(workspace: &Workspace) -> ProjectInfo {
     }
 }
 
-/// The sidebar and ⌘N share the checkout choice. In a worktree, let the user choose
-/// before creating a workspace at the project root.
+/// The sidebar's + and ⌘N open upstream's New workspace form for the current project, where the
+/// user picks the isolation. A project that was just added has no workspace to show the form in,
+/// so its first one is created directly.
 pub(crate) fn new_workspace(state: &mut State) {
     if state.creating_workspace.is_some() {
         return;
     }
     if added_project(state).is_none()
-        && state
-            .selected_workspace()
-            .is_some_and(|ws| ws.kind == WorkspaceKind::Worktree)
+        && state.selected_workspace().is_some()
+        && current_project(state).is_some()
     {
         crate::composer::open_workspace_form(state);
         return;
@@ -812,6 +812,10 @@ pub(crate) fn finish_history(
     entries: Vec<HistoryEntry>,
     next: Option<String>,
 ) {
+    let entries = match crate::command_center::archived::finish_agents(state, id, Ok(entries)) {
+        Err(Ok(entries)) => entries,
+        _ => return,
+    };
     if let Some(history) = crate::command_center::pending_history(state, id) {
         if history.finish(entries)
             && let Some(cursor) = next
@@ -852,8 +856,13 @@ pub(crate) fn finish_history(
 }
 
 pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
+    let message = match crate::command_center::archived::finish_agents(state, id, Err(message)) {
+        Err(Err(message)) => message,
+        _ => return,
+    };
     if let Some(history) = crate::command_center::pending_history(state, id) {
         history.finish(Vec::new());
+        history.error = Some(message);
         return;
     }
     let controls = &mut state.history_controls;

@@ -459,6 +459,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
     bridge
         .commands
         .send(BridgeCommand::DispatchPluginUiEvent {
+            payload: None,
             plugin_id: "local-example".to_owned(),
             panel_id: "counter".to_owned(),
             revision: initial_revision,
@@ -494,6 +495,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
     bridge
         .commands
         .send(BridgeCommand::DispatchPluginUiEvent {
+            payload: None,
             plugin_id: "local-example".to_owned(),
             panel_id: "counter".to_owned(),
             revision: visible_b_tree.revision,

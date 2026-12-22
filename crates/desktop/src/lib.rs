@@ -11,6 +11,7 @@
 
 mod acp_provider_catalog;
 mod agent_profile_appearance;
+mod agent_usage;
 mod app_icon;
 mod autocomplete;
 pub mod bridge;
@@ -31,6 +32,7 @@ mod editors;
 mod explorer;
 mod file_links;
 mod find;
+mod host_appearance;
 pub mod i18n;
 pub mod icons;
 mod import_session;
@@ -41,6 +43,9 @@ mod locale_time;
 mod model_browser;
 mod notifications;
 mod plugin_bundle_cache;
+mod plugin_composer;
+#[cfg(test)]
+mod plugin_composer_tests;
 mod plugin_icons;
 mod plugin_panel;
 mod plugin_view;
@@ -157,7 +162,11 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let images_changed = state
         .compose
         .markdown_images
-        .poll(&state.compose.image_cache);
+        .poll(&state.compose.image_cache)
+        | state
+            .compose
+            .plugin_media_images
+            .poll(&state.compose.image_cache);
     let file_images = state.poll_file_images();
     let file_scroll = state.poll_file_scroll(tx);
     workspace_switcher::poll(state, seconds, tx)

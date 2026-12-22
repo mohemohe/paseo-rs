@@ -24,6 +24,8 @@ pub enum StatusBucket {
     NeedsInput,
     Failed,
     Running,
+    /// No turn is running, but work the agents started still is.
+    Waiting,
     Attention,
     #[default]
     Done,
@@ -36,8 +38,9 @@ impl StatusBucket {
             Self::NeedsInput => 0,
             Self::Failed => 1,
             Self::Running => 2,
-            Self::Attention => 3,
-            Self::Done => 4,
+            Self::Waiting => 3,
+            Self::Attention => 4,
+            Self::Done => 5,
         }
     }
 
@@ -47,6 +50,7 @@ impl StatusBucket {
             "needs_input" => Self::NeedsInput,
             "failed" => Self::Failed,
             "running" => Self::Running,
+            "waiting" => Self::Waiting,
             "attention" => Self::Attention,
             _ => Self::Done,
         }
@@ -59,6 +63,7 @@ impl StatusBucket {
             Self::NeedsInput => "入力待ち",
             Self::Failed => "失敗 (状態)",
             Self::Running => "実行中 (状態)",
+            Self::Waiting => "待機中",
             Self::Attention => "レビュー待ち",
             Self::Done => "完了 (状態)",
         };
@@ -172,6 +177,18 @@ pub fn check_summary(
     }
 }
 
+/// Upstream `toFilledQuarters`: the settled share of the checks, rounded down to a quarter so the
+/// pie never claims a check finished that has not.
+pub fn check_quarters(checks: &[CheckStatus]) -> u8 {
+    let settled = checks
+        .iter()
+        .filter(|check| **check != CheckStatus::Pending)
+        .count();
+    (settled * 4)
+        .checked_div(checks.len())
+        .map_or(0, |quarters| quarters as u8)
+}
+
 /// A workspace's pull request as the sidebar row shows it (upstream `PrHint`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullRequestHint {
@@ -180,6 +197,8 @@ pub struct PullRequestHint {
     pub state: PrState,
     pub draft: bool,
     pub checks: Option<CheckSummary>,
+    /// How many quarters of a running check pie are filled.
+    pub checks_quarters: u8,
 }
 
 /// The PR number in a forge URL (`/pull/N`, `/pulls/N`, `/merge_requests/N`).
@@ -209,8 +228,11 @@ pub fn agent_bucket(agent: &AgentSession) -> StatusBucket {
         return StatusBucket::Failed;
     }
     // Upstream `workspaceAgentStatus`: running only while a turn is open.
-    if agent.turn_open || agent.background_work {
+    if agent.turn_open {
         return StatusBucket::Running;
+    }
+    if agent.waiting_on > 0 {
+        return StatusBucket::Waiting;
     }
     if agent.requires_attention {
         return StatusBucket::Attention;
@@ -743,10 +765,10 @@ pub enum UsageTone {
 }
 
 /// Which glyph stands for a usage source in the footer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UsageGlyph {
-    /// Claude's asterisk.
-    Claude,
+    /// A bundled provider/source SVG, keyed by its source ID.
+    Provider(String),
     /// Upstream's fallback `Gauge`.
     #[default]
     Generic,
@@ -828,13 +850,19 @@ fn usage_window_label(id: &str, label: &str, lang: Lang) -> String {
 
 /// Upstream `formatResetLabel` ("2日3時間後にリセット"), at `now_ms`.
 pub fn usage_reset_label(resets_at: &str, now_ms: i64, lang: Lang) -> Option<String> {
-    const MINUTE: i64 = 60_000;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
     let diff = iso_millis(resets_at)? - now_ms;
     if diff <= 0 {
         return Some(tr(lang, "まもなくリセット").to_owned());
     }
+    Some(trf(lang, "{0}後にリセット", &[&usage_duration(diff, lang)]))
+}
+
+/// Upstream `formatRelativeDuration` ("2日3時間"): the major unit of `diff` milliseconds, plus
+/// the minor one unless it is zero.
+pub(crate) fn usage_duration(diff: i64, lang: Lang) -> String {
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
     let (days, hours, minutes) = (diff / DAY, (diff % DAY) / HOUR, (diff % HOUR) / MINUTE);
     let hours_text = |n: i64| trf(lang, "{0}時間", &[&n.to_string()]);
     let minutes_text = || trf(lang, "{0}分", &[&minutes.to_string()]);
@@ -860,7 +888,7 @@ pub fn usage_reset_label(resets_at: &str, now_ms: i64, lang: Lang) -> Option<Str
         }
         duration.push_str(&second);
     }
-    Some(trf(lang, "{0}後にリセット", &[&duration]))
+    duration
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -988,6 +1016,8 @@ pub struct UsageReportView {
     pub source_label: String,
     pub account_label: Option<String>,
     pub plan_label: Option<String>,
+    /// The source's own SVG icon, when it sent one.
+    pub icon: Option<String>,
     pub glyph: UsageGlyph,
     /// The windows of the latest available report, or of the last successful one.
     pub windows: Vec<UsageWindowView>,
@@ -1014,6 +1044,7 @@ pub struct PinnedUsageValue {
 pub struct PinnedUsageSource {
     pub key: String,
     pub glyph: UsageGlyph,
+    pub icon: Option<String>,
     pub has_error: bool,
     pub values: Vec<PinnedUsageValue>,
 }
@@ -1171,7 +1202,8 @@ pub fn pinned_usage(
                 .collect();
             (!values.is_empty()).then(|| PinnedUsageSource {
                 key: report.id.clone(),
-                glyph: report.glyph,
+                glyph: report.glyph.clone(),
+                icon: report.icon.clone(),
                 has_error: report.has_error,
                 values,
             })
@@ -1245,8 +1277,9 @@ mod tests {
         assert_eq!(agent_bucket(&settled), StatusBucket::Done);
 
         let mut background = agent("e", "");
-        background.background_work = true;
-        assert_eq!(agent_bucket(&background), StatusBucket::Running);
+        background.waiting_on = 1;
+        background.requires_attention = true;
+        assert_eq!(agent_bucket(&background), StatusBucket::Waiting);
 
         let mut finished = agent("f", "");
         finished.requires_attention = true;
@@ -1457,6 +1490,12 @@ mod tests {
         );
         assert_eq!(check_summary(&[], Some(ChecksStatus::None)), None);
         assert_eq!(check_summary(&[], None), None);
+        let mut checks = [CheckStatus::Success; 10];
+        checks[9] = CheckStatus::Pending;
+        assert_eq!(check_quarters(&checks), 3);
+        assert_eq!(check_quarters(&checks[..9]), 4);
+        assert_eq!(check_quarters(&checks[9..]), 0);
+        assert_eq!(check_quarters(&[]), 0);
         assert_eq!(PrState::Merged.badge_suffix(Lang::Ja), " マージ済み");
         assert_eq!(PrState::Open.badge_suffix(Lang::Ja), "");
         assert_eq!(PrState::Open.label(true, Lang::Ja), "ドラフト");
@@ -1553,7 +1592,7 @@ mod tests {
         let reports = vec![
             UsageReportView {
                 id: "claude:a".to_owned(),
-                glyph: UsageGlyph::Claude,
+                glyph: UsageGlyph::Provider("claude".into()),
                 windows: vec![
                     window("5h", Some(40.0), false),
                     window("wk", Some(12.4), true),
@@ -1656,6 +1695,8 @@ mod tests {
         assert_eq!(StatusBucket::Done.label(Lang::Ja), "完了");
         assert_eq!(StatusBucket::Done.label(Lang::En), "Done");
         assert_eq!(StatusBucket::Running.label(Lang::En), "Working");
+        assert_eq!(StatusBucket::Waiting.label(Lang::Ja), "待機中");
+        assert_eq!(StatusBucket::Waiting.label(Lang::En), "Waiting");
         assert_eq!(CheckSummary::Running.label(Lang::En), "running");
         assert_eq!(PrState::Merged.badge_suffix(Lang::En), " Merged");
     }

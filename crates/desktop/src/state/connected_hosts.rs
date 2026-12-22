@@ -1,8 +1,17 @@
 use super::*;
 use paseo_protocol::{ConnectedHost, HostDirectory};
 
+/// The dropdowns of a host's Appearance settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostAppearanceMenu {
+    Icon,
+    Color,
+    Badge,
+}
+
 #[derive(Default)]
 pub(crate) struct HostManagement {
+    pub appearance_menu: Option<HostAppearanceMenu>,
     pub picker_open: bool,
     pub adding: bool,
     pub connection: TextEdit,
@@ -266,6 +275,7 @@ impl State {
 
     pub(crate) fn select_settings_host(&mut self, id: Option<String>) {
         self.host_management.picker_open = false;
+        self.host_management.appearance_menu = None;
         if id == self.managed_host {
             return;
         }

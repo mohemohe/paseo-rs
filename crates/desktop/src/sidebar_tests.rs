@@ -204,12 +204,19 @@ fn sidebar_display_choices_control_independent_row_details() {
     rt.frame(0.016);
     for key in [
         "workspace-ws-paseo-branch",
-        "workspace-ws-paseo-project",
         "workspace-ws-paseo-diff",
         "workspace-ws-awayuki-spec-checks",
     ] {
         assert!(rt.find(key).is_some(), "{key}");
     }
+    // The project's own group already names it, so only rows outside of one do.
+    assert!(rt.find("workspace-ws-paseo-project").is_none());
+    rt.state
+        .set_sidebar_grouping(crate::sidebar_layout::Grouping::None);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert!(rt.find("workspace-ws-paseo-project").is_some());
     assert!(rt.find("workspace-ws-awayuki-spec-pr").is_none());
     assert!(rt.find("workspace-ws-paseo-timestamp").is_none());
     let mut hidden = State::default();
@@ -220,6 +227,198 @@ fn sidebar_display_choices_control_independent_row_details() {
     assert!(rt.find("workspace-ws-paseo-diff").is_none());
     assert!(rt.find("workspace-ws-paseo-timestamp").is_none());
     assert!(rt.find("workspace-ws-paseo-menu-button").is_some());
+}
+
+#[test]
+fn waiting_and_heartbeat_counts_follow_their_row_items() {
+    let mut state = State::default();
+    let row = state
+        .workspaces
+        .iter_mut()
+        .find(|row| row.id == "ws-paseo")
+        .unwrap();
+    row.waiting_on = 2;
+    row.heartbeat_count = 1;
+    let mut rt = runtime(state);
+    let keys = [
+        "workspace-ws-paseo-waiting-count",
+        "workspace-ws-paseo-heartbeat-count",
+    ];
+    for key in keys {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("workspace-ws-plugins-waiting-count").is_none());
+    rt.state.settings.sidebar_row_items.waiting_count = false;
+    rt.state.settings.sidebar_row_items.heartbeats = false;
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    for key in keys {
+        assert!(rt.find(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn plugin_row_badges_follow_their_host_and_their_toggle() {
+    use crate::state::{PluginRowBadgeSnapshot, ServerInfoView};
+    use paseo_plugin_ui::{
+        HostComponentKind, NeutralNode, NeutralUiTree, PluginIcon, PluginWorkspaceRowBadgeItem,
+    };
+    let badge = |label: &str| NeutralNode::Element {
+        component: HostComponentKind::WorkspaceRowBadge,
+        key: None,
+        props: [
+            ("label".to_owned(), serde_json::json!(label)),
+            ("tone".to_owned(), serde_json::json!("warning")),
+        ]
+        .into(),
+        style: Default::default(),
+        accessibility_role: None,
+        accessibility_label: Some(label.to_owned()),
+        events: Default::default(),
+        children: Vec::new(),
+    };
+    let mut state = State::default();
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        ..Default::default()
+    });
+    for workspace in &mut state.workspaces {
+        workspace.server_id = "manager".into();
+    }
+    let away = state
+        .workspaces
+        .iter_mut()
+        .find(|workspace| workspace.id == "ws-plugins")
+        .unwrap();
+    away.server_id = "peer".into();
+    let tree = std::sync::Arc::new(NeutralUiTree {
+        panel_id: "state".into(),
+        instance_id: 1,
+        revision: 1,
+        root: badge("3 open"),
+    });
+    state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
+        row_badges: vec![PluginRowBadgeSnapshot {
+            item: PluginWorkspaceRowBadgeItem {
+                id: "state".into(),
+                title: "State".into(),
+                icon: Some(PluginIcon::Named("Gauge".into())),
+            },
+            trees: [
+                ("ws-paseo".to_owned(), tree.clone()),
+                ("ws-plugins".to_owned(), tree),
+            ]
+            .into(),
+        }],
+        plugin_id: "status".into(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        timeline: Default::default(),
+        panels: Vec::new(),
+        diagnostics: Vec::new(),
+        command_center_items: Vec::new(),
+        attachment_sources: Vec::new(),
+        composer_pills: Vec::new(),
+        composer: Default::default(),
+    }];
+    let mut rt = runtime(state);
+    let key = "workspace-ws-paseo-plugin-status-state-0";
+    let shown = |rt: &mut Runtime<State>, key: &str| {
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.author_id() == Some(key) && node.label() == Some("3 open"))
+    };
+    assert!(shown(&mut rt, key));
+    assert!(!shown(
+        &mut rt,
+        "workspace-ws-plugins-plugin-status-state-0"
+    ));
+    let click = |rt: &mut Runtime<State>, key: &str| {
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        rt.click(key);
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+    };
+    click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-show");
+    click(&mut rt, "sidebar-row-item-plugin-status-state");
+    assert!(!shown(&mut rt, key));
+    let stored = rt.state.prefs.app_settings();
+    assert_eq!(
+        stored.sidebar_plugin_row_badge_items,
+        [("status/state".to_owned(), false)].into()
+    );
+}
+
+#[test]
+fn waiting_workspaces_say_so() {
+    let mut state = State::default();
+    let row = state
+        .workspaces
+        .iter_mut()
+        .find(|row| row.id == "ws-paseo")
+        .unwrap();
+    row.server_status = StatusBucket::Waiting;
+    let rt = runtime(state);
+    let label = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("workspace-ws-paseo"))
+        .and_then(|(_, node)| node.label().map(str::to_owned))
+        .unwrap();
+    assert!(label.contains("待機中"), "{label}");
+}
+
+#[test]
+fn a_host_badge_is_picked_in_that_hosts_settings() {
+    use crate::state::ServerInfoView;
+    let mut state = State::default();
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "127.0.0.1:6767".into(),
+    };
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        hostname: Some("This Mac".into()),
+        ..Default::default()
+    });
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Daemon;
+    let mut rt = runtime(state);
+    let pick = |rt: &mut Runtime<State>, field: &str, value: &str| {
+        for key in [
+            format!("host-appearance-{field}"),
+            format!("host-appearance-{field}-{value}"),
+        ] {
+            let (x, y) = rt.find(&key).unwrap_or_else(|| panic!("missing {key}"));
+            if y > 600. {
+                rt.wheel(x, 400., 400. - y);
+                rt.settle_all();
+                rt.frame(0.016);
+            }
+            rt.click(&key);
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+        }
+    };
+    assert!(rt.find("host-appearance-preview-badge").is_none());
+    pick(&mut rt, "badge", "name");
+    assert!(rt.find("host-appearance-preview-badge").is_some());
+    pick(&mut rt, "icon", "cloud");
+    pick(&mut rt, "color", "sky");
+    let look = crate::host_appearance::host_look(&rt.state, "manager");
+    assert_eq!((look.icon(), look.color), ("cloud", "sky"));
+    pick(&mut rt, "icon", "auto");
+    pick(&mut rt, "badge", "hidden");
+    let look = crate::host_appearance::host_look(&rt.state, "manager");
+    assert_eq!((look.icon(), look.badge.unwrap().0), ("server", "hidden"));
+    assert!(rt.find("host-appearance-preview-badge").is_none());
 }
 
 #[test]
@@ -299,6 +498,7 @@ fn host_label_follows_the_host_row_item_switch() {
         state.host_directories.insert(
             "remote".into(),
             HostWorkspaceDirectory {
+                machine_kind: None,
                 workspaces: vec![Workspace {
                     id: "ws-remote".into(),
                     name: "remote".into(),
@@ -480,9 +680,9 @@ fn live_pin_sends_the_request_and_waits_for_the_daemon() {
 }
 
 #[test]
-fn new_workspace_creates_in_the_selected_project_and_opens_a_draft() {
+fn project_new_workspace_creates_in_that_project_and_opens_a_draft() {
     let mut rt = runtime(State::default());
-    rt.click("sidebar-new-workspace");
+    rt.click("project-proj-awayuki-new-workspace");
     assert!(
         rt.state
             .outgoing_actions
@@ -589,7 +789,7 @@ fn new_workspace_shortcut_and_button_open_the_same_worktree_form() {
 fn live_new_workspace_sends_create_and_opens_it_once_listed() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
-    rt.click("sidebar-new-workspace");
+    rt.click("project-proj-awayuki-new-workspace");
     match received.try_recv() {
         Ok(BridgeCommand::CreateWorkspace { project_id, path }) => {
             assert_eq!(project_id.as_deref(), Some("proj-awayuki"));
@@ -629,7 +829,8 @@ fn live_new_workspace_sends_create_and_opens_it_once_listed() {
 #[test]
 fn history_lists_agents_including_archived_ones() {
     let mut rt = runtime(State::default());
-    rt.click("sidebar-history");
+    rt.update(|state, _| sidebar_actions::open_history(state));
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.page, Page::History);
     assert!(
         rt.state
@@ -647,7 +848,8 @@ fn history_lists_agents_including_archived_ones() {
 
     let (state, received) = live_state();
     let mut rt = runtime(state);
-    rt.click("sidebar-history");
+    rt.update(|state, _| sidebar_actions::open_history(state));
+    rt.frame(1.0 / 60.0);
     let Ok(BridgeCommand::FetchHistoryPage(payload)) = received.try_recv() else {
         panic!("history request")
     };
@@ -679,7 +881,8 @@ fn history_search_input_schedules_one_debounced_read() {
     let (mut state, received) = live_state();
     state.history_controls.search_supported = true;
     let mut rt = runtime(state);
-    rt.click("sidebar-history");
+    rt.update(|state, _| sidebar_actions::open_history(state));
+    rt.frame(1.0 / 60.0);
     assert!(matches!(
         received.try_recv(),
         Ok(BridgeCommand::FetchHistoryPage(_))
@@ -964,7 +1167,8 @@ fn history_detached_refresh_ends_on_next_directory_or_timeout() {
 fn legacy_history_hides_search() {
     let (state, _received) = live_state();
     let mut rt = runtime(state);
-    rt.click("sidebar-history");
+    rt.update(|state, _| sidebar_actions::open_history(state));
+    rt.frame(1.0 / 60.0);
     assert!(rt.find("history-search").is_none());
 }
 
@@ -1703,13 +1907,13 @@ fn open_in_editor_uses_the_chosen_editor() {
 #[test]
 fn footer_buttons_open_usage_hosts_and_the_new_workspace_flow() {
     let mut rt = runtime(State::default());
-    rt.click("sidebar-usage");
+    rt.click("sidebar-usage-row");
     assert!(rt.find("usage-details").is_some());
     assert!(rt.find("usage-report-claude:mock").is_some());
 
     let (state, received) = live_state();
     let mut rt = runtime(state);
-    rt.click("sidebar-usage");
+    rt.click("sidebar-usage-row");
     assert!(matches!(
         received.try_recv(),
         Ok(BridgeCommand::RefreshUsage { force: false })
@@ -2224,7 +2428,7 @@ fn archive_preflight_escape_cancels_single_and_bulk_before_interrupt() {
 fn usage_popover_pin_snapshots_defaults_and_changes_display() {
     let mut rt = runtime(State::default());
     assert!(rt.state.settings.usage.pins.is_none());
-    rt.click("sidebar-usage");
+    rt.click("sidebar-usage-row");
     rt.click("usage-pin-claude:mock-weekly");
     let pins = rt.state.settings.usage.pins.as_ref().unwrap();
     assert_eq!(pins.len(), 2);
@@ -2242,25 +2446,69 @@ fn usage_popover_pin_snapshots_defaults_and_changes_display() {
 }
 
 #[test]
-fn sidebar_usage_gauge_can_restore_hidden_summary() {
+fn sidebar_usage_row_hides_with_its_popover_and_returns_from_settings() {
     let mut rt = runtime(State::default());
-    assert!(rt.find("sidebar-usage-row").is_some());
-    rt.click("sidebar-usage");
+    assert!(rt.find("sidebar-usage").is_none(), "no footer usage icon");
+    rt.click("sidebar-usage-row");
+    rt.settle_all();
+    rt.frame(0.0);
+    let popover = rt.presented("usage-details").unwrap().0;
+    let row = rt.presented("sidebar-usage-row").unwrap().0;
+    assert!(popover[1] >= 0.0 && popover[1] + popover[3] <= row[1]);
     rt.click("usage-show-sidebar");
     assert!(!rt.state.settings.usage_in_sidebar());
     assert!(rt.find("sidebar-usage-row").is_none());
-
-    let mut state = State::default();
-    state.settings = rt.state.settings.clone();
-    let mut rt = runtime(state);
+    assert!(rt.state.open_menu.is_none());
     assert!(rt.find("usage-details").is_none());
-    rt.click("sidebar-usage");
-    assert!(rt.find("usage-details").is_some());
-    assert!(rt.find("usage-used").is_some());
-    assert!(rt.find("usage-remaining").is_some());
-    rt.click("usage-show-sidebar");
+
+    rt.click("sidebar-settings");
+    rt.click("settings-nav-usage");
+    rt.click("usage-show-in-sidebar");
     assert!(rt.state.settings.usage_in_sidebar());
-    assert!(rt.find("sidebar-usage-row").is_some());
+    rt.click("settings-back");
+    assert!(rt.find("usage-details").is_none());
+    rt.click("sidebar-usage-row");
+    assert!(rt.find("usage-details").is_some());
+}
+
+#[test]
+fn sidebar_usage_row_without_reports_still_opens_usage() {
+    let mut state = State::default();
+    state.usage_reports.clear();
+    let mut rt = runtime(state);
+    rt.click("sidebar-usage-row");
+    assert!(rt.find("usage-details").is_some());
+}
+
+#[test]
+fn sidebar_places_actions_like_upstream() {
+    let rt = runtime(State::default());
+    let rect = |key: &str| rt.presented(key).unwrap_or_else(|| panic!("{key}")).0;
+    let toggle = rect("sidebar-toggle");
+    let pane = rect("navigation-pane");
+    let (search, new) = (rect("sidebar-search"), rect("sidebar-new-workspace"));
+    assert!(toggle[0] < search[0] && search[0] < new[0]);
+    assert_eq!((search[1], new[1]), (toggle[1], toggle[1]));
+    assert!(
+        pane[0] + pane[2] - (new[0] + new[2]) < 12.0,
+        "trailing edge"
+    );
+    assert!(rt.find("sidebar-nav").is_none(), "only plugins add rows");
+
+    let line = [
+        "sidebar-add-project",
+        "sidebar-hosts",
+        "sidebar-schedules",
+        "sidebar-archive",
+        "sidebar-help",
+        "sidebar-settings",
+    ]
+    .map(rect);
+    assert!(line.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+    assert!(line.iter().all(|r| r[1] == line[0][1]));
+    let usage = rect("sidebar-usage-row");
+    assert!(usage[1] + usage[3] <= line[0][1]);
+    assert!(usage[2] > pane[2] - 20.0, "fills the footer");
 }
 
 #[test]
@@ -2272,7 +2520,7 @@ fn usage_pin_edit_preserves_hidden_report_defaults() {
         .card_visibility
         .insert("codex:mock".into(), false);
     let mut rt = runtime(state);
-    rt.click("sidebar-usage");
+    rt.click("sidebar-usage-row");
     assert!(rt.find("usage-pin-codex:mock-weekly").is_none());
     rt.click("usage-pin-claude:mock-weekly");
     rt.state.settings.usage.card_visibility.remove("codex:mock");
@@ -2296,7 +2544,7 @@ fn usage_long_report_list_scrolls_below_options() {
     }
     let mut rt = runtime(state);
     assert!(rt.find("usage-details").is_none());
-    rt.click("sidebar-usage");
+    rt.click("sidebar-usage-row");
     // Finish the popover entrance before comparing screen positions.
     rt.settle_all();
     rt.frame(0.0);
@@ -3198,6 +3446,281 @@ fn archive_server() -> crate::state::ServerInfoView {
     }
 }
 
+fn archived_tab_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    state.row_actions.archived_agents_filter = true;
+    (state, commands)
+}
+
+/// A workspace list request: its query, `include_background` and reply slot.
+type ArchiveListRequest = (
+    Option<String>,
+    Option<bool>,
+    crate::bridge::ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
+);
+
+/// The tab's workspace list and agent requests.
+fn archived_tab_requests(
+    commands: &std::sync::mpsc::Receiver<BridgeCommand>,
+) -> (
+    Option<ArchiveListRequest>,
+    Option<crate::bridge::HistoryQuery>,
+) {
+    let (mut list, mut agents) = (None, None);
+    for command in commands.try_iter() {
+        match command {
+            BridgeCommand::ListArchivedWorkspaces {
+                query,
+                include_background,
+                reply,
+            } => list = Some((query, include_background, reply)),
+            BridgeCommand::FetchHistoryPage(query) => agents = Some(query),
+            _ => {}
+        }
+    }
+    (list, agents)
+}
+
+fn poll_archived_tab(rt: &mut Runtime<State>) {
+    rt.update(|state, tx| {
+        command_center::poll_command_history(state, tx);
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn command_keys(state: &State) -> Vec<String> {
+    command_center::command_results(state)
+        .iter()
+        .map(CommandResult::key)
+        .collect()
+}
+
+fn command_notice(rt: &Runtime<State>) -> Option<String> {
+    rt.find("command-center-empty")?;
+    let empty = command_center::command_results(&rt.state).is_empty();
+    command_center::archived::notice(&rt.state, empty)
+}
+
+#[test]
+fn archived_tab_lists_agents_then_workspaces() {
+    let (state, commands) = archived_tab_state();
+    let selected = state.selected_workspace.clone();
+    let mut rt = runtime(state);
+    rt.click("sidebar-archive");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.command_center.as_ref().unwrap().tab,
+        CommandTab::Archived
+    );
+    assert_eq!(command_notice(&rt).as_deref(), Some("読み込み中..."));
+    let (list, agents) = archived_tab_requests(&commands);
+    let (query, background, reply) = list.expect("workspace list");
+    assert_eq!((query, background), (None, Some(false)));
+    let agents = agents.expect("agent list");
+    assert_eq!(agents.workspace_id.as_deref(), Some(selected.as_str()));
+    assert!(agents.archived_only && agents.search.is_none());
+    assert_eq!(agents.limit, Some(200));
+
+    let mut with_agent = archived_row("read", 3);
+    with_agent.agents = vec![paseo_protocol::ArchivedWorkspaceAgent {
+        id: "past".into(),
+        title: paseo_protocol::RequiredNullable(Some("Past session".into())),
+        provider: "claude".into(),
+    }];
+    reply.send(Ok(vec![
+        archived_row("bare", 1),
+        archived_row(&selected, 4),
+        with_agent,
+    ]));
+    rt.update(|state, _| {
+        let mut rows: Vec<_> = (0..6).map(|i| history_fixture(&format!("a{i}"))).collect();
+        let mut live = history_fixture("live");
+        live.archived = false;
+        rows.insert(0, live);
+        sidebar_actions::finish_history(state, &agents.request_id, rows, None);
+    });
+    poll_archived_tab(&mut rt);
+    let agent = |i: usize| format!("command-center-archived-agent-a{i}");
+    let mut expected: Vec<_> = (0..5).map(agent).collect();
+    expected.push("command-center-show-all-archived-agents".into());
+    expected.push("command-center-archived-read".into());
+    expected.push("command-center-archived-bare".into());
+    assert_eq!(command_keys(&rt.state), expected);
+    assert!(command_notice(&rt).is_none());
+
+    rt.click("command-center-show-all-archived-agents");
+    rt.frame(1.0 / 60.0);
+    expected[5] = agent(5);
+    assert_eq!(command_keys(&rt.state), expected);
+    let results = command_center::command_results(&rt.state);
+    assert_eq!(
+        command_center::active_command_index(&rt.state, &results),
+        Some(5)
+    );
+
+    // Reading a session does not restore its workspace.
+    commands.try_iter().for_each(drop);
+    rt.click("command-center-archived-read");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.command_center.is_none());
+    assert!(rt.find("tab-archived-past").is_some());
+    let sent: Vec<_> = commands.try_iter().collect();
+    assert!(sent.iter().any(|command| matches!(
+        command,
+        BridgeCommand::FetchArchivedTimeline { agent_id, .. } if agent_id == "past"
+    )));
+    assert!(!sent.iter().any(|command| matches!(
+        command,
+        BridgeCommand::RecoverWorkspace { .. } | BridgeCommand::RefreshHistoryAgent { .. }
+    )));
+}
+
+#[test]
+fn archived_tab_unarchives_from_the_row_button() {
+    let (state, commands) = archived_tab_state();
+    let mut rt = runtime(state);
+    rt.click("sidebar-archive");
+    let (list, agents) = archived_tab_requests(&commands);
+    list.unwrap().2.send(Ok(vec![archived_row("bare", 1)]));
+    rt.update(|state, _| {
+        let mut row = history_fixture("old");
+        row.workspace_id = Some(state.selected_workspace.clone());
+        let id = agents.unwrap().request_id;
+        sidebar_actions::finish_history(state, &id, vec![row], None);
+    });
+    poll_archived_tab(&mut rt);
+    rt.click("command-center-archived-bare-unarchive");
+    rt.frame(1.0 / 60.0);
+    let reply = commands
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::RecoverWorkspace {
+                workspace_id,
+                reply,
+            } if workspace_id == "bare" => Some(reply),
+            _ => None,
+        })
+        .expect("workspace recovery");
+    reply.send(Ok(()));
+    rt.update(|state, tx| {
+        sidebar_actions::poll_history(state, tx);
+        let mut restored = state.workspaces[0].clone();
+        restored.id = "bare".into();
+        restored.agents.clear();
+        state.workspaces.push(restored);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        command_keys(&rt.state),
+        ["command-center-archived-agent-old"]
+    );
+
+    commands.try_iter().for_each(drop);
+    rt.click("command-center-archived-agent-old-unarchive");
+    assert!(rt.state.command_center.is_none());
+    assert!(commands.try_iter().any(|command| matches!(
+        command,
+        BridgeCommand::RefreshHistoryAgent { agent_id, .. } if agent_id == "old"
+    )));
+}
+
+#[test]
+fn archived_tab_search_replaces_the_list_and_reports_errors() {
+    let (mut state, commands) = archived_tab_state();
+    state.history_controls.search_supported = true;
+    let mut rt = runtime(state);
+    rt.click("sidebar-archive");
+    rt.frame(1.0 / 60.0);
+    let (stale, _) = archived_tab_requests(&commands);
+    type_text(&mut rt, "fix");
+    assert!(archived_tab_requests(&commands).0.is_none(), "debounced");
+    stale.unwrap().2.send(Ok(vec![archived_row("stale", 1)]));
+    std::thread::sleep(std::time::Duration::from_millis(210));
+    poll_archived_tab(&mut rt);
+    assert!(command_keys(&rt.state).is_empty());
+    assert_eq!(command_notice(&rt).as_deref(), Some("アーカイブを検索中…"));
+    let (list, agents) = archived_tab_requests(&commands);
+    let (query, background, reply) = list.expect("workspace search");
+    assert_eq!((query.as_deref(), background), (Some("fix"), Some(true)));
+    let agents = agents.expect("agent search");
+    assert_eq!(agents.search.as_deref(), Some("fix"));
+    rt.update(|state, _| {
+        let rows = (0..6).map(|i| history_fixture(&format!("a{i}"))).collect();
+        sidebar_actions::finish_history(state, &agents.request_id, rows, None);
+    });
+    reply.send(Err("boom".into()));
+    poll_archived_tab(&mut rt);
+    assert_eq!(command_keys(&rt.state).len(), 6, "a search lists every hit");
+    assert_eq!(
+        command_notice(&rt).as_deref(),
+        Some("アーカイブを読み込めませんでした: boom")
+    );
+}
+
+#[test]
+fn archived_tab_infers_workspaces_from_history_on_older_hosts() {
+    let (mut state, commands) = live_state();
+    state.row_actions.undo = true;
+    let mut rt = runtime(state);
+    rt.click("sidebar-archive");
+    rt.frame(1.0 / 60.0);
+    let (list, history) = archived_tab_requests(&commands);
+    assert!(list.is_none());
+    let history = history.expect("session history");
+    assert_eq!((history.search, history.workspace_id), (None, None));
+    rt.update(|state, _| {
+        let rows = vec![
+            palette_archive("one", "first", 1),
+            palette_archive("two", "second", 2),
+        ];
+        sidebar_actions::finish_history(state, &history.request_id, rows, None);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        command_keys(&rt.state),
+        [
+            "command-center-archived-second",
+            "command-center-archived-first"
+        ]
+    );
+    assert!(rt.find("command-center-archived-first-unarchive").is_some());
+    // These hosts cannot always search, and the palette must not list unfiltered rows.
+    type_text(&mut rt, "x");
+    assert!(command_keys(&rt.state).is_empty());
+    assert_eq!(command_notice(&rt).as_deref(), Some("一致なし"));
+}
+
+#[test]
+fn archived_tab_sits_between_workspaces_and_actions() {
+    use CommandTab::*;
+    let mut rt = runtime(State::default());
+    rt.key(command('k'));
+    rt.frame(1.0 / 60.0);
+    let tab = |rt: &Runtime<State>| rt.state.command_center.as_ref().unwrap().tab;
+    for expected in [Workspaces, Archived, Actions, All] {
+        press(&mut rt, Key::Tab);
+        assert_eq!(tab(&rt), expected);
+    }
+    for expected in [Actions, Archived, Workspaces, All] {
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(tab(&rt), expected);
+    }
+    rt.click("command-center-tab-archived");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        command_notice(&rt).as_deref(),
+        Some("アーカイブ済みのワークスペースはありません")
+    );
+}
+
 #[test]
 fn sidebar_archived_preview_is_independent_from_history_search() {
     let (mut state, commands) = live_state();
@@ -3348,7 +3871,7 @@ fn sidebar_archived_visibility_language_and_navigation() {
     assert!(new < middle && middle < old);
     let tree = rt.accessibility_tree();
     for (key, label) in [
-        ("sidebar-history", "History"),
+        ("sidebar-archive", "Archived"),
         ("sidebar-archived-header", "Recently archived"),
         ("sidebar-show-all-archived", "Show all archived"),
     ] {
@@ -4927,6 +5450,7 @@ fn sidebar_lists_workspaces_from_other_hosts_with_their_server_id() {
     state.host_directories.insert(
         "remote".into(),
         HostWorkspaceDirectory {
+            machine_kind: None,
             workspaces: vec![Workspace {
                 id: "ws-remote".into(),
                 name: "remote".into(),
