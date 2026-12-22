@@ -8,6 +8,8 @@ use paseo_protocol::{AgentMode, AgentModelDefinition, AgentOptionControl, AgentS
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::locator::{executable_candidates, executable_file, lookup_env};
+
 /// Execution backend kind for a registered provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -941,97 +943,59 @@ pub fn locate_executable_with_overlay(
     env: &BTreeMap<String, String>,
     overlay: Option<&HashMap<String, String>>,
 ) -> Result<PathBuf, String> {
+    locate_on(program, env, overlay, cfg!(windows))
+}
+
+fn locate_on(
+    program: &Path,
+    env: &BTreeMap<String, String>,
+    overlay: Option<&HashMap<String, String>>,
+    windows: bool,
+) -> Result<PathBuf, String> {
     let program_str = program.display().to_string();
     if program_str.is_empty() {
         return Err("Empty executable name".to_owned());
     }
-    let expanded = if let Some(rest) = program_str.strip_prefix("~/") {
-        let home = lookup_env(env, overlay, "HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .or_else(std::env::home_dir);
-        match home {
-            Some(home) => home.join(rest),
-            None => program.to_path_buf(),
-        }
-    } else {
-        program.to_path_buf()
+    let lookup = |key: &str| lookup_env(env, overlay, key, windows);
+    let pathext = lookup("PATHEXT");
+    let find = |base: &Path| {
+        executable_candidates(base, pathext.as_deref(), windows)
+            .into_iter()
+            .find(|path| executable_file(path))
+    };
+    let home = lookup(if windows { "USERPROFILE" } else { "HOME" })
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir);
+    let expanded = match (program_str.strip_prefix("~/"), &home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => program.to_path_buf(),
     };
 
     if expanded.components().count() > 1 || expanded.is_absolute() {
-        return if is_executable_file(&expanded) {
-            Ok(expanded)
-        } else {
-            Err(format!("Executable not found: {}", expanded.display()))
-        };
+        return find(&expanded)
+            .ok_or_else(|| format!("Executable not found: {}", expanded.display()));
     }
 
-    if let Some(paths) = lookup_env(env, overlay, "PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(&expanded);
-            if is_executable_file(&candidate) {
-                return Ok(candidate);
-            }
-        }
+    let mut dirs: Vec<PathBuf> = lookup("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    dirs.extend(home.map(|home| home.join(".local").join("bin")));
+    if !windows {
+        dirs.extend(
+            ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"].map(PathBuf::from),
+        );
     }
-
-    let mut fallbacks = Vec::new();
-    if let Some(home) = lookup_env(env, overlay, "HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .or_else(std::env::home_dir)
-    {
-        fallbacks.push(home.join(".local").join("bin"));
-    }
-    fallbacks.push(PathBuf::from("/opt/homebrew/bin"));
-    fallbacks.push(PathBuf::from("/opt/homebrew/sbin"));
-    fallbacks.push(PathBuf::from("/usr/local/bin"));
-
-    for dir in fallbacks {
-        let candidate = dir.join(&expanded);
-        if is_executable_file(&candidate) {
-            return Ok(candidate);
-        }
-    }
-
-    Err(format!("Executable not found on PATH: {program_str}"))
+    dirs.iter()
+        .find_map(|dir| find(&dir.join(&expanded)))
+        .ok_or_else(|| format!("Executable not found on PATH: {program_str}"))
 }
 
 /// A variable as the provider's child processes see it.
 pub(crate) fn provider_env(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
-    lookup_env(env, crate::login_shell::overlay(), key)
-}
-
-fn lookup_env(
-    env: &BTreeMap<String, String>,
-    overlay: Option<&HashMap<String, String>>,
-    key: &str,
-) -> Option<String> {
-    if let Some(val) = env.get(key) {
-        return Some(val.clone());
-    }
-    if let Some(val) = overlay.and_then(|map| map.get(key)) {
-        return Some(val.clone());
-    }
-    std::env::var(key).ok()
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    lookup_env(env, crate::login_shell::overlay(), key, cfg!(windows))?
+        .into_string()
+        .ok()
 }
 
 /// Probe `<executable> [args...] --version` with a short timeout and return the first line.
@@ -1091,6 +1055,35 @@ pub fn apply_merged_env(cmd: &mut tokio::process::Command, env: &BTreeMap<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_lookup_finds_the_launcher_beside_a_shell_script() {
+        let dir = tempfile::tempdir().unwrap();
+        // npm installs both of these. Windows cannot run the one without an extension.
+        for name in ["codex", "codex.CMD"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(dir.path().join(name), mode).unwrap();
+            }
+        }
+        let env = BTreeMap::from([
+            ("Path".to_owned(), dir.path().to_string_lossy().into_owned()),
+            ("PATHEXT".to_owned(), ".EXE;.CMD".to_owned()),
+        ]);
+        let launcher = dir.path().join("codex.CMD");
+        for program in [Path::new("codex"), &dir.path().join("codex"), &launcher] {
+            assert_eq!(
+                locate_on(program, &env, None, true).as_ref(),
+                Ok(&launcher),
+                "{}",
+                program.display()
+            );
+        }
+        assert!(locate_on(Path::new("missing"), &env, None, true).is_err());
+    }
 
     #[test]
     fn default_registry_contains_all_eight_providers_with_omp_disabled() {

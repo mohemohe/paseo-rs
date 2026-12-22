@@ -127,7 +127,7 @@ const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 /// Launch env first, then the login-shell overlay, then the process env.
 /// Windows env names are case-insensitive (`Path` is the usual spelling).
-fn lookup_env(
+pub(crate) fn lookup_env(
     env: &BTreeMap<String, String>,
     overlay: Option<&std::collections::HashMap<String, String>>,
     key: &str,
@@ -149,7 +149,11 @@ fn lookup_env(
 
 /// Mirrors node-which: on Windows a name without an extension only matches
 /// with one of PATHEXT's extensions; a name with an extension is tried as-is first.
-fn executable_candidates(base: &Path, pathext: Option<&OsStr>, windows: bool) -> Vec<PathBuf> {
+pub(crate) fn executable_candidates(
+    base: &Path,
+    pathext: Option<&OsStr>,
+    windows: bool,
+) -> Vec<PathBuf> {
     if !windows {
         return vec![base.to_path_buf()];
     }
@@ -183,7 +187,7 @@ fn default_install_candidates(program: &Path, home: &Path, windows: bool) -> Vec
     vec![home.join(".local").join("bin").join("claude")]
 }
 
-fn executable_file(path: &Path) -> bool {
+pub(crate) fn executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
