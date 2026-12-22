@@ -1,47 +1,79 @@
 //! Unified and split working-tree diff shared with the Changes list.
 use crate::{
     State,
+    explorer::{ChangesSurface, ExplorerTab, PendingDiscard},
     i18n::{Lang, tr},
     icons,
     preferences::DiffLayout,
     theme::{Theme, type_scale},
 };
 use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLine, DiffLineType, ParsedDiffFile};
-use rune::{El, ScrollSpec, Span, col, icon, row, text};
-use rune_kit::syntax::{Syntax, SyntaxTheme};
+use rune::{El, ScrollSpec, Span, col, icon, row, spacer, text};
+use rune_kit::{
+    Kit,
+    syntax::{Syntax, SyntaxTheme},
+};
 
 use super::ScrollBarExt;
+use super::explorer::{comparison_menu, discard_dialog, error_row, other_comparison_link};
+use super::icon_button;
 
-pub(super) fn panel(state: &State, t: &Theme) -> El {
+pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let layout = state.prefs.diff_layout();
     let label = match layout {
         DiffLayout::Unified => tr(lang, "左右比較差分に切り替え"),
         DiffLayout::Split => tr(lang, "ユニファイド差分に切り替え"),
     };
+    let whitespace = if state.prefs.hides_whitespace() {
+        tr(lang, "空白を表示")
+    } else {
+        tr(lang, "空白を非表示")
+    };
+    let button = |key: &'static str, label: &'static str| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .px(8.)
+            .py(4.)
+            .hover_fill(t.surface_hover)
+            .child(text(label).font(type_scale::sm()).color(t.foreground))
+    };
     let toolbar = row()
         .w_full()
-        .justify_end()
+        .center_y()
         .px(8.)
         .py(4.)
         .border_sides([0., 0., 1., 0.], t.border)
+        .child(comparison_menu(state, ChangesSurface::Diff, t, kit, layer))
+        .child(spacer())
         .child(
-            row()
-                .key("changes-toggle-layout")
-                .role("button")
-                .label(label)
-                .px(8.)
-                .py(4.)
-                .hover_fill(t.surface_hover)
-                .child(text(label).font(type_scale::sm()).color(t.foreground))
+            button("changes-toggle-whitespace", whitespace).on_press(State::toggle_diff_whitespace),
+        )
+        .child(
+            button("changes-toggle-layout", label)
                 .on_press(|state: &mut State| state.prefs.toggle_diff_layout()),
         );
+    discard_dialog(state, ChangesSurface::Diff, t, kit, layer);
+    // The explorer's own tabs show the error while they are open.
+    let error = state
+        .explorer_model()
+        .and_then(|m| m.error.as_deref())
+        .filter(|_| {
+            !state.explorer_open
+                || !matches!(
+                    state.explorer_tab(),
+                    ExplorerTab::Files | ExplorerTab::Changes
+                )
+        });
     col()
         .grow(1.)
         .shrink()
         .min_h(0.)
         .w_full()
         .child(toolbar)
+        .children(error.map(|error| error_row(lang, error, t)))
         .child(document(state, layout, t))
 }
 
@@ -73,12 +105,15 @@ fn document_body(state: &State, layout: DiffLayout, t: &Theme) -> El {
         Some(Ok(files)) => files,
     };
     if files.is_empty() && !model.diff_too_large {
-        return document.child(message(tr(lang, "表示する変更はありません"), t));
+        return document
+            .child(message(tr(lang, "表示する変更はありません"), t))
+            .children(other_comparison_link(state, ChangesSurface::Diff, t));
     }
     let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
+    let discard = state.can_discard_changes();
     for file in files {
         let collapsed = model.collapsed_diffs.contains(&file.path);
-        document.push_child(header(lang, file, collapsed, t));
+        document.push_child(header(lang, file, collapsed, discard, t));
         if collapsed {
             continue;
         }
@@ -107,7 +142,7 @@ fn message(label: &str, t: &Theme) -> El {
         .wrap()
 }
 
-fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, t: &Theme) -> El {
+fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: &Theme) -> El {
     let path = file.path.clone();
     let title = match &file.old_path {
         Some(old) => format!("{old} → {path}"),
@@ -127,6 +162,23 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, t: &Theme) -> El {
     } else {
         &icons::CHEVRON_DOWN
     };
+    let discard = discard.then(|| {
+        let pending = PendingDiscard {
+            surface: ChangesSurface::Diff,
+            path: path.clone(),
+            old_path: file.old_path.clone(),
+        };
+        icon_button(
+            format!("working-diff-discard-{path}"),
+            &icons::TRASH_2,
+            tr(lang, "変更を破棄"),
+            24.,
+            14.,
+            t.foreground_muted,
+            t,
+        )
+        .on_press(move |state: &mut State| state.request_discard(pending.clone()))
+    });
     row()
         .key(format!("working-diff-header-{path}"))
         .role("button")
@@ -160,6 +212,7 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, t: &Theme) -> El {
                 .font(type_scale::code())
                 .color(t.diff_deletion),
         )
+        .children(discard)
         .on_press(move |state: &mut State| state.toggle_diff_file(&path))
 }
 

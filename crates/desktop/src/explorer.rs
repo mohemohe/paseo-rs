@@ -73,6 +73,22 @@ pub(crate) enum Draft {
     },
 }
 
+/// Where a comparison menu is open: both places show the same changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangesSurface {
+    List,
+    Diff,
+}
+
+/// A changed file whose changes are discarded once confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDiscard {
+    /// Where to ask.
+    pub(crate) surface: ChangesSurface,
+    pub(crate) path: String,
+    pub(crate) old_path: Option<String>,
+}
+
 #[derive(Debug)]
 struct ExplorerSheet {
     target: WorkspaceTab,
@@ -91,7 +107,7 @@ pub(crate) struct Model {
     pub(crate) diff_too_large: bool,
     /// What the Changes tab compares, and whether its menu is open.
     pub(crate) comparison: CheckoutDiffMode,
-    pub(crate) comparison_open: bool,
+    pub(crate) comparison_open: Option<ChangesSurface>,
     pub(crate) collapsed_diffs: BTreeSet<String>,
     pub(crate) changes: Option<Result<Vec<paseo_protocol::checkout::ParsedDiffFile>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
@@ -101,6 +117,7 @@ pub(crate) struct Model {
     pub(crate) show_hidden: bool,
     pub(crate) draft: Option<Draft>,
     pub(crate) pending_delete: Option<String>,
+    pub(crate) pending_discard: Option<PendingDiscard>,
     pub(crate) error: Option<String>,
     pub(crate) menu: Option<(String, rune::PointerPress)>,
     pub(crate) input: rune::TextEdit,
@@ -124,7 +141,8 @@ impl Default for Model {
             changes_fallback: false,
             diff_too_large: false,
             comparison: CheckoutDiffMode::All,
-            comparison_open: false,
+            comparison_open: None,
+            pending_discard: None,
             collapsed_diffs: BTreeSet::new(),
             changes: None,
             expanded: BTreeSet::new(),
@@ -721,12 +739,69 @@ impl State {
 
     pub(crate) fn select_diff_comparison(&mut self, comparison: CheckoutDiffMode) {
         let m = self.explorer_model_mut();
-        m.comparison_open = false;
+        m.comparison_open = None;
         if m.comparison != comparison {
             m.comparison = comparison;
             m.changes = None;
             m.diff_too_large = false;
             self.refresh_changes();
+        }
+    }
+
+    /// The comparison that has something to show when the current one is empty.
+    pub(crate) fn other_comparison(&self) -> Option<CheckoutDiffMode> {
+        let git = self.selected_workspace()?.git.as_ref()?;
+        if self.prefs.hides_whitespace() {
+            return None;
+        }
+        match self.diff_comparison() {
+            CheckoutDiffMode::Base if git.is_dirty => Some(CheckoutDiffMode::Uncommitted),
+            CheckoutDiffMode::Uncommitted if git.ahead_of_base > 0 => Some(CheckoutDiffMode::Base),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn toggle_diff_whitespace(&mut self) {
+        self.prefs.toggle_whitespace();
+        let m = self.explorer_model_mut();
+        m.changes = None;
+        m.diff_too_large = false;
+        self.refresh_changes();
+    }
+
+    pub(crate) fn can_discard_changes(&self) -> bool {
+        matches!(self.connection, ConnectionStatus::Connected { .. })
+            && self.host_supports("checkoutDiscardChanges")
+            && self.diff_comparison() == CheckoutDiffMode::Uncommitted
+    }
+
+    pub(crate) fn request_discard(&mut self, pending: PendingDiscard) {
+        if self.can_discard_changes() {
+            self.explorer_model_mut().pending_discard = Some(pending);
+        }
+    }
+
+    pub(crate) fn confirm_discard_changes(&mut self) {
+        let m = self.explorer_model_mut();
+        if let Some(PendingDiscard { path, old_path, .. }) = m.pending_discard.take()
+            && self.can_discard_changes()
+        {
+            // A new file may have taken the old path; its changes are listed on their own.
+            let old_path = old_path.filter(|old| {
+                !matches!(
+                    self.explorer_model().and_then(|m| m.changes.as_ref()),
+                    Some(Ok(files)) if files.iter().any(|file| file.path == *old)
+                )
+            });
+            self.mutate_explorer(
+                |workspace, cwd, generation| BridgeCommand::ExplorerDiscard {
+                    workspace,
+                    cwd,
+                    path,
+                    old_path,
+                    generation,
+                },
+            );
         }
     }
 
@@ -783,6 +858,7 @@ impl State {
         let generation = self.explorer_generation;
         let workspace = self.selected_workspace.clone();
         let mode = self.diff_comparison();
+        let ignore_whitespace = self.prefs.hides_whitespace();
         let m = self.explorer_model_mut();
         m.changes_request = Some(generation);
         m.changes_fallback = false;
@@ -790,6 +866,7 @@ impl State {
             workspace: workspace.clone(),
             cwd,
             mode,
+            ignore_whitespace,
             generation,
         };
         if !self
@@ -1307,6 +1384,23 @@ impl State {
                 parent(path)
             }
             Ok(ExplorerReply::Duplicated(_)) => parent(path),
+            Ok(ExplorerReply::Discarded(old_path)) => {
+                // A subscription reports the new changes by itself.
+                let refresh = m.changes_request.is_some() && m.changes_fallback;
+                let mut listed: BTreeSet<_> = [Some(path), old_path.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|path| parent(path).to_owned())
+                    .collect();
+                listed.retain(|dir| m.listings.contains_key(dir));
+                if refresh && id == self.selected_workspace {
+                    self.refresh_changes();
+                }
+                for dir in listed {
+                    self.list_explorer(id, &dir);
+                }
+                return;
+            }
             Ok(_) => return,
         };
         self.list_explorer(id, dir);

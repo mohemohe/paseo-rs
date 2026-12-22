@@ -20,6 +20,12 @@ pub(crate) enum DiffLayout {
 struct ChangesPreferences {
     #[serde(default)]
     layout: DiffLayout,
+    #[serde(
+        default,
+        rename = "hideWhitespace",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    hide_whitespace: bool,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -76,6 +82,16 @@ impl PreferenceStore {
             DiffLayout::Unified => DiffLayout::Split,
             DiffLayout::Split => DiffLayout::Unified,
         };
+        self.set(CHANGES_KEY, json!(changes));
+    }
+
+    pub(crate) fn hides_whitespace(&self) -> bool {
+        self.changes_preferences().hide_whitespace
+    }
+
+    pub(crate) fn toggle_whitespace(&mut self) {
+        let mut changes = self.changes_preferences();
+        changes.hide_whitespace = !changes.hide_whitespace;
         self.set(CHANGES_KEY, json!(changes));
     }
 
@@ -1078,10 +1094,15 @@ mod tests {
             Some(&json!({"wrapLines": true, "layout": "split"}))
         );
         prefs.toggle_diff_layout();
+        prefs.toggle_whitespace();
+        let mut prefs = PreferenceStore::load(path);
+        assert_eq!(prefs.diff_layout(), DiffLayout::Unified);
         assert_eq!(
-            PreferenceStore::load(path).diff_layout(),
-            DiffLayout::Unified
+            prefs.get(CHANGES_KEY),
+            Some(&json!({"wrapLines": true, "layout": "unified", "hideWhitespace": true}))
         );
+        prefs.toggle_whitespace();
+        assert!(!prefs.hides_whitespace());
     }
 
     #[test]

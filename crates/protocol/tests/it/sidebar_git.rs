@@ -617,6 +617,10 @@ fn checkout_actions_roundtrip_and_correlate() {
         ),
         ("stash_save_request.json", "stash_save_response.json"),
         ("stash_pop_request.json", "stash_pop_response.json"),
+        (
+            "checkout_discard_changes_request.json",
+            "checkout_discard_changes_response.json",
+        ),
         ("stash_list_request.json", "stash_list_response.json"),
         (
             "checkout_merge_request.json",
@@ -665,6 +669,7 @@ fn checkout_request_options_preserve_presence_and_reject_null() {
         json!({"type":"checkout_commit_request","cwd":"/repo","requestId":"r","paths":null}),
         json!({"type":"stash_list_request","cwd":"/repo","requestId":"r","paseoOnly":null}),
         json!({"type":"stash_pop_request","cwd":"/repo","requestId":"r","stashIndex":-1}),
+        json!({"type":"checkout.discard_changes.request","cwd":"/repo","requestId":"r","paths":[]}),
     ] {
         assert!(decode_ws_inbound(&session_frame(message)).is_err());
     }

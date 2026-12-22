@@ -380,6 +380,24 @@ pub struct StashSaveRequestPayload {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CheckoutDiscardChangesRequestPayload {
+    pub cwd: String,
+    /// Paths relative to the worktree root.
+    #[serde(deserialize_with = "at_least_one_path")]
+    pub paths: Vec<String>,
+    pub request_id: String,
+}
+
+fn at_least_one_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let paths = Vec::<String>::deserialize(d)?;
+    if paths.is_empty() {
+        return Err(serde::de::Error::custom("expected at least one path"));
+    }
+    Ok(paths)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct StashPopRequestPayload {
     pub cwd: String,
     pub stash_index: u32,

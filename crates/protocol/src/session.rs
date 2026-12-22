@@ -1772,6 +1772,8 @@ pub enum SessionInboundMessage {
     CheckoutCommit(Box<CheckoutCommitRequestPayload>),
     #[serde(rename = "checkout.refresh.request")]
     CheckoutRefresh { cwd: String, request_id: String },
+    #[serde(rename = "checkout.discard_changes.request")]
+    CheckoutDiscardChanges(Box<CheckoutDiscardChangesRequestPayload>),
     #[serde(rename = "checkout_switch_branch_request")]
     CheckoutSwitchBranch(Box<CheckoutSwitchBranchRequestPayload>),
     #[serde(rename = "stash_save_request")]
@@ -2559,6 +2561,10 @@ pub enum SessionOutboundMessage {
     },
     #[serde(rename = "checkout.refresh.response")]
     CheckoutRefreshResponse {
+        payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout.discard_changes.response")]
+    CheckoutDiscardChangesResponse {
         payload: Box<CheckoutMutationResponsePayload>,
     },
     #[serde(rename = "checkout_switch_branch_response")]
@@ -5413,6 +5419,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout_pr_merge_request"
                         | "checkout_commit_request"
                         | "checkout.refresh.request"
+                        | "checkout.discard_changes.request"
                         | "checkout_switch_branch_request"
                         | "stash_save_request"
                         | "stash_pop_request"
@@ -5690,6 +5697,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout_pr_merge_response"
                     | "checkout_commit_response"
                     | "checkout.refresh.response"
+                    | "checkout.discard_changes.response"
                     | "checkout_switch_branch_response"
                     | "stash_save_response"
                     | "stash_pop_response"
@@ -6022,6 +6030,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CheckoutSwitchBranch(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashSave(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashPop(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutDiscardChanges(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashList(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutMerge(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutMergeFromBase(payload) => Some(&payload.request_id),

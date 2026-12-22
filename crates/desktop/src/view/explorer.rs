@@ -4,7 +4,10 @@ use crate::explorer::Action;
 use crate::i18n::{Lang, tr, trf};
 use crate::{
     State,
-    explorer::{ExplorerTab, Kind, Listing, Model, ROOT, Row, Sort, visible_rows},
+    explorer::{
+        ChangesSurface, ExplorerTab, Kind, Listing, Model, PendingDiscard, ROOT, Row, Sort,
+        visible_rows,
+    },
     icons,
     plugin_view::PluginPalette,
     theme::{Theme, type_scale},
@@ -124,31 +127,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             .child(toolbar(s, model, t))
             .child(search_field(model, t, kit));
         if let Some(error) = &model.error {
-            body = body.child(
-                row()
-                    .w_full()
-                    .px(8.)
-                    .center_y()
-                    .child(
-                        text(error.clone())
-                            .wrap()
-                            .shrink()
-                            .grow(1.)
-                            .color(t.status_danger),
-                    )
-                    .child(
-                        icon_button(
-                            "explorer-dismiss",
-                            &icons::X,
-                            tr(lang, "閉じる"),
-                            24.,
-                            14.,
-                            t.foreground,
-                            t,
-                        )
-                        .on_press(|s: &mut State| s.explorer_model_mut().error = None),
-                    ),
-            );
+            body = body.child(error_row(lang, error, t));
         }
         body = body.child(tree(s, model, t, kit, layer, overlay));
         if let Some(path) = &model.pending_delete
@@ -196,29 +175,32 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         }
     }
     if current == ExplorerTab::Changes {
-        body = body
-            .child(
-                row()
-                    .w_full()
-                    .h(36.)
-                    .px(8.)
-                    .center_y()
-                    .child(comparison_menu(s, t, kit, layer))
-                    .child(spacer())
-                    .child(
-                        icon_button(
-                            "explorer-refresh",
-                            &icons::ROTATE_CW,
-                            tr(lang, "変更を更新"),
-                            28.,
-                            16.,
-                            t.foreground_muted,
-                            t,
-                        )
-                        .on_press(State::explorer_refresh),
-                    ),
-            )
-            .child(changes(s, t, kit, layer, overlay));
+        body = body.child(
+            row()
+                .w_full()
+                .h(36.)
+                .px(8.)
+                .center_y()
+                .child(comparison_menu(s, ChangesSurface::List, t, kit, layer))
+                .child(spacer())
+                .child(
+                    icon_button(
+                        "explorer-refresh",
+                        &icons::ROTATE_CW,
+                        tr(lang, "変更を更新"),
+                        28.,
+                        16.,
+                        t.foreground_muted,
+                        t,
+                    )
+                    .on_press(State::explorer_refresh),
+                ),
+        );
+        if let Some(error) = s.explorer_model().and_then(|m| m.error.as_ref()) {
+            body = body.child(error_row(lang, error, t));
+        }
+        discard_dialog(s, ChangesSurface::List, t, kit, layer);
+        body = body.child(changes(s, t, kit, layer, overlay));
     }
     for p in s.explorer_plugin_panels() {
         tabs.push_child(tab(
@@ -331,11 +313,50 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
     )
 }
 
+/// Why the last file operation failed.
+pub(super) fn error_row(lang: Lang, error: &str, t: &Theme) -> El {
+    row()
+        .w_full()
+        .px(8.)
+        .center_y()
+        .child(
+            text(error.to_owned())
+                .wrap()
+                .shrink()
+                .grow(1.)
+                .color(t.status_danger),
+        )
+        .child(
+            icon_button(
+                "explorer-dismiss",
+                &icons::X,
+                tr(lang, "閉じる"),
+                24.,
+                14.,
+                t.foreground,
+                t,
+            )
+            .on_press(|s: &mut State| s.explorer_model_mut().error = None),
+        )
+}
+
 /// Upstream `DiffModeMenu`.
-fn comparison_menu(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+pub(super) fn comparison_menu(
+    s: &State,
+    surface: ChangesSurface,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let lang = s.settings.lang();
+    let prefix = match surface {
+        ChangesSurface::List => "changes",
+        ChangesSurface::Diff => "working",
+    };
     let current = s.diff_comparison();
-    let open = s.explorer_model().is_some_and(|m| m.comparison_open);
+    let open = s
+        .explorer_model()
+        .is_some_and(|m| m.comparison_open == Some(surface));
     let choices = [
         (CheckoutDiffMode::All, "すべての変更"),
         (CheckoutDiffMode::Uncommitted, "未コミット"),
@@ -343,7 +364,7 @@ fn comparison_menu(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     ];
     let label = choices.iter().find(|(mode, _)| *mode == current);
     let trigger = row()
-        .key("changes-diff-status-trigger")
+        .key(format!("{prefix}-diff-status-trigger"))
         .role("button")
         .label(tr(lang, "差分モード"))
         .focusable(true)
@@ -360,8 +381,10 @@ fn comparison_menu(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .color(t.foreground_muted)
         }))
         .child(icon(&icons::CHEVRON_DOWN, 12.).color(t.foreground_extra_muted))
-        .on_press(move |s: &mut State| s.explorer_model_mut().comparison_open = !open);
-    let mut menu = Menu::new("changes-diff-status-menu")
+        .on_press(move |s: &mut State| {
+            s.explorer_model_mut().comparison_open = (!open).then_some(surface);
+        });
+    let mut menu = Menu::new(format!("{prefix}-diff-status-menu"))
         .label(tr(lang, "差分モード"))
         .trigger(trigger)
         .open(open)
@@ -372,13 +395,93 @@ fn comparison_menu(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         }
         menu = menu.item(
             MenuItem::new(tr(lang, label))
-                .key(format!("changes-diff-mode-{mode:?}").to_lowercase())
+                .key(format!("{prefix}-diff-mode-{mode:?}").to_lowercase())
                 .checked(mode == current)
                 .on_select(move |s: &mut State| s.select_diff_comparison(mode)),
         );
     }
-    menu.on_close(|s: &mut State| s.explorer_model_mut().comparison_open = false)
+    menu.on_close(|s: &mut State| s.explorer_model_mut().comparison_open = None)
         .build(kit, layer)
+}
+
+pub(super) fn discard_dialog(
+    s: &State,
+    surface: ChangesSurface,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let lang = s.settings.lang();
+    let Some(PendingDiscard { path, .. }) = s
+        .explorer_model()
+        .and_then(|m| m.pending_discard.as_ref())
+        .filter(|pending| pending.surface == surface)
+    else {
+        return;
+    };
+    let cancel = |s: &mut State| s.explorer_model_mut().pending_discard = None;
+    Dialog::new("changes-discard", tr(lang, "変更を破棄しますか？"))
+        .open(true)
+        .width(440.)
+        .fit()
+        .child(
+            text(trf(lang, "「{0}」への変更は完全に破棄されます。", &[path]))
+                .wrap()
+                .w_full()
+                .color(t.foreground),
+        )
+        .footer(
+            row()
+                .gap(8.)
+                .child(action_button(
+                    "changes-discard-cancel",
+                    tr(lang, "キャンセル"),
+                    tr(lang, "キャンセル"),
+                    true,
+                    t.surface3,
+                    t.foreground,
+                    move |s, _| cancel(s),
+                ))
+                .child(action_button(
+                    "changes-discard-confirm",
+                    tr(lang, "破棄"),
+                    tr(lang, "破棄"),
+                    true,
+                    t.destructive,
+                    Color::WHITE,
+                    |s, _| s.confirm_discard_changes(),
+                )),
+        )
+        .on_close(cancel)
+        .build(kit, layer);
+}
+
+/// Leads from an empty comparison to the one that has changes.
+pub(super) fn other_comparison_link(s: &State, surface: ChangesSurface, t: &Theme) -> Option<El> {
+    let lang = s.settings.lang();
+    let mode = s.other_comparison()?;
+    let label = if mode == CheckoutDiffMode::Base {
+        tr(lang, "コミット済みの変更を表示")
+    } else {
+        tr(lang, "未コミットの変更を表示")
+    };
+    let key = match surface {
+        ChangesSurface::List => "changes-other-comparison",
+        ChangesSurface::Diff => "working-diff-other-comparison",
+    };
+    Some(
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .px(8.)
+            .py(4.)
+            .radius(6.)
+            .hover_fill(t.surface_hover)
+            .child(text(label).font(type_scale::base()).color(t.foreground))
+            .on_press(move |s: &mut State| s.select_diff_comparison(mode)),
+    )
 }
 
 fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
@@ -399,33 +502,56 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
                 .wrap(),
         );
     }
+    let mut link = None;
+    let discard = s.can_discard_changes();
     let message = match s.explorer_model().and_then(|m| m.changes.as_ref()) {
         None => tr(lang, "変更を読み込み中..."),
         Some(Err(message)) => tr(lang, message),
-        Some(Ok(files)) if files.is_empty() && !too_large => tr(lang, "表示する変更はありません"),
+        Some(Ok(files)) if files.is_empty() && !too_large => {
+            link = other_comparison_link(s, ChangesSurface::List, t);
+            tr(lang, "表示する変更はありません")
+        }
         Some(Ok(files)) => {
             for file in files {
-                list.push_child(change_row(lang, file, t, overlay));
+                list.push_child(change_row(lang, file, discard, t, overlay));
             }
-            let target = s
-                .explorer_model()
-                .and_then(|m| m.menu.as_ref())
-                .filter(|(path, _)| {
-                    files
-                        .iter()
-                        .any(|file| !file.is_deleted && file.path == *path)
-                });
+            let target =
+                s.explorer_model()
+                    .and_then(|m| m.menu.as_ref())
+                    .and_then(|(path, press)| {
+                        let file = files.iter().find(|file| file.path == *path)?;
+                        (discard || !file.is_deleted).then_some((file, *press))
+                    });
             let mut menu =
                 context_menu("changes-menu", list.with_scroll_bar(t), target.map(|v| v.1))
                     .label(tr(lang, "ファイル操作"));
-            if let Some((path, _)) = target {
-                let path = path.clone();
+            if let Some((file, _)) = target
+                && !file.is_deleted
+            {
+                let path = file.path.clone();
                 menu = menu.item(
                     MenuItem::new(tr(lang, "ファイルを開く").to_owned())
                         .key("changes-open-file")
                         .on_select_tx(move |s: &mut State, _| {
                             s.explorer_model_mut().menu = None;
                             s.open_explorer_target(&path, false, overlay);
+                        }),
+                );
+            }
+            if let Some((file, _)) = target
+                && discard
+            {
+                let pending = PendingDiscard {
+                    surface: ChangesSurface::List,
+                    path: file.path.clone(),
+                    old_path: file.old_path.clone(),
+                };
+                menu = menu.item(
+                    MenuItem::new(tr(lang, "変更を破棄").to_owned())
+                        .key("changes-discard-file")
+                        .on_select(move |s: &mut State| {
+                            s.explorer_model_mut().menu = None;
+                            s.request_discard(pending.clone());
                         }),
                 );
             }
@@ -441,12 +567,14 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             .color(t.foreground_muted)
             .wrap(),
     )
+    .children(link)
     .with_scroll_bar(t)
 }
 
 fn change_row(
     lang: Lang,
     file: &paseo_protocol::checkout::ParsedDiffFile,
+    discard: bool,
     t: &Theme,
     overlay: bool,
 ) -> El {
@@ -499,7 +627,7 @@ fn change_row(
                 .font(type_scale::sm())
                 .color(t.status_danger),
         );
-    let item = if file.is_deleted {
+    let item = if file.is_deleted && !discard {
         item
     } else {
         let target = path.clone();

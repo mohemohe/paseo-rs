@@ -875,6 +875,20 @@ pub fn stash_save_request(
     }))
 }
 
+pub fn checkout_discard_changes_request(
+    request_id: &str,
+    cwd: &str,
+    paths: Vec<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutDiscardChanges(Box::new(
+        paseo_protocol::CheckoutDiscardChangesRequestPayload {
+            cwd: cwd.to_owned(),
+            paths,
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
 pub fn stash_pop_request(request_id: &str, cwd: &str, stash_index: u32) -> SessionInboundMessage {
     SessionInboundMessage::StashPop(Box::new(StashPopRequestPayload {
         cwd: cwd.to_owned(),

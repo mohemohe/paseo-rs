@@ -571,6 +571,23 @@ impl DaemonClient {
         Ok(*payload)
     }
 
+    pub async fn checkout_discard_changes(
+        &mut self,
+        cwd: &str,
+        paths: Vec<String>,
+    ) -> Result<paseo_protocol::CheckoutMutationResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::checkout_discard_changes_request(&request_id, cwd, paths);
+        let SessionOutboundMessage::CheckoutDiscardChangesResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected checkout.discard_changes.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
     pub async fn file_download_token(
         &mut self,
         cwd: &str,

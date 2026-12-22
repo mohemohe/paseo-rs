@@ -10,12 +10,12 @@ use paseo_core::registry::{RegistryPaths, WorkspaceKind, WorkspaceRegistry};
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
     CheckoutCommitRequestPayload, CheckoutDiffCompare, CheckoutDiffGetRequestPayload,
-    CheckoutDiffGetResponsePayload, CheckoutDiffSubscriptionPayload, CheckoutError,
-    CheckoutMergeFromBaseRequestPayload, CheckoutMergeRequestPayload,
-    CheckoutMutationResponsePayload, CheckoutSwitchBranchRequestPayload,
-    CheckoutSwitchBranchResponsePayload, ParsedDiffFile, RequiredNullable, SessionOutboundMessage,
-    StashListRequestPayload, StashListResponsePayload, StashPopRequestPayload,
-    StashSaveRequestPayload, SubscribeCheckoutDiffRequestPayload,
+    CheckoutDiffGetResponsePayload, CheckoutDiffSubscriptionPayload,
+    CheckoutDiscardChangesRequestPayload, CheckoutError, CheckoutMergeFromBaseRequestPayload,
+    CheckoutMergeRequestPayload, CheckoutMutationResponsePayload,
+    CheckoutSwitchBranchRequestPayload, CheckoutSwitchBranchResponsePayload, ParsedDiffFile,
+    RequiredNullable, SessionOutboundMessage, StashListRequestPayload, StashListResponsePayload,
+    StashPopRequestPayload, StashSaveRequestPayload, SubscribeCheckoutDiffRequestPayload,
     SubscribeCheckoutDiffResponsePayload,
 };
 
@@ -29,6 +29,7 @@ pub(crate) enum CheckoutMutation {
     Commit(Box<CheckoutCommitRequestPayload>),
     StashSave(Box<StashSaveRequestPayload>),
     StashPop(Box<StashPopRequestPayload>),
+    DiscardChanges(Box<CheckoutDiscardChangesRequestPayload>),
     Merge(Box<CheckoutMergeRequestPayload>),
     MergeFromBase(Box<CheckoutMergeFromBaseRequestPayload>),
     Pull { cwd: String, request_id: String },
@@ -390,6 +391,9 @@ impl GitRuntimeService {
             StashPop(p) => (&p.cwd, &p.request_id, |payload| {
                 SessionOutboundMessage::StashPopResponse { payload }
             }),
+            DiscardChanges(p) => (&p.cwd, &p.request_id, |payload| {
+                SessionOutboundMessage::CheckoutDiscardChangesResponse { payload }
+            }),
             Merge(p) => (&p.cwd, &p.request_id, |payload| {
                 SessionOutboundMessage::CheckoutMergeResponse { payload }
             }),
@@ -436,6 +440,7 @@ impl GitRuntimeService {
                     mutation::require_git_repo(&path)?;
                     branch::stash_pop(&path, p.stash_index)?;
                 }
+                DiscardChanges(p) => mutation::discard_changes(&path, &p.paths)?,
                 Merge(p) => return branch::merge(&path, &p, facts()?).map(Some),
                 MergeFromBase(p) => branch::merge_from_base(&path, &p, facts()?)?,
             }

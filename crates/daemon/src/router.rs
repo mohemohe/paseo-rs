@@ -1505,6 +1505,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutSwitchBranch(_)
         | SessionInboundMessage::StashSave(_)
         | SessionInboundMessage::StashPop(_)
+        | SessionInboundMessage::CheckoutDiscardChanges(_)
         | SessionInboundMessage::CheckoutMerge(_)
         | SessionInboundMessage::CheckoutMergeFromBase(_)
         | SessionInboundMessage::WorkspaceBaseBranchSet(_)
@@ -1714,6 +1715,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::CheckoutSwitchBranch(_) => "checkout_switch_branch_request",
         SessionInboundMessage::StashSave(_) => "stash_save_request",
         SessionInboundMessage::StashPop(_) => "stash_pop_request",
+        SessionInboundMessage::CheckoutDiscardChanges(_) => "checkout.discard_changes.request",
         SessionInboundMessage::StashList(_) => "stash_list_request",
         SessionInboundMessage::CheckoutMerge(_) => "checkout_merge_request",
         SessionInboundMessage::CheckoutMergeFromBase(_) => "checkout_merge_from_base_request",
@@ -2889,6 +2891,13 @@ fn request_handler(
                 .workspace
                 .git()
                 .handle_mutation(&ctx, CheckoutMutation::StashPop(payload), None)
+                .await;
+        }
+        SessionInboundMessage::CheckoutDiscardChanges(payload) => {
+            services
+                .workspace
+                .git()
+                .handle_mutation(&ctx, CheckoutMutation::DiscardChanges(payload), None)
                 .await;
         }
         SessionInboundMessage::CheckoutMerge(payload) => {

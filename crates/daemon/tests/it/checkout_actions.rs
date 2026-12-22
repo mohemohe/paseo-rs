@@ -665,6 +665,54 @@ async fn non_repo_reads_return_empty_arrays_with_error() {
 }
 
 #[tokio::test]
+async fn discard_restores_tracked_files_and_removes_new_ones() {
+    let mut f = Fixture::new().await;
+    let original = fs::read_to_string(f.repo.join("a.txt")).unwrap();
+    f.write("a.txt", "staged\n");
+    f.git(&["add", "a.txt"]);
+    f.write("a.txt", "changed again\n");
+    f.write("new", "untracked\n");
+    f.write("added", "staged\n");
+    f.git(&["add", "added"]);
+    f.write("kept", "other work\n");
+    f.success(
+        "checkout.discard_changes.request",
+        json!({"paths":["a.txt","new","added"]}),
+    )
+    .await;
+    assert_eq!(f.git(&["status", "--porcelain"]), "?? kept");
+    assert_eq!(fs::read_to_string(f.repo.join("a.txt")).unwrap(), original);
+
+    // A rename is discarded with both of its paths, a deletion with its own.
+    f.git(&["mv", "a.txt", "renamed.txt"]);
+    f.success(
+        "checkout.discard_changes.request",
+        json!({"paths":["renamed.txt","a.txt"]}),
+    )
+    .await;
+    f.git(&["rm", "a.txt"]);
+    f.success(
+        "checkout.discard_changes.request",
+        json!({"paths":["a.txt"]}),
+    )
+    .await;
+    assert_eq!(f.git(&["status", "--porcelain"]), "?? kept");
+
+    f.client = connect_as(&f.daemon, Some(json!(["workspace.read"])))
+        .await
+        .0;
+    let denied = f
+        .rpc(
+            json!({"type":"checkout.discard_changes.request","cwd":f.repo,"paths":["kept"]}),
+            "rpc_error",
+        )
+        .await;
+    assert_eq!(denied["code"], "access_denied");
+    assert!(f.repo.join("kept").exists());
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn commit_only_selected_paths_and_reject_escapes_before_staging() {
     let mut f = Fixture::new().await;
     f.write("a.txt", "staged\n");

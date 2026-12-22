@@ -623,6 +623,15 @@ pub enum BridgeCommand {
         workspace: String,
         cwd: String,
         mode: paseo_protocol::CheckoutDiffMode,
+        ignore_whitespace: bool,
+        generation: u64,
+    },
+    /// Puts the changed file, and the path it was renamed from, back to the last commit.
+    ExplorerDiscard {
+        workspace: String,
+        cwd: String,
+        path: String,
+        old_path: Option<String>,
         generation: u64,
     },
     ExplorerChangesUnsubscribe {
@@ -1343,6 +1352,7 @@ impl std::fmt::Debug for BridgeCommand {
             | BridgeCommand::ExplorerRename { .. }
             | BridgeCommand::ExplorerDownload { .. }
             | BridgeCommand::ExplorerDuplicate { .. }
+            | BridgeCommand::ExplorerDiscard { .. }
             | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::FetchArchivedTimeline { .. } => formatter.write_str("FetchArchivedTimeline"),
@@ -1893,6 +1903,8 @@ pub enum ExplorerReply {
     Renamed(String),
     Duplicated(String),
     Deleted,
+    /// The path the discarded file had been renamed from.
+    Discarded(Option<String>),
 }
 fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
     match command {
@@ -1937,6 +1949,12 @@ fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>)
             ..
         }
         | BridgeCommand::ExplorerDuplicate {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerDiscard {
             workspace,
             path,
             generation,
@@ -2420,16 +2438,10 @@ impl DiffSubscriptions {
         client: &mut DaemonClient,
         workspace: &str,
         cwd: &str,
-        mode: paseo_protocol::CheckoutDiffMode,
+        compare: paseo_protocol::CheckoutDiffCompare,
         generation: u64,
     ) -> Result<ExplorerReply, String> {
         self.unsubscribe(client, workspace).await;
-        let compare = paseo_protocol::CheckoutDiffCompare {
-            mode,
-            // The daemon compares with the checkout's own base branch.
-            base_ref: None,
-            ignore_whitespace: None,
-        };
         let requested = (!client.owned_subscriptions()).then(new_request_id);
         if let Ok(payload) = client
             .subscribe_checkout_diff(cwd, compare.clone(), requested)
@@ -2600,6 +2612,25 @@ pub(crate) async fn execute_explorer(
             let r = client.fs_entry_delete(cwd, path).await.map_err(failure)?;
             check(r.success, r.error.0)?;
             Ok(Deleted)
+        }
+        BridgeCommand::ExplorerDiscard {
+            cwd,
+            path,
+            old_path,
+            ..
+        } => {
+            let paths = std::iter::once(path).chain(old_path).cloned().collect();
+            let r = client
+                .checkout_discard_changes(cwd, paths)
+                .await
+                .map_err(failure)?;
+            if r.success {
+                return Ok(Discarded(old_path.clone()));
+            }
+            Err(r.error.0.map_or_else(
+                || tr(lang.get(), "変更の破棄に失敗しました").into(),
+                |error| error.message,
+            ))
         }
         _ => unreachable!("expected explorer command"),
     }
@@ -5744,7 +5775,8 @@ fn drain_disconnected_commands(
                 | BridgeCommand::ExplorerRename { .. }
                 | BridgeCommand::ExplorerDownload { .. }
                 | BridgeCommand::ExplorerDuplicate { .. }
-                | BridgeCommand::ExplorerDelete { .. }),
+                | BridgeCommand::ExplorerDiscard { .. }
+            | BridgeCommand::ExplorerDelete { .. }),
             ) => {
                 let _ = emit(
                     events,
@@ -8559,7 +8591,8 @@ async fn run_connected(
                             | BridgeCommand::ExplorerRename { .. }
                             | BridgeCommand::ExplorerDownload { .. }
                             | BridgeCommand::ExplorerDuplicate { .. }
-                            | BridgeCommand::ExplorerDelete { .. })) => {
+                            | BridgeCommand::ExplorerDiscard { .. }
+            | BridgeCommand::ExplorerDelete { .. })) => {
                             queue_control_request(
                                 lang.get(),
                                 &control_commands,
@@ -11206,6 +11239,7 @@ async fn control_loop(
             ControlCommand::Explorer(command) => {
                 if let BridgeCommand::ExplorerDuplicate { workspace, .. }
                 | BridgeCommand::ExplorerDelete { workspace, .. }
+                | BridgeCommand::ExplorerDiscard { workspace, .. }
                 | BridgeCommand::ExplorerCreate { workspace, .. }
                 | BridgeCommand::ExplorerRename { workspace, .. } = &*command
                 {
@@ -11235,11 +11269,23 @@ async fn control_loop(
                     workspace,
                     cwd,
                     mode,
+                    ignore_whitespace,
                     generation,
                 } = &*command
                 {
                     diffs
-                        .subscribe(&mut client, workspace, cwd, *mode, *generation)
+                        .subscribe(
+                            &mut client,
+                            workspace,
+                            cwd,
+                            paseo_protocol::CheckoutDiffCompare {
+                                mode: *mode,
+                                // The daemon compares with the checkout's own base branch.
+                                base_ref: None,
+                                ignore_whitespace: ignore_whitespace.then_some(true),
+                            },
+                            *generation,
+                        )
                         .await
                 // The HTTP download route is only reachable on a direct connection to the
                 // displayed host; a routed session downloads over its session socket instead.

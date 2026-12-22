@@ -154,6 +154,55 @@ pub(crate) fn commit_changes(
     Ok(())
 }
 
+/// Upstream `discardChanges`: puts `paths` (relative to the worktree root) back to `HEAD`,
+/// whether staged or not, and removes untracked ones.
+pub(crate) fn discard_changes(cwd: &str, paths: &[String]) -> Result<(), CheckoutError> {
+    let root = GitCli::new(Path::new(cwd))
+        .stdout(&["rev-parse", "--show-toplevel"])
+        .ok_or_else(|| not_git_repo(cwd))?;
+    let run = |command: &[&str], paths: &[&str]| {
+        // A filename can itself contain Git pathspec magic or wildcards.
+        let mut args = vec!["--literal-pathspecs"];
+        args.extend(command);
+        args.push("--");
+        args.extend(paths);
+        run_git(Path::new(&root), &args)
+    };
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    if run(&["reset", "-q", "HEAD"], &paths).is_err() {
+        // Without a first commit there is nothing to reset to.
+        run(&["rm", "--cached", "-r", "-q", "--ignore-unmatch"], &paths)?;
+    }
+    // With everything unstaged, what is left is either a worktree change or an untracked file.
+    let status = run(
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        &paths,
+    )?;
+    let (mut tracked, mut untracked) = (vec![], vec![]);
+    let mut entries = status.split('\0');
+    while let Some(entry) = entries.next() {
+        let Some((state, path)) = entry.split_at_checked(3) else {
+            continue;
+        };
+        if state.starts_with(['R', 'C']) {
+            // The next entry is the path it was renamed or copied from.
+            entries.next();
+        }
+        if state == "?? " {
+            untracked.push(path);
+        } else {
+            tracked.push(path);
+        }
+    }
+    if !tracked.is_empty() {
+        run(&["checkout", "-q"], &tracked)?;
+    }
+    if !untracked.is_empty() {
+        run(&["clean", "-fd", "-q"], &untracked)?;
+    }
+    Ok(())
+}
+
 /// Upstream `pullCurrentBranch`.
 pub(crate) fn pull_current_branch(cwd: &str) -> Result<(), CheckoutError> {
     let git = require_git_repo(cwd)?;

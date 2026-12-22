@@ -87,7 +87,7 @@ pub(super) fn main_pane(
     {
         let body = match target {
             WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, None),
-            WorkspaceTab::WorkingDiff => super::diff::panel(state, t),
+            WorkspaceTab::WorkingDiff => super::diff::panel(state, t, kit, layer),
             _ => unreachable!(),
         };
         let close = icon_button(
@@ -392,7 +392,7 @@ impl WorkspaceView<'_> {
             WorkspaceTab::Setup => {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
             }
-            WorkspaceTab::WorkingDiff => super::diff::panel(state, t),
+            WorkspaceTab::WorkingDiff => super::diff::panel(state, t, kit, layer),
             WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, id),
             WorkspaceTab::Browser { browser_id } => {
                 browser_tab(state, browser_id, t, kit, id, layer)

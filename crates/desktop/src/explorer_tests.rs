@@ -183,6 +183,165 @@ fn changes_compare_every_change_until_another_comparison_is_chosen() {
 }
 
 #[test]
+fn an_empty_comparison_leads_to_the_one_with_changes() {
+    use paseo_protocol::CheckoutDiffMode::{All, Base, Uncommitted};
+    let (mut s, rx) = fixture();
+    let features = &mut s.server_info.as_mut().unwrap().features;
+    features.insert("checkoutDiffAll".into());
+    let id = s.selected_workspace.clone();
+    let ws = s.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+    ws.git = Some(crate::state::GitSummary {
+        is_dirty: true,
+        ahead_of_base: 2,
+        ..Default::default()
+    });
+    s.open_changes();
+    assert_eq!((s.diff_comparison(), s.other_comparison()), (All, None));
+    s.select_diff_comparison(Base);
+    assert_eq!(s.other_comparison(), Some(Uncommitted));
+    s.select_diff_comparison(Uncommitted);
+    assert_eq!(s.other_comparison(), Some(Base));
+    // Whitespace may be what is hidden, so the other comparison is no better guess.
+    rx.try_iter().for_each(drop);
+    s.toggle_diff_whitespace();
+    assert_eq!(s.other_comparison(), None);
+    assert!(rx.try_iter().any(|command| matches!(
+        command,
+        BridgeCommand::ExplorerChanges {
+            ignore_whitespace: true,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn uncommitted_changes_are_discarded_after_a_confirmation() {
+    use paseo_protocol::CheckoutDiffMode::Uncommitted;
+    let (tx, rx) = channel();
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    s.live_mode = true;
+    s.bridge_commands = Some(tx);
+    s.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    s.server_info = Some(ServerInfoView {
+        features: ["checkoutDiffAll".into(), "checkoutDiscardChanges".into()].into(),
+        ..Default::default()
+    });
+    assert!(!s.can_discard_changes());
+    s.explorer_model_mut().comparison = Uncommitted;
+    let id = s.selected_workspace.clone();
+    let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    // A deleted file has nothing to open, but it can be restored.
+    let ([x, y, w, h], _) = rt.presented("explorer-change-config/dev.env").unwrap();
+    rt.secondary_down(x + w / 2., y + h / 2.);
+    rt.secondary_up(x + w / 2., y + h / 2.);
+    rt.frame(0.2);
+    assert!(rt.find("changes-open-file").is_none());
+    rt.click("changes-discard-file");
+    rt.frame(0.4);
+    let discarded = || {
+        rx.try_iter().find_map(|command| match command {
+            BridgeCommand::ExplorerDiscard {
+                path, generation, ..
+            } => Some((path, generation)),
+            _ => None,
+        })
+    };
+    assert_eq!(discarded(), None);
+    rt.click("changes-discard-confirm");
+    let (path, generation) = discarded().unwrap();
+    assert_eq!(path, "config/dev.env");
+    rt.state
+        .apply_explorer(&id, &path, generation, Err("denied".into()));
+    assert_eq!(
+        rt.state.explorer_model().unwrap().error.as_deref(),
+        Some("denied")
+    );
+
+    // The diff asks for itself, so it also works with the explorer closed.
+    rt.state.explorer_open = false;
+    rt.frame(1.);
+    rt.click("working-diff-discard-src/main.rs");
+    rt.frame(1.2);
+    rt.click("changes-discard-confirm");
+    assert_eq!(discarded().unwrap().0, "src/main.rs");
+}
+
+#[test]
+fn discarding_a_rename_leaves_a_new_file_at_the_old_path_and_relists_both_directories() {
+    let (mut s, rx) = fixture();
+    let id = s.selected_workspace.clone();
+    let pending = PendingDiscard {
+        surface: ChangesSurface::List,
+        path: "lib/a.rs".into(),
+        old_path: Some("src/a.rs".into()),
+    };
+    let features = &mut s.server_info.as_mut().unwrap().features;
+    features.insert("checkoutDiscardChanges".into());
+    let file = |path: &str| paseo_protocol::ParsedDiffFile {
+        path: path.into(),
+        old_path: None,
+        is_new: true,
+        is_deleted: false,
+        additions: 1.,
+        deletions: 0.,
+        hunks: vec![],
+        status: None,
+    };
+    let discard = |s: &mut State, files| {
+        s.explorer_model_mut().changes = Some(Ok(files));
+        s.request_discard(pending.clone());
+        s.confirm_discard_changes();
+        match rx.try_iter().last().unwrap() {
+            BridgeCommand::ExplorerDiscard {
+                old_path,
+                generation,
+                ..
+            } => (old_path, generation),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(discard(&mut s, vec![file("src/a.rs")]).0, None);
+    let (old_path, generation) = discard(&mut s, vec![]);
+    assert_eq!(old_path.as_deref(), Some("src/a.rs"));
+    for dir in ["src", "lib"] {
+        let m = s.explorer_model_mut();
+        m.listings.insert(dir.into(), Listing::Loaded(vec![]));
+    }
+    s.apply_explorer(
+        &id,
+        "lib/a.rs",
+        generation,
+        Ok(ExplorerReply::Discarded(old_path)),
+    );
+    let listed: Vec<_> = rx
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::ExplorerList { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed, ["lib", "src"]);
+}
+
+#[test]
+fn both_changes_surfaces_have_their_own_comparison_menu() {
+    use paseo_protocol::CheckoutDiffMode::Base;
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    rt.click("working-diff-status-trigger");
+    rt.frame(0.2);
+    assert!(rt.find("changes-diff-mode-base").is_none());
+    rt.click("working-diff-mode-base");
+    assert_eq!(rt.state.explorer_model().unwrap().comparison, Base);
+}
+
+#[test]
 fn explorer_f12_page_visibility_releases_and_restores_changes() {
     for diff_only in [false, true] {
         let (mut s, rx) = fixture();

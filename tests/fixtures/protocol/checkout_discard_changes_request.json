@@ -1,0 +1,12 @@
+{
+  "type": "session",
+  "message": {
+    "type": "checkout.discard_changes.request",
+    "cwd": "/repo",
+    "paths": [
+      "src/new.rs",
+      "src/old.rs"
+    ],
+    "requestId": "req-discard"
+  }
+}
