@@ -368,7 +368,8 @@ async fn plugin_settings_persist_under_paseo_home_and_broadcast_changes() {
 
     for plugin_id in ["node-settings", "boa-settings"] {
         wait_for_plugin_running(&mut client, plugin_id).await;
-        let read = invoke_plugin_rpc(&mut client, plugin_id, "settings.display.read", json!({})).await;
+        let read =
+            invoke_plugin_rpc(&mut client, plugin_id, "settings.display.read", json!({})).await;
         assert_eq!(
             read,
             json!({"status": "ready", "revision": "missing", "values": {"title": "Agent monitor"}})
@@ -388,7 +389,10 @@ async fn plugin_settings_persist_under_paseo_home_and_broadcast_changes() {
             .join("display.json");
         let stored: Value =
             serde_json::from_str(&fs::read_to_string(&stored).expect("settings file")).unwrap();
-        assert_eq!(stored, json!({"version": 1, "values": {"title": plugin_id}}));
+        assert_eq!(
+            stored,
+            json!({"version": 1, "values": {"title": plugin_id}})
+        );
         match receive_session_message(&mut observer).await {
             SessionOutboundMessage::OtherStatus { payload } => {
                 let mut status = payload.to_value();
@@ -403,54 +407,6 @@ async fn plugin_settings_persist_under_paseo_home_and_broadcast_changes() {
         }
     }
 
-    bounded(handle.shutdown()).await.expect("daemon shutdown");
-}
-
-/// ACP sessions are not ported yet, so ACP providers must not look ready.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn acp_provider_reports_unavailable_until_ported() {
-    let home = tempfile::tempdir().expect("temp PASEO_HOME");
-    let plugin_root = tempfile::tempdir().expect("temp plugin root");
-    let acp = write_plugin(
-        plugin_root.path(),
-        "acp-example",
-        r#"
-import { runAcpProvider } from "@getpaseo/plugin/server/acp";
-export default function contribute(server) {
-  server.registerProvider(runAcpProvider({
-    id: "example-acp",
-    label: "Example ACP",
-    command: ["example-acp", "--stdio"],
-  }));
-  return () => {};
-}
-"#,
-    );
-    write_config(&home, &[("acp-example", &acp)]);
-    let handle = start_test_daemon(&home).await;
-    let mut client = connect_client(&handle).await;
-    wait_for_plugin_running(&mut client, "acp-example").await;
-    send_session_message(
-        &mut client,
-        json!({"type": "get_providers_snapshot_request", "requestId": "snapshot"}),
-    )
-    .await;
-    match receive_session_message(&mut client).await {
-        SessionOutboundMessage::GetProvidersSnapshotResponse { payload } => {
-            let payload: GetProvidersSnapshotResponsePayload = *payload;
-            let entry = payload
-                .entries
-                .iter()
-                .find(|entry| entry.provider == "example-acp")
-                .expect("ACP provider appears in snapshot");
-            assert_eq!(entry.status, paseo_protocol::ProviderStatus::Unavailable);
-            assert_eq!(
-                entry.error.as_deref(),
-                Some("ACP providers are not supported by paseo-rs yet")
-            );
-        }
-        other => panic!("expected providers snapshot, received {other:?}"),
-    }
     bounded(handle.shutdown()).await.expect("daemon shutdown");
 }
 

@@ -87,9 +87,10 @@ async fn check_daemon_ops(desktop_managed: bool) {
             payload["nodePath"],
             std::env::current_exe().unwrap().to_str().unwrap()
         );
+        // The other providers depend on the CLIs installed on the host.
         assert_eq!(
-            payload["providers"],
-            json!([{"provider":"claude","available":false,"error":null}])
+            payload["providers"][0],
+            json!({"provider":"claude","available":false,"error":null})
         );
         send(
             json!({"type":"daemon.get_status.request","requestId":"skip","includeProviders":false}),
@@ -108,7 +109,6 @@ async fn check_daemon_ops(desktop_managed: bool) {
             let failed = receive().await;
             assert_eq!(failed["type"], "daemon.get_status.response");
             let providers = failed["payload"]["providers"].as_array().unwrap();
-            assert_eq!(providers.len(), 1);
             assert_eq!(providers[0]["provider"], "claude");
             assert_eq!(providers[0]["available"], false);
             assert!(!providers[0]["error"].as_str().unwrap().is_empty());

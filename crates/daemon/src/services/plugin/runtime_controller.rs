@@ -975,6 +975,18 @@ impl PluginRuntimeController {
             .await
     }
 
+    pub(crate) async fn connect_provider(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+    ) -> Result<paseo_agent::providers::PluginConnection, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .connect_provider(plugin_id, provider_id, request, self.rpc_timeout)
+            .await
+    }
+
     pub(crate) async fn usage_discover(
         &self,
         plugin_id: &str,

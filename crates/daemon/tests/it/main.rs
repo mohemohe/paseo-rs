@@ -81,6 +81,7 @@ mod plugin_catalog;
 mod plugin_management;
 mod plugin_node_host;
 mod plugin_paseo_api;
+mod plugin_provider;
 mod plugin_rpc_timeout;
 mod plugin_runtime;
 mod pr_actions;

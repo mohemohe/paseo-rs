@@ -385,7 +385,27 @@ fn run_node_host(initialize_line: &str, lines: mpsc::Receiver<io::Result<String>
     script = script.replace("/*__PASEO_FACTORY__*/", include_str!("../runtime/paseo.js"));
     let script_path =
         std::env::temp_dir().join(format!("paseo-node-plugin-host-{}.mjs", std::process::id()));
-    if let Err(error) = std::fs::write(&script_path, script) {
+    // `node_host.mjs` imports the ACP client from beside itself.
+    let acp_path = initialize_line
+        .contains("@getpaseo/plugin/server/acp")
+        .then(|| {
+            script_path.with_file_name(format!(
+                "paseo-node-plugin-host-{}-acp.mjs",
+                std::process::id()
+            ))
+        });
+    let remove_scripts = || {
+        let _ = std::fs::remove_file(&script_path);
+        if let Some(path) = &acp_path {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    let written = std::fs::write(&script_path, script).and_then(|()| match &acp_path {
+        Some(path) => std::fs::write(path, include_str!("../runtime/acp.mjs")),
+        None => Ok(()),
+    });
+    if let Err(error) = written {
+        remove_scripts();
         write_event(
             &Arc::new(Mutex::new(io::stdout())),
             &PluginHostEvent::Error {
@@ -409,7 +429,7 @@ fn run_node_host(initialize_line: &str, lines: mpsc::Receiver<io::Result<String>
     {
         Ok(child) => child,
         Err(error) => {
-            let _ = std::fs::remove_file(&script_path);
+            remove_scripts();
             write_event(
                 &Arc::new(Mutex::new(io::stdout())),
                 &PluginHostEvent::Error {
@@ -440,7 +460,7 @@ fn run_node_host(initialize_line: &str, lines: mpsc::Receiver<io::Result<String>
         let _ = child.kill();
         let _ = child.wait();
         let _ = copy_out.join();
-        let _ = std::fs::remove_file(&script_path);
+        remove_scripts();
         return 1;
     }
     let writer = thread::spawn(move || {
@@ -462,7 +482,7 @@ fn run_node_host(initialize_line: &str, lines: mpsc::Receiver<io::Result<String>
     let status = child.wait();
     drop(writer);
     let _ = copy_out.join();
-    let _ = std::fs::remove_file(&script_path);
+    remove_scripts();
     match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(_) => 1,

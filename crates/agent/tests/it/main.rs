@@ -7,6 +7,7 @@ mod discovery;
 mod fake_mcp;
 mod fake_upstream_shapes;
 mod login_shell;
+mod plugin_provider;
 #[cfg(unix)]
 mod provider_import;
 mod providers;

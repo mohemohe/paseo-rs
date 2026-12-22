@@ -2135,107 +2135,6 @@ function makeHostModules() {
     "@getpaseo/plugin/server": serverModule,
     "@getpaseo/plugin/server/provider": providerModule,
     "@getpaseo/plugin/server/usage": usageModule,
-    "@getpaseo/plugin/server/acp": {
-      parseMcpToolName(name, serverNames) {
-        const matches = [...new Set(serverNames)].flatMap((server) => {
-          const prefix = [`mcp__${server}__`, `mcp_${server}_`, `${server}.`].find(
-            (candidate) => name.startsWith(candidate) && name.length > candidate.length,
-          );
-          return prefix ? [{ server, tool: name.slice(prefix.length) }] : [];
-        });
-        return matches.length === 1 ? matches[0] : undefined;
-      },
-      runAcpProvider: (options) => {
-        const hasCommand = options?.command !== undefined;
-        const hasConnector = options?.connector !== undefined;
-        if (hasCommand === hasConnector)
-          throw new Error("ACP provider requires exactly one command or SDK connector");
-        if (
-          hasCommand &&
-          (!Array.isArray(options.command) ||
-            options.command.length === 0 ||
-            typeof options.command[0] !== "string" ||
-            !options.command[0].trim())
-        )
-          throw new Error("ACP provider command must contain an executable");
-        const workspaceOnlyCatalog = options?.acpOptions?.workspaceOnlyCatalog === true;
-        return {
-          id: options.id,
-          label: options.label,
-          description: options.description,
-          icon: options.icon,
-          command: options.command,
-          catalogRefresh: options.catalogRefresh ?? "on_demand",
-          ...(workspaceOnlyCatalog
-            ? {}
-            : {
-                async getCatalogCacheKey(catalogOptions) {
-                  return crypto
-                    .createHash("sha256")
-                    .update(
-                      JSON.stringify([
-                        "acp:global/1",
-                        catalogOptions?.launch?.command ?? "acp:connector",
-                        catalogOptions?.launch?.args ?? [],
-                        Object.entries(catalogOptions?.launch?.env ?? {}).sort(([a], [b]) =>
-                          a.localeCompare(b),
-                        ),
-                      ]),
-                    )
-                    .digest("hex");
-                },
-              }),
-          ...(hasCommand ? { launchWrap: true } : {}),
-          // The ACP client is not ported yet: report the provider as
-          // unavailable rather than ready with an empty catalog.
-          async status() {
-            return {
-              available: false,
-              diagnostic: "ACP providers are not supported by paseo-rs yet",
-            };
-          },
-          async connect() {
-            const listeners = new Set();
-            const emit = (event) => {
-              for (const listener of listeners) {
-                try {
-                  listener(event);
-                } catch (error) {
-                  console.error("ACP provider event listener failed", error);
-                }
-              }
-            };
-            return {
-              version: PROVIDER_PROTOCOL_VERSION,
-              capabilities: [],
-              async send(input) {
-                if (!input || typeof input !== "object") return;
-                if (input.type === "catalog") {
-                  emit({
-                    type: "catalog",
-                    requestId: input.requestId,
-                    catalog: { models: [], modes: [] },
-                  });
-                } else if (input.requestId !== undefined) {
-                  emit({
-                    type: "request.failed",
-                    requestId: input.requestId,
-                    error: { message: "ACP provider sessions are not available in paseo-rs" },
-                  });
-                }
-              },
-              onEvent(listener) {
-                listeners.add(listener);
-                return () => listeners.delete(listener);
-              },
-              async close() {
-                listeners.clear();
-              },
-            };
-          },
-        };
-      },
-    },
     zod: { ...z, default: z, z },
   };
 }
@@ -2260,6 +2159,10 @@ const moduleCache = new Map();
 const moduleKeys = new WeakMap();
 const hostModules = new Map();
 
+// Upstream's ACP client, which the launcher writes beside this script for the
+// plugins that import it.
+const acpModuleUrl = import.meta.url.replace(/\.mjs$/, "-acp.mjs");
+
 async function loadHostModule(specifier) {
   if (hostModules.has(specifier)) return hostModules.get(specifier);
   const builtins = makeHostModules();
@@ -2269,7 +2172,9 @@ async function loadHostModule(specifier) {
   } else {
     let namespace;
     try {
-      namespace = await import(specifier);
+      namespace = await import(
+        specifier === "@getpaseo/plugin/server/acp" ? acpModuleUrl : specifier
+      );
     } catch (error) {
       throw new Error(`unsupported module ${JSON.stringify(specifier)}: ${errorMessage(error)}`);
     }
@@ -2537,8 +2442,9 @@ async function handleProviderMessage(command) {
       sendRpcError(command.request_id, hostError("rpcHandler", { method: "provider.catalog", message: `Unknown provider: ${command.provider_id}` }));
       return;
     }
+    let connection;
     try {
-      const connection = await provider.connect({
+      connection = await provider.connect({
         versions: [PROVIDER_PROTOCOL_VERSION],
         capabilities: PROVIDER_CAPABILITIES,
         clientInfo: { name: "paseo-rs", version: "0.22.0" },
@@ -2570,10 +2476,13 @@ async function handleProviderMessage(command) {
           })
           .catch((error) => finish(reject, error));
       });
-      await connection.close?.().catch?.(() => {});
       sendResult(command.request_id, result);
     } catch (error) {
       sendRpcError(command.request_id, hostError("rpcHandler", { method: "provider.catalog", message: errorMessage(error) }));
+    } finally {
+      try {
+        await connection?.close?.();
+      } catch {}
     }
     return;
   }

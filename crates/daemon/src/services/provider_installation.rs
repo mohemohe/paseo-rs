@@ -109,7 +109,10 @@ impl CliDef {
                 update: &["update"],
                 checks: true,
             },
-            ProviderKind::Antigravity | ProviderKind::Muse | ProviderKind::GenericAcp => {
+            ProviderKind::Antigravity
+            | ProviderKind::Muse
+            | ProviderKind::GenericAcp
+            | ProviderKind::Plugin => {
                 return None;
             }
         })

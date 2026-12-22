@@ -218,6 +218,17 @@ impl PluginService {
             .await
     }
 
+    pub(crate) async fn connect_provider(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+    ) -> Result<paseo_agent::providers::PluginConnection, String> {
+        self.runtime
+            .connect_provider(plugin_id, provider_id, request)
+            .await
+    }
+
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: PluginRequest) {
         match message {
             PluginRequest::RegistryList(payload) => {

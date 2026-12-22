@@ -23,6 +23,8 @@ pub enum ProviderKind {
     Antigravity,
     Muse,
     GenericAcp,
+    /// Contributed by a plugin, whose host process runs it.
+    Plugin,
 }
 
 impl ProviderKind {
@@ -37,6 +39,7 @@ impl ProviderKind {
             Self::Antigravity => "antigravity",
             Self::Muse => "muse",
             Self::GenericAcp => "acp",
+            Self::Plugin => "plugin",
         }
     }
 
@@ -574,7 +577,8 @@ pub struct ResolvedProviderConfig {
     pub docs_url: Option<String>,
     pub install_url: Option<String>,
     pub kind: ProviderKind,
-    /// `"builtin"` for default providers, `"custom"` for opt-in bundled and derived/ACP providers.
+    /// `"builtin"` for default providers, `"custom"` for opt-in bundled and derived/ACP providers,
+    /// `"plugin"` for providers a plugin contributes.
     pub source: &'static str,
     pub derived_from: Option<String>,
     pub enabled: bool,

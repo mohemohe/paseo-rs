@@ -539,8 +539,14 @@ impl CatalogTarget {
         let registry = provider_registry(inner).await?;
         let Some(resolved) = registry.into_iter().find(|p| p.id == provider) else {
             let entries =
-                super::plugin_provider_entries(inner, self.cwd.as_deref(), fetched_at).await;
-            if let Some(entry) = entries.into_iter().find(|entry| entry.provider == provider) {
+                super::plugin_provider_entries(inner, self.cwd.as_deref(), fetched_at, |known| {
+                    known == provider
+                })
+                .await;
+            if let Some(entry) = entries.into_iter().next() {
+                if entry.enabled == Some(false) {
+                    return Err(format!("Provider {provider} is disabled"));
+                }
                 if entry.status == ProviderStatus::Error {
                     return Err(entry
                         .error
@@ -831,12 +837,22 @@ impl AgentService {
                 });
             }
         }
+        for entry in super::plugin_provider_availabilities(&self.inner, &iso8601_utc_now()).await {
+            out.push(paseo_protocol::DaemonStatusProvider {
+                provider: entry.provider,
+                available: entry.status == ProviderStatus::Ready,
+                error: entry
+                    .error
+                    .map_or(OptionalNullable::Null, OptionalNullable::Value),
+            });
+        }
         out
     }
 
     pub(crate) async fn provider_entries(&self) -> Vec<ProviderSnapshotEntry> {
         let Ok(registry) = provider_registry(&self.inner).await else {
-            return super::plugin_provider_entries(&self.inner, None, &iso8601_utc_now()).await;
+            return super::plugin_provider_entries(&self.inner, None, &iso8601_utc_now(), |_| true)
+                .await;
         };
         let target = CatalogTarget::resolve(None);
         let fetched_at = iso8601_utc_now();
@@ -845,7 +861,7 @@ impl AgentService {
             .iter()
             .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false));
         let mut entries = futures_util::future::join_all(futures).await;
-        entries.extend(super::plugin_provider_entries(inner, None, &fetched_at).await);
+        entries.extend(super::plugin_provider_entries(inner, None, &fetched_at, |_| true).await);
         entries
     }
 
@@ -873,11 +889,12 @@ impl AgentService {
     ) -> Result<(Vec<AgentOptionControl>, ProviderOptions), String> {
         let registry = provider_registry(&self.inner).await?;
         let Some(resolved) = registry.into_iter().find(|p| p.id == draft.provider) else {
-            if super::plugin_provider_metadata(&self.inner)
-                .iter()
-                .any(|(_, provider)| provider.id == draft.provider)
+            if let Some(plugin) = super::plugin_providers(&self.inner)
+                .await?
+                .into_iter()
+                .find(|plugin| plugin.config.id == draft.provider)
             {
-                let mut opts: ProviderOptions = BTreeMap::new();
+                let mut opts: ProviderOptions = plugin.config.options.into_iter().collect();
                 for (k, v) in fold_feature_values(
                     draft.feature_values.as_ref(),
                     draft.provider_options.as_ref(),
@@ -987,7 +1004,7 @@ impl AgentService {
     ) {
         let mut providers = Vec::new();
         let fetched_at = iso8601_utc_now();
-        for entry in super::plugin_provider_entries(&self.inner, None, &fetched_at).await {
+        for entry in super::plugin_provider_availabilities(&self.inner, &fetched_at).await {
             providers.push(ProviderAvailability {
                 provider: entry.provider,
                 available: entry.status == ProviderStatus::Ready,

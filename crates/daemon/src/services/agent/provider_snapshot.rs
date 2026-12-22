@@ -31,6 +31,8 @@ struct State {
     order: Vec<String>,
     records: BTreeMap<String, Record>,
     targets: BTreeSet<Option<String>>,
+    /// Plugin providers that listed nothing while no workspace was known to ask them in.
+    awaiting_workspace: BTreeSet<String>,
     started: Option<Instant>,
 }
 
@@ -239,6 +241,8 @@ enum Refresh {
     Config,
     Background,
     Manual,
+    /// Asks the providers of `State::awaiting_workspace` again, now that a workspace is known.
+    Workspace,
 }
 
 impl Record {
@@ -252,6 +256,10 @@ impl Record {
             checked: Instant::now(),
         }
     }
+}
+
+fn lists_nothing(entry: &ProviderSnapshotEntry) -> bool {
+    entry.models.as_ref().is_none_or(Vec::is_empty) && entry.modes.is_none()
 }
 
 fn initial_record_for(resolved: &ResolvedProviderConfig) -> Record {
@@ -349,7 +357,16 @@ impl AgentService {
             if state.overrides.as_ref() == Some(&overrides)
                 && let Some(set) = SnapshotSet::from_state(&state, target.cwd.clone())
             {
-                return set;
+                if target.cwd.is_none() || state.awaiting_workspace.is_empty() {
+                    return set;
+                }
+                drop(state);
+                let requested = CatalogTarget {
+                    cwd: target.cwd.clone(),
+                };
+                self.refresh(Some(requested), None, Refresh::Workspace, REFRESH_INTERVAL)
+                    .await;
+                continue;
             }
             drop(state);
             self.refresh(None, None, Refresh::Warm, REFRESH_INTERVAL)
@@ -367,9 +384,11 @@ impl AgentService {
         let manager = &self.inner.snapshots;
         let _probe = manager.refresh.lock().await;
         let mut state = manager.state.lock().await;
+        let mut workspace = requested.as_ref().and_then(|target| target.cwd.clone());
         if let Some(target) = requested {
             state.targets.insert(target.cwd);
         }
+        workspace = workspace.or_else(|| state.targets.iter().flatten().next().cloned());
         if state.targets.is_empty() {
             if reason == Refresh::Manual {
                 drop(state);
@@ -394,6 +413,7 @@ impl AgentService {
             match reason {
                 Refresh::Config => return,
                 Refresh::Warm if all_warm => return,
+                Refresh::Workspace if state.awaiting_workspace.is_empty() => return,
                 Refresh::Background
                     if state.started.is_some_and(|at| {
                         at.elapsed() < interval.saturating_sub(Duration::from_secs(1))
@@ -410,8 +430,8 @@ impl AgentService {
             state.started = Some(Instant::now());
         }
 
-        let registry = match provider_registry(&self.inner).await {
-            Ok(reg) => reg,
+        let (registry, plugins) = match super::all_providers(&self.inner).await {
+            Ok(providers) => providers,
             Err(error) => {
                 let record = Record::new(ProviderSnapshotEntry {
                     provider: "claude".to_owned(),
@@ -432,6 +452,7 @@ impl AgentService {
                 });
                 state.order = vec!["claude".to_owned()];
                 state.records.clear();
+                state.awaiting_workspace.clear();
                 state.records.insert("claude".to_owned(), record);
                 let targets = state.targets.clone();
                 let snapshot = SnapshotSet::from_state(&state, None);
@@ -443,13 +464,8 @@ impl AgentService {
             }
         };
 
-        let plugin_metadata = super::plugin_provider_metadata(&self.inner);
         let mut new_order: Vec<String> = registry.iter().map(|r| r.id.clone()).collect();
-        new_order.extend(
-            plugin_metadata
-                .iter()
-                .map(|(_, provider)| provider.id.clone()),
-        );
+        new_order.extend(plugins.iter().map(|plugin| plugin.config.id.clone()));
         let active_ids: BTreeSet<String> = new_order.iter().cloned().collect();
         let old_map = old_overrides.and_then(Result::ok).unwrap_or_default();
         let new_map = overrides.clone().unwrap_or_default();
@@ -459,9 +475,13 @@ impl AgentService {
         state.order = new_order;
 
         // Determine which providers to probe.
-        let filter_set: Option<BTreeSet<String>> = filter
-            .filter(|ids| !ids.is_empty())
-            .map(|ids| ids.into_iter().collect());
+        let filter_set: Option<BTreeSet<String>> = if reason == Refresh::Workspace && !changed {
+            Some(state.awaiting_workspace.clone())
+        } else {
+            filter
+                .filter(|ids| !ids.is_empty())
+                .map(|ids| ids.into_iter().collect())
+        };
         let to_probe: Vec<ResolvedProviderConfig> = registry
             .iter()
             .filter(|resolved| {
@@ -491,12 +511,27 @@ impl AgentService {
             .then(|| SnapshotSet::from_state(&state, None))
             .flatten()
             .map(|snap| (snap, state.targets.clone()));
+        // Upstream keeps an on-demand catalog, which can start an agent process, until someone
+        // asks for a refresh.
+        let mut kept = BTreeSet::new();
+        if !changed && matches!(reason, Refresh::Background | Refresh::Warm) {
+            for plugin in &plugins {
+                if plugin.metadata.catalog_refresh.as_deref() == Some("on_demand")
+                    && let Some(record) = state.records.get_mut(&plugin.config.id)
+                    && record.entry.status == ProviderStatus::Ready
+                    && !lists_nothing(&record.entry)
+                {
+                    record.checked = Instant::now();
+                    kept.insert(plugin.config.id.clone());
+                }
+            }
+        }
         drop(state);
 
         if let Some((snap, targets)) = initial_publish {
             snap.publish(manager, targets).await;
         }
-        if changed || reason != Refresh::Warm {
+        if changed || !matches!(reason, Refresh::Warm | Refresh::Workspace) {
             self.invalidate_provider_caches().await;
         }
 
@@ -509,12 +544,19 @@ impl AgentService {
                 .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false)),
         )
         .await;
-        let mut plugin_probed =
-            super::plugin_provider_entries(&self.inner, target.cwd.as_deref(), &fetched_at).await;
-        if let Some(ids) = &filter_set {
-            plugin_probed.retain(|entry| ids.contains(&entry.provider));
+        let wanted = |provider: &str| {
+            !kept.contains(provider) && filter_set.as_ref().is_none_or(|ids| ids.contains(provider))
+        };
+        let mut awaiting = BTreeSet::new();
+        for (entry, unlisted) in
+            super::probe_plugin_providers(inner, None, workspace.as_deref(), &fetched_at, wanted)
+                .await
+        {
+            if unlisted {
+                awaiting.insert(entry.provider.clone());
+            }
+            probed.push(entry);
         }
-        probed.extend(plugin_probed);
 
         let background = !changed && reason != Refresh::Manual;
         let claude_incomplete = background
@@ -533,6 +575,10 @@ impl AgentService {
         }
 
         let mut state = manager.state.lock().await;
+        state
+            .awaiting_workspace
+            .retain(|id| active_ids.contains(id) && !wanted(id));
+        state.awaiting_workspace.extend(awaiting);
         let had_records = !state.records.is_empty();
         let mut any_changed = invalidated;
         for entry in probed {

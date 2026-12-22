@@ -10,6 +10,7 @@ pub mod muse;
 pub mod omp;
 pub mod opencode;
 pub mod pi;
+pub mod plugin;
 pub mod session;
 pub mod stdio_rpc;
 
@@ -33,6 +34,9 @@ pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog};
 pub use pi::{PiAgentSession, discover_pi_catalog};
+pub use plugin::{
+    PLUGIN_CAPABILITIES, PLUGIN_PROTOCOL_VERSION, PluginAgentSession, PluginConnection, PluginInput,
+};
 pub use session::{
     ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,
     ProviderSession,
@@ -45,6 +49,7 @@ pub async fn discover_provider_catalog(
 ) -> Result<ProviderCatalogData, String> {
     match provider.kind {
         ProviderKind::Claude => Err("Use Claude catalog discovery for Claude".to_owned()),
+        ProviderKind::Plugin => Err("The plugin lists its provider's models".to_owned()),
         ProviderKind::Codex => {
             discover_codex_catalog(&provider.id, &provider.command, &provider.env).await
         }

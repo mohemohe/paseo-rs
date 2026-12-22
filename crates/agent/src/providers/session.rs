@@ -25,6 +25,7 @@ use super::manifest::ProviderKind;
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
 use super::opencode::OpenCodeAgentSession;
+use super::plugin::PluginAgentSession;
 
 /// Resolved launch specification for any non-Claude provider session.
 #[derive(Clone, Debug)]
@@ -87,6 +88,7 @@ pub enum ProviderSession {
     Pi(PiAgentSession),
     Omp(OmpAgentSession),
     Muse(MuseAgentSession),
+    Plugin(PluginAgentSession),
 }
 
 use super::pi::PiAgentSession;
@@ -118,6 +120,9 @@ impl ProviderSession {
             ProviderKind::Pi => Ok(Self::Pi(PiAgentSession::start(spec).await?)),
             ProviderKind::Omp => Ok(Self::Omp(OmpAgentSession::start(spec).await?)),
             ProviderKind::Muse => Ok(Self::Muse(MuseAgentSession::start(spec).await?)),
+            ProviderKind::Plugin => {
+                Err("Plugin sessions must be started via PluginAgentSession".to_owned())
+            }
         }
     }
 
@@ -132,6 +137,7 @@ impl ProviderSession {
             Self::Pi(s) => s.provider_id(),
             Self::Omp(s) => s.provider_id(),
             Self::Muse(s) => s.provider_id(),
+            Self::Plugin(s) => s.provider_id(),
         }
     }
 
@@ -162,6 +168,7 @@ impl ProviderSession {
             Self::Pi(s) => s.process_state(),
             Self::Omp(s) => s.process_state(),
             Self::Muse(s) => s.process_state(),
+            Self::Plugin(s) => s.process_state(),
         }
     }
 
@@ -174,6 +181,7 @@ impl ProviderSession {
             Self::Pi(s) => s.session_id(),
             Self::Omp(s) => s.session_id(),
             Self::Muse(s) => s.session_id(),
+            Self::Plugin(s) => s.session_id(),
         }
     }
 
@@ -206,6 +214,7 @@ impl ProviderSession {
             Self::Pi(s) => s.capabilities(),
             Self::Omp(s) => s.capabilities(),
             Self::Muse(s) => s.capabilities(),
+            Self::Plugin(s) => s.capabilities(),
         }
     }
 
@@ -218,6 +227,7 @@ impl ProviderSession {
             Self::Pi(s) => s.received_event_count(),
             Self::Omp(s) => s.received_event_count(),
             Self::Muse(s) => s.received_event_count(),
+            Self::Plugin(s) => s.received_event_count(),
         }
     }
 
@@ -240,6 +250,7 @@ impl ProviderSession {
             Self::Pi(s) => s.try_next_event(),
             Self::Omp(s) => s.try_next_event(),
             Self::Muse(s) => s.try_next_event(),
+            Self::Plugin(s) => s.try_next_event(),
         }
     }
 
@@ -262,6 +273,7 @@ impl ProviderSession {
             Self::Pi(s) => s.next_event().await,
             Self::Omp(s) => s.next_event().await,
             Self::Muse(s) => s.next_event().await,
+            Self::Plugin(s) => s.next_event().await,
         }
     }
 
@@ -274,6 +286,7 @@ impl ProviderSession {
             Self::Pi(s) => s.send_prompt(input).await,
             Self::Omp(s) => s.send_prompt(input).await,
             Self::Muse(s) => s.send_prompt(input).await,
+            Self::Plugin(s) => s.send_prompt(input).await,
         }
     }
 
@@ -309,6 +322,7 @@ impl ProviderSession {
                     .await
                     .map(|_| uuid::Uuid::new_v4().to_string())
             }
+            Self::Plugin(s) => s.steer(input).await,
             _ => Err(ClaudeError::Unsupported {
                 feature: "steer",
                 reason: format!(
@@ -331,6 +345,7 @@ impl ProviderSession {
             Self::Pi(s) => s.interrupt().await,
             Self::Omp(s) => s.interrupt().await,
             Self::Muse(s) => s.interrupt().await,
+            Self::Plugin(s) => s.interrupt().await,
         }
     }
 
@@ -347,6 +362,7 @@ impl ProviderSession {
             Self::Pi(s) => s.respond_permission(request_id, response).await,
             Self::Omp(s) => s.respond_permission(request_id, response).await,
             Self::Muse(s) => s.respond_permission(request_id, response).await,
+            Self::Plugin(s) => s.respond_permission(request_id, response).await,
         }
     }
 
@@ -360,6 +376,7 @@ impl ProviderSession {
             Self::Acp(s) => s.set_mode(mode_id).await,
             Self::OpenCode(s) => s.set_mode(mode_id).await,
             Self::Muse(s) => s.set_mode(mode_id).await,
+            Self::Plugin(s) => s.set_mode(mode_id).await,
             Self::Pi(_) | Self::Omp(_) => Ok(()),
         }
     }
@@ -373,6 +390,7 @@ impl ProviderSession {
             Self::Pi(s) => s.set_model(model).await,
             Self::Omp(s) => s.set_model(model).await,
             Self::Muse(s) => s.set_model(model).await,
+            Self::Plugin(s) => s.set_model(model).await,
         }
     }
 
@@ -384,6 +402,7 @@ impl ProviderSession {
             Self::Pi(s) => s.set_thinking(thinking).await,
             Self::Omp(s) => s.set_thinking(thinking).await,
             Self::Muse(s) => s.set_thinking(thinking).await,
+            Self::Plugin(s) => s.set_thinking(thinking).await,
             Self::Claude { .. } => Ok(()),
         }
     }
@@ -395,6 +414,7 @@ impl ProviderSession {
         match self {
             Self::Codex(s) => s.apply_options(patch).await,
             Self::Omp(s) => s.apply_options(patch).await,
+            Self::Plugin(s) => s.apply_options(patch).await,
             _ => Ok(()),
         }
     }
@@ -408,6 +428,15 @@ impl ProviderSession {
             Self::Pi(s) => s.list_commands(),
             Self::Omp(s) => s.list_commands(),
             Self::Muse(s) => s.list_commands(),
+            Self::Plugin(s) => s.list_commands(),
+        }
+    }
+
+    /// The commands each time the provider replaces them, for a provider that reports it.
+    pub fn take_command_updates(&mut self) -> Option<UnboundedReceiver<Vec<AgentSlashCommand>>> {
+        match self {
+            Self::Plugin(s) => s.take_command_updates(),
+            _ => None,
         }
     }
 
@@ -420,6 +449,7 @@ impl ProviderSession {
             Self::Pi(s) => s.can_stop_runtime(),
             Self::Omp(s) => s.can_stop_runtime(),
             Self::Muse(s) => s.can_stop_runtime(),
+            Self::Plugin(s) => s.can_stop_runtime(),
         }
     }
 
@@ -505,6 +535,7 @@ impl ProviderSession {
             Self::Pi(s) => s.close().await,
             Self::Omp(s) => s.close().await,
             Self::Muse(s) => s.close().await,
+            Self::Plugin(s) => s.close().await,
         }
     }
 }

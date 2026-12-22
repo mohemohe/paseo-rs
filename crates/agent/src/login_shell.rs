@@ -100,7 +100,8 @@ pub fn child_env() -> impl Iterator<Item = (&'static str, &'static str)> {
         .map(|(k, v)| (k.as_str(), v.as_str()))
 }
 
-/// The whole environment a child launched with `overrides` sees.
+/// The whole environment a child launched with `overrides` sees, so without the daemon's
+/// password.
 pub fn launch_env(
     overrides: std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
@@ -108,6 +109,7 @@ pub fn launch_env(
         .into_iter()
         .chain(child_env().map(|(k, v)| (k.to_owned(), v.to_owned())))
         .chain(overrides)
+        .filter(|(key, _)| key != "PASEO_PASSWORD")
         .collect()
 }
 

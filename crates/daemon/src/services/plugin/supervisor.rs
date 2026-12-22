@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::future::{BoxFuture, FutureExt, Shared};
+use paseo_agent::providers::{PLUGIN_PROTOCOL_VERSION, PluginConnection, PluginInput};
 use paseo_plugin_runtime::{
     LifecycleCapabilities, LifecycleReply, PluginError, PluginHostCommand, PluginHostEvent,
     PluginLogSink, PluginLogStream, PluginOutput, PluginProviderMetadata,
@@ -178,6 +179,25 @@ enum Reply {
 enum Call {
     Request(Request),
     Release(u64),
+    ProviderConnect(ProviderConnect),
+    ProviderInput(String, PluginInput),
+    ProviderClose(String),
+}
+
+struct ProviderConnect {
+    connection_id: String,
+    provider_id: String,
+    request: Value,
+    events: mpsc::UnboundedSender<Value>,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
+/// A provider connection inside the child. It ends with the child, which drops `events`.
+struct ProviderLink {
+    events: mpsc::UnboundedSender<Value>,
+    /// Taken once the provider answered the connect request.
+    connecting: Option<oneshot::Sender<Result<(), String>>>,
+    acceptances: BTreeMap<String, oneshot::Sender<Result<(), String>>>,
 }
 
 struct Request {
@@ -406,6 +426,58 @@ impl Process {
             timeout,
         )
         .await
+    }
+
+    /// Connects to a provider for one agent session. Dropping the connection's inputs, or this
+    /// future before it is done, closes it.
+    pub(super) async fn connect_provider(
+        &self,
+        id: &str,
+        provider_id: &str,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<PluginConnection, String> {
+        let unavailable = || format!("Plugin is not available: {id}");
+        let connection_id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (reply, connected) = oneshot::channel();
+        {
+            let phase = self.phase.borrow();
+            if !matches!(&*phase, Phase::Ready { .. }) {
+                return Err(unavailable());
+            }
+            self.calls
+                .send(Call::ProviderConnect(ProviderConnect {
+                    connection_id: connection_id.clone(),
+                    provider_id: provider_id.to_owned(),
+                    request,
+                    events: events_tx,
+                    reply,
+                }))
+                .map_err(|_| unavailable())?;
+        }
+        let close = {
+            let (calls, connection_id) = (self.calls.clone(), connection_id.clone());
+            SubscriptionRelease::new(move || {
+                let _ = calls.send(Call::ProviderClose(connection_id));
+            })
+        };
+        tokio::time::timeout(timeout, connected)
+            .await
+            .map_err(|_| format!("Provider '{provider_id}' did not connect in time"))?
+            .map_err(|_| unavailable())??;
+        let (inputs, mut pending) = mpsc::unbounded_channel();
+        let calls = self.calls.clone();
+        tokio::spawn(async move {
+            let _close = close;
+            while let Some(input) = pending.recv().await {
+                let call = Call::ProviderInput(connection_id.clone(), input);
+                if calls.send(call).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(PluginConnection { inputs, events })
     }
 
     pub(super) async fn usage_discover(
@@ -1049,6 +1121,8 @@ impl Supervisor {
             ))
         };
         let mut subscriptions = BTreeMap::<u64, Events>::new();
+        let mut links = BTreeMap::<String, ProviderLink>::new();
+        let mut next_acceptance = 0_u64;
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
         loop {
@@ -1263,12 +1337,61 @@ impl Supervisor {
                             break;
                         }
                         Some(PluginHostEvent::ProviderInstallationReport { .. }) => {}
-                        Some(PluginHostEvent::ProviderConnected { .. }) => {}
-                        Some(PluginHostEvent::ProviderConnectFailed { .. }) => {}
-                        Some(PluginHostEvent::ProviderAccepted { .. }) => {}
-                        Some(PluginHostEvent::ProviderRejected { .. }) => {}
-                        Some(PluginHostEvent::ProviderEvent { .. }) => {}
-                        Some(PluginHostEvent::ProviderClosed { .. }) => {}
+                        Some(PluginHostEvent::ProviderConnected { connection_id, version, .. }) => {
+                            let connecting = links
+                                .get_mut(&connection_id)
+                                .and_then(|link| link.connecting.take());
+                            let result = if version == PLUGIN_PROTOCOL_VERSION {
+                                Ok(())
+                            } else {
+                                Err(format!("Provider selected unsupported version {version}"))
+                            };
+                            let failed = result.is_err();
+                            // The caller may have given up before the provider answered.
+                            let kept = connecting.is_some_and(|reply| reply.send(result).is_ok());
+                            if failed || !kept {
+                                links.remove(&connection_id);
+                                let _ = commands.send(PluginHostCommand::ProviderClose { connection_id });
+                            }
+                        }
+                        Some(PluginHostEvent::ProviderConnectFailed { connection_id, error }) => {
+                            if let Some(reply) = links
+                                .remove(&connection_id)
+                                .and_then(|link| link.connecting)
+                            {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
+                        Some(PluginHostEvent::ProviderAccepted { connection_id, acceptance_id }) => {
+                            if let Some(accepted) = links
+                                .get_mut(&connection_id)
+                                .and_then(|link| link.acceptances.remove(&acceptance_id))
+                            {
+                                let _ = accepted.send(Ok(()));
+                            }
+                        }
+                        Some(PluginHostEvent::ProviderRejected { connection_id, acceptance_id, error }) => {
+                            if let Some(accepted) = links
+                                .get_mut(&connection_id)
+                                .and_then(|link| link.acceptances.remove(&acceptance_id))
+                            {
+                                let _ = accepted.send(Err(error));
+                            }
+                        }
+                        Some(PluginHostEvent::ProviderEvent { connection_id, event }) => {
+                            if let Some(link) = links.get(&connection_id) {
+                                let _ = link.events.send(event);
+                            }
+                        }
+                        Some(PluginHostEvent::ProviderClosed { connection_id, error }) => {
+                            links.remove(&connection_id);
+                            if let Some(error) = error {
+                                self.log.emit(
+                                    PluginLogStream::Stderr,
+                                    format!("[paseo] provider connection failed to close: {error}"),
+                                );
+                            }
+                        }
                         Some(PluginHostEvent::TunnelProvidersChanged { .. }) => {}
                         Some(PluginHostEvent::SettingsChanged { settings_id }) => {
                             let events = Arc::clone(&self.events);
@@ -1296,6 +1419,38 @@ impl Supervisor {
                         Some(Call::Release(subscription_id)) => {
                             if subscriptions.remove(&subscription_id).is_some() {
                                 let _ = commands.send(PluginHostCommand::Release { subscription_id });
+                            }
+                            continue;
+                        }
+                        Some(Call::ProviderConnect(connect)) => {
+                            let ProviderConnect { connection_id, provider_id, request, events, reply } = connect;
+                            links.insert(connection_id.clone(), ProviderLink {
+                                events,
+                                connecting: Some(reply),
+                                acceptances: BTreeMap::new(),
+                            });
+                            let _ = commands.send(PluginHostCommand::ProviderConnect {
+                                connection_id, provider_id, request,
+                            });
+                            continue;
+                        }
+                        Some(Call::ProviderInput(connection_id, input)) => {
+                            // Without a link the input is dropped, which reports it as refused.
+                            if let Some(link) = links.get_mut(&connection_id) {
+                                next_acceptance += 1;
+                                let acceptance_id = next_acceptance.to_string();
+                                link.acceptances.insert(acceptance_id.clone(), input.accepted);
+                                let _ = commands.send(PluginHostCommand::ProviderSend {
+                                    connection_id, acceptance_id, input: input.value,
+                                });
+                            }
+                            continue;
+                        }
+                        Some(Call::ProviderClose(connection_id)) => {
+                            // One still connecting is closed when the provider answers.
+                            if links.get(&connection_id).is_some_and(|link| link.connecting.is_none()) {
+                                links.remove(&connection_id);
+                                let _ = commands.send(PluginHostCommand::ProviderClose { connection_id });
                             }
                             continue;
                         }

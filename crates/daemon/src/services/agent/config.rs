@@ -1428,10 +1428,8 @@ async fn apply_agent_config_locked(
     let provider = if record.provider == "claude" {
         claude_provider(&inner).await?
     } else {
-        let resolved = provider_registry(&inner)
+        let resolved = super::resolve_provider(&inner, &record.provider)
             .await?
-            .into_iter()
-            .find(|provider| provider.id == record.provider)
             .ok_or_else(|| {
                 format!(
                     "Agent {agent_id} references unavailable provider '{}'",

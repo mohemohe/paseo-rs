@@ -26,8 +26,9 @@ impl RuntimePluginBundle {
             .ok_or(PluginError::MissingServerEntry)?;
         let server = RuntimeModuleGraph::from_server_module_graph(server)?;
         let requires_node = server.modules.values().any(|module| {
-            // Only the Node host answers usage discover and fetch calls.
+            // Only the Node host answers usage and provider calls.
             module.source.contains("registerUsageSource")
+                || module.source.contains("registerProvider")
                 || module.resolved_imports.values().any(|target| match target {
                     RuntimeModuleSpecifier::Host(specifier) => is_node_host_specifier(specifier),
                     RuntimeModuleSpecifier::Local(_) => false,
