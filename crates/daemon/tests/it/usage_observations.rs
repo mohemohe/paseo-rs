@@ -619,6 +619,9 @@ async fn exercise_provider_logins() {
 const FAKE_CODEX: &str = r#"#!/usr/bin/env python3
 import json, sys
 
+# The configured command names the CLI only.
+assert sys.argv[1:] == ["app-server"], sys.argv
+
 def send(message):
     print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
 

@@ -530,9 +530,14 @@ async fn spawn_and_initialize(
     cwd: &std::path::Path,
     env: &BTreeMap<String, String>,
 ) -> Result<(JsonRpcProcess, mpsc::UnboundedReceiver<JsonRpcIncoming>), String> {
+    // A configured command names the CLI, with or without the subcommand.
+    let mut args = args.to_vec();
+    if args.last().is_none_or(|arg| arg != "app-server") {
+        args.push("app-server".to_owned());
+    }
     let mut last_err = String::new();
     for attempt in 1..=MAX_SQLITE_RETRIES {
-        let (rpc, incoming_rx) = JsonRpcProcess::spawn(provider_id, executable, args, cwd, env)?;
+        let (rpc, incoming_rx) = JsonRpcProcess::spawn(provider_id, executable, &args, cwd, env)?;
         let res = rpc
             .request(
                 "initialize",
