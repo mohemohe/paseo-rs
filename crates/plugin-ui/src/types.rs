@@ -165,6 +165,17 @@ pub struct PluginSidebarHeaderItem {
     pub title: String,
 }
 
+/// The pre-0.11 `addSidebarItem`: a sidebar row the app draws itself, opening screen `surface`
+/// under this item's title and icon.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginLegacySidebarItem {
+    pub id: String,
+    pub title: String,
+    /// None when the plugin draws its icon with a component.
+    pub icon: Option<PluginIcon>,
+    pub surface: String,
+}
+
 /// Part of the line under a workspace's title, on every workspace of the plugin's host.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginWorkspaceRowBadgeItem {
@@ -181,6 +192,8 @@ pub struct PluginContributions {
     pub screens: Vec<PluginScreen>,
     #[serde(default)]
     pub sidebar_header_items: Vec<PluginSidebarHeaderItem>,
+    #[serde(default)]
+    pub legacy_sidebar_items: Vec<PluginLegacySidebarItem>,
     #[serde(default)]
     pub workspace_row_badge_items: Vec<PluginWorkspaceRowBadgeItem>,
     #[serde(default)]
@@ -426,6 +439,16 @@ pub enum PluginUiEvent {
         location: Option<String>,
         panel_id: String,
         workspace_id: Option<String>,
+    },
+    /// `navigation.openAgent`; no server means the plugin's own host.
+    OpenAgentRequested {
+        agent_id: String,
+        server_id: Option<String>,
+    },
+    /// `navigation.openWorkspace`; no server means the plugin's own host.
+    OpenWorkspaceRequested {
+        workspace_id: String,
+        server_id: Option<String>,
     },
     OpenBrowserRequested {
         url: String,

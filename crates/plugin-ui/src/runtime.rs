@@ -2230,6 +2230,7 @@ fn create_panel_props(
             None => serde_json::Value::Null,
         };
         let route = JsValue::from_json(&route, context)?;
+        let navigation = (!sidebar).then(|| host_navigation(input.browser_available, context));
         let mut props = ObjectInitializer::new(context);
         props
             .property(js_string!("host"), host, Attribute::all())
@@ -2251,18 +2252,12 @@ fn create_panel_props(
         } else {
             props.property(js_string!("params"), route, Attribute::all());
         }
+        if let Some(navigation) = navigation {
+            props.property(js_string!("navigation"), navigation, Attribute::all());
+        }
         return Ok(props.build());
     }
-    // Screen navigation also requires openAgent and openWorkspace.
-    let navigation = input.browser_available.then(|| {
-        let mut navigation = ObjectInitializer::new(context);
-        navigation.function(
-            NativeFunction::from_copy_closure(navigation_open_browser),
-            js_string!("openBrowser"),
-            1,
-        );
-        navigation.build()
-    });
+    let navigation = host_navigation(input.browser_available, context);
 
     let params = JsObject::with_object_proto(context.intrinsics());
     let agent_id = input.agent_id.as_deref().map(JsString::from);
@@ -2327,10 +2322,33 @@ fn create_panel_props(
         js_string!("openScreen"),
         1,
     );
-    if let Some(navigation) = navigation {
-        props.property(js_string!("navigation"), navigation, Attribute::all());
-    }
+    props.property(js_string!("navigation"), navigation, Attribute::all());
     Ok(props.build())
+}
+
+/// The `navigation` prop of screens and workspace panels. `supportsFocusHost` stays undefined
+/// because the desktop has no host filter to change.
+fn host_navigation(browser_available: bool, context: &mut Context) -> JsObject {
+    let mut navigation = ObjectInitializer::new(context);
+    navigation
+        .function(
+            NativeFunction::from_copy_closure(navigation_open_agent),
+            js_string!("openAgent"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure(navigation_open_workspace),
+            js_string!("openWorkspace"),
+            1,
+        );
+    if browser_available {
+        navigation.function(
+            NativeFunction::from_copy_closure(navigation_open_browser),
+            js_string!("openBrowser"),
+            1,
+        );
+    }
+    navigation.build()
 }
 
 type ComposerCallback = fn(&JsValue, &[JsValue], &(u64,), &mut Context) -> Result<JsValue, JsError>;
@@ -2477,6 +2495,69 @@ fn open_screen(_: &JsValue, args: &[JsValue], context: &mut Context) -> Result<J
     Ok(JsValue::undefined())
 }
 
+/// Reads the `{ [id], serverId? }` input shared by `openAgent` and `openWorkspace`.
+fn navigation_target(
+    args: &[JsValue],
+    id: &str,
+    context: &mut Context,
+) -> Result<(String, Option<String>), JsError> {
+    let invalid = || crate::host::type_error(format!("{id} is required."));
+    let options = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(invalid)?;
+    let target = options
+        .get(JsString::from(id), context)?
+        .as_string()
+        .map(|value| value.to_std_string_escaped())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(invalid)?;
+    Ok((target, navigation_server(&options, context)?))
+}
+
+fn navigation_server(options: &JsObject, context: &mut Context) -> Result<Option<String>, JsError> {
+    let server = options.get(js_string!("serverId"), context)?;
+    if server.is_null_or_undefined() {
+        return Ok(None);
+    }
+    server
+        .as_string()
+        .map(|server| Some(server.to_std_string_escaped()))
+        .ok_or_else(|| crate::host::type_error("serverId must be a string."))
+}
+
+fn navigation_open_agent(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let (agent_id, server_id) = navigation_target(args, "agentId", context)?;
+    emit_event(
+        &HostStateHandle::get(context)?.0.borrow().shared,
+        PluginUiEvent::OpenAgentRequested {
+            agent_id,
+            server_id,
+        },
+    );
+    Ok(JsValue::undefined())
+}
+
+fn navigation_open_workspace(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let (workspace_id, server_id) = navigation_target(args, "workspaceId", context)?;
+    emit_event(
+        &HostStateHandle::get(context)?.0.borrow().shared,
+        PluginUiEvent::OpenWorkspaceRequested {
+            workspace_id,
+            server_id,
+        },
+    );
+    Ok(JsValue::undefined())
+}
+
 fn navigation_open_browser(
     _this: &JsValue,
     args: &[JsValue],
@@ -2499,17 +2580,7 @@ fn navigation_open_browser(
         .map(|value| value.to_std_string_escaped())
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| crate::host::type_error("workspaceId is required."))?;
-    let server = options.get(js_string!("serverId"), context)?;
-    let server_id = if server.is_null_or_undefined() {
-        None
-    } else {
-        Some(
-            server
-                .as_string()
-                .ok_or_else(|| crate::host::type_error("serverId must be a string."))?
-                .to_std_string_escaped(),
-        )
-    };
+    let server_id = navigation_server(&options, context)?;
     if !url.split_once("://").is_some_and(|(scheme, rest)| {
         (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
             && !rest
@@ -2597,7 +2668,21 @@ fn initialize_contribution(
             message: "client contribution did not return a function".to_owned(),
         });
     };
-    state.0.borrow_mut().cleanup = Some(cleanup);
+    let mut state = state.0.borrow_mut();
+    state.cleanup = Some(cleanup);
+    // A surface may be registered after the item that opens it, so check once setup is done.
+    for item in state.legacy_sidebar_items.values() {
+        if !state
+            .screens
+            .values()
+            .any(|screen| screen.metadata.id == item.surface)
+        {
+            return Err(contribution_validation_error(format!(
+                "Sidebar item {} references missing surface {}",
+                item.id, item.surface
+            )));
+        }
+    }
     Ok(())
 }
 

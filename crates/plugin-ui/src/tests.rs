@@ -3618,7 +3618,6 @@ fn plugin_screen_params_navigation_and_titles() {
         export default client => client.addScreen({
             id:"details",title: p=>{if(!p.name)throw Error(); return p.name;},
             Component(props){
-                if ("navigation" in props) throw Error("incomplete navigation");
                 const {params,openScreen}=props;
                 const [first]=useState(params.name);
                 for(const bad of [{screenId:"missing"},{screenId:"details",params:{n:3}},{screenId:"details",params:null},{screenId:"details",params:[]}]){
@@ -3941,7 +3940,7 @@ fn device_settings_save_reopen_and_reset() {
 }
 
 #[test]
-fn host_settings_report_unavailable_rpc() {
+fn host_settings_require_a_schema() {
     let runtime = start_synthetic(
         r#"import { useSettings } from "@getpaseo/plugin/client";
         export default client => {
@@ -3955,7 +3954,7 @@ fn host_settings_report_unavailable_rpc() {
     let error = runtime
         .render_workspace_panel("prefs", input())
         .unwrap_err();
-    assert!(error.to_string().contains("settingsRpc is unavailable"));
+    assert!(error.to_string().contains("Settings need a schema"));
     runtime.shutdown().unwrap();
 }
 
@@ -3999,6 +3998,71 @@ fn host_settings_reload_when_notified_of_a_change() {
     assert_eq!(calls[0].0, "settings.display.read");
     host.complete_rpc(Ok(ready("Two")));
     assert_eq!(render(), ["Two"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn settings_rpc_reads_writes_and_resets_host_settings() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { settingsRpc } from "@getpaseo/plugin";
+        import { useRpc } from "@getpaseo/plugin/client";
+        import { createElement, useState } from "react";
+        const rpc = settingsRpc("display");
+        export default client => {
+            client.addWorkspacePanel({id:"prefs", title:"Prefs", Component() {
+                const [shown, show] = useState("idle");
+                const button = (label, contract, input) => {
+                    const call = useRpc(contract);
+                    return createElement("Pressable", { accessibilityLabel: label, onPress: () =>
+                        call(input).then(r => show(JSON.stringify(r)), e => show("rejected")) });
+                };
+                return createElement("View", null,
+                    button("Read", rpc.read, {}),
+                    button("Write", rpc.write, { revision: "1", values: { title: "New" } }),
+                    button("Reset", rpc.reset, { revision: "2" }),
+                    createElement("Text", null, shown));
+            }});
+            return () => {};
+        }"#,
+        host.clone(),
+    )
+    .unwrap();
+    let render = || runtime.render_workspace_panel("prefs", input()).unwrap();
+    let ready = json!({"status": "ready", "revision": "1", "values": {"title": "Old"}});
+    let saved = json!({"status": "saved", "revision": "2", "values": {"title": "New"}});
+    let conflict = json!({"status": "conflict", "error": "Settings changed"});
+    for (label, sent, reply, accepted) in [
+        ("Read", json!({}), &ready, true),
+        (
+            "Write",
+            json!({"revision": "1", "values": {"title": "New"}}),
+            &saved,
+            true,
+        ),
+        ("Reset", json!({"revision": "2"}), &conflict, true),
+        // A read never answers with a write result.
+        ("Read", json!({}), &saved, false),
+    ] {
+        let tree = render();
+        runtime
+            .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, label))
+            .unwrap();
+        assert_eq!(
+            host.rpc_inputs(),
+            [(
+                format!("settings.display.{}", label.to_lowercase()),
+                Some(sent)
+            )]
+        );
+        host.complete_rpc(Ok(reply.clone()));
+        let shown = texts(&render()).pop().unwrap();
+        if accepted {
+            assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), *reply);
+        } else {
+            assert_eq!(shown, "rejected");
+        }
+    }
     runtime.shutdown().unwrap();
 }
 
@@ -5046,5 +5110,313 @@ fn workspace_row_badge_that_starts_failing_disappears() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(cleared);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn legacy_sidebar_items_validate_share_ids_and_release() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            function rejects(register, entry) {
+                try { register(entry); } catch { return; }
+                throw new Error("registration should have failed");
+            }
+            client.addSurface("main", () => null);
+            const entry = { id: "usage", title: "Usage", icon: "Gauge", surface: "main" };
+            rejects(client.addSidebarItem, { ...entry, id: "bad id" });
+            rejects(client.addSidebarItem, { ...entry, title: " " });
+            rejects(client.addSidebarItem, { ...entry, icon: undefined });
+            rejects(client.addSidebarItem, { ...entry, surface: "bad id" });
+            const remove = client.addSidebarItem(entry);
+            rejects(client.addSidebarItem, entry);
+            rejects(client.addSidebarHeaderItem, { id: "usage", title: "Usage", Component() {} });
+            client.addSidebarItem({ ...entry, id: "history", title: "History" });
+            return remove;
+        }"#,
+    )
+    .unwrap();
+    let item = |id: &str, title: &str| crate::PluginLegacySidebarItem {
+        id: id.into(),
+        title: title.into(),
+        icon: Some(PluginIcon::Named("Gauge".into())),
+        surface: "main".into(),
+    };
+    assert_eq!(
+        runtime.contributions().legacy_sidebar_items,
+        [item("usage", "Usage"), item("history", "History")]
+    );
+    runtime.drain_events();
+    runtime.shutdown().unwrap();
+
+    let error = start_synthetic(
+        r#"export default client => {
+            client.addSidebarItem({ id: "usage", title: "Usage", icon: "Gauge", surface: "gone" });
+            return () => {};
+        }"#,
+    )
+    .expect_err("an item without its surface fails setup");
+    assert!(
+        error
+            .to_string()
+            .contains("Sidebar item usage references missing surface gone"),
+        "{error}"
+    );
+}
+
+#[test]
+fn screen_and_panel_navigation_opens_agents_and_workspaces() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            const Component = ({ navigation }) => {
+                for (const bad of [undefined, {}, { agentId: " " }, { agentId: "a", serverId: 1 }]) {
+                    try { navigation.openAgent(bad); } catch { continue; }
+                    throw new Error("invalid request succeeded");
+                }
+                navigation.openAgent({ agentId: "a" });
+                navigation.openWorkspace({ workspaceId: "w", serverId: "host" });
+                return null;
+            };
+            client.addScreen({ id: "screen", title: "Screen", Component });
+            client.addWorkspacePanel({ id: "panel", title: "Panel", Component });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let mut without_browser = input();
+    without_browser.browser_available = false;
+    for screen in [true, false] {
+        if screen {
+            runtime
+                .render_screen("screen", BTreeMap::new(), input())
+                .unwrap();
+        } else {
+            runtime
+                .render_workspace_panel("panel", without_browser.clone())
+                .unwrap();
+        }
+        let requests: Vec<_> = runtime
+            .drain_events()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    PluginUiEvent::OpenAgentRequested { .. }
+                        | PluginUiEvent::OpenWorkspaceRequested { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                PluginUiEvent::OpenAgentRequested {
+                    agent_id: "a".into(),
+                    server_id: None,
+                },
+                PluginUiEvent::OpenWorkspaceRequested {
+                    workspace_id: "w".into(),
+                    server_id: Some("host".into()),
+                },
+            ]
+        );
+    }
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn agents_list_without_options_resolves_the_directory_and_releases() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"export default client => {
+            if (typeof client.paseo.observeEvents !== "function") throw new Error("observeEvents");
+            void client.paseo.agents.list().then(async ({ entries, pageInfo, subscription }) => {
+                console.error(`agents ${entries.map(entry => entry.agent.id)} ${pageInfo.hasMore}`);
+                await subscription.release();
+                const live = await client.paseo.agents.list({ subscribe: {} });
+                await live.subscription.release();
+            });
+            return () => {};
+        }"#,
+        host.clone(),
+    )
+    .unwrap();
+    host.sink().snapshot(vec![PluginAgent {
+        id: "agent-1".to_owned(),
+        workspace_id: Some("workspace-1".to_owned()),
+        ..Default::default()
+    }]);
+    host.complete_agents();
+    wait_for(|| {
+        runtime.drain_events().iter().any(|event| {
+            matches!(event, PluginUiEvent::Console { message, .. } if message == "agents agent-1 false")
+        })
+    });
+    wait_for(|| host.agents_list_calls() == 2);
+    assert_eq!(host.agent_cancellations(), 0);
+    host.complete_agents();
+    wait_for(|| host.agent_cancellations() == 1);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn client_rpc_calls_the_server_outside_components() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        const add = defineRpc({
+            name: "add", input: z.object({ value: z.number() }), output: z.object({ sum: z.number() }),
+        });
+        export default client => {
+            void client.rpc(add, { value: 1 }).then(({ sum }) => console.error(`sum ${sum}`));
+            return () => {};
+        }"#,
+        host.clone(),
+    )
+    .unwrap();
+    wait_for(|| !host.rpc_inputs().is_empty());
+    assert_eq!(
+        host.rpc_inputs(),
+        [("add".to_owned(), Some(json!({ "value": 1 })))]
+    );
+    host.complete_rpc(Ok(json!({ "sum": 3 })));
+    wait_for(|| {
+        runtime.drain_events().iter().any(
+            |event| matches!(event, PluginUiEvent::Console { message, .. } if message == "sum 3"),
+        )
+    });
+    runtime.shutdown().unwrap();
+}
+
+fn wait_for(mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn use_query_fetches_shares_invalidates_and_retries() {
+    let runtime = start_synthetic(
+        r#"import { createElement as h } from "react";
+        import { Pressable, Text, View } from "react-native";
+        import { useQuery, useQueryClient } from "@tanstack/react-query";
+        let counts = 0, polls = 0, tries = 0;
+        const count = { queryKey: ["count", { a: 1, b: 2 }], staleTime: Infinity,
+            queryFn: async () => ({ n: ++counts }) };
+        const Other = () => {
+            const { data } = useQuery({
+                ...count, queryKey: ["count", { b: 2, a: 1 }], select: data => data.n * 2,
+            });
+            return h(Text, {}, `double ${data}`);
+        };
+        export default client => {
+            client.addWorkspacePanel({ id: "query", title: "Query", Component() {
+                const queries = useQueryClient();
+                const query = useQuery(count);
+                const failed = useQuery({ queryKey: ["failed"], retry: false,
+                    queryFn: async () => { throw new Error("boom"); } });
+                const retried = useQuery({ queryKey: ["retried"], retryDelay: 1,
+                    queryFn: async () => { if (tries++ < 2) throw new Error("again"); return "back"; } });
+                const polled = useQuery({ queryKey: ["polled"], refetchInterval: 5,
+                    queryFn: async () => ++polls });
+                const off = useQuery({ queryKey: ["off"], enabled: false,
+                    queryFn: () => { throw new Error("disabled query ran"); } });
+                const button = (label, onPress) => h(Pressable,
+                    { accessibilityRole: "button", accessibilityLabel: label, onPress }, label);
+                return h(View, {},
+                    h(Text, {}, `count ${query.status} ${query.data?.n}`),
+                    h(Other),
+                    h(Text, {}, `failed ${failed.isError} ${failed.error?.message}`),
+                    h(Text, {}, `retried ${retried.data}`),
+                    h(Text, {}, `polled ${polled.data >= 3}`),
+                    h(Text, {}, `off ${off.status} ${off.fetchStatus}`),
+                    button("Invalidate", () => queries.invalidateQueries({ queryKey: ["count"] })),
+                    button("Set", () => queries.setQueryData(count.queryKey, ({ n }) => ({ n: n + 10 }))));
+            } });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let render = || runtime.render_workspace_panel("query", input()).unwrap();
+    let settle = |expected: &[&str]| {
+        wait_for(|| {
+            let shown = texts(&render());
+            expected
+                .iter()
+                .all(|line| shown.iter().any(|text| text == line))
+        });
+    };
+    // Both components share one request: key order inside objects does not matter.
+    settle(&[
+        "count success 1",
+        "double 2",
+        "failed true boom",
+        "retried back",
+        "polled true",
+        "off pending idle",
+    ]);
+    // The poll re-renders the panel at any time, so a press may name an outdated revision.
+    let press = |label: &str| {
+        wait_for(|| {
+            let tree = render();
+            runtime
+                .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, label))
+                .is_ok()
+        });
+    };
+    press("Set");
+    settle(&["count success 11", "double 22"]);
+    press("Invalidate");
+    settle(&["count success 2", "double 4"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn animated_xy_values_drive_transforms_and_pan_responder_is_inert() {
+    let runtime = start_synthetic(
+        r#"import { createElement as h, useMemo, useRef } from "react";
+        import { Animated, PanResponder, Pressable, View } from "react-native";
+        export default client => {
+            client.addWorkspacePanel({ id: "drag", title: "Drag", Component() {
+                const drag = useRef(new Animated.ValueXY()).current;
+                const pan = useMemo(() => PanResponder.create({ onPanResponderMove() {} }), []);
+                const style = useMemo(() => ({ transform: drag.getTranslateTransform() }), []);
+                const move = () => {
+                    const seen = [];
+                    const id = drag.addListener(({ x, y }) => seen.push(`${x},${y}`));
+                    drag.setValue({ x: 3, y: 4 });
+                    drag.removeListener(id);
+                    drag.setValue({ x: 5, y: 6 });
+                    console.error(seen.join(" "));
+                };
+                return h(View, {},
+                    h(Animated.View, { ...pan.panHandlers, key: "card", style }),
+                    h(Pressable, { accessibilityRole: "button", accessibilityLabel: "Move", onPress: move }));
+            } });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let transform = |tree: &NeutralUiTree| {
+        nodes(tree)
+            .into_iter()
+            .find_map(|node| match node {
+                NeutralNode::Element { style, .. } => style.get("transform").cloned(),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let tree = runtime.render_workspace_panel("drag", input()).unwrap();
+    assert_eq!(transform(&tree)[0]["translateX"].as_f64(), Some(0.0));
+    runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Move"))
+        .unwrap();
+    let tree = runtime.render_workspace_panel("drag", input()).unwrap();
+    assert_eq!(transform(&tree)[0]["translateX"].as_f64(), Some(5.0));
+    assert_eq!(transform(&tree)[1]["translateY"].as_f64(), Some(6.0));
+    assert!(runtime.drain_events().iter().any(
+        |event| matches!(event, PluginUiEvent::Console { message, .. } if message == "3,0 3,4")
+    ));
     runtime.shutdown().unwrap();
 }

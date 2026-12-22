@@ -110,6 +110,7 @@ pub(crate) enum RegistrationKind {
     WorkspacePanel,
     Screen,
     SidebarHeaderItem,
+    LegacySidebarItem,
     WorkspaceRowBadgeItem,
     SettingsScreen,
     CommandCenterItem,
@@ -338,6 +339,7 @@ pub(crate) struct PluginClientHostState {
     pub warned_popover: bool,
     pub screens: BTreeMap<u64, ComponentRegistration<crate::PluginScreen>>,
     pub sidebar_header_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarHeaderItem>>,
+    pub legacy_sidebar_items: BTreeMap<u64, crate::PluginLegacySidebarItem>,
     pub workspace_row_badge_items:
         BTreeMap<u64, ComponentRegistration<crate::PluginWorkspaceRowBadgeItem>>,
     pub settings_screens: BTreeMap<u64, ComponentRegistration<SettingsScreenContribution>>,
@@ -389,6 +391,7 @@ impl PluginClientHostState {
             warned_popover: false,
             screens: BTreeMap::new(),
             sidebar_header_items: BTreeMap::new(),
+            legacy_sidebar_items: BTreeMap::new(),
             workspace_row_badge_items: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
@@ -441,6 +444,7 @@ impl PluginClientHostState {
                 .values()
                 .map(|r| r.metadata.clone())
                 .collect(),
+            legacy_sidebar_items: self.legacy_sidebar_items.values().cloned().collect(),
             workspace_row_badge_items: self
                 .workspace_row_badge_items
                 .values()
@@ -545,6 +549,7 @@ impl PluginClientHostState {
         self.workspace_panels.clear();
         self.screens.clear();
         self.sidebar_header_items.clear();
+        self.legacy_sidebar_items.clear();
         self.workspace_row_badge_items.clear();
         self.settings_screens.clear();
         self.command_center_items.clear();
@@ -1566,7 +1571,7 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         )),
         HOST_REACT_QUERY => Ok(create_synthetic_module(
             specifier,
-            &["useMutation"],
+            &["useMutation", "useQuery", "useQueryClient"],
             init_react_query_module,
             context,
         )),
@@ -1622,20 +1627,50 @@ fn init_plugin_module(module: &SyntheticModule, context: &mut Context) -> JsResu
     .to_js_function(context.realm());
     module.set_export(&js_string!("defineAttachmentSource"), define_source.into())?;
     module.set_export(&js_string!("defineRpc"), define_rpc.clone().into())?;
-    module.set_export(&js_string!("defineSubscription"), define_rpc.into())?;
+    module.set_export(&js_string!("defineSubscription"), define_rpc.clone().into())?;
     module.set_export(
         &js_string!("defineSettings"),
         context.eval(boa_engine::Source::from_bytes(DEFINE_SETTINGS))?,
     )?;
-    let unsupported = NativeFunction::from_copy_closure(|_, _, _| {
-        Err(type_error("settingsRpc is unavailable on this daemon"))
-    });
-    module.set_export(
-        &js_string!("settingsRpc"),
-        unsupported.to_js_function(context.realm()).into(),
-    )?;
+    let z = create_zod(context)?;
+    let settings_rpc = context
+        .eval(boa_engine::Source::from_bytes(SETTINGS_RPC))?
+        .as_callable()
+        .ok_or_else(|| type_error("settingsRpc factory is not callable"))?
+        .call(
+            &JsValue::undefined(),
+            &[define_rpc.into(), z.into()],
+            context,
+        )?;
+    module.set_export(&js_string!("settingsRpc"), settings_rpc)?;
     Ok(())
 }
+
+// The daemon serves these methods for every host settings definition.
+const SETTINGS_RPC: &str = r#"((defineRpc, z) => {
+    const read = z.discriminatedUnion("status", [
+        z.object({ status: z.literal("ready"), revision: z.string(), values: z.json() }),
+        z.object({ status: z.literal("invalid"), revision: z.string(), error: z.string() }),
+    ]);
+    const write = z.discriminatedUnion("status", [
+        z.object({ status: z.literal("saved"), revision: z.string(), values: z.json() }),
+        z.object({ status: z.literal("conflict"), error: z.string() }),
+        z.object({ status: z.literal("invalid"), error: z.string() }),
+    ]);
+    return id => ({
+        read: defineRpc({ name: `settings.${id}.read`, input: z.object({}), output: read }),
+        write: defineRpc({
+            name: `settings.${id}.write`,
+            input: z.object({ revision: z.string(), values: z.json() }),
+            output: write,
+        }),
+        reset: defineRpc({
+            name: `settings.${id}.reset`,
+            input: z.object({ revision: z.string() }),
+            output: write,
+        }),
+    });
+})"#;
 
 const DEFINE_SETTINGS: &str = r#"(definition => {
     if (typeof definition.id !== "string" || !/^[a-z][a-z0-9_-]*$/.test(definition.id))
@@ -1652,7 +1687,7 @@ const DEFINE_SETTINGS: &str = r#"(definition => {
 const DEVICE_SETTINGS_HOOK: &str = r#"((defineSettings, useDeviceState, storage, useState, useEffect, invoke, useSettingsGeneration) => definition => {
     const { id, scope, version, schema } = defineSettings(definition);
     if (scope === "host") {
-        if (!schema) throw new Error("settingsRpc is unavailable on this daemon");
+        if (!schema) throw new Error("Settings need a schema");
         const [state, setState] = useState({
             status: "loading", saving: false, saveError: null,
         });
@@ -2081,6 +2116,7 @@ const REACT_NATIVE_EXPORTS: &[&str] = &[
     "useColorScheme",
     "Animated",
     "Easing",
+    "PanResponder",
 ];
 
 fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
@@ -2390,12 +2426,20 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
                     this._value = typeof value === "number" ? value : 0;
                     this._listeners = [];
                     this._id = 1;
+                    this._styles = [];
                 }
                 get value() { return this._value; }
+                // Styles hold plain numbers, so the value writes itself into the ones it drives.
+                _style(key) {
+                    const style = { [key]: this._value };
+                    this._styles.push([style, key]);
+                    return style;
+                }
                 setValue(value) {
                     this._value = value;
-                    for (const listener of this._listeners.slice()) {
-                        try { listener({ value }); } catch {}
+                    for (const [style, key] of this._styles) style[key] = value;
+                    for (const entry of this._listeners.slice()) {
+                        try { entry.listener({ value }); } catch {}
                     }
                 }
                 interpolate(config) { return interpolateValue(this._value, config); }
@@ -2413,6 +2457,45 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
                 extractOffset() {}
                 flattenOffset() {}
             }
+            class AnimatedValueXY {
+                constructor(value) {
+                    const { x, y } = value || { x: 0, y: 0 };
+                    this.x = x instanceof AnimatedValue ? x : new AnimatedValue(x);
+                    this.y = y instanceof AnimatedValue ? y : new AnimatedValue(y);
+                    this._listeners = new Map();
+                    this._id = 1;
+                }
+                __getValue() { return { x: this.x.value, y: this.y.value }; }
+                setValue(value) {
+                    this.x.setValue(value.x);
+                    this.y.setValue(value.y);
+                }
+                addListener(listener) {
+                    const joint = () => listener(this.__getValue());
+                    const id = String(this._id++);
+                    this._listeners.set(id, [this.x.addListener(joint), this.y.addListener(joint)]);
+                    return id;
+                }
+                removeListener(id) {
+                    const [x, y] = this._listeners.get(id) || [];
+                    this.x.removeListener(x);
+                    this.y.removeListener(y);
+                    this._listeners.delete(id);
+                }
+                removeAllListeners() {
+                    this.x.removeAllListeners();
+                    this.y.removeAllListeners();
+                    this._listeners.clear();
+                }
+                stopAnimation(callback) { if (typeof callback === "function") callback(this.__getValue()); }
+                resetAnimation(callback) { this.stopAnimation(callback); }
+                getTranslateTransform() {
+                    this._transform ??= [this.x._style("translateX"), this.y._style("translateY")];
+                    return this._transform;
+                }
+            }
+            // The desktop reports presses only, so a responder never becomes active.
+            const PanResponder = { create() { return { panHandlers: {} }; } };
             function runAnimation(value, config) {
                 if (value instanceof AnimatedValue && config && typeof config.toValue === "number") {
                     value.setValue(config.toValue);
@@ -2421,6 +2504,7 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
             }
             const Animated = {
                 Value: AnimatedValue,
+                ValueXY: AnimatedValueXY,
                 timing(value, config) {
                     let stopped = false;
                     return {
@@ -2543,6 +2627,7 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
                 useColorScheme,
                 Animated,
                 Easing,
+                PanResponder,
             };
         })"##,
     ))?;
@@ -2571,6 +2656,22 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
 fn init_react_query_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     let function = NativeFunction::from_copy_closure(use_mutation).to_js_function(context.realm());
     module.set_export(&js_string!("useMutation"), function.into())?;
+    let hooks = [use_reducer as NativeCallback, use_ref, use_effect].map(|hook| {
+        JsValue::from(NativeFunction::from_copy_closure(hook).to_js_function(context.realm()))
+    });
+    let factory = context.eval(boa_engine::Source::from_bytes(include_str!(
+        "react_query.js"
+    )))?;
+    let exports = factory
+        .as_callable()
+        .ok_or_else(|| type_error("react-query factory is not callable"))?
+        .call(&JsValue::undefined(), &hooks, context)?
+        .as_object()
+        .ok_or_else(|| type_error("react-query factory did not return an object"))?;
+    for name in ["useQuery", "useQueryClient"] {
+        let value = exports.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), value)?;
+    }
     Ok(())
 }
 
@@ -2754,7 +2855,7 @@ const ZOD_EXPORTS: &[(&str, NativeCallback)] = &[
     ("json", z_json),
 ];
 
-fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
+fn create_zod(context: &mut Context) -> JsResult<JsObject> {
     let z = JsObject::with_object_proto(context.intrinsics());
     let factory = context.eval(boa_engine::Source::from_bytes(include_str!(
         "../../plugin-runtime/src/refinements.js"
@@ -2767,7 +2868,15 @@ fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<
             &[JsString::from(name).into(), function.into()],
             context,
         )?;
-        z.create_data_property_or_throw(JsString::from(name), function.clone(), context)?;
+        z.create_data_property_or_throw(JsString::from(name), function, context)?;
+    }
+    Ok(z)
+}
+
+fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
+    let z = create_zod(context)?;
+    for &(name, _) in ZOD_EXPORTS {
+        let function = z.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), function)?;
     }
     module.set_export(&js_string!("z"), z.clone().into())?;
@@ -4556,6 +4665,53 @@ fn add_surface(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     register_surface(this, &[source.into()], &RegistrationKind::Screen, context)
 }
 
+/// The pre-0.11 `addSidebarItem({ id, title, icon, surface })`.
+fn add_sidebar_item(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addSidebarItem expects a registration object"))?;
+    let id = required_string(&source, "id", context)?.trim().to_owned();
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid sidebar item id: {id}")));
+    }
+    let surface = required_string(&source, "surface", context)?
+        .trim()
+        .to_owned();
+    if !valid_contribution_id(&surface) {
+        return Err(type_error(format!("Invalid sidebar surface id: {surface}")));
+    }
+    let title = source.get(js_string!("title"), context)?;
+    let title = plugin_text(&title, context)?
+        .ok_or_else(|| type_error(format!("Sidebar item {id} has no title")))?;
+    if source
+        .get(js_string!("icon"), context)?
+        .is_null_or_undefined()
+    {
+        return Err(type_error(format!("Sidebar item {id} has no icon")));
+    }
+    let icon = parse_component_icon(&source, context)?;
+    let kind = RegistrationKind::LegacySidebarItem;
+    let handle = HostStateHandle::get(context)?;
+    let mut state = handle.0.borrow_mut();
+    ensure_unique_contribution(&state, kind, &id)?;
+    let registration_id = state.allocate_registration_id();
+    state.legacy_sidebar_items.insert(
+        registration_id,
+        crate::PluginLegacySidebarItem {
+            id,
+            title,
+            icon,
+            surface,
+        },
+    );
+    state
+        .registrations
+        .insert(registration_id, Registration { kind, source });
+    state.publish_contributions();
+    Ok(registration_remover(registration_id, context))
+}
+
 fn register_generic_contribution(
     _this: &JsValue,
     args: &[JsValue],
@@ -5268,6 +5424,15 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         let mut paseo = ObjectInitializer::new(context);
         paseo.property(js_string!("agents"), agents, Attribute::all());
         paseo.property(js_string!("workspaces"), workspaces, Attribute::all());
+        // Plugins look for this to tell an SDK whose `agents.list` subscribes (since 0.9) from
+        // older ones with `agents.subscribe`.
+        paseo.function(
+            NativeFunction::from_copy_closure(|_, _, _| {
+                Err(type_error("paseo.observeEvents is not supported"))
+            }),
+            js_string!("observeEvents"),
+            2,
+        );
         paseo.build()
     };
     {
@@ -5329,7 +5494,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addNewWorkspaceItem", add_component_contribution),
         ("addFilePanel", add_component_contribution),
         ("addSurface", add_surface),
-        ("addSidebarItem", register_generic_contribution),
+        ("addSidebarItem", add_sidebar_item),
         ("addHeaderButton", add_header_button),
         ("addTheme", add_theme),
         ("addKeybinding", add_keybinding),
@@ -5340,6 +5505,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("openSettings", client_open_settings),
         ("openSurface", client_open_screen),
         ("playAudio", client_play_audio),
+        ("rpc", client_rpc),
     ] {
         client.function(
             NativeFunction::from_copy_closure(function),
@@ -6231,10 +6397,14 @@ fn ensure_unique_contribution(
 ) -> JsResult<()> {
     let duplicate = match kind {
         RegistrationKind::Screen => state.screens.values().any(|r| r.metadata.id == id),
-        RegistrationKind::SidebarHeaderItem => state
-            .sidebar_header_items
-            .values()
-            .any(|r| r.metadata.id == id),
+        // Both kinds of item share the header's ids.
+        RegistrationKind::SidebarHeaderItem | RegistrationKind::LegacySidebarItem => {
+            state
+                .sidebar_header_items
+                .values()
+                .any(|r| r.metadata.id == id)
+                || state.legacy_sidebar_items.values().any(|r| r.id == id)
+        }
         RegistrationKind::WorkspaceRowBadgeItem => state
             .workspace_row_badge_items
             .values()
@@ -6609,12 +6779,14 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         | RegistrationKind::TimelineRenderer
         | RegistrationKind::Screen
         | RegistrationKind::SidebarHeaderItem
+        | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem
         | RegistrationKind::SettingsScreen => {
             state.screens.remove(&id);
             state.composer_pill_items.remove(&id);
             state.sidebar_header_items.remove(&id);
+            state.legacy_sidebar_items.remove(&id);
             state.workspace_row_badge_items.remove(&id);
             state
                 .timeline_renderers
@@ -6768,6 +6940,7 @@ fn registration_update(
         }
         RegistrationKind::Screen
         | RegistrationKind::SidebarHeaderItem
+        | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem => {
             return Err(type_error("surface registrations only support removal"));
@@ -6990,9 +7163,11 @@ fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> J
 // ---- agents.list subscription -------------------------------------------
 
 fn agents_list(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let options = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let Some(options) = options.as_object() else {
-        return Err(type_error("agents.list expects an options object"));
+    let options = match args.first() {
+        Some(options) if !options.is_undefined() => options
+            .as_object()
+            .ok_or_else(|| type_error("agents.list expects an options object"))?,
+        _ => JsObject::with_object_proto(context.intrinsics()),
     };
     let subscribe = !options
         .get(js_string!("subscribe"), context)?
@@ -7075,11 +7250,56 @@ pub(crate) fn create_agents_list_result(
             js_string!("subscribe"),
             1,
         );
+        subscription.function(
+            NativeFunction::from_copy_closure_with_captures(subscription_release, (operation_id,)),
+            js_string!("release"),
+            0,
+        );
         subscription.build()
     };
+    // The host sends the directory before it completes the call, so it is still queued here.
+    let agents = {
+        let handle = HostStateHandle::get(context)?;
+        let state = handle.0.borrow();
+        match state.pending_operations.get(&operation_id) {
+            Some(PendingOperation::Agents(operation)) => {
+                operation.queued.iter().find_map(|event| match event {
+                    PluginAgentSubscriptionEvent::Snapshot { agents } => Some(agents.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    };
+    let entries = agent_entries(agents.unwrap_or_default(), context)?;
+    let page = serde_json::json!({ "nextCursor": null, "prevCursor": null, "hasMore": false });
+    let page = JsValue::from_json(&page, context)?;
     let mut result = ObjectInitializer::new(context);
-    result.property(js_string!("subscription"), subscription, Attribute::all());
+    result
+        .property(js_string!("entries"), entries, Attribute::all())
+        .property(js_string!("pageInfo"), page, Attribute::all())
+        .property(js_string!("subscription"), subscription, Attribute::all());
     Ok(result.build().into())
+}
+
+fn subscription_release(
+    _this: &JsValue,
+    _args: &[JsValue],
+    (operation_id,): &(u64,),
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let host = {
+        let mut state = state.0.borrow_mut();
+        state
+            .pending_operations
+            .remove(operation_id)
+            .map(|_| state.host.clone())
+    };
+    if let Some(host) = host {
+        host.cancel_agents_list(*operation_id);
+    }
+    Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
 }
 
 fn subscription_subscribe(
@@ -7158,10 +7378,7 @@ pub(crate) fn dispatch_agent_event(
     match event {
         PluginAgentSubscriptionEvent::Snapshot { agents } => {
             if let Some(snapshot) = snapshot {
-                let entries = JsArray::new(context)?;
-                for agent in agents {
-                    entries.push(agent_entry_value(agent, context)?, context)?;
-                }
+                let entries = agent_entries(agents, context)?;
                 let payload = {
                     let mut payload = ObjectInitializer::new(context);
                     payload.property(js_string!("entries"), entries, Attribute::all());
@@ -7200,8 +7417,13 @@ fn agent_entry_json(mut agent: PluginAgent) -> JsResult<serde_json::Value> {
     Ok(serde_json::json!({ "agent": agent, "project": project }))
 }
 
-fn agent_entry_value(agent: PluginAgent, context: &mut Context) -> JsResult<JsValue> {
-    JsValue::from_json(&agent_entry_json(agent)?, context)
+fn agent_entries(agents: Vec<PluginAgent>, context: &mut Context) -> JsResult<JsArray> {
+    let entries = JsArray::new(context)?;
+    for agent in agents {
+        let entry = JsValue::from_json(&agent_entry_json(agent)?, context)?;
+        entries.push(entry, context)?;
+    }
+    Ok(entries)
 }
 
 fn agent_update_value(update: PluginAgentUpdate, context: &mut Context) -> JsResult<JsValue> {
@@ -7830,6 +8052,15 @@ fn use_rpc(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         },
     )?;
     Ok(value)
+}
+
+/// `client.rpc(contract, input)`, the call `useRpc` returns to components.
+fn client_rpc(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let contract = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("client.rpc expects an RPC contract object"))?;
+    call_rpc_contract(this, &args[1..], &(contract,), context)
 }
 
 fn call_rpc_contract(

@@ -33,10 +33,11 @@ pub use types::{
     ComposerPillMenuEntry, ComposerSurface, ConsoleStream, HostCallError, HostCompletion,
     HostComponentKind, NeutralNode, NeutralUiTree, PanelLayout, PanelRenderInput, PanelTheme,
     PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
-    PluginComposerPillItem, PluginContributions, PluginIcon, PluginScreen, PluginSidebarHeaderItem,
-    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
-    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
-    TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution,
+    PluginComposerPillItem, PluginContributions, PluginIcon, PluginLegacySidebarItem, PluginScreen,
+    PluginSidebarHeaderItem, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
+    PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    SETTINGS_SECTION_TRAILING_KEY, TimelineRenderInput, TimelineRendererRegistration,
+    WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.
