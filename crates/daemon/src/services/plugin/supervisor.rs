@@ -280,14 +280,20 @@ impl Process {
         Ok(process)
     }
 
-    /// Observe worker failure without keeping the process alive.
+    /// Observe worker failure without keeping the process alive. Yields the failure, if any.
     /// Initial readiness is announced when the controller publishes the catalog.
-    pub(super) fn phase_changes(&self) -> impl futures_util::Stream<Item = ()> + Send + 'static {
+    pub(super) fn phase_changes(
+        &self,
+    ) -> impl futures_util::Stream<Item = Option<String>> + Send + 'static {
         let mut phase = self.phase.clone();
         phase.mark_unchanged();
         futures_util::stream::unfold(phase, |mut phase| async move {
             phase.changed().await.ok()?;
-            Some(((), phase))
+            let failure = match &*phase.borrow_and_update() {
+                Phase::Failed(error) => Some(error.clone()),
+                _ => None,
+            };
+            Some((failure, phase))
         })
     }
 

@@ -28,13 +28,13 @@ use paseo_protocol::{
     PluginRegistryListRequestPayload, PluginRegistryListResponsePayload,
     PluginRemoveResponsePayload, PluginRequirements as ProtocolPluginRequirements,
     PluginRpcInvokeRequestPayload, PluginRpcInvokeResponsePayload,
-    PluginRpcSubscribeRequestPayload, PluginSourceIdentity, PluginSourceInstallRequestPayload,
-    PluginSourceKind, PluginSourceUpdateApplyRequestPayload,
+    PluginRpcSubscribeRequestPayload, PluginSetRequiredRequestPayload, PluginSourceIdentity,
+    PluginSourceInstallRequestPayload, PluginSourceKind, PluginSourceUpdateApplyRequestPayload,
     PluginSourceUpdatePreviewRequestPayload, PluginStatus, PluginUpdateApply,
     PluginUpdateApplyOutcome, PluginUpdatePreview, PluginUpdateResponse, SessionOutboundMessage,
 };
 use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use super::events::EventSources;
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
@@ -76,6 +76,7 @@ pub(crate) enum PluginRequest {
     UpdateApply(Box<PluginSourceUpdateApplyRequestPayload>),
     CatalogGet(Box<PluginCatalogGetRequestPayload>),
     Enable(Box<PluginIdRequestPayload>),
+    SetRequired(Box<PluginSetRequiredRequestPayload>),
     Disable(Box<PluginIdRequestPayload>),
     Reload(Box<PluginIdRequestPayload>),
     Remove(Box<PluginIdRequestPayload>),
@@ -104,6 +105,9 @@ pub(crate) struct PluginService {
     plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     runtime: Arc<PluginRuntimeController>,
     shutting_down: AtomicBool,
+    exits: AsyncMutex<mpsc::UnboundedReceiver<(String, String)>>,
+    /// Why the daemon must stop because of a required plugin.
+    required_failure: watch::Sender<Option<String>>,
 }
 
 impl EventSources {
@@ -140,10 +144,12 @@ impl PluginService {
         daemon_config: super::daemon_config::DaemonConfigStore,
         agent: super::agent::AgentService,
     ) -> Self {
+        let (exit_sender, exits) = mpsc::unbounded_channel();
         let runtime = Arc::new(PluginRuntimeController::new(
             events,
             Some(agent),
             Some(paseo_home.join("plugin-settings")),
+            exit_sender,
         ));
         runtime_controller::worktree::register(&paseo_home, &runtime);
         Self {
@@ -154,6 +160,8 @@ impl PluginService {
             plugin_lifecycles: StdMutex::new(HashMap::new()),
             runtime,
             shutting_down: AtomicBool::new(false),
+            exits: AsyncMutex::new(exits),
+            required_failure: watch::channel(None).0,
         }
     }
 
@@ -465,6 +473,29 @@ impl PluginService {
                     }
                 }
             }
+            PluginRequest::SetRequired(payload) => {
+                let plugin_id = payload.plugin_id.to_string();
+                match self.set_plugin_required(&plugin_id, payload.required).await {
+                    Ok(plugin) => {
+                        ctx.send_session(SessionOutboundMessage::PluginSetRequiredResponse {
+                            payload: Box::new(PluginMutationResponsePayload {
+                                request_id: payload.request_id.clone(),
+                                plugin,
+                            }),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(
+                            ctx,
+                            "plugin.set_required.request",
+                            &payload.request_id,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
             PluginRequest::Disable(payload) => {
                 let plugin_id = payload.plugin_id.to_string();
                 match self.disable_plugin(&plugin_id).await {
@@ -586,6 +617,89 @@ impl PluginService {
             }
         }
         Ok(())
+    }
+
+    /// Starts every plugin and checks the required ones, when there are any.
+    pub(crate) async fn start_required_plugins(&self) -> Result<(), String> {
+        // The background start reports a configuration it cannot read.
+        let Ok(config) = self.read_config().await else {
+            return Ok(());
+        };
+        let required = config
+            .plugins
+            .iter()
+            .flatten()
+            .filter(|(_, source)| source.is_enabled_required())
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        if required.is_empty() {
+            return Ok(());
+        }
+        if config.plugins_enabled != Some(true) {
+            return Err(format!(
+                "Required plugin{} failed to start because plugins are disabled: {}. Enable plugins with \"paseo daemon config set pluginsEnabled true\", or clear the required flag with \"{}\" or in config.json.",
+                if required.len() == 1 { "" } else { "s" },
+                required.join(", "),
+                unrequire_command(&required),
+            ));
+        }
+        self.start_configured_plugins().await;
+        let failed = required
+            .into_iter()
+            .map(|id| (id, self.runtime.status(id)))
+            .filter(|(_, runtime)| runtime.status != PluginRuntimeStatus::Running)
+            .collect::<Vec<_>>();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let ids = failed.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let details = failed
+            .iter()
+            .map(|(id, runtime)| {
+                let error = runtime.error.as_deref().unwrap_or("plugin did not start");
+                format!("{id} ({error})")
+            })
+            .collect::<Vec<_>>();
+        Err(format!(
+            "Required plugin{} failed to start: {}. Fix the plugin, or clear the required flag with \"{}\" or in config.json.",
+            if ids.len() == 1 { "" } else { "s" },
+            details.join("; "),
+            unrequire_command(&ids),
+        ))
+    }
+
+    /// Resolves when a required plugin is gone and the daemon must stop.
+    pub(crate) async fn required_failure(&self) -> String {
+        let mut failure = self.required_failure.subscribe();
+        let mut exits = self.exits.lock().await;
+        loop {
+            let exit = tokio::select! {
+                message = async {
+                    let failure = failure.wait_for(Option::is_some).await;
+                    failure.expect("the service keeps the failure channel open").clone()
+                } => return message.expect("wait_for matched a failure"),
+                exit = exits.recv() => exit,
+            };
+            let (id, reason) = exit.expect("the runtime keeps the exit channel open");
+            if self.runtime.status(&id).status != PluginRuntimeStatus::Running {
+                self.fail_if_required(&id, &reason).await;
+            }
+        }
+    }
+
+    async fn fail_if_required(&self, plugin_id: &str, reason: &str) {
+        let required = !self.shutting_down.load(AtomicOrdering::SeqCst)
+            && self.daemon_config.requires_plugin(plugin_id).await;
+        if required {
+            self.required_failure.send_if_modified(|failure| {
+                let first = failure.is_none();
+                failure.get_or_insert_with(|| format!(
+                    "Required plugin \"{plugin_id}\" stopped unexpectedly ({reason}). Stopping daemon to fail closed. Fix the plugin, or clear the required flag with \"{}\" or in config.json.",
+                    unrequire_command(&[plugin_id]),
+                ));
+                first
+            });
+        }
     }
 
     pub(crate) async fn start_configured_plugins(&self) {
@@ -801,6 +915,7 @@ impl PluginService {
                 source: "directory".to_owned(),
                 path: directory.clone(),
                 enabled: Some(true),
+                required: None,
             };
             config
                 .plugins
@@ -963,6 +1078,7 @@ impl PluginService {
                             source: "directory".to_owned(),
                             path: placed.directory.to_string_lossy().into_owned(),
                             enabled: Some(true),
+                            required: None,
                         };
                         config
                             .plugins
@@ -1242,6 +1358,7 @@ impl PluginService {
             && is_running
             && let Err(error) = self.runtime.stop(&plugin_id).await
         {
+            self.fail_if_required(&plugin_id, &error).await;
             sources.discard(&placed).await;
             return Err(OperationError::upstream(error));
         }
@@ -1253,6 +1370,9 @@ impl PluginService {
             let recovery = self
                 .restore_previous_runtime(&plugin_id, &source.path, is_running, should_activate)
                 .await;
+            if recovery.is_err() || !is_running {
+                self.fail_if_required(&plugin_id, &error.message).await;
+            }
             sources.discard(&placed).await;
             return Err(update_rollback_error(error, recovery));
         }
@@ -1276,6 +1396,9 @@ impl PluginService {
                 let recovery = self
                     .restore_previous_runtime(&plugin_id, &source.path, is_running, should_activate)
                     .await;
+                if should_activate && (recovery.is_err() || !is_running) {
+                    self.fail_if_required(&plugin_id, &error.message).await;
+                }
                 sources.discard(&placed).await;
                 return Err(update_rollback_error(error, recovery));
             }
@@ -1337,7 +1460,7 @@ impl PluginService {
         let gate = self.daemon_config.plugin_read_guard().await;
         let lifecycle = self.plugin_lifecycle(plugin_id);
         let _operation = lifecycle.lock().await;
-        let (config, source) = {
+        let (config, mut source) = {
             let _config_write = self.config_lifecycle.lock().await;
             let mut config = self.read_config().await?;
             let mut source = require_source(&config, plugin_id)?;
@@ -1352,8 +1475,32 @@ impl PluginService {
         };
 
         if config.plugins_enabled == Some(true) {
-            self.start_plugin_runtime(plugin_id, Path::new(&source.path))
-                .await?;
+            let started = self
+                .start_plugin_runtime(plugin_id, Path::new(&source.path))
+                .await;
+            if let Err(error) = started {
+                // A required plugin that stays enabled would keep the daemon from starting.
+                if source.required == Some(true)
+                    && self.runtime.status(plugin_id).status != PluginRuntimeStatus::Running
+                {
+                    source.enabled = Some(false);
+                    match self.save_source(plugin_id, &source, &gate).await {
+                        Ok(_) => {
+                            self.daemon_config
+                                .plugin_applied(plugin_id, Some(&source))
+                                .await;
+                        }
+                        Err(_) => {
+                            source.enabled = Some(true);
+                            self.daemon_config
+                                .plugin_applied(plugin_id, Some(&source))
+                                .await;
+                            self.fail_if_required(plugin_id, &error.message).await;
+                        }
+                    }
+                }
+                return Err(error);
+            }
         } else {
             self.runtime.clear_failure(plugin_id);
             self.runtime.events.catalog_changed(plugin_id).await;
@@ -1373,6 +1520,74 @@ impl PluginService {
         Ok(item)
     }
 
+    async fn save_source(
+        &self,
+        plugin_id: &str,
+        source: &PluginSourceConfig,
+        gate: &ConfigReadGuard,
+    ) -> Result<PersistedConfig, OperationError> {
+        let _config_write = self.config_lifecycle.lock().await;
+        let mut config = self.read_config().await?;
+        require_source(&config, plugin_id)?;
+        config
+            .plugins
+            .get_or_insert_default()
+            .insert(plugin_id.to_owned(), source.clone());
+        self.save_config(&config, gate.clone()).await?;
+        Ok(config)
+    }
+
+    async fn set_plugin_required(
+        &self,
+        plugin_id: &str,
+        required: bool,
+    ) -> Result<PluginListItem, OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
+        let lifecycle = self.plugin_lifecycle(plugin_id);
+        let _operation = lifecycle.lock().await;
+        let config = self.read_config().await?;
+        let mut source = require_source(&config, plugin_id)?;
+        let running = || self.runtime.status(plugin_id).status == PluginRuntimeStatus::Running;
+        if required {
+            if config.plugins_enabled != Some(true) {
+                return Err(OperationError::upstream(
+                    "Cannot mark a plugin as required while plugins are disabled",
+                ));
+            }
+            if source.enabled == Some(false) {
+                return Err(OperationError::upstream(format!(
+                    "Cannot mark disabled plugin \"{plugin_id}\" as required; enable it first"
+                )));
+            }
+            if !running() {
+                return Err(OperationError::upstream(format!(
+                    "Cannot mark failed plugin \"{plugin_id}\" as required; fix and reload it first"
+                )));
+            }
+        }
+        source.required = required.then_some(true);
+        let config = self.save_source(plugin_id, &source, &gate).await?;
+        self.daemon_config
+            .plugin_applied(plugin_id, Some(&source))
+            .await;
+        if required && !running() {
+            self.fail_if_required(plugin_id, "Plugin exited while being marked as required")
+                .await;
+            return Err(OperationError::upstream(format!(
+                "Required plugin \"{plugin_id}\" exited while saving configuration; daemon is shutting down"
+            )));
+        }
+        self.runtime.events.catalog_changed(plugin_id).await;
+        let manifest = self.read_manifest_for_list(&source.path).await;
+        self.list_item_for(
+            plugin_id,
+            &source,
+            config.plugins_enabled == Some(true),
+            manifest.as_ref(),
+        )
+        .await
+    }
+
     async fn disable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
         let gate = self.daemon_config.plugin_read_guard().await;
         let lifecycle = self.plugin_lifecycle(plugin_id);
@@ -1382,6 +1597,7 @@ impl PluginService {
             let mut config = self.read_config().await?;
             let mut source = require_source(&config, plugin_id)?;
             source.enabled = Some(false);
+            source.required = None;
             config
                 .plugins
                 .as_mut()
@@ -1452,13 +1668,25 @@ impl PluginService {
             return Err(OperationError::upstream("Plugins are globally disabled"));
         }
 
+        if self.daemon_config.requires_plugin(plugin_id).await {
+            // Keep the running plugin when its replacement cannot even be built.
+            let compiled = compile_plugin(&source.path).await?;
+            validate_manifest_compatibility(&compiled.manifest)?;
+        }
         self.runtime.clear_failure(plugin_id);
-        self.runtime
-            .stop(plugin_id)
-            .await
-            .map_err(OperationError::upstream)?;
-        self.start_plugin_runtime(plugin_id, Path::new(&source.path))
-            .await?;
+        let restarted = async {
+            self.runtime
+                .stop(plugin_id)
+                .await
+                .map_err(OperationError::upstream)?;
+            self.start_plugin_runtime(plugin_id, Path::new(&source.path))
+                .await
+        }
+        .await;
+        if let Err(error) = restarted {
+            self.fail_if_required(plugin_id, &error.message).await;
+            return Err(error);
+        }
         let manifest = self.read_manifest_for_list(&source.path).await;
         let item = self
             .list_item_for(
@@ -1645,6 +1873,7 @@ impl PluginService {
             description: manifest.and_then(|manifest| manifest.description.clone()),
             path: source.path.clone(),
             enabled,
+            required: Some(source.required == Some(true)),
             status,
             source: source_kind,
             npm: None,
@@ -1807,6 +2036,14 @@ fn managed_source_options(config: &PersistedConfig) -> ManagedSourceOptions {
             registries,
         },
     }
+}
+
+fn unrequire_command(ids: &[&str]) -> String {
+    let id = match ids {
+        [id] => id,
+        _ => "<id>",
+    };
+    format!("paseo plugin unrequire {id} --offline")
 }
 
 fn require_source(

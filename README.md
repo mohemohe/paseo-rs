@@ -141,6 +141,8 @@ target/debug/paseo-rs plugin logs local-example
 
 Write a relative directory with a leading `./` or `../`; the daemon loads the plugin from that directory in place. Other sources are fetched by the daemon host: `owner/slug` or `host/owner/slug` from a plugin registry, `git:owner/repo` or a Git URL (`--ref` picks a branch, tag or commit), and `npm:package`. `plugin update <id>` or `--all` shows what would change and asks before installing it. Installation prints a trust warning: plugin server code runs unsandboxed on the daemon host, so only install plugins you trust.
 
+`plugin require <id>` makes the daemon depend on a plugin: the daemon does not start without it, and stops when it exits unexpectedly or fails to restart. Disabling or removing the plugin clears the requirement. When the daemon is stopped, `plugin unrequire <id> --offline` edits `config.json` directly.
+
 ### 5. Launch the desktop app
 
 ```sh
@@ -236,7 +238,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
 - `usage [ls] [--agent <id>] [--refresh]`
 - `usage inspect <report-id> [--refresh]`
-- `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>] [--ref <ref>]`, `plugin update <id>|--all [--check] [--yes] [--ref <ref>|--version <version>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`
+- `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>] [--server-only]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>] [--ref <ref>]`, `plugin update <id>|--all [--check] [--yes] [--ref <ref>|--version <version>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`, `plugin require <id> [--offline]`, `plugin unrequire <id> [--offline]`
 
 `agent ls` lists active agents across directories without filtering by the current directory. `--global` drops the active scope. `--background` includes background agents and agents in background workspaces. `--all` also includes archived agents. Both inclusion flags require the host feature `backgroundWorkspaces`. JSON rows include `background` and, when supplied, `backgroundWork` and `waitingOn`.
 

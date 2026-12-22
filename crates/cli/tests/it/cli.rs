@@ -304,6 +304,37 @@ async fn freshly_initialized_plugin_installs_without_manifest_changes() {
     assert_success(&output, &install);
 }
 
+#[test]
+fn a_plugin_is_required_offline_only_on_request() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.json");
+    fs::write(
+        &config,
+        json!({"version":1,"plugins":{"demo":{"source":"directory","path":"/demo"}}}).to_string(),
+    )
+    .unwrap();
+    let output = run_cli(home.path(), &["plugin", "require", "demo"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr_text(&output).contains("paseo plugin require demo --offline"));
+    let saved = || -> Value {
+        let config: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        config["plugins"]["demo"].clone()
+    };
+    for (command, required) in [("require", true), ("unrequire", false)] {
+        let args = ["--json", "plugin", command, "demo", "--offline"];
+        let output = run_cli(home.path(), &args);
+        assert_success(&output, &args);
+        let plugin: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            plugin,
+            json!({"id":"demo","path":"/demo","enabled":true,"required":required})
+        );
+        assert_eq!(saved()["required"] == true, required);
+    }
+    let output = run_cli(home.path(), &["plugin", "require", "absent", "--offline"]);
+    assert!(stderr_text(&output).contains("Plugin is not configured: absent"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_and_plugin_commands_use_the_running_daemon() {
     let home = tempfile::tempdir().expect("create temporary paseo home");
@@ -388,7 +419,7 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     let list_json: Value = serde_json::from_str(&stdout_text(&list_output))
         .expect("plugin ls --json should be valid JSON");
     assert_eq!(list_json, json!([enabled]));
-    assert!(list_json[0].get("required").is_none());
+    assert_eq!(list_json[0]["required"], false);
 
     let args = ["plugin", "ls"];
     let table = run_cli_async(home.path(), &args).await;
@@ -401,6 +432,7 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
             "PLUGIN",
             "STATUS",
             "ENABLED",
+            "REQUIRED",
             "SOURCE",
             "REVISION",
             "DIRECTORY",
@@ -414,6 +446,18 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     let logs_json: Value = serde_json::from_str(&stdout_text(&logs_output))
         .expect("plugin logs --json should be valid JSON");
     assert!(logs_json.is_array(), "{logs_json}");
+
+    for (command, required) in [("require", true), ("unrequire", false)] {
+        let args = ["--json", "plugin", command, "local-example"];
+        let output = run_cli_async(home.path(), &args).await;
+        assert_success(&output, &args);
+        let plugin: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plugin["required"], required);
+    }
+    let args = ["plugin", "require", "local-example", "--offline"];
+    let output = run_cli_async(home.path(), &args).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr_text(&output).contains("Daemon is running; omit --offline"));
 
     let args = ["--json", "plugin", "remove", "local-example"];
     let remove_output = run_cli_async(home.path(), &args).await;

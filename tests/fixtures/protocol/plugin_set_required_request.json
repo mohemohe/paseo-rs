@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"plugin.set_required.request","requestId":"pr1","pluginId":"example","required":true}}

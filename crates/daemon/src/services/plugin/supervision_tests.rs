@@ -110,7 +110,9 @@ async fn killed_child_logs_and_rejects_pending_requests() {
     let Some(host) = test_host("killed_child_logs_and_rejects_pending_requests") else {
         return;
     };
-    let controller = PluginRuntimeController::with_test_host(host);
+    let mut controller = PluginRuntimeController::with_test_host(host);
+    let (exits, mut exited) = mpsc::unbounded_channel();
+    controller.exits = exits;
     let pid = start_busy(&controller).await;
     assert_eq!(
         increment(&controller, 41).await.unwrap(),
@@ -131,6 +133,13 @@ async fn killed_child_logs_and_rejects_pending_requests() {
         "{logs:?}"
     );
     assert_eq!(controller.status(ID).status, PluginRuntimeStatus::Failed);
+    assert_eq!(
+        exited.recv().await,
+        Some((
+            ID.to_owned(),
+            "Plugin process exited: local-example".to_owned()
+        ))
+    );
     assert!(increment(&controller, 6).await.is_err());
     controller.stop_all().await;
 }

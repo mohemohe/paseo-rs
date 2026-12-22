@@ -576,6 +576,19 @@ pub struct PluginSourceConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub enabled: Option<bool>,
+    /// The daemon neither starts nor keeps running without this plugin.
+    #[serde(
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub required: Option<bool>,
+}
+
+impl PluginSourceConfig {
+    pub fn is_enabled_required(&self) -> bool {
+        self.enabled != Some(false) && self.required == Some(true)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

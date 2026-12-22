@@ -165,6 +165,10 @@ async fn run_foreground(
                 false
             }
             _ = handle.wait_shutdown_request() => false,
+            message = handle.wait_fatal() => {
+                let _ = handle.shutdown().await;
+                return Err(CliError::new("DAEMON_FAILED", message));
+            }
             request = handle.wait_restart_request() => {
                 println!("daemon restart requested (reason: {:?})", request.reason);
                 true

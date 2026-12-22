@@ -1629,6 +1629,8 @@ pub enum SessionInboundMessage {
     PluginReload(Box<PluginIdRequestPayload>),
     #[serde(rename = "plugin.enable.request")]
     PluginEnable(Box<PluginIdRequestPayload>),
+    #[serde(rename = "plugin.set_required.request")]
+    PluginSetRequired(Box<PluginSetRequiredRequestPayload>),
     #[serde(rename = "plugin.disable.request")]
     PluginDisable(Box<PluginIdRequestPayload>),
     #[serde(rename = "plugin.remove.request")]
@@ -2368,6 +2370,10 @@ pub enum SessionOutboundMessage {
     },
     #[serde(rename = "plugin.enable.response")]
     PluginEnableResponse {
+        payload: Box<PluginMutationResponsePayload>,
+    },
+    #[serde(rename = "plugin.set_required.response")]
+    PluginSetRequiredResponse {
         payload: Box<PluginMutationResponsePayload>,
     },
     #[serde(rename = "plugin.disable.response")]
@@ -3599,6 +3605,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "plugins"
             | "pluginManagement"
             | "pluginLogs"
+            | "pluginRequired"
             | "pluginGitManagement"
             | "pluginSourceInstallation"
             | "pluginSourceUpdates"
@@ -5360,6 +5367,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "plugin.rpc.subscribe.request"
                         | "plugin.reload.request"
                         | "plugin.enable.request"
+                        | "plugin.set_required.request"
                         | "plugin.disable.request"
                         | "plugin.remove.request"
                         | "workspace.pin.set.request"
@@ -5633,6 +5641,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "plugin.rpc.closed"
                     | "plugin.reload.response"
                     | "plugin.enable.response"
+                    | "plugin.set_required.response"
                     | "plugin.disable.response"
                     | "plugin.remove.response"
                     | "workspace.pin.set.response"
@@ -6114,6 +6123,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::PluginEnable(payload)
         | SessionInboundMessage::PluginDisable(payload)
         | SessionInboundMessage::PluginRemove(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PluginSetRequired(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => Some(&payload.request_id),
         SessionInboundMessage::SessionEventsSetSubscription(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineAppend(payload) => Some(&payload.request_id),

@@ -262,6 +262,19 @@ impl DaemonConfigStore {
         }
     }
 
+    /// Whether the running daemon depends on this plugin. Edits of `config.json` do not count
+    /// until a restart, even after a reload.
+    pub(super) async fn requires_plugin(&self, id: &str) -> bool {
+        let state = self.state.lock().await;
+        state.plugins_enabled
+            && state
+                .startup
+                .plugins
+                .as_ref()
+                .and_then(|plugins| plugins.get(id))
+                .is_some_and(paseo_core::config::PluginSourceConfig::is_enabled_required)
+    }
+
     pub(crate) async fn get(&self, ctx: &SessionContext, id: String) {
         self.handle(ctx, id, Operation::Get, None, None).await;
     }
@@ -372,6 +385,9 @@ impl DaemonConfigStore {
                     {
                         paseo_core::config::validate_listen_syntax(listen)
                             .map_err(|reason| format!("Invalid daemon.listen: {reason}"))?;
+                    }
+                    if doc.persisted.plugins_enabled != Some(true) {
+                        patch::may_disable_plugins(&json!(state.startup.plugins))?;
                     }
                     toggle =
                         state.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false);
@@ -565,6 +581,9 @@ impl Snapshots {
         patch::apply(&mut doc.raw, &patch, &doc.view)?;
         let (data, parsed) = doc.validated_data()?;
         let next = wire_config(&parsed);
+        if self.plugins_enabled && next["pluginsEnabled"] != true {
+            patch::may_disable_plugins(&json!(self.startup.plugins))?;
+        }
         let before = json!(doc.persisted);
         let persisted = json!(parsed);
         let changed = next != doc.view;

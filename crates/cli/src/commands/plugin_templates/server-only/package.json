@@ -1,0 +1,22 @@
+{
+  "name": "{{id}}",
+  "private": true,
+  "version": "0.0.0",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "index.server.ts",
+    "index.server.tsx",
+    "server/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.22.0",
+    "@types/node": "^20.9.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

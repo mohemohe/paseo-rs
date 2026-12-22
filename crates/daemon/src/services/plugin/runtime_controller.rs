@@ -17,7 +17,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::paseo::PaseoDelivery;
@@ -223,11 +223,13 @@ pub(crate) struct PluginRuntimeController {
     host: Host,
     rpc_timeout: Duration,
     inflight_starts: InFlightStartTracker,
+    /// Receives the ID and reason of each running plugin that exits on its own.
+    exits: mpsc::UnboundedSender<(String, String)>,
 }
 
 impl Default for PluginRuntimeController {
     fn default() -> Self {
-        Self::new(Arc::default(), None, None)
+        Self::new(Arc::default(), None, None, mpsc::unbounded_channel().0)
     }
 }
 
@@ -244,6 +246,7 @@ impl PluginRuntimeController {
         events: Arc<EventSources>,
         agent: Option<crate::services::agent::AgentService>,
         settings_root: Option<PathBuf>,
+        exits: mpsc::UnboundedSender<(String, String)>,
     ) -> Self {
         Self {
             agent,
@@ -260,6 +263,7 @@ impl PluginRuntimeController {
             host: Host::discover(),
             rpc_timeout: PLUGIN_RPC_TIMEOUT,
             inflight_starts: InFlightStartTracker::default(),
+            exits,
         }
     }
 
@@ -444,9 +448,13 @@ impl PluginRuntimeController {
             .await?;
             let changes = process.phase_changes();
             let events = Arc::clone(&self.events);
+            let exits = self.exits.clone();
             tokio::spawn(async move {
                 tokio::pin!(changes);
-                while changes.next().await.is_some() {
+                while let Some(failure) = changes.next().await {
+                    if let Some(reason) = failure {
+                        let _ = exits.send((plugin_id.clone(), reason));
+                    }
                     events.catalog_changed(&plugin_id).await;
                 }
             });
@@ -1199,6 +1207,7 @@ impl PluginRuntimeController {
             format!("[paseo] {message}"),
         );
         self.reject_pending(plugin_id, &message);
+        let _ = self.exits.send((plugin_id.to_owned(), message));
         let events = Arc::clone(&self.events);
         let id = plugin_id.to_owned();
         tokio::spawn(async move { events.catalog_changed(&id).await });

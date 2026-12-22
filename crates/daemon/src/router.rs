@@ -1382,6 +1382,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginRpcSubscribe(_)
         | SessionInboundMessage::PluginReload(_)
         | SessionInboundMessage::PluginEnable(_)
+        | SessionInboundMessage::PluginSetRequired(_)
         | SessionInboundMessage::PluginDisable(_)
         | SessionInboundMessage::PluginRemove(_) => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
@@ -1666,6 +1667,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PluginRpcSubscribe(_) => "plugin.rpc.subscribe.request",
         SessionInboundMessage::PluginReload(_) => "plugin.reload.request",
         SessionInboundMessage::PluginEnable(_) => "plugin.enable.request",
+        SessionInboundMessage::PluginSetRequired(_) => "plugin.set_required.request",
         SessionInboundMessage::PluginDisable(_) => "plugin.disable.request",
         SessionInboundMessage::PluginRemove(_) => "plugin.remove.request",
         SessionInboundMessage::WorkspacePinSet { .. } => "workspace.pin.set.request",
@@ -1900,6 +1902,7 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::PluginRpcSubscribe(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginReload(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginEnable(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::PluginSetRequired(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginDisable(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::PluginRemove(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::WorkspacePinSet { request_id, .. }
@@ -2477,6 +2480,12 @@ fn request_handler(
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Enable(payload))
+                .await;
+        }
+        SessionInboundMessage::PluginSetRequired(payload) => {
+            services
+                .plugin
+                .handle(&ctx, PluginRequest::SetRequired(payload))
                 .await;
         }
         SessionInboundMessage::PluginDisable(payload) => {

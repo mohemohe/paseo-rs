@@ -128,6 +128,12 @@ pub struct PluginListItem {
     pub description: Option<String>,
     pub path: String,
     pub enabled: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub required: Option<bool>,
     pub status: PluginStatus,
     #[serde(
         default,
@@ -401,6 +407,14 @@ pub struct PluginRpcSubscribeRequestPayload {
 pub struct PluginIdRequestPayload {
     pub request_id: String,
     pub plugin_id: PluginId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSetRequiredRequestPayload {
+    pub request_id: String,
+    pub plugin_id: PluginId,
+    pub required: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

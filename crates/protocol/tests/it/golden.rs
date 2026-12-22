@@ -220,6 +220,8 @@ fn golden_plugin_frames_roundtrip() {
     assert_outbound_roundtrip("plugin_rpc_closed.json");
     assert_inbound_roundtrip("plugin_enable_request.json");
     assert_outbound_roundtrip("plugin_enable_response.json");
+    assert_inbound_roundtrip("plugin_set_required_request.json");
+    assert_outbound_roundtrip("plugin_set_required_response.json");
 }
 
 #[test]

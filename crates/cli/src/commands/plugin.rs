@@ -2,13 +2,15 @@ use clap::{Arg, ArgAction, Command};
 use paseo_core::paths::{looks_like_definite_windows_path, resolve_path_string};
 use paseo_protocol::{
     NonEmptyString, PluginId, PluginIdRequestPayload, PluginListItem, PluginListRequestPayload,
-    PluginLogEntry, PluginLogsGetRequestPayload, PluginSourceIdentity,
-    PluginSourceInstallRequestPayload, PluginStatus, SessionInboundMessage, SessionOutboundMessage,
+    PluginLogEntry, PluginLogsGetRequestPayload, PluginSetRequiredRequestPayload,
+    PluginSourceIdentity, PluginSourceInstallRequestPayload, PluginStatus, SessionInboundMessage,
+    SessionOutboundMessage,
 };
 
 use crate::client::new_request_id;
+use crate::commands::daemon::live_lock;
 use crate::commands::daemon_request;
-use crate::home::{GlobalOptions, expand_user_path};
+use crate::home::{DaemonTarget, GlobalOptions, expand_user_path, select_daemon_target};
 use crate::output::{CliError, QuietId, print_output, print_table};
 
 pub fn command() -> Command {
@@ -34,6 +36,12 @@ pub fn command() -> Command {
                     Arg::new("id")
                         .long("id")
                         .help("Manifest plugin ID (defaults to the directory name)"),
+                )
+                .arg(
+                    Arg::new("server-only")
+                        .long("server-only")
+                        .action(ArgAction::SetTrue)
+                        .help("Create a server-only plugin without client UI files or React dependencies"),
                 ),
         )
         .subcommand(
@@ -63,6 +71,25 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(super::plugin_update::command());
+    for (name, about) in [
+        (
+            "require",
+            "Mark a plugin as required for the daemon to start and stay running",
+        ),
+        ("unrequire", "Clear the required flag from a plugin"),
+    ] {
+        plugin = plugin.subcommand(
+            Command::new(name)
+                .about(about)
+                .arg(Arg::new("id").index(1).required(true))
+                .arg(
+                    Arg::new("offline")
+                        .long("offline")
+                        .action(ArgAction::SetTrue)
+                        .help("Edit local config.json directly when the daemon is stopped"),
+                ),
+        );
+    }
     for action in ["enable", "disable", "reload", "remove"] {
         plugin = plugin.subcommand(
             Command::new(action)
@@ -87,7 +114,17 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
             args.get_one::<String>("directory")
                 .expect("required directory"),
             args.get_one::<String>("id").map(String::as_str),
+            args.get_flag("server-only"),
         ),
+        Some((name @ ("require" | "unrequire"), args)) => {
+            set_required(
+                required_id(args)?,
+                name == "require",
+                args.get_flag("offline"),
+                global,
+            )
+            .await
+        }
         Some(("install", submatches)) => install(submatches, global).await,
         Some(("update", submatches)) => super::plugin_update::run(submatches, global).await,
         Some(("enable", submatches)) => {
@@ -239,6 +276,122 @@ async fn mutate(
     print_plugin(&payload.plugin)
 }
 
+async fn set_required(
+    plugin_id: &str,
+    required: bool,
+    offline: bool,
+    global: &GlobalOptions,
+) -> Result<(), CliError> {
+    let plugin_id = validated_plugin_id(plugin_id)?;
+    let target = select_daemon_target(global, false)?;
+    if offline {
+        let DaemonTarget::Instance { home } = &target else {
+            return Err(CliError::new(
+                "LOCAL_OPERATION",
+                "Offline plugin configuration requires a local daemon (--home), not --host",
+            ));
+        };
+        return set_required_offline(home, &plugin_id, required);
+    }
+    let mut client = match super::agent::connect(global).await {
+        Ok(client) => client,
+        Err(error) => {
+            if let DaemonTarget::Instance { home } = &target
+                && matches!(live_lock(home), Ok(None))
+            {
+                let subcommand = if required { "require" } else { "unrequire" };
+                return Err(CliError::new(
+                    "DAEMON_NOT_RUNNING",
+                    format!(
+                        "Daemon is not running. Pass --offline to edit config.json directly: paseo plugin {subcommand} {plugin_id} --offline"
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+    };
+    let supported = client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get("pluginRequired"))
+        == Some(&serde_json::Value::Bool(true));
+    let result = if supported {
+        let request_id = new_request_id();
+        let message =
+            SessionInboundMessage::PluginSetRequired(Box::new(PluginSetRequiredRequestPayload {
+                request_id: request_id.clone(),
+                plugin_id,
+                required,
+            }));
+        client
+            .request(message, &request_id)
+            .await
+            .map_err(crate::client::ClientError::into_cli_error)
+    } else {
+        Err(CliError::new(
+            "DAEMON_UPDATE_REQUIRED",
+            "Update the host to configure required plugins.",
+        ))
+    };
+    client.close().await;
+    let SessionOutboundMessage::PluginSetRequiredResponse { payload } = result? else {
+        return Err(unexpected_response("plugin.set_required.response"));
+    };
+    print_plugin(&payload.plugin)
+}
+
+fn set_required_offline(
+    home: &std::path::Path,
+    plugin_id: &PluginId,
+    required: bool,
+) -> Result<(), CliError> {
+    if live_lock(home)?.is_some() {
+        return Err(CliError::new(
+            "DAEMON_RUNNING",
+            "Daemon is running; omit --offline to update the running daemon.",
+        ));
+    }
+    let config_error = |error: paseo_core::ConfigError| CliError::unknown(error.to_string());
+    let id = plugin_id.as_str();
+    let mut config = paseo_core::read_persisted_config(home, true).map_err(config_error)?;
+    let Some(source) = config
+        .plugins
+        .as_mut()
+        .and_then(|plugins| plugins.get_mut(id))
+    else {
+        return Err(CliError::new(
+            "PLUGIN_NOT_FOUND",
+            format!("Plugin is not configured: {id}"),
+        ));
+    };
+    source.required = required.then_some(true);
+    let (path, enabled) = (source.path.clone(), source.enabled != Some(false));
+    paseo_core::save_persisted_config(home, &config).map_err(config_error)?;
+    let value =
+        serde_json::json!({"id": id, "path": path, "enabled": enabled, "required": required});
+    print_output(&value, QuietId::Field("id"), || {
+        print_table(
+            &[
+                ("PLUGIN", 20),
+                ("ENABLED", 8),
+                ("REQUIRED", 9),
+                ("DIRECTORY", 40),
+            ],
+            &[vec![
+                id.to_owned(),
+                yes_no(enabled).to_owned(),
+                yes_no(required).to_owned(),
+                path.clone(),
+            ]],
+        );
+    })
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
 async fn remove(plugin_id: &str, global: &GlobalOptions) -> Result<(), CliError> {
     let mut plugin = fetch_plugin(plugin_id, global).await?;
     let plugin_id = plugin.id.clone();
@@ -386,7 +539,8 @@ fn print_plugin_table(plugins: &[PluginListItem]) {
             vec![
                 plugin.id.as_str().to_owned(),
                 plugin_status(plugin.status).to_owned(),
-                if plugin.enabled { "yes" } else { "no" }.to_owned(),
+                yes_no(plugin.enabled).to_owned(),
+                yes_no(plugin.required == Some(true)).to_owned(),
                 installation
                     .map(|i| format_identity(&i.identity))
                     .unwrap_or_else(|| "-".to_owned()),
@@ -404,6 +558,7 @@ fn print_plugin_table(plugins: &[PluginListItem]) {
             ("PLUGIN", 20),
             ("STATUS", 10),
             ("ENABLED", 8),
+            ("REQUIRED", 9),
             ("SOURCE", 40),
             ("REVISION", 16),
             ("DIRECTORY", 40),

@@ -535,6 +535,139 @@ async fn registry_requests_report_validation_and_transport_errors_without_networ
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_plugin_keeps_the_daemon_from_running_without_it() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let plugin = root.path().join("local-example");
+    let path = copy_local_plugin(&plugin);
+    let source = |required: bool| json!({"source": "directory", "path": path, "enabled": true, "required": required});
+    let write = |enabled: bool, required: bool| {
+        write_config(
+            &home,
+            json!({"version": 1, "pluginsEnabled": enabled, "plugins": {"local-example": source(required)}}),
+        )
+    };
+    write(false, true);
+    let error = bounded(start_daemon(daemon_config(&home)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("because plugins are disabled: local-example")
+            && error.contains("paseo plugin unrequire local-example --offline"),
+        "{error}"
+    );
+
+    write(true, false);
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    let set_required = |required: bool| {
+        let mut request =
+            plugin_id_request("plugin.set_required.request", "require", "local-example");
+        request["required"] = json!(required);
+        request
+    };
+    // Plugins start in the background when none is required.
+    let plugin_item = loop {
+        send_session_message(&mut client, set_required(true)).await;
+        match receive_session_message(&mut client).await {
+            SessionOutboundMessage::PluginSetRequiredResponse { payload } => break payload.plugin,
+            SessionOutboundMessage::RpcError { payload } => {
+                assert!(payload.error.contains("fix and reload it first"));
+                receive_text(&mut client).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("expected a required plugin, received {other:?}"),
+        }
+    };
+    assert_eq!(plugin_item.required, Some(true));
+    assert_eq!(
+        read_config(&home)["plugins"]["local-example"]["required"],
+        true
+    );
+
+    // Only the plugin commands may change it from here on.
+    for (config, expected) in [
+        (
+            json!({"pluginsEnabled": false}),
+            "Cannot disable plugins while required plugins are enabled",
+        ),
+        (
+            json!({"plugins": {"local-example": source(false)}}),
+            "use plugin.set_required instead",
+        ),
+        (json!({"plugins": {}}), "use plugin.set_required instead"),
+    ] {
+        send_session_message(
+            &mut client,
+            json!({"type": "set_daemon_config_request", "requestId": "set", "config": config}),
+        )
+        .await;
+        let error = receive_rpc_error_and_activity(&mut client).await.error;
+        assert!(error.contains(expected), "{error}");
+    }
+
+    // An edit of config.json does not free the running daemon from its plugin either.
+    write(false, false);
+    for request in [
+        plugin_request("daemon.config.reload.request", "reload-config"),
+        json!({"type": "set_daemon_config_request", "requestId": "set", "config": {"usage": {"enabled": false}}}),
+    ] {
+        send_session_message(&mut client, request).await;
+        let error = match receive_session_message(&mut client).await {
+            SessionOutboundMessage::RpcError { payload } => payload.error,
+            other => panic!("expected a refusal, received {other:?}"),
+        };
+        assert!(
+            error.contains("Cannot disable plugins while required plugins are enabled"),
+            "{error}"
+        );
+    }
+    // The refused patch also writes an activity log.
+    receive_text(&mut client).await;
+    write(true, false);
+
+    // A plugin that no longer builds keeps running; one that fails to start stops the daemon.
+    let reload = || plugin_id_request("plugin.reload.request", "reload", "local-example");
+    fs::write(plugin.join("index.server.ts"), "export default (").unwrap();
+    send_session_message(&mut client, reload()).await;
+    receive_rpc_error_and_activity(&mut client).await;
+    send_session_message(&mut client, plugin_request("plugin.list.request", "list")).await;
+    let SessionOutboundMessage::PluginListResponse { payload } =
+        receive_session_message(&mut client).await
+    else {
+        panic!("expected the plugin list");
+    };
+    assert_eq!(payload.plugins[0].status, PluginStatus::Running);
+    fs::write(
+        plugin.join("index.server.ts"),
+        "export default function contribute() { throw new Error(\"broken plugin\"); }",
+    )
+    .unwrap();
+    send_session_message(&mut client, reload()).await;
+    let fatal = bounded(handle.wait_fatal()).await;
+    assert!(
+        fatal.contains("Required plugin \"local-example\" stopped unexpectedly")
+            && fatal.contains("broken plugin"),
+        "{fatal}"
+    );
+    bounded(handle.wait_for_teardown()).await;
+    shutdown_cleanly(handle).await;
+
+    write(true, true);
+    let error = bounded(start_daemon(daemon_config(&home)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Required plugin failed to start: local-example (")
+            && error.contains("broken plugin"),
+        "{error}"
+    );
+    assert!(!home.path().join("paseo.pid").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_plugin_lifecycle_persists_config_logs_and_removes_settings() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     write_config(

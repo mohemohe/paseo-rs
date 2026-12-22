@@ -207,6 +207,7 @@ struct DaemonTasks {
 struct DaemonRuntime {
     request_tasks: Arc<AsyncMutex<JoinSet<()>>>,
     ownership_lost: AtomicBool,
+    fatal: watch::Sender<Option<String>>,
     shutdown_tx: watch::Sender<bool>,
     teardown_complete_tx: watch::Sender<bool>,
     teardown_once: OnceCell<()>,
@@ -376,6 +377,18 @@ impl DaemonHandle {
             .wait_for(|requested| *requested)
             .await
             .expect("handle keeps shutdown request channel open");
+    }
+
+    /// Wait until the daemon stops itself because it cannot go on, and return the reason.
+    pub async fn wait_fatal(&self) -> String {
+        self.runtime
+            .fatal
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await
+            .expect("the runtime keeps the fatal channel open")
+            .clone()
+            .expect("wait_for matched a reason")
     }
 
     /// Wait for a restart acknowledgement to be flushed to a client. The latest
@@ -772,6 +785,12 @@ async fn start_daemon_internal(
         cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
         return Err(DaemonError::Internal { message });
     }
+    // A required plugin must run before any client can connect.
+    if let Err(message) = services.plugin.start_required_plugins().await {
+        services.plugin.shutdown().await;
+        cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+        return Err(DaemonError::Internal { message });
+    }
     let update_home = home.clone();
     let update_listen = services.bound_listen().to_owned();
     let incoming = services
@@ -810,6 +829,7 @@ async fn start_daemon_internal(
     let runtime = Arc::new(DaemonRuntime {
         request_tasks: Arc::new(AsyncMutex::new(JoinSet::new())),
         ownership_lost: AtomicBool::new(false),
+        fatal: watch::channel(None).0,
         shutdown_tx,
         teardown_complete_tx,
         teardown_once: OnceCell::new(),
@@ -827,6 +847,20 @@ async fn start_daemon_internal(
     let plugin_startup_services = Arc::clone(&services);
     drop(tokio::spawn(async move {
         plugin_startup_services.start_configured_plugins().await;
+    }));
+    let watched = Arc::downgrade(&runtime);
+    let watched_services = Arc::clone(&services);
+    let mut stopping = shutdown_rx.clone();
+    drop(tokio::spawn(async move {
+        let message = tokio::select! {
+            _ = stopping.wait_for(|stopping| *stopping) => return,
+            message = watched_services.plugin.required_failure() => message,
+        };
+        eprintln!("{message}");
+        if let Some(runtime) = watched.upgrade() {
+            runtime.fatal.send_replace(Some(message));
+            teardown_daemon(runtime).await;
+        }
     }));
 
     let websocket_config =
@@ -1314,6 +1348,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("pluginGitManagement".to_owned(), Value::Bool(true)),
                 ("pluginSourceInstallation".to_owned(), Value::Bool(true)),
                 ("pluginSourceUpdates".to_owned(), Value::Bool(true)),
+                ("pluginRequired".to_owned(), Value::Bool(true)),
                 (
                     paseo_protocol::PLUGIN_REGISTRY_FEATURE.to_owned(),
                     Value::Bool(true),

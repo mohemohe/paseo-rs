@@ -93,6 +93,8 @@ async fn exercise_service(runtime: PluginRuntimeController) {
         plugin_lifecycles: Default::default(),
         runtime: Arc::new(runtime),
         shutting_down: Default::default(),
+        exits: tokio::sync::Mutex::new(tokio::sync::mpsc::unbounded_channel().1),
+        required_failure: tokio::sync::watch::channel(None).0,
     };
     service
         .install_directory(source.to_str().unwrap(), None)

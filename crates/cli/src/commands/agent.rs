@@ -552,7 +552,7 @@ pub async fn run_shortcut(
     }
 }
 
-async fn connect(global: &GlobalOptions) -> Result<DaemonClient, CliError> {
+pub(super) async fn connect(global: &GlobalOptions) -> Result<DaemonClient, CliError> {
     connect_with_timeout(global, DEFAULT_REQUEST_TIMEOUT).await
 }
 

@@ -28,7 +28,32 @@ const FILES: &[(&str, &str)] = templates![
     "client/web.ts",
 ];
 
-pub(super) fn init(target: &str, requested_id: Option<&str>) -> Result<(), CliError> {
+const SERVER_ONLY_FILES: &[(&str, &str)] = &[
+    FILES[0],
+    FILES[1],
+    (
+        "package.json",
+        include_str!("plugin_templates/server-only/package.json"),
+    ),
+    (
+        "tsconfig.json",
+        include_str!("plugin_templates/server-only/tsconfig.json"),
+    ),
+    (
+        "index.server.ts",
+        include_str!("plugin_templates/server-only/index.server.ts"),
+    ),
+    (
+        "server/greeting.ts",
+        include_str!("plugin_templates/server-only/server/greeting.ts"),
+    ),
+];
+
+pub(super) fn init(
+    target: &str,
+    requested_id: Option<&str>,
+    server_only: bool,
+) -> Result<(), CliError> {
     let directory = resolve_path_string(target);
     let path = Path::new(&directory);
     let id = PluginId::new(requested_id.unwrap_or_else(|| {
@@ -37,7 +62,7 @@ pub(super) fn init(target: &str, requested_id: Option<&str>) -> Result<(), CliEr
             .unwrap_or_default()
     }))
     .map_err(|error| CliError::new("INVALID_OPTIONS", error))?;
-    scaffold(path, &id).map_err(|error| CliError::unknown(error.to_string()))?;
+    scaffold(path, &id, server_only).map_err(|error| CliError::unknown(error.to_string()))?;
     let id = id.as_str();
     print_output(
         &json!({"id":id,"directory":directory}),
@@ -56,7 +81,7 @@ pub(super) fn init(target: &str, requested_id: Option<&str>) -> Result<(), CliEr
     )
 }
 
-fn scaffold(directory: &Path, id: &PluginId) -> io::Result<()> {
+fn scaffold(directory: &Path, id: &PluginId, server_only: bool) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     if fs::read_dir(directory)?.next().transpose()?.is_some() {
         return Err(io::Error::new(
@@ -64,10 +89,15 @@ fn scaffold(directory: &Path, id: &PluginId) -> io::Result<()> {
             format!("Plugin directory must be empty: {}", directory.display()),
         ));
     }
-    for name in ["shared", "server", "client"] {
+    let (directories, files): (&[&str], _) = if server_only {
+        (&["server"], SERVER_ONLY_FILES)
+    } else {
+        (&["shared", "server", "client"], FILES)
+    };
+    for name in directories {
         fs::create_dir(directory.join(name))?;
     }
-    for (name, template) in FILES {
+    for (name, template) in files {
         File::create_new(directory.join(name))?
             .write_all(template.replace("{{id}}", id.as_str()).as_bytes())?;
     }
@@ -90,7 +120,7 @@ mod tests {
             Some("a.b"),
             Some("a/b"),
         ] {
-            assert!(init(target.to_str().unwrap(), id).is_err());
+            assert!(init(target.to_str().unwrap(), id, false).is_err());
             assert!(!target.exists());
         }
     }
@@ -99,7 +129,7 @@ mod tests {
     fn plugin_scaffold_writes_ten_files_without_overwriting() {
         let temp = tempfile::tempdir().unwrap();
         let id = PluginId::new("example-1").unwrap();
-        scaffold(temp.path(), &id).unwrap();
+        scaffold(temp.path(), &id, false).unwrap();
         assert_eq!(FILES.len(), 10);
         for (name, template) in FILES {
             assert_eq!(
@@ -110,9 +140,23 @@ mod tests {
         let manifest = temp.path().join("paseo-plugin.json");
         fs::write(&manifest, "keep").unwrap();
         assert_eq!(
-            scaffold(temp.path(), &id).unwrap_err().kind(),
+            scaffold(temp.path(), &id, false).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read_to_string(manifest).unwrap(), "keep");
+    }
+
+    #[test]
+    fn a_server_only_plugin_has_no_client_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = PluginId::new("example-1").unwrap();
+        scaffold(temp.path(), &id, true).unwrap();
+        assert!(!temp.path().join("client").exists());
+        assert!(!temp.path().join("shared").exists());
+        let package = fs::read_to_string(temp.path().join("package.json")).unwrap();
+        assert!(package.contains("\"example-1\"") && !package.contains("react"));
+        for (name, _) in SERVER_ONLY_FILES {
+            assert!(temp.path().join(name).is_file(), "{name}");
+        }
     }
 }

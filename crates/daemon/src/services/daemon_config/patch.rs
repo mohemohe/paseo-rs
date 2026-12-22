@@ -100,15 +100,64 @@ pub(super) fn apply(raw: &mut Value, patch: &Value, current: &Value) -> Result<(
         let mut next = json!({});
         for (id, value) in requested {
             let mut source = object(value, "plugins entry")?.clone();
-            source.retain(|key, _| matches!(key.as_str(), "source" | "path" | "enabled"));
+            source.retain(|key, _| {
+                matches!(key.as_str(), "source" | "path" | "enabled" | "required")
+            });
             next[id] = Value::Object(source);
         }
+        keep_required_plugins(&current["plugins"], &next)?;
         raw["plugins"] = next;
     }
     if let Some(features) = patch.get("features") {
         speech::apply(raw, features)?;
     }
     Ok(())
+}
+
+/// Upstream `assertNoExternalRequiredPluginMutation`: only the plugin commands know whether a
+/// required plugin runs.
+fn keep_required_plugins(before: &Value, after: &Value) -> Result<(), String> {
+    let ids = [before, after]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(JsonObject::keys);
+    for id in ids {
+        let (before, after) = (&before[id], &after[id]);
+        let required = before["required"] == true;
+        if required != (after["required"] == true) {
+            return Err(format!(
+                "Cannot change required flag for plugin \"{id}\" via daemon config patch; use plugin.set_required instead"
+            ));
+        }
+        if required
+            && ["enabled", "path", "source"]
+                .iter()
+                .any(|key| before[key] != after[key])
+        {
+            return Err(format!(
+                "Cannot modify required plugin \"{id}\" via daemon config patch; use the plugin management commands instead"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `assertPluginsDisableAllowed`.
+pub(super) fn may_disable_plugins(plugins: &Value) -> Result<(), String> {
+    let required = plugins
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, source)| source["enabled"] != false && source["required"] == true)
+        .map(|(id, _)| id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if required.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Cannot disable plugins while required plugins are enabled: {}. Clear their required flag or disable them first.",
+        required.into_iter().collect::<Vec<_>>().join(", ")
+    ))
 }
 
 fn apply_providers(raw: &mut Value, patch: &Value, current: &Value) -> Result<(), String> {
