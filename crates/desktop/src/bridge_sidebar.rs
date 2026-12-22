@@ -20,7 +20,7 @@ use paseo_protocol::checkout::{
 };
 use paseo_protocol::forge::{
     CheckoutPrStatus, CheckoutPrStatusPayload, PullRequestCheck, PullRequestCheckStatus,
-    PullRequestChecksStatus, PullRequestState, WorkspacePullRequest,
+    PullRequestChecksStatus, PullRequestReviewDecision, PullRequestState, WorkspacePullRequest,
 };
 use paseo_protocol::usage::{
     AvailableUsageReport, ProviderUsage, ProviderUsageStatus, UsageAccount, UsageEntryReport,
@@ -43,9 +43,10 @@ use crate::bridge::{
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::sidebar_model::{
-    CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
-    UsageBalanceView, UsageDetailView, UsageGlyph, UsageReportView, UsageTone, UsageWindowView,
-    check_quarters, check_summary, pr_number_from_url,
+    CheckKind, CheckStatus, ChecksStatus, DiffStat, PrCheck, PrReview, PrState, ProjectInfo,
+    PullRequestDetails, PullRequestHint, StatusBucket, UsageBalanceView, UsageDetailView,
+    UsageGlyph, UsageReportView, UsageTone, UsageWindowView, check_quarters, check_summary,
+    pr_number_from_url,
 };
 use crate::state::{
     GitAction, GitPr, GitRequest, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry,
@@ -1688,10 +1689,17 @@ pub(crate) fn pull_request_hint(pull_request: &WorkspacePullRequest) -> Option<P
         pull_request.is_draft.unwrap_or(false),
         pull_request.checks.as_deref().unwrap_or_default(),
         pull_request.checks_status.as_ref(),
+        PullRequestDetails {
+            title: pull_request.title.clone(),
+            base: pull_request.base_ref_name.clone(),
+            head: pull_request.head_ref_name.clone(),
+            review: pr_review(&pull_request.review_decision),
+            checks: Vec::new(),
+        },
     )
 }
 
-fn checkout_pr_hint(status: &CheckoutPrStatus) -> Option<PullRequestHint> {
+pub(crate) fn checkout_pr_hint(status: &CheckoutPrStatus) -> Option<PullRequestHint> {
     pr_hint(
         &status.url,
         &status.state,
@@ -1699,9 +1707,26 @@ fn checkout_pr_hint(status: &CheckoutPrStatus) -> Option<PullRequestHint> {
         status.is_draft,
         &status.checks,
         status.checks_status.as_ref(),
+        PullRequestDetails {
+            title: status.title.clone(),
+            base: status.base_ref_name.clone(),
+            head: status.head_ref_name.clone(),
+            review: pr_review(&status.review_decision),
+            checks: Vec::new(),
+        },
     )
 }
 
+fn pr_review(decision: &OptionalNullable<PullRequestReviewDecision>) -> Option<PrReview> {
+    match decision.as_value()? {
+        PullRequestReviewDecision::Approved => Some(PrReview::Approved),
+        PullRequestReviewDecision::ChangesRequested => Some(PrReview::ChangesRequested),
+        PullRequestReviewDecision::Pending => Some(PrReview::Pending),
+        PullRequestReviewDecision::Other(_) => None,
+    }
+}
+
+/// `details` without its checks, which come from `checks`.
 fn pr_hint(
     url: &str,
     state: &PullRequestState,
@@ -1709,6 +1734,7 @@ fn pr_hint(
     draft: bool,
     checks: &[PullRequestCheck],
     checks_status: Option<&PullRequestChecksStatus>,
+    mut details: PullRequestDetails,
 ) -> Option<PullRequestHint> {
     let number = pr_number_from_url(url)?;
     let state = if merged || *state == PullRequestState::Merged {
@@ -1718,7 +1744,7 @@ fn pr_hint(
     } else {
         PrState::Closed
     };
-    let checks: Vec<CheckStatus> = checks
+    let statuses: Vec<CheckStatus> = checks
         .iter()
         .map(|check| match check.status {
             PullRequestCheckStatus::Success => CheckStatus::Success,
@@ -1728,6 +1754,17 @@ fn pr_hint(
             PullRequestCheckStatus::Pending | PullRequestCheckStatus::Other(_) => {
                 CheckStatus::Pending
             }
+        })
+        .collect();
+    details.checks = checks
+        .iter()
+        .zip(&statuses)
+        .map(|(check, status)| PrCheck {
+            name: check.name.clone(),
+            workflow: check.workflow.clone(),
+            duration: check.duration.clone(),
+            url: check.url.0.clone(),
+            kind: CheckKind::new(*status, check.traits.as_deref().unwrap_or_default()),
         })
         .collect();
     let checks_status = checks_status.and_then(|status| match status {
@@ -1742,8 +1779,9 @@ fn pr_hint(
         url: url.to_owned(),
         state,
         draft,
-        checks: check_summary(&checks, checks_status),
-        checks_quarters: check_quarters(&checks),
+        checks: check_summary(&statuses, checks_status),
+        checks_quarters: check_quarters(&statuses),
+        details,
     })
 }
 

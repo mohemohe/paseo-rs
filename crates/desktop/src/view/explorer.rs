@@ -102,6 +102,21 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             ExplorerTab::Changes,
         ));
     let mut body = col().grow(1.).min_h(0.).w_full();
+    if let Some(pull_request) = s.selected_pull_request() {
+        let (glyph, _) = super::pull_request::glyph(pull_request, t);
+        let number = pull_request.number.map(|number| number.to_string());
+        let mut button = tab(
+            "explorer-tab-pull-request".into(),
+            number.unwrap_or_else(|| "—".into()),
+            icon(glyph, 16.).color(t.foreground),
+            ExplorerTab::PullRequest,
+        );
+        button = button.label(tr(lang, "プルリクエストの詳細"));
+        tabs.push_child(button);
+        if current == ExplorerTab::PullRequest {
+            body = body.child(super::pull_request::panel(s, pull_request, t));
+        }
+    }
     if current == ExplorerTab::Files {
         let empty = Model::default();
         let model = s.explorer_model().unwrap_or(&empty);

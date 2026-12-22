@@ -1,5 +1,6 @@
 //! Workspace file trees. Paths are relative to the checkout, with "." for its root.
 
+use crate::sidebar_model::PullRequestHint;
 use crate::{
     State,
     bridge::{BridgeCommand, ExplorerReply},
@@ -37,6 +38,7 @@ pub(crate) enum Action {
 pub(crate) enum ExplorerTab {
     Files,
     Changes,
+    PullRequest,
     Plugin {
         plugin_id: String,
         panel_id: String,
@@ -83,6 +85,7 @@ struct ExplorerSheet {
 pub(crate) struct Model {
     sheet: Option<ExplorerSheet>,
     changes_selected: bool,
+    pull_request_selected: bool,
     changes_request: Option<u64>,
     changes_fallback: bool,
     pub(crate) diff_too_large: bool,
@@ -116,6 +119,7 @@ impl Default for Model {
             listings: BTreeMap::new(),
             sheet: None,
             changes_selected: false,
+            pull_request_selected: false,
             changes_request: None,
             changes_fallback: false,
             diff_too_large: false,
@@ -371,6 +375,13 @@ impl State {
         if self.explorer_model().is_some_and(|m| m.changes_selected) {
             return ExplorerTab::Changes;
         }
+        if self.selected_pull_request().is_some()
+            && self
+                .explorer_model()
+                .is_some_and(|m| m.pull_request_selected)
+        {
+            return ExplorerTab::PullRequest;
+        }
         self.explorer_panels
             .get(&self.selected_workspace)
             .filter(|(plugin, target)| {
@@ -387,6 +398,10 @@ impl State {
                     agent_id: target.agent_id.clone(),
                 }
             })
+    }
+
+    pub(crate) fn selected_pull_request(&self) -> Option<&PullRequestHint> {
+        self.selected_workspace()?.pull_request.as_ref()
     }
 
     pub(crate) fn explorer_model(&self) -> Option<&Model> {
@@ -496,10 +511,12 @@ impl State {
     }
 
     pub(crate) fn select_explorer_tab(&mut self, tab: ExplorerTab) {
-        self.explorer_model_mut().menu = None;
-        self.explorer_model_mut().changes_selected = tab == ExplorerTab::Changes;
+        let model = self.explorer_model_mut();
+        model.menu = None;
+        model.changes_selected = tab == ExplorerTab::Changes;
+        model.pull_request_selected = tab == ExplorerTab::PullRequest;
         match tab {
-            ExplorerTab::Files | ExplorerTab::Changes => {
+            ExplorerTab::Files | ExplorerTab::Changes | ExplorerTab::PullRequest => {
                 self.explorer_panels.remove(&self.selected_workspace);
             }
             ExplorerTab::Plugin {

@@ -6577,6 +6577,7 @@ fn mock_pull_request(number: u64) -> PullRequestHint {
         draft: false,
         checks: Some(CheckSummary::Passed),
         checks_quarters: 4,
+        details: Default::default(),
     }
 }
 

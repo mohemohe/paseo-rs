@@ -3175,6 +3175,49 @@ fn git_pr_merge_toast_survives_unrelated_completions_until_archive_or_replacemen
 }
 
 #[test]
+fn pull_request_tab_shows_the_review_and_groups_checks_by_what_they_need() {
+    use crate::explorer::ExplorerTab;
+    let status = serde_json::from_value(serde_json::json!({
+        "url":"https://github.com/org/repo/pull/12","title":"Add the tab","state":"open",
+        "headRefName":"feature","baseRefName":"main","isDraft":false,"isMerged":false,
+        "mergeable":"MERGEABLE","reviewDecision":"changes_requested","checksStatus":"failure",
+        "checks":[
+            {"name":"build","status":"success","url":"https://example.org/build","duration":"2m"},
+            {"name":"lint","status":"failure","url":null,"workflow":"CI"},
+            {"name":"docs","status":"skipped","url":null},
+            {"name":"deploy","status":"pending","url":null,"traits":["action_required"]}
+        ]
+    }))
+    .unwrap();
+    let mut state = git_workspace(&["checkoutRefresh"]);
+    state.workspaces[0].pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
+    state.toggle_explorer();
+    let mut rt = runtime(state);
+    rt.click("explorer-tab-pull-request");
+    rt.frame(0.1);
+    assert_eq!(rt.state.explorer_tab(), ExplorerTab::PullRequest);
+    for key in [
+        "pr-pane-view-pr",
+        "pr-pane-refresh",
+        "pr-pane-review",
+        "pr-pane-check-ActionRequired-0",
+        "pr-pane-check-Failure-0",
+        "pr-pane-check-Success-0",
+        "pr-pane-check-Ignored-0",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    let y = |key: &str| rt.find(key).unwrap().1;
+    assert!(y("pr-pane-check-ActionRequired-0") < y("pr-pane-check-Failure-0"));
+    assert!(y("pr-pane-check-Failure-0") < y("pr-pane-check-Success-0"));
+
+    rt.update(|state, _| state.workspaces[0].pull_request = None);
+    rt.frame(1.0);
+    assert_eq!(rt.state.explorer_tab(), ExplorerTab::Files);
+    assert!(rt.find("explorer-tab-pull-request").is_none());
+}
+
+#[test]
 fn git_pr_actions_follow_status_and_checkout_readiness() {
     use crate::state::{GitSummary, PrMethod::*};
     use sidebar_actions::{git_action_unavailable, secondary_git_actions};

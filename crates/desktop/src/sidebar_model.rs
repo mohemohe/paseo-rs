@@ -189,6 +189,71 @@ pub fn check_quarters(checks: &[CheckStatus]) -> u8 {
         .map_or(0, |quarters| quarters as u8)
 }
 
+/// What the pull request tab shows beyond the sidebar row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestDetails {
+    pub title: String,
+    pub base: String,
+    pub head: String,
+    pub review: Option<PrReview>,
+    pub checks: Vec<PrCheck>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrReview {
+    Approved,
+    ChangesRequested,
+    Pending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrCheck {
+    pub name: String,
+    pub workflow: Option<String>,
+    pub duration: Option<String>,
+    pub url: Option<String>,
+    pub kind: CheckKind,
+}
+
+/// Upstream `CheckPresentation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckKind {
+    ActionRequired,
+    Warning,
+    Failure,
+    Pending,
+    Manual,
+    Success,
+    Ignored,
+}
+
+impl CheckKind {
+    /// What the user can act on, then what they wait for, then what needs no attention.
+    pub const ORDER: [Self; 7] = [
+        Self::ActionRequired,
+        Self::Warning,
+        Self::Failure,
+        Self::Pending,
+        Self::Manual,
+        Self::Success,
+        Self::Ignored,
+    ];
+
+    /// Upstream `classifyCheck`.
+    pub fn new(status: CheckStatus, traits: &[String]) -> Self {
+        let has = |name: &str| traits.iter().any(|known| known == name);
+        match status {
+            _ if has("action_required") => Self::ActionRequired,
+            _ if has("warning") => Self::Warning,
+            _ if has("manual") => Self::Manual,
+            CheckStatus::Success => Self::Success,
+            CheckStatus::Failure => Self::Failure,
+            CheckStatus::Skipped | CheckStatus::Cancelled => Self::Ignored,
+            CheckStatus::Pending => Self::Pending,
+        }
+    }
+}
+
 /// A workspace's pull request as the sidebar row shows it (upstream `PrHint`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullRequestHint {
@@ -199,6 +264,7 @@ pub struct PullRequestHint {
     pub checks: Option<CheckSummary>,
     /// How many quarters of a running check pie are filled.
     pub checks_quarters: u8,
+    pub details: PullRequestDetails,
 }
 
 /// The PR number in a forge URL (`/pull/N`, `/pulls/N`, `/merge_requests/N`).
