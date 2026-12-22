@@ -84,7 +84,7 @@ pub use structured_generation::{
     StructuredGenerationError, StructuredGenerationRequest, StructuredGenerationSpec,
     generate_structured, preferred_metadata_model,
 };
-pub use translator::{ClaudeEventTranslator, ObservedUsageWindow};
+pub use translator::{ClaudeEventTranslator, ObservedUsageWindow, strip_ansi};
 pub use wire::{
     CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION_PIN, ClaudeApplyFlagSettingsRequest,
     ClaudeAssistantMessage, ClaudeBackgroundTask, ClaudeCanUseToolRequest,

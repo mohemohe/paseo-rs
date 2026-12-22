@@ -2,10 +2,11 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use paseo_agent::{ClaudeCliLocator, parse_claude_code_version};
+use paseo_agent::ClaudeCliLocator;
+use paseo_agent::providers::{ProviderKind, locate_executable};
 use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
@@ -19,6 +20,7 @@ use paseo_protocol::{
     ProviderInstallationUpdateSubscribeResponsePayload as SubscribeResponse,
     SessionOutboundMessage, WSOutboundMessage, encode_ws_outbound,
 };
+use regex::Regex;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex, oneshot};
@@ -30,13 +32,192 @@ use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
 const SHORT_TTL: Duration = Duration::from_secs(30);
 const CHECK_TTL: Duration = Duration::from_secs(3600);
 const OUTPUT_LIMIT: usize = 65_536;
-const UPDATED: &str = "Claude Code is updated. New agents use the new version; running agents keep theirs until restarted.";
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const OMP_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const CODEX_RELEASE_API: &str = "https://api.github.com/repos/openai/codex/releases/latest";
+const CODEX_RELEASE_PAGE: &str = "https://github.com/openai/codex/releases/latest";
+const PI_RELEASE_API: &str = "https://pi.dev/api/latest-version";
 
+/// How a provider's CLI is installed and updated, from upstream's provider definitions.
+struct CliDef {
+    name: &'static str,
+    install_url: &'static str,
+    update_url: Option<&'static str>,
+    /// What `--version` prints before the version.
+    version_prefix: &'static str,
+    /// The CLI's own update command.
+    update: &'static [&'static str],
+    /// Whether the source that the CLI's updater asks is known.
+    checks: bool,
+}
+
+impl CliDef {
+    /// `None` for providers whose CLI cannot update itself.
+    fn of(kind: ProviderKind) -> Option<Self> {
+        const CODEX: &str = "https://developers.openai.com/codex/cli";
+        const OMP: &str = "https://github.com/can1357/oh-my-pi#install";
+        const PI: &str = "https://pi.dev/docs/latest/quickstart";
+        Some(match kind {
+            ProviderKind::Claude => Self {
+                name: "Claude Code",
+                install_url: "https://code.claude.com/docs/en/setup#install-claude-code",
+                update_url: Some("https://code.claude.com/docs/en/setup#update-claude-code"),
+                version_prefix: "",
+                update: &["update"],
+                checks: true,
+            },
+            ProviderKind::Codex => Self {
+                name: "Codex",
+                install_url: CODEX,
+                update_url: Some(CODEX),
+                version_prefix: "codex-cli ",
+                update: &["update"],
+                checks: true,
+            },
+            ProviderKind::Copilot => Self {
+                name: "Copilot",
+                install_url: "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
+                update_url: Some(
+                    "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference",
+                ),
+                version_prefix: "GitHub Copilot CLI ",
+                update: &["update"],
+                checks: false,
+            },
+            ProviderKind::OpenCode => Self {
+                name: "OpenCode",
+                install_url: "https://opencode.ai/docs/",
+                update_url: None,
+                version_prefix: "opencode ",
+                update: &["upgrade"],
+                checks: false,
+            },
+            ProviderKind::Pi => Self {
+                name: "Pi",
+                install_url: PI,
+                update_url: Some(PI),
+                version_prefix: "",
+                // `--self` leaves installed Pi packages alone.
+                update: &["update", "--self"],
+                checks: true,
+            },
+            ProviderKind::Omp => Self {
+                name: "Oh My Pi",
+                install_url: OMP,
+                update_url: Some(OMP),
+                version_prefix: "omp/",
+                update: &["update"],
+                checks: true,
+            },
+            ProviderKind::Antigravity | ProviderKind::Muse | ProviderKind::GenericAcp => {
+                return None;
+            }
+        })
+    }
+
+    /// The version in the first line of the `--version` output.
+    fn version_label(&self, output: &str) -> Option<String> {
+        let line = output.lines().next()?.trim();
+        let prefix = self.version_prefix;
+        let version = match line.get(..prefix.len()) {
+            Some(start) if start.eq_ignore_ascii_case(prefix) => &line[prefix.len()..],
+            _ => line,
+        };
+        let version = version.trim().trim_end_matches('.');
+        (!version.is_empty()).then(|| version.to_owned())
+    }
+
+    // Upstream asks for a daemon restart after an OpenCode update because its agents share one
+    // server. Here every OpenCode agent starts its own.
+    fn updated(&self) -> String {
+        format!(
+            "{} is updated. New agents use the new version; running agents keep theirs until restarted.",
+            self.name
+        )
+    }
+}
+
+/// A provider's CLI as configured, without the arguments Paseo adds to run agents.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ClaudeCommand {
+pub(crate) struct ProviderCommand {
+    pub(crate) kind: ProviderKind,
     pub(crate) executable: PathBuf,
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
+}
+
+impl ProviderCommand {
+    fn locate(&self) -> Option<PathBuf> {
+        if self.kind == ProviderKind::Claude {
+            ClaudeCliLocator::with_executable(&self.executable)
+                .locate_with_env(&self.env)
+                .ok()
+        } else {
+            locate_executable(&self.executable, &self.env).ok()
+        }
+    }
+
+    /// The located CLI with `args` after the configured ones, and its line for messages.
+    fn subcommand(&self, executable: &Path, args: &[&str]) -> (tokio::process::Command, String) {
+        let mut line = executable.display().to_string();
+        for arg in self
+            .args
+            .iter()
+            .map(String::as_str)
+            .chain(args.iter().copied())
+        {
+            line.push(' ');
+            line.push_str(arg);
+        }
+        let mut command = tokio::process::Command::new(executable);
+        paseo_core::bounded_command::configure_background_command(command.as_std_mut());
+        command
+            .args(&self.args)
+            .args(args)
+            .envs(paseo_agent::login_shell::child_env())
+            .envs(&self.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        super::process::strip_daemon_password(command.as_std_mut());
+        (command, line)
+    }
+
+    /// Standard output and error of a subcommand that succeeds before the deadline.
+    async fn read(
+        &self,
+        executable: &Path,
+        args: &[&str],
+        deadline: Duration,
+    ) -> Result<(String, String), String> {
+        let (mut command, line) = self.subcommand(executable, args);
+        let output = tokio::time::timeout(deadline, command.output())
+            .await
+            .map_err(|_| format!("{line} timed out"))?
+            .map_err(|error| format!("{line}: {error}"))?;
+        let text = |bytes: &[u8]| {
+            paseo_agent::strip_ansi(&String::from_utf8_lossy(bytes))
+                .trim()
+                .to_owned()
+        };
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        if output.status.success() {
+            return Ok((stdout, stderr));
+        }
+        let mut message = exit_message(&line, output.status);
+        if !stderr.is_empty() {
+            message.push_str(&format!(": {stderr}"));
+        }
+        Err(message)
+    }
+}
+
+fn exit_message(line: &str, status: ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("{line} exited with code {code}"),
+        None => format!("{line} stopped by {}", signal_name(status)),
+    }
 }
 
 struct Cached<K, V> {
@@ -55,8 +236,8 @@ impl<K: PartialEq, V> Cached<K, V> {
 }
 
 type ReleaseFetcher = dyn Fn(&str) -> Result<String, String> + Send + Sync;
-type InspectionCache = Cached<ClaudeCommand, (Inspection, Option<PathBuf>)>;
-type CheckCache = Cached<(ClaudeCommand, String), Check>;
+type InspectionCache = Cached<ProviderCommand, (Inspection, Option<PathBuf>)>;
+type CheckCache = Cached<(ProviderCommand, String), Check>;
 
 #[derive(Default)]
 struct ReadCaches {
@@ -68,7 +249,7 @@ struct ReadCaches {
 struct Registry {
     latest: HashMap<String, RetainedUpdate>,
     observers: HashMap<String, (String, OutboundSender)>,
-    caches: Arc<ReadCaches>,
+    caches: HashMap<String, Arc<ReadCaches>>,
     stopping: bool,
 }
 
@@ -183,7 +364,11 @@ impl ProviderInstallationService {
         agent: &AgentService,
         provider: &str,
     ) -> Result<Option<Update>, String> {
-        if provider != "claude" {
+        let updates = agent
+            .resolved_provider(provider)
+            .await?
+            .is_some_and(|resolved| CliDef::of(resolved.kind).is_some());
+        if !updates {
             return Ok(None);
         }
         let mut registry = self.registry.lock().await;
@@ -335,7 +520,11 @@ impl ProviderInstallationService {
             })
             .await;
         }
-        registry.caches.clone()
+        registry
+            .caches
+            .entry(provider.to_owned())
+            .or_default()
+            .clone()
     }
 
     async fn report(&self, provider: &str, r#type: OutputType, text: String) {
@@ -347,11 +536,11 @@ impl ProviderInstallationService {
         }
     }
 
-    async fn settle(&self, provider: &str, result: Result<(), String>) {
+    async fn settle(&self, provider: &str, result: Result<String, String>) {
         let mut registry = self.registry.lock().await;
         if result.is_ok() {
             // An in-flight read can finish against its old cache without restoring stale data.
-            registry.caches = Arc::default();
+            registry.caches.remove(provider);
         }
         let observers = registry.observers(provider);
         let Some(update) = registry.latest.get_mut(provider) else {
@@ -362,11 +551,11 @@ impl ProviderInstallationService {
         };
         let finished_at = iso8601_utc_now();
         update.operation = match result {
-            Ok(()) => Operation::Succeeded {
+            Ok(message) => Operation::Succeeded {
                 id,
                 started_at,
                 finished_at,
-                message: Some(UPDATED.into()),
+                message: Some(message),
             },
             Err(message) => Operation::Failed {
                 id,
@@ -378,29 +567,26 @@ impl ProviderInstallationService {
         progress(observers, provider, &update.operation, None).await;
     }
 
-    async fn run_command(&self, agent: &AgentService, provider: &str) -> Result<(), String> {
-        let (mut command, _) = agent.installation_launch().await?;
-        let executable = ClaudeCliLocator::with_executable(&command.executable)
-            .locate_with_env(&command.env)
-            .map_err(|_| "Claude Code is not installed")?;
-        command.args.push("update".into());
-        let line = format!("{} {}", executable.display(), command.args.join(" "));
+    /// Run the CLI's own updater. `Ok` is the message for a finished update.
+    async fn run_command(&self, agent: &AgentService, provider: &str) -> Result<String, String> {
+        let unsupported = || format!("Provider {provider} cannot update itself");
+        let mut command = agent
+            .installation_command(provider)
+            .await?
+            .ok_or_else(unsupported)?;
+        let cli = CliDef::of(command.kind).ok_or_else(unsupported)?;
+        let executable = command
+            .locate()
+            .ok_or_else(|| format!("{} is not installed", cli.name))?;
+        if command.kind == ProviderKind::Codex
+            && let Some(home) = codex_standalone_home(&canonical(&executable))
+        {
+            command.env.insert("CODEX_HOME".into(), home);
+        }
+        let (mut updater, line) = command.subcommand(&executable, cli.update);
         self.report(provider, OutputType::Message, format!("Running {line}\n"))
             .await;
-        let mut updater = tokio::process::Command::new(executable);
-        paseo_core::bounded_command::configure_background_command(updater.as_std_mut());
-        updater
-            .args(command.args)
-            .envs(paseo_agent::login_shell::child_env())
-            .envs(command.env);
-        super::process::strip_daemon_password(updater.as_std_mut());
-        let mut child = updater
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| error.to_string())?;
+        let mut child = updater.spawn().map_err(|error| error.to_string())?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (status, (), ()) = tokio::try_join!(
@@ -409,10 +595,10 @@ impl ProviderInstallationService {
             self.read_stream(provider, OutputType::Stderr, stderr),
         )
         .map_err(|error| error.to_string())?;
-        match status.code() {
-            Some(0) => Ok(()),
-            Some(code) => Err(format!("{line} exited with code {code}")),
-            None => Err(format!("{line} stopped by {}", signal_name(status))),
+        if status.success() {
+            Ok(cli.updated())
+        } else {
+            Err(exit_message(&line, status))
         }
     }
 
@@ -466,7 +652,7 @@ impl ProviderInstallationService {
                 "{provider}\n  Error: Provider {provider} is not configured"
             ));
         }
-        let (command, config) = agent.installation_launch().await?;
+        let (command, config) = agent.claude_installation_launch(provider).await?;
         let source = if config.command.is_some() {
             "override"
         } else {
@@ -572,44 +758,36 @@ impl ProviderInstallationService {
         provider: &str,
         refresh: bool,
     ) -> Result<Option<ProviderInstallation>, String> {
-        if provider != "claude" {
-            let Some(resolved) = agent.resolved_provider(provider).await? else {
-                return Ok(None);
-            };
-            let inspection = match resolved.program() {
+        let Some(command) = agent.installation_command(provider).await? else {
+            return Ok(None);
+        };
+        let Some(cli) = CliDef::of(command.kind) else {
+            let inspection = match command.locate() {
                 None => Inspection::NotInstalled,
-                Some(program) => {
-                    let path = paseo_agent::providers::locate_executable(
-                        Path::new(program),
-                        &resolved.env,
+                Some(path) => {
+                    let probe = paseo_agent::providers::probe_cli_version(
+                        &path,
+                        &command.args,
+                        &command.env,
                     );
-                    if let Ok(path) = path {
-                        let version = paseo_agent::providers::probe_cli_version(
-                            &path,
-                            resolved.args(),
-                            &resolved.env,
-                        )
-                        .await
-                        .ok();
-                        Inspection::Installed { version }
-                    } else {
-                        Inspection::NotInstalled
+                    Inspection::Installed {
+                        version: probe.await.ok(),
                     }
                 }
             };
+            let resolved = agent.resolved_provider(provider).await?;
             return Ok(Some(ProviderInstallation {
-                install_url: resolved.docs_url,
+                install_url: resolved.and_then(|resolved| resolved.docs_url),
                 update_url: None,
                 can_update: Some(false),
                 inspection: Some(inspection),
             }));
-        }
-        let (command, _) = agent.installation_launch().await?;
+        };
         let caches = self.read_caches(provider, refresh).await;
-        let (inspection, _) = Self::read_inspection(&caches, command, refresh).await;
+        let (inspection, _) = Self::read_inspection(&caches, &cli, command, refresh).await;
         Ok(Some(ProviderInstallation {
-            install_url: Some("https://code.claude.com/docs/en/setup#install-claude-code".into()),
-            update_url: Some("https://code.claude.com/docs/en/setup#update-claude-code".into()),
+            install_url: Some(cli.install_url.into()),
+            update_url: cli.update_url.map(Into::into),
             can_update: Some(true),
             inspection: Some(inspection),
         }))
@@ -617,7 +795,8 @@ impl ProviderInstallationService {
 
     async fn read_inspection(
         caches: &ReadCaches,
-        command: ClaudeCommand,
+        cli: &CliDef,
+        command: ProviderCommand,
         refresh: bool,
     ) -> (Inspection, Option<PathBuf>) {
         let requested = Instant::now();
@@ -628,22 +807,29 @@ impl ProviderInstallationService {
         {
             return entry.value.clone();
         }
-        let locator = ClaudeCliLocator::with_executable(&command.executable);
-        let path = locator.locate_with_env(&command.env).ok();
-        let inspection = if path.is_some() {
-            match locator
-                .probe_version_with(&command.args, &command.env)
-                .await
-            {
-                Ok(probe) => Inspection::Installed {
-                    version: probe.version,
-                },
-                Err(error) => Inspection::Error {
-                    message: error.to_string(),
-                },
-            }
-        } else {
-            Inspection::NotInstalled
+        let path = command.locate();
+        let version = match &path {
+            None => None,
+            Some(_) if command.kind == ProviderKind::Claude => Some(
+                ClaudeCliLocator::with_executable(&command.executable)
+                    .probe_version_with(&command.args, &command.env)
+                    .await
+                    .map(|probe| probe.version)
+                    .map_err(|error| error.to_string()),
+            ),
+            Some(path) => Some(
+                command
+                    .read(path, &["--version"], VERSION_TIMEOUT)
+                    .await
+                    .map(|(stdout, stderr)| {
+                        cli.version_label(if stdout.is_empty() { &stderr } else { &stdout })
+                    }),
+            ),
+        };
+        let inspection = match version {
+            None => Inspection::NotInstalled,
+            Some(Ok(version)) => Inspection::Installed { version },
+            Some(Err(message)) => Inspection::Error { message },
         };
         let value = (inspection, path);
         *cache = Some(Cached {
@@ -661,12 +847,15 @@ impl ProviderInstallationService {
         provider: &str,
         refresh: bool,
     ) -> Result<Option<Check>, String> {
-        if provider != "claude" {
+        let Some(command) = agent.installation_command(provider).await? else {
             return Ok(None);
-        }
-        let (command, _) = agent.installation_launch().await?;
+        };
+        let Some(cli) = CliDef::of(command.kind).filter(|cli| cli.checks) else {
+            return Ok(None);
+        };
         let caches = self.read_caches(provider, refresh).await;
-        let (inspection, path) = Self::read_inspection(&caches, command.clone(), refresh).await;
+        let (inspection, path) =
+            Self::read_inspection(&caches, &cli, command.clone(), refresh).await;
         let version = match inspection {
             Inspection::NotInstalled => return Ok(Some(unknown("Not installed"))),
             Inspection::Error { message } => return Ok(Some(Check::Error { message })),
@@ -688,15 +877,25 @@ impl ProviderInstallationService {
         {
             return Ok(Some(entry.value.clone()));
         }
-        let fetch = self.fetch.clone();
-        let dir = paseo_agent::login_shell::claude_config_dir(&key.0.env)
-            .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.claude")));
-        let executable = path.unwrap_or_else(|| key.0.executable.clone());
-        let release =
-            tokio::task::spawn_blocking(move || latest_release(&executable, &dir, &*fetch))
+        let command = &key.0;
+        let executable = path.unwrap_or_else(|| command.executable.clone());
+        let value = if command.kind == ProviderKind::Omp {
+            match command
+                .read(&executable, &["update", "--check"], OMP_CHECK_TIMEOUT)
                 .await
-                .map_err(|error| error.to_string())?;
-        let value = release_check(&key.1, release);
+            {
+                Ok((stdout, stderr)) => omp_check(format!("{stdout}\n{stderr}").trim()),
+                Err(message) => Check::Error { message },
+            }
+        } else {
+            let fetch = self.fetch.clone();
+            let command = command.clone();
+            let release =
+                tokio::task::spawn_blocking(move || latest_release(&command, &executable, &*fetch))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            release_check(&key.1, release)
+        };
         let ttl = if matches!(value, Check::Current | Check::Available { .. }) {
             CHECK_TTL
         } else {
@@ -885,9 +1084,17 @@ async fn diagnostic_output(mut command: Command) -> String {
     }
 }
 
+/// The body at `url`, or for a GitHub release page the address it redirects to.
 fn fetch_release(url: &str) -> Result<String, String> {
+    let args: &[&str] = if url == CODEX_RELEASE_PAGE {
+        &["-fsSI", "-o", "/dev/null", "-w", "%{redirect_url}"]
+    } else {
+        &["-fsSL"]
+    };
     let output = run_bounded_capturing_output(
-        Command::new("curl").args(["-fsSL", "--max-time", "20", url]),
+        Command::new("curl")
+            .args(args)
+            .args(["--max-time", "20", url]),
         None,
         Duration::from_secs(21),
     )
@@ -902,34 +1109,94 @@ fn fetch_release(url: &str) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|error| error.to_string())
 }
 
+/// Symlinks resolved, so Homebrew and standalone installs show their real location.
+fn canonical(executable: &Path) -> PathBuf {
+    executable
+        .canonicalize()
+        .unwrap_or_else(|_| executable.to_owned())
+}
+
+/// `codex update` recognizes a standalone install only under its own `CODEX_HOME`, which an
+/// account's `CODEX_HOME` would hide.
+fn codex_standalone_home(executable: &Path) -> Option<String> {
+    let separator = std::path::MAIN_SEPARATOR;
+    let path = executable.to_string_lossy();
+    let end = path.rfind(&format!(
+        "{separator}packages{separator}standalone{separator}"
+    ))?;
+    (end > 0).then(|| path[..end].to_owned())
+}
+
+fn release_field(url: &str, body: &str, field: &str) -> Result<String, String> {
+    let data: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+    data[field]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{url} has no {field}"))
+}
+
+/// The version a Homebrew cask offers, which can lag the upstream release.
+fn cask_release(executable: &Path, fetch: &ReleaseFetcher) -> Option<Result<String, String>> {
+    let path = canonical(executable);
+    let path = path.to_string_lossy();
+    let (_, rest) = path.split_once("/Caskroom/")?;
+    let (cask, _) = rest.split_once('/')?;
+    let cask = cask
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect::<String>();
+    let url = format!("https://formulae.brew.sh/api/cask/{cask}.json");
+    Some(fetch(&url).and_then(|body| release_field(&url, &body, "version")))
+}
+
+/// The newest version that the CLI's own updater would install.
 fn latest_release(
+    command: &ProviderCommand,
     executable: &Path,
-    config: &Path,
     fetch: &ReleaseFetcher,
 ) -> Result<String, String> {
-    let path = executable
-        .canonicalize()
-        .unwrap_or_else(|_| executable.to_owned());
-    if let Some((_, rest)) = path.to_string_lossy().split_once("/Caskroom/")
-        && let Some((cask, _)) = rest.split_once('/')
-    {
-        let cask = cask
-            .bytes()
-            .map(|byte| {
-                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                    char::from(byte).to_string()
-                } else {
-                    format!("%{byte:02X}")
-                }
-            })
-            .collect::<String>();
-        let url = format!("https://formulae.brew.sh/api/cask/{cask}.json");
-        let data: Value = serde_json::from_str(&fetch(&url)?).map_err(|error| error.to_string())?;
-        return data["version"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{url} has no version"));
+    match command.kind {
+        ProviderKind::Pi => release_field(PI_RELEASE_API, &fetch(PI_RELEASE_API)?, "version"),
+        ProviderKind::Codex => {
+            cask_release(executable, fetch).unwrap_or_else(|| codex_release(fetch))
+        }
+        _ => cask_release(executable, fetch).unwrap_or_else(|| {
+            let config = paseo_agent::login_shell::claude_config_dir(&command.env)
+                .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.claude")));
+            claude_release(&config, fetch)
+        }),
     }
+}
+
+/// The latest GitHub release, tagged `rust-v<version>`.
+fn codex_release(fetch: &ReleaseFetcher) -> Result<String, String> {
+    let tag = match fetch(CODEX_RELEASE_API) {
+        Ok(body) => release_field(CODEX_RELEASE_API, &body, "tag_name")?,
+        // GitHub limits anonymous API reads. The release page still names the tag.
+        Err(error)
+            if ["error: 403", "error: 429"]
+                .iter()
+                .any(|code| error.contains(code)) =>
+        {
+            fetch(CODEX_RELEASE_PAGE)?
+                .trim()
+                .strip_prefix("https://github.com/openai/codex/releases/tag/")
+                .filter(|tag| !tag.is_empty() && !tag.contains('/'))
+                .ok_or_else(|| format!("{CODEX_RELEASE_PAGE} did not redirect to a release tag"))?
+                .to_owned()
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(tag.strip_prefix("rust-v").unwrap_or(&tag).to_owned())
+}
+
+fn claude_release(config: &Path, fetch: &ReleaseFetcher) -> Result<String, String> {
     let settings = std::fs::read(config.join("settings.json"))
         .ok()
         .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
@@ -941,6 +1208,26 @@ fn latest_release(
     fetch(&format!(
         "https://downloads.claude.ai/claude-code-releases/{channel}"
     ))
+}
+
+/// Upstream `readOmpUpdateCheck`: the answer of `omp update --check`. Other text, such as an
+/// install that another tool keeps up to date, is reported as is.
+fn omp_check(output: &str) -> Check {
+    static AVAILABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"New version available:\s*(\S+)").expect("valid version pattern")
+    });
+    if let Some(found) = AVAILABLE.captures(output) {
+        Check::Available {
+            versions: Some(vec![found[1].to_owned()]),
+            message: None,
+        }
+    } else if output.to_ascii_lowercase().contains("already up to date") {
+        Check::Current
+    } else if output.is_empty() {
+        unknown("omp update --check printed nothing")
+    } else {
+        unknown(output)
+    }
 }
 
 fn unknown(message: impl Into<String>) -> Check {
@@ -956,14 +1243,32 @@ fn release_check(installed: &str, release: Result<String, String>) -> Check {
     }
 }
 
+/// A `major.minor.patch` release, with its text and whether it is a prerelease.
+fn parse_release(value: &str) -> Option<([u64; 3], bool, &str)> {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?").expect("valid version pattern")
+    });
+    let found = VERSION.captures(value)?;
+    let number = |index: usize| found[index].parse().ok();
+    Some((
+        [number(1)?, number(2)?, number(3)?],
+        found.get(4).is_some(),
+        found.get(0)?.as_str(),
+    ))
+}
+
+/// Upstream `compareWithLatestRelease`: a prerelease comes before the release with its numbers.
 fn compare_versions(installed: &str, latest: &str) -> Check {
-    let Some(current) = parse_claude_code_version(installed) else {
+    let Some((current, current_pre, current_text)) = parse_release(installed) else {
         return unknown("The installed version is not readable");
     };
-    let Some(release) = parse_claude_code_version(latest) else {
+    let Some((release, release_pre, release_text)) = parse_release(latest) else {
         return unknown(format!("Unrecognized release {latest}"));
     };
-    if release > current {
+    if release == current && release_pre && current_pre && release_text != current_text {
+        return unknown(format!("Cannot compare {current_text} with {release_text}"));
+    }
+    if (release, !release_pre) > (current, !current_pre) {
         Check::Available {
             versions: Some(vec![latest.into()]),
             message: None,
@@ -985,6 +1290,101 @@ mod tests {
             assert!(matches!(
                 release_check(installed, Ok(latest.into())),
                 Check::Unknown { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn prereleases_come_before_their_release() {
+        for (installed, latest, newer) in [
+            ("0.200.0-alpha.1", "0.200.0", true),
+            ("0.200.0", "0.200.0-alpha.1", false),
+            ("0.200.0-alpha.1", "0.200.0-alpha.1", false),
+            ("0.200.0", "0.201.0-alpha.1", true),
+            ("1.9.0", "1.10.0", true),
+        ] {
+            let check = compare_versions(installed, latest);
+            assert_eq!(matches!(check, Check::Available { .. }), newer, "{latest}");
+            assert_eq!(matches!(check, Check::Current), !newer, "{latest}");
+        }
+        assert!(matches!(
+            compare_versions("0.200.0-alpha.1", "0.200.0-alpha.2"),
+            Check::Unknown { message: Some(message) }
+                if message == "Cannot compare 0.200.0-alpha.1 with 0.200.0-alpha.2"
+        ));
+    }
+
+    #[test]
+    fn codex_releases_come_from_the_page_while_the_api_is_throttled() {
+        let fetch = |page: &'static str| {
+            move |url: &str| match url {
+                CODEX_RELEASE_API => Err("curl: (22) The requested URL returned error: 403".into()),
+                CODEX_RELEASE_PAGE => Ok(page.to_owned()),
+                _ => panic!("unexpected lookup {url}"),
+            }
+        };
+        assert_eq!(
+            codex_release(&fetch(
+                "https://github.com/openai/codex/releases/tag/rust-v0.179.0"
+            )),
+            Ok("0.179.0".into())
+        );
+        for page in ["", "https://github.com/login"] {
+            assert!(codex_release(&fetch(page)).is_err(), "{page}");
+        }
+        assert_eq!(
+            codex_release(&|_| Err("offline".into())),
+            Err("offline".into())
+        );
+    }
+
+    #[test]
+    fn standalone_codex_is_updated_in_the_home_that_owns_it() {
+        let home = |path: &str| codex_standalone_home(Path::new(path));
+        #[cfg(unix)]
+        assert_eq!(
+            home("/home/me/.codex/packages/standalone/releases/1/codex").as_deref(),
+            Some("/home/me/.codex")
+        );
+        assert_eq!(home("/opt/homebrew/bin/codex"), None);
+    }
+
+    #[test]
+    fn version_output_is_reduced_to_the_version() {
+        for (kind, output, version) in [
+            (ProviderKind::Codex, "codex-cli 0.179.0\n", "0.179.0"),
+            (
+                ProviderKind::Copilot,
+                "GitHub Copilot CLI 1.0.3.\nRun 'copilot update'",
+                "1.0.3",
+            ),
+            (ProviderKind::OpenCode, "opencode 1.2.3", "1.2.3"),
+            (ProviderKind::Pi, "1.11.0", "1.11.0"),
+            (ProviderKind::Omp, "omp/18.6.1", "18.6.1"),
+        ] {
+            let label = CliDef::of(kind).unwrap().version_label(output);
+            assert_eq!(label.as_deref(), Some(version));
+        }
+        assert_eq!(
+            CliDef::of(ProviderKind::Pi).unwrap().version_label(""),
+            None
+        );
+    }
+
+    #[test]
+    fn omp_answers_its_own_update_check() {
+        assert!(matches!(
+            omp_check("Checking\nNew version available: 18.7.0"),
+            Check::Available { versions: Some(versions), .. } if versions == ["18.7.0"]
+        ));
+        assert!(matches!(omp_check("Already up to date"), Check::Current));
+        for (output, reported) in [
+            ("Managed by mise", "Managed by mise"),
+            ("", "omp update --check printed nothing"),
+        ] {
+            assert!(matches!(
+                omp_check(output),
+                Check::Unknown { message: Some(message) } if message == reported
             ));
         }
     }
@@ -1016,7 +1416,7 @@ mod tests {
             ("{", "latest"),
         ] {
             std::fs::write(dir.join("settings.json"), settings).unwrap();
-            let url = latest_release(&dir.join("claude"), dir, &|url| Ok(url.to_owned())).unwrap();
+            let url = claude_release(dir, &|url| Ok(url.to_owned())).unwrap();
             assert_eq!(
                 url,
                 format!("https://downloads.claude.ai/claude-code-releases/{channel}")

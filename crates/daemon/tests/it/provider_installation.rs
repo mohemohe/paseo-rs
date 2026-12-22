@@ -611,3 +611,144 @@ async fn resolves_cask_symlinks_and_keys_checks_by_installed_version() {
     );
     handle.shutdown().await.unwrap();
 }
+
+/// Prints what a provider's CLI prints, and logs each call with its `CODEX_HOME`.
+const PROVIDER_CLI: &str = r#"#!/bin/sh
+name=$(basename "$0")
+echo "$name $* $CODEX_HOME" >> "$CALLS"
+case "$name $*" in
+    "codex --version") echo "codex-cli 0.178.0" ;;
+    "copilot --version") echo "GitHub Copilot CLI 1.0.3." ;;
+    "opencode --version") echo "1.2.3" ;;
+    "pi --version") printf '\033[1m1.10.0\033[0m\n' ;;
+    "omp --version") echo "omp/18.6.1" ;;
+    "omp update --check") echo "New version available: 18.7.0" ;;
+    "codex update" | "copilot update" | "opencode upgrade" | "pi update --self") echo updated ;;
+    "omp update") echo "cannot update" >&2; exit 4 ;;
+    *) exit 1 ;;
+esac
+"#;
+
+#[tokio::test]
+async fn every_updatable_provider_reports_checks_and_updates_its_own_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let standalone = home.join("owner/packages/standalone/bin");
+    fs::create_dir_all(&standalone).unwrap();
+    let calls = home.join("calls");
+    let mut providers = serde_json::Map::new();
+    for name in ["codex", "copilot", "opencode", "pi", "omp"] {
+        let path = if name == "codex" {
+            standalone.join(name)
+        } else {
+            home.join(name)
+        };
+        fs::write(&path, PROVIDER_CLI).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = vec![json!(path)];
+        // The arguments that start an agent are not part of the CLI.
+        command.extend(match name {
+            "codex" => Some(json!("app-server")),
+            "copilot" => Some(json!("--acp")),
+            _ => None,
+        });
+        providers.insert(
+            name.into(),
+            json!({"command": command, "env": {"CALLS": calls, "CODEX_HOME": "/account"}}),
+        );
+    }
+    providers.insert(
+        "missing".into(),
+        json!({"extends":"pi","label":"Missing","command":[home.join("none")]}),
+    );
+    fs::write(
+        home.join("config.json"),
+        json!({"agents":{"providers":providers}}).to_string(),
+    )
+    .unwrap();
+    let handle = DaemonConfig {
+        paseo_home: home.clone(),
+        listen: "0".into(),
+    }
+    .start_with_release_fetcher(|url| match url {
+        "https://api.github.com/repos/openai/codex/releases/latest" => {
+            Ok(r#"{"tag_name":"rust-v0.179.0"}"#.into())
+        }
+        "https://pi.dev/api/latest-version" => Ok(r#"{"version":"1.10.0"}"#.into()),
+        _ => panic!("unexpected release lookup {url}"),
+    })
+    .await
+    .unwrap();
+    let mut manager = connect(&handle, "manager", true, "daemon.manage").await;
+    let mut observer = connect(&handle, "observer", true, "daemon.read").await;
+    let available = |version: &str| json!({"status":"available","versions":[version]});
+    for (provider, version, check, update, result) in [
+        (
+            "codex",
+            "0.178.0",
+            available("0.179.0"),
+            "update",
+            "succeeded",
+        ),
+        ("copilot", "1.0.3", Value::Null, "update", "succeeded"),
+        ("opencode", "1.2.3", Value::Null, "upgrade", "succeeded"),
+        (
+            "pi",
+            "1.10.0",
+            json!({"status":"current"}),
+            "update --self",
+            "succeeded",
+        ),
+        ("omp", "18.6.1", available("18.7.0"), "update", "failed"),
+    ] {
+        let installation =
+            rpc(&mut observer, INSPECT, provider, false).await["installation"].clone();
+        assert_eq!(
+            installation["inspection"],
+            json!({"status":"installed","version":version}),
+            "{provider}"
+        );
+        assert_eq!(installation["canUpdate"], true);
+        assert!(installation["installUrl"].is_string());
+        assert_eq!(
+            installation.get("updateUrl").is_none(),
+            provider == "opencode"
+        );
+        assert_eq!(
+            rpc(&mut observer, CHECK, provider, false).await["updateCheck"],
+            check,
+            "{provider}"
+        );
+        rpc(&mut manager, UPDATE, provider, false).await;
+        let operation = timeout(Duration::from_secs(10), async {
+            loop {
+                let mut late = connect(&handle, "late", true, "daemon.read").await;
+                let update = rpc(&mut late, SUBSCRIBE, provider, false).await["update"].clone();
+                if update["operation"]["status"] != "running" {
+                    break update["operation"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("update settles");
+        assert_eq!(operation["status"], result, "{operation}");
+        let calls = fs::read_to_string(&calls).unwrap();
+        let codex_home = if provider == "codex" {
+            home.join("owner").display().to_string()
+        } else {
+            "/account".into()
+        };
+        let line = format!("{provider} {update} {codex_home}");
+        assert!(calls.lines().any(|call| call == line), "{line}\n{calls}");
+    }
+    assert_eq!(
+        rpc(&mut observer, INSPECT, "missing", false).await["installation"]["inspection"],
+        json!({"status":"not_installed"})
+    );
+    assert_eq!(
+        rpc(&mut observer, CHECK, "missing", false).await["updateCheck"],
+        json!({"status":"unknown","message":"Not installed"})
+    );
+    handle.shutdown().await.unwrap();
+}

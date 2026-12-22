@@ -21,7 +21,7 @@ use paseo_protocol::{
 };
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
-use crate::services::provider_installation::ClaudeCommand;
+use crate::services::provider_installation::ProviderCommand;
 
 const CLAUDE_PROVIDER: &str = "claude";
 const CLAUDE_LABEL: &str = "Claude";
@@ -715,13 +715,43 @@ impl CatalogTarget {
 }
 
 impl AgentService {
-    pub(crate) async fn installation_launch(
+    /// The CLI a configured provider runs. `None` for an unknown provider.
+    pub(crate) async fn installation_command(
         &self,
-    ) -> Result<(ClaudeCommand, ProviderOverride), String> {
-        let provider = claude_provider(&self.inner).await?;
+        id: &str,
+    ) -> Result<Option<ProviderCommand>, String> {
+        let Some(resolved) = self.resolved_provider(id).await? else {
+            return Ok(None);
+        };
+        if resolved.kind == ProviderKind::Claude {
+            return Ok(Some(self.claude_installation_launch(id).await?.0));
+        }
+        // Arguments such as Codex's `app-server` start an agent. Other subcommands replace them.
+        let base = resolved.derived_from.as_deref().unwrap_or(&resolved.id);
+        let agent_args: Vec<String> = paseo_agent::providers::find_builtin_def(base)
+            .and_then(|def| def.default_command.get(1..))
+            .into_iter()
+            .flatten()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        let args = resolved.args();
+        Ok(Some(ProviderCommand {
+            kind: resolved.kind,
+            executable: resolved.program().unwrap_or_default().into(),
+            args: args.strip_suffix(&agent_args[..]).unwrap_or(args).to_vec(),
+            env: resolved.env,
+        }))
+    }
+
+    pub(crate) async fn claude_installation_launch(
+        &self,
+        id: &str,
+    ) -> Result<(ProviderCommand, ProviderOverride), String> {
+        let provider = claude_provider_for(&self.inner, id).await?;
         let launch = resolve_claude_launch(&self.inner, &provider, None)?;
         Ok((
-            ClaudeCommand {
+            ProviderCommand {
+                kind: ProviderKind::Claude,
                 executable: launch.executable,
                 args: launch.args,
                 env: launch.env,
