@@ -682,7 +682,9 @@ fn live_pin_sends_the_request_and_waits_for_the_daemon() {
 
 #[test]
 fn project_new_workspace_creates_in_that_project_and_opens_a_draft() {
-    let mut rt = runtime(State::default());
+    let mut state = State::default();
+    state.selected_workspace.clear();
+    let mut rt = runtime(state);
     rt.click("project-proj-awayuki-new-workspace");
     assert!(
         rt.state
@@ -787,8 +789,37 @@ fn new_workspace_shortcut_and_button_open_the_same_worktree_form() {
 }
 
 #[test]
+fn a_projects_new_workspace_button_opens_the_form_for_that_project() {
+    let (mut state, rx) = live_state();
+    let selected = state.selected_workspace.clone();
+    state.workspaces.retain(|ws| ws.id == selected);
+    if !state.projects.iter().any(|p| p.id == "proj-saidebar") {
+        state.projects.push(crate::sidebar_model::ProjectInfo {
+            id: "proj-saidebar".into(),
+            name: "saidebar".into(),
+            root_path: "/workspaces/saidebar".into(),
+            view_key: String::new(),
+        });
+    }
+    let mut rt = runtime(state);
+    rt.click("project-proj-saidebar-new-workspace");
+    assert!(rt.find("new-workspace-form").is_some());
+    assert_eq!(rt.state.selected_workspace, selected);
+    let key = rt.state.selected_composer_key().unwrap();
+    let setup = rt.state.compose.drafts[&key].fork.as_ref().unwrap();
+    let project = &setup.new_workspace.as_ref().unwrap().project;
+    assert_eq!(project.id, "proj-saidebar");
+    assert_eq!(project.checkout, "/workspaces/saidebar");
+    assert!(
+        !rx.try_iter()
+            .any(|cmd| matches!(cmd, BridgeCommand::CreateWorkspace { .. }))
+    );
+}
+
+#[test]
 fn live_new_workspace_sends_create_and_opens_it_once_listed() {
-    let (state, received) = live_state();
+    let (mut state, received) = live_state();
+    state.selected_workspace.clear();
     let mut rt = runtime(state);
     rt.click("project-proj-awayuki-new-workspace");
     match received.try_recv() {

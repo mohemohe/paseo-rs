@@ -1027,7 +1027,7 @@ fn desktop_t1_picker_checks_missing_upstream_base() {
     use rune::{Env, Runtime, accesskit::Toggled};
 
     let mut state = State::default();
-    composer::open_workspace_form(&mut state);
+    crate::sidebar_actions::new_workspace(&mut state);
     let key = state.selected_composer_key().unwrap();
     let form = composer::workspace_form_mut(&mut state, &key).unwrap();
     form.project.is_git = true;

@@ -1653,7 +1653,7 @@ fn timeline_outline_scene(state: &mut State) {
 
 fn new_workspace_form(state: &mut State) {
     *state = State::default();
-    composer::open_workspace_form(state);
+    crate::sidebar_actions::new_workspace(state);
     let key = state.selected_composer_key().expect("workspace draft");
     composer::choose_workspace_isolation(state, &key, composer::WorkspaceIsolation::Worktree);
 }

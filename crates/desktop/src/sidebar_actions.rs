@@ -243,14 +243,7 @@ pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
         .pinned
         .first()
         .map(|workspace| project_of(workspace))
-        .or_else(|| {
-            groups.projects.first().map(|group| ProjectInfo {
-                id: group.key.clone(),
-                name: group.name.clone(),
-                root_path: group.root_path.clone(),
-                view_key: group.avatar_key.clone(),
-            })
-        })
+        .or_else(|| groups.projects.first().map(|group| group.project()))
 }
 
 fn project_of(workspace: &Workspace) -> ProjectInfo {
@@ -273,16 +266,23 @@ pub(crate) fn new_workspace(state: &mut State) {
     if state.creating_workspace.is_some() {
         return;
     }
-    if added_project(state).is_none()
-        && state.selected_workspace().is_some()
-        && current_project(state).is_some()
-    {
-        crate::composer::open_workspace_form(state);
-        return;
-    }
     match current_project(state) {
+        Some(project) if added_project(state).is_none() => new_workspace_in(state, project),
         Some(project) => create_workspace_in_project(state, &project.id, &project.root_path),
         None => add_project(state),
+    }
+}
+
+/// Upstream opens the form with the project chosen. It needs a workspace to hold its tab, so
+/// without one the workspace is created in the project directory at once.
+pub(crate) fn new_workspace_in(state: &mut State, project: ProjectInfo) {
+    if state.creating_workspace.is_some() {
+        return;
+    }
+    if state.selected_workspace().is_some() {
+        crate::composer::open_workspace_form(state, project);
+    } else {
+        create_workspace_in_project(state, &project.id, &project.root_path);
     }
 }
 

@@ -771,15 +771,13 @@ fn open_agent_draft(
     open_seeded_draft(state, workspace_id, draft);
 }
 
-/// The sidebar's + and ⌘N use the same form without a source conversation.
-pub(crate) fn open_workspace_form(state: &mut State) {
-    let Some(workspace) = state.selected_workspace() else {
+/// The sidebar's + buttons and ⌘N use the same form without a source conversation.
+/// The selected workspace holds its tab.
+pub(crate) fn open_workspace_form(state: &mut State, project: crate::sidebar_model::ProjectInfo) {
+    let Some(workspace_id) = state.selected_workspace().map(|ws| ws.id.clone()) else {
         return;
     };
-    let Some(project) = crate::sidebar_actions::current_project(state) else {
-        return;
-    };
-    let workspace_id = workspace.id.clone();
+    let is_git = project_is_git(state, &project.id);
     let draft = DraftConfig {
         fork: Some(Box::new(ForkSetup {
             from_agent: false,
@@ -793,7 +791,7 @@ pub(crate) fn open_workspace_form(state: &mut State) {
                     id: project.id,
                     name: project.name,
                     checkout: project.root_path,
-                    is_git: workspace.supports_worktrees(),
+                    is_git,
                     branch: None,
                 },
                 isolation: WorkspaceIsolation::Directory,
@@ -803,6 +801,15 @@ pub(crate) fn open_workspace_form(state: &mut State) {
         ..DraftConfig::default()
     };
     open_seeded_draft(state, &workspace_id, draft);
+}
+
+/// Empty projects have no checkout descriptor yet.
+fn project_is_git(state: &State, id: &str) -> bool {
+    state
+        .workspaces
+        .iter()
+        .find(|ws| crate::sidebar_model::project_key(ws) == id)
+        .is_none_or(|ws| ws.supports_worktrees())
 }
 
 fn open_seeded_draft(state: &mut State, workspace_id: &str, draft: DraftConfig) {
@@ -866,6 +873,7 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     let Some(project) = state.projects.iter().find(|p| p.id == id) else {
         return;
     };
+    let is_git = project_is_git(state, id);
     let Some(setup) = state
         .compose
         .drafts
@@ -880,12 +888,6 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     if form.project.id == id || state.compose.creating.contains_key(key) {
         return;
     }
-    // Empty projects have no checkout descriptor yet.
-    let is_git = state
-        .workspaces
-        .iter()
-        .find(|ws| ws.project_id == id)
-        .is_none_or(|ws| ws.supports_worktrees());
     setup.cwd.clone_from(&project.root_path);
     form.project = ForkProject {
         id: project.id.clone(),

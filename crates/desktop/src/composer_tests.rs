@@ -364,7 +364,7 @@ fn workspace_base_label_check_and_source_share_the_checkout_default() {
         (None, None, None, Some(tracked), None, None),
     ] {
         let (mut state, received) = live_state();
-        open_workspace_form(&mut state);
+        crate::sidebar_actions::new_workspace(&mut state);
         let key = state.selected_composer_key().unwrap();
         choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
         let (cwd, reply) = received
@@ -402,7 +402,7 @@ fn workspace_base_label_check_and_source_share_the_checkout_default() {
 #[test]
 fn workspace_picker_pr_source_and_attachment_follow_selection() {
     let (mut state, _) = live_state();
-    open_workspace_form(&mut state);
+    crate::sidebar_actions::new_workspace(&mut state);
     let key = state.selected_composer_key().unwrap();
     choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
     for checkout in [true, false] {
@@ -443,7 +443,7 @@ fn workspace_picker_search_and_checkout_use_the_new_project() {
         root_path: "/empty".into(),
         view_key: String::new(),
     });
-    open_workspace_form(&mut state);
+    crate::sidebar_actions::new_workspace(&mut state);
     let key = state.selected_composer_key().unwrap();
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -494,7 +494,7 @@ fn workspace_picker_search_and_checkout_use_the_new_project() {
 #[test]
 fn workspace_form_sources_and_branch_validation() {
     let (mut state, received) = live_state();
-    open_workspace_form(&mut state);
+    crate::sidebar_actions::new_workspace(&mut state);
     let key = state.selected_composer_key().unwrap();
     state.selected_composer_mut().replace_text("start");
     state.projects.push(crate::sidebar_model::ProjectInfo {
@@ -5257,7 +5257,7 @@ fn applying_a_profile_copies_choices_and_options_to_both_creation_requests() {
         state.compose.catalogs.push(codex_catalog());
         state.compose.profiles = saved_profiles();
         if workspace {
-            open_workspace_form(&mut state);
+            crate::sidebar_actions::new_workspace(&mut state);
         } else {
             open_new_agent_tab(&mut state);
         }

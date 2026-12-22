@@ -392,7 +392,7 @@ fn pane_shortcuts_keep_split_workspace_form_reachable() {
     let mut rt = runtime(State::default());
     rt.update(|s, tx| {
         assert!(s.split_pane(crate::state::PaneDirection::Right));
-        crate::composer::open_workspace_form(s);
+        crate::sidebar_actions::new_workspace(s);
         let ActiveTab::Other(form) = s.active_tab.clone() else {
             panic!()
         };
@@ -411,7 +411,7 @@ fn pane_shortcuts_keep_split_workspace_form_reachable() {
 fn new_tab_requires_a_mounted_rail() {
     let mut rt = runtime(State::default());
     rt.update(|s, tx| {
-        crate::composer::open_workspace_form(s);
+        crate::sidebar_actions::new_workspace(s);
         assert!(matches!(
             s.active_tab,
             ActiveTab::Other(crate::state::WorkspaceTab::NewWorkspace { .. })

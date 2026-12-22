@@ -355,6 +355,17 @@ pub struct ProjectGroup<'a> {
     pub workspaces: Vec<&'a Workspace>,
 }
 
+impl ProjectGroup<'_> {
+    pub fn project(&self) -> ProjectInfo {
+        ProjectInfo {
+            id: self.key.clone(),
+            name: self.name.clone(),
+            root_path: self.root_path.clone(),
+            view_key: self.avatar_key.clone(),
+        }
+    }
+}
+
 /// The avatar colour key of the project `key` (a workspace's [`project_key`]).
 pub fn project_avatar_key(key: &str, projects: &[ProjectInfo]) -> String {
     projects

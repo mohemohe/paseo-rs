@@ -151,7 +151,7 @@ The desktop uses `--home <path>` or `--home=<path>` first, then `PASEO_HOME`, th
 
 Choose プロジェクトを追加 to pick a folder or enter a path. Depending on the daemon, you can also select a recent project, create a folder, or search GitHub and clone a repository. The new project appears in the sidebar without a workspace. Older daemons create a directory workspace when you add a project.
 
-A project's "+" creates a workspace in the shared project directory. The "+" at the top of the sidebar (⌘N) and 新しいワークスペース in 検索 open a form where you can choose the shared directory or, in a Git project, a new worktree. Choose a registered project, then select a base and optionally name the new branch, or choose チェックアウト to work on an existing branch. Leave the name empty for automatic naming.
+A project's "+" opens the new workspace form with that project chosen. The "+" at the top of the sidebar (⌘N) and 新しいワークスペース in 検索 open the same form, where you can choose the shared directory or, in a Git project, a new worktree. Choose a registered project, then select a base and optionally name the new branch, or choose チェックアウト to work on an existing branch. Without an open workspace, the "+" creates one in the project directory at once. Leave the name empty for automatic naming.
 
 Open ⋯ → セットアップを表示 in a worktree header to follow setup progress. Expand a command to read its log. On supported hosts, you can rerun setup and use the header’s スクリプト menu to start or stop scripts defined in `paseo.json`.
 

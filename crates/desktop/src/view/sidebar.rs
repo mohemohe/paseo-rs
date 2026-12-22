@@ -16,7 +16,7 @@ use crate::preferences::{
     WorkspaceTitleSource,
 };
 use crate::sidebar_actions::{
-    self, PINNED_GROUP, create_workspace_in_project, open_history, open_host_workspace, open_hosts,
+    self, PINNED_GROUP, new_workspace_in, open_history, open_host_workspace, open_hosts,
     open_row_menu, open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
     toggle_usage_popover,
 };
@@ -1185,8 +1185,7 @@ fn project_block(
                 .truncate()
         }));
     if current_group {
-        let project_id = group.key.clone();
-        let root_path = group.root_path.clone();
+        let project = group.project();
         let add = el()
             .key(format!("project-{}-new-workspace", group.key))
             .role("button")
@@ -1199,9 +1198,7 @@ fn project_block(
             .hover_fill(t.interaction_highlight)
             .group_opacity(0.0, 1.0)
             .child(icon(&icons::PLUS, 15.0).color(t.foreground_muted))
-            .on_press(move |state: &mut State| {
-                create_workspace_in_project(state, &project_id, &root_path)
-            });
+            .on_press(move |state: &mut State| new_workspace_in(state, project.clone()));
         let secondary_id = group.key.clone();
         header = header
             .child(
@@ -1238,8 +1235,7 @@ fn project_block(
 
 /// Upstream's `NewWorkspaceGhostRow`, shown for a project without workspaces.
 fn ghost_row(group: &ProjectGroup<'_>, t: &Theme, lang: Lang) -> El {
-    let project_id = group.key.clone();
-    let root_path = group.root_path.clone();
+    let project = group.project();
     row()
         .key(format!("project-{}-ghost-new-workspace", group.key))
         .role("button")
@@ -1267,9 +1263,7 @@ fn ghost_row(group: &ProjectGroup<'_>, t: &Theme, lang: Lang) -> El {
                 .color(t.foreground_muted)
                 .group_color(t.foreground),
         )
-        .on_press(move |state: &mut State| {
-            create_workspace_in_project(state, &project_id, &root_path)
-        })
+        .on_press(move |state: &mut State| new_workspace_in(state, project.clone()))
 }
 
 fn kind_icon(kind: WorkspaceKind) -> &'static Icon {
