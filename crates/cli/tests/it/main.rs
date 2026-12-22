@@ -26,6 +26,7 @@ mod daemon_config;
 mod daemon_lifecycle;
 mod daemon_listen;
 mod frame_interop;
+mod hooks;
 mod output_format;
 mod permit;
 mod provider_cli;

@@ -33,7 +33,7 @@ mod workspace_create;
 
 use directory::{DirectoryFilter, effective_thinking, subscriber_accepts};
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
-pub(crate) use workspace_actions::{workspace_statuses, workspace_work};
+pub(crate) use workspace_actions::{contribute_status, workspace_statuses, workspace_work};
 
 use super::SharedRegistries;
 use super::schedule::service::ScheduleService;

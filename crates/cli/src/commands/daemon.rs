@@ -8,7 +8,7 @@ use paseo_core::config::{
 };
 use paseo_core::read_persisted_config;
 use paseo_daemon::{
-    DaemonConfig as RuntimeDaemonConfig, DaemonError, DaemonLaunchOptions,
+    AgentHookFiles, DaemonConfig as RuntimeDaemonConfig, DaemonError, DaemonLaunchOptions,
     start_daemon_with_options,
 };
 use paseo_protocol::SessionOutboundMessage;
@@ -131,7 +131,10 @@ async fn run_foreground(
     };
     let managed = matches.get_flag("managed");
     let mut previous = None;
-    let options = launch_options(managed, env_var_raw);
+    let options = DaemonLaunchOptions {
+        agent_hooks: AgentHookFiles::of_user(),
+        ..launch_options(managed, env_var_raw)
+    };
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
     loop {

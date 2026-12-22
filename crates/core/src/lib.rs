@@ -12,6 +12,7 @@
 //! deterministic tests never signal unrelated real processes.
 #![forbid(unsafe_code)]
 
+pub mod agent_hooks;
 pub mod agent_message_queue;
 pub mod agent_storage;
 pub mod agent_work;

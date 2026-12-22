@@ -12,6 +12,7 @@ pub mod daemon;
 mod daemon_config;
 mod daemon_lifecycle;
 mod daemon_password;
+pub mod hooks;
 pub mod permit;
 pub mod plugin;
 mod plugin_scaffold;
@@ -86,6 +87,7 @@ pub fn root_command() -> Command {
         .subcommand(agent::command())
         .subcommands(agent::shortcut_commands())
         .subcommand(daemon::command())
+        .subcommand(hooks::command())
         .subcommand(permit::command())
         .subcommand(provider::command())
         .subcommand(schedule::command())

@@ -8,11 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use paseo_protocol::{TerminalDefaultColors, TerminalSizeIntent};
+use paseo_protocol::{
+    TerminalActivity, TerminalActivityState, TerminalDefaultColors, TerminalSizeIntent,
+};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
+use super::activity::{ActivityChange, Tracker};
 use super::screen::{self, Callbacks, Palette, Replay, ScrollRegionTracker};
 
 /// Upstream `TERMINAL_TITLE_DEBOUNCE_MS`.
@@ -53,6 +56,8 @@ pub(crate) struct SpawnOptions {
     pub(crate) is_script: bool,
     pub(crate) extra_env: Vec<(String, String)>,
     pub(crate) remove_env: Vec<String>,
+    pub(crate) host: Option<Arc<super::shell::Host>>,
+    pub(crate) activity: broadcast::Sender<ActivityChange>,
 }
 
 /// What a stream subscriber receives after its replay cut.
@@ -103,6 +108,7 @@ struct State {
     size_owner: Option<u64>,
     /// The connection whose `claim` palette owns the OSC query colors.
     palette_owner: Option<u64>,
+    activity: Tracker,
 }
 
 pub(crate) struct TerminalSession {
@@ -112,6 +118,9 @@ pub(crate) struct TerminalSession {
     pub(crate) workspace_id: String,
     pub(crate) created_at: String,
     pub(crate) is_script: bool,
+    /// Authenticates the activity reports of the agent hooks running in this terminal.
+    activity_token: String,
+    activity_changes: broadcast::Sender<ActivityChange>,
     max_backlog: AtomicUsize,
     state: Mutex<State>,
     input: std::sync::mpsc::Sender<Vec<u8>>,
@@ -284,6 +293,10 @@ impl TerminalSession {
         for (key, value) in &options.extra_env {
             builder.env(key, value);
         }
+        let activity_token = uuid::Uuid::new_v4().to_string();
+        if let Some(host) = &options.host {
+            host.apply(&mut builder, &program, &activity_token);
+        }
 
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -373,6 +386,8 @@ impl TerminalSession {
             workspace_id: options.workspace_id,
             created_at: options.created_at,
             is_script: options.is_script,
+            activity_token,
+            activity_changes: options.activity,
             max_backlog: AtomicUsize::new(DEFAULT_MAX_SUBSCRIBER_BACKLOG),
             state: Mutex::new(State {
                 parser: vt100::Parser::new_with_callbacks(
@@ -391,6 +406,7 @@ impl TerminalSession {
                 next_subscriber: 0,
                 size_owner: None,
                 palette_owner: options.initial_palette_owner,
+                activity: Tracker::default(),
             }),
             input,
             master: Mutex::new(pair.master),
@@ -477,14 +493,7 @@ impl TerminalSession {
             let title = (!state.manual_title)
                 .then_some(title)
                 .flatten()
-                .map(|title| {
-                    let trimmed = title.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        humanize_process_title(trimmed)
-                    }
-                });
+                .map(|title| (!title.trim().is_empty()).then_some(title));
             let max_backlog = self.max_backlog.load(Ordering::Relaxed);
             state.subscribers.retain_mut(|subscriber| {
                 if subscriber.overflowed {
@@ -527,6 +536,45 @@ impl TerminalSession {
             }
         }
         self.exited.send_replace(true);
+    }
+
+    pub(crate) fn activity(&self) -> Option<TerminalActivity> {
+        self.state().activity.current().cloned()
+    }
+
+    pub(super) fn accepts_activity_token(&self, token: &str) -> bool {
+        paseo_core::auth::tokens_equal(&self.activity_token, token)
+    }
+
+    pub(super) fn report_activity(&self, state: TerminalActivityState) {
+        self.update_activity(|tracker| tracker.report(state));
+    }
+
+    pub(super) fn clear_attention(&self) {
+        self.update_activity(Tracker::clear_attention);
+    }
+
+    /// The process ended, and with it whatever its agent was doing.
+    pub(super) fn clear_activity(&self) {
+        self.update_activity(Tracker::clear);
+    }
+
+    fn update_activity(
+        &self,
+        update: impl FnOnce(&mut Tracker) -> Option<Option<TerminalActivity>>,
+    ) {
+        // Sent under the lock, so changes arrive in the order they happened.
+        let mut state = self.state();
+        if let Some(previous) = update(&mut state.activity) {
+            let _ = self.activity_changes.send(ActivityChange {
+                terminal_id: self.id.clone(),
+                name: self.name.clone(),
+                cwd: self.cwd.clone(),
+                workspace_id: self.workspace_id.clone(),
+                activity: state.activity.current().cloned(),
+                previous,
+            });
+        }
     }
 
     pub(crate) fn title(&self) -> Option<String> {
@@ -596,7 +644,11 @@ impl TerminalSession {
         &self,
         subscriber_id: u64,
         scrollback_lines: usize,
-    ) -> Option<(Replay, mpsc::UnboundedReceiver<StreamEvent>, Arc<AtomicUsize>)> {
+    ) -> Option<(
+        Replay,
+        mpsc::UnboundedReceiver<StreamEvent>,
+        Arc<AtomicUsize>,
+    )> {
         let mut state = self.state();
         if state.exited {
             return None;
@@ -605,11 +657,7 @@ impl TerminalSession {
             return None;
         }
         let regions = state.scroll_regions;
-        let replay = screen::serialize_replay(
-            &mut state.parser,
-            &regions,
-            Some(scrollback_lines),
-        );
+        let replay = screen::serialize_replay(&mut state.parser, &regions, Some(scrollback_lines));
         let (events, receiver) = mpsc::unbounded_channel();
         let backlog = Arc::new(AtomicUsize::new(0));
         if let Some(sub) = state.subscribers.iter_mut().find(|s| s.id == subscriber_id) {
@@ -656,6 +704,9 @@ impl TerminalSession {
     pub(crate) fn write_input(&self, data: &[u8]) {
         if data.is_empty() || self.state().exited {
             return;
+        }
+        if matches!(data, b"\x03" | b"\x1b") {
+            self.update_activity(Tracker::interrupt);
         }
         let _ = self.input.send(data.to_vec());
     }

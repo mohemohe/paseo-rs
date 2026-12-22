@@ -5,7 +5,7 @@ use crate::services::{push::PushService, workspace::iso8601_to_unix_ms};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionNotification, AttentionNotificationData,
     AttentionReason, ClientHeartbeatPayload, PluginNotificationOpen, PluginNotificationPayload,
-    SessionEventSubscription,
+    SessionEventSubscription, TerminalAttentionReason, TerminalAttentionRequiredPayload,
 };
 
 pub(super) struct Delivery {
@@ -31,9 +31,28 @@ enum Plan {
     Push,
 }
 
+/// What the user may already be looking at.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Agent(&'a str),
+    Terminal(&'a str),
+}
+
+impl Target<'_> {
+    fn focused(self, heartbeat: &ClientHeartbeatPayload) -> bool {
+        match self {
+            Self::Agent(id) => heartbeat.focused_agent_id.0.as_deref() == Some(id),
+            Self::Terminal(id) => heartbeat
+                .focused_terminal_id
+                .as_value()
+                .is_some_and(|focused| focused.trim() == id),
+        }
+    }
+}
+
 fn plan<'a>(
     now: i64,
-    agent: Option<&str>,
+    target: Option<Target<'_>>,
     candidates: impl Iterator<Item = (u64, &'a ClientHeartbeatPayload)>,
 ) -> Plan {
     let mut best = None;
@@ -45,10 +64,7 @@ fn plan<'a>(
         if now.saturating_sub(last) > 180_000 {
             continue;
         }
-        if heartbeat.app_visible
-            && agent.is_some()
-            && heartbeat.focused_agent_id.0.as_deref() == agent
-        {
+        if heartbeat.app_visible && target.is_some_and(|target| target.focused(heartbeat)) {
             return Plan::Suppressed;
         }
         if best.is_none_or(|(time, _)| last > time) {
@@ -99,6 +115,65 @@ fn subscribed(source: &SessionContext, event: SessionEventSubscription) -> Optio
 }
 
 impl AgentService {
+    async fn event_recipients(&self, event: SessionEventSubscription) -> BTreeMap<u64, Recipient> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .delivery_connections
+            .iter()
+            .filter(|(_, source)| crate::services::events::event_allowed(source, event))
+            .filter_map(|(&id, source)| Some((id, subscribed(source, event)?)))
+            .collect()
+    }
+
+    /// Upstream `broadcastTerminalAttention`, for clients that own their subscriptions.
+    pub(in crate::services) async fn deliver_terminal_attention(
+        &self,
+        change: &crate::services::terminal::activity::ActivityChange,
+        reason: TerminalAttentionReason,
+    ) {
+        let Some(delivery) = self.inner.attention.get() else {
+            return;
+        };
+        let recipients = self
+            .event_recipients(SessionEventSubscription::TerminalAttentionRequired)
+            .await;
+        let plan = plan(
+            unix_time_ms(),
+            Some(Target::Terminal(&change.terminal_id)),
+            recipients
+                .iter()
+                .filter_map(|(&id, r)| Some((id, r.heartbeat.as_ref()?))),
+        );
+        let title = match reason {
+            TerminalAttentionReason::NeedsInput => "Terminal needs input",
+            TerminalAttentionReason::Finished => "Terminal finished",
+        };
+        for (id, recipient) in recipients {
+            let mut selected = plan == Plan::Client(id);
+            for (sender, subscription_id, opted_in) in recipient.frames {
+                sender
+                    .send_text(encode_session_message(
+                        SessionOutboundMessage::TerminalAttentionRequired {
+                            payload: Box::new(TerminalAttentionRequiredPayload {
+                                subscription_id,
+                                server_id: Some(delivery.server_id.clone()),
+                                terminal_id: change.terminal_id.clone(),
+                                cwd: change.cwd.clone(),
+                                workspace_id: Some(change.workspace_id.clone()),
+                                reason,
+                                title: title.to_owned(),
+                                body: change.name.clone(),
+                                should_notify: opted_in && std::mem::take(&mut selected),
+                            }),
+                        },
+                    ))
+                    .await;
+            }
+        }
+    }
+
     pub(crate) async fn deliver_plugin_notification(
         &self,
         mut payload: PluginNotificationPayload,
@@ -110,18 +185,9 @@ impl AgentService {
             .ok_or("Plugin has no daemon connection")?;
         payload.server_id = Some(delivery.server_id.clone());
         let event = SessionEventSubscription::PluginNotification;
-        let recipients: BTreeMap<_, _> = self
-            .inner
-            .state
-            .lock()
-            .await
-            .delivery_connections
-            .iter()
-            .filter(|(_, source)| crate::services::events::event_allowed(source, event))
-            .filter_map(|(&id, source)| Some((id, subscribed(source, event)?)))
-            .collect();
+        let recipients = self.event_recipients(event).await;
         let target = match &payload.open {
-            Some(PluginNotificationOpen::Agent { agent_id }) => Some(agent_id.as_str()),
+            Some(PluginNotificationOpen::Agent { agent_id }) => Some(Target::Agent(agent_id)),
             _ => None,
         };
         let plan = plan(
@@ -232,7 +298,7 @@ pub(super) async fn broadcast(
     let notification = notification(inner, record, reason, event, &delivery.server_id).await;
     let mut plan = plan(
         unix_time_ms(),
-        Some(&record.id),
+        Some(Target::Agent(&record.id)),
         recipients
             .iter()
             .filter_map(|(&id, r)| Some((id, r.heartbeat.as_ref()?))),
@@ -455,7 +521,7 @@ mod tests {
         let choose = |clients: &[ClientHeartbeatPayload]| {
             plan(
                 now,
-                Some("target"),
+                Some(Target::Agent("target")),
                 clients.iter().enumerate().map(|(i, h)| (i as u64, h)),
             )
         };

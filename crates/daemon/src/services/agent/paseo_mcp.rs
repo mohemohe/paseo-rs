@@ -79,7 +79,8 @@ impl SdkMcpHandler for Paseo {
 }
 
 impl super::super::password::PasswordStore {
-    pub(in crate::services) fn runtime_mcp_servers(&self, agent_id: &str) -> Option<Value> {
+    /// Where processes on this machine reach the main listener without credentials of their own.
+    pub(in crate::services) fn loopback_addr(&self) -> Option<std::net::SocketAddr> {
         let mut addr = *self.mcp_addr.get()?;
         if addr.ip().is_unspecified() {
             addr.set_ip(if addr.is_ipv4() {
@@ -88,9 +89,11 @@ impl super::super::password::PasswordStore {
                 std::net::Ipv6Addr::LOCALHOST.into()
             });
         }
-        if !addr.ip().is_loopback() {
-            return None;
-        }
+        addr.ip().is_loopback().then_some(addr)
+    }
+
+    pub(in crate::services) fn runtime_mcp_servers(&self, agent_id: &str) -> Option<Value> {
+        let addr = self.loopback_addr()?;
         Some(serde_json::json!({
             "paseo": {
                 "type": "http",

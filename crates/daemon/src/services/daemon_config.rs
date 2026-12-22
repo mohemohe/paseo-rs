@@ -38,6 +38,7 @@ pub(crate) struct DaemonConfigStore {
     events: Arc<EventSources>,
     pub(super) password: Arc<super::password::PasswordStore>,
     server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
+    agent_hooks: Option<paseo_core::agent_hooks::AgentHookFiles>,
 }
 
 struct Snapshots {
@@ -47,6 +48,8 @@ struct Snapshots {
     main_tcp: Option<(String, u16)>,
     request_policy_env: RequestPolicyEnv,
     plugins_enabled: bool,
+    /// Whether the agent hooks are installed, as far as this daemon knows.
+    agent_hooks: bool,
     startup: PersistedConfig,
     last: Value,
     view: Value,
@@ -151,7 +154,13 @@ impl DaemonConfigStore {
             tokio::sync::watch::channel(initial.view["autoArchiveAfterMerge"] == true);
         let (cleanup, idle_runtime_cleanup) =
             tokio::sync::watch::channel(initial.view["idleRuntimeCleanup"] == true);
+        let agent_hooks = launch.options.agent_hooks.clone();
+        let hooks_enabled = initial.view["enableTerminalAgentHooks"] == true;
+        if hooks_enabled {
+            apply_agent_hooks(agent_hooks.as_ref(), true);
+        }
         Self {
+            agent_hooks,
             provider_changes: Arc::default(),
             policy,
             archive_after_merge,
@@ -164,6 +173,7 @@ impl DaemonConfigStore {
                 main_tcp: launch.main_tcp.clone(),
                 request_policy_env: launch.options.request_policy_env.clone(),
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
+                agent_hooks: hooks_enabled,
                 last: json!(initial.persisted),
                 startup: initial.persisted,
                 view: initial.view,
@@ -327,7 +337,13 @@ impl DaemonConfigStore {
                     false,
                 ),
                 Operation::Set(patch) => {
+                    let sets_hooks = patch.get("enableTerminalAgentHooks").is_some();
                     let (config, changed) = state.set(&home, doc, patch)?;
+                    let hooks = config["enableTerminalAgentHooks"] == true;
+                    if sets_hooks && hooks != state.agent_hooks {
+                        apply_agent_hooks(config_store.agent_hooks.as_ref(), hooks);
+                        state.agent_hooks = hooks;
+                    }
                     toggle = state.plugins_enabled
                         != config["pluginsEnabled"].as_bool().unwrap_or(false);
                     if toggle {
@@ -497,6 +513,19 @@ impl DaemonConfigStore {
                 .await;
             }
         }
+    }
+}
+
+/// Upstream `applyTerminalAgentHookSetting`. A failure must not fail the setting.
+fn apply_agent_hooks(files: Option<&paseo_core::agent_hooks::AgentHookFiles>, install: bool) {
+    let Some(files) = files else { return };
+    let failed = if install {
+        files.install()
+    } else {
+        files.uninstall()
+    };
+    for (agent, error) in failed {
+        tracing::warn!(agent, %error, install, "Failed to update terminal activity hooks");
     }
 }
 

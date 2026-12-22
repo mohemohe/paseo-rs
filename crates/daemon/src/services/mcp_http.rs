@@ -13,6 +13,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
 const LIMIT: usize = 4 * 1024 * 1024;
+/// Where agent hooks report what the terminal they run in is doing.
+pub(super) const TERMINAL_ACTIVITY_PATH: &str = "/api/terminal-activity";
+/// Upstream's `express.json()` default. Reports are tiny, and anyone local can send one.
+const ACTIVITY_LIMIT: u64 = 100 * 1024;
 
 // Read the same normalized live view as get_daemon_config_request.
 async fn mcp_enabled(services: &DaemonServices) -> Option<bool> {
@@ -319,6 +323,73 @@ impl<'a> Request<'a> {
     }
 }
 
+impl Request<'_> {
+    /// Upstream `createTerminalActivityRouteHandler`: the terminal's own token authorizes the
+    /// report, so the daemon password does not apply.
+    async fn record_activity(
+        &self,
+        reader: impl AsyncBufRead + Unpin,
+        services: &DaemonServices,
+        tcp: bool,
+    ) -> Response {
+        use paseo_protocol::TerminalActivityState;
+        if tcp
+            && !self
+                .header("Host")
+                .is_some_and(|h| services.daemon_config.policy.borrow().allows_host(h))
+        {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error":"Invalid Host header"}),
+            );
+        }
+        let body = self.body(reader.take(ACTIVITY_LIMIT));
+        let report = match tokio::time::timeout(Duration::from_secs(10), body).await {
+            Ok(Ok(body)) => serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+            _ => Value::Null,
+        };
+        let state = match report["state"].as_str() {
+            Some("running") => Some(TerminalActivityState::Working),
+            Some("idle") => Some(TerminalActivityState::Idle),
+            Some("needs-input") => Some(TerminalActivityState::Attention),
+            _ => None,
+        };
+        let (Some(id), Some(token), Some(state)) = (
+            report["terminalId"].as_str(),
+            report["token"].as_str(),
+            state,
+        ) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"Invalid terminal activity report"}),
+            );
+        };
+        if services
+            .workspace
+            .terminals()
+            .report_activity(id, token, state)
+        {
+            empty(StatusCode::NO_CONTENT)
+        } else {
+            json_response(StatusCode::FORBIDDEN, json!({"error":"Forbidden"}))
+        }
+    }
+}
+
+pub(super) async fn serve_terminal_activity(
+    reader: impl AsyncBufRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+    services: &DaemonServices,
+    tcp: bool,
+    head: &[u8],
+) -> io::Result<()> {
+    let Some(request) = Request::parse(head) else {
+        return Ok(());
+    };
+    let response = request.record_activity(reader, services, tcp).await;
+    write_response(writer, response, "").await
+}
+
 async fn read_trailers(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<()> {
     let mut trailers = reader.take(16 * 1024);
     let mut line = Vec::new();
@@ -418,7 +489,7 @@ fn internal_error() -> Response {
 
 pub(super) async fn serve(
     reader: impl AsyncBufRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
+    writer: impl AsyncWrite + Unpin,
     services: &DaemonServices,
     tcp: bool,
     head: &[u8],
@@ -426,14 +497,19 @@ pub(super) async fn serve(
     let Some(request) = Request::parse(head) else {
         return Ok(());
     };
-    let (status, mime, body) = AssertUnwindSafe(request.respond(reader, services, tcp))
+    let response = AssertUnwindSafe(request.respond(reader, services, tcp))
         .catch_unwind()
         .await
         .unwrap_or_else(|_| internal_error());
-    let mut headers = format!(
-        "HTTP/1.1 {status}\r\nConnection: close\r\n{}",
-        request.cors(services)
-    );
+    write_response(writer, response, &request.cors(services)).await
+}
+
+async fn write_response(
+    mut writer: impl AsyncWrite + Unpin,
+    (status, mime, body): Response,
+    cors: &str,
+) -> io::Result<()> {
+    let mut headers = format!("HTTP/1.1 {status}\r\nConnection: close\r\n{cors}");
     if !mime.is_empty() {
         headers.push_str(&format!("Content-Type: {mime}\r\n"));
     }

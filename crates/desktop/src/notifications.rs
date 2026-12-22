@@ -131,6 +131,8 @@ pub(crate) struct Attention {
     visibility_changed: String,
     last_activity: String,
     focused: Option<FocusedAgent>,
+    /// The terminal on screen, with its host when that is not the local one.
+    terminal: Option<(Option<String>, String)>,
     /// Host that currently has a dedicated remote heartbeat connection.
     remote_heartbeat: Option<String>,
     input_focused: bool,
@@ -151,6 +153,7 @@ impl Default for Attention {
             visibility_changed: now.clone(),
             last_activity: now,
             focused: None,
+            terminal: None,
             remote_heartbeat: None,
             input_focused: false,
             pending_focus: false,
@@ -178,6 +181,7 @@ impl Attention {
     }
     pub(crate) fn disconnected(&mut self) {
         self.focused = None;
+        self.terminal = None;
         self.remote_heartbeat = None;
         self.next = None;
         self.clearing.clear();
@@ -272,6 +276,9 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
     if changed {
         state.attention.focused = current;
     }
+    let terminal = crate::terminal::on_screen(state);
+    let terminal_changed = terminal != state.attention.terminal;
+    state.attention.terminal = terminal;
     let input = state.composer.focused;
     let entered = input && !state.attention.input_focused;
     state.attention.input_focused = input;
@@ -288,7 +295,7 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
     let now = Instant::now();
     // A missing deadline starts the interval; only an elapsed one re-reads a remote page.
     let due = state.attention.next.is_some_and(|next| now >= next);
-    let tick = changed || state.attention.next.is_none_or(|next| now >= next);
+    let tick = changed || terminal_changed || state.attention.next.is_none_or(|next| now >= next);
     let a = &mut state.attention;
     if tick {
         // The heartbeat goes to the local daemon. A remote agent view belongs to its own
@@ -301,22 +308,36 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
         let payload = ClientHeartbeatPayload {
             device_type: ClientDeviceType::Web,
             focused_agent_id: focused_agent_id.into(),
-            focused_terminal_id: OptionalNullable::Null,
+            focused_terminal_id: match &a.terminal {
+                Some((None, id)) => OptionalNullable::Value(id.clone()),
+                _ => OptionalNullable::Null,
+            },
             last_activity_at: a.last_activity.clone(),
             app_visible: a.visible,
             app_visibility_changed_at: Some(a.visibility_changed.clone()),
         };
-        // The displayed remote agent belongs to its own host, which only learns it is on
-        // screen from a heartbeat sent over a persistent connection to that host.
+        // What is displayed from another host belongs to that host, which only learns it is on
+        // screen from a heartbeat sent over a persistent connection to it.
         let remote = a
             .focused
             .as_ref()
             .filter(|focused| focused.remote)
             .and_then(|focused| {
-                focused
-                    .server_id
-                    .as_ref()
-                    .map(|server_id| (server_id.clone(), focused.agent_id.clone()))
+                let focus = ClientHeartbeatPayload {
+                    focused_agent_id: a.visible.then(|| focused.agent_id.clone()).into(),
+                    ..payload.clone()
+                };
+                Some((focused.server_id.clone()?, focus))
+            })
+            .or_else(|| {
+                let (Some(server_id), terminal_id) = a.terminal.as_ref()? else {
+                    return None;
+                };
+                let focus = ClientHeartbeatPayload {
+                    focused_terminal_id: OptionalNullable::Value(terminal_id.clone()),
+                    ..payload.clone()
+                };
+                Some((server_id.clone(), focus))
             });
         let previous_remote = a.remote_heartbeat.clone();
         if let Some(commands) = &state.bridge_commands {
@@ -329,14 +350,10 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
                     payload: None,
                 });
             }
-            if let Some((server_id, agent_id)) = &remote {
-                let remote_payload = ClientHeartbeatPayload {
-                    focused_agent_id: a.visible.then(|| agent_id.clone()).into(),
-                    ..payload
-                };
+            if let Some((server_id, payload)) = &remote {
                 let _ = commands.send(BridgeCommand::RemoteHeartbeat {
                     server_id: server_id.clone(),
-                    payload: Some(remote_payload),
+                    payload: Some(payload.clone()),
                 });
             }
         }

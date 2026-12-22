@@ -117,7 +117,8 @@ fn required_permission(event: SessionEventSubscription) -> &'static [DaemonPermi
     match event {
         SessionEventSubscription::CheckoutStatusUpdate
         | SessionEventSubscription::ProjectUpdate
-        | SessionEventSubscription::PluginNotification => &[DaemonPermission::WorkspaceRead],
+        | SessionEventSubscription::PluginNotification
+        | SessionEventSubscription::TerminalAttentionRequired => &[DaemonPermission::WorkspaceRead],
         SessionEventSubscription::ProvidersSnapshotUpdate => DAEMON_READ_OR_HUB_EXECUTE,
         _ => &[DaemonPermission::DaemonRead],
     }

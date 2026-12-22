@@ -186,17 +186,27 @@ pub(crate) fn workspace_statuses(
             .as_option()
             .filter(|value| !value.is_empty())
             .unwrap_or(&agent.updated_at);
-        let (winning, entered_at) = result
-            .entry(workspace_id.clone())
-            .or_insert((WorkspaceStatus::Done, String::new()));
-        if workspace_priority(status) < workspace_priority(*winning)
-            || (status == *winning && timestamp > entered_at)
-        {
-            *winning = status;
-            entered_at.clone_from(timestamp);
-        }
+        contribute_status(&mut result, workspace_id, status, timestamp);
     }
     Ok(result)
+}
+
+/// The most urgent status wins, entered at its newest contribution.
+pub(crate) fn contribute_status(
+    statuses: &mut HashMap<String, (WorkspaceStatus, String)>,
+    workspace_id: &str,
+    status: WorkspaceStatus,
+    timestamp: &str,
+) {
+    let (winning, entered_at) = statuses
+        .entry(workspace_id.to_owned())
+        .or_insert((WorkspaceStatus::Done, String::new()));
+    if workspace_priority(status) < workspace_priority(*winning)
+        || (status == *winning && timestamp > entered_at.as_str())
+    {
+        *winning = status;
+        timestamp.clone_into(entered_at);
+    }
 }
 
 /// What the foreground agents of each workspace wait on, and their active heartbeats

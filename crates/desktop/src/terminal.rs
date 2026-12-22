@@ -8,7 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 
 use paseo_client::TerminalStreamEvent;
-use paseo_protocol::{HexColor, TerminalDefaultColors, TerminalListItem, TerminalSizeIntent};
+use paseo_protocol::{
+    HexColor, TerminalActivityState, TerminalAttentionReason, TerminalDefaultColors,
+    TerminalListItem, TerminalSizeIntent,
+};
 use rune::{Color, Key, KeyEvent, TextEdit, Tx};
 use serde_json::{Value, json};
 
@@ -1271,6 +1274,14 @@ pub(crate) struct Gesture {
     cell: (u16, u16),
 }
 
+/// What the agent in a terminal is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalStatus {
+    Running,
+    NeedsInput,
+    Finished,
+}
+
 /// The window's terminal bookkeeping.
 #[derive(Default)]
 pub(crate) struct Terminals {
@@ -1318,6 +1329,23 @@ impl Terminals {
                     .to_owned()
             })
             .filter(|title| !title.is_empty())
+    }
+
+    /// Upstream `deriveTerminalActivityStatusBucket`.
+    pub(crate) fn activity(&self, terminal_id: &str) -> Option<TerminalStatus> {
+        let item = self
+            .lists
+            .values()
+            .flatten()
+            .find(|item| item.id == terminal_id)?;
+        let activity = item.activity.as_value()?;
+        match (activity.attention_reason.as_value(), activity.state) {
+            (Some(TerminalAttentionReason::NeedsInput), _)
+            | (None, TerminalActivityState::Attention) => Some(TerminalStatus::NeedsInput),
+            (Some(TerminalAttentionReason::Finished), _) => Some(TerminalStatus::Finished),
+            (None, TerminalActivityState::Working) => Some(TerminalStatus::Running),
+            (None, TerminalActivityState::Idle) => None,
+        }
     }
 
     pub(crate) fn creating(&self, workspace_id: &str) -> bool {
@@ -1585,6 +1613,17 @@ fn shown(state: &State) -> Vec<String> {
         }
     }
     shown
+}
+
+/// The terminal the user is looking at, and its host when that is not the local one.
+pub(crate) fn on_screen(state: &State) -> Option<(Option<String>, String)> {
+    if state.page != crate::state::Page::Workspace || state.remote_agent.is_some() {
+        return None;
+    }
+    let terminal_id = focused_terminal(state)?;
+    let (server_id, ..) = terminal_workspace(state)?;
+    let remote = server_id.filter(|id| crate::state::host_id(state) != Some(id.as_str()));
+    Some((remote, terminal_id))
 }
 
 fn focused_terminal(state: &State) -> Option<String> {
@@ -2925,6 +2964,50 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let _ = rx.try_iter().count();
         (rt, rx)
+    }
+
+    #[test]
+    fn a_tab_tells_what_its_terminal_is_doing() {
+        let (mut rt, _rx) = streaming(runtime(State::default()));
+        let workspace = rt.state.selected_workspace().unwrap().id.clone();
+        for (activity, wanted) in [
+            (Value::Null, "Shell"),
+            (json!({"state":"working","changedAt":1}), "Shell, 実行中"),
+            (
+                json!({"state":"idle","attentionReason":"needs_input","changedAt":2}),
+                "Shell, 入力待ち",
+            ),
+            (
+                json!({"state":"idle","attentionReason":"finished","changedAt":3}),
+                "Shell, レビュー待ち",
+            ),
+            (json!({"state":"idle","changedAt":4}), "Shell"),
+        ] {
+            let item: TerminalListItem =
+                serde_json::from_value(json!({"id":"term-1","name":"Shell","activity":activity}))
+                    .unwrap();
+            rt.update(|state, tx| {
+                apply(
+                    state,
+                    TerminalEvent::Listed {
+                        workspace_id: workspace.clone(),
+                        terminals: vec![item],
+                    },
+                    1.0,
+                    tx,
+                )
+            });
+            rt.frame(1.0 / 60.0);
+            let tab = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("tab-terminal-term-1"))
+                .unwrap();
+            assert_eq!(tab.label.as_deref(), Some(wanted));
+        }
+        assert_eq!(on_screen(&rt.state).unwrap().1, "term-1");
+        rt.state.page = crate::state::Page::History;
+        assert_eq!(on_screen(&rt.state), None);
     }
 
     fn output(rt: &mut rune::Runtime<State>, bytes: &[u8]) {

@@ -421,7 +421,8 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) -> bool {
     let descriptors = tokio::task::spawn_blocking(move || {
         let workspaces = registries.workspaces.list_active().unwrap_or_default();
         let activity =
-            super::WorkspaceActivity::load(&registries.agents, &workspaces).unwrap_or_default();
+            super::WorkspaceActivity::load(&registries.agents, &registries.terminals, &workspaces)
+                .unwrap_or_default();
         workspaces
             .iter()
             .filter(|workspace| {

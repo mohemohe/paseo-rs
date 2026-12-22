@@ -20,6 +20,7 @@ pub use integrations::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations, PushSender,
     SystemClaudeUsageBackend,
 };
+pub use paseo_core::agent_hooks::AgentHookFiles;
 pub use services::browser::{BrowserExecutionContext, BrowserToolsBroker};
 pub use transport::{
     DaemonConfig, DaemonError, DaemonHandle, DaemonLaunchOptions, start_daemon,

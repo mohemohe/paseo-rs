@@ -126,7 +126,9 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> io::Result<Option<impl AsyncRead + AsyncWrite + Unpin + use<R, W>>> {
     const PREFIX: &[u8] = b"GET /api/files/download";
     let status_routes: &[&[u8]] = &[b"GET /api/status", b"OPTIONS /api/status"];
-    let mut buf = [0; PREFIX.len() + 1];
+    const ACTIVITY: &[u8] = b"POST /api/terminal-activity";
+    // The longest route and the byte after it.
+    let mut buf = [0; ACTIVITY.len() + 1];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut n = 0;
     let mcp: &[&[u8]] = &[
@@ -140,6 +142,7 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             .iter()
             .any(|prefix| prefix.starts_with(&buf[..n]))
         || mcp.iter().any(|prefix| prefix.starts_with(&buf[..n]))
+        || ACTIVITY.starts_with(&buf[..n])
     {
         let count = tokio::time::timeout_at(deadline, reader.read(&mut buf[n..])).await??;
         if count == 0 {
@@ -147,21 +150,23 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         n += count;
     }
-    let download =
-        n == buf.len() && buf.starts_with(PREFIX) && matches!(buf[PREFIX.len()], b'?' | b' ');
+    let selects = |route: &[u8]| matches!(buf[..n].strip_prefix(route), Some([b'?' | b' ', ..]));
+    let download = selects(PREFIX);
     let reader = io::Cursor::new(buf).take(n as u64).chain(reader);
-    if mcp
-        .iter()
-        .any(|prefix| matches!(buf[..n].strip_prefix(*prefix), Some([b'?' | b' ', ..])))
-    {
+    if selects(ACTIVITY) {
+        let mut reader = BufReader::new(reader);
+        let head = tokio::time::timeout_at(deadline, read_head(&mut reader)).await??;
+        super::mcp_http::serve_terminal_activity(reader, writer, services, policy.is_some(), &head)
+            .await?;
+        return Ok(None);
+    }
+    if mcp.iter().any(|route| selects(route)) {
         let mut reader = BufReader::new(reader);
         let head = tokio::time::timeout_at(deadline, read_head(&mut reader)).await??;
         super::mcp_http::serve(reader, writer, services, policy.is_some(), &head).await?;
         return Ok(None);
     }
-    let status = status_routes
-        .iter()
-        .any(|prefix| matches!(buf[..n].strip_prefix(*prefix), Some([b'?' | b' ', ..])));
+    let status = status_routes.iter().any(|route| selects(route));
     if !download && !status {
         return Ok(Some(tokio::io::join(reader, writer)));
     }

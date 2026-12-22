@@ -115,6 +115,9 @@ pub struct DaemonLaunchOptions {
     pub listen_override: bool,
     /// The daemon runs inside the desktop process.
     pub desktop_managed: bool,
+    /// The user's agent configuration files, which `enableTerminalAgentHooks` edits. Without
+    /// them the setting is only stored, so tests never touch the real ones.
+    pub agent_hooks: Option<paseo_core::agent_hooks::AgentHookFiles>,
 }
 
 impl fmt::Debug for DaemonLaunchOptions {
@@ -755,6 +758,7 @@ async fn start_daemon_internal(
         .agent
         .configure_attention(acquisition.server_id.clone(), services.push.clone());
     services.plugin.attach_services(Arc::downgrade(&services));
+    services.follow_terminal_activity();
     // Claim every restored queue before advertising readiness. No provider is launched
     // until we know the pid lock update succeeded.
     let recovery = match services.agent.prepare_queue_recovery().await {

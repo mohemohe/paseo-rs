@@ -217,6 +217,9 @@ impl WorkspaceService {
                 Ok(_) => agents.clear_workspace_attention(id, &mut cleared).await,
                 Err(error) => Err(error),
             };
+            if outcome.is_ok() {
+                self.terminals().clear_finished(id);
+            }
             if outcome.is_ok() || !cleared.is_empty() {
                 self.update_publisher().publish_agent_status(id).await;
             }

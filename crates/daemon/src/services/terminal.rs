@@ -3,13 +3,15 @@
 //!
 //! Terminals run in the daemon process and end with it; they do not survive a restart.
 
+pub(crate) mod activity;
 mod screen;
 mod session;
+pub(crate) mod shell;
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use paseo_protocol::binary_frames::{
@@ -23,13 +25,15 @@ use paseo_protocol::{
     OptionalNullable, RenameTerminalRequestPayload, RenameTerminalResponsePayload,
     RequiredNullable, SessionOutboundMessage, SubscribeTerminalFailurePayload,
     SubscribeTerminalRequestPayload, SubscribeTerminalResponsePayload,
-    SubscribeTerminalSuccessPayload, SubscribeTerminalsRequestPayload, TerminalClientMessage,
-    TerminalDefaultColors, TerminalInfo, TerminalInputPayload, TerminalListItem,
-    TerminalRestoreMode, TerminalSize, TerminalStreamExitPayload, TerminalsChangedPayload,
-    UnsubscribeTerminalRequestPayload, UnsubscribeTerminalsRequestPayload,
+    SubscribeTerminalSuccessPayload, SubscribeTerminalsRequestPayload, TerminalActivityState,
+    TerminalAttentionReason, TerminalClientMessage, TerminalDefaultColors, TerminalInfo,
+    TerminalInputPayload, TerminalListItem, TerminalRestoreMode, TerminalSize,
+    TerminalStreamExitPayload, TerminalsChangedPayload, UnsubscribeTerminalRequestPayload,
+    UnsubscribeTerminalsRequestPayload,
 };
 use tokio::sync::{broadcast, watch};
 
+use self::activity::ActivityChange;
 use self::screen::Replay;
 pub(crate) use self::session::TerminalSession;
 use self::session::{SpawnOptions, StreamEvent};
@@ -58,6 +62,8 @@ struct Inner {
     sessions: Mutex<Vec<Arc<TerminalSession>>>,
     /// The cwd of a terminal that was created, exited, or retitled.
     changes: broadcast::Sender<String>,
+    activity: broadcast::Sender<ActivityChange>,
+    host: OnceLock<Arc<shell::Host>>,
 }
 
 #[derive(Clone)]
@@ -71,6 +77,8 @@ impl Default for TerminalService {
             inner: Arc::new(Inner {
                 sessions: Mutex::default(),
                 changes: broadcast::channel(256).0,
+                activity: broadcast::channel(256).0,
+                host: OnceLock::new(),
             }),
         }
     }
@@ -99,12 +107,56 @@ impl TerminalService {
         lock(&self.inner.sessions)
     }
 
-    fn notify(&self, cwd: &str) {
+    pub(crate) fn notify(&self, cwd: &str) {
         let _ = self.inner.changes.send(cwd.to_owned());
     }
 
     pub(crate) fn subscribe_changes(&self) -> broadcast::Receiver<String> {
         self.inner.changes.subscribe()
+    }
+
+    pub(crate) fn configure(&self, host: shell::Host) {
+        let _ = self.inner.host.set(Arc::new(host));
+    }
+
+    pub(crate) fn subscribe_activity(&self) -> broadcast::Receiver<ActivityChange> {
+        self.inner.activity.subscribe()
+    }
+
+    /// Records what an agent hook reported. False when the token is not the terminal's.
+    pub(crate) fn report_activity(
+        &self,
+        id: &str,
+        token: &str,
+        state: TerminalActivityState,
+    ) -> bool {
+        let Some(session) = self
+            .get(id)
+            .filter(|session| session.accepts_activity_token(token))
+        else {
+            return false;
+        };
+        session.report_activity(state);
+        true
+    }
+
+    /// The user has the terminal on screen.
+    pub(crate) fn clear_attention(&self, id: &str) {
+        if let Some(session) = self.get(id) {
+            session.clear_attention();
+        }
+    }
+
+    /// Upstream `clearWorkspaceTerminalAttention`: a terminal that waits for input still does.
+    pub(crate) fn clear_finished(&self, workspace_id: &str) {
+        for session in self.all() {
+            let finished = session.activity().is_some_and(|activity| {
+                activity.attention_reason.as_value() == Some(&TerminalAttentionReason::Finished)
+            });
+            if finished && session.workspace_id == workspace_id {
+                session.clear_attention();
+            }
+        }
     }
 
     pub(crate) async fn create(
@@ -141,6 +193,8 @@ impl TerminalService {
             is_script: request.is_script,
             extra_env: request.extra_env,
             remove_env: request.remove_env,
+            host: self.inner.host.get().cloned(),
+            activity: self.inner.activity.clone(),
         };
         let (session, events) =
             tokio::task::spawn_blocking(move || TerminalSession::spawn(options))
@@ -164,6 +218,7 @@ impl TerminalService {
                 lock(&inner.sessions).retain(|session| session.id != running.id);
                 let _ = inner.changes.send(running.cwd.clone());
             }
+            running.clear_activity();
             running.finish();
         });
         self.notify(&session.cwd);
@@ -294,6 +349,12 @@ pub(crate) fn terminals_for_root(
         .collect()
 }
 
+fn activity_field(session: &TerminalSession) -> OptionalNullable<paseo_protocol::TerminalActivity> {
+    session
+        .activity()
+        .map_or(OptionalNullable::Null, OptionalNullable::Value)
+}
+
 fn list_item(session: &TerminalSession, with_cwd: bool) -> TerminalListItem {
     TerminalListItem {
         created_at: OptionalNullable::Value(session.created_at.clone()),
@@ -303,7 +364,7 @@ fn list_item(session: &TerminalSession, with_cwd: bool) -> TerminalListItem {
         cwd: with_cwd.then(|| session.cwd.clone()),
         workspace_id: Some(session.workspace_id.clone()),
         title: session.title(),
-        activity: OptionalNullable::Null,
+        activity: activity_field(session),
     }
 }
 
@@ -380,10 +441,9 @@ fn release_stream(streams: &Mutex<TerminalStreams>, subscription: &str) {
         let mut guard = streams.lock().expect("terminal streams poisoned");
         let entry = guard.remove(subscription);
         let still_attached = entry.as_ref().is_some_and(|e| {
-            guard
-                .slots
-                .values()
-                .any(|other| other.terminal_id == e.terminal_id && other.connection_id == e.connection_id)
+            guard.slots.values().any(|other| {
+                other.terminal_id == e.terminal_id && other.connection_id == e.connection_id
+            })
         });
         (entry, still_attached)
     };
@@ -675,7 +735,7 @@ pub(crate) async fn create_terminal(
         cwd: session.cwd.clone(),
         workspace_id: Some(session.workspace_id.clone()),
         title: session.title(),
-        activity: OptionalNullable::Null,
+        activity: activity_field(&session),
     });
     if let Err(error) = &result {
         tracing::error!(cwd = %request.cwd, %error, "Failed to create terminal");
@@ -1185,6 +1245,8 @@ mod tests {
                 is_script: false,
                 extra_env: Vec::new(),
                 remove_env: Vec::new(),
+                host: None,
+                activity: broadcast::channel(1).0,
             })
             .unwrap();
             session.set_max_backlog_for_test(4);

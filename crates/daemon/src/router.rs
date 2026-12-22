@@ -1992,6 +1992,11 @@ fn request_handler(
         SessionInboundMessage::ClientHeartbeat(mut heartbeat) => {
             heartbeat.app_visibility_changed_at.get_or_insert_with(|| heartbeat.last_activity_at.clone());
             services.clients.heartbeat(ctx.connection_id(), &heartbeat);
+            if heartbeat.app_visible
+                && let Some(id) = heartbeat.focused_terminal_id.as_value()
+            {
+                services.workspace.terminals().clear_attention(id.trim());
+            }
             let token = {
                 let mut source = ctx.owned_streams.lock().expect("owned streams mutex poisoned");
                 source.heartbeat = Some(*heartbeat);

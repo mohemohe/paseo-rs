@@ -103,6 +103,8 @@ mod shared_registries;
 mod sidebar_git;
 #[cfg(unix)]
 mod terminal;
+#[cfg(unix)]
+mod terminal_activity;
 mod transport;
 mod transport_auth;
 mod tunnels;

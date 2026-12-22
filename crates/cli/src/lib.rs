@@ -28,6 +28,10 @@ pub fn run() -> ExitCode {
             return ExitCode::from(u8::from(error.exit_code() != 0));
         }
     };
+    if let Some(("hooks", arguments)) = matches.subcommand() {
+        commands::hooks::run(arguments);
+        return ExitCode::SUCCESS;
+    }
     let output = match resolve_output(&matches) {
         Ok(output) => output,
         Err(error) => {

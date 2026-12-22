@@ -1122,7 +1122,7 @@ impl WorkspaceUpdatePublisher {
             {
                 return Ok(None);
             }
-            let activity = WorkspaceActivity::load(&inner.agents, [&workspace])?;
+            let activity = WorkspaceActivity::load(&inner.agents, &inner.terminals, [&workspace])?;
             Ok(Some(inner.describe_active(
                 &workspace,
                 project.as_ref(),
@@ -2080,6 +2080,7 @@ struct WorkspaceActivity {
 impl WorkspaceActivity {
     fn load<'a>(
         storage: &AgentStorage,
+        terminals: &crate::services::terminal::TerminalService,
         workspaces: impl IntoIterator<Item = &'a WorkspaceRecord>,
     ) -> std::io::Result<Self> {
         // Live actors write through to this shared, id-keyed store before publication.
@@ -2087,7 +2088,20 @@ impl WorkspaceActivity {
             workspaces.into_iter().map(|row| &row.workspace_id),
             std::iter::empty::<&str>(),
         )?;
-        let statuses = crate::services::agent::workspace_statuses(storage)?;
+        let mut statuses = crate::services::agent::workspace_statuses(storage)?;
+        for terminal in terminals.all() {
+            let activity = terminal.activity();
+            if let Some(activity) = &activity
+                && let Some(status) = crate::services::terminal::activity::status(Some(activity))
+            {
+                crate::services::agent::contribute_status(
+                    &mut statuses,
+                    &terminal.workspace_id,
+                    status,
+                    &crate::router::iso8601_utc_from_unix_ms(activity.changed_at),
+                );
+            }
+        }
         let work = crate::services::agent::workspace_work(storage)?;
         Ok(Self {
             statuses,
@@ -2214,8 +2228,8 @@ fn list_workspaces_blocking(
     let filter = WorkspaceFilter::new(merged_filter.as_ref());
     let mut sort_values = Vec::new();
     let mut entries: Vec<WorkspaceDescriptor> = Vec::new();
-    let activity =
-        WorkspaceActivity::load(&inner.agents, active.iter().copied()).map_err(|error| {
+    let activity = WorkspaceActivity::load(&inner.agents, &inner.terminals, active.iter().copied())
+        .map_err(|error| {
             ListingError::internal(format!("failed to read agent storage: {error}"))
         })?;
     for workspace in &active {

@@ -1751,7 +1751,7 @@ impl WorkspaceView<'_> {
                             ChipParts {
                                 glyph: TabGlyph::Static(&icons::SQUARE_PEN),
                                 status: AgentStatus::Streaming,
-                                waiting: false,
+                                idle: IdleMark::None,
                                 close: None,
                             },
                             if focused {
@@ -1902,12 +1902,31 @@ fn reorderable_strip(
         })
 }
 
+/// What an idle tab still tells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleMark {
+    None,
+    /// An agent whose own work, or an agent it awaits, still runs.
+    Waiting,
+    /// A terminal whose agent finished since the user last looked.
+    Finished,
+}
+
+impl IdleMark {
+    fn waiting(waiting: bool) -> Self {
+        if waiting { Self::Waiting } else { Self::None }
+    }
+}
+
 /// The status a tab announces next to its title (upstream's sidebar status buckets); an idle
 /// agent announces none.
-fn status_text(lang: Lang, status: AgentStatus, waiting: bool) -> Option<&'static str> {
+fn status_text(lang: Lang, status: AgentStatus, idle: IdleMark) -> Option<&'static str> {
     match status {
-        AgentStatus::Idle if waiting => Some(tr(lang, "待機中")),
-        AgentStatus::Idle => None,
+        AgentStatus::Idle => match idle {
+            IdleMark::None => None,
+            IdleMark::Waiting => Some(tr(lang, "待機中")),
+            IdleMark::Finished => Some(tr(lang, "レビュー待ち")),
+        },
         AgentStatus::Streaming => Some(tr(lang, "実行中")),
         AgentStatus::WaitingForPermission => Some(tr(lang, "入力待ち")),
         AgentStatus::Error => Some(tr(lang, "失敗")),
@@ -1948,22 +1967,29 @@ pub(super) fn waiting_ring(t: &Theme) -> El {
 }
 
 /// Upstream `StatusIcon`'s corner mark on a 14 pt tab glyph: a running or waiting ring, the amber
-/// needs-input alert, or the red failed dot, each knocked out of the chip's surface.
+/// needs-input alert, the green finished dot, or the red failed dot, each knocked out of the
+/// chip's surface.
 fn status_mark(
     key: &str,
     status: AgentStatus,
-    waiting: bool,
+    idle: IdleMark,
     backdrop: Color,
     t: &Theme,
 ) -> Option<El> {
     let mark = match status {
-        AgentStatus::Idle if waiting => el()
+        AgentStatus::Idle if idle == IdleMark::Waiting => el()
             .pin(None, None, Some(-5.0), Some(-5.0))
             .size(14.0, 14.0)
             .center()
             .radius(7.0)
             .fill(backdrop)
             .child(waiting_ring(t)),
+        AgentStatus::Idle if idle == IdleMark::Finished => el()
+            .pin(None, None, Some(-2.0), Some(-2.0))
+            .size(8.0, 8.0)
+            .radius(4.0)
+            .fill(t.status_dot_success)
+            .border(1.0, backdrop),
         AgentStatus::Idle => return None,
         AgentStatus::Streaming => el()
             .pin(None, None, Some(-5.0), Some(-5.0))
@@ -1999,8 +2025,7 @@ enum TabGlyph<'a> {
 struct ChipParts<'a> {
     glyph: TabGlyph<'a>,
     status: AgentStatus,
-    /// An idle agent whose own work, or an agent it awaits, still runs.
-    waiting: bool,
+    idle: IdleMark,
     /// The tab the close control closes, and the control's label, for tabs that can be closed.
     close: Option<(WorkspaceTabSlot, String)>,
 }
@@ -2028,7 +2053,7 @@ fn tab_chip(
     } else {
         t.foreground_muted
     };
-    let accessible = match status_text(lang, parts.status, parts.waiting) {
+    let accessible = match status_text(lang, parts.status, parts.idle) {
         Some(status) => format!("{label}, {status}"),
         None => label.clone(),
     };
@@ -2052,7 +2077,7 @@ fn tab_chip(
                     ))
             }
         });
-    if let Some(mark) = status_mark(&key, parts.status, parts.waiting, rest, t) {
+    if let Some(mark) = status_mark(&key, parts.status, parts.idle, rest, t) {
         glyph.push_child(mark);
     }
     let mut chip = row()
@@ -2133,7 +2158,7 @@ fn agent_tab(
 ) -> El {
     let workspace_id = workspace.id.clone();
     let agent_id = agent.id.clone();
-    let help = match status_text(lang, agent.status, agent.waiting_on > 0) {
+    let help = match status_text(lang, agent.status, IdleMark::waiting(agent.waiting_on > 0)) {
         Some(status) => format!("{} · {} · {status}", agent.provider, agent.title),
         None => format!("{} · {}", agent.provider, agent.title),
     };
@@ -2145,7 +2170,7 @@ fn agent_tab(
         ChipParts {
             glyph: TabGlyph::Provider(&agent.provider, host),
             status: agent.status,
-            waiting: agent.waiting_on > 0,
+            idle: IdleMark::waiting(agent.waiting_on > 0),
             close: Some((
                 WorkspaceTabSlot::Agent(agent.id.clone()),
                 trf(lang, "{0}を閉じる", &[&agent.title]),
@@ -2174,6 +2199,7 @@ fn other_tab(
 ) -> El {
     let lang = state.settings.lang();
     let mut status = AgentStatus::Idle;
+    let mut idle = IdleMark::None;
     let mut help = None;
     let (title, glyph) = match tab {
         WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id } => {
@@ -2234,13 +2260,21 @@ fn other_tab(
             TabGlyph::Static(&icons::GLOBE),
         ),
         // Upstream `terminal-panel.tsx`: the title, else the name, else "Terminal".
-        WorkspaceTab::Terminal { terminal_id } => (
-            state
+        WorkspaceTab::Terminal { terminal_id } => {
+            match state.terminals.activity(terminal_id) {
+                Some(crate::terminal::TerminalStatus::Running) => status = AgentStatus::Streaming,
+                Some(crate::terminal::TerminalStatus::NeedsInput) => {
+                    status = AgentStatus::WaitingForPermission
+                }
+                Some(crate::terminal::TerminalStatus::Finished) => idle = IdleMark::Finished,
+                None => {}
+            }
+            let title = state
                 .terminals
                 .title(terminal_id)
-                .unwrap_or_else(|| crate::i18n::tr_en(lang, "ターミナル", "Terminal").to_owned()),
-            TabGlyph::Static(&icons::TERMINAL),
-        ),
+                .unwrap_or_else(|| crate::i18n::tr_en(lang, "ターミナル", "Terminal").to_owned());
+            (title, TabGlyph::Static(&icons::TERMINAL))
+        }
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
@@ -2263,7 +2297,7 @@ fn other_tab(
         ChipParts {
             glyph,
             status,
-            waiting: false,
+            idle,
             close: Some((
                 WorkspaceTabSlot::Other(tab.clone()),
                 trf(lang, "{0}を閉じる", &[&title]),

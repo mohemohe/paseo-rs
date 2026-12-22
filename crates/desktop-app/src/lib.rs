@@ -4,8 +4,8 @@
 use std::{fmt, sync::Arc};
 
 use paseo_daemon::{
-    DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations, DaemonLaunchOptions,
-    start_daemon_with_integrations_and_options,
+    AgentHookFiles, DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations,
+    DaemonLaunchOptions, start_daemon_with_integrations_and_options,
 };
 use paseo_desktop::daemon_host::{
     BoxFuture, DaemonLauncher, DaemonStartError, DaemonStartRequest, DesktopHost, OwnedDaemon,
@@ -15,12 +15,22 @@ use paseo_desktop::daemon_host::{
 /// Launches a desktop-managed daemon with the supplied integrations.
 pub struct InProcessDaemonLauncher {
     integrations: DaemonIntegrations,
+    agent_hooks: bool,
 }
 
 impl InProcessDaemonLauncher {
     /// Selects the integrations used for each launch and restart.
     pub fn new(integrations: DaemonIntegrations) -> Self {
-        Self { integrations }
+        Self {
+            integrations,
+            agent_hooks: false,
+        }
+    }
+
+    /// Lets the daemon install terminal activity hooks in the user's agent configuration.
+    pub fn with_agent_hooks(mut self) -> Self {
+        self.agent_hooks = true;
+        self
     }
 }
 
@@ -44,6 +54,7 @@ impl DaemonLauncher for InProcessDaemonLauncher {
                 },
                 DaemonLaunchOptions {
                     desktop_managed: true,
+                    agent_hooks: self.agent_hooks.then(AgentHookFiles::of_user).flatten(),
                     ..Default::default()
                 },
                 self.integrations.clone(),
@@ -97,7 +108,9 @@ pub fn shell_env_hooks() -> ShellEnvHooks {
 /// Supplies the production desktop host.
 pub fn host() -> DesktopHost {
     DesktopHost {
-        daemon_launcher: Arc::new(InProcessDaemonLauncher::new(DaemonIntegrations::default())),
+        daemon_launcher: Arc::new(
+            InProcessDaemonLauncher::new(DaemonIntegrations::default()).with_agent_hooks(),
+        ),
         shell_env: Some(shell_env_hooks()),
     }
 }

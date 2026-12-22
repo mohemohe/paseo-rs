@@ -189,6 +189,12 @@ impl DaemonServices {
         let mut workspace =
             WorkspaceService::new_with_listener(paseo_home.clone(), &registries, git, bound_host);
         workspace.configure_tunnels(integrations.tunnels);
+        workspace.terminals().configure(terminal::shell::Host::new(
+            launch
+                .password
+                .loopback_addr()
+                .map(|addr| format!("http://{addr}{}", mcp_http::TERMINAL_ACTIVITY_PATH)),
+        ));
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         let daemon_config = daemon_config::DaemonConfigStore::new(
             paseo_home.clone(),
@@ -294,6 +300,40 @@ impl DaemonServices {
             events,
             paseo_home,
         }
+    }
+
+    /// Publishes what terminals report: their lists, the status of their workspaces, and
+    /// attention. Ends with the services.
+    pub(crate) fn follow_terminal_activity(self: &Arc<Self>) {
+        let mut changes = self.workspace.terminals().subscribe_activity();
+        let services = Arc::downgrade(self);
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                let change = match changes.recv().await {
+                    Ok(change) => change,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                };
+                let Some(services) = services.upgrade() else {
+                    return;
+                };
+                services.workspace.terminals().notify(&change.cwd);
+                if change.changes_status() {
+                    services
+                        .workspace
+                        .update_publisher()
+                        .publish_agent_status(&change.workspace_id)
+                        .await;
+                }
+                if let Some(reason) = change.attention() {
+                    services
+                        .agent
+                        .deliver_terminal_attention(&change, reason)
+                        .await;
+                }
+            }
+        });
     }
 
     pub(crate) async fn start_configured_plugins(&self) {
