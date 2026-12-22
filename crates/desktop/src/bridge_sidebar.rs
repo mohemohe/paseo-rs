@@ -1695,6 +1695,7 @@ pub(crate) fn pull_request_hint(pull_request: &WorkspacePullRequest) -> Option<P
             title: pull_request.title.clone(),
             base: pull_request.base_ref_name.clone(),
             head: pull_request.head_ref_name.clone(),
+            repo: pr_repo(&pull_request.repo_owner, &pull_request.repo_name),
             review: pr_review(&pull_request.review_decision),
             checks: Vec::new(),
         },
@@ -1713,10 +1714,16 @@ pub(crate) fn checkout_pr_hint(status: &CheckoutPrStatus) -> Option<PullRequestH
             title: status.title.clone(),
             base: status.base_ref_name.clone(),
             head: status.head_ref_name.clone(),
+            repo: pr_repo(&status.repo_owner, &status.repo_name),
             review: pr_review(&status.review_decision),
             checks: Vec::new(),
         },
     )
+}
+
+fn pr_repo(owner: &Option<String>, name: &Option<String>) -> Option<(String, String)> {
+    let known = |part: &Option<String>| part.clone().filter(|part| !part.is_empty());
+    known(owner).zip(known(name))
 }
 
 fn pr_review(decision: &OptionalNullable<PullRequestReviewDecision>) -> Option<PrReview> {
@@ -1767,6 +1774,9 @@ fn pr_hint(
             duration: check.duration.clone(),
             url: check.url.0.clone(),
             kind: CheckKind::new(*status, check.traits.as_deref().unwrap_or_default()),
+            failed: *status == CheckStatus::Failure,
+            check_run_id: check.check_run_id,
+            workflow_run_id: check.workflow_run_id,
         })
         .collect();
     let checks_status = checks_status.and_then(|status| match status {

@@ -3786,6 +3786,39 @@ pub(crate) fn attach_workspace_file(
     }
 }
 
+/// Attaches text another part of the app collected. `source_id` replaces what it attached before.
+pub(crate) fn attach_text(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    source_id: String,
+    title: String,
+    text: String,
+) {
+    let attachment = ComposerAttachment {
+        id: state.compose.next_attachment_id(),
+        name: title.clone(),
+        size: text.len() as u64,
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::Restored {
+            value: Box::new(AgentAttachment::Text {
+                mime_type: paseo_protocol::TextMime,
+                context_kind: None,
+                title: paseo_protocol::OptionalNullable::Value(title),
+                text,
+                external_resource: None,
+            }),
+            source_id: Some(source_id.clone()),
+        },
+    };
+    if let Some(attachments) = state.compose.attachments.get_mut(key) {
+        attachments.retain(|attached| {
+            !matches!(&attached.kind, AttachmentKind::Restored { source_id: Some(id), .. }
+                if *id == source_id)
+        });
+    }
+    push_attachment(state, key, attachment);
+}
+
 fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: ComposerAttachment) {
     state
         .compose

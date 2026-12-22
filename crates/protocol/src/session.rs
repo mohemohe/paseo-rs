@@ -1762,6 +1762,8 @@ pub enum SessionInboundMessage {
     CheckoutForgeGetCheckDetails(Box<crate::forge::CheckoutForgeGetCheckDetailsRequest>),
     #[serde(rename = "checkout.github.get_check_details.request")]
     CheckoutGithubGetCheckDetails(Box<crate::forge::CheckoutForgeGetCheckDetailsRequest>),
+    #[serde(rename = "pull_request_timeline_request")]
+    PullRequestTimeline(Box<crate::forge::PullRequestTimelineRequest>),
     #[serde(rename = "checkout_pr_status_request")]
     CheckoutPrStatus { cwd: String, request_id: String },
     #[serde(rename = "checkout_pr_create_request")]
@@ -2542,6 +2544,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout.github.get_check_details.response")]
     CheckoutGithubGetCheckDetailsResponse {
         payload: Box<crate::forge::CheckoutForgeGetCheckDetailsResponse>,
+    },
+    #[serde(rename = "pull_request_timeline_response")]
+    PullRequestTimelineResponse {
+        payload: Box<crate::forge::PullRequestTimelineResponse>,
     },
     #[serde(rename = "checkout_pr_status_response")]
     CheckoutPrStatusResponse {
@@ -5414,6 +5420,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "github_search_request"
                         | "checkout.forge.get_check_details.request"
                         | "checkout.github.get_check_details.request"
+                        | "pull_request_timeline_request"
                         | "checkout_pr_status_request"
                         | "checkout_pr_create_request"
                         | "checkout_pr_merge_request"
@@ -5692,6 +5699,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "github_search_response"
                     | "checkout.forge.get_check_details.response"
                     | "checkout.github.get_check_details.response"
+                    | "pull_request_timeline_response"
                     | "checkout_pr_status_response"
                     | "checkout_pr_create_response"
                     | "checkout_pr_merge_response"
@@ -6029,6 +6037,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         }
         SessionInboundMessage::CheckoutSwitchBranch(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashSave(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PullRequestTimeline(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashPop(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutDiscardChanges(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashList(payload) => Some(&payload.request_id),

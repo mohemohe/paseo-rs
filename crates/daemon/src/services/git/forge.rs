@@ -168,6 +168,14 @@ impl GhError {
         .any(|s| self.stderr_contains(s))
     }
 
+    /// What gh printed, or else how it failed.
+    pub(super) fn detail(&self) -> String {
+        match self {
+            Self::Command { stderr, .. } if !stderr.is_empty() => stderr.clone(),
+            _ => self.message(),
+        }
+    }
+
     fn stderr_contains(&self, needle: &str) -> bool {
         matches!(self, Self::Command { stderr, .. } if stderr.to_lowercase().contains(needle))
     }
@@ -1202,7 +1210,7 @@ fn map_check_run_status(status: Option<&str>, conclusion: Option<&str>) -> PullR
 
 /// Milliseconds since the epoch, 0 when absent or unparseable (upstream
 /// `parseOptionalTime`). gh reports an unset time as `0001-01-01T00:00:00Z`.
-fn parse_time(value: Option<&str>) -> i64 {
+pub(super) fn parse_time(value: Option<&str>) -> i64 {
     value
         .and_then(crate::services::workspace::iso8601_to_unix_ms)
         .filter(|ms| *ms > 0)

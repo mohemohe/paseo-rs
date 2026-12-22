@@ -1,10 +1,16 @@
 //! The explorer's pull request tab (upstream `git/pull-request-panel`).
-use rune::{Color, El, Icon, ScrollSpec, col, icon, row, spacer, text};
+use paseo_protocol::{
+    PullRequestTimelineItem as Item, PullRequestTimelineKind as Kind,
+    PullRequestTimelineReviewState as ReviewState,
+};
+use rune::{Color, El, Icon, ScrollSpec, Tx, col, icon, row, spacer, text};
+use rune_kit::Markdown;
 
 use super::{ScrollBarExt, icon_button};
 use crate::State;
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
+use crate::pull_request::{self as timeline, Entry, Thread};
 use crate::sidebar_actions;
 use crate::sidebar_model::{CheckKind, PrCheck, PrReview, PrState, PullRequestHint};
 use crate::state::GitAction;
@@ -52,7 +58,10 @@ pub(super) fn panel(state: &State, pull_request: &PullRequestHint, t: &Theme) ->
                 t.foreground_muted,
                 t,
             )
-            .on_press(|s: &mut State| sidebar_actions::run_git_action(s, GitAction::Refresh)),
+            .on_press(|s: &mut State| {
+                sidebar_actions::run_git_action(s, GitAction::Refresh);
+                s.refresh_pull_request();
+            }),
         );
     }
     let mut meta = row()
@@ -113,13 +122,18 @@ pub(super) fn panel(state: &State, pull_request: &PullRequestHint, t: &Theme) ->
                 .w_full()
                 .scroll(ScrollSpec::default())
                 .child(header)
-                .child(checks(lang, &details.checks, t))
+                .child(checks(state, &details.checks, t))
+                .children(activity(state, pull_request.number, t))
                 .with_scroll_bar(t),
         )
 }
 
 /// Upstream `ChecksSection`: how the run went, then the checks grouped by what they need.
-fn checks(lang: Lang, checks: &[PrCheck], t: &Theme) -> El {
+fn checks(state: &State, checks: &[PrCheck], t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let folded = state
+        .pull_request_pane()
+        .map_or(&[][..], |pane| &pane.folded_checks);
     let groups: Vec<_> = CheckKind::ORDER
         .into_iter()
         .map(|kind| (kind, checks.iter().filter(move |check| check.kind == kind)))
@@ -153,27 +167,53 @@ fn checks(lang: Lang, checks: &[PrCheck], t: &Theme) -> El {
         );
     for (kind, group) in groups {
         let (glyph, color, label) = check_look(kind, t);
+        let label = trf(lang, label, &[&group.len().to_string()]);
+        let open = !folded.contains(&kind);
         section.push_child(
-            muted(&trf(lang, label, &[&group.len().to_string()]), t)
+            row()
+                .key(format!("pr-pane-check-group-{kind:?}"))
+                .role("button")
+                .label(label.clone())
+                .focusable(true)
+                .expanded(open)
+                .w_full()
                 .px(12.0)
                 .pt(8.0)
-                .pb(4.0),
+                .pb(4.0)
+                .gap(4.0)
+                .center_y()
+                .child(muted(&label, t))
+                .child(chevron(open, t))
+                .on_press(move |s: &mut State| s.toggle_check_group(kind)),
         );
+        if !open {
+            continue;
+        }
         for (index, check) in group.into_iter().enumerate() {
-            section.push_child(check_row(kind, index, check, glyph, color, t));
+            section.push_child(check_row(state, kind, index, check, (glyph, color), t));
         }
     }
     section.pb(8.0)
 }
 
+fn chevron(open: bool, t: &Theme) -> El {
+    let glyph = if open {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+    icon(glyph, 12.0).color(t.foreground_extra_muted)
+}
+
 fn check_row(
+    state: &State,
     kind: CheckKind,
     index: usize,
     check: &PrCheck,
-    glyph: &'static Icon,
-    color: Color,
+    (glyph, color): (&'static Icon, Color),
     t: &Theme,
 ) -> El {
+    let lang = state.settings.lang();
     let mut line = row()
         .key(format!("pr-pane-check-{kind:?}-{index}"))
         .label(check.name.clone())
@@ -193,8 +233,28 @@ fn check_row(
     if let Some(workflow) = &check.workflow {
         line.push_child(muted(workflow, t).shrink().truncate());
     }
+    line.push_child(spacer());
+    if check.failed && state.explorer_chat_target() {
+        let adding = state
+            .pull_request_pane()
+            .is_some_and(|pane| pane.adding(check));
+        let label = if adding {
+            "追加中..."
+        } else {
+            "チャットに追加"
+        };
+        let check = check.clone();
+        line.push_child(
+            chat_button(
+                format!("pr-pane-check-add-{kind:?}-{index}"),
+                tr(lang, label),
+                t,
+            )
+            .on_press(move |s: &mut State| s.add_check_to_chat(&check)),
+        );
+    }
     if let Some(duration) = &check.duration {
-        line = line.child(spacer()).child(muted(duration, t));
+        line.push_child(muted(duration, t));
     }
     let Some(url) = check.url.clone() else {
         return line;
@@ -218,6 +278,290 @@ fn check_look(kind: CheckKind, t: &Theme) -> (&'static Icon, Color, &'static str
             t.foreground_muted,
             "スキップ {0} 件",
         ),
+    }
+}
+
+fn chat_button(key: String, label: &'static str, t: &Theme) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .center_y()
+        .gap(4.0)
+        .px(6.0)
+        .py(3.0)
+        .radius(6.0)
+        .hover_fill(t.surface_hover)
+        .child(icon(icons::named("MessageSquarePlus"), 12.0).color(t.foreground_muted))
+        .child(muted(label, t))
+}
+
+/// Upstream's activity section: reviews and comments, oldest first.
+fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
+    let lang = state.settings.lang();
+    let pane = state.pull_request_pane()?;
+    let section = col()
+        .key("pr-pane-activity")
+        .w_full()
+        .gap(8.0)
+        .px(12.0)
+        .py(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+    let title = text(tr(lang, "アクティビティ"))
+        .font(type_scale::base())
+        .color(t.foreground);
+    let (message, items) = match &pane.timeline {
+        None if pane.loading() => (Some(tr(lang, "読み込み中...")), &[][..]),
+        None => return None,
+        Some(Err(message)) => (Some(message.as_str()), &[][..]),
+        Some(Ok(timeline)) => {
+            let error = timeline.error.as_ref().map(|error| {
+                if error.message.is_empty() {
+                    tr(lang, "プルリクエストのアクティビティを読み込めません")
+                } else {
+                    error.message.as_str()
+                }
+            });
+            (error, timeline.items.as_slice())
+        }
+    };
+    let entries = timeline::entries(items);
+    let attach = state.explorer_chat_target();
+    let mut header = row().w_full().center_y().child(title).child(spacer());
+    if attach && !entries.is_empty() {
+        header.push_child(
+            chat_button(
+                "pr-pane-add-all".into(),
+                tr(lang, "すべてチャットに追加"),
+                t,
+            )
+            .on_press(|s: &mut State| s.add_activity_to_chat(None)),
+        );
+    }
+    let message = message.or_else(|| {
+        entries
+            .is_empty()
+            .then(|| tr(lang, "まだアクティビティはありません"))
+    });
+    let mut section = section
+        .child(header)
+        .children(message.map(|message| muted(message, t).w_full().wrap()));
+    let look = Look {
+        lang,
+        now: timeline::now_millis(),
+        attach,
+        t,
+    };
+    for entry in &entries {
+        let folded = pane.is_folded(number, entry);
+        section.push_child(match entry {
+            Entry::Single(item) => look.comment(item, folded),
+            Entry::Thread(thread) => look.thread(thread, folded),
+            Entry::Review(review, threads) => {
+                let mut card = look.comment(review, folded);
+                if !folded {
+                    card = card.children(threads.iter().map(|thread| {
+                        let nested = Entry::Thread(thread.clone());
+                        look.thread(thread, pane.is_folded(number, &nested))
+                    }));
+                }
+                card
+            }
+        });
+    }
+    Some(section)
+}
+
+/// What every card of the timeline is drawn with.
+struct Look<'a> {
+    lang: Lang,
+    now: i64,
+    attach: bool,
+    t: &'a Theme,
+}
+
+impl Look<'_> {
+    fn card(&self, id: &str) -> El {
+        col()
+            .key(format!("pr-activity-{id}"))
+            .w_full()
+            .gap(6.0)
+            .padding(8.0)
+            .radius(8.0)
+            .border(1.0, self.t.border)
+    }
+
+    fn header(&self, id: &str, folded: bool) -> El {
+        let id = id.to_owned();
+        row()
+            .key(format!("pr-activity-toggle-{id}"))
+            .role("button")
+            .focusable(true)
+            .expanded(!folded)
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(chevron(!folded, self.t))
+            .on_press(move |s: &mut State| s.fold_activity(id.clone(), !folded))
+    }
+
+    fn open_button(&self, id: &str, url: &str) -> Option<El> {
+        let url = Some(url.to_owned()).filter(|url| !url.is_empty())?;
+        let button = icon_button(
+            format!("pr-activity-open-{id}"),
+            &icons::EXTERNAL_LINK,
+            tr(self.lang, "ブラウザで表示"),
+            20.0,
+            12.0,
+            self.t.foreground_muted,
+            self.t,
+        );
+        Some(button.on_press(move |s: &mut State| sidebar_actions::open_pr_link(s, &url)))
+    }
+
+    fn add_button(&self, id: &str) -> El {
+        let key = format!("pr-activity-add-{id}");
+        let id = id.to_owned();
+        row().w_full().justify_end().child(
+            chat_button(key, tr(self.lang, "チャットに追加"), self.t)
+                .on_press(move |s: &mut State| s.add_activity_to_chat(Some(&id))),
+        )
+    }
+
+    /// Adds one comment of a thread.
+    fn add_icon(&self, id: &str) -> El {
+        let key = format!("pr-activity-add-{id}");
+        let id = id.to_owned();
+        icon_button(
+            key,
+            icons::named("MessageSquarePlus"),
+            tr(self.lang, "チャットに追加"),
+            20.0,
+            12.0,
+            self.t.foreground_muted,
+            self.t,
+        )
+        .on_press(move |s: &mut State| s.add_activity_to_chat(Some(&id)))
+    }
+
+    fn author(&self, item: &Item) -> El {
+        text(item.author.clone())
+            .font(type_scale::sm_medium())
+            .color(self.t.foreground)
+            .shrink()
+            .truncate()
+    }
+
+    fn age(&self, item: &Item) -> El {
+        muted(&timeline::age(self.lang, item.created_at, self.now), self.t)
+    }
+
+    fn body(&self, item: &Item) -> Option<El> {
+        let body = Some(item.body.trim()).filter(|body| !body.is_empty())?;
+        let markdown = Markdown::new(body.to_owned())
+            .hard_breaks(true)
+            .selectable(true)
+            .on_link_tx(|s: &mut State, url: &str, _: &mut Tx| {
+                sidebar_actions::open_pr_link(s, url);
+            })
+            .render(&crate::theme::markdown_style(
+                self.t,
+                &crate::theme::kit(self.t.dark),
+            ));
+        Some(
+            col()
+                .key(format!("pr-activity-body-{}", item.id))
+                .w_full()
+                .child(markdown),
+        )
+    }
+
+    fn comment(&self, item: &Item, folded: bool) -> El {
+        let t = self.t;
+        let (label, glyph) = match (item.kind, timeline::review_state(item)) {
+            (Kind::Comment, _) => ("コメント済み", None),
+            (Kind::Review, ReviewState::Approved) => {
+                ("承認済み", Some((&icons::CIRCLE_CHECK, t.status_success)))
+            }
+            (Kind::Review, ReviewState::ChangesRequested) => (
+                "変更をリクエスト",
+                Some((&icons::CIRCLE_X, t.status_danger)),
+            ),
+            (Kind::Review, ReviewState::Commented) => ("レビュー済み", None),
+        };
+        let color = glyph.map_or(t.foreground_muted, |(_, color)| color);
+        let label = tr(self.lang, label);
+        let header = self
+            .header(&item.id, folded)
+            .label(format!("{} {label}", item.author))
+            .child(self.author(item))
+            .children(glyph.map(|(glyph, color)| icon(glyph, 12.0).color(color)))
+            .child(muted(label, t).color(color))
+            .child(spacer())
+            .child(self.age(item))
+            .children(self.open_button(&item.id, &item.url));
+        let card = self.card(&item.id).child(header);
+        if folded {
+            return card;
+        }
+        let location = item.location.as_ref().map(timeline::path_and_lines);
+        card.children(location.map(|location| muted(&location, t).w_full().truncate()))
+            .children(self.body(item))
+            .children((self.attach && timeline::can_add(item)).then(|| self.add_button(&item.id)))
+    }
+
+    fn thread(&self, thread: &Thread<'_>, folded: bool) -> El {
+        let t = self.t;
+        let id = format!("thread:{}", thread.id);
+        let title = thread.location.map_or_else(
+            || tr(self.lang, "ディスカッションスレッド").to_owned(),
+            timeline::path_and_lines,
+        );
+        let outdated = thread.location.and_then(|location| location.is_outdated) == Some(true);
+        let states = [
+            (thread.resolved == Some(true)).then_some("解決済み"),
+            outdated.then_some("古い"),
+        ];
+        let header = self
+            .header(&id, folded)
+            .label(title.clone())
+            .child(
+                text(title)
+                    .font(type_scale::sm())
+                    .color(t.foreground)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(spacer())
+            .children(
+                states
+                    .into_iter()
+                    .flatten()
+                    .map(|state| muted(tr(self.lang, state), t)),
+            )
+            .children(self.open_button(&id, &thread.comments[0].url));
+        let card = self.card(&id).child(header);
+        if folded {
+            return card;
+        }
+        card.children(thread.comments.iter().map(|comment| {
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(self.author(comment))
+                        .child(self.age(comment))
+                        .child(spacer())
+                        .children(self.attach.then(|| self.add_icon(&comment.id))),
+                )
+                .children(self.body(comment))
+        }))
+        .children(self.attach.then(|| self.add_button(&id)))
     }
 }
 

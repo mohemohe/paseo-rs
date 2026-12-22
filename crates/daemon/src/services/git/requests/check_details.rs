@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -70,19 +70,7 @@ impl GitRuntimeService {
         let home = self.paseo_home().to_owned();
         tokio::task::spawn_blocking(move || {
             let cwd = PathBuf::from(expand_tilde(&request.cwd));
-            let url = GitCli::new(&cwd)
-                .stdout(&["remote", "get-url", "origin"])
-                .unwrap_or_default();
-            let target = inner.resolver.resolve(
-                &url,
-                forge_target(Some(&url)),
-                &inner.gh_program,
-                &inner.glab_program,
-                &inner.tea_program,
-                &inner.ssh_program,
-                &cwd,
-            );
-            match target {
+            match origin_target(&inner, &cwd) {
                 ForgeTarget::GitHub { web_host } => github_details(
                     &GhCli {
                         program: &inner.gh_program,
@@ -113,6 +101,22 @@ impl GitRuntimeService {
         .await
         .map_err(|e| e.to_string())?
     }
+}
+
+/// The forge `cwd`'s origin is on.
+pub(super) fn origin_target(inner: &GitInner, cwd: &Path) -> ForgeTarget {
+    let url = GitCli::new(cwd)
+        .stdout(&["remote", "get-url", "origin"])
+        .unwrap_or_default();
+    inner.resolver.resolve(
+        &url,
+        forge_target(Some(&url)),
+        &inner.gh_program,
+        &inner.glab_program,
+        &inner.tea_program,
+        &inner.ssh_program,
+        cwd,
+    )
 }
 
 #[derive(Deserialize)]

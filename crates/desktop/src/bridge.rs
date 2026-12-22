@@ -611,6 +611,25 @@ pub struct MarkdownImageRequest {
     pub(crate) reply: ProjectReply<Option<Vec<u8>>>,
 }
 
+/// What the pull request tab asks a forge for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PullRequestRead {
+    /// Its reviews and comments.
+    Timeline {
+        number: u64,
+        owner: String,
+        name: String,
+    },
+    /// The output and failed logs of one check.
+    Check {
+        number: Option<u64>,
+        owner: String,
+        name: String,
+        check_run_id: Option<u64>,
+        workflow_run_id: Option<u64>,
+    },
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
@@ -636,6 +655,12 @@ pub enum BridgeCommand {
     },
     ExplorerChangesUnsubscribe {
         workspace: String,
+    },
+    ExplorerPullRequest {
+        workspace: String,
+        cwd: String,
+        read: PullRequestRead,
+        generation: u64,
     },
     ExplorerList {
         workspace: String,
@@ -1353,6 +1378,7 @@ impl std::fmt::Debug for BridgeCommand {
             | BridgeCommand::ExplorerDownload { .. }
             | BridgeCommand::ExplorerDuplicate { .. }
             | BridgeCommand::ExplorerDiscard { .. }
+            | BridgeCommand::ExplorerPullRequest { .. }
             | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::FetchArchivedTimeline { .. } => formatter.write_str("FetchArchivedTimeline"),
@@ -1905,10 +1931,18 @@ pub enum ExplorerReply {
     Deleted,
     /// The path the discarded file had been renamed from.
     Discarded(Option<String>),
+    /// None when the daemon does not know timelines.
+    Timeline(Option<Box<paseo_protocol::PullRequestTimelineResponse>>),
+    Check(Box<paseo_protocol::CheckDetails>),
 }
 fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
     match command {
         BridgeCommand::ExplorerChanges {
+            workspace,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerPullRequest {
             workspace,
             generation,
             ..
@@ -2613,6 +2647,45 @@ pub(crate) async fn execute_explorer(
             check(r.success, r.error.0)?;
             Ok(Deleted)
         }
+        BridgeCommand::ExplorerPullRequest { cwd, read, .. } => match read {
+            PullRequestRead::Timeline {
+                number,
+                owner,
+                name,
+            } => match client
+                .pull_request_timeline(cwd, *number, owner, name)
+                .await
+            {
+                Ok(timeline) => Ok(Timeline(Some(Box::new(timeline)))),
+                Err(paseo_client::ClientError::Rpc { code, .. })
+                    if code.as_deref() == Some("unknown_schema") =>
+                {
+                    Ok(Timeline(None))
+                }
+                Err(error) => Err(failure(error)),
+            },
+            PullRequestRead::Check {
+                number,
+                owner,
+                name,
+                check_run_id,
+                workflow_run_id,
+            } => {
+                let request = paseo_protocol::CheckoutForgeGetCheckDetailsRequest {
+                    cwd: cwd.clone(),
+                    repo_owner: Some(owner.clone()),
+                    repo_name: Some(name.clone()),
+                    check_run_id: *check_run_id,
+                    workflow_run_id: *workflow_run_id,
+                    change_request_number: *number,
+                    ..Default::default()
+                };
+                let response = client.check_details(request).await.map_err(failure)?;
+                let error = response.error.0.map(|error| error.message);
+                let details = response.details.ok_or_else(|| error.unwrap_or_default())?;
+                Ok(Check(Box::new(details)))
+            }
+        },
         BridgeCommand::ExplorerDiscard {
             cwd,
             path,
@@ -5776,6 +5849,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::ExplorerDownload { .. }
                 | BridgeCommand::ExplorerDuplicate { .. }
                 | BridgeCommand::ExplorerDiscard { .. }
+| BridgeCommand::ExplorerPullRequest { .. }
             | BridgeCommand::ExplorerDelete { .. }),
             ) => {
                 let _ = emit(
@@ -7607,1734 +7681,1722 @@ async fn run_connected(
             });
         }
         tokio::select! {
-            permit = control_commands.reserve(), if plugin_list_pending => {
-                let Ok(permit) = permit else {
-                    break 'connected LoopExit::Disconnected(tr(lang.get(), "プラグインの制御チャネルが閉じられました").into());
-                };
-                plugin_list_pending = false;
-                permit.send(ControlCommand::ListPlugins);
-            }
-            permit = control_commands.reserve(), if !archive_batches.is_empty() => {
-                let Ok(permit) = permit else {
-                    break 'connected LoopExit::Disconnected(tr(lang.get(), "アーカイブの制御チャネルが閉じられました").into());
-                };
-                permit.send(ControlCommand::ArchiveAgents(archive_batches.pop_front().unwrap()));
-            }
-            _ = cache.daemon.restart_requested() => break 'connected LoopExit::RestartOwned,
-            Some(event) = manager_event_rx.recv(), if routed => {
-                match event {
-                    ManagerEvent::PluginNotification(payload) => {
-                        if !emit(events, waker, BridgeEvent::PluginNotification(payload)) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    ManagerEvent::Status(payload) => {
-                        if let Some(command) = plugin_settings_changed_command(&payload)
-                            && let Some(supervisor) = &plugin_panels
-                        {
-                            supervisor.send(command);
-                        }
-                        if payload.status == "daemon_config_changed"
-                            && let Some(config) = payload.fields.get("config")
-                            && !emit(
-                                events,
-                                waker,
-                                BridgeEvent::ManagerConfigChanged {
-                                    server_id: checkout_connector.manager_id.clone(),
-                                    config: config.clone(),
-                                },
-                            )
-                        {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                        // The plugin control connection is the manager's while routed, so its
-                        // catalog or settings change refetches the manager's plugin list.
-                        plugin_list_pending = true;
-                        if let Some(enabled) = payload
-                            .fields
-                            .get("config")
-                            .and_then(|config| config.get("pluginsEnabled"))
-                            .and_then(Value::as_bool)
-                            && !emit(
-                                events,
-                                waker,
-                                BridgeEvent::PluginGallery(PluginGalleryUpdate::Config(Some(enabled))),
-                            )
-                        {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                }
-            }
-            message = events_client.next_session_message() => {
-                if let Some(result) = file_search.as_ref().and_then(|search| search.response(&message))
-                    && let Some(search) = file_search.take()
-                {
-                    search.reply.send(result);
-                    waker();
-                    continue 'connected;
-                }
-                if let Some(event) = diagnostics.as_mut().and_then(|probe| probe.response(&message)) {
-                    if !emit(events, waker, event) {
-                        break 'connected LoopExit::Shutdown;
-                    }
-                    continue 'connected;
-                }
-                match message {
-                    Ok(SessionOutboundMessage::BrowserHostRegisterResponse { payload }) => {
-                        if let Some(release) = browser_host.registered(*payload)
-                            && let Err(error) = events_client.send(release).await
-                        {
-                            break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                        }
-                    }
-                    Err(ref error) if browser_host.registration_failed(error) => {}
-                    Ok(SessionOutboundMessage::BrowserAutomationExecuteRequest(request)) => {
-                        if browser_host.accept(&request)
-                            && !emit(events, waker, BridgeEvent::BrowserAutomationRequest(request))
-                        {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Ok(SessionOutboundMessage::HostsListResponse { payload })
-                        if hosts_request.as_deref() == Some(&payload.request_id) => {
-                        *known_hosts
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                            Some(payload.directory.hosts.clone());
-                        checkout_connector.host_directories.retain_hosts(
-                            &checkout_connector.manager_id,
-                            &payload.directory.hosts,
-                        );
-                        emit(events, waker, BridgeEvent::ConnectedHosts {
-                            server_id: directory.server_id.clone(), result: Ok(payload.directory),
-                        });
-                    }
-                    Ok(SessionOutboundMessage::HostsChanged { payload }) if hosts_request.is_some() => {
-                        *known_hosts
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                            Some(payload.directory.hosts.clone());
-                        checkout_connector.host_directories.retain_hosts(
-                            &checkout_connector.manager_id,
-                            &payload.directory.hosts,
-                        );
-                        emit(events, waker, BridgeEvent::ConnectedHosts {
-                            server_id: directory.server_id.clone(), result: Ok(payload.directory),
-                        });
-                    }
-                    Err(error) if matches!(&error,
-                        paseo_client::ClientError::Rpc { request_id, .. }
-                        | paseo_client::ClientError::InvalidResponse { request_id, .. }
-                        if hosts_request.as_deref() == Some(request_id)) => {
-                        emit(events, waker, BridgeEvent::ConnectedHosts {
-                            server_id: directory.server_id.clone(), result: Err(connected_host_error(lang.get(), error)),
-                        });
-                    }
-                    Ok(message) => {
-                        if let SessionOutboundMessage::FetchAgentResponse { payload } = &message
-                            && let Some(agent_id) = peer_reads.remove(&payload.request_id)
-                        {
-                            if !handle_peer_response(&mut directory, payload, agent_id, events, waker) {
-                                break 'connected LoopExit::Shutdown;
-                            }
-                            continue;
-                        }
-                        let mut actions = match live.observe(&message) {
-                            Ok(actions) => actions,
-                            Err(reason) => {
-                                // Upstream's client closes the transport and reconnects.
-                                break 'connected LoopExit::Disconnected(trf(lang.get(), "デーモンのプロトコルエラー: {0}", &[&reason]));
-                            }
+                    permit = control_commands.reserve(), if plugin_list_pending => {
+                        let Ok(permit) = permit else {
+                            break 'connected LoopExit::Disconnected(tr(lang.get(), "プラグインの制御チャネルが閉じられました").into());
                         };
-                        if let Some(event) = queue.reply(&message, &mut actions.release)
-                            && !emit(events, waker, event)
-                        {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                        for subscription_id in actions.release {
-                            let release = live.release_request(&subscription_id);
-                            if let Err(error) = events_client.send(release).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    lang.get(),
-                                    error,
-                                ));
-                            }
-                        }
-                        let mut refetch = actions.refetch;
-                        if let Some(rewind) = actions.rewind {
-                            let AgentTimelineRewindPayload { agent_id, epoch, seq, retire_from_seq, .. } = rewind;
-                            match directory.shown.accept_rewind(&agent_id, &epoch, seq) {
-                                RewindAction::Ignore => continue 'connected,
-                                RewindAction::Refetch => refetch = Some(agent_id),
-                                RewindAction::Apply => {
-                                    if remember_stream_position(&mut directory, &agent_id, Some(&epoch), Some(seq))
-                                        && !emit(events, waker, BridgeEvent::AgentTimelineRewind {
-                                            agent_id, epoch, seq, retire_from_seq,
-                                        })
-                                    {
-                                        break 'connected LoopExit::Shutdown;
-                                    }
+                        plugin_list_pending = false;
+                        permit.send(ControlCommand::ListPlugins);
+                    }
+                    permit = control_commands.reserve(), if !archive_batches.is_empty() => {
+                        let Ok(permit) = permit else {
+                            break 'connected LoopExit::Disconnected(tr(lang.get(), "アーカイブの制御チャネルが閉じられました").into());
+                        };
+                        permit.send(ControlCommand::ArchiveAgents(archive_batches.pop_front().unwrap()));
+                    }
+                    _ = cache.daemon.restart_requested() => break 'connected LoopExit::RestartOwned,
+                    Some(event) = manager_event_rx.recv(), if routed => {
+                        match event {
+                            ManagerEvent::PluginNotification(payload) => {
+                                if !emit(events, waker, BridgeEvent::PluginNotification(payload)) {
+                                    break 'connected LoopExit::Shutdown;
                                 }
                             }
-                        }
-                        if let Some(agent_id) = refetch
-                            && !refetch_replaced_timeline(
-                                &mut directory,
-                                &control_commands,
-                                &mut live.requested,
-                                agent_id,
-                                events,
-                                waker,
-                            )
-                        {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                        if let SessionOutboundMessage::OtherStatus { payload } = &message
-                            && matches!(payload.status.as_str(), "plugin_catalog_changed" | "plugin_settings_changed" | "daemon_config_changed")
-                        {
-                            let id = payload.str_field("subscriptionId").map(str::to_owned);
-                            if live.routes_event(id.as_ref()) {
-                                // The panel worker runs the manager's plugins. While a routed
-                                // host is displayed, the manager's statuses arrive as
-                                // `ManagerEvent::Status` instead.
-                                if host.is_none()
-                                    && let Some(command) = plugin_settings_changed_command(payload)
+                            ManagerEvent::Status(payload) => {
+                                if let Some(command) = plugin_settings_changed_command(&payload)
                                     && let Some(supervisor) = &plugin_panels
                                 {
                                     supervisor.send(command);
                                 }
                                 if payload.status == "daemon_config_changed"
                                     && let Some(config) = payload.fields.get("config")
+                                    && !emit(
+                                        events,
+                                        waker,
+                                        BridgeEvent::ManagerConfigChanged {
+                                            server_id: checkout_connector.manager_id.clone(),
+                                            config: config.clone(),
+                                        },
+                                    )
                                 {
-                                    // A routed session carries its host's config, never the
-                                    // manager's; only the manager connection speaks for it.
-                                    let server_id = match &host {
-                                        Some(host) => host.clone(),
-                                        None => checkout_connector.manager_id.clone(),
-                                    };
-                                    emit(events, waker, BridgeEvent::ManagerConfigChanged {
-                                        server_id,
-                                        config: config.clone(),
-                                    });
+                                    break 'connected LoopExit::Shutdown;
                                 }
-                                // Replacing the list also makes the panel worker re-read the catalog.
+                                // The plugin control connection is the manager's while routed, so its
+                                // catalog or settings change refetches the manager's plugin list.
                                 plugin_list_pending = true;
-                                if let Some(enabled) = payload.fields.get("config")
+                                if let Some(enabled) = payload
+                                    .fields
+                                    .get("config")
                                     .and_then(|config| config.get("pluginsEnabled"))
                                     .and_then(Value::as_bool)
+                                    && !emit(
+                                        events,
+                                        waker,
+                                        BridgeEvent::PluginGallery(PluginGalleryUpdate::Config(Some(enabled))),
+                                    )
                                 {
-                                    emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Config(Some(enabled))));
+                                    break 'connected LoopExit::Shutdown;
                                 }
                             }
-                            continue 'connected;
                         }
-                        if let SessionOutboundMessage::CheckoutStatusUpdate { payload } = &message
-                            && !live.routes_event(payload.subscription_id.as_ref())
+                    }
+                    message = events_client.next_session_message() => {
+                        if let Some(result) = file_search.as_ref().and_then(|search| search.response(&message))
+                            && let Some(search) = file_search.take()
                         {
-                            continue 'connected;
-                        }
-                        if directory.setup_message(&message, events, waker) {
-                            continue 'connected;
-                        }
-                        if let Some(event) = track_requests.reply(&message, &mut directory) {
-                            if !emit(events, waker, BridgeEvent::Track(event)) {
-                                break 'connected LoopExit::Shutdown;
-                            }
-                            continue 'connected;
-                        }
-                        if let SessionOutboundMessage::CheckoutPrStatusResponse { payload } = &message {
-                            if directory.prs.reply(payload) && directory.ready()
-                                && !emit_directory(&mut directory, events, waker)
-                            {
-                                break 'connected LoopExit::Shutdown;
-                            }
-                            continue 'connected;
-                        }
-                        if let Some(status) = sidebar.checkout_status(&message) {
-                            // Even when projected git counts are unchanged, individual files
-                            // may have changed. Route this push independently of directory diffs.
-                            if matches!(&message, SessionOutboundMessage::CheckoutStatusUpdate { .. }) {
-                                for ws in directory.workspaces.values().filter(|ws| ws.workspace_directory == status.cwd) {
-                                    if !emit(events, waker, BridgeEvent::Explorer {
-                                        workspace: ws.id.clone(),
-                                        path: crate::explorer::ROOT.into(),
-                                        generation: 0,
-                                        result: Ok(ExplorerReply::CheckoutUpdated),
-                                    }) {
-                                        break 'connected LoopExit::Shutdown;
-                                    }
-                                }
-                            }
-                            let pr_changed = matches!(&message,
-                                SessionOutboundMessage::CheckoutStatusUpdate { payload }
-                                    if directory.prs.update(payload));
-                            if (directory.update_checkout(status) || pr_changed) && directory.ready()
-                                && !emit_directory(&mut directory, events, waker)
-                            {
-                                break 'connected LoopExit::Shutdown;
-                            }
-                            continue 'connected;
-                        }
-                        if sidebar.finish_add_project(&message, |project| {
-                            // Apply the response even if the project.update push has not arrived yet.
-                            directory.projects.rows.insert(project.project_id.clone(), project.clone());
-                            emit_projects(&mut directory, events, waker);
-                        }) {
+                            search.reply.send(result);
                             waker();
                             continue 'connected;
                         }
-                        if sidebar.finish_project_action(&message) {
+                        if let Some(event) = diagnostics.as_mut().and_then(|probe| probe.response(&message)) {
+                            if !emit(events, waker, event) {
+                                break 'connected LoopExit::Shutdown;
+                            }
                             continue 'connected;
                         }
-                        if let SessionOutboundMessage::ProjectRemoveResponse { payload } = &message {
-                            if let Some(id) = sidebar.finish_project_remove(payload) {
-                                directory.remove_project(&id);
-                                if !emit_projects(&mut directory, events, waker)
-                                    || (directory.ready() && !emit_directory(&mut directory, events, waker))
+                        match message {
+                            Ok(SessionOutboundMessage::BrowserHostRegisterResponse { payload }) => {
+                                if let Some(release) = browser_host.registered(*payload)
+                                    && let Err(error) = events_client.send(release).await
+                                {
+                                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                }
+                            }
+                            Err(ref error) if browser_host.registration_failed(error) => {}
+                            Ok(SessionOutboundMessage::BrowserAutomationExecuteRequest(request)) => {
+                                if browser_host.accept(&request)
+                                    && !emit(events, waker, BridgeEvent::BrowserAutomationRequest(request))
                                 {
                                     break 'connected LoopExit::Shutdown;
                                 }
                             }
-                            continue 'connected;
-                        }
-                        if let Some(observed) = sidebar.observe(&message) {
-                            match &message {
-                                SessionOutboundMessage::CheckoutPrCreateResponse { payload } => directory.prs.refresh(&payload.cwd),
-                                SessionOutboundMessage::CheckoutPrMergeResponse { payload } => directory.prs.refresh(&payload.cwd),
-                                _ => {}
+                            Ok(SessionOutboundMessage::HostsListResponse { payload })
+                                if hosts_request.as_deref() == Some(&payload.request_id) => {
+                                *known_hosts
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                    Some(payload.directory.hosts.clone());
+                                checkout_connector.host_directories.retain_hosts(
+                                    &checkout_connector.manager_id,
+                                    &payload.directory.hosts,
+                                );
+                                emit(events, waker, BridgeEvent::ConnectedHosts {
+                                    server_id: directory.server_id.clone(), result: Ok(payload.directory),
+                                });
                             }
-                            if let Some(follow_up) = observed.follow_up
-                                && let Err(error) = events_client.send(follow_up).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    lang.get(),
-                                    error,
-                                ));
+                            Ok(SessionOutboundMessage::HostsChanged { payload }) if hosts_request.is_some() => {
+                                *known_hosts
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                    Some(payload.directory.hosts.clone());
+                                checkout_connector.host_directories.retain_hosts(
+                                    &checkout_connector.manager_id,
+                                    &payload.directory.hosts,
+                                );
+                                emit(events, waker, BridgeEvent::ConnectedHosts {
+                                    server_id: directory.server_id.clone(), result: Ok(payload.directory),
+                                });
                             }
-                            if let Some(workspace) = observed.created_workspace {
-                                directory.setup_descriptor(&workspace, waker);
-                                directory.workspaces.insert(workspace.id.clone(), workspace);
+                            Err(error) if matches!(&error,
+                                paseo_client::ClientError::Rpc { request_id, .. }
+                                | paseo_client::ClientError::InvalidResponse { request_id, .. }
+                                if hosts_request.as_deref() == Some(request_id)) => {
+                                emit(events, waker, BridgeEvent::ConnectedHosts {
+                                    server_id: directory.server_id.clone(), result: Err(connected_host_error(lang.get(), error)),
+                                });
+                            }
+                            Ok(message) => {
+                                if let SessionOutboundMessage::FetchAgentResponse { payload } = &message
+                                    && let Some(agent_id) = peer_reads.remove(&payload.request_id)
+                                {
+                                    if !handle_peer_response(&mut directory, payload, agent_id, events, waker) {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                    continue;
+                                }
+                                let mut actions = match live.observe(&message) {
+                                    Ok(actions) => actions,
+                                    Err(reason) => {
+                                        // Upstream's client closes the transport and reconnects.
+                                        break 'connected LoopExit::Disconnected(trf(lang.get(), "デーモンのプロトコルエラー: {0}", &[&reason]));
+                                    }
+                                };
+                                if let Some(event) = queue.reply(&message, &mut actions.release)
+                                    && !emit(events, waker, event)
+                                {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                                for subscription_id in actions.release {
+                                    let release = live.release_request(&subscription_id);
+                                    if let Err(error) = events_client.send(release).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                            lang.get(),
+                                            error,
+                                        ));
+                                    }
+                                }
+                                let mut refetch = actions.refetch;
+                                if let Some(rewind) = actions.rewind {
+                                    let AgentTimelineRewindPayload { agent_id, epoch, seq, retire_from_seq, .. } = rewind;
+                                    match directory.shown.accept_rewind(&agent_id, &epoch, seq) {
+                                        RewindAction::Ignore => continue 'connected,
+                                        RewindAction::Refetch => refetch = Some(agent_id),
+                                        RewindAction::Apply => {
+                                            if remember_stream_position(&mut directory, &agent_id, Some(&epoch), Some(seq))
+                                                && !emit(events, waker, BridgeEvent::AgentTimelineRewind {
+                                                    agent_id, epoch, seq, retire_from_seq,
+                                                })
+                                            {
+                                                break 'connected LoopExit::Shutdown;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(agent_id) = refetch
+                                    && !refetch_replaced_timeline(
+                                        &mut directory,
+                                        &control_commands,
+                                        &mut live.requested,
+                                        agent_id,
+                                        events,
+                                        waker,
+                                    )
+                                {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                                if let SessionOutboundMessage::OtherStatus { payload } = &message
+                                    && matches!(payload.status.as_str(), "plugin_catalog_changed" | "plugin_settings_changed" | "daemon_config_changed")
+                                {
+                                    let id = payload.str_field("subscriptionId").map(str::to_owned);
+                                    if live.routes_event(id.as_ref()) {
+                                        // The panel worker runs the manager's plugins. While a routed
+                                        // host is displayed, the manager's statuses arrive as
+                                        // `ManagerEvent::Status` instead.
+                                        if host.is_none()
+                                            && let Some(command) = plugin_settings_changed_command(payload)
+                                            && let Some(supervisor) = &plugin_panels
+                                        {
+                                            supervisor.send(command);
+                                        }
+                                        if payload.status == "daemon_config_changed"
+                                            && let Some(config) = payload.fields.get("config")
+                                        {
+                                            // A routed session carries its host's config, never the
+                                            // manager's; only the manager connection speaks for it.
+                                            let server_id = match &host {
+                                                Some(host) => host.clone(),
+                                                None => checkout_connector.manager_id.clone(),
+                                            };
+                                            emit(events, waker, BridgeEvent::ManagerConfigChanged {
+                                                server_id,
+                                                config: config.clone(),
+                                            });
+                                        }
+                                        // Replacing the list also makes the panel worker re-read the catalog.
+                                        plugin_list_pending = true;
+                                        if let Some(enabled) = payload.fields.get("config")
+                                            .and_then(|config| config.get("pluginsEnabled"))
+                                            .and_then(Value::as_bool)
+                                        {
+                                            emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Config(Some(enabled))));
+                                        }
+                                    }
+                                    continue 'connected;
+                                }
+                                if let SessionOutboundMessage::CheckoutStatusUpdate { payload } = &message
+                                    && !live.routes_event(payload.subscription_id.as_ref())
+                                {
+                                    continue 'connected;
+                                }
+                                if directory.setup_message(&message, events, waker) {
+                                    continue 'connected;
+                                }
+                                if let Some(event) = track_requests.reply(&message, &mut directory) {
+                                    if !emit(events, waker, BridgeEvent::Track(event)) {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                    continue 'connected;
+                                }
+                                if let SessionOutboundMessage::CheckoutPrStatusResponse { payload } = &message {
+                                    if directory.prs.reply(payload) && directory.ready()
+                                        && !emit_directory(&mut directory, events, waker)
+                                    {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                    continue 'connected;
+                                }
+                                if let Some(status) = sidebar.checkout_status(&message) {
+                                    // Even when projected git counts are unchanged, individual files
+                                    // may have changed. Route this push independently of directory diffs.
+                                    if matches!(&message, SessionOutboundMessage::CheckoutStatusUpdate { .. }) {
+                                        for ws in directory.workspaces.values().filter(|ws| ws.workspace_directory == status.cwd) {
+                                            if !emit(events, waker, BridgeEvent::Explorer {
+                                                workspace: ws.id.clone(),
+                                                path: crate::explorer::ROOT.into(),
+                                                generation: 0,
+                                                result: Ok(ExplorerReply::CheckoutUpdated),
+                                            }) {
+                                                break 'connected LoopExit::Shutdown;
+                                            }
+                                        }
+                                    }
+                                    let pr_changed = matches!(&message,
+                                        SessionOutboundMessage::CheckoutStatusUpdate { payload }
+                                            if directory.prs.update(payload));
+                                    if (directory.update_checkout(status) || pr_changed) && directory.ready()
+                                        && !emit_directory(&mut directory, events, waker)
+                                    {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                    continue 'connected;
+                                }
+                                if sidebar.finish_add_project(&message, |project| {
+                                    // Apply the response even if the project.update push has not arrived yet.
+                                    directory.projects.rows.insert(project.project_id.clone(), project.clone());
+                                    emit_projects(&mut directory, events, waker);
+                                }) {
+                                    waker();
+                                    continue 'connected;
+                                }
+                                if sidebar.finish_project_action(&message) {
+                                    continue 'connected;
+                                }
+                                if let SessionOutboundMessage::ProjectRemoveResponse { payload } = &message {
+                                    if let Some(id) = sidebar.finish_project_remove(payload) {
+                                        directory.remove_project(&id);
+                                        if !emit_projects(&mut directory, events, waker)
+                                            || (directory.ready() && !emit_directory(&mut directory, events, waker))
+                                        {
+                                            break 'connected LoopExit::Shutdown;
+                                        }
+                                    }
+                                    continue 'connected;
+                                }
+                                if let Some(observed) = sidebar.observe(&message) {
+                                    match &message {
+                                        SessionOutboundMessage::CheckoutPrCreateResponse { payload } => directory.prs.refresh(&payload.cwd),
+                                        SessionOutboundMessage::CheckoutPrMergeResponse { payload } => directory.prs.refresh(&payload.cwd),
+                                        _ => {}
+                                    }
+                                    if let Some(follow_up) = observed.follow_up
+                                        && let Err(error) = events_client.send(follow_up).await
+                                    {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                            lang.get(),
+                                            error,
+                                        ));
+                                    }
+                                    if let Some(workspace) = observed.created_workspace {
+                                        directory.setup_descriptor(&workspace, waker);
+                                        directory.workspaces.insert(workspace.id.clone(), workspace);
+                                        if directory.ready()
+                                            && !emit_directory(&mut directory, events, waker)
+                                        {
+                                            break 'connected LoopExit::Shutdown;
+                                        }
+                                    }
+                                    for event in observed.events {
+                                        if matches!(event, BridgeEvent::UsageFailed { .. }) {
+                                            usage_due = Some(time::Instant::now() + USAGE_RETRY_INTERVAL);
+                                        }
+                                        if !emit(events, waker, event) {
+                                            break 'connected LoopExit::Shutdown;
+                                        }
+                                    }
+                                    continue 'connected;
+                                }
+                                if !process_session_message(&mut directory, &live, message, events, waker) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                                if directory.project_baseline_needed {
+                                    let request = directory.request_projects(true);
+                                    if let Err(error) = events_client.send(request).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
                                 if directory.ready()
-                                    && !emit_directory(&mut directory, events, waker)
+                                    && let Some(supervisor) = &plugin_panels
                                 {
-                                    break 'connected LoopExit::Shutdown;
+                                    supervisor.send(PluginPanelCommand::DirectoryChanged {
+                                        agents: plugin_agents(&directory),
+                                        panel_workspaces: directory_members(&directory)
+                                            .map(|(workspace, agent)| (agent.id.clone(), workspace))
+                                            .collect(),
+                                        workspace_ids: directory.workspaces.keys().cloned().collect(),
+                                    });
                                 }
                             }
-                            for event in observed.events {
-                                if matches!(event, BridgeEvent::UsageFailed { .. }) {
-                                    usage_due = Some(time::Instant::now() + USAGE_RETRY_INTERVAL);
+                            // A retry or timeout may have retired the request. A late
+                            // error belongs to the retired probe or file search.
+                            Err(paseo_client::ClientError::Rpc { ref request_id, .. }
+                                | paseo_client::ClientError::InvalidResponse { ref request_id, .. })
+                                if request_id.starts_with(crate::diagnostics::REQUEST_PREFIX)
+                                    || request_id.starts_with(FILE_SEARCH_PREFIX) => {}
+                            Err(ref error) if directory.reject_setup_run(error, waker) => {}
+                            Err(ref error) if sidebar.reject_project_request(error) => waker(),
+                            Err(error) => match track_requests.rejection(error).or_else(|error| {
+                                if let paseo_client::ClientError::Rpc { request_id, .. }
+                                    | paseo_client::ClientError::InvalidResponse { request_id, .. } = &error
+                                {
+                                    if directory.project_list_request.as_ref() == Some(request_id) {
+                                        directory.project_list_request = None;
+                                        directory.projects.cursor = None;
+                                        for update in std::mem::take(&mut directory.pending_projects) {
+                                            directory.apply_project_update(update);
+                                        }
+                                        emit_projects(&mut directory, events, waker);
+                                        if directory.ready() {
+                                            emit_directory(&mut directory, events, waker);
+                                        }
+                                    }
+                                    if let Some((agent_id, message_id)) = queue.reject(request_id) {
+                                        return Ok(BridgeEvent::QueueWithdrawalFailed {
+                                            server_id: None,
+                                            agent_id,
+                                            message_id,
+                                            error: Some(error.to_string()),
+                                        });
+                                    }
                                 }
+                                sidebar_rejection(lang.get(), &mut sidebar, error)
+                            }) {
+                                Ok(event) => {
+                                    if matches!(event, BridgeEvent::UsageFailed { .. }) {
+                                        usage_due = Some(time::Instant::now() + USAGE_RETRY_INTERVAL);
+                                    }
+                                    if !emit(events, waker, event) {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                }
+                                Err(error) => match event_stream_error(&directory, &mut live, error) {
+                                    EventStreamError::Ignored => {}
+                                    EventStreamError::SubscriptionFallback => {
+                                        live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
+                                    }
+                                    EventStreamError::Rejected {
+                                        event,
+                                        subscription,
+                                    } => {
+                                        // A rejected bootstrap subscription is retried on this connection;
+                                        // the other directory and the connection stay as they are.
+                                        if let Some(kind) = subscription {
+                                            directory.schedule_retry(kind, time::Instant::now());
+                                        }
+                                        if !emit(events, waker, *event) {
+                                            break 'connected LoopExit::Shutdown;
+                                        }
+                                    }
+                                    EventStreamError::Lost(reason) => {
+                                        break 'connected LoopExit::Disconnected(reason);
+                                    }
+                                },
+                            },
+                        }
+                    }
+                    () = directory_retry_due(usage_due) => {
+                        usage_due = Some(time::Instant::now() + USAGE_POLL_INTERVAL);
+                        if !sidebar.usage_pending()
+                            && let Err(error) = events_client.send(sidebar.usage_request(false)).await
+                        {
+                            break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                        }
+                    }
+                    Some(_) = cache.host_tasks.join_next() => {}
+                    Some(finished) = import_listings.join_next() => {
+                        match finished {
+                            Ok(event) => {
                                 if !emit(events, waker, event) {
                                     break 'connected LoopExit::Shutdown;
                                 }
                             }
-                            continue 'connected;
-                        }
-                        if !process_session_message(&mut directory, &live, message, events, waker) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                        if directory.project_baseline_needed {
-                            let request = directory.request_projects(true);
-                            if let Err(error) = events_client.send(request).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
-                        if directory.ready()
-                            && let Some(supervisor) = &plugin_panels
-                        {
-                            supervisor.send(PluginPanelCommand::DirectoryChanged {
-                                agents: plugin_agents(&directory),
-                                panel_workspaces: directory_members(&directory)
-                                    .map(|(workspace, agent)| (agent.id.clone(), workspace))
-                                    .collect(),
-                                workspace_ids: directory.workspaces.keys().cloned().collect(),
-                            });
+                            Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "インポート対象の一覧を取得できませんでした: {0}", &[&error.to_string()])),
                         }
                     }
-                    // A retry or timeout may have retired the request. A late
-                    // error belongs to the retired probe or file search.
-                    Err(paseo_client::ClientError::Rpc { ref request_id, .. }
-                        | paseo_client::ClientError::InvalidResponse { ref request_id, .. })
-                        if request_id.starts_with(crate::diagnostics::REQUEST_PREFIX)
-                            || request_id.starts_with(FILE_SEARCH_PREFIX) => {}
-                    Err(ref error) if directory.reject_setup_run(error, waker) => {}
-                    Err(ref error) if sidebar.reject_project_request(error) => waker(),
-                    Err(error) => match track_requests.rejection(error).or_else(|error| {
-                        if let paseo_client::ClientError::Rpc { request_id, .. }
-                            | paseo_client::ClientError::InvalidResponse { request_id, .. } = &error
-                        {
-                            if directory.project_list_request.as_ref() == Some(request_id) {
-                                directory.project_list_request = None;
-                                directory.projects.cursor = None;
-                                for update in std::mem::take(&mut directory.pending_projects) {
-                                    directory.apply_project_update(update);
-                                }
-                                emit_projects(&mut directory, events, waker);
-                                if directory.ready() {
-                                    emit_directory(&mut directory, events, waker);
-                                }
-                            }
-                            if let Some((agent_id, message_id)) = queue.reject(request_id) {
-                                return Ok(BridgeEvent::QueueWithdrawalFailed {
-                                    server_id: None,
-                                    agent_id,
-                                    message_id,
-                                    error: Some(error.to_string()),
-                                });
+                    Some(finished) = schedule_pages.join_next() => {
+                        if let Ok(Some(tail)) = finished {
+                            directory.schedule_agent_tail = Some(tail);
+                            directory.schedule_agents_changed = true;
+                            if !emit_schedule_agents(&mut directory, events, waker) {
+                                break 'connected LoopExit::Shutdown;
                             }
                         }
-                        sidebar_rejection(lang.get(), &mut sidebar, error)
-                    }) {
-                        Ok(event) => {
-                            if matches!(event, BridgeEvent::UsageFailed { .. }) {
-                                usage_due = Some(time::Instant::now() + USAGE_RETRY_INTERVAL);
+                    }
+                    Some(finished) = schedule_tasks.join_next() => {
+                        match finished {
+                            Ok(event) => {
+                                if !emit(events, waker, event) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
                             }
+                            Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "スケジュールの処理に失敗しました: {0}", &[&error.to_string()])),
+                        }
+                    }
+                    Some(finished) = checkout_tasks.join_next() => {
+                        let completions = match finished {
+                            Ok(Ok(payload)) => {
+                                let reply = SessionOutboundMessage::CheckoutStatusResponse { payload };
+                                let Some(status) = sidebar.checkout_status(&reply) else {
+                                    continue 'connected;
+                                };
+                                if directory.update_checkout(status) && directory.ready()
+                                    && !emit_directory(&mut directory, events, waker)
+                                {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                                sidebar.finish_commit(&status.cwd)
+                            }
+                            Ok(Err(id)) => sidebar.checkout_rejected(&id),
+                            Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "チェックアウト処理に失敗しました: {0}", &[&error.to_string()])),
+                        };
+                        for event in completions {
                             if !emit(events, waker, event) {
                                 break 'connected LoopExit::Shutdown;
                             }
                         }
-                        Err(error) => match event_stream_error(&directory, &mut live, error) {
-                            EventStreamError::Ignored => {}
-                            EventStreamError::SubscriptionFallback => {
-                                live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
+                    }
+                    control_event = async {
+                        if control_events_open {
+                            control_event_receiver.recv().await
+                        } else {
+                            std::future::pending::<Option<ControlEvent>>().await
+                        }
+                    } => {
+                        if let Some(ControlEvent::FetchFailed { agent_id, .. }) = &control_event {
+                            directory.note_read_done(agent_id);
+                        }
+                        match control_event {
+                            Some(ControlEvent::File(event)) => {
+                                if let Some(reply) = &file_events {
+                                    reply.clone().send(*event);
+                                    waker();
+                                }
                             }
-                            EventStreamError::Rejected {
-                                event,
-                                subscription,
-                            } => {
-                                // A rejected bootstrap subscription is retried on this connection;
-                                // the other directory and the connection stay as they are.
-                                if let Some(kind) = subscription {
-                                    directory.schedule_retry(kind, time::Instant::now());
+                            Some(ControlEvent::ArchivedTimeline(agent_id, reply, result)) => {
+                                // Project the snapshot without recording live subscription cursors.
+                                reply.send(result.map(|history| ArchivedTimelinePage {
+                                    reset: history.reset,
+                                    entries: history.rows.into_iter()
+                                        .map(|row| projected_timeline_entry(&mut directory, &agent_id, row))
+                                        .collect(),
+                                    start_cursor: history.start_cursor,
+                                    has_older: history.has_older,
+                                }));
+                                waker();
+                            }
+                            Some(ControlEvent::Window(request, result)) => {
+                                if !request.still_current(&directory.shown) {
+                                    continue 'connected;
+                                }
+                                let result = result.and_then(|history| navigation::window(&mut directory, &request, history));
+                                if !emit(events, waker, BridgeEvent::TimelineWindowFinished {
+                                    agent_id: request.agent_id, request_id: request.request_id, result,
+                                }) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            Some(ControlEvent::Older(request, result)) => {
+                                let agent_id = request.agent_id.clone();
+                                if older_reads.get(&agent_id) != Some(&request) {
+                                    continue 'connected;
+                                }
+                                older_reads.remove(&agent_id);
+                                if !request.still_current(&directory.shown) {
+                                    continue 'connected;
+                                }
+                                // Never feed a backward page into the contiguous forward watermark.
+                                let older_request = Some(request.request_id);
+                                let event = match result {
+                                    Ok(history) if history.reset || history.epoch.as_ref() != Some(&request.cursor.epoch) => {
+                                        if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
+                                            break 'connected LoopExit::Shutdown;
+                                        }
+                                        continue 'connected;
+                                    }
+                                    Ok(history) => BridgeEvent::AgentTimelineHistory {
+                                        epoch: history.epoch,
+                                        retirements: history.retirements,
+                                        active_segment_start_seq: history.active_segment_start_seq,
+                                        entries: history.rows.into_iter().map(|row| historical_timeline_entry(&mut directory, &agent_id, row)).collect(),
+                                        agent_id, older_request, start_cursor: history.start_cursor, has_older: history.has_older,
+                                    },
+                                    Err(_) => BridgeEvent::AgentTimelineFailed { agent_id, older_request },
+                                };
+                                if !emit(events, waker, event) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            Some(ControlEvent::Fetched(fetch)) => {
+                                let ControlFetch {
+                                    agent_id,
+                                    generation,
+                                    snapshot,
+                                    project,
+                                    history,
+                                    history_error,
+                                } = *fetch;
+                                // Keep the pinned cursor until the last overlapping read succeeds.
+                                let read = directory.note_read_done(&agent_id);
+                                let last_read = !directory.reads_in_flight.contains_key(&agent_id);
+                                if generation != directory.shown.generation(&agent_id) {
+                                    // Read before the agent's timeline was replaced; the refetch that
+                                    // followed the replacement answers instead.
+                                    continue 'connected;
+                                }
+                                if !directory.agents.contains_key(&agent_id) {
+                                    // The agent left the directory (e.g. archived) after this read was
+                                    // sent. Upstream still answers exact-id reads of archived agents;
+                                    // their snapshot must not list the agent again. The directory
+                                    // subscription alone decides membership; a later listing reads the
+                                    // history again.
+                                    live.requested.remove(&agent_id);
+                                    continue 'connected;
+                                }
+                                let new_epoch = history.epoch.clone().filter(|epoch| {
+                                    directory.shown.accept_history_epoch(&agent_id, epoch)
+                                });
+                                if new_epoch.is_some() || history.replacement.is_some() {
+                                    older_reads.remove(&agent_id);
+                                }
+                                if let Some(epoch) = new_epoch {
+                                    // The shown rows were retired while this bridge was not following the
+                                    // timeline (unselected or disconnected): replace them with this read.
+                                    // Live rows of the new epoch that arrived after the host took this
+                                    // read are not in it, so they stay.
+                                    if let Some(positions) =
+                                        directory.seen_stream_positions.get_mut(&agent_id)
+                                    {
+                                        positions.retain(|(seen, _)| *seen == epoch);
+                                    }
+                                    if !emit(
+                                        events,
+                                        waker,
+                                        BridgeEvent::AgentTimelineReset {
+                                            agent_id: agent_id.clone(),
+                                            keep_epoch: Some(epoch),
+                                            keep_after: None,
+                                        },
+                                    ) {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                } else if let (Some(epoch), Some(replacement)) =
+                                    (history.epoch.as_deref(), history.replacement.as_ref())
+                                {
+                                    directory.shown.restart_end(&agent_id);
+                                    let (keep_epoch, through) = match *replacement {
+                                        HistoryReplacement::Gap(cursor) => (Some(epoch.to_owned()), cursor),
+                                        HistoryReplacement::Rollback(end) => {
+                                            read.rollback(&mut directory, &agent_id, epoch, end);
+                                            (None, end)
+                                        }
+                                    };
+                                    if !emit(
+                                        events,
+                                        waker,
+                                        BridgeEvent::AgentTimelineReset {
+                                            agent_id: agent_id.clone(),
+                                            keep_epoch,
+                                            keep_after: Some(through),
+                                        },
+                                    ) {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                }
+                                if history_error.is_none() && last_read {
+                                    directory.shown.finish_catch_up(&agent_id);
+                                }
+                                let covered = history
+                                    .covered_through()
+                                    .map(|(epoch, through)| (epoch.to_owned(), through));
+                                if let Some(epoch) = history.epoch.as_deref() {
+                                    directory.shown.note_history_seq(
+                                        &agent_id, epoch, covered.as_ref().map_or(0, |(_, end)| *end),
+                                    );
+                                }
+                                let entries: Vec<TimelineEntry> = history
+                                    .rows
+                                    .into_iter()
+                                    .map(|row| historical_timeline_entry(&mut directory, &agent_id, row))
+                                    .collect();
+                                // The agent is listed (checked above), so the directory subscription has
+                                // delivered every update since: the snapshot read before this history is
+                                // never newer and must not replace e.g. a permission requested meanwhile.
+                                // It only fills in a placement the directory entry lacks.
+                                drop(snapshot);
+                                if let Some(record) = directory.agents.get_mut(&agent_id)
+                                    && record.project.is_none()
+                                {
+                                    record.project = project;
+                                }
+                                if !emit_directory(&mut directory, events, waker) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                                let event = if history_error.is_some() {
+                                    BridgeEvent::AgentTimelineFailed { agent_id: agent_id.clone(), older_request: None }
+                                } else {
+                                    // Empty success is significant: it ends the initial loading state.
+                                    BridgeEvent::AgentTimelineHistory {
+                                        epoch: history.epoch,
+                                        retirements: history.retirements,
+                                        active_segment_start_seq: history.active_segment_start_seq,
+                                        agent_id: agent_id.clone(), entries, start_cursor: history.start_cursor,
+                                        has_older: history.has_older, older_request: None,
+                                    }
+                                };
+                                if !emit(events, waker, event) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                                if let Some((epoch, through)) = covered {
+                                    // Live rows buffered during bootstrap that this read already shows
+                                    // (perhaps projected, e.g. a completed tool call over its running
+                                    // row) would replace the newer history rows.
+                                    drop_covered_pending_timeline(
+                                        &mut directory,
+                                        &agent_id,
+                                        &epoch,
+                                        through,
+                                    );
+                                }
+                                flush_pending_timeline(&mut directory, &agent_id, events, waker);
+                            }
+                            Some(ControlEvent::FetchFailed { agent_id, generation }) => {
+                                if directory.shown.generation(&agent_id) == generation {
+                                    emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
+                                }
+                            }
+                            Some(ControlEvent::Failed { agent_id, kind, message }) => {
+                                live.requested.remove(&agent_id);
+                                let _ = emit(
+                                    events,
+                                    waker,
+                                    agent_failure_event(lang.get(), &agent_id, kind, &message),
+                                );
+                            }
+                            Some(ControlEvent::PluginsListed { plugins }) => {
+                                let retry_delay = if plugins
+                                    .iter()
+                                    .any(enabled_plugin_may_be_starting)
+                                {
+                                    initial_plugin_sync
+                                        .as_mut()
+                                        .and_then(InitialPluginSync::next_retry_delay)
+                                } else {
+                                    None
+                                };
+                                if let Some(delay) = retry_delay {
+                                    schedule_initial_plugin_list_retry(&control_commands, delay);
+                                } else {
+                                    initial_plugin_sync = None;
+                                    let descriptions = plugins.iter().filter_map(|plugin| {
+                                        Some((plugin.id.as_str().to_owned(), plugin.description.clone()?))
+                                    }).collect();
+                                    emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Descriptions(descriptions)));
+                                    if plugins.is_empty() {
+                                        emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(BTreeSet::new())));
+                                    }
+                                    let plugins = plugins
+                                        .into_iter()
+                                        .map(plugin_installation)
+                                        .collect::<Vec<_>>();
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::PluginsReplaced(
+                                            plugins.clone(),
+                                        ));
+                                    }
+                                    if !emit(events, waker, BridgeEvent::PluginList { plugins }) {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                }
+                            }
+                            Some(ControlEvent::PluginCatalogLoaded { plugins }) => {
+                                if let Some(supervisor) = &plugin_panels {
+                                    supervisor.send(PluginPanelCommand::CatalogLoaded(plugins));
+                                }
+                            }
+                            Some(ControlEvent::PluginCatalogFailed { code, message }) => {
+                                if let Some(supervisor) = &plugin_panels {
+                                    supervisor.send(PluginPanelCommand::CatalogFailed { code, message });
+                                }
+                            }
+                            Some(ControlEvent::PluginListFailed { code, message }) => {
+                                initial_plugin_sync = None;
+                                if !emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::Error {
+                                        title: tr(lang.get(), "プラグイン一覧を取得できません").to_owned(),
+                                        message: daemon_error_message(code, message),
+                                    },
+                                ) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            Some(ControlEvent::PluginActionFinished {
+                                plugin_id,
+                                action,
+                                outcome,
+                            }) => {
+                                if let Some(supervisor) = &plugin_panels {
+                                    supervisor.send(PluginPanelCommand::PluginActionFinished {
+                                        plugin_id: plugin_id.clone(),
+                                        action,
+                                        outcome: outcome.clone(),
+                                    });
+                                }
+                                if !emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::PluginActionFinished {
+                                        plugin_id,
+                                        action,
+                                        outcome,
+                                    },
+                                ) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            Some(ControlEvent::PluginLogsLoaded { plugin_id, entries }) => {
+                                if !emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::PluginLogsLoaded { plugin_id, entries },
+                                ) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            Some(ControlEvent::PluginLogsFailed {
+                                plugin_id,
+                                code,
+                                message,
+                            }) => {
+                                if !emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::PluginLogsFailed {
+                                        plugin_id,
+                                        code,
+                                        message,
+                                    },
+                                ) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            Some(ControlEvent::RefetchTimeline(agent_id)) => {
+                                if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
+                                    break 'connected LoopExit::Shutdown;
+                                }
+                            }
+                            Some(ControlEvent::Emit(event)) => {
+                                match &*event {
+                                    BridgeEvent::ProvidersLoaded { hash, .. } => directory.provider_icon_hash.clone_from(hash),
+                                    BridgeEvent::ProviderIconsHydrated { hash, .. } => directory.provider_icon_hash = Some(hash.clone()),
+                                    _ => {}
                                 }
                                 if !emit(events, waker, *event) {
                                     break 'connected LoopExit::Shutdown;
                                 }
                             }
-                            EventStreamError::Lost(reason) => {
-                                break 'connected LoopExit::Disconnected(reason);
+                            Some(ControlEvent::ControlClosed) => {
+                                break 'connected LoopExit::Disconnected(
+                                    tr(lang.get(), "デーモンが制御用の接続を閉じました").to_owned(),
+                                );
                             }
-                        },
-                    },
-                }
-            }
-            () = directory_retry_due(usage_due) => {
-                usage_due = Some(time::Instant::now() + USAGE_POLL_INTERVAL);
-                if !sidebar.usage_pending()
-                    && let Err(error) = events_client.send(sidebar.usage_request(false)).await
-                {
-                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                }
-            }
-            Some(_) = cache.host_tasks.join_next() => {}
-            Some(finished) = import_listings.join_next() => {
-                match finished {
-                    Ok(event) => {
-                        if !emit(events, waker, event) {
-                            break 'connected LoopExit::Shutdown;
+                            Some(ControlEvent::ComposerClosed) => {
+                                break 'connected LoopExit::Disconnected(
+                                    tr(lang.get(), "デーモンがメッセージ作成用の接続を閉じました").to_owned(),
+                                );
+                            }
+                            None => {
+                                control_events_open = false;
+                            }
                         }
                     }
-                    Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "インポート対象の一覧を取得できませんでした: {0}", &[&error.to_string()])),
-                }
-            }
-            Some(finished) = schedule_pages.join_next() => {
-                if let Ok(Some(tail)) = finished {
-                    directory.schedule_agent_tail = Some(tail);
-                    directory.schedule_agents_changed = true;
-                    if !emit_schedule_agents(&mut directory, events, waker) {
-                        break 'connected LoopExit::Shutdown;
-                    }
-                }
-            }
-            Some(finished) = schedule_tasks.join_next() => {
-                match finished {
-                    Ok(event) => {
-                        if !emit(events, waker, event) {
-                            break 'connected LoopExit::Shutdown;
+                    () = directory_retry_due(directory.next_retry_due()) => {
+                        for kind in directory.take_due_retries(time::Instant::now()) {
+                            match send_subscription(&mut events_client, kind).await {
+                                Ok(subscription) => directory.replace_subscription(kind, subscription),
+                                Err(error) => {
+                                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                }
+                            }
                         }
                     }
-                    Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "スケジュールの処理に失敗しました: {0}", &[&error.to_string()])),
-                }
-            }
-            Some(finished) = checkout_tasks.join_next() => {
-                let completions = match finished {
-                    Ok(Ok(payload)) => {
-                        let reply = SessionOutboundMessage::CheckoutStatusResponse { payload };
-                        let Some(status) = sidebar.checkout_status(&reply) else {
-                            continue 'connected;
-                        };
-                        if directory.update_checkout(status) && directory.ready()
-                            && !emit_directory(&mut directory, events, waker)
-                        {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                        sidebar.finish_commit(&status.cwd)
-                    }
-                    Ok(Err(id)) => sidebar.checkout_rejected(&id),
-                    Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "チェックアウト処理に失敗しました: {0}", &[&error.to_string()])),
-                };
-                for event in completions {
-                    if !emit(events, waker, event) {
-                        break 'connected LoopExit::Shutdown;
-                    }
-                }
-            }
-            control_event = async {
-                if control_events_open {
-                    control_event_receiver.recv().await
-                } else {
-                    std::future::pending::<Option<ControlEvent>>().await
-                }
-            } => {
-                if let Some(ControlEvent::FetchFailed { agent_id, .. }) = &control_event {
-                    directory.note_read_done(agent_id);
-                }
-                match control_event {
-                    Some(ControlEvent::File(event)) => {
-                        if let Some(reply) = &file_events {
-                            reply.clone().send(*event);
-                            waker();
-                        }
-                    }
-                    Some(ControlEvent::ArchivedTimeline(agent_id, reply, result)) => {
-                        // Project the snapshot without recording live subscription cursors.
-                        reply.send(result.map(|history| ArchivedTimelinePage {
-                            reset: history.reset,
-                            entries: history.rows.into_iter()
-                                .map(|row| projected_timeline_entry(&mut directory, &agent_id, row))
-                                .collect(),
-                            start_cursor: history.start_cursor,
-                            has_older: history.has_older,
-                        }));
-                        waker();
-                    }
-                    Some(ControlEvent::Window(request, result)) => {
-                        if !request.still_current(&directory.shown) {
-                            continue 'connected;
-                        }
-                        let result = result.and_then(|history| navigation::window(&mut directory, &request, history));
-                        if !emit(events, waker, BridgeEvent::TimelineWindowFinished {
-                            agent_id: request.agent_id, request_id: request.request_id, result,
-                        }) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::Older(request, result)) => {
-                        let agent_id = request.agent_id.clone();
-                        if older_reads.get(&agent_id) != Some(&request) {
-                            continue 'connected;
-                        }
-                        older_reads.remove(&agent_id);
-                        if !request.still_current(&directory.shown) {
-                            continue 'connected;
-                        }
-                        // Never feed a backward page into the contiguous forward watermark.
-                        let older_request = Some(request.request_id);
-                        let event = match result {
-                            Ok(history) if history.reset || history.epoch.as_ref() != Some(&request.cursor.epoch) => {
-                                if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
+                    _ = command_tick.tick() => {
+                        if let Some(probe) = diagnostics.as_mut() {
+                            let elapsed = probe.started.elapsed();
+                            while let Some(event) = probe.expire(elapsed) {
+                                if !emit(events, waker, event) {
                                     break 'connected LoopExit::Shutdown;
                                 }
-                                continue 'connected;
                             }
-                            Ok(history) => BridgeEvent::AgentTimelineHistory {
-                                epoch: history.epoch,
-                                retirements: history.retirements,
-                                active_segment_start_seq: history.active_segment_start_seq,
-                                entries: history.rows.into_iter().map(|row| historical_timeline_entry(&mut directory, &agent_id, row)).collect(),
-                                agent_id, older_request, start_cursor: history.start_cursor, has_older: history.has_older,
-                            },
-                            Err(_) => BridgeEvent::AgentTimelineFailed { agent_id, older_request },
-                        };
-                        if !emit(events, waker, event) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::Fetched(fetch)) => {
-                        let ControlFetch {
-                            agent_id,
-                            generation,
-                            snapshot,
-                            project,
-                            history,
-                            history_error,
-                        } = *fetch;
-                        // Keep the pinned cursor until the last overlapping read succeeds.
-                        let read = directory.note_read_done(&agent_id);
-                        let last_read = !directory.reads_in_flight.contains_key(&agent_id);
-                        if generation != directory.shown.generation(&agent_id) {
-                            // Read before the agent's timeline was replaced; the refetch that
-                            // followed the replacement answers instead.
-                            continue 'connected;
-                        }
-                        if !directory.agents.contains_key(&agent_id) {
-                            // The agent left the directory (e.g. archived) after this read was
-                            // sent. Upstream still answers exact-id reads of archived agents;
-                            // their snapshot must not list the agent again. The directory
-                            // subscription alone decides membership; a later listing reads the
-                            // history again.
-                            live.requested.remove(&agent_id);
-                            continue 'connected;
-                        }
-                        let new_epoch = history.epoch.clone().filter(|epoch| {
-                            directory.shown.accept_history_epoch(&agent_id, epoch)
-                        });
-                        if new_epoch.is_some() || history.replacement.is_some() {
-                            older_reads.remove(&agent_id);
-                        }
-                        if let Some(epoch) = new_epoch {
-                            // The shown rows were retired while this bridge was not following the
-                            // timeline (unselected or disconnected): replace them with this read.
-                            // Live rows of the new epoch that arrived after the host took this
-                            // read are not in it, so they stay.
-                            if let Some(positions) =
-                                directory.seen_stream_positions.get_mut(&agent_id)
-                            {
-                                positions.retain(|(seen, _)| *seen == epoch);
+                            if !probe.ping_pending && !probe.report_pending {
+                                diagnostics = None;
                             }
-                            if !emit(
-                                events,
-                                waker,
-                                BridgeEvent::AgentTimelineReset {
-                                    agent_id: agent_id.clone(),
-                                    keep_epoch: Some(epoch),
-                                    keep_after: None,
-                                },
-                            ) {
-                                break 'connected LoopExit::Shutdown;
-                            }
-                        } else if let (Some(epoch), Some(replacement)) =
-                            (history.epoch.as_deref(), history.replacement.as_ref())
-                        {
-                            directory.shown.restart_end(&agent_id);
-                            let (keep_epoch, through) = match *replacement {
-                                HistoryReplacement::Gap(cursor) => (Some(epoch.to_owned()), cursor),
-                                HistoryReplacement::Rollback(end) => {
-                                    read.rollback(&mut directory, &agent_id, epoch, end);
-                                    (None, end)
-                                }
-                            };
-                            if !emit(
-                                events,
-                                waker,
-                                BridgeEvent::AgentTimelineReset {
-                                    agent_id: agent_id.clone(),
-                                    keep_epoch,
-                                    keep_after: Some(through),
-                                },
-                            ) {
+                        }
+                        if let Some(search) = file_search.take_if(|search| time::Instant::now() >= search.deadline) {
+                            search.reply.send(Err(tr(lang.get(), "ファイル検索がタイムアウトしました").into()));
+                            waker();
+                        }
+                        directory.expire_setup_runs(time::Instant::now(), waker);
+                        for event in track_requests.expire(time::Instant::now()) {
+                            if !emit(events, waker, BridgeEvent::Track(event)) {
                                 break 'connected LoopExit::Shutdown;
                             }
                         }
-                        if history_error.is_none() && last_read {
-                            directory.shown.finish_catch_up(&agent_id);
+                        if live.expired(time::Instant::now()) || queue.expired(time::Instant::now()) {
+                            break 'connected LoopExit::Disconnected(tr(lang.get(), "デーモンの購読がタイムアウトしました").to_owned());
                         }
-                        let covered = history
-                            .covered_through()
-                            .map(|(epoch, through)| (epoch.to_owned(), through));
-                        if let Some(epoch) = history.epoch.as_deref() {
-                            directory.shown.note_history_seq(
-                                &agent_id, epoch, covered.as_ref().map_or(0, |(_, end)| *end),
-                            );
-                        }
-                        let entries: Vec<TimelineEntry> = history
-                            .rows
-                            .into_iter()
-                            .map(|row| historical_timeline_entry(&mut directory, &agent_id, row))
-                            .collect();
-                        // The agent is listed (checked above), so the directory subscription has
-                        // delivered every update since: the snapshot read before this history is
-                        // never newer and must not replace e.g. a permission requested meanwhile.
-                        // It only fills in a placement the directory entry lacks.
-                        drop(snapshot);
-                        if let Some(record) = directory.agents.get_mut(&agent_id)
-                            && record.project.is_none()
+                        if let Some(message) = sidebar.labels.as_mut().and_then(LabelSubscription::retry)
+                            && let Err(error) = events_client.send(message).await
                         {
-                            record.project = project;
-                        }
-                        if !emit_directory(&mut directory, events, waker) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                        let event = if history_error.is_some() {
-                            BridgeEvent::AgentTimelineFailed { agent_id: agent_id.clone(), older_request: None }
-                        } else {
-                            // Empty success is significant: it ends the initial loading state.
-                            BridgeEvent::AgentTimelineHistory {
-                                epoch: history.epoch,
-                                retirements: history.retirements,
-                                active_segment_start_seq: history.active_segment_start_seq,
-                                agent_id: agent_id.clone(), entries, start_cursor: history.start_cursor,
-                                has_older: history.has_older, older_request: None,
-                            }
-                        };
-                        if !emit(events, waker, event) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                        if let Some((epoch, through)) = covered {
-                            // Live rows buffered during bootstrap that this read already shows
-                            // (perhaps projected, e.g. a completed tool call over its running
-                            // row) would replace the newer history rows.
-                            drop_covered_pending_timeline(
-                                &mut directory,
-                                &agent_id,
-                                &epoch,
-                                through,
-                            );
-                        }
-                        flush_pending_timeline(&mut directory, &agent_id, events, waker);
-                    }
-                    Some(ControlEvent::FetchFailed { agent_id, generation }) => {
-                        if directory.shown.generation(&agent_id) == generation {
-                            emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
-                        }
-                    }
-                    Some(ControlEvent::Failed { agent_id, kind, message }) => {
-                        live.requested.remove(&agent_id);
-                        let _ = emit(
-                            events,
-                            waker,
-                            agent_failure_event(lang.get(), &agent_id, kind, &message),
-                        );
-                    }
-                    Some(ControlEvent::PluginsListed { plugins }) => {
-                        let retry_delay = if plugins
-                            .iter()
-                            .any(enabled_plugin_may_be_starting)
-                        {
-                            initial_plugin_sync
-                                .as_mut()
-                                .and_then(InitialPluginSync::next_retry_delay)
-                        } else {
-                            None
-                        };
-                        if let Some(delay) = retry_delay {
-                            schedule_initial_plugin_list_retry(&control_commands, delay);
-                        } else {
-                            initial_plugin_sync = None;
-                            let descriptions = plugins.iter().filter_map(|plugin| {
-                                Some((plugin.id.as_str().to_owned(), plugin.description.clone()?))
-                            }).collect();
-                            emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Descriptions(descriptions)));
-                            if plugins.is_empty() {
-                                emit(events, waker, BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(BTreeSet::new())));
-                            }
-                            let plugins = plugins
-                                .into_iter()
-                                .map(plugin_installation)
-                                .collect::<Vec<_>>();
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::PluginsReplaced(
-                                    plugins.clone(),
-                                ));
-                            }
-                            if !emit(events, waker, BridgeEvent::PluginList { plugins }) {
-                                break 'connected LoopExit::Shutdown;
-                            }
-                        }
-                    }
-                    Some(ControlEvent::PluginCatalogLoaded { plugins }) => {
-                        if let Some(supervisor) = &plugin_panels {
-                            supervisor.send(PluginPanelCommand::CatalogLoaded(plugins));
-                        }
-                    }
-                    Some(ControlEvent::PluginCatalogFailed { code, message }) => {
-                        if let Some(supervisor) = &plugin_panels {
-                            supervisor.send(PluginPanelCommand::CatalogFailed { code, message });
-                        }
-                    }
-                    Some(ControlEvent::PluginListFailed { code, message }) => {
-                        initial_plugin_sync = None;
-                        if !emit(
-                            events,
-                            waker,
-                            BridgeEvent::Error {
-                                title: tr(lang.get(), "プラグイン一覧を取得できません").to_owned(),
-                                message: daemon_error_message(code, message),
-                            },
-                        ) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::PluginActionFinished {
-                        plugin_id,
-                        action,
-                        outcome,
-                    }) => {
-                        if let Some(supervisor) = &plugin_panels {
-                            supervisor.send(PluginPanelCommand::PluginActionFinished {
-                                plugin_id: plugin_id.clone(),
-                                action,
-                                outcome: outcome.clone(),
-                            });
-                        }
-                        if !emit(
-                            events,
-                            waker,
-                            BridgeEvent::PluginActionFinished {
-                                plugin_id,
-                                action,
-                                outcome,
-                            },
-                        ) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::PluginLogsLoaded { plugin_id, entries }) => {
-                        if !emit(
-                            events,
-                            waker,
-                            BridgeEvent::PluginLogsLoaded { plugin_id, entries },
-                        ) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::PluginLogsFailed {
-                        plugin_id,
-                        code,
-                        message,
-                    }) => {
-                        if !emit(
-                            events,
-                            waker,
-                            BridgeEvent::PluginLogsFailed {
-                                plugin_id,
-                                code,
-                                message,
-                            },
-                        ) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::RefetchTimeline(agent_id)) => {
-                        if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::Emit(event)) => {
-                        match &*event {
-                            BridgeEvent::ProvidersLoaded { hash, .. } => directory.provider_icon_hash.clone_from(hash),
-                            BridgeEvent::ProviderIconsHydrated { hash, .. } => directory.provider_icon_hash = Some(hash.clone()),
-                            _ => {}
-                        }
-                        if !emit(events, waker, *event) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    Some(ControlEvent::ControlClosed) => {
-                        break 'connected LoopExit::Disconnected(
-                            tr(lang.get(), "デーモンが制御用の接続を閉じました").to_owned(),
-                        );
-                    }
-                    Some(ControlEvent::ComposerClosed) => {
-                        break 'connected LoopExit::Disconnected(
-                            tr(lang.get(), "デーモンがメッセージ作成用の接続を閉じました").to_owned(),
-                        );
-                    }
-                    None => {
-                        control_events_open = false;
-                    }
-                }
-            }
-            () = directory_retry_due(directory.next_retry_due()) => {
-                for kind in directory.take_due_retries(time::Instant::now()) {
-                    match send_subscription(&mut events_client, kind).await {
-                        Ok(subscription) => directory.replace_subscription(kind, subscription),
-                        Err(error) => {
                             break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                         }
-                    }
-                }
-            }
-            _ = command_tick.tick() => {
-                if let Some(probe) = diagnostics.as_mut() {
-                    let elapsed = probe.started.elapsed();
-                    while let Some(event) = probe.expire(elapsed) {
-                        if !emit(events, waker, event) {
-                            break 'connected LoopExit::Shutdown;
-                        }
-                    }
-                    if !probe.ping_pending && !probe.report_pending {
-                        diagnostics = None;
-                    }
-                }
-                if let Some(search) = file_search.take_if(|search| time::Instant::now() >= search.deadline) {
-                    search.reply.send(Err(tr(lang.get(), "ファイル検索がタイムアウトしました").into()));
-                    waker();
-                }
-                directory.expire_setup_runs(time::Instant::now(), waker);
-                for event in track_requests.expire(time::Instant::now()) {
-                    if !emit(events, waker, BridgeEvent::Track(event)) {
-                        break 'connected LoopExit::Shutdown;
-                    }
-                }
-                if live.expired(time::Instant::now()) || queue.expired(time::Instant::now()) {
-                    break 'connected LoopExit::Disconnected(tr(lang.get(), "デーモンの購読がタイムアウトしました").to_owned());
-                }
-                if let Some(message) = sidebar.labels.as_mut().and_then(LabelSubscription::retry)
-                    && let Err(error) = events_client.send(message).await
-                {
-                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                }
-                loop {
-                    match commands.try_recv() {
-                        Ok(BridgeCommand::Schedule(server_id, request)) => {
-                            if !routed
-                                && server_id == checkout_connector.manager_id
-                                && !matches!(request, ScheduleRequest::RunNow(_) | ScheduleRequest::Metadata(_))
-                            {
-                                schedule_directory_requested |= matches!(request, ScheduleRequest::List(_));
-                                queue_control_request(lang.get(), &control_commands, ControlCommand::Schedule(server_id, request), events, waker);
-                            } else {
-                                // A routed request, or the manager while another host is shown,
-                                // must not hold the displayed session's control socket.
-                                schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
-                            }
-                        }
-                        Ok(BridgeCommand::SelectHost { server_id, request_id }) => {
-                            let target = host_selection_target(
-                                &server_id,
-                                Some(checkout_connector.manager_id.as_str()),
-                            );
-                            if target == cache.active_host {
-                                let active_host = cache.active_host.clone();
-                                let _ = emit(
-                                    events,
-                                    waker,
-                                    BridgeEvent::SelectHostFinished {
-                                        request_id,
-                                        result: Ok(()),
-                                        active_host,
-                                    },
-                                );
-                                continue;
-                            }
-                            if let Some(host) = &target {
-                                let known = known_hosts
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .clone();
-                                let rejected = known.is_some_and(|hosts| {
-                                    !hosts.iter().any(|entry| {
-                                        entry.enabled
-                                            && entry.status == paseo_protocol::HostStatus::Online
-                                            && entry.server_id.as_option().is_some_and(|server| server == host)
-                                    })
-                                });
-                                if rejected {
-                                    let message = tr(
-                                        lang.get(),
-                                        "選択したホストに接続できません",
-                                    )
-                                    .to_owned();
-                                    let _ = emit(
-                                        events,
-                                        waker,
-                                        BridgeEvent::Error {
-                                            title: tr(lang.get(), "ホストに接続できません").to_owned(),
-                                            message: message.clone(),
-                                        },
-                                    );
-                                    let _ = emit(
-                                        events,
-                                        waker,
-                                        BridgeEvent::SelectHostFinished {
-                                            request_id,
-                                            result: Err(message),
-                                            active_host: cache.active_host.clone(),
-                                        },
-                                    );
-                                    continue;
+                        loop {
+                            match commands.try_recv() {
+                                Ok(BridgeCommand::Schedule(server_id, request)) => {
+                                    if !routed
+                                        && server_id == checkout_connector.manager_id
+                                        && !matches!(request, ScheduleRequest::RunNow(_) | ScheduleRequest::Metadata(_))
+                                    {
+                                        schedule_directory_requested |= matches!(request, ScheduleRequest::List(_));
+                                        queue_control_request(lang.get(), &control_commands, ControlCommand::Schedule(server_id, request), events, waker);
+                                    } else {
+                                        // A routed request, or the manager while another host is shown,
+                                        // must not hold the displayed session's control socket.
+                                        schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
+                                    }
                                 }
-                            }
-                            if cache.active_host != target {
-                                // The next host has its own agents; never subscribe to the old one's.
-                                *viewed = ViewedAgents::default();
-                            }
-                            cache.pending_select = Some(PendingSelect {
-                                request_id,
-                                previous_host: cache.active_host.clone(),
-                            });
-                            cache.active_host = target;
-                            break 'connected LoopExit::SwitchHost;
-                        }
-                        Ok(BridgeCommand::SetBrowserHost(enabled)) => {
-                            if let Some(message) = browser_host.set_enabled(enabled)
-                                && let Err(error) = events_client.send(message).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::BrowserAutomationResponse(response)) => {
-                            if let Some(message) = browser_host.response(response)
-                                && let Err(error) = events_client.send(message).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::WatchFiles(reply)) => file_events = Some(reply),
-                        Ok(BridgeCommand::File(request)) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::File(request))
-                                && let ControlCommand::File(request) = error.into_inner()
-                                && let Some(reply) = &file_events
-                            {
-                                reply.clone().send(request.reply(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into())));
-                                waker();
-                            }
-                        }
-                        Ok(command @ (BridgeCommand::ExplorerList { .. }
-                            | BridgeCommand::ExplorerChanges { .. }
-                            | BridgeCommand::ExplorerChangesUnsubscribe { .. }
-                            | BridgeCommand::ExplorerSearch { .. }
-                            | BridgeCommand::ExplorerCreate { .. }
-                            | BridgeCommand::ExplorerRename { .. }
-                            | BridgeCommand::ExplorerDownload { .. }
-                            | BridgeCommand::ExplorerDuplicate { .. }
-                            | BridgeCommand::ExplorerDiscard { .. }
-            | BridgeCommand::ExplorerDelete { .. })) => {
-                            queue_control_request(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::Explorer(Box::new(command)),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::RestartDaemon { server_id, kill_terminals }) if server_id == checkout_connector.manager_id => {
-                            // Keep the acknowledgement ordered before any subsequent handshake.
-                            if cache.daemon.owned.is_none() {
-                                cache.daemon.suppress_start_until = Some(time::Instant::now() + Duration::from_secs(60));
-                            }
-                            let result = restart_host(&checkout_connector, &server_id, kill_terminals).await;
-                            emit(events, waker, BridgeEvent::DaemonRestart { server_id, result });
-                        }
-                        Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
-                            | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
-                            | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
-                            | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
-                            | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
-                            | BridgeCommand::FetchHostProviders { .. }
-                            | BridgeCommand::FetchHostProviderControls { .. }
-                            | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
-                            | BridgeCommand::RemoveConnectedHost { .. }
-                            | BridgeCommand::RefreshHostProvider { .. } | BridgeCommand::PatchHostProviders { .. })) => {
-                            // A long update must not block the event stream or control socket.
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let event = match command {
-                                    BridgeCommand::RestartDaemon { server_id, kill_terminals } => {
-                                        let result = restart_host(&connector, &server_id, kill_terminals).await;
-                                        BridgeEvent::DaemonRestart { server_id, result }
+                                Ok(BridgeCommand::SelectHost { server_id, request_id }) => {
+                                    let target = host_selection_target(
+                                        &server_id,
+                                        Some(checkout_connector.manager_id.as_str()),
+                                    );
+                                    if target == cache.active_host {
+                                        let active_host = cache.active_host.clone();
+                                        let _ = emit(
+                                            events,
+                                            waker,
+                                            BridgeEvent::SelectHostFinished {
+                                                request_id,
+                                                result: Ok(()),
+                                                active_host,
+                                            },
+                                        );
+                                        continue;
                                     }
-                                    BridgeCommand::UpdateDaemon { server_id } => {
-                                        let result = update_host(&connector, &server_id, |phase| {
-                                            emit(&events, &waker, BridgeEvent::DaemonUpdateProgress {
-                                                server_id: server_id.clone(), phase,
-                                            });
-                                        }).await;
-                                        BridgeEvent::DaemonUpdate { server_id, result }
+                                    if let Some(host) = &target {
+                                        let known = known_hosts
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .clone();
+                                        let rejected = known.is_some_and(|hosts| {
+                                            !hosts.iter().any(|entry| {
+                                                entry.enabled
+                                                    && entry.status == paseo_protocol::HostStatus::Online
+                                                    && entry.server_id.as_option().is_some_and(|server| server == host)
+                                            })
+                                        });
+                                        if rejected {
+                                            let message = tr(
+                                                lang.get(),
+                                                "選択したホストに接続できません",
+                                            )
+                                            .to_owned();
+                                            let _ = emit(
+                                                events,
+                                                waker,
+                                                BridgeEvent::Error {
+                                                    title: tr(lang.get(), "ホストに接続できません").to_owned(),
+                                                    message: message.clone(),
+                                                },
+                                            );
+                                            let _ = emit(
+                                                events,
+                                                waker,
+                                                BridgeEvent::SelectHostFinished {
+                                                    request_id,
+                                                    result: Err(message),
+                                                    active_host: cache.active_host.clone(),
+                                                },
+                                            );
+                                            continue;
+                                        }
                                     }
-                                    BridgeCommand::FetchHostDevices { server_id } =>
-                                        host_devices::fetch(&connector, &events, &waker, server_id).await,
-                                    command => settings_command(&connector, command).await,
-                                };
-                                emit(&events, &waker, event);
-                            });
-                        }
-                        Ok(BridgeCommand::Terminal(command)) => terminals.command(command),
-                        Ok(BridgeCommand::Track(command)) => {
-                            if matches!(command, TrackCommand::Detach { .. })
-                                && !tracks::supports_detach(&events_client)
-                            {
-                                let _ = emit(events, waker, BridgeEvent::Track(TrackEvent::Finished {
-                                    command,
-                                    error: Some(tr(lang.get(), "このホストは切り離しに対応していません").into()),
-                                }));
-                                continue;
-                            }
-                            let request = track_requests.start(command);
-                            if let Err(error) = events_client.send(request).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(command @ (BridgeCommand::WithdrawQueued { .. } | BridgeCommand::PromoteQueued { .. })) => {
-                            let remote = matches!(
-                                &command,
-                                BridgeCommand::WithdrawQueued { server_id: Some(_), .. }
-                                    | BridgeCommand::PromoteQueued { server_id: Some(_), .. }
-                            );
-                            if remote {
-                                remote_agent_live.queue_command(command);
-                            } else if queue_supported && let Err(error) = events_client.send(queue.action(command)).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::SyncQueue { server_id, agent_id }) => {
-                            if server_id.is_some() {
-                                remote_agent_live.queue_command(BridgeCommand::SyncQueue {
-                                    server_id,
-                                    agent_id,
-                                });
-                            } else if queue_supported && viewed.focused.as_ref() == Some(&agent_id)
-                                && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::FetchTimelineWindow { agent_id, cursor, request_id }) => {
-                            let generation = directory.shown.generation(&agent_id);
-                            let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
-                            let error = if !request.still_current(&directory.shown) {
-                                "History changed; search again"
-                            } else if control_commands.try_send(ControlCommand::FetchWindow(request)).is_err() {
-                                tr(lang.get(), "デーモンのコマンドキューがいっぱいです")
-                            } else {
-                                continue;
-                            };
-                            emit(events, waker, BridgeEvent::TimelineWindowFinished {
-                                agent_id, request_id, result: Err(error.into()),
-                            });
-                        }
-                        Ok(BridgeCommand::SearchTimeline { agent_id, query, cursor, request_id }) => {
-                            if control_commands.try_send(ControlCommand::SearchTimeline {
-                                agent_id: agent_id.clone(), request_id, query, cursor,
-                            }).is_err() {
-                                emit(events, waker, BridgeEvent::TimelineSearchFinished {
-                                    agent_id, request_id, result: Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()),
-                                });
-                            }
-                        }
-                        Ok(BridgeCommand::ListTimelinePrompts { agent_id, request_id }) => {
-                            if control_commands.try_send(ControlCommand::ListTimelinePrompts {
-                                agent_id: agent_id.clone(), request_id,
-                            }).is_err() {
-                                emit(events, waker, BridgeEvent::TimelinePromptsFinished {
-                                    agent_id, request_id, result: None,
-                                });
-                            }
-                        }
-                        Ok(BridgeCommand::FetchOlderTimeline { agent_id, cursor, request_id }) => {
-                            let generation = directory.shown.generation(&agent_id);
-                            let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
-                            if directory.shown.epochs.get(&agent_id) == Some(&request.cursor.epoch)
-                                && older_reads.get(&agent_id).is_none_or(|read| read.generation != generation)
-                                && control_commands.try_send(ControlCommand::FetchOlder(request.clone())).is_ok()
-                            {
-                                older_reads.insert(agent_id, request);
-                            } else {
-                                emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: Some(request_id) });
-                            }
-                        }
-                        Ok(BridgeCommand::RetryTimeline { agent_id }) => {
-                            if can_retry_timeline(viewed, &directory, &live, &agent_id) {
-                                live.requested.remove(&agent_id);
-                                live.confirmed.remove(&agent_id);
-                                request_agent_fetch(&control_commands, &mut directory, &agent_id, &mut live, events, waker);
-                            } else {
-                                emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
-                            }
-                        }
-                        Ok(command @ (BridgeCommand::SelectAgent { .. } | BridgeCommand::DeselectAgent | BridgeCommand::ViewAgents(_))) => {
-                            *viewed = ViewedAgents::from_command(command);
-                            // A -> B -> A may supersede B before the host accepted it.
-                            // Keep reads only for continuously visible agents.
-                            live.requested.retain(|id, _| viewed.visible.contains(id));
-                            let focused = viewed.focused.as_deref();
-                            if queue_supported && queue.selected() != focused
-                                && let Err(error) = queue.select(&mut events_client, &mut live, focused).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                            if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, viewed)
-                                && let Err(error) = events_client.send(message).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                            live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
-                        }
-                        Ok(BridgeCommand::SendPrompt { agent_id, text }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::SendMessage(Box::new(OutgoingMessage {
-                                    send_id: None,
-                                    dispatch: Default::default(),
-                                    message_id: crate::composer::client_message_id(),
-                                    agent_id,
-                                    text,
-                                    behavior: SendBehavior::Steer,
-                                    images: Vec::new(),
-                                    attachments: Vec::new(),
-                                })),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::SendMessage(message)) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::SendMessage(message),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::CreateAgent(request)) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::CreateAgent(request, None),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::CreateForkAgent(request, setup)) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::CreateAgent(request, Some(setup)),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::Heartbeat(payload)) => {
-                            cache.last_heartbeat = Some(payload.clone());
-                            if let Some(tx) = &manager_heartbeat_tx {
-                                let _ = tx.send(manager_heartbeat(&payload));
-                            }
-                            if let Err(error) = events_client.send_client_heartbeat(payload).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::RemoteHeartbeat { server_id, payload }) => {
-                            remote_heartbeats.update(server_id, payload);
-                        }
-                        Ok(BridgeCommand::ClearAgentAttention(id)) => {
-                            queue_composer_command(lang.get(), &composer_commands, ComposerCommand::ClearAgentAttention(id), events, waker);
-                        }
-                        Ok(BridgeCommand::Rewind { agent_id, message_id, mode }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::Rewind { agent_id, message_id, mode },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::ForkContext { request_id, agent_id, boundary_cursor, boundary_message_id }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::ForkContext { request_id, agent_id, boundary_cursor, boundary_message_id },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::SetAgentConfig {
-                            agent_id,
-                            provider,
-                            seq,
-                            change,
-                        }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::SetAgentConfig {
+                                    if cache.active_host != target {
+                                        // The next host has its own agents; never subscribe to the old one's.
+                                        *viewed = ViewedAgents::default();
+                                    }
+                                    cache.pending_select = Some(PendingSelect {
+                                        request_id,
+                                        previous_host: cache.active_host.clone(),
+                                    });
+                                    cache.active_host = target;
+                                    break 'connected LoopExit::SwitchHost;
+                                }
+                                Ok(BridgeCommand::SetBrowserHost(enabled)) => {
+                                    if let Some(message) = browser_host.set_enabled(enabled)
+                                        && let Err(error) = events_client.send(message).await
+                                    {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::BrowserAutomationResponse(response)) => {
+                                    if let Some(message) = browser_host.response(response)
+                                        && let Err(error) = events_client.send(message).await
+                                    {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::WatchFiles(reply)) => file_events = Some(reply),
+                                Ok(BridgeCommand::File(request)) => {
+                                    if let Err(error) = control_commands.try_send(ControlCommand::File(request))
+                                        && let ControlCommand::File(request) = error.into_inner()
+                                        && let Some(reply) = &file_events
+                                    {
+                                        reply.clone().send(request.reply(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into())));
+                                        waker();
+                                    }
+                                }
+                                Ok(command @ (BridgeCommand::ExplorerList { .. }
+                                    | BridgeCommand::ExplorerChanges { .. }
+                                    | BridgeCommand::ExplorerChangesUnsubscribe { .. }
+                                    | BridgeCommand::ExplorerSearch { .. }
+                                    | BridgeCommand::ExplorerCreate { .. }
+                                    | BridgeCommand::ExplorerRename { .. }
+                                    | BridgeCommand::ExplorerDownload { .. }
+                                    | BridgeCommand::ExplorerDuplicate { .. }
+                                    | BridgeCommand::ExplorerDiscard { .. }
+        | BridgeCommand::ExplorerPullRequest { .. }
+                    | BridgeCommand::ExplorerDelete { .. })) => {
+                                    queue_control_request(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::Explorer(Box::new(command)),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::RestartDaemon { server_id, kill_terminals }) if server_id == checkout_connector.manager_id => {
+                                    // Keep the acknowledgement ordered before any subsequent handshake.
+                                    if cache.daemon.owned.is_none() {
+                                        cache.daemon.suppress_start_until = Some(time::Instant::now() + Duration::from_secs(60));
+                                    }
+                                    let result = restart_host(&checkout_connector, &server_id, kill_terminals).await;
+                                    emit(events, waker, BridgeEvent::DaemonRestart { server_id, result });
+                                }
+                                Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
+                                    | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
+                                    | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
+                                    | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
+                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
+                                    | BridgeCommand::FetchHostProviders { .. }
+                                    | BridgeCommand::FetchHostProviderControls { .. }
+                                    | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
+                                    | BridgeCommand::RemoveConnectedHost { .. }
+                                    | BridgeCommand::RefreshHostProvider { .. } | BridgeCommand::PatchHostProviders { .. })) => {
+                                    // A long update must not block the event stream or control socket.
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let event = match command {
+                                            BridgeCommand::RestartDaemon { server_id, kill_terminals } => {
+                                                let result = restart_host(&connector, &server_id, kill_terminals).await;
+                                                BridgeEvent::DaemonRestart { server_id, result }
+                                            }
+                                            BridgeCommand::UpdateDaemon { server_id } => {
+                                                let result = update_host(&connector, &server_id, |phase| {
+                                                    emit(&events, &waker, BridgeEvent::DaemonUpdateProgress {
+                                                        server_id: server_id.clone(), phase,
+                                                    });
+                                                }).await;
+                                                BridgeEvent::DaemonUpdate { server_id, result }
+                                            }
+                                            BridgeCommand::FetchHostDevices { server_id } =>
+                                                host_devices::fetch(&connector, &events, &waker, server_id).await,
+                                            command => settings_command(&connector, command).await,
+                                        };
+                                        emit(&events, &waker, event);
+                                    });
+                                }
+                                Ok(BridgeCommand::Terminal(command)) => terminals.command(command),
+                                Ok(BridgeCommand::Track(command)) => {
+                                    if matches!(command, TrackCommand::Detach { .. })
+                                        && !tracks::supports_detach(&events_client)
+                                    {
+                                        let _ = emit(events, waker, BridgeEvent::Track(TrackEvent::Finished {
+                                            command,
+                                            error: Some(tr(lang.get(), "このホストは切り離しに対応していません").into()),
+                                        }));
+                                        continue;
+                                    }
+                                    let request = track_requests.start(command);
+                                    if let Err(error) = events_client.send(request).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(command @ (BridgeCommand::WithdrawQueued { .. } | BridgeCommand::PromoteQueued { .. })) => {
+                                    let remote = matches!(
+                                        &command,
+                                        BridgeCommand::WithdrawQueued { server_id: Some(_), .. }
+                                            | BridgeCommand::PromoteQueued { server_id: Some(_), .. }
+                                    );
+                                    if remote {
+                                        remote_agent_live.queue_command(command);
+                                    } else if queue_supported && let Err(error) = events_client.send(queue.action(command)).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::SyncQueue { server_id, agent_id }) => {
+                                    if server_id.is_some() {
+                                        remote_agent_live.queue_command(BridgeCommand::SyncQueue {
+                                            server_id,
+                                            agent_id,
+                                        });
+                                    } else if queue_supported && viewed.focused.as_ref() == Some(&agent_id)
+                                        && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
+                                    {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::FetchTimelineWindow { agent_id, cursor, request_id }) => {
+                                    let generation = directory.shown.generation(&agent_id);
+                                    let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
+                                    let error = if !request.still_current(&directory.shown) {
+                                        "History changed; search again"
+                                    } else if control_commands.try_send(ControlCommand::FetchWindow(request)).is_err() {
+                                        tr(lang.get(), "デーモンのコマンドキューがいっぱいです")
+                                    } else {
+                                        continue;
+                                    };
+                                    emit(events, waker, BridgeEvent::TimelineWindowFinished {
+                                        agent_id, request_id, result: Err(error.into()),
+                                    });
+                                }
+                                Ok(BridgeCommand::SearchTimeline { agent_id, query, cursor, request_id }) => {
+                                    if control_commands.try_send(ControlCommand::SearchTimeline {
+                                        agent_id: agent_id.clone(), request_id, query, cursor,
+                                    }).is_err() {
+                                        emit(events, waker, BridgeEvent::TimelineSearchFinished {
+                                            agent_id, request_id, result: Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()),
+                                        });
+                                    }
+                                }
+                                Ok(BridgeCommand::ListTimelinePrompts { agent_id, request_id }) => {
+                                    if control_commands.try_send(ControlCommand::ListTimelinePrompts {
+                                        agent_id: agent_id.clone(), request_id,
+                                    }).is_err() {
+                                        emit(events, waker, BridgeEvent::TimelinePromptsFinished {
+                                            agent_id, request_id, result: None,
+                                        });
+                                    }
+                                }
+                                Ok(BridgeCommand::FetchOlderTimeline { agent_id, cursor, request_id }) => {
+                                    let generation = directory.shown.generation(&agent_id);
+                                    let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
+                                    if directory.shown.epochs.get(&agent_id) == Some(&request.cursor.epoch)
+                                        && older_reads.get(&agent_id).is_none_or(|read| read.generation != generation)
+                                        && control_commands.try_send(ControlCommand::FetchOlder(request.clone())).is_ok()
+                                    {
+                                        older_reads.insert(agent_id, request);
+                                    } else {
+                                        emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: Some(request_id) });
+                                    }
+                                }
+                                Ok(BridgeCommand::RetryTimeline { agent_id }) => {
+                                    if can_retry_timeline(viewed, &directory, &live, &agent_id) {
+                                        live.requested.remove(&agent_id);
+                                        live.confirmed.remove(&agent_id);
+                                        request_agent_fetch(&control_commands, &mut directory, &agent_id, &mut live, events, waker);
+                                    } else {
+                                        emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
+                                    }
+                                }
+                                Ok(command @ (BridgeCommand::SelectAgent { .. } | BridgeCommand::DeselectAgent | BridgeCommand::ViewAgents(_))) => {
+                                    *viewed = ViewedAgents::from_command(command);
+                                    // A -> B -> A may supersede B before the host accepted it.
+                                    // Keep reads only for continuously visible agents.
+                                    live.requested.retain(|id, _| viewed.visible.contains(id));
+                                    let focused = viewed.focused.as_deref();
+                                    if queue_supported && queue.selected() != focused
+                                        && let Err(error) = queue.select(&mut events_client, &mut live, focused).await
+                                    {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                    if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, viewed)
+                                        && let Err(error) = events_client.send(message).await
+                                    {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                    live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
+                                }
+                                Ok(BridgeCommand::SendPrompt { agent_id, text }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::SendMessage(Box::new(OutgoingMessage {
+                                            send_id: None,
+                                            dispatch: Default::default(),
+                                            message_id: crate::composer::client_message_id(),
+                                            agent_id,
+                                            text,
+                                            behavior: SendBehavior::Steer,
+                                            images: Vec::new(),
+                                            attachments: Vec::new(),
+                                        })),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::SendMessage(message)) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::SendMessage(message),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::CreateAgent(request)) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::CreateAgent(request, None),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::CreateForkAgent(request, setup)) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::CreateAgent(request, Some(setup)),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::Heartbeat(payload)) => {
+                                    cache.last_heartbeat = Some(payload.clone());
+                                    if let Some(tx) = &manager_heartbeat_tx {
+                                        let _ = tx.send(manager_heartbeat(&payload));
+                                    }
+                                    if let Err(error) = events_client.send_client_heartbeat(payload).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::RemoteHeartbeat { server_id, payload }) => {
+                                    remote_heartbeats.update(server_id, payload);
+                                }
+                                Ok(BridgeCommand::ClearAgentAttention(id)) => {
+                                    queue_composer_command(lang.get(), &composer_commands, ComposerCommand::ClearAgentAttention(id), events, waker);
+                                }
+                                Ok(BridgeCommand::Rewind { agent_id, message_id, mode }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::Rewind { agent_id, message_id, mode },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::ForkContext { request_id, agent_id, boundary_cursor, boundary_message_id }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::ForkContext { request_id, agent_id, boundary_cursor, boundary_message_id },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::SetAgentConfig {
                                     agent_id,
                                     provider,
                                     seq,
                                     change,
-                                },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::DirectorySuggestions(request)) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::DirectorySuggestions(request),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::SearchAttachments(r)) => queue_composer_command(lang.get(), &composer_commands, ComposerCommand::SearchAttachments(r), events, waker),
-                        Ok(BridgeCommand::ListCommands(request)) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::ListCommands(request),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::FetchMarkdownImage(request)) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::FetchMarkdownImage(request, waker.clone()),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::FetchMessageImage { server_id, path }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::FetchMessageImage { server_id, path },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::UploadFile {
-                            attachment_id,
-                            path,
-                            file_name,
-                            mime_type,
-                        }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::UploadFile {
+                                }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::SetAgentConfig {
+                                            agent_id,
+                                            provider,
+                                            seq,
+                                            change,
+                                        },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::DirectorySuggestions(request)) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::DirectorySuggestions(request),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::SearchAttachments(r)) => queue_composer_command(lang.get(), &composer_commands, ComposerCommand::SearchAttachments(r), events, waker),
+                                Ok(BridgeCommand::ListCommands(request)) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::ListCommands(request),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::FetchMarkdownImage(request)) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::FetchMarkdownImage(request, waker.clone()),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::FetchMessageImage { server_id, path }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::FetchMessageImage { server_id, path },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::UploadFile {
                                     attachment_id,
                                     path,
                                     file_name,
                                     mime_type,
-                                },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::FetchProviders { cwd, generation, if_none_match }) => {
-                            queue_control_request(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::FetchProviders { cwd, generation, cached_hash: if_none_match, icon_hash: directory.provider_icon_hash.clone() },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::FetchDraftControls(query)) => {
-                            queue_control_request(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::FetchDraftControls(query),
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::ArchiveAgents(ids)) => archive_batches.push_back(ids),
-                        Ok(BridgeCommand::RenameAgent { agent_id, name }) => {
-                            if control_commands.try_send(ControlCommand::RenameAgent(agent_id, name)).is_err() {
-                                let _ = emit(events, waker, tab_error(tr(lang.get(), "名前の変更要求を送信できません").into()));
-                            }
-                        }
-                        Ok(BridgeCommand::InterruptAgent { agent_id }) => {
-                            if control_commands
-                                .try_send(ControlCommand::InterruptAgent { agent_id: agent_id.clone() })
-                                .is_err()
-                            {
-                                let _ = emit(events, waker, BridgeEvent::InterruptFailed { agent_id });
-                                let _ = emit(
-                                    events,
-                                    waker,
-                                    BridgeEvent::Error {
-                                        title: tr(lang.get(), "中断要求を送信できませんでした").to_owned(),
-                                        message: tr(lang.get(), "デーモンのコマンドキューがいっぱいです").to_owned(),
-                                    },
-                                );
-                            }
-                        }
-                        Ok(BridgeCommand::RespondPermission {
-                            agent_id,
-                            permission_id,
-                            response,
-                        }) => {
-                            if control_commands
-                                .try_send(ControlCommand::RespondPermission {
-                                    agent_id: agent_id.clone(),
-                                    permission_id: permission_id.clone(),
+                                }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::UploadFile {
+                                            attachment_id,
+                                            path,
+                                            file_name,
+                                            mime_type,
+                                        },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::FetchProviders { cwd, generation, if_none_match }) => {
+                                    queue_control_request(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::FetchProviders { cwd, generation, cached_hash: if_none_match, icon_hash: directory.provider_icon_hash.clone() },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::FetchDraftControls(query)) => {
+                                    queue_control_request(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::FetchDraftControls(query),
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::ArchiveAgents(ids)) => archive_batches.push_back(ids),
+                                Ok(BridgeCommand::RenameAgent { agent_id, name }) => {
+                                    if control_commands.try_send(ControlCommand::RenameAgent(agent_id, name)).is_err() {
+                                        let _ = emit(events, waker, tab_error(tr(lang.get(), "名前の変更要求を送信できません").into()));
+                                    }
+                                }
+                                Ok(BridgeCommand::InterruptAgent { agent_id }) => {
+                                    if control_commands
+                                        .try_send(ControlCommand::InterruptAgent { agent_id: agent_id.clone() })
+                                        .is_err()
+                                    {
+                                        let _ = emit(events, waker, BridgeEvent::InterruptFailed { agent_id });
+                                        let _ = emit(
+                                            events,
+                                            waker,
+                                            BridgeEvent::Error {
+                                                title: tr(lang.get(), "中断要求を送信できませんでした").to_owned(),
+                                                message: tr(lang.get(), "デーモンのコマンドキューがいっぱいです").to_owned(),
+                                            },
+                                        );
+                                    }
+                                }
+                                Ok(BridgeCommand::RespondPermission {
+                                    agent_id,
+                                    permission_id,
                                     response,
-                                })
-                                .is_err()
-                            {
-                                let _ = emit(
-                                    events,
-                                    waker,
-                                    BridgeEvent::PermissionResponseFailed {
-                                        agent_id,
-                                        permission_id,
-                                    },
-                                );
-                            }
-                        }
-                        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed, bypass }) => {
-                            if server_id == checkout_connector.manager_id && let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::SetPluginApprovals { allowed, bypass });
-                            }
-                        }
-                        Ok(BridgeCommand::RefreshPlugins) => {
-                            plugin_list_pending = true;
-                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::LoadPluginSettings, "プラグイン設定が利用できません", events, waker);
-                        }
-                        Ok(BridgeCommand::InstallPlugin { source, enable_first }) => {
-                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::InstallPlugin { source, enable_first }, "プラグインのインストール要求を送信できませんでした", events, waker);
-                        }
-                        Ok(BridgeCommand::SetPluginsEnabled { enabled }) => {
-                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::SetPluginsEnabled { enabled }, "プラグインの設定変更要求を送信できませんでした", events, waker);
-                        }
-                        Ok(BridgeCommand::RemovePlugin { plugin_id }) => {
-                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::RemovePlugin { plugin_id }, "プラグインの削除要求を送信できませんでした", events, waker);
-                        }
-                        Ok(BridgeCommand::EnablePlugin { plugin_id }) => {
-                            queue_plugin_control_command(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::EnablePlugin { plugin_id },
-                                "プラグインの有効化要求を送信できませんでした",
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::DisablePlugin { plugin_id }) => {
-                            queue_plugin_control_command(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::DisablePlugin { plugin_id },
-                                "プラグインの無効化要求を送信できませんでした",
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::ReloadPlugin { plugin_id }) => {
-                            queue_plugin_control_command(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::ReloadPlugin { plugin_id },
-                                "プラグインの再読み込み要求を送信できませんでした",
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::FetchPluginLogs { plugin_id }) => {
-                            queue_plugin_control_command(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::FetchPluginLogs { plugin_id },
-                                "プラグインのログ取得要求を送信できませんでした",
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::FetchPluginRegistryDetail { id }) => {
-                            queue_plugin_control_command(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::FetchPluginRegistryDetail { id },
-                                "プラグインの詳細取得要求を送信できませんでした",
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::PreviewPluginUpdates) => {
-                            queue_plugin_control_command(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::PreviewPluginUpdates,
-                                "プラグインのアップデート確認要求を送信できませんでした",
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::ApplyPluginUpdates { proposals }) => {
-                            queue_plugin_control_command(
-                                lang.get(),
-                                &control_commands,
-                                ControlCommand::ApplyPluginUpdates { proposals },
-                                "プラグインのアップデート要求を送信できませんでした",
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::PluginCompact(compact)) => {
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::CompactChanged(compact));
-                            }
-                        }
-                        Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen }) => {
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::NavigationChanged {
-                                    sidebar_visible,
-                                    current_screen,
-                                });
-                            }
-                        }
-                        Ok(BridgeCommand::PluginTimelineRows(rows)) => {
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::TimelineRows(rows));
-                            }
-                        }
-                        Ok(BridgeCommand::PluginWorkspaceInput {
-                            theme,
-                            host_label,
-                            workspace_id,
-                            workspace_name,
-                            open_panels,
-                        }) => {
-                            // The UI replays this selection on reconnect and directory changes,
-                            // including workspaces without a selected agent or plugin panel.
-                            sidebar.select_checkout(directory.workspaces.get(&workspace_id));
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::WorkspaceChanged {
+                                }) => {
+                                    if control_commands
+                                        .try_send(ControlCommand::RespondPermission {
+                                            agent_id: agent_id.clone(),
+                                            permission_id: permission_id.clone(),
+                                            response,
+                                        })
+                                        .is_err()
+                                    {
+                                        let _ = emit(
+                                            events,
+                                            waker,
+                                            BridgeEvent::PermissionResponseFailed {
+                                                agent_id,
+                                                permission_id,
+                                            },
+                                        );
+                                    }
+                                }
+                                Ok(BridgeCommand::SetPluginApprovals { server_id, allowed, bypass }) => {
+                                    if server_id == checkout_connector.manager_id && let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::SetPluginApprovals { allowed, bypass });
+                                    }
+                                }
+                                Ok(BridgeCommand::RefreshPlugins) => {
+                                    plugin_list_pending = true;
+                                    queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::LoadPluginSettings, "プラグイン設定が利用できません", events, waker);
+                                }
+                                Ok(BridgeCommand::InstallPlugin { source, enable_first }) => {
+                                    queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::InstallPlugin { source, enable_first }, "プラグインのインストール要求を送信できませんでした", events, waker);
+                                }
+                                Ok(BridgeCommand::SetPluginsEnabled { enabled }) => {
+                                    queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::SetPluginsEnabled { enabled }, "プラグインの設定変更要求を送信できませんでした", events, waker);
+                                }
+                                Ok(BridgeCommand::RemovePlugin { plugin_id }) => {
+                                    queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::RemovePlugin { plugin_id }, "プラグインの削除要求を送信できませんでした", events, waker);
+                                }
+                                Ok(BridgeCommand::EnablePlugin { plugin_id }) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::EnablePlugin { plugin_id },
+                                        "プラグインの有効化要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::DisablePlugin { plugin_id }) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::DisablePlugin { plugin_id },
+                                        "プラグインの無効化要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::ReloadPlugin { plugin_id }) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::ReloadPlugin { plugin_id },
+                                        "プラグインの再読み込み要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::FetchPluginLogs { plugin_id }) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::FetchPluginLogs { plugin_id },
+                                        "プラグインのログ取得要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::FetchPluginRegistryDetail { id }) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::FetchPluginRegistryDetail { id },
+                                        "プラグインの詳細取得要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::PreviewPluginUpdates) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::PreviewPluginUpdates,
+                                        "プラグインのアップデート確認要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::ApplyPluginUpdates { proposals }) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::ApplyPluginUpdates { proposals },
+                                        "プラグインのアップデート要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::PluginCompact(compact)) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::CompactChanged(compact));
+                                    }
+                                }
+                                Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::NavigationChanged {
+                                            sidebar_visible,
+                                            current_screen,
+                                        });
+                                    }
+                                }
+                                Ok(BridgeCommand::PluginTimelineRows(rows)) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::TimelineRows(rows));
+                                    }
+                                }
+                                Ok(BridgeCommand::PluginWorkspaceInput {
                                     theme,
                                     host_label,
                                     workspace_id,
                                     workspace_name,
                                     open_panels,
-                                });
-                            }
-                        }
-                        Ok(BridgeCommand::DispatchPluginUiEvent {
-                            plugin_id,
-                            panel_id,
-                            revision,
-                            handler_id,
-                            payload,
-                        }) => {
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::DispatchUiEvent {
+                                }) => {
+                                    // The UI replays this selection on reconnect and directory changes,
+                                    // including workspaces without a selected agent or plugin panel.
+                                    sidebar.select_checkout(directory.workspaces.get(&workspace_id));
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::WorkspaceChanged {
+                                            theme,
+                                            host_label,
+                                            workspace_id,
+                                            workspace_name,
+                                            open_panels,
+                                        });
+                                    }
+                                }
+                                Ok(BridgeCommand::DispatchPluginUiEvent {
                                     plugin_id,
                                     panel_id,
                                     revision,
                                     handler_id,
                                     payload,
-                                });
-                            }
-                        }
-                        Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id }) => {
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::SelectCommand { plugin_id, item_id });
-                            }
-                        }
-                        Ok(BridgeCommand::PressPluginComposerPill {
-                            plugin_id,
-                            pill_key,
-                            path,
-                        }) => {
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::PressComposerPill {
+                                }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::DispatchUiEvent {
+                                            plugin_id,
+                                            panel_id,
+                                            revision,
+                                            handler_id,
+                                            payload,
+                                        });
+                                    }
+                                }
+                                Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::SelectCommand { plugin_id, item_id });
+                                    }
+                                }
+                                Ok(BridgeCommand::PressPluginComposerPill {
                                     plugin_id,
                                     pill_key,
                                     path,
-                                });
-                            }
-                        }
-                        Ok(BridgeCommand::PluginComposer(mount)) => {
-                            if let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::ComposerChanged(mount));
-                            }
-                        }
-                        Ok(BridgeCommand::WatchSetup(reply)) => {
-                            directory.setup_reply = Some(reply);
-                            for workspace in directory.workspaces.values() {
-                                directory.setup_descriptor(workspace, waker);
-                            }
-                        }
-                        Ok(BridgeCommand::Setup(command)) => {
-                            if let Some(message) = command.request(&events_client, &mut observed_setup, &mut directory, waker)
-                                && let Err(error) = events_client.send(message).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::WatchProjectHeaders(reply)) => {
-                            directory.headers = Some((reply, ProjectHeaders {
-                                host: directory.server_id.clone(),
-                                remove: events_client.supports_project_remove(),
-                                icons: events_client.supports_project_custom_icon(),
-                                ..Default::default()
-                            }));
-                            publish_headers(&mut directory, waker);
-                        }
-                        Ok(BridgeCommand::AddProject { action, reply }) => {
-                            let Some(message) = sidebar.add_project_request(action, reply) else {
-                                waker();
-                                continue;
-                            };
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::HostProjectIcon {server_id, project_id, action, reply}) => {
-                            let connector = checkout_connector.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                reply.send(host_projects::icon(&connector, &server_id, &project_id, action).await);
-                                waker();
-                            });
-                        }
-                        Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
-                            let message = sidebar.project_request(project_id, action, reply);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::RemoveProject { project_id, reply }) => {
-                            if !events_client.supports_project_remove() {
-                                reply.send(Err(tr(lang.get(), "プロジェクトを削除するにはホストを更新してください。").into()));
-                                continue;
-                            }
-                            let message = sidebar.remove_project_request(project_id, reply);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::FetchArchivedTimeline { agent_id, before, reply }) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::FetchArchivedTimeline(agent_id, before, reply))
-                                && let ControlCommand::FetchArchivedTimeline(_, _, reply) = error.into_inner() {
-                                reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
-                                waker();
-                            }
-                        }
-                        Ok(BridgeCommand::ListArchivedWorkspaces { query, include_background, reply }) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, include_background, reply, waker.clone()))
-                                && let ControlCommand::ListArchivedWorkspaces(_, _, reply, _) = error.into_inner() {
-                                reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
-                                waker();
-                            }
-                        }
-                        Ok(BridgeCommand::RecoverWorkspace { workspace_id, reply }) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::RecoverWorkspace(workspace_id, reply, waker.clone()))
-                                && let ControlCommand::RecoverWorkspace(_, reply, _) = error.into_inner() {
-                                reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
-                                waker();
-                            }
-                        }
-                        Ok(BridgeCommand::Branch(query)) => {
-                            if let BranchQuery::PullRequests { query: text, reply, .. } = &query
-                                && !text.is_empty()
-                            {
-                                // A new edit replaces the UI's slot. Wait outside the control
-                                // worker so typing never holds up unrelated requests.
-                                let slot = Arc::downgrade(reply);
-                                let lang = lang.clone();
-                                let commands = control_commands.clone();
-                                let wake = waker.clone();
-                                tokio::spawn(async move {
-                                    time::sleep(Duration::from_millis(180)).await;
-                                    if slot.strong_count() > 1
-                                        && let Err(error) = commands.try_send(ControlCommand::Branch(query, wake.clone()))
+                                }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::PressComposerPill {
+                                            plugin_id,
+                                            pill_key,
+                                            path,
+                                        });
+                                    }
+                                }
+                                Ok(BridgeCommand::PluginComposer(mount)) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::ComposerChanged(mount));
+                                    }
+                                }
+                                Ok(BridgeCommand::WatchSetup(reply)) => {
+                                    directory.setup_reply = Some(reply);
+                                    for workspace in directory.workspaces.values() {
+                                        directory.setup_descriptor(workspace, waker);
+                                    }
+                                }
+                                Ok(BridgeCommand::Setup(command)) => {
+                                    if let Some(message) = command.request(&events_client, &mut observed_setup, &mut directory, waker)
+                                        && let Err(error) = events_client.send(message).await
+                                    {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::WatchProjectHeaders(reply)) => {
+                                    directory.headers = Some((reply, ProjectHeaders {
+                                        host: directory.server_id.clone(),
+                                        remove: events_client.supports_project_remove(),
+                                        icons: events_client.supports_project_custom_icon(),
+                                        ..Default::default()
+                                    }));
+                                    publish_headers(&mut directory, waker);
+                                }
+                                Ok(BridgeCommand::AddProject { action, reply }) => {
+                                    let Some(message) = sidebar.add_project_request(action, reply) else {
+                                        waker();
+                                        continue;
+                                    };
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::HostProjectIcon {server_id, project_id, action, reply}) => {
+                                    let connector = checkout_connector.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        reply.send(host_projects::icon(&connector, &server_id, &project_id, action).await);
+                                        waker();
+                                    });
+                                }
+                                Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
+                                    let message = sidebar.project_request(project_id, action, reply);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::RemoveProject { project_id, reply }) => {
+                                    if !events_client.supports_project_remove() {
+                                        reply.send(Err(tr(lang.get(), "プロジェクトを削除するにはホストを更新してください。").into()));
+                                        continue;
+                                    }
+                                    let message = sidebar.remove_project_request(project_id, reply);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::FetchArchivedTimeline { agent_id, before, reply }) => {
+                                    if let Err(error) = control_commands.try_send(ControlCommand::FetchArchivedTimeline(agent_id, before, reply))
+                                        && let ControlCommand::FetchArchivedTimeline(_, _, reply) = error.into_inner() {
+                                        reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
+                                        waker();
+                                    }
+                                }
+                                Ok(BridgeCommand::ListArchivedWorkspaces { query, include_background, reply }) => {
+                                    if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, include_background, reply, waker.clone()))
+                                        && let ControlCommand::ListArchivedWorkspaces(_, _, reply, _) = error.into_inner() {
+                                        reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
+                                        waker();
+                                    }
+                                }
+                                Ok(BridgeCommand::RecoverWorkspace { workspace_id, reply }) => {
+                                    if let Err(error) = control_commands.try_send(ControlCommand::RecoverWorkspace(workspace_id, reply, waker.clone()))
+                                        && let ControlCommand::RecoverWorkspace(_, reply, _) = error.into_inner() {
+                                        reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
+                                        waker();
+                                    }
+                                }
+                                Ok(BridgeCommand::Branch(query)) => {
+                                    if let BranchQuery::PullRequests { query: text, reply, .. } = &query
+                                        && !text.is_empty()
+                                    {
+                                        // A new edit replaces the UI's slot. Wait outside the control
+                                        // worker so typing never holds up unrelated requests.
+                                        let slot = Arc::downgrade(reply);
+                                        let lang = lang.clone();
+                                        let commands = control_commands.clone();
+                                        let wake = waker.clone();
+                                        tokio::spawn(async move {
+                                            time::sleep(Duration::from_millis(180)).await;
+                                            if slot.strong_count() > 1
+                                                && let Err(error) = commands.try_send(ControlCommand::Branch(query, wake.clone()))
+                                                && let ControlCommand::Branch(query, _) = error.into_inner() {
+                                                query.reject(tr(lang.get(), "デーモンのコマンドキューがいっぱいです"));
+                                                wake();
+                                            }
+                                        });
+                                    } else if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
                                         && let ControlCommand::Branch(query, _) = error.into_inner() {
                                         query.reject(tr(lang.get(), "デーモンのコマンドキューがいっぱいです"));
-                                        wake();
+                                        waker();
                                     }
-                                });
-                            } else if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
-                                && let ControlCommand::Branch(query, _) = error.into_inner() {
-                                query.reject(tr(lang.get(), "デーモンのコマンドキューがいっぱいです"));
-                                waker();
-                            }
-                        }
-                        Ok(BridgeCommand::ListImportSessions { generation, options }) => {
-                            // Dropping the previous set aborts its scan and discards any queued
-                            // result. The connection owns the replacement, just like schedule runs.
-                            import_listings = JoinSet::new();
-                            let connector = checkout_connector.clone();
-                            import_listings.spawn(async move {
-                                let result = async {
-                                    let mut client = connector.connect_displayed().await?;
-                                    client.fetch_recent_provider_sessions(options).await
-                                }.await.map_err(|error| error.to_string());
-                                BridgeEvent::ImportSessionsListed { generation, result }
-                            });
-                        }
-                        Ok(BridgeCommand::ImportSession { generation, options }) => {
-                            if control_commands.try_send(ControlCommand::ImportSession { generation, options }).is_err() {
-                                emit(events, waker, BridgeEvent::SessionImported {
-                                    generation,
-                                    result: Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()),
-                                });
-                            }
-                        }
-                        Ok(BridgeCommand::WorkspaceAction(action)) => {
-                            if !action.supported(&events_client) {
-                                let _ = emit(events, waker, action.reject(tr(lang.get(), "サポートされていないワークスペース操作です").to_owned(), lang.get()));
-                                continue;
-                            }
-                            let message = sidebar.action_request(action);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::SetWorkspacePinned {
-                            workspace_id,
-                            pinned,
-                        }) => {
-                            if !workspace_actions::supports_pinning(&events_client) {
-                                let _ = emit(events, waker, BridgeEvent::WorkspacePinFinished {
-                                    workspace_id, error: Some(tr(lang.get(), "ワークスペースのピン留めに対応していません").to_owned()),
-                                });
-                                continue;
-                            }
-                            let message = sidebar.pin_request(workspace_id, pinned);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    lang.get(),
-                                    error,
-                                ));
-                            }
-                        }
-                        Ok(BridgeCommand::CreateWorkspace { project_id, path }) => {
-                            let message = sidebar.create_workspace_request(project_id, path);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    lang.get(),
-                                    error,
-                                ));
-                            }
-                        }
-                        Ok(BridgeCommand::FetchRemoteAgent {
-                            server_id,
-                            agent_id,
-                            request_id,
-                            before,
-                        }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let result =
-                                    remote_agent_page(&connector, &server_id, &agent_id, before)
-                                        .await;
-                                emit(
-                                    &events,
-                                    &waker,
-                                    BridgeEvent::RemoteAgent {
-                                        server_id,
-                                        agent_id,
-                                        request_id,
-                                        result,
-                                    },
-                                );
-                            });
-                        }
-                        Ok(BridgeCommand::SendRemoteMessage {
-                            server_id,
-                            agent_id,
-                            text,
-                            request_id,
-                            message_id,
-                            images,
-                            attachments,
-                            behavior,
-                        }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::RemoteSendMessage {
+                                }
+                                Ok(BridgeCommand::ListImportSessions { generation, options }) => {
+                                    // Dropping the previous set aborts its scan and discards any queued
+                                    // result. The connection owns the replacement, just like schedule runs.
+                                    import_listings = JoinSet::new();
+                                    let connector = checkout_connector.clone();
+                                    import_listings.spawn(async move {
+                                        let result = async {
+                                            let mut client = connector.connect_displayed().await?;
+                                            client.fetch_recent_provider_sessions(options).await
+                                        }.await.map_err(|error| error.to_string());
+                                        BridgeEvent::ImportSessionsListed { generation, result }
+                                    });
+                                }
+                                Ok(BridgeCommand::ImportSession { generation, options }) => {
+                                    if control_commands.try_send(ControlCommand::ImportSession { generation, options }).is_err() {
+                                        emit(events, waker, BridgeEvent::SessionImported {
+                                            generation,
+                                            result: Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()),
+                                        });
+                                    }
+                                }
+                                Ok(BridgeCommand::WorkspaceAction(action)) => {
+                                    if !action.supported(&events_client) {
+                                        let _ = emit(events, waker, action.reject(tr(lang.get(), "サポートされていないワークスペース操作です").to_owned(), lang.get()));
+                                        continue;
+                                    }
+                                    let message = sidebar.action_request(action);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::SetWorkspacePinned {
+                                    workspace_id,
+                                    pinned,
+                                }) => {
+                                    if !workspace_actions::supports_pinning(&events_client) {
+                                        let _ = emit(events, waker, BridgeEvent::WorkspacePinFinished {
+                                            workspace_id, error: Some(tr(lang.get(), "ワークスペースのピン留めに対応していません").to_owned()),
+                                        });
+                                        continue;
+                                    }
+                                    let message = sidebar.pin_request(workspace_id, pinned);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                            lang.get(),
+                                            error,
+                                        ));
+                                    }
+                                }
+                                Ok(BridgeCommand::CreateWorkspace { project_id, path }) => {
+                                    let message = sidebar.create_workspace_request(project_id, path);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                            lang.get(),
+                                            error,
+                                        ));
+                                    }
+                                }
+                                Ok(BridgeCommand::FetchRemoteAgent {
+                                    server_id,
+                                    agent_id,
+                                    request_id,
+                                    before,
+                                }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let result =
+                                            remote_agent_page(&connector, &server_id, &agent_id, before)
+                                                .await;
+                                        emit(
+                                            &events,
+                                            &waker,
+                                            BridgeEvent::RemoteAgent {
+                                                server_id,
+                                                agent_id,
+                                                request_id,
+                                                result,
+                                            },
+                                        );
+                                    });
+                                }
+                                Ok(BridgeCommand::SendRemoteMessage {
                                     server_id,
                                     agent_id,
                                     text,
@@ -9343,87 +9405,108 @@ async fn run_connected(
                                     images,
                                     attachments,
                                     behavior,
-                                },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::InterruptRemoteAgent {
-                            server_id,
-                            agent_id,
-                        }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::RemoteInterrupt {
+                                }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::RemoteSendMessage {
+                                            server_id,
+                                            agent_id,
+                                            text,
+                                            request_id,
+                                            message_id,
+                                            images,
+                                            attachments,
+                                            behavior,
+                                        },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::InterruptRemoteAgent {
                                     server_id,
                                     agent_id,
-                                },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::FetchRemoteProviders {
-                            server_id,
-                            generation,
-                            if_none_match,
-                            cwd,
-                        }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let event = match host_client(&connector, &server_id).await {
-                                    Ok(mut client) => {
-                                        let event = bridge_composer::fetch_providers(
-                                            &mut client,
-                                            cwd,
-                                            generation,
-                                            if_none_match,
-                                            None,
-                                        )
-                                        .await;
-                                        client.completed();
-                                        event
-                                    }
-                                    Err(message) => BridgeEvent::ProvidersFailed {
-                                        generation,
-                                        message,
-                                    },
-                                };
-                                emit(&events, &waker, event);
-                            });
-                        }
-                        Ok(BridgeCommand::FetchRemoteAgentControls {
-                            server_id,
-                            agent_id,
-                            query,
-                            options,
-                        }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let provider = query.provider.clone();
-                                let model = query.model.clone();
-                                let event = match host_client(&connector, &server_id).await {
-                                    Ok(mut client) => {
-                                        let controls = bridge_composer::remote_agent_controls(
-                                            &connector.lang,
-                                            &mut client,
-                                            query,
-                                            options,
-                                        )
-                                        .await;
-                                        client.completed();
-                                        match controls {
-                                            Ok(toggles) => {
-                                                BridgeEvent::RemoteAgentControlsLoaded {
-                                                    server_id,
-                                                    agent_id,
-                                                    provider,
-                                                    model,
-                                                    toggles,
+                                }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::RemoteInterrupt {
+                                            server_id,
+                                            agent_id,
+                                        },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::FetchRemoteProviders {
+                                    server_id,
+                                    generation,
+                                    if_none_match,
+                                    cwd,
+                                }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let event = match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                let event = bridge_composer::fetch_providers(
+                                                    &mut client,
+                                                    cwd,
+                                                    generation,
+                                                    if_none_match,
+                                                    None,
+                                                )
+                                                .await;
+                                                client.completed();
+                                                event
+                                            }
+                                            Err(message) => BridgeEvent::ProvidersFailed {
+                                                generation,
+                                                message,
+                                            },
+                                        };
+                                        emit(&events, &waker, event);
+                                    });
+                                }
+                                Ok(BridgeCommand::FetchRemoteAgentControls {
+                                    server_id,
+                                    agent_id,
+                                    query,
+                                    options,
+                                }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let provider = query.provider.clone();
+                                        let model = query.model.clone();
+                                        let event = match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                let controls = bridge_composer::remote_agent_controls(
+                                                    &connector.lang,
+                                                    &mut client,
+                                                    query,
+                                                    options,
+                                                )
+                                                .await;
+                                                client.completed();
+                                                match controls {
+                                                    Ok(toggles) => {
+                                                        BridgeEvent::RemoteAgentControlsLoaded {
+                                                            server_id,
+                                                            agent_id,
+                                                            provider,
+                                                            model,
+                                                            toggles,
+                                                        }
+                                                    }
+                                                    Err(_) => BridgeEvent::RemoteAgentControlsFailed {
+                                                        server_id,
+                                                        agent_id,
+                                                        provider,
+                                                        model,
+                                                    },
                                                 }
                                             }
                                             Err(_) => BridgeEvent::RemoteAgentControlsFailed {
@@ -9432,422 +9515,414 @@ async fn run_connected(
                                                 provider,
                                                 model,
                                             },
-                                        }
-                                    }
-                                    Err(_) => BridgeEvent::RemoteAgentControlsFailed {
-                                        server_id,
-                                        agent_id,
-                                        provider,
-                                        model,
-                                    },
-                                };
-                                emit(&events, &waker, event);
-                            });
-                        }
-                        Ok(BridgeCommand::UploadRemoteFile {
-                            server_id,
-                            attachment_id,
-                            path,
-                            file_name,
-                            mime_type,
-                        }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let event = match host_client(&connector, &server_id).await {
-                                    Ok(mut client) => {
-                                        let event = bridge_composer::upload_file(
-                                            &mut client,
-                                            attachment_id,
-                                            path,
-                                            file_name,
-                                            mime_type,
-                                            &connector.lang,
-                                        )
-                                        .await;
-                                        client.completed();
-                                        event
-                                    }
-                                    Err(message) => BridgeEvent::FileUploadFinished {
-                                        attachment_id,
-                                        result: Err(message),
-                                    },
-                                };
-                                emit(&events, &waker, event);
-                            });
-                        }
-                        Ok(BridgeCommand::ListRemoteCommands { server_id, request }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let event = match host_client(&connector, &server_id).await {
-                                    Ok(mut client) => {
-                                        let event =
-                                            bridge_composer::list_commands(&mut client, request)
-                                                .await;
-                                        client.completed();
-                                        event
-                                    }
-                                    Err(_) => BridgeEvent::ListCommands {
-                                        request_id: request.request_id,
-                                        commands: None,
-                                    },
-                                };
-                                emit(&events, &waker, event);
-                            });
-                        }
-                        Ok(BridgeCommand::RemoteDirectorySuggestions { server_id, request }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let event = match host_client(&connector, &server_id).await {
-                                    Ok(mut client) => {
-                                        let event = bridge_composer::directory_suggestions(
-                                            &mut client, request,
-                                        )
-                                        .await;
-                                        client.completed();
-                                        event
-                                    }
-                                    Err(_) => BridgeEvent::DirectorySuggestions {
-                                        request_id: request.request_id,
-                                        entries: Vec::new(),
-                                    },
-                                };
-                                emit(&events, &waker, event);
-                            });
-                        }
-                        Ok(BridgeCommand::RemoteExplorerList {
-                            server_id,
-                            workspace,
-                            cwd,
-                            path,
-                            generation,
-                        }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let result = match host_client(&connector, &server_id).await {
-                                    Ok(mut client) => {
-                                        let command = BridgeCommand::ExplorerList {
-                                            workspace: workspace.clone(),
-                                            cwd,
-                                            path: path.clone(),
-                                            generation,
                                         };
-                                        let result = execute_explorer(
-                                            &mut client,
-                                            &command,
-                                            &connector.lang,
-                                        )
-                                        .await;
-                                        client.completed();
-                                        result
-                                    }
-                                    Err(message) => Err(message),
-                                };
-                                emit(
-                                    &events,
-                                    &waker,
-                                    BridgeEvent::Explorer {
-                                        workspace,
-                                        path,
-                                        generation,
-                                        result,
-                                    },
-                                );
-                            });
-                        }
-                        Ok(BridgeCommand::SetRemoteAgentConfig {
-                            server_id,
-                            agent_id,
-                            provider,
-                            seq,
-                            change,
-                        }) => {
-                            queue_composer_command(
-                                lang.get(),
-                                &composer_commands,
-                                ComposerCommand::RemoteSetAgentConfig {
+                                        emit(&events, &waker, event);
+                                    });
+                                }
+                                Ok(BridgeCommand::UploadRemoteFile {
+                                    server_id,
+                                    attachment_id,
+                                    path,
+                                    file_name,
+                                    mime_type,
+                                }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let event = match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                let event = bridge_composer::upload_file(
+                                                    &mut client,
+                                                    attachment_id,
+                                                    path,
+                                                    file_name,
+                                                    mime_type,
+                                                    &connector.lang,
+                                                )
+                                                .await;
+                                                client.completed();
+                                                event
+                                            }
+                                            Err(message) => BridgeEvent::FileUploadFinished {
+                                                attachment_id,
+                                                result: Err(message),
+                                            },
+                                        };
+                                        emit(&events, &waker, event);
+                                    });
+                                }
+                                Ok(BridgeCommand::ListRemoteCommands { server_id, request }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let event = match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                let event =
+                                                    bridge_composer::list_commands(&mut client, request)
+                                                        .await;
+                                                client.completed();
+                                                event
+                                            }
+                                            Err(_) => BridgeEvent::ListCommands {
+                                                request_id: request.request_id,
+                                                commands: None,
+                                            },
+                                        };
+                                        emit(&events, &waker, event);
+                                    });
+                                }
+                                Ok(BridgeCommand::RemoteDirectorySuggestions { server_id, request }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let event = match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                let event = bridge_composer::directory_suggestions(
+                                                    &mut client, request,
+                                                )
+                                                .await;
+                                                client.completed();
+                                                event
+                                            }
+                                            Err(_) => BridgeEvent::DirectorySuggestions {
+                                                request_id: request.request_id,
+                                                entries: Vec::new(),
+                                            },
+                                        };
+                                        emit(&events, &waker, event);
+                                    });
+                                }
+                                Ok(BridgeCommand::RemoteExplorerList {
+                                    server_id,
+                                    workspace,
+                                    cwd,
+                                    path,
+                                    generation,
+                                }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let result = match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                let command = BridgeCommand::ExplorerList {
+                                                    workspace: workspace.clone(),
+                                                    cwd,
+                                                    path: path.clone(),
+                                                    generation,
+                                                };
+                                                let result = execute_explorer(
+                                                    &mut client,
+                                                    &command,
+                                                    &connector.lang,
+                                                )
+                                                .await;
+                                                client.completed();
+                                                result
+                                            }
+                                            Err(message) => Err(message),
+                                        };
+                                        emit(
+                                            &events,
+                                            &waker,
+                                            BridgeEvent::Explorer {
+                                                workspace,
+                                                path,
+                                                generation,
+                                                result,
+                                            },
+                                        );
+                                    });
+                                }
+                                Ok(BridgeCommand::SetRemoteAgentConfig {
                                     server_id,
                                     agent_id,
                                     provider,
                                     seq,
                                     change,
-                                },
-                                events,
-                                waker,
-                            );
-                        }
-                        Ok(BridgeCommand::WatchRemoteAgent { server_id, agent_id }) => {
-                            remote_agent_live.watch(server_id, agent_id);
-                        }
-                        Ok(BridgeCommand::UnwatchRemoteAgent) => {
-                            remote_agent_live.unwatch();
-                        }
-                        Ok(BridgeCommand::ClearRemoteAgentAttention { server_id, agent_id }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let result =
-                                    remote_agent_attention_clear(&connector, &server_id, &agent_id)
-                                        .await;
-                                emit(
-                                    &events,
-                                    &waker,
-                                    BridgeEvent::RemoteAttentionCleared {
-                                        server_id,
-                                        agent_id,
-                                        result,
-                                    },
-                                );
-                            });
-                        }
-                        Ok(BridgeCommand::RespondRemotePermission {
-                            server_id,
-                            agent_id,
-                            permission_id,
-                            response,
-                        }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let result = remote_respond_permission(
-                                    &connector,
-                                    &server_id,
-                                    &agent_id,
-                                    &permission_id,
+                                }) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::RemoteSetAgentConfig {
+                                            server_id,
+                                            agent_id,
+                                            provider,
+                                            seq,
+                                            change,
+                                        },
+                                        events,
+                                        waker,
+                                    );
+                                }
+                                Ok(BridgeCommand::WatchRemoteAgent { server_id, agent_id }) => {
+                                    remote_agent_live.watch(server_id, agent_id);
+                                }
+                                Ok(BridgeCommand::UnwatchRemoteAgent) => {
+                                    remote_agent_live.unwatch();
+                                }
+                                Ok(BridgeCommand::ClearRemoteAgentAttention { server_id, agent_id }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let result =
+                                            remote_agent_attention_clear(&connector, &server_id, &agent_id)
+                                                .await;
+                                        emit(
+                                            &events,
+                                            &waker,
+                                            BridgeEvent::RemoteAttentionCleared {
+                                                server_id,
+                                                agent_id,
+                                                result,
+                                            },
+                                        );
+                                    });
+                                }
+                                Ok(BridgeCommand::RespondRemotePermission {
+                                    server_id,
+                                    agent_id,
+                                    permission_id,
                                     response,
-                                )
-                                .await;
-                                emit(
-                                    &events,
-                                    &waker,
-                                    BridgeEvent::RemotePermissionResponded {
-                                        server_id,
-                                        agent_id,
-                                        permission_id,
-                                        result,
-                                    },
-                                );
-                            });
-                        }
-                        Ok(BridgeCommand::RewindRemoteAgent {
-                            server_id,
-                            agent_id,
-                            message_id,
-                            mode,
-                            request_id,
-                        }) => {
-                            let connector = checkout_connector.clone();
-                            let events = events.clone();
-                            let waker = waker.clone();
-                            cache.host_tasks.spawn(async move {
-                                let result = remote_rewind_agent(
-                                    &connector,
-                                    &server_id,
-                                    &agent_id,
-                                    &message_id,
+                                }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let result = remote_respond_permission(
+                                            &connector,
+                                            &server_id,
+                                            &agent_id,
+                                            &permission_id,
+                                            response,
+                                        )
+                                        .await;
+                                        emit(
+                                            &events,
+                                            &waker,
+                                            BridgeEvent::RemotePermissionResponded {
+                                                server_id,
+                                                agent_id,
+                                                permission_id,
+                                                result,
+                                            },
+                                        );
+                                    });
+                                }
+                                Ok(BridgeCommand::RewindRemoteAgent {
+                                    server_id,
+                                    agent_id,
+                                    message_id,
                                     mode,
-                                )
-                                .await;
-                                emit(
-                                    &events,
-                                    &waker,
-                                    BridgeEvent::RemoteRewindFinished {
-                                        server_id,
-                                        agent_id,
-                                        request_id,
-                                        result,
-                                    },
-                                );
-                            });
-                        }
-                        Ok(BridgeCommand::FetchPeer { server_id, agent_id }) => {
-                            if server_id != directory.server_id {
-                                let connector = checkout_connector.clone();
-                                let events = events.clone();
-                                let waker = waker.clone();
-                                cache.host_tasks.spawn(async move {
-                                    let event = match remote_peer(&connector, &server_id, &agent_id).await {
-                                        Ok(row) => BridgeEvent::PeerFetched { server_id, agent_id, row },
-                                        Err(()) => BridgeEvent::PeerFetchFailed { server_id, agent_id },
-                                    };
-                                    emit(&events, &waker, event);
-                                });
-                                continue;
-                            }
-                            let request_id = new_request_id();
-                            peer_reads.insert(request_id.clone(), agent_id.clone());
-                            let message = SessionInboundMessage::FetchAgent { request_id, agent_id };
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::RefreshHistoryAgent { request_id, agent_id }) => {
-                            let message = sidebar.refresh_request(request_id, agent_id);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(BridgeCommand::CollectDiagnostics { server_id, request_id, supported }) => {
-                            // A routed session's events socket answers only for the displayed host.
-                            // Probe the manager on its own connection, as its other host requests do.
-                            if routed && server_id == checkout_connector.manager_id {
-                                let connector = checkout_connector.clone();
-                                let events = events.clone();
-                                let waker = waker.clone();
-                                cache.host_tasks.spawn(async move {
-                                    for event in probe_diagnostics_host(
-                                        connector, server_id, request_id, supported,
-                                    )
-                                    .await
-                                    {
-                                        let _ = emit(&events, &waker, event);
-                                    }
-                                });
-                                continue;
-                            }
-                            let (mut probe, messages) = DiagnosticsProbe::start(
-                                server_id, request_id, supported && diagnostics_supported, lang.clone(),
-                            );
-                            // The connection may have changed while the command was queued.
-                            if probe.server_id != directory.server_id {
-                                let offline = tr(lang.get(), "オフライン");
-                                let _ = emit(events, waker, probe.latency(Err(offline.into())));
-                                if supported {
-                                    let _ = emit(events, waker, probe.report(Err(offline.into())));
-                                }
-                                continue;
-                            }
-                            if supported && !diagnostics_supported {
-                                let _ = emit(events, waker, probe.report(Err(
-                                    tr(lang.get(), "このホストではサポートされていません").into(),
-                                )));
-                            }
-                            diagnostics = Some(probe);
-                            for message in messages {
-                                if let Err(error) = events_client.send(message).await {
-                                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                                }
-                            }
-                        }
-                        Ok(BridgeCommand::SearchFiles { request_id, cwd, query, reply }) => {
-                            let message = SessionInboundMessage::DirectorySuggestions(Box::new(
-                                paseo_protocol::DirectorySuggestionsRequestPayload {
-                                    request_id: request_id.clone(),
-                                    cwd: Some(cwd),
-                                    query,
-                                    include_files: Some(true),
-                                    include_directories: Some(false),
-                                    limit: Some(100),
-                                    match_mode: None,
-                                },
-                            ));
-                            file_search = Some(FileSearch {
-                                request_id,
-                                reply,
-                                deadline: time::Instant::now() + Duration::from_secs(10),
-                            });
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
-                            }
-                        }
-                        Ok(command @ (BridgeCommand::FetchHistory | BridgeCommand::FetchHistoryPage(_))) => {
-                            let query = if let BridgeCommand::FetchHistoryPage(query) = command {
-                                query
-                            } else {
-                                HistoryQuery::new("", None, None)
-                            };
-                            if query.workspace_id.is_some() && !archived_agents_filter {
-                                let _ = emit(events, waker, BridgeEvent::HistoryFailed {
-                                    request_id: query.request_id,
-                                    message: tr(lang.get(), "このホストはアーカイブ済みエージェントの絞り込みに対応していません").into(),
-                                });
-                                continue;
-                            }
-                            let message = sidebar.history_request(query, agent_history_search);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    lang.get(),
-                                    error,
-                                ));
-                            }
-                        }
-                        Ok(BridgeCommand::RefreshUsage { force }) => {
-                            if !usage_supported {
-                                let _ = emit(
-                                    events,
-                                    waker,
-                                    BridgeEvent::UsageFailed {
-                                        message: tr(lang.get(), "このホストは使用状況を提供していません").to_owned(),
-                                    },
-                                );
-                            } else if force || !sidebar.usage_pending() {
-                                usage_due = Some(time::Instant::now() + USAGE_POLL_INTERVAL);
-                                let message = sidebar.usage_request(force);
-                                if let Err(error) = events_client.send(message).await {
-                                    break 'connected LoopExit::Disconnected(
-                                        connection_lost_reason(lang.get(), error),
-                                    );
-                                }
-                            }
-                        }
-                        Ok(BridgeCommand::RefreshAgentUsage { agent, request_id, force }) => {
-                            if agent.server_id.as_ref().is_some_and(|id| *id != directory.server_id) {
-                                let connector = checkout_connector.clone();
-                                let events = events.clone();
-                                let waker = waker.clone();
-                                cache.host_tasks.spawn(async move {
-                                    host_remote_data::agent_usage(&connector, agent, request_id, force, |event| {
-                                        emit(&events, &waker, event);
-                                    })
-                                    .await;
-                                });
-                            } else if !usage_supported || sidebar.legacy_usage {
-                                // Upstream lists nothing for an agent on hosts without usage sources.
-                                let _ = emit(events, waker, BridgeEvent::AgentUsageFinished {
-                                    agent,
                                     request_id,
-                                    error: None,
-                                });
-                            } else {
-                                let message = sidebar.agent_usage_request(agent, request_id, force);
-                                if let Err(error) = events_client.send(message).await {
-                                    break 'connected LoopExit::Disconnected(
-                                        connection_lost_reason(lang.get(), error),
+                                }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let result = remote_rewind_agent(
+                                            &connector,
+                                            &server_id,
+                                            &agent_id,
+                                            &message_id,
+                                            mode,
+                                        )
+                                        .await;
+                                        emit(
+                                            &events,
+                                            &waker,
+                                            BridgeEvent::RemoteRewindFinished {
+                                                server_id,
+                                                agent_id,
+                                                request_id,
+                                                result,
+                                            },
+                                        );
+                                    });
+                                }
+                                Ok(BridgeCommand::FetchPeer { server_id, agent_id }) => {
+                                    if server_id != directory.server_id {
+                                        let connector = checkout_connector.clone();
+                                        let events = events.clone();
+                                        let waker = waker.clone();
+                                        cache.host_tasks.spawn(async move {
+                                            let event = match remote_peer(&connector, &server_id, &agent_id).await {
+                                                Ok(row) => BridgeEvent::PeerFetched { server_id, agent_id, row },
+                                                Err(()) => BridgeEvent::PeerFetchFailed { server_id, agent_id },
+                                            };
+                                            emit(&events, &waker, event);
+                                        });
+                                        continue;
+                                    }
+                                    let request_id = new_request_id();
+                                    peer_reads.insert(request_id.clone(), agent_id.clone());
+                                    let message = SessionInboundMessage::FetchAgent { request_id, agent_id };
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::RefreshHistoryAgent { request_id, agent_id }) => {
+                                    let message = sidebar.refresh_request(request_id, agent_id);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::CollectDiagnostics { server_id, request_id, supported }) => {
+                                    // A routed session's events socket answers only for the displayed host.
+                                    // Probe the manager on its own connection, as its other host requests do.
+                                    if routed && server_id == checkout_connector.manager_id {
+                                        let connector = checkout_connector.clone();
+                                        let events = events.clone();
+                                        let waker = waker.clone();
+                                        cache.host_tasks.spawn(async move {
+                                            for event in probe_diagnostics_host(
+                                                connector, server_id, request_id, supported,
+                                            )
+                                            .await
+                                            {
+                                                let _ = emit(&events, &waker, event);
+                                            }
+                                        });
+                                        continue;
+                                    }
+                                    let (mut probe, messages) = DiagnosticsProbe::start(
+                                        server_id, request_id, supported && diagnostics_supported, lang.clone(),
                                     );
+                                    // The connection may have changed while the command was queued.
+                                    if probe.server_id != directory.server_id {
+                                        let offline = tr(lang.get(), "オフライン");
+                                        let _ = emit(events, waker, probe.latency(Err(offline.into())));
+                                        if supported {
+                                            let _ = emit(events, waker, probe.report(Err(offline.into())));
+                                        }
+                                        continue;
+                                    }
+                                    if supported && !diagnostics_supported {
+                                        let _ = emit(events, waker, probe.report(Err(
+                                            tr(lang.get(), "このホストではサポートされていません").into(),
+                                        )));
+                                    }
+                                    diagnostics = Some(probe);
+                                    for message in messages {
+                                        if let Err(error) = events_client.send(message).await {
+                                            break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                        }
+                                    }
+                                }
+                                Ok(BridgeCommand::SearchFiles { request_id, cwd, query, reply }) => {
+                                    let message = SessionInboundMessage::DirectorySuggestions(Box::new(
+                                        paseo_protocol::DirectorySuggestionsRequestPayload {
+                                            request_id: request_id.clone(),
+                                            cwd: Some(cwd),
+                                            query,
+                                            include_files: Some(true),
+                                            include_directories: Some(false),
+                                            limit: Some(100),
+                                            match_mode: None,
+                                        },
+                                    ));
+                                    file_search = Some(FileSearch {
+                                        request_id,
+                                        reply,
+                                        deadline: time::Instant::now() + Duration::from_secs(10),
+                                    });
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(command @ (BridgeCommand::FetchHistory | BridgeCommand::FetchHistoryPage(_))) => {
+                                    let query = if let BridgeCommand::FetchHistoryPage(query) = command {
+                                        query
+                                    } else {
+                                        HistoryQuery::new("", None, None)
+                                    };
+                                    if query.workspace_id.is_some() && !archived_agents_filter {
+                                        let _ = emit(events, waker, BridgeEvent::HistoryFailed {
+                                            request_id: query.request_id,
+                                            message: tr(lang.get(), "このホストはアーカイブ済みエージェントの絞り込みに対応していません").into(),
+                                        });
+                                        continue;
+                                    }
+                                    let message = sidebar.history_request(query, agent_history_search);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                            lang.get(),
+                                            error,
+                                        ));
+                                    }
+                                }
+                                Ok(BridgeCommand::RefreshUsage { force }) => {
+                                    if !usage_supported {
+                                        let _ = emit(
+                                            events,
+                                            waker,
+                                            BridgeEvent::UsageFailed {
+                                                message: tr(lang.get(), "このホストは使用状況を提供していません").to_owned(),
+                                            },
+                                        );
+                                    } else if force || !sidebar.usage_pending() {
+                                        usage_due = Some(time::Instant::now() + USAGE_POLL_INTERVAL);
+                                        let message = sidebar.usage_request(force);
+                                        if let Err(error) = events_client.send(message).await {
+                                            break 'connected LoopExit::Disconnected(
+                                                connection_lost_reason(lang.get(), error),
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(BridgeCommand::RefreshAgentUsage { agent, request_id, force }) => {
+                                    if agent.server_id.as_ref().is_some_and(|id| *id != directory.server_id) {
+                                        let connector = checkout_connector.clone();
+                                        let events = events.clone();
+                                        let waker = waker.clone();
+                                        cache.host_tasks.spawn(async move {
+                                            host_remote_data::agent_usage(&connector, agent, request_id, force, |event| {
+                                                emit(&events, &waker, event);
+                                            })
+                                            .await;
+                                        });
+                                    } else if !usage_supported || sidebar.legacy_usage {
+                                        // Upstream lists nothing for an agent on hosts without usage sources.
+                                        let _ = emit(events, waker, BridgeEvent::AgentUsageFinished {
+                                            agent,
+                                            request_id,
+                                            error: None,
+                                        });
+                                    } else {
+                                        let message = sidebar.agent_usage_request(agent, request_id, force);
+                                        if let Err(error) = events_client.send(message).await {
+                                            break 'connected LoopExit::Disconnected(
+                                                connection_lost_reason(lang.get(), error),
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(BridgeCommand::GitAction {
+                                    workspace_id,
+                                    cwd,
+                                    request,
+                                }) => {
+                                    let message = sidebar.git_request(workspace_id, cwd, request);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                            lang.get(),
+                                            error,
+                                        ));
+                                    }
+                                }
+                                Ok(BridgeCommand::Shutdown) => break 'connected LoopExit::Shutdown,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    break 'connected LoopExit::Shutdown;
                                 }
                             }
-                        }
-                        Ok(BridgeCommand::GitAction {
-                            workspace_id,
-                            cwd,
-                            request,
-                        }) => {
-                            let message = sidebar.git_request(workspace_id, cwd, request);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    lang.get(),
-                                    error,
-                                ));
-                            }
-                        }
-                        Ok(BridgeCommand::Shutdown) => break 'connected LoopExit::Shutdown,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            break 'connected LoopExit::Shutdown;
                         }
                     }
                 }
-            }
-        }
     };
 
     directory.disconnect_setup_runs(&exit, waker);
@@ -11241,10 +11316,13 @@ async fn control_loop(
                 | BridgeCommand::ExplorerDelete { workspace, .. }
                 | BridgeCommand::ExplorerDiscard { workspace, .. }
                 | BridgeCommand::ExplorerCreate { workspace, .. }
-                | BridgeCommand::ExplorerRename { workspace, .. } = &*command
+                | BridgeCommand::ExplorerRename { workspace, .. }
+                | BridgeCommand::ExplorerPullRequest { workspace, .. } = &*command
                 {
+                    // A forge can take seconds to answer; file operations do not wait for it.
+                    let forge = matches!(*command, BridgeCommand::ExplorerPullRequest { .. });
                     let worker = entry_workers
-                        .entry(workspace.clone())
+                        .entry((workspace.clone(), forge))
                         .or_insert_with(|| spawn_entry_worker(connector.clone(), events.clone()));
                     if let Err(error) = worker.try_send(command) {
                         let event = explorer_event(

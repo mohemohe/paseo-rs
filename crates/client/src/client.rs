@@ -571,6 +571,51 @@ impl DaemonClient {
         Ok(*payload)
     }
 
+    pub async fn pull_request_timeline(
+        &mut self,
+        cwd: &str,
+        number: u64,
+        repo_owner: &str,
+        repo_name: &str,
+    ) -> Result<paseo_protocol::PullRequestTimelineResponse, ClientError> {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::PullRequestTimeline(Box::new(
+            paseo_protocol::PullRequestTimelineRequest {
+                cwd: cwd.to_owned(),
+                pr_number: number.into(),
+                repo_owner: repo_owner.to_owned(),
+                repo_name: repo_name.to_owned(),
+                request_id: request_id.clone(),
+            },
+        ));
+        let SessionOutboundMessage::PullRequestTimelineResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected pull_request_timeline_response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    /// Reads a check's output and failed logs. The request gets its id here.
+    pub async fn check_details(
+        &mut self,
+        mut request: paseo_protocol::CheckoutForgeGetCheckDetailsRequest,
+    ) -> Result<paseo_protocol::CheckoutForgeGetCheckDetailsResponse, ClientError> {
+        let request_id = new_request_id();
+        request.request_id = request_id.clone();
+        let message = SessionInboundMessage::CheckoutForgeGetCheckDetails(Box::new(request));
+        let SessionOutboundMessage::CheckoutForgeGetCheckDetailsResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected checkout.forge.get_check_details.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
     pub async fn checkout_discard_changes(
         &mut self,
         cwd: &str,

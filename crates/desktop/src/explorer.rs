@@ -102,6 +102,7 @@ pub(crate) struct Model {
     sheet: Option<ExplorerSheet>,
     changes_selected: bool,
     pull_request_selected: bool,
+    pub(crate) pull_request: crate::pull_request::Pane,
     changes_request: Option<u64>,
     changes_fallback: bool,
     pub(crate) diff_too_large: bool,
@@ -137,6 +138,7 @@ impl Default for Model {
             sheet: None,
             changes_selected: false,
             pull_request_selected: false,
+            pull_request: Default::default(),
             changes_request: None,
             changes_fallback: false,
             diff_too_large: false,
@@ -817,11 +819,17 @@ impl State {
         }
     }
 
+    pub(crate) fn next_explorer_generation(&mut self) -> u64 {
+        self.explorer_generation += 1;
+        self.explorer_generation
+    }
+
     // Every visible pane shares the explorer's snapshot.
     pub(crate) fn sync_changes(&mut self) {
         if !self.live_mode {
             return;
         }
+        self.sync_pull_request();
         let needed = self.page == Page::Workspace
             && self.is_connected()
             && ((self.explorer_open && self.explorer_tab() == ExplorerTab::Changes)
@@ -1090,7 +1098,7 @@ impl State {
         }
     }
 
-    fn explorer_chat_target(&self) -> bool {
+    pub(crate) fn explorer_chat_target(&self) -> bool {
         use crate::state::{ActiveTab, WorkspaceTab};
         matches!(
             self.active_tab,
@@ -1263,6 +1271,7 @@ impl State {
 
     pub(crate) fn fail_explorer(&mut self, message: &str) {
         for m in self.explorers.values_mut() {
+            m.pull_request.fail(message);
             if m.search_request.take().is_some() {
                 m.matches.clear();
                 m.search_error = Some(message.into());
@@ -1297,6 +1306,9 @@ impl State {
             }
             return;
         }
+        let Some(result) = self.apply_pull_request(id, generation, result) else {
+            return;
+        };
         let Some(m) = self.explorers.get_mut(id) else {
             return;
         };

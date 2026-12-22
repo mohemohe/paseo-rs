@@ -14,14 +14,28 @@ case "$*" in
    echo '{"jobs":[{"id":10,"name":"lint","status":"completed","conclusion":"success"},{"id":11,"name":"build","status":"completed","conclusion":"failure","html_url":"https://example.org/job"}]}';;
  "api repos/acme/widgets/actions/jobs/11/logs")
    awk 'BEGIN {for (i=1; i<=200; i++) print i; printf "build failed"}';;
+ "api graphql -f query="*" -f owner=acme -f name=widgets -F number=12")
+   cat <<'JSON'
+{"data":{"repository":{"pullRequest":{
+ "reviews":{"nodes":[
+  {"id":"R1","state":"CHANGES_REQUESTED","body":"","url":"https://example.org/r1","submittedAt":"2026-01-01T00:00:02Z","author":{"login":"ann","url":"https://example.org/ann","avatarUrl":null}},
+  {"id":"R2","state":"PENDING","body":" ","url":"","submittedAt":null,"author":null}],"pageInfo":{"hasNextPage":false}},
+ "comments":{"nodes":[{"id":"C1","body":"Nice","url":"https://example.org/c1","createdAt":"2026-01-01T00:00:01Z","author":null}],"pageInfo":{"hasNextPage":true}},
+ "reviewThreads":{"nodes":[{"id":"T1","path":"src/lib.rs","line":9,"startLine":null,"isResolved":true,"isOutdated":false,
+  "comments":{"nodes":[{"id":"C2","body":"Fix","url":"https://example.org/c2","createdAt":"2026-01-01T00:00:03Z","author":{"login":"ann"},"pullRequestReview":{"id":"R1"}}],"pageInfo":{"hasNextPage":false}}}],"pageInfo":{"hasNextPage":false}}}}}}
+JSON
+   ;;
+ "api graphql "*) echo 'Could not resolve to a PullRequest with the number of 13.' >&2; exit 1;;
  *) exit 1;;
 esac
 "#;
 
 const GLAB: &str = r#"#!/bin/sh
 case "$*" in
+ "api projects/acme%2Fwidgets/merge_requests/3/discussions?per_page=100")
+   echo '[{"id":"d1","individual_note":false,"notes":[{"id":5,"body":"Why?","created_at":"2026-01-01T00:00:01Z","resolvable":true,"resolved":false,"author":{"username":"bo"},"position":{"new_path":"a.rs","new_line":4}},{"id":6,"system":true,"body":"approved"}]}]';;
  "mr view 3 -F json")
-   echo '{"iid":3,"web_url":"https://example.org/mr","title":"Widgets","state":"opened","source_branch":"topic","target_branch":"main","target_project_id":22,"head_pipeline":{"id":8,"project_id":42,"status":"running"}}';;
+   echo '{"iid":3,"references":{"full":"acme/widgets!3"},"web_url":"https://example.org/mr","title":"Widgets","state":"opened","source_branch":"topic","target_branch":"main","target_project_id":22,"head_pipeline":{"id":8,"project_id":42,"status":"running"}}';;
  "api projects/42/pipelines/8")
    echo '{"id":8,"status":"running","ref":"main","sha":"abc","web_url":"https://example.org/ci"}';;
  "api projects/42/pipelines/8/jobs?per_page=100&page=1")
@@ -49,7 +63,26 @@ case "$*" in
 esac
 "#;
 
-async fn request(host: &str, namespace: &str, mut message: Value) -> Value {
+async fn request(host: &str, namespace: &str, message: Value) -> Value {
+    let rpc = format!("checkout.{namespace}.get_check_details");
+    send(
+        host,
+        [format!("{rpc}.request"), format!("{rpc}.response")],
+        message,
+    )
+    .await
+}
+
+async fn timeline(host: &str, number: u64) -> Value {
+    send(
+        host,
+        ["request", "response"].map(|kind| format!("pull_request_timeline_{kind}")),
+        json!({"prNumber": number, "repoOwner": "acme", "repoName": "widgets"}),
+    )
+    .await
+}
+
+async fn send(host: &str, [request, response]: [String; 2], mut message: Value) -> Value {
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
     fs::create_dir(&repo).unwrap();
@@ -96,10 +129,9 @@ async fn request(host: &str, namespace: &str, mut message: Value) -> Value {
         .await
         .unwrap();
     let mut client = Client::connect(&daemon, None).await;
-    let rpc = format!("checkout.{namespace}.get_check_details");
-    message["type"] = json!(format!("{rpc}.request"));
+    message["type"] = json!(request);
     message["cwd"] = json!(repo);
-    let payload = client.request(message, &format!("{rpc}.response")).await;
+    let payload = client.request(message, &response).await;
     daemon.shutdown().await.unwrap();
     assert_eq!(payload["cwd"], json!(repo));
     payload
@@ -213,4 +245,47 @@ async fn gitea_status_then_action_on_pr_head() {
     assert_eq!(task["details"]["workflowRunId"], 9);
     assert_eq!(task["details"]["name"], "Build");
     assert_eq!(task["details"]["conclusion"], "pending");
+}
+
+#[tokio::test]
+async fn github_timeline_orders_reviews_comments_and_threads() {
+    let payload = timeline("github.com", 12).await;
+    assert_eq!(payload["error"], Value::Null);
+    assert_eq!(payload["prNumber"], 12);
+    assert_eq!(payload["truncated"], true);
+    assert_eq!(payload["githubFeaturesEnabled"], true);
+    let items = payload["items"].as_array().unwrap();
+    let ids: Vec<_> = items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["C1", "R1", "C2"]);
+    assert_eq!(items[0]["author"], "unknown");
+    assert_eq!(items[1]["kind"], "review");
+    assert_eq!(items[1]["reviewState"], "changes_requested");
+    assert_eq!(items[1]["createdAt"], 1_767_225_602_000_i64);
+    assert_eq!(items[2]["reviewId"], "R1");
+    assert_eq!(
+        items[2]["location"],
+        json!({"path":"src/lib.rs","line":9,"threadId":"T1","isResolved":true,"isOutdated":false})
+    );
+
+    let missing = timeline("github.com", 13).await;
+    assert_eq!(missing["error"]["kind"], "not_found");
+    assert_eq!(missing["items"], json!([]));
+}
+
+#[tokio::test]
+async fn gitlab_timeline_keeps_discussions_and_drops_system_notes() {
+    let payload = timeline("gitlab.com", 3).await;
+    assert_eq!(payload["error"], Value::Null);
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["author"], "bo");
+    assert_eq!(items[0]["threadId"], "d1");
+    assert_eq!(items[0]["url"], "https://example.org/mr#note_5");
+    assert_eq!(
+        items[0]["location"],
+        json!({"path":"a.rs","line":4,"threadId":"d1","isResolved":false})
+    );
 }

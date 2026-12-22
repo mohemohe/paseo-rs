@@ -1,5 +1,6 @@
 //! GitLab authentication and merge request status via the configured glab CLI.
-use super::forge::{ForgeAuthState, ForgeSnapshot};
+use super::forge::{ForgeAuthState, ForgeSnapshot, parse_time};
+use super::requests::{Failure, Timeline, sort_timeline as sort};
 use crate::services::process::run_bounded;
 use std::{io, path::Path, time::Duration};
 
@@ -9,7 +10,8 @@ use paseo_core::workspace_provisioning::{ChangeRequestCheckoutTarget, CheckoutRe
 use paseo_protocol::{
     CheckDetails, Pipeline, PipelineJob, PipelineStage, PullRequestCheck,
     PullRequestCheckStatus as Check, PullRequestChecksStatus as Aggregate,
-    PullRequestMergeable as Mergeable, PullRequestState, WorkspacePullRequest,
+    PullRequestMergeable as Mergeable, PullRequestState, PullRequestTimelineErrorKind as ErrorKind,
+    PullRequestTimelineItem, PullRequestTimelineLocation, WorkspacePullRequest,
     json::{JsonObject, OptionalNullable},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -348,6 +350,124 @@ pub(super) fn check_details(
             sha: metadata.sha,
             stages: pipeline_stages(jobs)?,
         }),
+        ..Default::default()
+    })
+}
+
+/// Upstream `getPullRequestTimeline` of `gitlab-service.ts`: the notes people wrote.
+pub(super) fn timeline(
+    program: &Path,
+    cwd: &Path,
+    host: &str,
+    iid: u64,
+) -> Result<Timeline, Failure> {
+    const PAGE: usize = 100;
+    let glab = Glab { program, cwd, host };
+    let unknown = |message: String| Failure::new(ErrorKind::Unknown, message);
+    let auth = |message: String| match auth_state(program, cwd, host) {
+        ForgeAuthState::Authenticated => unknown(message),
+        state => Failure {
+            auth: Some(state),
+            ..Failure::new(ErrorKind::Forbidden, message)
+        },
+    };
+    let mr = glab
+        .json::<Value>(&["mr", "view", &iid.to_string(), "-F", "json"])
+        .map_err(auth)?
+        .ok_or_else(|| {
+            Failure::new(
+                ErrorKind::NotFound,
+                format!("No merge request found for !{iid}"),
+            )
+        })?;
+    let project = mr["references"]["full"]
+        .as_str()
+        .and_then(|full| full.rsplit_once('!'))
+        .map(|(project, _)| project.trim())
+        .filter(|project| !project.is_empty())
+        .ok_or_else(|| {
+            Failure::new(
+                ErrorKind::NotFound,
+                "GitLab merge request project path is unavailable",
+            )
+        })?;
+    let endpoint = format!(
+        "projects/{}/merge_requests/{iid}/discussions",
+        encode(project)
+    );
+    let discussions: Vec<Value> = glab
+        .api(&format!("{endpoint}?per_page={PAGE}"))
+        .map_err(unknown)?;
+    // glab hides the pagination headers, so ask for the first discussion after a full page.
+    let truncated = discussions.len() >= PAGE
+        && glab
+            .api::<Vec<Value>>(&format!("{endpoint}?per_page=1&page={}", PAGE + 1))
+            .map_or(true, |next| !next.is_empty());
+    let web_url = mr["web_url"].as_str().unwrap_or_default();
+    let mut items: Vec<_> = discussions
+        .iter()
+        .flat_map(|discussion| {
+            let notes = discussion["notes"].as_array().into_iter().flatten();
+            notes.filter_map(move |note| timeline_note(note, discussion, web_url))
+        })
+        .collect();
+    sort(&mut items);
+    Ok(Timeline { items, truncated })
+}
+
+fn timeline_note(
+    note: &Value,
+    discussion: &Value,
+    mr_url: &str,
+) -> Option<PullRequestTimelineItem> {
+    if note["system"] == true {
+        return None;
+    }
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let line = |end: &Value| {
+        end["new_line"]
+            .as_u64()
+            .or_else(|| end["old_line"].as_u64())
+    };
+    let nullable =
+        |value: &Value| text(value).map_or(OptionalNullable::Null, OptionalNullable::Value);
+    let (author, position) = (&note["author"], &note["position"]);
+    let id = note["id"].as_u64()?;
+    let discussion_id = text(&discussion["id"]);
+    // Only a resolvable note is unresolved: an ordinary comment is neither.
+    let resolved = (note["resolvable"] == true).then(|| note["resolved"] == true);
+    let location = text(&position["new_path"])
+        .or_else(|| text(&position["old_path"]))
+        .map(|path| PullRequestTimelineLocation {
+            path,
+            line: line(position),
+            start_line: line(&position["line_range"]["start"])
+                .filter(|start| Some(*start) != line(position)),
+            thread_id: discussion_id.clone(),
+            is_resolved: resolved,
+            is_outdated: None,
+        });
+    let threaded = discussion["individual_note"].as_bool().map_or_else(
+        || {
+            discussion["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.len() > 1)
+        },
+        |individual| !individual,
+    );
+    Some(PullRequestTimelineItem {
+        id: id.to_string(),
+        author: text(&author["username"])
+            .or_else(|| text(&author["name"]))
+            .unwrap_or_else(|| "unknown".to_owned()),
+        author_url: nullable(&author["web_url"]),
+        avatar_url: nullable(&author["avatar_url"]),
+        body: text(&note["body"]).unwrap_or_default(),
+        created_at: parse_time(note["created_at"].as_str()),
+        url: format!("{mr_url}#note_{id}"),
+        thread_id: discussion_id.filter(|_| threaded),
+        thread_is_resolved: resolved.filter(|_| location.is_none()),
+        location,
         ..Default::default()
     })
 }

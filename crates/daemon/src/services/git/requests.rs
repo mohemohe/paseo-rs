@@ -3,6 +3,9 @@
 
 mod check_details;
 mod pr_actions;
+mod timeline;
+
+pub(super) use timeline::{Failure, Timeline, sort as sort_timeline};
 
 use std::sync::Arc;
 

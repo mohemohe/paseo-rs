@@ -195,6 +195,8 @@ pub struct PullRequestDetails {
     pub title: String,
     pub base: String,
     pub head: String,
+    /// The owner and name of the repository it is in.
+    pub repo: Option<(String, String)>,
     pub review: Option<PrReview>,
     pub checks: Vec<PrCheck>,
 }
@@ -213,6 +215,9 @@ pub struct PrCheck {
     pub duration: Option<String>,
     pub url: Option<String>,
     pub kind: CheckKind,
+    pub failed: bool,
+    pub check_run_id: Option<u64>,
+    pub workflow_run_id: Option<u64>,
 }
 
 /// Upstream `CheckPresentation`.

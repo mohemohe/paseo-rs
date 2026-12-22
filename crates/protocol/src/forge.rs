@@ -760,6 +760,177 @@ pub struct PipelineJob {
     pub duration_seconds: Option<f64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTimelineRequest {
+    pub cwd: String,
+    /// Any number: the daemon answers a bad one with a timeline error.
+    pub pr_number: serde_json::Number,
+    pub repo_owner: String,
+    pub repo_name: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestTimelineKind {
+    Review,
+    /// Upstream reads any other kind as a comment.
+    #[default]
+    #[serde(other)]
+    Comment,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestTimelineReviewState {
+    Approved,
+    ChangesRequested,
+    #[default]
+    Commented,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTimelineItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: PullRequestTimelineKind,
+    #[serde(default = "unknown_author")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub author_url: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub avatar_url: OptionalNullable<String>,
+    #[serde(default)]
+    pub body: String,
+    /// Milliseconds since the epoch, 0 when unknown.
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub url: String,
+    /// Reviews only.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_state: Option<PullRequestTimelineReviewState>,
+    /// The review an inline comment was submitted with.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_id: Option<String>,
+    /// The discussion of a comment, with or without a file position.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thread_id: Option<String>,
+    /// Whether a discussion without a file position is resolved.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thread_is_resolved: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub location: Option<PullRequestTimelineLocation>,
+}
+
+fn unknown_author() -> String {
+    "unknown".to_owned()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTimelineLocation {
+    pub path: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub line: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_line: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thread_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_resolved: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_outdated: Option<bool>,
+}
+
+open_string_enum! {
+    pub enum PullRequestTimelineErrorKind {
+        NotFound => "not_found",
+        Forbidden => "forbidden",
+        Unknown => "unknown",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTimelineError {
+    pub kind: PullRequestTimelineErrorKind,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTimelineResponse {
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub pr_number: Option<serde_json::Number>,
+    #[serde(default)]
+    pub items: Vec<PullRequestTimelineItem>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub error: Option<PullRequestTimelineError>,
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default = "enabled")]
+    pub github_features_enabled: bool,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auth_state: Option<String>,
+}
+
+fn enabled() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod check_details {
     use crate::session::{SessionInboundMessage, SessionOutboundMessage, request_id};
