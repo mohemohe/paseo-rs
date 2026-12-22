@@ -2,7 +2,8 @@
 
 ## Lucide icons
 
-The desktop app (`crates/desktop/src/icons.rs`) embeds SVG icon bodies from Lucide
+The desktop app (`crates/desktop/src/icons.rs` and the generated
+`crates/desktop/src/icons/lucide_catalog.rs`) embeds SVG icon bodies from Lucide
 (https://lucide.dev), taken from the `lucide-static` npm package v1.90.0. Lucide is distributed
 under the ISC License below; the icons it derives from the Feather project are also covered by
 the MIT License below.
@@ -33,6 +34,54 @@ airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circl
 The MIT License (MIT) (for the icons listed above)
 
 Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Dashboard Icons provider logos
+
+The desktop app (`crates/desktop/assets/provider-icons`) embeds SVG provider logos from
+Dashboard Icons (https://github.com/homarr-labs/dashboard-icons), including entries indexed from
+LobeHub Icons and Simple Icons. Providers without a matching Dashboard Icons asset keep the
+upstream Paseo artwork.
+
+- `codex.svg` is LobeHub Icons' `openai.svg`
+  (https://dashboardicons.com/icons/external/lobehub/openai).
+- `claude.svg` is Simple Icons' `claude.svg`
+  (https://dashboardicons.com/icons/external/simpleicons/claude).
+- `kimi.svg` is Simple Icons' `kimi.svg`
+  (https://dashboardicons.com/icons/external/simpleicons/kimi).
+- `fireworks.svg` is LobeHub Icons' `fireworks.svg`
+  (https://dashboardicons.com/icons/external/lobehub/fireworks).
+- Other provider SVGs in that directory that match a Dashboard Icons entry use its LobeHub Icons
+  artwork; providers without a matching Dashboard Icons asset keep the upstream Paseo artwork.
+
+Dashboard Icons is licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0). Simple Icons is released under CC0-1.0
+(https://creativecommons.org/publicdomain/zero/1.0/). LobeHub Icons is distributed under the MIT
+License below. Product names and trademarks remain the property of their respective owners; the
+icons identify those products only.
+
+```text
+MIT License
+
+Copyright (c) 2023 LobeHub
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

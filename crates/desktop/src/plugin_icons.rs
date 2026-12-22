@@ -87,6 +87,34 @@ fn resolve_provider(provider: &str, host: Option<&str>, size: f32, ink: Color) -
     })
 }
 
+fn agent_provider_svg<'a>(
+    provider: &str,
+    snapshot: Option<&'a HashMap<String, String>>,
+) -> Option<&'a str> {
+    provider_svg(provider, snapshot).or_else(|| {
+        let id = provider_icons::agent_provider_id(provider);
+        (id != provider)
+            .then(|| provider_svg(id, snapshot))
+            .flatten()
+    })
+}
+
+fn resolve_agent_provider(
+    provider: &str,
+    host: Option<&str>,
+    size: f32,
+    ink: Color,
+) -> Option<Glyph> {
+    FRAME.with_borrow(|frame| {
+        let frame = frame.as_ref()?;
+        let snapshots = frame.glyphs.snapshots.borrow();
+        let snapshot = host.and_then(|id| snapshots.get(id));
+        let svg = agent_provider_svg(provider, snapshot)?;
+        let image = frame.glyphs.image(&frame.images, svg, size, ink);
+        (image.is_ready() && image.error().is_none()).then_some(Glyph::Raster(image))
+    })
+}
+
 impl GlyphCache {
     pub(crate) fn replace_snapshot(&self, host: &str, icons: HashMap<String, String>) {
         self.snapshots.borrow_mut().insert(host.to_owned(), icons);
@@ -203,6 +231,44 @@ pub(crate) fn provider_glyph(provider: &str, host: Option<&str>, size: f32, ink:
     }
 }
 
+/// A provider glyph for agent views, resolving display labels such as "Claude Code"
+/// and "Kimi Code CLI" to their public provider ID before drawing the SVG logo.
+pub(crate) fn agent_provider_glyph(
+    provider: &str,
+    host: Option<&str>,
+    size: f32,
+    ink: Color,
+) -> El {
+    agent_provider_glyph_or(provider, host, size, ink, &icons::BOT)
+}
+
+/// An agent provider glyph with a caller-chosen fallback when the provider has no
+/// usable SVG (or its raster is not ready yet).
+pub(crate) fn agent_provider_glyph_or(
+    provider: &str,
+    host: Option<&str>,
+    size: f32,
+    ink: Color,
+    fallback: &'static rune::Icon,
+) -> El {
+    match resolve_agent_provider(provider, host, size, ink) {
+        Some(Glyph::Raster(image)) => el()
+            .size(size, size)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+        _ => icon(fallback, size).color(ink),
+    }
+}
+
+/// The stable key fragment for an agent provider glyph.
+pub(crate) fn agent_provider_key(provider: &str) -> &str {
+    provider_icons::agent_provider_id(provider)
+}
+
+/// Whether a bundled SVG exists for a provider or usage source name.
+pub(crate) fn has_agent_provider_icon(provider: &str) -> bool {
+    provider_icons::provider_icon_svg(provider_icons::agent_provider_id(provider)).is_some()
+}
+
 #[cfg(test)]
 pub(crate) fn counter_icon() -> PluginIcon {
     let source = include_str!(
@@ -248,6 +314,34 @@ mod tests {
         assert_eq!(provider_svg("cursor", Some(&snapshot)), Some("custom"));
         assert_eq!(provider_svg("cursor", None), provider_icon_svg("cursor"));
         assert_eq!(provider_svg("Cursor", Some(&snapshot)), None);
+    }
+
+    #[test]
+    fn agent_provider_svg_resolves_labels_and_aliases() {
+        assert_eq!(
+            agent_provider_svg("Claude Code", None),
+            provider_icon_svg("claude")
+        );
+        assert_eq!(
+            agent_provider_svg("Kimi Code CLI", None),
+            provider_icon_svg("kimi")
+        );
+        assert_eq!(
+            agent_provider_svg("Codex", None),
+            provider_icon_svg("codex")
+        );
+        assert_eq!(agent_provider_svg("unknown-provider", None), None);
+        assert_eq!(agent_provider_key("Claude Code"), "claude");
+        assert_eq!(agent_provider_key("Kimi Code CLI"), "kimi");
+        for provider in ["claude", "codex", "kimi", "fireworks-nexus-pro"] {
+            assert!(has_agent_provider_icon(provider), "{provider}");
+        }
+        assert!(!has_agent_provider_icon("acme"));
+        let snapshot = HashMap::from([("custom".into(), "custom-svg".into())]);
+        assert_eq!(
+            agent_provider_svg("custom", Some(&snapshot)),
+            Some("custom-svg")
+        );
     }
 
     #[test]
