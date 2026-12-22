@@ -1859,6 +1859,17 @@ pub(crate) fn open_peer_link(state: &mut State, server: &str, agent: &str) {
     state.open_remote_agent(server, agent);
 }
 
+/// A plugin's `navigation.openAgent`.
+pub(crate) fn open_plugin_agent(state: &mut State, server_id: &str, agent_id: &str) {
+    if server_id == crate::state::displayed_host_id(state) {
+        open_history_entry(state, agent_id, false);
+    } else {
+        state.page = Page::Workspace;
+        state.open_remote_agent(server_id, agent_id);
+    }
+    state.sync_settings_screen();
+}
+
 fn open_sidebar_link(
     state: &mut State,
     url: &str,

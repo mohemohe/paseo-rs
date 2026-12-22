@@ -403,6 +403,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
         .send(BridgeCommand::SetPluginApprovals {
             server_id: server_id.clone(),
             allowed: ["local-example".to_owned()].into(),
+            bypass: false,
         })
         .expect("approve the counter on this server");
     let show_workspace = |id: &str, name: &str, open: bool| {

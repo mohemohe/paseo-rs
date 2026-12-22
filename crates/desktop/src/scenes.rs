@@ -198,6 +198,7 @@ fn composer_tracks_scene(state: &mut State) {
         "Release notes",
     ];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         plugin_id: "checks".to_owned(),
         error: None,
@@ -293,6 +294,13 @@ fn composer_plugin_popover_scene(state: &mut State) {
     ]
     .into();
     state.show_plugin_pill("checks", popover, None);
+}
+
+/// The pointer resting on a plugin's pill, whose title shows over it.
+fn composer_plugin_tooltip_scene(state: &mut State) {
+    composer_plugin_popover_scene(state);
+    state.close_plugin_pill();
+    state.hint_plugin_pill("composer-plugin-pill-checks-tps", true);
 }
 
 /// The subagent list open over its pill, from inside a subagent of another agent.
@@ -674,6 +682,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     state.set_plugin_approval(MOCK_COUNTER_PLUGIN_ID, true);
     let workspace_id = state.selected_workspace.clone();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         plugin_id: "local-example".to_owned(),
         error: None,
@@ -708,6 +717,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
     state.page = crate::state::Page::PluginScreen(crate::state::PluginScreenRoute {
         plugin_id: plugin_id.into(),
         screen_id: "greeting".into(),
+        sidebar_item: None,
         params: BTreeMap::new(),
     });
     let sidebar = NeutralNode::Element {
@@ -786,6 +796,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
     };
     state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         plugin_id: plugin_id.into(),
         error: None,
@@ -1074,6 +1085,7 @@ fn command_center_plugins(state: &mut State) {
     state.command_center.as_mut().unwrap().query.text = "新しい".into();
     state.plugins[0].title = "Scratch Notes".into();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         plugin_id: state.plugins[0].id.clone(),
         error: None,
@@ -1401,6 +1413,7 @@ fn sidebar_badges(state: &mut State) {
         },
     };
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: vec![crate::state::PluginRowBadgeSnapshot {
             item: paseo_plugin_ui::PluginWorkspaceRowBadgeItem {
                 id: "inbox".into(),
@@ -2058,6 +2071,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),
     ("composer-plugin-popover", composer_plugin_popover_scene),
+    ("composer-plugin-tooltip", composer_plugin_tooltip_scene),
     ("composer-subagents", composer_subagents_scene),
     ("composer-queue", composer_queue_scene),
     ("composer-cancelling", composer_cancelling_scene),

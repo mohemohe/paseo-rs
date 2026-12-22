@@ -1038,6 +1038,7 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
         .send(BridgeCommand::SetPluginApprovals {
             server_id: client.server_info().server_id.as_str().to_owned(),
             allowed: ["local-example".to_owned()].into(),
+            bypass: false,
         })
         .expect("approve the counter on this server");
     bridge

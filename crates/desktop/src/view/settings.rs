@@ -55,7 +55,7 @@ pub(super) fn settings_page(
 ) -> El {
     let lang = state.settings.lang();
     let content = match state.settings_section {
-        SettingsSection::General => general::general_page(state, t),
+        SettingsSection::General => general::general_page(state, t, kit, layer),
         SettingsSection::Sidebar => sidebar_page(state, t),
         SettingsSection::Chat => chat::chat_page(state, t),
         SettingsSection::Notifications => notifications::notifications_page(state, t),
@@ -1423,6 +1423,21 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
             .radius(4.0)
             .fill(t.status_danger_tint),
         );
+    } else if state.managed_host.is_none()
+        && plugin.enabled
+        && state.plugin_approval(&plugin.id) == Some(false)
+    {
+        // Decisions belong to the connected host, not to a remotely managed one.
+        name_line.push_child(
+            text(crate::i18n::tr_en(lang, "ブロック中", "blocked"))
+                .key(format!("plugin-blocked-{}", plugin.id))
+                .font(type_scale::sm())
+                .color(t.status_warning)
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(t.status_warning_tint),
+        );
     }
     let mut text_column = col()
         .grow(1.0)
@@ -1968,11 +1983,7 @@ fn listed_plugin_page(
             plugin.directory.clone(),
             entry.clone(),
         ),
-        (
-            detail.cloned(),
-            state.client_plugins.contains(&plugin.id),
-            state.plugin_approval(&plugin.id),
-        ),
+        (detail.cloned(), state.plugin_approval(&plugin.id)),
     );
     let sidebar = rune::memo(
         format!("plugin-page-sidebar-{}", plugin.id),
@@ -2210,10 +2221,7 @@ fn listed_plugin_hero(
                 ),
         );
     }
-    if state.plugin_approval(&plugin.id) != Some(true)
-        && (state.client_plugins.contains(&plugin.id)
-            || state.plugin_approval(&plugin.id).is_some())
-    {
+    if plugin.enabled && state.plugin_approval(&plugin.id) == Some(false) {
         hero.push_child(gallery::approval_row(state, plugin, t));
     }
     hero
@@ -3740,7 +3748,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             t,
         ),
     ];
-    if state.client_plugins.contains(&plugin.id) || state.plugin_approval(&plugin.id).is_some() {
+    if state.plugin_approval(&plugin.id).is_some() {
         details.push(gallery::approval_row(state, plugin, t));
     }
     if !plugin.version.is_empty() {

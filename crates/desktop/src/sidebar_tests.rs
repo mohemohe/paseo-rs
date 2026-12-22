@@ -299,6 +299,7 @@ fn plugin_row_badges_follow_their_host_and_their_toggle() {
         root: badge("3 open"),
     });
     state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: vec![PluginRowBadgeSnapshot {
             item: PluginWorkspaceRowBadgeItem {
                 id: "state".into(),

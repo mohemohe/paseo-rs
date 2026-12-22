@@ -199,6 +199,7 @@ fn wait_for_reload_success(events: &Receiver<BridgeEvent>) {
 async fn start_counter_bridge(
     home: &TempDir,
     plugin_path: &str,
+    compatible: bool,
 ) -> (DaemonHandle, BridgeHandle, String) {
     let (daemon, workspace_id, workspace_name, server_id) =
         start_counter_daemon(home, plugin_path).await;
@@ -221,18 +222,24 @@ async fn start_counter_bridge(
         .expect("send plugin workspace input");
 
     // Wait for the installed client to be catalogued before checking the runtime snapshot.
-    wait_for_event(&bridge.events, |event| {
-        matches!(event, BridgeEvent::PluginGallery(bridge::PluginGalleryUpdate::Clients(ids))
-            if ids.contains("local-example"))
-    });
+    // Only a compatible client is offered for approval.
+    if compatible {
+        wait_for_event(&bridge.events, |event| {
+            matches!(event, BridgeEvent::PluginGallery(bridge::PluginGalleryUpdate::Clients(ids))
+                if ids.contains("local-example"))
+        });
+    }
     wait_for_event(&bridge.events, |event| {
         let BridgeEvent::PluginPanelsUpdated { plugins } = event else {
             return false;
         };
+        let plugin = plugins.iter().find(|p| p.plugin_id == "local-example");
+        if !compatible {
+            // Compatibility is reported even before approval.
+            return plugin.is_some_and(|p| p.error.is_some() && p.panels.is_empty());
+        }
         assert!(
-            plugins
-                .iter()
-                .all(|plugin| plugin.plugin_id != "local-example"),
+            plugin.is_none(),
             "an unapproved client must not start even with its panel open"
         );
         true
@@ -242,6 +249,7 @@ async fn start_counter_bridge(
         .send(BridgeCommand::SetPluginApprovals {
             server_id,
             allowed: ["local-example".to_owned()].into(),
+            bypass: false,
         })
         .expect("approve the counter on this server");
 
@@ -259,7 +267,7 @@ async fn palette_selection_opens_counter_tab() {
     write_plugin_test_config(&home);
     let root = tempfile::tempdir().unwrap();
     let path = copy_local_plugin(&root.path().join("local-example"));
-    let (daemon, bridge, _) = start_counter_bridge(&home, &path).await;
+    let (daemon, bridge, _) = start_counter_bridge(&home, &path, true).await;
     let plugin = wait_for_counter_plugin(&bridge.events, "RPC counter: 0", false);
 
     // Forward just the panel request to Rune, keeping the fixture workspace selected.
@@ -313,7 +321,7 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
     write_plugin_test_config(&home);
     let plugin_root = tempfile::tempdir().expect("temporary plugin root");
     let plugin_path = copy_local_plugin(&plugin_root.path().join("local-example"));
-    let (daemon, bridge, workspace_name) = start_counter_bridge(&home, &plugin_path).await;
+    let (daemon, bridge, workspace_name) = start_counter_bridge(&home, &plugin_path, true).await;
 
     let initial_plugin = settle_counter_plugin(
         &bridge.events,
@@ -405,7 +413,7 @@ async fn app_requirements_gate_client_evaluation() {
         .unwrap();
     };
     write_requirements(serde_json::json!({"paseo": "<0.23.0", "app": ">=99.0.0"}));
-    let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path).await;
+    let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path, false).await;
 
     let expect_blocked = |expected: &str| {
         wait_for_event(&bridge.events, |event| {
@@ -493,7 +501,7 @@ export default function contribute(client) {
 "#,
     )
     .unwrap();
-    let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path).await;
+    let (daemon, bridge, _) = start_counter_bridge(&home, &plugin_path, true).await;
     wait_for_counter_plugin(&bridge.events, "live:mixed1,0,254readylive:0,255", false);
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;

@@ -499,7 +499,9 @@ fn plugin_screen(
     chrome: Chrome,
 ) -> El {
     let lang = state.settings.lang();
-    let (title, body) = crate::plugin_view::screen_content(state, route, t);
+    let (screen_title, body) = crate::plugin_view::screen_content(state, route, t);
+    let item = crate::plugin_view::screen_sidebar_item(state, route);
+    let title = item.map_or(screen_title, |item| item.title.clone());
     let sidebar_visible = state.sidebar_visible();
     let mut header = row()
         .key("plugin-screen-header")
@@ -520,6 +522,20 @@ fn plugin_screen(
     if !sidebar_visible {
         header.push_child(sidebar::sidebar_toggle(state, t));
         header.push_child(sidebar::connection_status(state, t));
+    }
+    if let Some(source) = item.and_then(|item| item.icon.as_ref()) {
+        // Upstream `HeaderIconBadge`: a header button's slot without the button.
+        header.push_child(
+            el().key("plugin-screen-icon")
+                .size(metrics::HEADER_BUTTON, metrics::HEADER_BUTTON)
+                .center()
+                .child(crate::plugin_icons::glyph(
+                    state,
+                    Some(source),
+                    metrics::ICON_MD,
+                    t.foreground_muted,
+                )),
+        );
     }
     header.push_child(
         text(title.clone())

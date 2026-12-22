@@ -2318,6 +2318,7 @@ mod tests {
         state
             .plugin_runtime_snapshots
             .push(crate::state::PluginRuntimeSnapshot {
+                sidebar_items: Vec::new(),
                 row_badges: Vec::new(),
                 plugin_id: "tracker".into(),
                 error: None,

@@ -5,7 +5,8 @@ use paseo_plugin_ui::{
     ComposerPillBehavior, ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface,
     HostComponentKind, NeutralNode, NeutralUiTree, PluginIcon,
 };
-use rune::{El, col, el, icon, text};
+use rune::{Color, El, Shadow, Spring, SpringPair, Transition, Tx, col, el, icon, text};
+use rune_kit::headless::{FloatingPlacement, Tooltip};
 use rune_kit::{Menu, MenuEntry, MenuItem, Placement, Popover};
 
 use super::composer::pill;
@@ -47,7 +48,6 @@ pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut 
 struct Look<'a> {
     glyph: El,
     label: &'a str,
-    title: Option<&'a str>,
     accessible: &'a str,
     disabled: bool,
     raised: bool,
@@ -67,9 +67,6 @@ fn plugin_pill(key: String, look: Look<'_>, t: &Theme) -> El {
                 .clip_rounded(0.0)
                 .child(look.glyph),
         );
-    if let Some(title) = look.title {
-        element = element.help(title.to_owned());
-    }
     if !look.label.is_empty() {
         element.push_child(
             text(look.label.to_owned())
@@ -91,6 +88,58 @@ fn plugin_pill(key: String, look: Look<'_>, t: &Theme) -> El {
         return element.disabled(true).opacity(0.5);
     }
     element.focusable(true).hover_fill(t.surface2)
+}
+
+/// Upstream `Tooltip` around a pill: its title, over it as soon as the pointer or keyboard focus
+/// arrives. `El::help` would leave a macOS window to AppKit's own delayed tooltips.
+fn with_tooltip(
+    state: &State,
+    key: &str,
+    title: &str,
+    pill: El,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let (hovered, focused) = (key.to_owned(), key.to_owned());
+    let fade = Spring::new(0.08, 0.0);
+    let (blur, alpha) = if t.dark { (8.0, 0.2) } else { (16.0, 0.04) };
+    Tooltip::new(key)
+        .trigger(pill)
+        .open(state.plugin_pills.hinted.as_deref() == Some(key))
+        .floating(FloatingPlacement::new(Placement::Top).gap(6.0))
+        .label(title)
+        // The title already names the pill.
+        .describe_trigger(false)
+        .on_trigger_hover(move |state: &mut State, inside, _: &mut Tx| {
+            state.hint_plugin_pill(&hovered, inside);
+        })
+        .on_trigger_focus(move |state: &mut State, inside, tx: &mut Tx| {
+            state.hint_plugin_pill(&focused, inside && tx.focus_visible());
+        })
+        .content_with(|| {
+            col()
+                .max_w(280.0)
+                .px(9.0)
+                .py(5.0)
+                .radius(12.0)
+                .border(1.0, t.border_accent)
+                .fill(theme::kit(t.dark).c.layer_01)
+                .box_shadow(Shadow {
+                    y: 4.0,
+                    blur,
+                    color: Color::BLACK.alpha(alpha),
+                    ..Shadow::default()
+                })
+                .transition(Transition::opacity().springs(SpringPair::new(fade, fade)))
+                .child(
+                    text(title.to_owned())
+                        .font(type_scale::sm())
+                        .color(t.foreground)
+                        .a11y_hidden()
+                        .wrap(),
+                )
+        })
+        .build(layer)
 }
 
 fn spinner(key: &str, state: &State, t: &Theme) -> El {
@@ -148,7 +197,6 @@ fn button_pill(
         Look {
             glyph,
             label: contribution.label.as_deref().unwrap_or(&contribution.title),
-            title: Some(&contribution.title),
             accessible: &contribution.title,
             disabled,
             raised: open.is_some(),
@@ -161,6 +209,7 @@ fn button_pill(
         let pill_key = contribution.key.clone();
         let is_open = open.is_some();
         trigger = trigger.on_press(move |state: &mut State| {
+            state.plugin_pills.hinted = None;
             if !opens {
                 press_plugin_composer_pill(state, &plugin_id, &pill_key, &[]);
             } else if is_open {
@@ -178,7 +227,7 @@ fn button_pill(
         Some(ComposerSurface::PillPopover { path, .. }) => path.as_slice(),
         _ => &[],
     };
-    match &contribution.behavior {
+    let pill = match &contribution.behavior {
         ComposerPillBehavior::Action => trigger,
         // A menu item can open a popover: it takes the menu's place over the same pill.
         behavior if behavior_at(behavior, path) == Some(&ComposerPillBehavior::Popover) => popover(
@@ -217,7 +266,8 @@ fn button_pill(
             menu.on_close(|state: &mut State| state.close_plugin_pill())
                 .build(&theme::kit(t.dark), layer)
         }
-    }
+    };
+    with_tooltip(state, &key, &contribution.title, pill, t, layer)
 }
 
 struct MenuOwner<'a> {
@@ -404,6 +454,7 @@ fn item_pills(
         let anchored = anchor == Some(index);
         let NeutralNode::Element {
             component: HostComponentKind::ComposerPill,
+            props,
             ..
         } = node
         else {
@@ -415,10 +466,15 @@ fn item_pills(
             continue;
         };
         let trigger = kit_pill(state, plugin, tree, node, key.clone(), title, anchored, t);
-        pills.push(if anchored {
+        let pill = if anchored {
             popover(state, plugin, open, title, &key, trigger, t, layer)
         } else {
             trigger
+        };
+        let hint = props.get("title").and_then(serde_json::Value::as_str);
+        pills.push(match hint {
+            Some(hint) => with_tooltip(state, &key, hint, pill, t, layer),
+            None => pill,
         });
     }
 }
@@ -467,7 +523,6 @@ fn kit_pill(
         Look {
             glyph,
             label: string("label").unwrap_or_default(),
-            title: string("title"),
             accessible: accessibility_label.as_deref().unwrap_or(item_title),
             disabled,
             raised,

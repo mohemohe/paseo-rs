@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use paseo_plugin_ui::PluginIcon;
 use rune::{Color, El, Image, el, icon};
 
@@ -27,6 +28,8 @@ pub(crate) struct GlyphCache {
     snapshots: RefCell<HashMap<String, HashMap<String, String>>>,
     scale: Cell<f32>,
     images: RefCell<HashMap<Key, (Image, bool)>>,
+    /// `Image` data URIs by hash; `None` for a source that is not one.
+    sources: RefCell<HashMap<u64, (Option<Image>, bool)>>,
 }
 
 pub(crate) fn snapshot_icons<M>(
@@ -115,6 +118,15 @@ fn resolve_agent_provider(
     })
 }
 
+/// The decoded picture of an `Image` whose source is a data URI. Remote sources are not fetched.
+pub(crate) fn source_image(uri: &str) -> Option<Image> {
+    FRAME.with_borrow(|frame| {
+        let frame = frame.as_ref()?;
+        let image = frame.glyphs.source(&frame.images, uri)?;
+        (image.is_ready() && image.error().is_none()).then_some(image)
+    })
+}
+
 impl GlyphCache {
     pub(crate) fn replace_snapshot(&self, host: &str, icons: HashMap<String, String>) {
         self.snapshots.borrow_mut().insert(host.to_owned(), icons);
@@ -125,6 +137,22 @@ impl GlyphCache {
         self.images
             .borrow_mut()
             .retain(|_, (_, used)| std::mem::take(used));
+        self.sources
+            .borrow_mut()
+            .retain(|_, (_, used)| std::mem::take(used));
+    }
+
+    fn source(&self, cache: &rune::ImageCache, uri: &str) -> Option<Image> {
+        let mut hash = DefaultHasher::new();
+        uri.hash(&mut hash);
+        let mut sources = self.sources.borrow_mut();
+        let (image, used) = sources.entry(hash.finish()).or_insert_with(|| {
+            let bytes = crate::timeline_images::data_payload(uri)
+                .and_then(|data| STANDARD.decode(data).ok());
+            (bytes.map(|bytes| cache.load(bytes)), true)
+        });
+        *used = true;
+        image.clone()
     }
 
     fn image(&self, cache: &rune::ImageCache, svg: &str, size: f32, ink: Color) -> Image {
@@ -299,6 +327,29 @@ mod tests {
             panic!("invalid raster")
         };
         assert_eq!(symbol.name, icons::BLOCKS.name);
+    }
+
+    #[test]
+    fn source_images_decode_data_uris_only() {
+        let state = State::default();
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        state.plugin_icons.begin_frame(1.);
+        let cache = &state.compose.image_cache;
+        let image = state.plugin_icons.source(cache, png).unwrap();
+        assert_eq!(image.wait(), Ok([1, 1]));
+        for other in ["https://example.com/a.png", "data:image/png;base64,?"] {
+            assert!(state.plugin_icons.source(cache, other).is_none());
+        }
+        let shown = std::cell::Cell::new(false);
+        let _ = with_frame(&state, || {
+            shown.set(source_image(png).is_some());
+            el()
+        });
+        assert!(shown.get());
+        // Unused for a whole frame, so the second one releases it.
+        state.plugin_icons.begin_frame(1.);
+        state.plugin_icons.begin_frame(1.);
+        assert!(state.plugin_icons.sources.borrow().is_empty());
     }
 
     #[test]

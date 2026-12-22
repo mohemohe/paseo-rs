@@ -294,6 +294,9 @@ impl Workspace {
 pub struct PluginScreenRoute {
     pub plugin_id: String,
     pub screen_id: String,
+    /// The pre-0.11 `addSidebarItem` row that opened the screen (upstream's `/sidebar/<id>`
+    /// route): its title and icon head the page.
+    pub sidebar_item: Option<String>,
     pub params: BTreeMap<String, String>,
 }
 
@@ -1584,6 +1587,8 @@ pub struct PluginRuntimeSnapshot {
     pub last_shutdown_cleanup_invoked: bool,
     pub timeline: std::collections::BTreeMap<PluginRowKey, PluginRowSnapshot>,
     pub panels: Vec<PluginWorkspacePanelSnapshot>,
+    /// The pre-0.11 `addSidebarItem` rows, which the sidebar draws itself.
+    pub sidebar_items: Vec<paseo_plugin_ui::PluginLegacySidebarItem>,
     pub row_badges: Vec<PluginRowBadgeSnapshot>,
     pub diagnostics: Vec<PluginUiDiagnostic>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
@@ -2182,6 +2187,7 @@ pub struct State {
     pub(crate) plugin_approval_queue: Vec<PluginApprovalRequest>,
     plugin_approval_next_id: u64,
     plugin_approval_completed: usize,
+    pub(crate) confirm_plugin_approval_bypass: bool,
     pub plugin_registry: Option<Vec<PluginRegistryEntry>>,
     pub plugins_enabled: Option<bool>,
     pub plugin_updates: std::collections::HashMap<String, paseo_protocol::PluginUpdatePreview>,
@@ -2682,6 +2688,7 @@ impl Default for State {
             plugin_approval_queue: Vec::new(),
             plugin_approval_next_id: 1,
             plugin_approval_completed: 0,
+            confirm_plugin_approval_bypass: false,
             plugin_registry: None,
             plugins_enabled: None,
             plugin_updates: Default::default(),
@@ -3203,12 +3210,19 @@ impl State {
     }
 
     pub(crate) fn open_plugin_screen(&mut self, route: PluginScreenRoute) {
+        self.row_menu = None;
+        self.open_menu = None;
+        let page = Page::PluginScreen(route);
+        // Pressing the shown page's row again must not make closing it reopen it.
+        if self.page == page {
+            return;
+        }
         if !matches!(self.page, Page::PluginScreen(_)) {
             self.plugin_back_stack.clear();
         }
         self.close_remote_agent();
         self.plugin_back_stack
-            .push(std::mem::replace(&mut self.page, Page::PluginScreen(route)));
+            .push(std::mem::replace(&mut self.page, page));
         self.sync_settings_screen();
     }
 
@@ -3391,8 +3405,33 @@ impl State {
                 .any(|field| field.to_lowercase().contains(&query))
     }
 
+    /// The decision in effect, or `None` while unreviewed or bypassed (upstream
+    /// `getEffectiveDecision`).
     pub fn plugin_approval(&self, plugin_id: &str) -> Option<bool> {
+        if self.prefs.plugin_approval_bypass() {
+            return None;
+        }
         self.prefs.plugin_approval(host_id(self)?, plugin_id)
+    }
+
+    /// Whether the plugin's client code may run (upstream `isApproved`).
+    pub fn plugin_allowed(&self, plugin_id: &str) -> bool {
+        self.prefs.plugin_approval_bypass() || self.plugin_approval(plugin_id) == Some(true)
+    }
+
+    /// Compatibility errors show before approval; the plugin has not run any code.
+    fn plugin_snapshot_visible(&self, plugin: &PluginRuntimeSnapshot) -> bool {
+        self.plugin_allowed(&plugin.plugin_id)
+            || plugin
+                .error
+                .as_deref()
+                .is_some_and(crate::plugin_panel::is_app_requirement_error)
+    }
+
+    pub fn set_plugin_approval_bypass(&mut self, enabled: bool) {
+        self.prefs.set_plugin_approval_bypass(enabled);
+        self.reconcile_plugin_approvals();
+        self.sync_plugin_approvals();
     }
 
     /// The prompt currently at the front of the approval queue, or `None` when idle.
@@ -3416,6 +3455,10 @@ impl State {
             self.clear_plugin_approval_pending();
             return;
         };
+        if self.prefs.plugin_approval_bypass() {
+            self.clear_plugin_approval_pending();
+            return;
+        }
         let promptable: Vec<String> = self
             .plugins
             .iter()
@@ -3508,21 +3551,22 @@ impl State {
         let Some(server_id) = host_id(self).map(str::to_owned) else {
             return;
         };
-        let allowed = self.prefs.approved_plugin_ids(&server_id);
+        let bypass = self.prefs.plugin_approval_bypass();
+        let approved = self.prefs.approved_plugin_ids(&server_id);
+        let allowed = |id: &String| bypass || approved.contains(id);
         // A revoked plugin must also lose its open panels, including in inactive workspaces.
-        self.plugin_runtime_details
-            .retain(|id, _| allowed.contains(id));
+        self.plugin_runtime_details.retain(|id, _| allowed(id));
         self.plugin_surfaces
-            .retain(|panel| allowed.contains(&panel.plugin_id));
-        self.plugin_runtime_snapshots
-            .retain(|plugin| allowed.contains(&plugin.plugin_id));
+            .retain(|panel| allowed(&panel.plugin_id));
+        let mut snapshots = std::mem::take(&mut self.plugin_runtime_snapshots);
+        snapshots.retain(|plugin| self.plugin_snapshot_visible(plugin));
+        self.plugin_runtime_snapshots = snapshots;
         self.sync_settings_screen();
         for tabs in self.explorer_agent_tabs.values_mut() {
-            tabs.retain(|(id, _)| allowed.contains(id));
+            tabs.retain(|(id, _)| allowed(id));
         }
         let had_plugin = self.explorer_panels.contains_key(&self.selected_workspace);
-        self.explorer_panels
-            .retain(|_, (id, _)| allowed.contains(id));
+        self.explorer_panels.retain(|_, (id, _)| allowed(id));
         if had_plugin && !self.explorer_panels.contains_key(&self.selected_workspace) {
             self.ensure_explorer_root();
         }
@@ -3534,7 +3578,7 @@ impl State {
                 pane.slots.retain(|tab| {
                     !matches!(tab,
                         WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {plugin_id, ..})
-                        if !allowed.contains(plugin_id)
+                        if !allowed(plugin_id)
                     )
                 });
                 changed |= previous != pane.slots.len();
@@ -3551,7 +3595,11 @@ impl State {
             self.sync_composer_owner();
         }
         if let Some(commands) = &self.bridge_commands {
-            let _ = commands.send(BridgeCommand::SetPluginApprovals { server_id, allowed });
+            let _ = commands.send(BridgeCommand::SetPluginApprovals {
+                server_id,
+                allowed: approved,
+                bypass,
+            });
         }
     }
 
@@ -3681,7 +3729,7 @@ impl State {
             }
             RuntimeDetails(id, pending) => {
                 if let Some(details) = pending.take(&id)
-                    && (host_id(self).is_none() || self.plugin_approval(&id) == Some(true))
+                    && (host_id(self).is_none() || self.plugin_allowed(&id))
                 {
                     self.plugin_runtime_details.insert(id, details);
                 }
@@ -3897,7 +3945,7 @@ impl State {
             // A snapshot queued before a denial must not bring back a panel or pill.
             let mut snapshots = snapshots;
             if host_id(self).is_some() {
-                snapshots.retain(|plugin| self.plugin_approval(&plugin.plugin_id) == Some(true));
+                snapshots.retain(|plugin| self.plugin_snapshot_visible(plugin));
             }
             let previous = self.explorer_tab();
             self.plugin_runtime_details
@@ -8530,7 +8578,7 @@ pub(crate) fn open_requested_panel(
     agent_panel: bool,
     location: &str,
 ) {
-    if host_id(state).is_some() && state.plugin_approval(plugin_id) != Some(true) {
+    if host_id(state).is_some() && !state.plugin_allowed(plugin_id) {
         return;
     }
     // The legacy command helper implicitly operates on the selected workspace.

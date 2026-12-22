@@ -1,7 +1,14 @@
 use super::*;
+use crate::view::action_button;
+use rune_kit::{Dialog, Kit};
 
-pub(super) fn general_page(state: &State, t: &Theme) -> El {
+pub(super) fn general_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
+    if state.confirm_plugin_approval_bypass {
+        plugin_bypass_dialog(lang, t, kit, layer);
+    }
+    let bypass = state.prefs.plugin_approval_bypass();
+    let bypass_label = tr(lang, "確認せずにプラグインを実行");
     let current = match state.settings.language.as_str() {
         "en" => "en",
         "ja" => "ja",
@@ -36,12 +43,33 @@ pub(super) fn general_page(state: &State, t: &Theme) -> El {
         .child(
             section("settings-general-section", tr(lang, "一般"), t).child(card(
                 "settings-general-card",
-                vec![setting_row(
-                    label,
-                    Some(tr(lang, "アプリの言語").to_owned()),
-                    Some(control),
-                    t,
-                )],
+                vec![
+                    setting_row(
+                        label,
+                        Some(tr(lang, "アプリの言語").to_owned()),
+                        Some(control),
+                        t,
+                    ),
+                    setting_row(
+                        bypass_label,
+                        Some(tr(lang, "接続中のどのホストも Paseo 内でプラグインコードを実行し、他のホストにアクセスできます").to_owned()),
+                        Some(switch(
+                            "settings-plugin-execution-bypass",
+                            bypass_label,
+                            bypass,
+                            false,
+                            t,
+                            move |state| {
+                                if bypass {
+                                    state.set_plugin_approval_bypass(false);
+                                } else {
+                                    state.confirm_plugin_approval_bypass = true;
+                                }
+                            },
+                        )),
+                        t,
+                    ),
+                ],
                 t,
             )),
         )
@@ -51,7 +79,7 @@ pub(super) fn general_page(state: &State, t: &Theme) -> El {
                 vec![setting_row(
                     tr(lang, "セットアップ"),
                     Some(tr(lang, "ようこそガイドをもう一度開く").to_owned()),
-                    Some(crate::view::action_button(
+                    Some(action_button(
                         "settings-setup-show",
                         tr(lang, "表示"),
                         tr(lang, "表示"),
@@ -65,6 +93,64 @@ pub(super) fn general_page(state: &State, t: &Theme) -> El {
                 t,
             )),
         )
+}
+
+fn plugin_bypass_dialog(lang: Lang, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let title = tr(lang, "確認せずにプラグインを実行しますか？");
+    let cancel = tr(lang, "キャンセル");
+    let confirm = tr(lang, "オンにする");
+    let dismiss = |s: &mut State| s.confirm_plugin_approval_bypass = false;
+    let actions = row()
+        .gap(8.0)
+        .child(action_button(
+            "plugin-execution-bypass-cancel",
+            cancel,
+            cancel,
+            true,
+            t.surface3,
+            t.foreground,
+            move |s, _| dismiss(s),
+        ))
+        .child(action_button(
+            "plugin-execution-bypass-confirm",
+            confirm,
+            confirm,
+            true,
+            t.destructive,
+            Color::WHITE,
+            move |s, _| {
+                dismiss(s);
+                s.set_plugin_approval_bypass(true);
+            },
+        ));
+    Dialog::new("plugin-execution-bypass-confirm-modal", title)
+        .open(true)
+        .width(460.0)
+        .fit()
+        .header(false)
+        .child(
+            col()
+                .w_full()
+                .padding(20.0)
+                .gap(12.0)
+                .child(
+                    text(title)
+                        .w_full()
+                        .wrap()
+                        .font(type_scale::xl())
+                        .color(t.foreground),
+                )
+                .child(
+                    text(tr(lang, "接続中のどのホストも Paseo 内でプラグインコードを実行し、接続中の他のホストにアクセスできます。接続するすべてのホストを信頼する場合にのみオンにしてください。"))
+                        .w_full()
+                        .wrap()
+                        .font(type_scale::base())
+                        .color(t.foreground_muted),
+                ),
+        )
+        .footer(actions)
+        .on_close(dismiss)
+        .build(kit, layer);
 }
 
 #[cfg(test)]

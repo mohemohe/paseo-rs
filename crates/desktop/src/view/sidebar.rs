@@ -236,17 +236,24 @@ pub(crate) fn nav_row_with_icon(
 
 /// The plugins' sidebar items (upstream `SidebarNavRows`), or `None` when there are none.
 fn nav_rows(state: &State, t: &Theme) -> Option<El> {
-    // Follow installation order, retaining registration order within each plugin.
-    let mut items: Vec<_> = state
+    // Follow installation order. Within a plugin its `addSidebarItem` rows lead, each kind in
+    // registration order.
+    let legacy = state.plugin_runtime_snapshots.iter().flat_map(|plugin| {
+        plugin.sidebar_items.iter().map(|item| {
+            let row = crate::plugin_view::legacy_sidebar_item(state, &plugin.plugin_id, item, t);
+            (&plugin.plugin_id, row)
+        })
+    });
+    let items = state
         .plugin_surfaces
         .iter()
         .filter(|panel| panel.location == "sidebar")
-        .collect();
-    items.sort_by_key(|panel| state.plugins.iter().position(|p| p.id == panel.plugin_id));
-    let rows: Vec<_> = items
-        .into_iter()
-        .filter_map(|panel| crate::plugin_view::sidebar_item(state, panel, t))
-        .collect();
+        .filter_map(|panel| {
+            let row = crate::plugin_view::sidebar_item(state, panel, t)?;
+            Some((&panel.plugin_id, row))
+        });
+    let mut rows: Vec<_> = legacy.chain(items).collect();
+    rows.sort_by_key(|(id, _)| state.plugins.iter().position(|p| p.id == **id));
     (!rows.is_empty()).then(|| {
         col()
             .key("sidebar-nav")
@@ -254,7 +261,7 @@ fn nav_rows(state: &State, t: &Theme) -> Option<El> {
             .px(8.0)
             .pb(6.0)
             .gap(2.0)
-            .children(rows)
+            .children(rows.into_iter().map(|(_, row)| row))
     })
 }
 

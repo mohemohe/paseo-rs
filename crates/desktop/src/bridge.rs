@@ -905,6 +905,7 @@ pub enum BridgeCommand {
     SetPluginApprovals {
         server_id: String,
         allowed: BTreeSet<String>,
+        bypass: bool,
     },
     /// Enable one installed plugin after an explicit user action.
     EnablePlugin {
@@ -2993,6 +2994,14 @@ pub enum BridgeEvent {
         agent_id: Option<String>,
         agent_panel: bool,
         location: String,
+    },
+    OpenPluginAgent {
+        agent_id: String,
+        server_id: String,
+    },
+    OpenPluginWorkspace {
+        workspace_id: String,
+        server_id: String,
     },
     OpenPluginBrowser {
         plugin_id: String,
@@ -8924,9 +8933,9 @@ async fn run_connected(
                                 );
                             }
                         }
-                        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed }) => {
+                        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed, bypass }) => {
                             if server_id == checkout_connector.manager_id && let Some(supervisor) = &plugin_panels {
-                                supervisor.send(PluginPanelCommand::SetPluginApprovals(allowed));
+                                supervisor.send(PluginPanelCommand::SetPluginApprovals { allowed, bypass });
                             }
                         }
                         Ok(BridgeCommand::RefreshPlugins) => {

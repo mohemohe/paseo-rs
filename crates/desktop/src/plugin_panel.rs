@@ -145,7 +145,10 @@ const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(900);
 pub(crate) enum PluginPanelCommand {
     TimelineRows(PluginRows),
     PluginsReplaced(Vec<PluginInstallation>),
-    SetPluginApprovals(BTreeSet<String>),
+    SetPluginApprovals {
+        allowed: BTreeSet<String>,
+        bypass: bool,
+    },
     PluginActionFinished {
         plugin_id: String,
         action: PluginActionKind,
@@ -484,6 +487,9 @@ struct SupervisorState {
     waker: BridgeWaker,
     plugins: BTreeMap<String, PluginInstallation>,
     approved_plugins: BTreeSet<String>,
+    bypass_approvals: bool,
+    // Reported even before approval, but never started.
+    incompatible_plugins: BTreeSet<String>,
     entries: BTreeMap<String, RuntimeEntry>,
     pending_details: PendingRuntimeDetails,
     // A removed plugin can be reinstalled before its previous worker exits.
@@ -521,6 +527,8 @@ impl SupervisorState {
             settings: Arc::default(),
             plugins: BTreeMap::new(),
             approved_plugins: BTreeSet::new(),
+            bypass_approvals: false,
+            incompatible_plugins: BTreeSet::new(),
             entries: BTreeMap::new(),
             pending_details: PendingRuntimeDetails::default(),
             pending_shutdowns: BTreeMap::new(),
@@ -571,9 +579,10 @@ impl SupervisorState {
                 self.emit_snapshot();
             }
             PluginPanelCommand::PluginsReplaced(plugins) => self.replace_plugins(plugins),
-            PluginPanelCommand::SetPluginApprovals(approved) => {
-                if self.approved_plugins != approved {
-                    self.approved_plugins = approved;
+            PluginPanelCommand::SetPluginApprovals { allowed, bypass } => {
+                if self.approved_plugins != allowed || self.bypass_approvals != bypass {
+                    self.approved_plugins = allowed;
+                    self.bypass_approvals = bypass;
                     self.reconcile_plugins();
                 }
             }
@@ -739,7 +748,9 @@ impl SupervisorState {
             .filter(|plugin| {
                 plugin.enabled
                     && plugin.status == PluginStatus::Running
-                    && self.approved_plugins.contains(&plugin.id)
+                    && (self.bypass_approvals
+                        || self.approved_plugins.contains(&plugin.id)
+                        || self.incompatible_plugins.contains(&plugin.id))
             })
             .map(|plugin| plugin.id.clone())
             .collect()
@@ -753,7 +764,7 @@ impl SupervisorState {
         self.reconcile_plugins();
     }
 
-    fn reconcile_plugins(&mut self) {
+    fn sync_entries(&mut self) {
         let desired = self
             .desired_plugin_ids()
             .into_iter()
@@ -774,6 +785,10 @@ impl SupervisorState {
                 .entry(plugin_id.clone())
                 .or_insert_with(RuntimeEntry::empty);
         }
+    }
+
+    fn reconcile_plugins(&mut self) {
+        self.sync_entries();
         // Even before approval, settings needs the catalog to identify client plugins.
         if self.plugins.is_empty() && self.catalog_cache.is_empty() && !self.catalog_in_flight {
             self.emit_snapshot();
@@ -830,17 +845,22 @@ impl SupervisorState {
             self.fetch_catalog(true);
             return;
         }
+        // Only compatible client plugins ask for approval, as upstream does.
         // Hash-only responses can resolve to either an empty or a real client bundle.
-        let clients = catalog
-            .iter()
-            .filter(|entry| {
-                entry
-                    .client_bundle
-                    .as_ref()
-                    .is_some_and(|raw| !raw.is_empty())
-            })
-            .map(|entry| entry.id.as_str().to_owned())
-            .collect();
+        let mut clients = BTreeSet::new();
+        self.incompatible_plugins.clear();
+        for entry in &catalog {
+            if entry.client_bundle.as_deref().is_none_or(str::is_empty) {
+                continue;
+            }
+            let id = entry.id.as_str();
+            if check_app_requirements(lang, id, entry.requirements.as_ref()).is_ok() {
+                clients.insert(id.to_owned());
+            } else {
+                self.incompatible_plugins.insert(id.to_owned());
+            }
+        }
+        self.sync_entries();
         let _ = emit(
             &self.events,
             &self.waker,
@@ -1635,6 +1655,7 @@ impl SupervisorState {
                             BridgeEvent::OpenPluginScreen(PluginScreenRoute {
                                 plugin_id: plugin_id.clone(),
                                 screen_id,
+                                sidebar_item: None,
                                 params,
                             }),
                         );
@@ -1703,6 +1724,32 @@ impl SupervisorState {
                             entry.details.append_console(stream, message);
                             console_changed = true;
                         }
+                    }
+                    PluginUiEvent::OpenAgentRequested {
+                        agent_id,
+                        server_id,
+                    } => {
+                        let _ = emit(
+                            &self.events,
+                            &self.waker,
+                            BridgeEvent::OpenPluginAgent {
+                                agent_id,
+                                server_id: server_id.unwrap_or_else(|| self.server_id.clone()),
+                            },
+                        );
+                    }
+                    PluginUiEvent::OpenWorkspaceRequested {
+                        workspace_id,
+                        server_id,
+                    } => {
+                        let _ = emit(
+                            &self.events,
+                            &self.waker,
+                            BridgeEvent::OpenPluginWorkspace {
+                                workspace_id,
+                                server_id: server_id.unwrap_or_else(|| self.server_id.clone()),
+                            },
+                        );
                     }
                     PluginUiEvent::OpenBrowserRequested {
                         url,
@@ -1834,6 +1881,7 @@ impl SupervisorState {
                         }))
                         .cloned()
                         .collect(),
+                    sidebar_items: contributions.legacy_sidebar_items,
                     row_badges: contributions
                         .workspace_row_badge_items
                         .into_iter()
@@ -2397,13 +2445,17 @@ mod tests {
         state.catalog_loaded(vec![catalog_entry("unreviewed")]);
         assert!(state.entries.is_empty());
 
-        state.process_command(PluginPanelCommand::SetPluginApprovals(BTreeSet::from([
-            ID.into()
-        ])));
+        state.process_command(PluginPanelCommand::SetPluginApprovals {
+            allowed: BTreeSet::from([ID.into()]),
+            bypass: false,
+        });
         state.catalog_loaded(vec![catalog_entry("allowed")]);
         assert!(state.entries[ID].runtime.is_some());
 
-        state.process_command(PluginPanelCommand::SetPluginApprovals(BTreeSet::new()));
+        state.process_command(PluginPanelCommand::SetPluginApprovals {
+            allowed: BTreeSet::new(),
+            bypass: false,
+        });
         assert!(state.pending_shutdowns.contains_key(ID));
         state.catalog_loaded(vec![catalog_entry("denied")]);
         assert!(state.entries.is_empty());
@@ -3202,6 +3254,59 @@ mod tests {
                 .unwrap()
                 .contains("含まれていません")
         );
+    }
+
+    #[test]
+    fn incompatible_plugin_reports_its_error_without_asking_for_approval() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.replace_plugins(vec![plugin()]);
+        let clients = || {
+            updates.try_iter().find_map(|event| match event {
+                BridgeEvent::PluginGallery(PluginGalleryUpdate::Clients(ids)) => Some(ids),
+                _ => None,
+            })
+        };
+        let mut entry = catalog_entry("incompatible");
+        entry.requirements = Some(PluginRequirements {
+            app: Some(">=99.0.0".into()),
+            paseo: None,
+        });
+        state.catalog_loaded(vec![entry]);
+        assert_eq!(clients(), Some(BTreeSet::new()));
+        assert!(is_app_requirement_error(
+            state.entries[ID].error.as_deref().unwrap()
+        ));
+        assert!(state.entries[ID].runtime.is_none());
+
+        // A compatible update still waits for approval.
+        state.catalog_loaded(vec![catalog_entry("compatible")]);
+        assert_eq!(clients(), Some(BTreeSet::from([ID.into()])));
+        assert!(state.entries.is_empty());
+    }
+
+    #[test]
+    fn bypass_runs_blocked_plugins_until_it_is_turned_off() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.replace_plugins(vec![plugin()]);
+        let set = |bypass| PluginPanelCommand::SetPluginApprovals {
+            allowed: BTreeSet::new(),
+            bypass,
+        };
+        state.catalog_loaded(vec![catalog_entry("blocked")]);
+        assert!(state.entries.is_empty());
+
+        state.process_command(set(true));
+        state.catalog_loaded(vec![catalog_entry("bypass")]);
+        assert!(state.entries[ID].runtime.is_some());
+
+        state.process_command(set(false));
+        assert!(state.pending_shutdowns.contains_key(ID));
+        state.catalog_loaded(vec![catalog_entry("bypass")]);
+        assert!(state.entries.is_empty());
     }
 
     #[test]

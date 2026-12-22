@@ -5,13 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
+use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree, PluginLegacySidebarItem};
 use rune::{Align, Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use serde_json::Value;
 
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{
-    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot, PluginScreenRoute,
+    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, Page, PluginRuntimeSnapshot, PluginScreenRoute,
     PluginTextInputState, PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event,
     dispatch_plugin_ui_event_with_payload, increment_plugin_counter,
 };
@@ -136,6 +136,46 @@ pub(crate) fn screen_content(
             &palette,
         )])],
     )
+}
+
+/// The pre-0.11 `addSidebarItem` that opened `route`, whose title and icon head the page.
+pub(crate) fn screen_sidebar_item<'a>(
+    state: &'a State,
+    route: &PluginScreenRoute,
+) -> Option<&'a PluginLegacySidebarItem> {
+    let id = route.sidebar_item.as_ref()?;
+    state
+        .plugin_runtime_snapshots
+        .iter()
+        .find(|plugin| plugin.plugin_id == route.plugin_id)?
+        .sidebar_items
+        .iter()
+        .find(|item| &item.id == id)
+}
+
+/// An `addSidebarItem` row (upstream `LegacyPluginSidebarRow`): the app draws it, so it needs no
+/// component tree from the plugin.
+pub(crate) fn legacy_sidebar_item(
+    state: &State,
+    plugin_id: &str,
+    item: &PluginLegacySidebarItem,
+    t: &Theme,
+) -> El {
+    let route = PluginScreenRoute {
+        plugin_id: plugin_id.to_owned(),
+        screen_id: item.surface.clone(),
+        sidebar_item: Some(item.id.clone()),
+        params: BTreeMap::new(),
+    };
+    let active = matches!(&state.page, Page::PluginScreen(shown) if *shown == route);
+    let key = format!("sidebar-plugin-{plugin_id}-{}", item.id);
+    crate::view::nav_row_with_icon(&key, &item.title, active, t, |ink| {
+        item.icon
+            .as_ref()
+            .map(|icon| crate::plugin_icons::glyph(state, Some(icon), theme::metrics::ICON_MD, ink))
+    })
+    .expanded(active)
+    .on_press(move |state: &mut State| state.open_plugin_screen(route.clone()))
 }
 
 pub(crate) fn sidebar_item(
@@ -918,7 +958,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
                 crate::view::nav_row_with_icon(&path, label, active, &palette.theme, |ink| {
                     glyph.as_ref().map(|icon| {
-                        crate::plugin_icons::glyph(state, Some(icon), theme::metrics::ICON_SM, ink)
+                        crate::plugin_icons::glyph(state, Some(icon), theme::metrics::ICON_MD, ink)
                     })
                 })
                 .expanded(active)
@@ -1436,10 +1476,10 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 .enumerate()
                 .map(|(index, child)| neutral_node(child, child_context(index), depth + 1))
                 .collect();
-            if scroll
-                && let Some(content_style) = props
-                    .get("contentContainerStyle")
-                    .and_then(Value::as_object)
+            // A `ScrollView` keeps its content container while `scrollEnabled` is off.
+            if let Some(content_style) = props
+                .get("contentContainerStyle")
+                .and_then(Value::as_object)
             {
                 let content_style: BTreeMap<String, Value> = content_style
                     .iter()
@@ -1456,6 +1496,17 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 container.push_child(inner);
             } else {
                 container = container.children(content_children);
+            }
+            if let Some(image) = props
+                .get("src")
+                .and_then(|source| source.get("uri").unwrap_or(source).as_str())
+                .and_then(crate::plugin_icons::source_image)
+            {
+                let fit = match style_string(props, "resizeMode") {
+                    Some("contain" | "center") => rune::SurfaceFit::Fit,
+                    _ => rune::SurfaceFit::Fill,
+                };
+                container = container.pixels_fit(image.pixels(), fit);
             }
             if horizontal_scroll {
                 container.with_scroll_bar_x(&palette.theme)
@@ -3118,6 +3169,43 @@ mod tests {
         assert_eq!(translated[0], 14.0);
         let pinned = rt.presented("root-1").unwrap().0;
         assert_eq!((pinned[0], pinned[1]), (4.0, 5.0));
+    }
+
+    #[test]
+    fn content_container_style_applies_without_scrolling() {
+        for scroll in [true, false] {
+            let mut root = node(
+                HostComponentKind::View,
+                json!({"width": 80, "height": 60}),
+                vec![node(
+                    HostComponentKind::View,
+                    json!({"width": 10, "height": 10}),
+                    vec![],
+                )],
+            );
+            let NeutralNode::Element { props, .. } = &mut root else {
+                unreachable!()
+            };
+            props.insert("scrollEnabled".into(), json!(scroll));
+            props.insert("contentContainerStyle".into(), json!({"padding": 12}));
+            let tree = NeutralUiTree {
+                panel_id: "layout".into(),
+                instance_id: 1,
+                revision: 1,
+                root,
+            };
+            let mut rt = rune::Runtime::new(
+                tree,
+                |tree, _| {
+                    render_neutral_tree(tree, "test", &PluginPalette::new(theme::theme(true)))
+                },
+                (100.0, 100.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let child = rt.presented("root-0").unwrap().0;
+            assert_eq!((child[0], child[1]), (12.0, 12.0), "scroll {scroll}");
+        }
     }
 
     #[test]

@@ -1367,7 +1367,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 server_id,
             } => {
                 if crate::state::host_id(state) == Some(server_id.as_str())
-                    && state.plugin_approval(&plugin_id) == Some(true)
+                    && state.plugin_allowed(&plugin_id)
                     && state.workspaces.iter().any(|ws| ws.id == workspace_id)
                     && let Some(url) = crate::browser::validated_url(&url)
                 {
@@ -1377,12 +1377,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.open_browser_tab(Some(url));
                 }
             }
+            BridgeEvent::OpenPluginAgent {
+                agent_id,
+                server_id,
+            } => sidebar_actions::open_plugin_agent(state, &server_id, &agent_id),
+            BridgeEvent::OpenPluginWorkspace {
+                workspace_id,
+                server_id,
+            } => sidebar_actions::open_host_workspace(state, &server_id, &workspace_id),
             BridgeEvent::OpenPluginUrl(url) => sidebar_actions::open_plugin_link(state, tx, &url),
-            BridgeEvent::OpenPluginScreen(route) => {
-                state.row_menu = None;
-                state.open_menu = None;
-                state.open_plugin_screen(route);
-            }
+            BridgeEvent::OpenPluginScreen(route) => state.open_plugin_screen(route),
             BridgeEvent::PluginComposer(event) => state.apply_plugin_composer(event),
             BridgeEvent::OpenPluginSettings {
                 plugin_id,
@@ -1958,6 +1962,61 @@ mod host_tests {
         assert_eq!(rt.state.selected_workspace, target);
         assert_eq!(rt.state.browsers.len(), 1);
         assert_eq!(rt.state.browsers.values().next().unwrap().url, url);
+    }
+
+    #[test]
+    fn plugin_navigation_opens_agents_and_workspaces() {
+        use crate::state::Page;
+        let mut state = State::default();
+        crate::scenes::live_plugin_panel_scene(&mut state);
+        let (target, agent) = state
+            .workspaces
+            .iter()
+            .filter(|ws| ws.id != state.selected_workspace)
+            .find_map(|ws| Some((ws.id.clone(), ws.agents.first()?.id.clone())))
+            .unwrap();
+        let original = state.selected_workspace.clone();
+        let host = crate::state::displayed_host_id(&state);
+        let (events, incoming) = std::sync::mpsc::channel();
+        state.bridge_events = Some(incoming);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let send = |rt: &mut Runtime<State>, event: BridgeEvent| {
+            rt.state.page = Page::History;
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                poll(state, 0.0, tx);
+            });
+        };
+        let open_agent = |server_id: &str, agent_id: &str| BridgeEvent::OpenPluginAgent {
+            agent_id: agent_id.into(),
+            server_id: server_id.into(),
+        };
+        send(&mut rt, open_agent(&host, &agent));
+        assert_eq!(rt.state.page, Page::Workspace);
+        assert_eq!(rt.state.selected_workspace, target);
+        assert_eq!(rt.state.selected_agent, agent);
+
+        send(
+            &mut rt,
+            BridgeEvent::OpenPluginWorkspace {
+                workspace_id: original.clone(),
+                server_id: host.clone(),
+            },
+        );
+        assert_eq!(rt.state.page, Page::Workspace);
+        assert_eq!(rt.state.selected_workspace, original);
+
+        send(&mut rt, open_agent(&host, "missing"));
+        assert!(rt.state.visible_error.take().is_some());
+        assert_eq!(rt.state.selected_workspace, original);
+
+        send(&mut rt, open_agent("peer", "agent-review"));
+        assert_eq!(rt.state.page, Page::Workspace);
+        let remote = rt.state.remote_agent.as_ref().unwrap();
+        assert_eq!(
+            (remote.server_id.as_str(), remote.agent_id.as_str()),
+            ("peer", "agent-review")
+        );
     }
 
     #[test]

@@ -62,6 +62,8 @@ pub(crate) struct PluginPills {
     open: Option<OpenPill>,
     /// The item pill pressed last: a popover its press opens is anchored to it.
     pressed: Option<String>,
+    /// The key of the pill whose tooltip shows: the pointer or keyboard focus is on it.
+    pub(crate) hinted: Option<String>,
     /// The mount last sent to the supervisor of this connection.
     sent: std::cell::RefCell<ComposerMount>,
 }
@@ -199,6 +201,7 @@ impl State {
         anchor: Option<String>,
     ) {
         set_open_menu(self, Some(ShellMenu::PluginPill));
+        self.plugin_pills.hinted = None;
         self.plugin_pills.open = Some(OpenPill {
             plugin_id: plugin_id.to_owned(),
             agent_id: self.selected_agent.clone(),
@@ -207,7 +210,18 @@ impl State {
         });
     }
 
+    /// The pointer or keyboard focus came to a pill or left it. Like upstream's, a pill's tooltip
+    /// stays away while a panel is open.
+    pub(crate) fn hint_plugin_pill(&mut self, key: &str, on: bool) {
+        if !on {
+            self.plugin_pills.hinted.take_if(|hinted| hinted == key);
+        } else if self.open_plugin_pill().is_none() {
+            self.plugin_pills.hinted = Some(key.to_owned());
+        }
+    }
+
     pub(crate) fn plugin_pill_pressed(&mut self, key: String) {
+        self.plugin_pills.hinted = None;
         self.plugin_pills.pressed = Some(key);
     }
 

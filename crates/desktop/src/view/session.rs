@@ -3645,6 +3645,7 @@ mod tests {
             ..Default::default()
         });
         state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
+            sidebar_items: Vec::new(),
             row_badges: Vec::new(),
             plugin_id: "local-example".into(),
             error: None,

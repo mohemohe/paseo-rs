@@ -3886,6 +3886,7 @@ fn pasting_an_image_or_files_into_the_composer_attaches_them() {
 fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
     let (mut state, received) = live_state();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         plugin_id: "local-example".to_owned(),
         error: None,

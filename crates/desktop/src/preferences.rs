@@ -33,6 +33,7 @@ pub const HOST_LABELS_KEY: &str = "@paseo:host-labels";
 pub const HOST_APPEARANCE_KEY: &str = "@paseo:host-appearance";
 pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
 const PLUGIN_APPROVALS_KEY: &str = "@paseo:plugin-execution-approvals";
+const PLUGIN_APPROVAL_BYPASS_KEY: &str = "@paseo:plugin-execution-approval-bypass";
 const PANEL_STATE_KEY: &str = "panel-state";
 const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
 const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
@@ -124,11 +125,17 @@ impl PreferenceStore {
         self.persist_edit();
     }
     // Only explicit mutations may replace an unreadable file, even for a no-op removal.
-    fn persist_edit(&mut self) {
-        let Some(path) = &self.path else { return };
+    fn persist_edit(&mut self) -> bool {
+        let Some(path) = &self.path else { return true };
         match paseo_core::write_json_file_atomic(path, &self.values) {
-            Ok(()) => self.corrupt = false,
-            Err(e) => eprintln!("paseo-desktop: cannot write {}: {e}", path.display()),
+            Ok(()) => {
+                self.corrupt = false;
+                true
+            }
+            Err(e) => {
+                eprintln!("paseo-desktop: cannot write {}: {e}", path.display());
+                false
+            }
         }
     }
     // Zustand's AsyncStorage entry is itself a JSON string. Leave unreadable or
@@ -279,6 +286,24 @@ impl PreferenceStore {
             "approved" => Some(true),
             "declined" => Some(false),
             _ => None,
+        }
+    }
+
+    /// Runs every plugin without asking. Saved decisions stay, and apply again once this is off.
+    pub fn plugin_approval_bypass(&self) -> bool {
+        self.get(PLUGIN_APPROVAL_BYPASS_KEY) == Some(&Value::Bool(true))
+    }
+
+    pub fn set_plugin_approval_bypass(&mut self, enabled: bool) {
+        if !enabled {
+            self.remove(PLUGIN_APPROVAL_BYPASS_KEY);
+            return;
+        }
+        self.values
+            .insert(PLUGIN_APPROVAL_BYPASS_KEY.to_owned(), Value::Bool(true));
+        // Like upstream, fail closed when the opt-in cannot be saved.
+        if !self.persist_edit() {
+            self.values.remove(PLUGIN_APPROVAL_BYPASS_KEY);
         }
     }
 

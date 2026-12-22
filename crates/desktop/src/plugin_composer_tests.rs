@@ -74,6 +74,7 @@ fn snapshot(pills: Vec<ComposerPillContribution>) -> PluginRuntimeSnapshot {
         last_shutdown_cleanup_invoked: false,
         timeline: BTreeMap::new(),
         panels: Vec::new(),
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
@@ -320,4 +321,107 @@ fn hidden_disabled_and_other_agents_pills_do_not_act() {
     });
     rt.frame(1.0 / 60.0);
     assert!(shows(&rt, "too slow"));
+}
+
+/// Upstream `Tooltip` around a pill: over it at once, for as long as the pointer stays.
+#[test]
+fn hovering_a_pill_shows_its_title_until_it_is_pressed() {
+    let action = |id: &str| contribution(id, ComposerPillBehavior::Action);
+    let mut plugin = snapshot(vec![
+        contribution("countdown", ComposerPillBehavior::Popover),
+        ComposerPillContribution {
+            disabled: true,
+            ..action("off")
+        },
+    ]);
+    plugin.composer.items = vec![PluginComposerPillItem {
+        id: "tps".into(),
+        title: "TPS".into(),
+    }];
+    let kit = |label: &str, title: Option<&str>| {
+        let mut props = json!({ "label": label, "disabled": false, "pending": false });
+        if let Some(title) = title {
+            props["title"] = title.into();
+        }
+        node(
+            HostComponentKind::ComposerPill,
+            props,
+            &[("onPress", 11)],
+            vec![],
+        )
+    };
+    let long = "TPS meter: no measurement yet. Click to reset.";
+    let two = vec![kit("-- TPS", Some(long)), kit("plain", None)];
+    plugin.composer.surfaces.insert(
+        ComposerSurface::Item { id: "tps".into() },
+        Ok(tree(3, node(HostComponentKind::View, json!({}), &[], two))),
+    );
+    let (mut rt, _rx) = runtime(plugin.clone());
+    let tooltip = |rt: &Runtime<State>| {
+        let elements = rt.elements();
+        let mut tips = elements
+            .iter()
+            .filter(|el| !el.exiting && el.role == "tooltip");
+        let tip = tips.next().map(|el| (el.label.clone(), el.target));
+        assert!(tips.next().is_none(), "one tooltip at a time");
+        tip
+    };
+    let hover = |rt: &mut Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).expect("pill");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    };
+    let title = |rt: &Runtime<State>| tooltip(rt).and_then(|(label, _)| label);
+
+    assert_eq!(tooltip(&rt), None);
+    let item = "composer-plugin-pill-cache-tps";
+    hover(&mut rt, item);
+    settle(&mut rt);
+    let (label, [_, y, width, height]) = tooltip(&rt).expect("tooltip");
+    assert_eq!(label.as_deref(), Some(long));
+    let pill = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(item))
+        .unwrap()
+        .target;
+    assert!(width <= 280.0, "{width}");
+    assert!(
+        (y + height + 6.0 - pill[1]).abs() < 0.5,
+        "6 pt over the pill: {y} + {height}, {pill:?}"
+    );
+
+    // A pill without a title has none, and a disabled one still explains itself.
+    hover(&mut rt, "composer-plugin-pill-cache-tps-1");
+    assert_eq!(tooltip(&rt), None);
+    hover(&mut rt, "composer-plugin-pill-cache-off");
+    assert_eq!(title(&rt).as_deref(), Some("off title"));
+    hover(&mut rt, POPOVER_PILL);
+    assert_eq!(title(&rt).as_deref(), Some("countdown title"));
+
+    // A press hides it, and it stays away while the popover is open.
+    rt.click(POPOVER_PILL);
+    settle(&mut rt);
+    assert!(rt.state.open_plugin_pill().is_some());
+    assert_eq!(tooltip(&rt), None);
+    rt.update(|state, _| state.close_plugin_pill());
+    settle(&mut rt);
+    rt.pointer_leave();
+    rt.frame(1.0 / 60.0);
+    hover(&mut rt, POPOVER_PILL);
+    assert_eq!(title(&rt).as_deref(), Some("countdown title"));
+    rt.pointer_leave();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tooltip(&rt), None);
+
+    // A pill that goes away under the pointer comes back without its tooltip.
+    hover(&mut rt, POPOVER_PILL);
+    rt.update(|state, _| state.replace_plugin_runtime_snapshots(vec![snapshot(vec![])]));
+    settle(&mut rt);
+    rt.pointer_leave();
+    rt.update(move |state, _| state.replace_plugin_runtime_snapshots(vec![plugin]));
+    settle(&mut rt);
+    assert!(rt.find(POPOVER_PILL).is_some());
+    assert_eq!(tooltip(&rt), None);
 }

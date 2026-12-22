@@ -698,6 +698,7 @@ fn failed_child_has_indented_retry_row() {
 fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
     let (mut s, rx) = fixture();
     s.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         plugin_id: "p".into(),
         error: None,

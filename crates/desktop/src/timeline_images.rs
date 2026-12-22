@@ -97,7 +97,7 @@ fn file_target(source: &str, cwd: &str) -> Option<(String, String)> {
     Some((base, path))
 }
 
-fn data_payload(source: &str) -> Option<&str> {
+pub(crate) fn data_payload(source: &str) -> Option<&str> {
     let (header, data) = source.split_once(',')?;
     let kind = header
         .strip_prefix("data:image/")?

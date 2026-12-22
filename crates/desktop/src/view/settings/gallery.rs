@@ -575,47 +575,36 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
     content.child(list)
 }
 
+/// Changes a recorded decision. Unreviewed plugins ask through the approval prompt instead.
 pub(super) fn approval_row(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     let lang = state.settings.lang();
-    let approval = state.plugin_approval(&plugin.id);
-    let mut buttons = row().gap(8.0);
-    if approval != Some(true) {
-        let id = plugin.id.clone();
-        buttons.push_child(action_button(
-            format!("plugin-allow-{id}"),
-            tr(lang, "このデバイスで許可"),
-            "Allow on this device",
-            state.is_connected(),
-            t.surface3,
-            t.foreground,
-            move |s, _| s.set_plugin_approval(&id, true),
-        ));
-    }
-    if approval != Some(false) {
-        let id = plugin.id.clone();
-        buttons.push_child(action_button(
-            format!("plugin-deny-{id}"),
-            if approval.is_none() {
-                tr(lang, "許可しない")
-            } else {
-                tr(lang, "このデバイスでブロック")
-            },
+    let allowed = state.plugin_approval(&plugin.id) == Some(true);
+    let id = plugin.id.clone();
+    let (title, key, label, name) = if allowed {
+        (
+            "このデバイスで許可されています",
+            "plugin-deny",
+            "このデバイスでブロック",
             "Deny",
-            state.is_connected(),
-            t.surface3,
-            t.foreground,
-            move |s, _| s.set_plugin_approval(&id, false),
-        ));
-    }
-    let title = match approval {
-        Some(true) => tr(lang, "このデバイスで許可されています"),
-        Some(false) => tr(lang, "このデバイスでブロックされています"),
-        None => tr(lang, "このアプリでプラグインを許可しますか？"),
+        )
+    } else {
+        (
+            "このデバイスでブロックされています",
+            "plugin-allow",
+            "このデバイスで許可",
+            "Allow on this device",
+        )
     };
-    let hint = approval.is_none().then(|| {
-        tr(lang, "このプラグインは Paseo 内で分離されずにコードを実行し、接続中のホストにアクセスできます。信頼できるプラグインのみ許可してください。").into()
-    });
-    setting_row(title, hint, Some(buttons), t)
+    let button = action_button(
+        format!("{key}-{id}"),
+        tr(lang, label),
+        name,
+        state.is_connected(),
+        t.surface3,
+        t.foreground,
+        move |s, _| s.set_plugin_approval(&id, !allowed),
+    );
+    setting_row(tr(lang, title), None, Some(button), t)
 }
 
 pub(super) fn remove_button(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {

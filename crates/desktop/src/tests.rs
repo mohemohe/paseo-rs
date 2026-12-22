@@ -1333,6 +1333,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-autocomplete",
             "composer-tracks",
             "composer-plugin-popover",
+            "composer-plugin-tooltip",
             "composer-subagents",
             "composer-queue",
             "composer-cancelling",
@@ -1519,6 +1520,9 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                     rt.find("composer-plugin-pill-checks-countdown-body")
                         .is_some()
                 );
+            }
+            "composer-plugin-tooltip" => {
+                assert!(rt.find("composer-plugin-pill-checks-tps-tooltip").is_some());
             }
             "composer-subagents" => {
                 assert!(rt.find("provider-row-research").is_some());
@@ -3677,6 +3681,63 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
 }
 
 #[test]
+fn legacy_plugin_sidebar_items_open_their_surface() {
+    let mut state = State::default();
+    scenes::plugin_greeting_screen_scene(&mut state);
+    state.page = Page::History;
+    let item = |id: &str, title: &str| paseo_plugin_ui::PluginLegacySidebarItem {
+        id: id.into(),
+        title: title.into(),
+        icon: Some(paseo_plugin_ui::PluginIcon::Named("Gauge".into())),
+        surface: "greeting".into(),
+    };
+    state.plugin_runtime_snapshots[0].sidebar_items = vec![
+        item("limits", "Usage Monitor"),
+        item("history", "Usage history"),
+    ];
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    let rows: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|key| key.starts_with("sidebar-plugin-greeting-example-"))
+        .collect();
+    let row = |id: &str| format!("sidebar-plugin-greeting-example-{id}");
+    assert_eq!(rows, [row("limits"), row("history"), row("greeting")]);
+
+    let title = |rt: &mut Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("plugin-screen-title"))
+            .and_then(|e| e.text)
+    };
+    // Pressing the open row again must not add a page to go back through.
+    for _ in 0..2 {
+        rt.click(&row("history"));
+        rt.frame(0.016);
+        assert_eq!(title(&mut rt).as_deref(), Some("Usage history"));
+        assert!(rt.find("plugin-screen-icon").is_some());
+    }
+    assert!(matches!(&rt.state.page, Page::PluginScreen(route)
+        if route.screen_id == "greeting" && route.sidebar_item.as_deref() == Some("history")));
+    let expanded = |rt: &mut Runtime<State>, id: &str| {
+        let key = row(id);
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_ref() == Some(&key))
+            .unwrap()
+            .expanded
+    };
+    assert_eq!(expanded(&mut rt, "history"), Some(true));
+    assert_eq!(expanded(&mut rt, "limits"), Some(false));
+
+    rt.click("plugin-surface-close");
+    rt.frame(0.016);
+    assert_eq!(rt.state.page, Page::History);
+}
+
+#[test]
 fn plugin_panel_location_prefers_supported_request_then_workspace_then_first() {
     use crate::plugin_panel::resolve_panel_location;
     let both = ["explorer".to_owned(), "workspace".to_owned()];
@@ -5451,6 +5512,93 @@ fn plugin_execution_decisions_survive_restart_and_are_scoped_to_each_host() {
 }
 
 #[test]
+fn plugin_approval_bypass_uses_the_upstream_storage_key() {
+    use crate::preferences::PreferenceStore;
+
+    const KEY: &str = "@paseo:plugin-execution-approval-bypass";
+    let home = tempfile::tempdir().unwrap();
+    let path = PreferenceStore::default_path(home.path());
+    let mut prefs = PreferenceStore::load(path.clone());
+    assert!(!prefs.plugin_approval_bypass());
+    prefs.set_plugin_approval("a", "counter", Some(false));
+    prefs.set_plugin_approval_bypass(true);
+
+    let mut prefs = PreferenceStore::load(path.clone());
+    assert!(prefs.plugin_approval_bypass());
+    assert_eq!(prefs.get(KEY), Some(&true.into()));
+    prefs.set_plugin_approval_bypass(false);
+    let prefs = PreferenceStore::load(path);
+    assert!(prefs.get(KEY).is_none());
+    assert_eq!(prefs.plugin_approval("a", "counter"), Some(false));
+
+    // Enabling must not take effect when it cannot be saved.
+    let file = home.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let mut prefs = PreferenceStore::load(file.join("storage.json"));
+    prefs.set_plugin_approval_bypass(true);
+    assert!(!prefs.plugin_approval_bypass());
+}
+
+#[test]
+fn running_plugins_without_asking_overrides_blocks_until_turned_off() {
+    use crate::bridge::PluginGalleryUpdate;
+    use crate::state::{Page, SettingsSection};
+
+    let (mut state, received) = plugin_approval_live_state();
+    state.replace_live_plugins(vec![
+        approval_plugin("alpha", "Alpha"),
+        approval_plugin("beta", "Beta"),
+    ]);
+    state.set_plugin_approval("alpha", false);
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::General;
+    let sent = || {
+        received
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::SetPluginApprovals {
+                    allowed, bypass, ..
+                } => Some((allowed.len(), bypass)),
+                _ => None,
+            })
+            .last()
+    };
+    assert_eq!(sent(), Some((0, false)));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Turning it on needs a confirmation.
+    rt.click("settings-plugin-execution-bypass");
+    rt.click("plugin-execution-bypass-cancel");
+    assert!(!rt.state.plugin_allowed("alpha"));
+    assert_eq!(sent(), None);
+    rt.click("settings-plugin-execution-bypass");
+    rt.click("plugin-execution-bypass-confirm");
+    assert!(rt.find("plugin-execution-bypass-confirm-modal").is_none());
+    assert_eq!(sent(), Some((0, true)));
+    let clients = || PluginGalleryUpdate::Clients(["alpha".into(), "beta".into()].into());
+    rt.state.apply_plugin_gallery(clients());
+    assert!(rt.state.plugin_approval_request().is_none());
+    for id in ["alpha", "beta"] {
+        assert!(rt.state.plugin_allowed(id));
+        assert_eq!(rt.state.plugin_approval(id), None);
+    }
+
+    // Turning it off restores the block and asks about the unreviewed plugin.
+    rt.frame(0.0);
+    rt.click("settings-plugin-execution-bypass");
+    assert_eq!(sent(), Some((0, false)));
+    assert_eq!(rt.state.plugin_approval("alpha"), Some(false));
+    assert!(!rt.state.plugin_allowed("alpha"));
+    assert_eq!(
+        rt.state
+            .plugin_approval_request()
+            .map(|request| request.plugin_id.as_str()),
+        Some("beta")
+    );
+}
+
+#[test]
 fn discover_only_marks_the_installed_registry_listing() {
     use crate::state::{PluginRegistryEntry, PluginTab};
 
@@ -5552,21 +5700,29 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     rt.frame(0.0);
     assert!(rt.find("plugin-global-toggle").is_none());
     rt.click("plugin-select-local-example");
-    assert!(rt.find("plugin-deny-local-example").is_some());
+    // An unreviewed plugin asks through the approval prompt, not on its page.
+    assert!(rt.find("plugin-deny-local-example").is_none());
+    assert!(rt.find("plugin-allow-local-example").is_none());
     assert!(matches!(
         received.try_recv(),
         Ok(BridgeCommand::FetchPluginLogs { plugin_id }) if plugin_id == "local-example"
     ));
+    rt.state.set_plugin_approval("local-example", false);
+    rt.frame(0.0);
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::SetPluginApprovals { allowed, .. }) if allowed.is_empty()
+    ));
     rt.click("plugin-allow-local-example");
     assert!(matches!(
         received.try_recv(),
-        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed })
+        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed, bypass: false })
             if server_id == "test-host" && allowed.contains("local-example")
     ));
     rt.click("plugin-deny-local-example");
     assert!(matches!(
         received.try_recv(),
-        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed })
+        Ok(BridgeCommand::SetPluginApprovals { server_id, allowed, bypass: false })
             if server_id == "test-host" && allowed.is_empty()
     ));
     rt.click("plugin-remove-local-example");
@@ -5622,8 +5778,13 @@ fn approval_decisions(
     received
         .try_iter()
         .filter_map(|command| match command {
-            BridgeCommand::SetPluginApprovals { server_id, allowed } => {
+            BridgeCommand::SetPluginApprovals {
+                server_id,
+                allowed,
+                bypass,
+            } => {
                 assert_eq!(server_id, "srv_test");
+                assert!(!bypass);
                 Some(allowed)
             }
             _ => None,
@@ -5835,6 +5996,57 @@ fn plugin_approval_skips_decided_and_server_only_plugins_and_clears_on_removal()
     assert!(state.plugin_approval_request().is_none());
     assert_eq!(state.plugin_approval("beta"), None);
     assert_eq!(state.plugin_approval("alpha"), Some(true));
+}
+
+#[test]
+fn installed_list_marks_only_enabled_working_plugins_blocked_here() {
+    use crate::state::{Page, PluginStatus, SettingsSection};
+
+    let (mut state, _received) = plugin_approval_live_state();
+    let mut disabled = approval_plugin("disabled", "Disabled");
+    disabled.enabled = false;
+    disabled.status = PluginStatus::Disabled;
+    let mut failed = approval_plugin("failed", "Failed");
+    failed.status = PluginStatus::Failed;
+    state.replace_live_plugins(vec![
+        approval_plugin("blocked", "Blocked"),
+        approval_plugin("allowed", "Allowed"),
+        disabled,
+        failed,
+    ]);
+    for id in ["blocked", "disabled", "failed"] {
+        state.set_plugin_approval(id, false);
+    }
+    state.set_plugin_approval("allowed", true);
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("plugin-card-blocked").is_some());
+    let badges = |rt: &rune::Runtime<State>| {
+        ["blocked", "allowed", "disabled", "failed"]
+            .into_iter()
+            .filter(|id| rt.find(&format!("plugin-blocked-{id}")).is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(badges(&rt), ["blocked"]);
+    let badge = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("plugin-blocked-blocked"))
+        .unwrap();
+    assert_eq!(badge.text.as_deref(), Some("ブロック中"));
+
+    // Nothing is blocked while plugins run without asking.
+    rt.update(|state, _| state.set_plugin_approval_bypass(true));
+    rt.frame(0.0);
+    assert!(badges(&rt).is_empty());
+    rt.update(|state, _| state.set_plugin_approval_bypass(false));
+    rt.frame(0.0);
+    assert_eq!(badges(&rt), ["blocked"]);
+    rt.update(|state, _| state.set_plugin_approval("blocked", true));
+    rt.frame(0.0);
+    assert!(badges(&rt).is_empty());
 }
 
 #[test]
@@ -6190,6 +6402,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         .plugin_registry_details
         .insert(entry.id.clone(), Ok(detail));
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
         row_badges: Vec::new(),
         plugin_id: "local-example".into(),
         error: None,
