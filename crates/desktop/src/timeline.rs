@@ -29,8 +29,9 @@ use crate::sidebar_model::iso_millis;
 /// The live row budget per agent, in addition to any explicitly loaded history window.
 pub(crate) const MAX_LIVE_TIMELINE_ENTRIES: usize = 1_000;
 
-/// The most characters a tool row keeps of a command's output or a file's content.
-const MAX_TOOL_DETAIL_CHARS: usize = 4_000;
+/// The most characters a tool row keeps of a command's output or a file's content. Upstream keeps
+/// all of it; this only stops a runaway result, far above what providers return for one call.
+const MAX_TOOL_DETAIL_CHARS: usize = 200_000;
 
 /// The speaker/source of one timeline row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

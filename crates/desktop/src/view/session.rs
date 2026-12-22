@@ -2234,18 +2234,20 @@ fn work_detail_card(entry: &TimelineEntry, display_body: &str, max_height: f32, 
         .filter(|_| tool.kind != ToolKind::Shell || tool.summary.is_none())
     {
         if tool.kind == ToolKind::Edit {
-            let mut diff = col().w_full();
-            for line in detail.lines() {
-                let color = if line.starts_with('+') {
-                    t.diff_addition
-                } else if line.starts_with('-') {
-                    t.diff_deletion
-                } else {
-                    t.foreground_muted
-                };
-                diff.push_child(mono(line.to_owned(), color));
-            }
-            card.push_child(diff);
+            let color = |line: &&str| match line.as_bytes().first() {
+                Some(b'+') => t.diff_addition,
+                Some(b'-') => t.diff_deletion,
+                _ => t.foreground_muted,
+            };
+            // One element per run of lines in a color: a long diff has thousands of lines.
+            let lines: Vec<&str> = detail.lines().collect();
+            card.push_child(
+                col().w_full().children(
+                    lines
+                        .chunk_by(|a, b| color(a) == color(b))
+                        .map(|run| mono(run.join("\n"), color(&run[0]))),
+                ),
+            );
         } else {
             card.push_child(mono(detail.clone(), t.foreground_muted));
         }
@@ -3560,6 +3562,24 @@ mod tests {
             let (bounds, _) = rt.presented(key).expect(key);
             assert!((bounds[3] - height).abs() < 1.0, "{key}: {bounds:?}");
         }
+    }
+
+    #[test]
+    fn a_long_diff_shows_its_last_line_in_a_few_elements() {
+        let mut state = tool_file_state(false, "/live-agent");
+        let agent = state.agent_mut("ws-paseo", "agent-claude").unwrap();
+        let mut diff: String = (0..4_000)
+            .map(|line| format!("+    let value_{line} = compute({line});\n"))
+            .collect();
+        diff.push_str(" the end");
+        agent.timeline[0].tool.as_mut().unwrap().detail = crate::timeline::bounded_detail(&diff);
+        state.timeline_expanded.insert("entry-1-edit-a".into());
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let texts: Vec<_> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+        assert!(texts.iter().any(|text| text.ends_with("the end")));
+        let lines = texts.iter().filter(|text| text.contains("value_"));
+        assert_eq!(lines.count(), 1);
     }
 
     #[test]
