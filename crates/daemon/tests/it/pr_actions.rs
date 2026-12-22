@@ -83,7 +83,8 @@ case "$*" in
  "pr create "*)
    printf '%s\n' "$@" > ../argv
    echo 'Created https://gitea.com/acme/widgets/pulls/42.';;
- "api --login gitea.com -i repos/acme/widgets") echo '{"default_branch":"main"}';;
+ "api --login gitea.com -i repos/acme/widgets")
+   printf 'HTTP/1.1 200 OK\n\n{"default_branch":"main"}\n';;
  "api --login gitea.com -i repos/acme/widgets/pulls?state=open&limit=50&page=1")
    echo '[{"number":42,"html_url":"https://gitea.com/acme/widgets/pulls/42","title":"Widgets","state":"open","mergeable":true,"head":{"ref":"feature","sha":"abc"},"base":{"ref":"main"}}]';;
  "pr merge "*) printf '%s\n' "$@" > ../argv;;
