@@ -997,6 +997,11 @@ pub fn locate_executable_with_overlay(
     Err(format!("Executable not found on PATH: {program_str}"))
 }
 
+/// A variable as the provider's child processes see it.
+pub(crate) fn provider_env(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    lookup_env(env, crate::login_shell::overlay(), key)
+}
+
 fn lookup_env(
     env: &BTreeMap<String, String>,
     overlay: Option<&HashMap<String, String>>,

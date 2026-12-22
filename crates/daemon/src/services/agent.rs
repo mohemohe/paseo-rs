@@ -4959,6 +4959,81 @@ fn stored_resume_session_id(record: &StoredAgentRecord) -> Option<String> {
         .filter(|session_id| !session_id.is_empty())
 }
 
+/// The session a stored agent of a provider other than Claude resumes with.
+fn stored_provider_handle(record: &StoredAgentRecord) -> Option<&StoredHandle> {
+    record
+        .persistence
+        .as_option()
+        .filter(|handle| handle.provider == record.provider && !handle.session_id.trim().is_empty())
+}
+
+/// Marks the handle of an imported session, which the provider has saved even when the
+/// import found no history in it.
+const IMPORTED_KEY: &str = "imported";
+
+fn is_imported(record: &StoredAgentRecord) -> bool {
+    record
+        .persistence
+        .as_option()
+        .and_then(|handle| handle.metadata.as_ref())
+        .is_some_and(|metadata| metadata.contains_key(IMPORTED_KEY))
+}
+
+/// Starts a provider other than Claude for a stored agent, in `session_id` when it is given,
+/// and records the session it then runs.
+async fn resume_non_claude(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    session_id: Option<String>,
+) -> Result<ProviderSession, String> {
+    let saved = record
+        .persistence
+        .as_option()
+        .filter(|_| session_id.is_some());
+    let native = saved
+        .and_then(|handle| handle.native_handle.as_option())
+        .cloned();
+    let mut metadata = saved.and_then(|handle| handle.metadata.clone());
+    let may_restart = session_id.is_some() && !is_imported(record);
+    let session = match start_non_claude_for_record(inner, record, session_id, native).await {
+        // Providers save a session with its first turn, so an agent that never ran one has
+        // nothing to go back to.
+        Err(error) if may_restart && resume::timeline_size(inner, &record.id).await == Ok(0) => {
+            eprintln!(
+                "starting a new session for agent {} that has no turns: {error}",
+                record.id
+            );
+            metadata = None;
+            start_non_claude_for_record(inner, record, None, None).await?
+        }
+        result => result?,
+    };
+    if let Some(session_id) = session.session_id() {
+        let mut handle = StoredHandle::new(record.provider.clone(), session_id);
+        handle.metadata = metadata;
+        if let Some(native) = session.native_handle() {
+            handle.native_handle = StoredOptionalNullable::Value(native);
+        }
+        let (storage, id) = (inner.storage.clone(), record.id.clone());
+        tokio::task::spawn_blocking(move || {
+            storage.update_with(&id, |record| {
+                let same = record.persistence.as_option().is_some_and(|stored| {
+                    stored.session_id == handle.session_id
+                        && (handle.native_id().is_none()
+                            || stored.native_id() == handle.native_id())
+                });
+                if !same {
+                    record.persistence = StoredOptionalNullable::Value(handle);
+                }
+            })
+        })
+        .await
+        .map_err(|error| format!("agent storage task failed: {error}"))?
+        .map_err(io_error_message)?;
+    }
+    Ok(session)
+}
+
 /// Upstream `resumeAgentFromPersistence` (agent-manager.ts:2268) for a stored record with a
 /// persistence handle, or `createAgentFromRecord` when it has none: relaunches Claude in the
 /// record's working directory with its stored config, resuming the provider session.
@@ -5012,7 +5087,11 @@ async fn resume_agent_session(
             ),
         ));
     }
-    let resume_session_id = stored_resume_session_id(&record);
+    let resume_session_id = if resolved_provider.kind == ProviderKind::Claude {
+        stored_resume_session_id(&record)
+    } else {
+        stored_provider_handle(&record).map(|handle| handle.session_id.clone())
+    };
     let resuming = resume_session_id.is_some();
     let cwd = PathBuf::from(&record.cwd);
     if !cwd.is_dir() {
@@ -5027,17 +5106,11 @@ async fn resume_agent_session(
     }
 
     if resolved_provider.kind != ProviderKind::Claude {
-        let native_handle = record
-            .persistence
-            .as_option()
-            .and_then(|p| p.native_handle.as_option())
-            .cloned();
-        let session =
-            start_non_claude_for_record(&inner, &record, resume_session_id, native_handle)
-                .await
-                .map_err(|error| {
-                    AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
-                })?;
+        let session = resume_non_claude(&inner, &record, resume_session_id)
+            .await
+            .map_err(|error| {
+                AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
+            })?;
         let options = stored_provider_options_map(&record);
         let commands =
             spawn_session_monitor(inner, agent_id.to_owned(), session, &record, options).await;
@@ -6361,7 +6434,12 @@ async fn start_non_claude_for_record(
             .as_option()
             .cloned()
             .or_else(|| config.and_then(|c| c.mode_id.as_option()).cloned())
-            .or_else(|| provider.default_mode_id.clone()),
+            // An imported session keeps the permissions it was saved with.
+            .or_else(|| {
+                (!is_imported(record))
+                    .then(|| provider.default_mode_id.clone())
+                    .flatten()
+            }),
         thinking_option_id: config
             .and_then(|c| c.thinking_option_id.as_option())
             .cloned(),
@@ -6906,10 +6984,7 @@ fn snapshot_from_record_with_live(
             RequiredNullable::value(paseo_protocol::AgentPersistenceHandle {
                 provider: handle.provider.clone(),
                 session_id: handle.session_id.clone(),
-                native_handle: match &handle.native_handle {
-                    StoredOptionalNullable::Value(Value::String(value)) => Some(value.clone()),
-                    _ => None,
-                },
+                native_handle: handle.native_id().map(str::to_owned),
                 metadata: handle
                     .metadata
                     .clone()

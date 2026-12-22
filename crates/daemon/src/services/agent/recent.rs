@@ -1,6 +1,11 @@
-//! Listing external Claude sessions (upstream agent/import-sessions.ts).
+//! Listing sessions kept by providers (upstream agent/import-sessions.ts).
 use super::*;
 use crate::router::iso8601_utc_from_unix_ms;
+use crate::services::workspace::iso8601_to_unix_ms;
+use paseo_agent::providers::{
+    ImportListOptions, ImportableSession, find_builtin_def, list_importable_sessions,
+    session_import_needs_cli, supports_session_import,
+};
 use paseo_agent::{PersistedSession, list_persisted_sessions};
 use paseo_core::paths::{last_path_segment, normalize_path_for_identity};
 use paseo_core::since::parse_since;
@@ -12,6 +17,7 @@ use paseo_protocol::{
 use std::time::{Duration, UNIX_EPOCH};
 
 const SEARCH_SCAN_LIMIT: usize = 500;
+const LIST_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl AgentService {
     pub(in crate::services) const METADATA_PROMPT: &str =
@@ -85,44 +91,167 @@ impl AgentService {
             filtered_already_imported_count: None,
             provider_errors: None,
         };
-        if options
-            .providers
-            .as_ref()
-            .is_some_and(|list| !list.iter().any(|p| p == "claude"))
-        {
-            return Ok(response);
-        }
-        let provider = claude_provider(&self.inner).await.map_err(failed)?;
-        if provider.enabled == Some(false) {
+        let mut providers = provider_registry(&self.inner).await.map_err(failed)?;
+        providers.retain(|provider| {
+            provider.enabled
+                && (provider.id == "claude" || supports_session_import(provider.kind))
+                && options
+                    .providers
+                    .as_ref()
+                    .is_none_or(|list| list.contains(&provider.id))
+        });
+        if providers.is_empty() {
             return Ok(response);
         }
         let records = load_agent_records(self.inner.clone())
             .await
             .map_err(failed)?;
         let imported = imported_handles(&self.inner, &records).await;
-        let inner = self.inner.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            list_claude(&inner, provider, imported, options, since)
-        });
-        let listing = match tokio::time::timeout(Duration::from_secs(90), task).await {
-            Ok(result) => result.map_err(|error| failed(error.to_string()))?,
-            Err(_) => Err("Timed out listing Claude sessions".into()),
+        let limit = options.limit.map_or(20, |value| value.get() as usize);
+        let query = options
+            .query
+            .take()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let scan_limit = (!query.is_empty()).then_some(SEARCH_SCAN_LIMIT);
+        let listing = ImportListOptions {
+            limit: scan_limit.unwrap_or(limit + imported.sessions.len()),
+            scan_limit,
+            cwd: options.cwd.take().filter(|path| !path.is_empty()),
         };
-        match listing {
-            Ok((entries, filtered)) => {
-                response.entries = entries;
-                response.filtered_already_imported_count =
-                    (filtered > 0).then_some(filtered as u64);
-            }
-            Err(message) => {
-                response.provider_errors = Some(vec![RecentProviderSessionError {
-                    provider: "claude".into(),
-                    message,
-                }]);
+        let mut listings = tokio::task::JoinSet::new();
+        for (index, provider) in providers.into_iter().enumerate() {
+            let (inner, listing) = (self.inner.clone(), listing.clone());
+            listings.spawn(async move {
+                let work = list_provider(&inner, &provider, &listing);
+                let sessions = tokio::time::timeout(LIST_TIMEOUT, work)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(format!("Timed out listing {} sessions", provider.label))
+                    });
+                (index, provider, sessions)
+            });
+        }
+        let mut sessions = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(result) = listings.join_next().await {
+            let (index, provider, listed) = result.map_err(|error| failed(error.to_string()))?;
+            match listed {
+                Ok(listed) => sessions.extend(listed.into_iter().map(|session| {
+                    Listed {
+                        provider: provider.id.clone(),
+                        label: provider.label.clone(),
+                        activity: session
+                            .last_activity_at
+                            .as_deref()
+                            .and_then(iso8601_to_unix_ms)
+                            .unwrap_or(0),
+                        session,
+                    }
+                })),
+                Err(message) => errors.push((
+                    index,
+                    RecentProviderSessionError {
+                        provider: provider.id,
+                        message,
+                    },
+                )),
             }
         }
+        errors.sort_by_key(|(index, _)| *index);
+        let errors: Vec<_> = errors.into_iter().map(|(_, error)| error).collect();
+        response.provider_errors = (!errors.is_empty()).then_some(errors);
+        let filter = move || {
+            let target = listing.cwd.as_deref().map(normalize_path_for_identity);
+            sessions.retain(|entry| {
+                (query.is_empty() || matches_query(&entry.session, &query))
+                    && target
+                        .as_ref()
+                        .is_none_or(|path| *path == normalize_path_for_identity(&entry.session.cwd))
+                    && since.is_none_or(|ms| entry.activity >= ms)
+                    && !entry
+                        .session
+                        .first_prompt_preview
+                        .as_deref()
+                        .is_some_and(|prompt| {
+                            prompt
+                                .trim_start()
+                                .starts_with(AgentService::METADATA_PROMPT)
+                        })
+            });
+            sessions
+        };
+        let mut sessions = tokio::task::spawn_blocking(filter)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        let before = sessions.len();
+        sessions.retain(|entry| !imported.contains(&entry.provider, &entry.session.handle));
+        let filtered = before - sessions.len();
+        sessions.sort_by_key(|entry| std::cmp::Reverse(entry.activity));
+        response.filtered_already_imported_count = (filtered > 0).then_some(filtered as u64);
+        response.entries = sessions
+            .into_iter()
+            .take(limit)
+            .map(|entry| RecentProviderSessionDescriptor {
+                last_activity_at: iso8601_utc_from_unix_ms(entry.activity),
+                provider_id: entry.provider,
+                provider_label: entry.label,
+                provider_handle_id: entry.session.handle,
+                cwd: entry.session.cwd,
+                title: entry.session.title.into(),
+                first_prompt_preview: entry.session.first_prompt_preview.into(),
+                last_prompt_preview: entry.session.last_prompt_preview.into(),
+            })
+            .collect();
         Ok(response)
     }
+}
+
+struct Listed {
+    provider: String,
+    label: String,
+    activity: i64,
+    session: ImportableSession,
+}
+
+async fn list_provider(
+    inner: &Arc<AgentServiceInner>,
+    provider: &ResolvedProviderConfig,
+    options: &ImportListOptions,
+) -> Result<Vec<ImportableSession>, String> {
+    if provider.kind != ProviderKind::Claude {
+        if session_import_needs_cli(provider.kind)
+            && let Some(program) = provider.program()
+            && let Err(error) = locate_executable(Path::new(program), &provider.env)
+        {
+            // A provider the user never installed has no sessions. A configured command that
+            // is missing is a mistake to report.
+            let default = find_builtin_def(provider.kind.as_str())
+                .is_some_and(|def| def.default_command.first() == Some(&program));
+            return if default { Ok(Vec::new()) } else { Err(error) };
+        }
+        return list_importable_sessions(provider, options).await;
+    }
+    let config = claude_provider(inner).await?;
+    let (inner, options) = (inner.clone(), options.clone());
+    tokio::task::spawn_blocking(move || {
+        let cwd = options.cwd.as_deref().map(Path::new);
+        let sessions = scan_claude(&inner, &config, cwd, options.limit, options.scan_limit)?;
+        Ok(sessions
+            .into_iter()
+            .map(|session| ImportableSession {
+                last_activity_at: Some(iso8601_utc_from_unix_ms(activity_ms(&session))),
+                handle: session.session_id,
+                cwd: session.cwd,
+                title: Some(session.title),
+                first_prompt_preview: session.first_prompt_preview,
+                last_prompt_preview: session.last_prompt_preview,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn scan_claude(
@@ -137,81 +266,25 @@ fn scan_claude(
     list_persisted_sessions(&root, cwd, count, scan_limit).map_err(io_error_message)
 }
 
-fn list_claude(
-    inner: &AgentServiceInner,
-    provider: paseo_core::config::ProviderOverride,
-    imported: Imported,
-    options: paseo_protocol::FetchRecentProviderSessionsOptions,
-    since: Option<i64>,
-) -> Result<(Vec<RecentProviderSessionDescriptor>, usize), String> {
-    let limit = options.limit.map_or(20, |value| value.get() as usize);
-    let query = options.query.unwrap_or_default().trim().to_lowercase();
-    let scan_limit = (!query.is_empty()).then_some(SEARCH_SCAN_LIMIT);
-    let count = scan_limit.unwrap_or(limit + imported.sessions.len());
-    let cwd = options.cwd.filter(|path| !path.is_empty());
-    let mut sessions = scan_claude(
-        inner,
-        &provider,
-        cwd.as_deref().map(Path::new),
-        count,
-        scan_limit,
-    )?;
-    let target = cwd.as_deref().map(normalize_path_for_identity);
-    sessions.retain(|session| {
-        (query.is_empty() || matches_query(session, &query))
-            && target
-                .as_ref()
-                .is_none_or(|path| *path == normalize_path_for_identity(&session.cwd))
-            && since.is_none_or(|ms| activity_ms(session) >= ms)
-            && !session
-                .first_prompt_preview
-                .as_deref()
-                .is_some_and(|prompt| {
-                    prompt
-                        .trim_start()
-                        .starts_with(AgentService::METADATA_PROMPT)
-                })
-    });
-    let before = sessions.len();
-    sessions.retain(|session| !imported.contains(&session.session_id));
-    let filtered = before - sessions.len();
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
-    let label = provider.label.unwrap_or_else(|| "Claude".into());
-    let entries = sessions
-        .into_iter()
-        .take(limit)
-        .map(|session| RecentProviderSessionDescriptor {
-            last_activity_at: iso8601_utc_from_unix_ms(activity_ms(&session)),
-            provider_id: "claude".into(),
-            provider_label: label.clone(),
-            provider_handle_id: session.session_id,
-            cwd: session.cwd,
-            title: Some(session.title).into(),
-            first_prompt_preview: session.first_prompt_preview.into(),
-            last_prompt_preview: session.last_prompt_preview.into(),
-        })
-        .collect();
-    Ok((entries, filtered))
-}
-
+/// The sessions agents already have, by provider and session or native id.
 #[derive(Default)]
 struct Imported {
-    sessions: HashSet<String>,
-    native: HashSet<String>,
+    sessions: HashSet<(String, String)>,
+    native: HashSet<(String, String)>,
 }
 
 impl Imported {
     fn add(&mut self, handle: &StoredHandle) {
-        if handle.provider == "claude" {
-            self.sessions.insert(handle.session_id.clone());
-            if let Some(native) = handle.native_handle.as_option().and_then(Value::as_str) {
-                self.native.insert(native.to_owned());
-            }
+        let key = |id: &str| (handle.provider.clone(), id.to_owned());
+        self.sessions.insert(key(&handle.session_id));
+        if let Some(native) = handle.native_id() {
+            self.native.insert(key(native));
         }
     }
 
-    fn contains(&self, id: &str) -> bool {
-        self.sessions.contains(id) || self.native.contains(id)
+    fn contains(&self, provider: &str, id: &str) -> bool {
+        let key = (provider.to_owned(), id.to_owned());
+        self.sessions.contains(&key) || self.native.contains(&key)
     }
 }
 
@@ -237,9 +310,9 @@ async fn imported_handles(inner: &AgentServiceInner, records: &[StoredAgentRecor
     imported
 }
 
-fn matches_query(session: &PersistedSession, query: &str) -> bool {
+fn matches_query(session: &ImportableSession, query: &str) -> bool {
     [
-        Some(session.title.as_str()),
+        session.title.as_deref(),
         session.first_prompt_preview.as_deref(),
         session.last_prompt_preview.as_deref(),
         Some(last_path_segment(&session.cwd).as_str()),

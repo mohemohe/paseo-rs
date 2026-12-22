@@ -162,7 +162,7 @@ fn recorded_cwd(path: &Path) -> io::Result<Option<String>> {
     Ok(None)
 }
 
-fn same_cwd(requested: &Path, recorded: &str) -> bool {
+pub(crate) fn same_cwd(requested: &Path, recorded: &str) -> bool {
     requested == Path::new(recorded)
         || matches!(
             (requested.canonicalize(), Path::new(recorded).canonicalize()),

@@ -7,6 +7,8 @@ mod discovery;
 mod fake_mcp;
 mod fake_upstream_shapes;
 mod login_shell;
+#[cfg(unix)]
+mod provider_import;
 mod providers;
 mod sdk_mcp;
 mod session_replay;

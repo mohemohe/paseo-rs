@@ -33,6 +33,8 @@ use super::manifest::{
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
 
+pub(super) mod import;
+
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,8 +44,9 @@ const ANTIGRAVITY_BUILTIN_COMMANDS: &[&str] = &[
 ];
 
 /// Provider-specific ACP behavior flavor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AcpFlavor {
+    #[default]
     Generic,
     Copilot,
     Antigravity,
@@ -95,21 +98,7 @@ impl AcpAgentSession {
         let rpc = Arc::new(rpc);
 
         let init_result = rpc
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": { "readTextFile": false, "writeTextFile": false },
-                        "terminal": false,
-                    },
-                    "clientInfo": {
-                        "name": "paseo",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                }),
-                INIT_TIMEOUT,
-            )
+            .request("initialize", initialize_params(), INIT_TIMEOUT)
             .await
             .map_err(|e| {
                 let stderr = rpc.stderr_tail();
@@ -152,16 +141,22 @@ impl AcpAgentSession {
         }
 
         let open_result = if let Some(resume_id) = spec.resume_session_id.as_deref() {
-            if !supports_load {
+            let supports_resume = agent_caps["sessionCapabilities"]["resume"].is_object();
+            if !supports_load && !supports_resume {
                 rpc.close().await;
                 return Err(format!(
                     "Provider '{}' does not advertise ACP session/load support",
                     spec.provider_id
                 ));
             }
+            let method = if supports_load {
+                "session/load"
+            } else {
+                "session/resume"
+            };
             let mut params = session_params;
             params["sessionId"] = Value::String(resume_id.to_owned());
-            match rpc.request("session/load", params, INIT_TIMEOUT).await {
+            match rpc.request(method, params, INIT_TIMEOUT).await {
                 Ok(res) => {
                     let mut out = res;
                     if out.get("sessionId").is_none() {
@@ -171,7 +166,7 @@ impl AcpAgentSession {
                 }
                 Err(e) => {
                     rpc.close().await;
-                    return Err(format!("ACP session/load failed: {e}"));
+                    return Err(format!("ACP {method} failed: {e}"));
                 }
             }
         } else {
@@ -232,8 +227,29 @@ impl AcpAgentSession {
         let shared_bg = shared.clone();
         let events_tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
+        // Loading a session replays the conversation the timeline already has.
+        let mut queued = VecDeque::new();
+        if spec.resume_session_id.is_some() {
+            while let Ok(message) = incoming_rx.try_recv() {
+                let replayed = matches!(
+                    &message,
+                    JsonRpcIncoming::Notification { method, params }
+                        if method == "session/update" && is_conversation_update(params)
+                );
+                if !replayed {
+                    queued.push_back(message);
+                }
+            }
+        }
         let bg_task = tokio::spawn(async move {
-            while let Some(msg) = incoming_rx.recv().await {
+            loop {
+                let msg = match queued.pop_front() {
+                    Some(message) => message,
+                    None => match incoming_rx.recv().await {
+                        Some(message) => message,
+                        None => break,
+                    },
+                };
                 match msg {
                     JsonRpcIncoming::Notification { method, params } => {
                         if method == "session/update" {
@@ -724,23 +740,9 @@ pub async fn discover_acp_catalog(
     let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
 
     let result = async {
-        rpc.request(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false,
-                },
-                "clientInfo": {
-                    "name": "paseo",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-            }),
-            CATALOG_TIMEOUT,
-        )
-        .await
-        .map_err(|e| e.message)?;
+        rpc.request("initialize", initialize_params(), CATALOG_TIMEOUT)
+            .await
+            .map_err(|e| e.message)?;
 
         let session = rpc
             .request(
@@ -1026,6 +1028,82 @@ fn build_acp_mcp_servers(spec: &ProviderLaunchSpec) -> Vec<Value> {
         .collect()
 }
 
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+        },
+        "clientInfo": {
+            "name": "paseo",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
+
+fn tool_item(flavor: AcpFlavor, update: &Value) -> Option<AgentTimelineItem> {
+    let call_id = update["toolCallId"].as_str().unwrap_or("tool");
+    if flavor == AcpFlavor::Antigravity && is_relayed_subagent_tool_call(call_id) {
+        return None;
+    }
+    let name = update
+        .get("title")
+        .or_else(|| update.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let status = match update["status"].as_str() {
+        Some("completed") => ToolCallStatus::Completed,
+        Some("failed") => ToolCallStatus::Failed,
+        Some("canceled" | "cancelled") => ToolCallStatus::Canceled,
+        _ => ToolCallStatus::Running,
+    };
+    let input = update.get("rawInput").cloned().unwrap_or_else(|| json!({}));
+    let output = update.get("rawOutput").and_then(|value| match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    });
+    let detail = map_tool_detail(name, &input, output.as_deref());
+    let error = output.filter(|_| status == ToolCallStatus::Failed);
+    Some(tool_call_item(
+        call_id.to_owned(),
+        name.to_owned(),
+        status,
+        detail,
+        error,
+    ))
+}
+
+fn plan_item(update: &Value) -> AgentTimelineItem {
+    let items = update["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let status = entry["status"].as_str().unwrap_or("pending");
+            let text = entry["content"].as_str().unwrap_or("").to_owned();
+            todo_item(text, status, None)
+        })
+        .collect();
+    AgentTimelineItem::Todo { items }
+}
+
+/// Whether an update belongs to the conversation that `session/load` replays.
+fn is_conversation_update(params: &Value) -> bool {
+    matches!(
+        params["update"]["sessionUpdate"].as_str(),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
+}
+
 fn handle_session_update(
     provider: &str,
     flavor: AcpFlavor,
@@ -1074,60 +1152,12 @@ fn handle_session_update(
             let _ = tx.send(timeline_event(provider, reasoning_item(text)));
         }
         "tool_call" | "tool_call_update" => {
-            let call_id = update
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or("tool");
-            if flavor == AcpFlavor::Antigravity && is_relayed_subagent_tool_call(call_id) {
-                return;
+            if let Some(item) = tool_item(flavor, update) {
+                let _ = tx.send(timeline_event(provider, item));
             }
-            let name = update
-                .get("title")
-                .or_else(|| update.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool");
-            let status = match update.get("status").and_then(Value::as_str) {
-                Some("completed") => ToolCallStatus::Completed,
-                Some("failed") => ToolCallStatus::Failed,
-                Some("canceled" | "cancelled") => ToolCallStatus::Canceled,
-                _ => ToolCallStatus::Running,
-            };
-            let raw_input = update.get("rawInput").cloned().unwrap_or_else(|| json!({}));
-            let raw_output = update.get("rawOutput").and_then(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Null => None,
-                other => Some(other.to_string()),
-            });
-            let error = if status == ToolCallStatus::Failed {
-                raw_output.clone()
-            } else {
-                None
-            };
-            let detail = map_tool_detail(name, &raw_input, raw_output.as_deref());
-            let _ = tx.send(timeline_event(
-                provider,
-                tool_call_item(call_id.to_owned(), name.to_owned(), status, detail, error),
-            ));
         }
         "plan" => {
-            let entries = update
-                .get("entries")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let items = entries
-                .iter()
-                .map(|e| {
-                    let status = e.get("status").and_then(Value::as_str).unwrap_or("pending");
-                    let text = e
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    todo_item(text, status, None)
-                })
-                .collect();
-            let _ = tx.send(timeline_event(provider, AgentTimelineItem::Todo { items }));
+            let _ = tx.send(timeline_event(provider, plan_item(update)));
         }
         "available_commands_update" => {
             let cmds = update

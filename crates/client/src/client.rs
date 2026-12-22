@@ -1443,8 +1443,8 @@ impl DaemonClient {
         &mut self,
         options: ImportAgentOptions,
     ) -> Result<AgentSnapshot, ClientError> {
-        self.import_agent_with_timeout(options, self.request_timeout)
-            .await
+        let timeout = self.request_timeout.max(IMPORT_TIMEOUT);
+        self.import_agent_with_timeout(options, timeout).await
     }
 
     /// Override the import RPC deadline without extending connection setup.
@@ -3207,6 +3207,9 @@ fn iso8601_now() -> String {
         time % 60
     )
 }
+
+/// The daemon starts the provider's CLI and reads the whole conversation first.
+pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(100);
 
 fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Option<Duration> {
     match message {

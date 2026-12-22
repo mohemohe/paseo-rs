@@ -1326,8 +1326,6 @@ fn import_command() -> Command {
         )
 }
 
-const IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
-
 async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     const USAGE: &str = "Usage: paseo import --provider <provider> <id>";
     let session_id = option(matches, "id").unwrap_or_default().trim();
@@ -1381,7 +1379,7 @@ async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
                 labels: (!labels.is_empty()).then_some(labels),
                 ..Default::default()
             },
-            IMPORT_TIMEOUT,
+            paseo_client::IMPORT_TIMEOUT,
         )
         .await;
     client.close().await;
@@ -1390,7 +1388,7 @@ async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
             "DAEMON_REQUEST_TIMEOUT",
             format!(
                 "No response to import_agent_request after {}ms",
-                IMPORT_TIMEOUT.as_millis()
+                paseo_client::IMPORT_TIMEOUT.as_millis()
             ),
         ),
         paseo_client::ClientError::Closed { message }

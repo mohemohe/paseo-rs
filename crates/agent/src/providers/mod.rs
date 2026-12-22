@@ -4,6 +4,7 @@
 pub mod acp;
 pub mod codex;
 pub mod common;
+pub mod import;
 pub mod manifest;
 pub mod muse;
 pub mod omp;
@@ -14,6 +15,10 @@ pub mod stdio_rpc;
 
 pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};
 pub use codex::{CodexAgentSession, discover_codex_catalog};
+pub use import::{
+    ImportListOptions, ImportableSession, ImportedSession, list_importable_sessions,
+    read_importable_session, session_import_needs_cli, supports_session_import,
+};
 pub use manifest::{
     ANTIGRAVITY_MODES, BuiltinModeDef, BuiltinProviderDef, CLAUDE_MODES, CODEX_MODES,
     COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID, COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES,

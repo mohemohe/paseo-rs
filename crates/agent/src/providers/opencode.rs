@@ -30,6 +30,8 @@ use super::common::{
 use super::manifest::{OPENCODE_MODES, apply_merged_env};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 
+pub(super) mod import;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -959,6 +961,40 @@ fn parse_agents_as_modes(value: &Value) -> Vec<AgentMode> {
         .collect()
 }
 
+/// The timeline event of a message part, if it shows as one.
+fn part_event(provider: &str, part: &Value) -> Option<AgentStreamEvent> {
+    let text = || {
+        part["text"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let item = match part["type"].as_str()? {
+        "text" => assistant_message(text()?),
+        "reasoning" => reasoning_item(text()?),
+        "tool" => {
+            let name = part["tool"].as_str().unwrap_or("tool").to_owned();
+            let call_id = part["callID"]
+                .as_str()
+                .or_else(|| part["id"].as_str())
+                .unwrap_or("part")
+                .to_owned();
+            let state = &part["state"];
+            let status = match state["status"].as_str() {
+                Some("completed") => ToolCallStatus::Completed,
+                Some("error") => ToolCallStatus::Failed,
+                _ => ToolCallStatus::Running,
+            };
+            let input = state.get("input").cloned().unwrap_or_else(|| json!({}));
+            let detail = map_tool_detail(&name, &input, state["output"].as_str());
+            let error = state["error"].as_str().map(str::to_owned);
+            tool_call_item(call_id, name, status, detail, error)
+        }
+        _ => return None,
+    };
+    Some(timeline_event(provider, item))
+}
+
 fn handle_opencode_event(
     provider: &str,
     session_id: &str,
@@ -982,66 +1018,18 @@ fn handle_opencode_event(
     match kind {
         "message.part.updated" => {
             let part = props.get("part").unwrap_or(&Value::Null);
-            let part_id = part.get("id").and_then(Value::as_str).unwrap_or("part");
-            match part.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    let text = part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    if !text.is_empty() {
-                        shared
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .parts_text
-                            .insert(part_id.to_owned(), text.clone());
-                        let _ = tx.send(timeline_event(provider, assistant_message(text)));
-                    }
-                }
-                Some("reasoning") => {
-                    let text = part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    if !text.is_empty() {
-                        let _ = tx.send(timeline_event(provider, reasoning_item(text)));
-                    }
-                }
-                Some("tool") => {
-                    let name = part
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_owned();
-                    let call_id = part
-                        .get("callID")
-                        .and_then(Value::as_str)
-                        .unwrap_or(part_id)
-                        .to_owned();
-                    let state = part.get("state").unwrap_or(&Value::Null);
-                    let status = match state.get("status").and_then(Value::as_str) {
-                        Some("completed") => ToolCallStatus::Completed,
-                        Some("error") => ToolCallStatus::Failed,
-                        _ => ToolCallStatus::Running,
-                    };
-                    let input = state.get("input").cloned().unwrap_or_else(|| json!({}));
-                    let output = state
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let error = state
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let detail = map_tool_detail(&name, &input, output.as_deref());
-                    let _ = tx.send(timeline_event(
-                        provider,
-                        tool_call_item(call_id, name, status, detail, error),
-                    ));
-                }
-                _ => {}
+            if part["type"] == "text"
+                && let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
+            {
+                let part_id = part["id"].as_str().unwrap_or("part");
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .parts_text
+                    .insert(part_id.to_owned(), text.to_owned());
+            }
+            if let Some(event) = part_event(provider, part) {
+                let _ = tx.send(event);
             }
         }
         "message.part.delta" => {

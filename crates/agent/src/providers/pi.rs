@@ -74,7 +74,7 @@ impl PiAgentSession {
         let resume_file = spec
             .native_handle
             .as_ref()
-            .and_then(|h| h.get("sessionFile").and_then(Value::as_str))
+            .and_then(|h| h.as_str().or_else(|| h["sessionFile"].as_str()))
             .map(str::to_owned)
             .or_else(|| spec.resume_session_id.clone());
         if let Some(session) = resume_file.as_deref().filter(|s| !s.is_empty()) {
@@ -190,9 +190,7 @@ impl PiAgentSession {
 
     pub fn native_handle(&self) -> Option<Value> {
         let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.session_file
-            .as_ref()
-            .map(|f| json!({ "sessionFile": f }))
+        st.session_file.clone().map(Value::String)
     }
 
     pub fn capabilities(&self) -> AgentCapabilityFlags {

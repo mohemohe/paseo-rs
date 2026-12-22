@@ -966,16 +966,10 @@ pub(super) async fn relaunch(
         } else {
             session
                 .session_id()
-                .or_else(|| stored_resume_session_id(&record))
+                .or_else(|| stored_provider_handle(&record).map(|h| h.session_id.clone()))
         };
-        let native_handle = record
-            .persistence
-            .as_option()
-            .and_then(|p| p.native_handle.as_option())
-            .cloned();
         let _ = retire_provider(inner.clone(), agent_id, session).await;
-        let relaunched =
-            start_non_claude_for_record(&inner, &record, resume_id, native_handle).await?;
+        let relaunched = resume_non_claude(&inner, &record, resume_id).await?;
         *session = relaunched;
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.runtime_opened_at = crate::router::unix_time_ms();

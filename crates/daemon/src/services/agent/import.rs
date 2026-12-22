@@ -1,6 +1,7 @@
-//! Import a Claude session without starting a turn or a provider process.
+//! Import a provider session without starting a turn or keeping a provider process.
 use super::*;
 use crate::services::workspace::import_workspace;
+use paseo_agent::providers::{ImportedSession, read_importable_session, supports_session_import};
 use paseo_core::paths::normalize_path_for_identity;
 use paseo_protocol::{
     AgentResumedStatusLiteral, AgentResumedStatusPayload, ImportAgentOptions,
@@ -8,6 +9,7 @@ use paseo_protocol::{
 };
 
 struct Import {
+    provider: String,
     handle: String,
     cwd: String,
     workspace_id: Option<String>,
@@ -33,10 +35,8 @@ impl Import {
             .cwd
             .filter(|s| !s.trim().is_empty())
             .ok_or("Import requires a cwd")?;
-        if provider != "claude" {
-            return Err("Unsupported provider");
-        }
         Ok(Self {
+            provider,
             handle,
             cwd,
             workspace_id: options.workspace_id,
@@ -44,6 +44,12 @@ impl Import {
             labels: options.labels.unwrap_or_default(),
         })
     }
+}
+
+/// What an import reads the session from.
+enum Source {
+    Claude(PathBuf),
+    Other(Box<ImportedSession>),
 }
 
 impl AgentService {
@@ -92,24 +98,73 @@ async fn send_failure(ctx: &SessionContext, request_id: String, error: String) {
 
 async fn matches_for(
     inner: &AgentServiceInner,
+    provider: &str,
     handle: &str,
 ) -> Result<Vec<StoredAgentRecord>, String> {
     let storage = inner.storage.clone();
-    let handle = handle.to_owned();
+    let (provider, handle) = (provider.to_owned(), handle.to_owned());
     tokio::task::spawn_blocking(move || {
-        storage.list_by_provider_session_with_options("claude", &handle, true)
+        storage.list_by_provider_session_with_options(&provider, &handle, true)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(io_error_message)
 }
 
-fn current(record: &StoredAgentRecord, handle: &str) -> bool {
+fn current(record: &StoredAgentRecord, input: &Import) -> bool {
     record.persistence.as_option().is_some_and(|p| {
-        p.provider == "claude"
-            && (p.session_id == handle
-                || p.native_handle.as_option().and_then(Value::as_str) == Some(handle))
+        p.provider == input.provider
+            && (p.session_id == input.handle || p.native_id() == Some(&input.handle))
     })
+}
+
+/// Checks that the session's provider can run it, and reads what that provider kept of it.
+async fn open_source(
+    inner: &AgentServiceInner,
+    input: &Import,
+    archived: Option<&StoredAgentRecord>,
+) -> Result<Source, String> {
+    let launch_env = archived.and_then(|record| record.launch_env.as_ref());
+    if input.provider == "claude" {
+        let provider = claude_provider(inner).await?;
+        if provider.enabled == Some(false) {
+            return Err("Claude provider is disabled".into());
+        }
+        let launch = resolve_claude_launch(inner, &provider, launch_env)?;
+        let root = claude_root(&launch.env)?;
+        if archived.is_none() {
+            tokio::task::spawn_blocking(move || {
+                ClaudeCliLocator::with_executable(launch.executable)
+                    .locate_with_env(&launch.env)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        return Ok(Source::Claude(root));
+    }
+    let registry = provider_registry(inner).await?;
+    let mut provider = registry
+        .into_iter()
+        .find(|provider| provider.id == input.provider)
+        .filter(|provider| supports_session_import(provider.kind))
+        .ok_or("Unsupported provider")?;
+    if !provider.enabled {
+        return Err(format!("{} provider is disabled", provider.label));
+    }
+    provider.env.extend(
+        launch_env
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    let program = provider
+        .program()
+        .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
+    locate_executable(Path::new(program), &provider.env)?;
+    read_importable_session(&provider, &input.handle, Path::new(&input.cwd))
+        .await
+        .map(|session| Source::Other(Box::new(session)))
 }
 
 async fn import(
@@ -118,7 +173,7 @@ async fn import(
     input: Import,
     request_id: String,
 ) -> Result<AgentResumedStatusPayload, String> {
-    let key = format!("import:claude:{}", input.handle);
+    let key = format!("import:{}:{}", input.provider, input.handle);
     let lane = message_receipt_lock(inner.clone(), &key).await;
     let guard = lane.lock().await;
     let result = import_serialized(inner.clone(), ctx, input, request_id).await;
@@ -133,34 +188,13 @@ async fn import_serialized(
     input: Import,
     request_id: String,
 ) -> Result<AgentResumedStatusPayload, String> {
-    let matches = matches_for(&inner, &input.handle).await?;
-    let matched = matches
-        .iter()
-        .find(|r| current(r, &input.handle))
-        .or(matches.first());
-    let id = matched
+    let matches = matches_for(&inner, &input.provider, &input.handle).await?;
+    let archived = matches.iter().find(|r| current(r, &input));
+    let id = archived
+        .or(matches.first())
         .map(|r| r.id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let provider = claude_provider(&inner).await?;
-    if provider.enabled == Some(false) {
-        return Err("Claude provider is disabled".into());
-    }
-    let archived = matches.iter().find(|r| current(r, &input.handle));
-    let launch = resolve_claude_launch(
-        &inner,
-        &provider,
-        archived.and_then(|r| r.launch_env.as_ref()),
-    )?;
-    let root = claude_root(&launch.env)?;
-    if archived.is_none() {
-        tokio::task::spawn_blocking(move || {
-            ClaudeCliLocator::with_executable(launch.executable)
-                .locate_with_env(&launch.env)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-    }
+    let source = open_source(&inner, &input, archived).await?;
     let target = import_workspace::resolve(
         &inner.workspace_updates,
         &AgentService {
@@ -173,7 +207,7 @@ async fn import_serialized(
     .await?;
     let lock = agent_lifecycle_lock(inner.clone(), &id).await;
     let guard = lock.lock().await;
-    let result = register(inner.clone(), input, &id, &target, root).await;
+    let result = register(inner.clone(), input, &id, &target, source).await;
     drop(guard);
     release_agent_lifecycle_lock(inner.clone(), &id, &lock).await;
     let (record, size) = match result {
@@ -205,16 +239,22 @@ async fn register(
     input: Import,
     id: &str,
     target: &import_workspace::Target<'_>,
-    root: PathBuf,
+    source: Source,
 ) -> Result<(StoredAgentRecord, u64), String> {
-    let matches = matches_for(&inner, &input.handle).await?;
+    let mut matches = matches_for(&inner, &input.provider, &input.handle).await?;
+    if let Source::Other(session) = &source
+        && matches.is_empty()
+    {
+        // The handle can name the session differently than the agent that has it.
+        matches = matches_for(&inner, &input.provider, &session.session_id).await?;
+    }
     let cwd = target.cwd.as_str();
     let workspace_id = target.workspace_id.as_str();
     // A failed activation can leave the current session registered in an archived workspace.
     if matches.iter().any(|r| {
         r.archived_at.as_option().is_none()
             && !(target.recovered
-                && current(r, &input.handle)
+                && current(r, &input)
                 && r.id == id
                 && r.workspace_id.as_deref() == Some(workspace_id))
     }) {
@@ -223,7 +263,7 @@ async fn register(
             input.handle
         ));
     }
-    let archived = matches.iter().find(|r| current(r, &input.handle));
+    let archived = matches.iter().find(|r| current(r, &input));
     let now = iso8601_utc_now();
     let mut record = if let Some(mut record) = archived.cloned() {
         let original = record.cwd.clone();
@@ -247,19 +287,48 @@ async fn register(
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        let mut record = StoredAgentRecord::minimal(fresh_id, "claude", cwd, &now);
-        let mut persistence = StoredHandle::new("claude", &input.handle);
-        persistence.native_handle = StoredOptionalNullable::Value(json!(input.handle));
+        let mut record = StoredAgentRecord::minimal(fresh_id, &input.provider, cwd, &now);
+        let (session_id, native, title) = match &source {
+            Source::Claude(root) => {
+                let (root, handle) = (root.clone(), input.handle.clone());
+                let directory = PathBuf::from(cwd);
+                let title = tokio::task::spawn_blocking(move || {
+                    paseo_agent::read_persisted_session(&root, &handle, Some(&directory))
+                        .map_err(io_error_message)
+                        .map(|session| session.filter(|s| s.is_custom_title).map(|s| s.title))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                (&input.handle, &input.handle, title)
+            }
+            Source::Other(session) => {
+                let mut config = paseo_core::agent_storage::SerializableAgentConfig::default();
+                let stored = |value: &Option<String>| match value {
+                    Some(value) => StoredOptionalNullable::Value(value.clone()),
+                    None => StoredOptionalNullable::Missing,
+                };
+                config.model = stored(&session.model);
+                config.thinking_option_id = stored(&session.thinking_option_id);
+                config.mode_id = stored(&session.mode_id);
+                if !session.provider_options.is_empty() {
+                    config.provider_options =
+                        StoredOptionalNullable::Value(session.provider_options.clone());
+                }
+                record.last_mode_id = stored(&session.mode_id);
+                record.config = StoredOptionalNullable::Value(config);
+                let title = session.title.clone();
+                (&session.session_id, &session.native_handle, title)
+            }
+        };
+        let mut persistence = StoredHandle::new(&input.provider, session_id);
+        persistence.native_handle = StoredOptionalNullable::Value(json!(native));
+        if matches!(source, Source::Other(_)) {
+            persistence.metadata = Some(serde_json::Map::from_iter([(
+                IMPORTED_KEY.to_owned(),
+                json!(true),
+            )]));
+        }
         record.persistence = StoredOptionalNullable::Value(persistence);
-        let directory_root = root.clone();
-        let directory = PathBuf::from(cwd);
-        let title = tokio::task::spawn_blocking(move || {
-            paseo_agent::read_persisted_session(&directory_root, &input.handle, Some(&directory))
-                .map_err(io_error_message)
-                .map(|session| session.filter(|s| s.is_custom_title).map(|s| s.title))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
         record.title = optional_string_to_stored(title);
         record
     };
@@ -270,7 +339,11 @@ async fn register(
     record.last_error = StoredOptionalNullable::Null;
     // Stage the entire restoration in memory. A failed replay leaves the archived
     // record, including its workspace and labels, untouched.
-    let history = resume::stage_history(&inner, &record, Ok(root), archived.is_some()).await?;
+    let source = match source {
+        Source::Claude(root) => resume::HistorySource::Claude(Ok(root)),
+        Source::Other(session) => resume::HistorySource::Read(session.history),
+    };
+    let history = resume::stage_history(&inner, &record, source, archived.is_some()).await?;
     record.archived_at = StoredOptionalNullable::Null;
     if archived.is_none() && record.title.as_option().is_none() {
         record.title = optional_string_to_stored(history.title);
@@ -279,7 +352,7 @@ async fn register(
     target.remember_recovery();
     provider_work::apply_history(&inner, &record, history.children).await;
     if let Some(commit) = history.append {
-        resume::publish_append(&inner, id, commit).await?;
+        resume::publish_append(&inner, id, &record.provider, commit).await?;
     }
     Ok((record, history.size))
 }

@@ -81,6 +81,12 @@ impl AgentPersistenceHandle {
             metadata: None,
         }
     }
+
+    /// The native handle as text. Earlier versions wrapped a session file in an object.
+    pub fn native_id(&self) -> Option<&str> {
+        let native = self.native_handle.as_option()?;
+        native.as_str().or_else(|| native["sessionFile"].as_str())
+    }
 }
 
 fn native_handle_strict_equal(
@@ -1411,8 +1417,7 @@ impl AgentStorage {
     ) -> io::Result<Vec<StoredAgentRecord>> {
         fn matches(handle: &AgentPersistenceHandle, provider: &str, value: &str) -> bool {
             handle.provider == provider
-                && (handle.session_id == value
-                    || matches!(&handle.native_handle, OptionalNullable::Value(Value::String(native)) if native == value))
+                && (handle.session_id == value || handle.native_id() == Some(value))
         }
         Ok(self
             .list_all()?

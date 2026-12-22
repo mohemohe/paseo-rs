@@ -27,7 +27,8 @@ fn seed(home: &Path, cwd: &Path) {
         home.join("config.json"),
         json!({
             "daemon":{"listen":"0"},
-            "agents":{"providers":{"claude":{"command":[fake],"env":{
+            // The other providers would list what the host really has.
+            "agents":{"providers":{"codex":{"enabled":false},"copilot":{"enabled":false},"opencode":{"enabled":false},"pi":{"enabled":false},"antigravity":{"enabled":false},"muse":{"enabled":false},"claude":{"command":[fake],"env":{
                 "CLAUDE_CONFIG_DIR":root,
                 "PASEO_FAKE_CLAUDE_SCRIPT":"rewind",
                 "PASEO_FAKE_CLAUDE_RECORD_DIR":home.join("record")
@@ -70,7 +71,7 @@ fn listing_bypasses_the_serial_control_queue() {
         .split_once("Ok(BridgeCommand::ImportSession")
         .unwrap();
     assert!(!listing.contains("control_commands"));
-    assert!(listing.contains("connector.connect().await"));
+    assert!(listing.contains("connector.connect_displayed().await"));
     assert!(listing.contains("fetch_recent_provider_sessions"));
     assert!(import.contains("control_commands.try_send(ControlCommand::ImportSession"));
 }

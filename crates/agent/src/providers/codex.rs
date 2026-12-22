@@ -28,6 +28,7 @@ use super::manifest::CODEX_MODES;
 use super::session::{ObservedAccountUsage, ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
 
+pub(super) mod import;
 mod rate_limit_usage;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -45,10 +46,14 @@ struct CodexSharedState {
     thread_id: Option<String>,
     active_turn_id: Option<String>,
     model: Option<String>,
+    /// The model Codex opened the thread with, used while no model is chosen.
+    thread_model: Option<String>,
     thinking_option_id: Option<String>,
-    mode_id: String,
+    /// `None` leaves the permissions a resumed thread was saved with.
+    mode_id: Option<String>,
     service_tier: Option<String>,
-    plan_mode: bool,
+    /// `None` leaves the thread's own collaboration mode alone.
+    plan_mode: Option<bool>,
     pending_permissions: HashMap<String, PendingCodexRequest>,
     item_texts: HashMap<String, String>,
     reasoning_texts: HashMap<String, String>,
@@ -80,11 +85,11 @@ impl CodexAgentSession {
         .await?;
         let rpc = Arc::new(rpc);
 
-        let mode_id = spec
-            .mode_id
-            .clone()
-            .unwrap_or_else(|| "auto-review".to_owned());
-        let (approval_policy, sandbox, approvals_reviewer) = map_codex_mode(&mode_id);
+        let mode_id = spec.mode_id.clone().or_else(|| {
+            spec.resume_session_id
+                .is_none()
+                .then(|| "auto-review".to_owned())
+        });
         let service_tier = spec
             .provider_options
             .get("service_tier")
@@ -94,18 +99,15 @@ impl CodexAgentSession {
         let plan_mode = spec
             .provider_options
             .get("plan_mode")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .and_then(Value::as_bool);
 
         let response = if let Some(thread_id) = spec.resume_session_id.as_deref() {
             let mut params = json!({
                 "threadId": thread_id,
                 "cwd": spec.cwd.to_string_lossy(),
-                "approvalPolicy": approval_policy,
-                "sandbox": sandbox,
-                "approvalsReviewer": approvals_reviewer,
                 "persistExtendedHistory": true,
             });
+            apply_mode(&mut params, mode_id.as_deref());
             if let Some(model) = &spec.model {
                 params["model"] = Value::String(model.clone());
             }
@@ -122,11 +124,9 @@ impl CodexAgentSession {
         } else {
             let mut params = json!({
                 "cwd": spec.cwd.to_string_lossy(),
-                "approvalPolicy": approval_policy,
-                "sandbox": sandbox,
-                "approvalsReviewer": approvals_reviewer,
                 "persistExtendedHistory": true,
             });
+            apply_mode(&mut params, mode_id.as_deref());
             if let Some(model) = &spec.model {
                 params["model"] = Value::String(model.clone());
             }
@@ -160,6 +160,7 @@ impl CodexAgentSession {
             thread_id: Some(thread_id),
             active_turn_id: None,
             model: spec.model.clone(),
+            thread_model: response["model"].as_str().map(str::to_owned),
             thinking_option_id: spec.thinking_option_id.clone(),
             mode_id,
             service_tier,
@@ -264,7 +265,7 @@ impl CodexAgentSession {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
-        let (thread_id, model, effort, mode_id, service_tier, plan_mode) = {
+        let (thread_id, model, thread_model, effort, mode_id, service_tier, plan_mode) = {
             let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let tid = st
                 .thread_id
@@ -276,6 +277,7 @@ impl CodexAgentSession {
             (
                 tid,
                 st.model.clone(),
+                st.thread_model.clone(),
                 st.thinking_option_id.clone(),
                 st.mode_id.clone(),
                 st.service_tier.clone(),
@@ -293,24 +295,32 @@ impl CodexAgentSession {
                 "url": format!("data:{mime_type};base64,{data}"),
             }));
         }
-        let (approval_policy, sandbox_type, _) = map_codex_mode(&mode_id);
-        let mut params = json!({
-            "threadId": thread_id,
-            "input": items,
-            "approvalPolicy": approval_policy,
-            "sandboxPolicy": to_sandbox_policy(sandbox_type),
-        });
+        let mut params = json!({ "threadId": thread_id, "input": items });
+        if let Some(mode_id) = &mode_id {
+            let (approval_policy, sandbox_type, _) = map_codex_mode(mode_id);
+            params["approvalPolicy"] = json!(approval_policy);
+            params["sandboxPolicy"] = to_sandbox_policy(sandbox_type);
+        }
+        let effort = effort.filter(|e| !e.is_empty() && e != "auto");
+        // Codex requires a model with the mode, and takes the turn's settings from it.
+        if let Some(plan) = plan_mode
+            && let Some(model) = model.as_ref().or(thread_model.as_ref())
+        {
+            let mut settings = json!({ "model": model, "developer_instructions": null });
+            if let Some(effort) = &effort {
+                settings["reasoning_effort"] = json!(effort);
+            }
+            params["collaborationMode"] =
+                json!({ "mode": if plan { "plan" } else { "default" }, "settings": settings });
+        }
         if let Some(model) = model {
             params["model"] = Value::String(model);
         }
-        if let Some(effort) = effort.filter(|e| !e.is_empty() && e != "auto") {
+        if let Some(effort) = effort {
             params["effort"] = Value::String(effort);
         }
         if let Some(tier) = service_tier.filter(|t| t != "default") {
             params["serviceTier"] = Value::String(tier);
-        }
-        if plan_mode {
-            params["collaborationMode"] = json!({ "mode": "plan" });
         }
 
         let res = self
@@ -396,7 +406,7 @@ impl CodexAgentSession {
         self.shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .mode_id = mode_id.to_owned();
+            .mode_id = Some(mode_id.to_owned());
         let _ = self.events_tx.send(mode_changed(
             &self.provider_id,
             Some(mode_id.to_owned()),
@@ -427,7 +437,7 @@ impl CodexAgentSession {
             st.service_tier = val.as_str().filter(|s| *s != "default").map(str::to_owned);
         }
         if let Some(val) = patch.get("plan_mode") {
-            st.plan_mode = val.as_bool().unwrap_or(false);
+            st.plan_mode = Some(val.as_bool().unwrap_or(false));
         }
         Ok(())
     }
@@ -593,6 +603,14 @@ fn to_sandbox_policy(sandbox: &str) -> Value {
             "excludeTmpdirEnvVar": false,
         }),
     }
+}
+
+fn apply_mode(params: &mut Value, mode_id: Option<&str>) {
+    let Some(mode_id) = mode_id else { return };
+    let (approval_policy, sandbox, approvals_reviewer) = map_codex_mode(mode_id);
+    params["approvalPolicy"] = json!(approval_policy);
+    params["sandbox"] = json!(sandbox);
+    params["approvalsReviewer"] = json!(approvals_reviewer);
 }
 
 fn map_codex_mode(mode_id: &str) -> (&'static str, &'static str, &'static str) {
@@ -803,16 +821,14 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
             Some(assistant_message(text))
         }
         "reasoning" => {
-            let text = item
-                .get("summary")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .filter(|s| !s.is_empty())?;
+            let text = ["summary", "content"].into_iter().find_map(|key| {
+                let parts: Vec<&str> = item[key]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                Some(parts.join("\n")).filter(|text| !text.is_empty())
+            })?;
             Some(reasoning_item(text))
         }
         "commandExecution" => {

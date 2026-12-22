@@ -82,7 +82,8 @@ impl Fixture {
         fs::create_dir(&cwd).unwrap();
         fs::write(
             home.path().join("config.json"),
-            json!({"agents":{"providers":{"claude":{
+            // The other providers would list what the host really has.
+            json!({"agents":{"providers":{"codex":{"enabled":false},"copilot":{"enabled":false},"opencode":{"enabled":false},"pi":{"enabled":false},"antigravity":{"enabled":false},"muse":{"enabled":false},"claude":{
                 "command":[command], "label":"Offline Claude", "env":{"CLAUDE_CONFIG_DIR":root,
                  "PASEO_FAKE_CLAUDE_SCRIPT":"rewind","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
             }}}})

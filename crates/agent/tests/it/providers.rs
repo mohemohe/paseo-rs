@@ -11,6 +11,7 @@ use paseo_agent::providers::{
     PiAgentSession, ProviderKind, ProviderLaunchSpec,
 };
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
+use serde_json::{Value, json};
 
 fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
@@ -111,6 +112,58 @@ for line in sys.stdin:
     session.close().await.unwrap();
     assert!(saw_text, "expected codex assistant message");
     assert!(saw_done, "expected codex turn completed");
+}
+
+#[tokio::test]
+async fn codex_turns_name_the_collaboration_mode_with_the_model_of_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    method, result = message.get("method"), {}
+    if method == "thread/start":
+        result = {"thread": {"id": "thr-1"}, "model": "gpt-default"}
+    elif method == "turn/start":
+        with open("turns.jsonl", "a") as log:
+            log.write(json.dumps(message["params"].get("collaborationMode")) + "\n")
+        result = {"turn": {"id": "turn-1"}}
+    if "id" in message:
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"#,
+    );
+    let s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    let mut session = CodexAgentSession::start(s).await.unwrap();
+    for plan in [None, Some(true), Some(false)] {
+        if let Some(plan) = plan {
+            session
+                .apply_options(&BTreeMap::from([("plan_mode".into(), json!(plan))]))
+                .await
+                .unwrap();
+        }
+        session
+            .send_prompt(ClaudePromptInput::Text("hi".into()))
+            .await
+            .unwrap();
+    }
+    session.close().await.unwrap();
+    let turns: Vec<Value> = std::fs::read_to_string(dir.path().join("turns.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let settings = json!({"model":"gpt-default","developer_instructions":null});
+    assert_eq!(
+        turns,
+        [
+            Value::Null,
+            json!({"mode":"plan","settings":settings}),
+            json!({"mode":"default","settings":settings}),
+        ]
+    );
 }
 
 #[tokio::test]
