@@ -24,6 +24,8 @@ struct Backend {
     scenario: AtomicUsize,
     reads: AtomicUsize,
     fetches: AtomicUsize,
+    /// The account of Pi's login.
+    pi: std::sync::Mutex<Option<&'static str>>,
     started: tokio::sync::Notify,
     gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
@@ -54,6 +56,21 @@ impl ClaudeUsageBackend for Backend {
             account_uuid: Some(dir.trim_start_matches('/').to_owned()),
             organization_uuid: Some("org".into()),
             route: json!({"store":"claude","path":dir}).to_string(),
+            ..ClaudeCredentials::default()
+        })
+    }
+
+    fn read_pi_credentials(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
+        assert!(!locator.contains_key("CLAUDE_CONFIG_DIR"), "{locator:?}");
+        let account = match locator.get("PI_CODING_AGENT_DIR") {
+            Some(dir) => dir.trim_start_matches('/'),
+            None => (*self.pi.lock().unwrap())?,
+        };
+        Some(ClaudeCredentials {
+            access_token: format!("test-token-{}", self.scenario.load(Ordering::SeqCst)),
+            account_uuid: Some(account.to_owned()),
+            organization_uuid: Some("org".into()),
+            route: r#"{"store":"pi","path":"/fake/auth.json"}"#.into(),
             ..ClaudeCredentials::default()
         })
     }
@@ -513,6 +530,7 @@ async fn exercise_provider_logins() {
             "agents": {"providers": {
                 "claude": {"command": [stock]},
                 "codex": {"enabled": false},
+                "pi": {"enabled": false},
                 "work": provider("/work", json!([stock, "--chrome"])),
                 "shared": provider("/acct", json!([stock])),
                 "wrapped": provider("/wrapped", json!([fake])),
@@ -612,6 +630,26 @@ async fn exercise_provider_logins() {
             .collect();
         assert_eq!(harnesses, ["Claude", "Claude /acct"]);
     }
+
+    // Pi's login is an account of its own, hidden at first while Pi is off.
+    backend.scenario.store(0, Ordering::SeqCst);
+    *backend.pi.lock().unwrap() = Some("solo");
+    let reports = list(&mut socket, json!({"forceRefresh":true}), None).await;
+    let pi = reports.iter().find(|r| r["id"] == "claude:solo.org");
+    let pi = pi.expect("Pi account");
+    assert_eq!(pi["report"]["status"], "available");
+    assert_eq!(pi["defaultEnabled"], json!(false));
+    // On the host's account it is a fallback right after the host's own login.
+    *backend.pi.lock().unwrap() = Some("acct");
+    backend.scenario.store(6, Ordering::SeqCst);
+    let reports = list(&mut socket, json!({"forceRefresh":true}), None).await;
+    assert!(reports.iter().all(|r| r["id"] != "claude:solo.org"));
+    let shared = reports.iter().find(|r| r["id"] == "claude:acct.org");
+    let shared = shared.expect("shared account");
+    assert_eq!(shared["defaultEnabled"], Value::Null);
+    let errors = shared["loginErrors"].as_array().unwrap();
+    let harnesses: Vec<_> = errors.iter().map(|error| &error["harness"]).collect();
+    assert_eq!(harnesses, ["Claude", "Pi", "Claude /acct"]);
     daemon.shutdown().await.unwrap();
 }
 
@@ -773,11 +811,90 @@ async fn exercise_codex_observation() {
     daemon.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
+const FAKE_PI: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    data = {
+        "get_state": {"sessionId": "pi-1", "isStreaming": False},
+        "get_available_models": {"models": [
+            {"provider": "anthropic", "id": "claude-test", "name": "Claude"},
+            {"provider": "openai", "id": "gpt-test", "name": "GPT"}]},
+    }.get(request["type"], {})
+    if "id" in request:
+        print(json.dumps({"id": request["id"], "type": "response", "command": request["type"],
+                          "success": True, "data": data}), flush=True)
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pi_agent_on_an_anthropic_model_reports_its_own_login() {
+    timeout(Duration::from_secs(25), exercise_pi_session())
+        .await
+        .expect("Pi usage timed out");
+}
+
+#[cfg(unix)]
+async fn exercise_pi_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let pi = home.path().join("fake-pi");
+    fs::write(&pi, FAKE_PI).unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "agents": {"providers": {
+                "claude": {"enabled": false},
+                "codex": {"enabled": false},
+                "opencode": {"enabled": false},
+                "pi": {"command": [pi], "env": {"PI_CODING_AGENT_DIR": "/session"}},
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.path().into(),
+            listen: "0".into(),
+        },
+        offline(home.path(), Arc::new(Backend::default())),
+    )
+    .await
+    .unwrap();
+    let mut socket = connect(daemon.local_addr(), "pi-usage").await;
+    for (model, expected) in [
+        ("anthropic/claude-test", vec!["claude:session.org"]),
+        ("openai/gpt-test", vec![]),
+    ] {
+        let agent = create_agent(
+            &mut socket,
+            json!({"provider":"pi","cwd":home.path(),"model":model}),
+            json!({}),
+        )
+        .await;
+        let reports = list(&mut socket, json!({"agentId":agent}), None).await;
+        let ids: Vec<_> = reports.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, expected, "{model}");
+    }
+    // The client can refresh the report it was shown.
+    let selector = json!({"reportIds":["claude:session.org"],"forceRefresh":true});
+    let selected = list(&mut socket, selector, None).await;
+    assert_eq!(selected[0]["report"]["status"], "available");
+    assert_eq!(selected[0]["defaultEnabled"], Value::Null);
+    daemon.shutdown().await.unwrap();
+}
+
 async fn create_agent(socket: &mut Socket, config: Value, env: Value) -> String {
     send(
         socket,
         json!({
-            "type":"agent.create.request","requestId":"create",
+            "type":"agent.create.request","requestId":uuid::Uuid::new_v4().to_string(),
             "config":config,
             "env":env
         }),

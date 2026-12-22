@@ -183,7 +183,7 @@ The daemon, including the in-process daemon the desktop starts, uses tools and l
 
 - The daemon watches checkouts for changes and polls as a fallback. It uses `git` to read status and diffs and to run checkout actions. With a blank commit message, it sends file names and diff context to Claude Code and falls back to `Update files` if generation fails. Enter a message to skip generation.
 - The daemon uses `ssh -G` to resolve SSH aliases and your host’s `gh` or `glab` login to show GitHub pull requests and checks or GitLab merge requests and pipelines. This includes GitHub Enterprise and self-managed GitLab.
-- For the usage meters it reads the Claude Code login, from the macOS Keychain item `Claude Code-credentials` or from `~/.claude/.credentials.json`, and sends that token with `curl` to `https://api.anthropic.com/api/oauth/profile` for the account email, identity and plan and to `https://api.anthropic.com/api/oauth/usage` for the usage windows. The Keychain read can raise a macOS permission prompt. To turn usage off, set `daemon.usage.enabled` to `false` in `config.json`.
+- For the usage meters it reads the Claude Code login, from the macOS Keychain item `Claude Code-credentials` or from `~/.claude/.credentials.json`, and Pi’s Anthropic login from `~/.pi/agent/auth.json`, and sends each token with `curl` to `https://api.anthropic.com/api/oauth/profile` for the account email, identity and plan and to `https://api.anthropic.com/api/oauth/usage` for the usage windows. The Keychain read can raise a macOS permission prompt. To turn usage off, set `daemon.usage.enabled` to `false` in `config.json`.
 
 See [`docs/compatibility.md`](docs/compatibility.md) for the details.
 

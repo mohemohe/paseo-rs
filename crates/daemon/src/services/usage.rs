@@ -11,7 +11,7 @@
 
 pub(crate) mod plugin_sources;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -54,7 +54,8 @@ const SOURCE_LABEL: &str = "Claude";
 /// docs/third-party-notices.md), which upstream's server inlines as every Claude entry's `icon`.
 const SOURCE_ICON: &str = include_str!("../../assets/claude-usage-icon.svg");
 const HARNESS_LABEL: &str = "Claude";
-const REFRESHED_BY: &str = "claude";
+const PI_PROVIDER: &str = "pi";
+const PI_HARNESS_LABEL: &str = "Pi";
 /// Upstream `UsageSession.handleListReports` when `daemon.usage.enabled` is false.
 pub(crate) const USAGE_OFF_MESSAGE: &str = "Usage is off on this host.";
 
@@ -183,6 +184,18 @@ impl UsageState {
         logins.insert(0, login);
     }
 
+    /// Keep a session's login as a fallback of its account.
+    fn remember(&mut self, login: Arc<Login>) {
+        let logins = self.reports.entry(login.id.clone()).or_default();
+        match logins
+            .iter_mut()
+            .find(|known| known.login_key == login.login_key)
+        {
+            Some(known) => *known = login,
+            None => logins.push(login),
+        }
+    }
+
     // Observations can change the cached entry during grace. Only the backoff
     // deadlines identify the timer; use the latest successful windows.
     fn promote_due(
@@ -231,10 +244,14 @@ const ACCOUNT_CHANGED: &str =
     "This Claude login now belongs to a different account. Refresh the usage list.";
 const PROFILE_TTL_MS: i64 = 24 * 60 * 60_000;
 
-/// Upstream `resolveDefaultEnabled` for this source.
-async fn default_enabled(agents: &AgentService) -> Option<bool> {
-    let active = agents.active_usage_providers().await?;
-    (!active.contains(SOURCE_ID)).then_some(false)
+/// Upstream `resolveDefaultEnabled`: a report starts hidden when no provider using its logins is
+/// active.
+fn default_enabled(active: Option<&BTreeSet<String>>, logins: &[Arc<Login>]) -> Option<bool> {
+    let active = active?;
+    (!logins
+        .iter()
+        .any(|login| active.contains(login.store.provider())))
+    .then_some(false)
 }
 
 fn local_key(credentials: &ClaudeCredentials) -> Option<String> {
@@ -254,9 +271,33 @@ struct Login {
     login_key: String,
     identity: Option<String>,
     token_hash: String,
-    /// Where a configured provider keeps the login; `None` for the daemon's own.
-    locator: Option<Locator>,
+    store: LoginStore,
     harness: String,
+}
+
+/// Where a login is kept.
+#[derive(Clone, Debug)]
+enum LoginStore {
+    /// The daemon's own Claude Code login.
+    Daemon,
+    /// The Claude Code login of a configured provider.
+    Provider(Locator),
+    /// Pi's Anthropic login.
+    Pi(Locator),
+}
+
+impl LoginStore {
+    /// The provider that uses the login and refreshes its token.
+    fn provider(&self) -> &'static str {
+        match self {
+            Self::Daemon | Self::Provider(_) => SOURCE_ID,
+            Self::Pi(_) => PI_PROVIDER,
+        }
+    }
+
+    fn pi(env: impl Fn(&str) -> Option<String>) -> Self {
+        Self::Pi(locate(&PI_LOCATOR_ENV_KEYS, env))
+    }
 }
 
 /// The variables that locate a login, without the provider's other environment.
@@ -270,6 +311,14 @@ const LOCATOR_ENV_KEYS: [&str; 5] = [
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
 ];
 
+const PI_LOCATOR_ENV_KEYS: [&str; 3] = ["HOME", "USERPROFILE", "PI_CODING_AGENT_DIR"];
+
+fn locate(keys: &[&str], env: impl Fn(&str) -> Option<String>) -> Locator {
+    keys.iter()
+        .filter_map(|key| Some(((*key).to_owned(), env(key)?)))
+        .collect()
+}
+
 /// Upstream `sessionRoutes` for a Claude provider: `None` when it signs in another way.
 fn provider_locator(environment: &ProviderUsageEnvironment) -> Option<Locator> {
     let env = &environment.env;
@@ -277,12 +326,7 @@ fn provider_locator(environment: &ProviderUsageEnvironment) -> Option<Locator> {
     (environment.provider == SOURCE_ID
         && paseo_agent::stock_claude_launch(&launch.command, &launch.args)
         && !suppresses_local_claude_auth(&|key: &str| env.get(key).cloned()))
-    .then(|| {
-        LOCATOR_ENV_KEYS
-            .into_iter()
-            .filter_map(|key| Some((key.to_owned(), env.get(key)?.clone())))
-            .collect()
-    })
+    .then(|| locate(&LOCATOR_ENV_KEYS, |key| env.get(key).cloned()))
 }
 
 /// A login discovery found, with the credentials it read.
@@ -347,6 +391,9 @@ impl UsageService {
         }
         let session = if let Some(id) = agent_id {
             let Some(generation) = agents.usage_session(id).await? else {
+                if let Some(entry) = self.pi_session_report(agents, id, force_refresh).await {
+                    on_report(entry);
+                }
                 return Ok(());
             };
             Some((id, generation))
@@ -355,7 +402,7 @@ impl UsageService {
         };
         let _guard = self.inner.fetch_lock.lock().await;
         if let Some(ids) = report_ids {
-            let default_enabled = default_enabled(agents).await;
+            let active = agents.active_usage_providers().await;
             let mut seen = std::collections::HashSet::new();
             for id in ids.iter().filter(|id| seen.insert(*id)) {
                 let logins = self.state().reports.get(id).cloned().unwrap_or_default();
@@ -368,14 +415,14 @@ impl UsageService {
                 let entry = self.state().account_entry(&logins, entries);
                 if let Some(entry) = entry {
                     on_report(UsageReportEntry {
-                        default_enabled,
+                        default_enabled: default_enabled(active.as_ref(), &logins),
                         ..entry
                     });
                 }
             }
             return Ok(());
         }
-        let own = self.find_login(None, HARNESS_LABEL).await;
+        let own = self.find_login(LoginStore::Daemon, HARNESS_LABEL).await;
         if let Some((id, generation)) = session {
             if agents.usage_session(id).await.ok().flatten() != Some(generation) {
                 return Ok(());
@@ -390,11 +437,15 @@ impl UsageService {
         self.set_active_report(own.as_ref());
         // The host's own login comes first in its account's fallback order.
         let mut accounts: Vec<Vec<FoundLogin>> = own.into_iter().map(|own| vec![own]).collect();
+        let pi = LoginStore::pi(|key| std::env::var(key).ok());
+        let mut stores = vec![(pi, PI_HARNESS_LABEL.to_owned())];
         for environment in agents.provider_usage_environments().await {
-            let Some(locator) = provider_locator(&environment) else {
-                continue;
-            };
-            let Some(found) = self.find_login(Some(locator), &environment.label).await else {
+            if let Some(locator) = provider_locator(&environment) {
+                stores.push((LoginStore::Provider(locator), environment.label));
+            }
+        }
+        for (store, harness) in stores {
+            let Some(found) = self.find_login(store, &harness).await else {
                 continue;
             };
             let same_store = |known: &FoundLogin| known.login.login_key == found.login.login_key;
@@ -409,7 +460,7 @@ impl UsageService {
                 None => accounts.push(vec![found]),
             }
         }
-        let default_enabled = default_enabled(agents).await;
+        let active = agents.active_usage_providers().await;
         self.state().reports.clear();
         for found in accounts {
             let logins: Vec<_> = found.iter().map(|found| found.login.clone()).collect();
@@ -425,12 +476,39 @@ impl UsageService {
             let entry = self.state().account_entry(&logins, entries);
             if let Some(entry) = entry {
                 on_report(UsageReportEntry {
-                    default_enabled,
+                    default_enabled: default_enabled(active.as_ref(), &logins),
                     ..entry
                 });
             }
         }
         Ok(())
+    }
+
+    /// Upstream `sessionRoutes` for Pi: the report of an open session on an Anthropic model.
+    async fn pi_session_report(
+        &self,
+        agents: &AgentService,
+        id: &str,
+        force_refresh: bool,
+    ) -> Option<UsageReportEntry> {
+        let session = agents.usage_scope(id).await.filter(|session| {
+            session.provider == PI_PROVIDER
+                && session
+                    .model
+                    .as_ref()
+                    .is_none_or(|model| model.is_empty() || model.starts_with("anthropic/"))
+        })?;
+        let _guard = self.inner.fetch_lock.lock().await;
+        let store = LoginStore::pi(|key| session.env.get(key).cloned());
+        let found = self.find_login(store, PI_HARNESS_LABEL).await?;
+        let current = agents.usage_scope(id).await?;
+        if current.identity() != session.identity() {
+            return None;
+        }
+        let login = found.login.clone();
+        self.state().remember(login.clone());
+        let entry = self.fetch_found(found, force_refresh).await;
+        self.state().account_entry(&[login], vec![entry])
     }
 
     /// Observations of agents on the daemon's login belong to this account.
@@ -441,18 +519,18 @@ impl UsageService {
             .map(|found| found.login.id.clone());
         if own.is_none() {
             state.reports.retain(|_, logins| {
-                logins.retain(|login| login.locator.is_some());
+                logins.retain(|login| !matches!(login.store, LoginStore::Daemon));
                 !logins.is_empty()
             });
         }
     }
 
-    async fn find_login(&self, locator: Option<Locator>, harness: &str) -> Option<FoundLogin> {
-        let credentials = self.read_credentials(locator.as_ref()).await?;
+    async fn find_login(&self, store: LoginStore, harness: &str) -> Option<FoundLogin> {
+        let credentials = self.read_credentials(&store).await?;
         let (login, mismatch) = self.discover_login(&credentials).await;
         Some(FoundLogin {
             login: Arc::new(Login {
-                locator,
+                store,
                 harness: harness.to_owned(),
                 ..login
             }),
@@ -475,12 +553,13 @@ impl UsageService {
         .await
     }
 
-    async fn read_credentials(&self, locator: Option<&Locator>) -> Option<ClaudeCredentials> {
+    async fn read_credentials(&self, store: &LoginStore) -> Option<ClaudeCredentials> {
         let backend = self.inner.backend.clone();
-        let locator = locator.cloned();
-        tokio::task::spawn_blocking(move || match locator {
-            Some(locator) => backend.read_credentials_at(&locator),
-            None => backend.read_credentials(),
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || match store {
+            LoginStore::Daemon => backend.read_credentials(),
+            LoginStore::Provider(locator) => backend.read_credentials_at(&locator),
+            LoginStore::Pi(locator) => backend.read_pi_credentials(&locator),
         })
         .await
         .ok()
@@ -514,7 +593,7 @@ impl UsageService {
         if self.state().active_report.is_none() {
             return;
         }
-        let Some(credentials) = self.read_credentials(None).await else {
+        let Some(credentials) = self.read_credentials(&LoginStore::Daemon).await else {
             return;
         };
         let changed = {
@@ -526,7 +605,11 @@ impl UsageService {
             let Some(login) = state
                 .reports
                 .get(id)
-                .and_then(|logins| logins.iter().find(|login| login.locator.is_none()))
+                .and_then(|logins| {
+                    logins
+                        .iter()
+                        .find(|login| matches!(login.store, LoginStore::Daemon))
+                })
                 .cloned()
             else {
                 return;
@@ -763,7 +846,7 @@ impl UsageService {
     }
 
     async fn refresh_login(&self, login: &Login) -> Result<UsageEntryReport, &'static str> {
-        let Some(credentials) = self.read_credentials(login.locator.as_ref()).await else {
+        let Some(credentials) = self.read_credentials(&login.store).await else {
             return Err("Claude login store no longer exists");
         };
         if sha256_hex(canonical_json(&credentials.route).as_bytes()) != login.login_key {
@@ -804,7 +887,7 @@ impl UsageService {
             return UsageEntryReport::Unavailable {
                 problem: UsageProblem::Expired {
                     expires_at: iso(expires_at),
-                    refreshed_by: Some(REFRESHED_BY.to_owned()),
+                    refreshed_by: Some(login.store.provider().to_owned()),
                 },
             };
         }
@@ -819,7 +902,7 @@ impl UsageService {
             return UsageEntryReport::Unavailable {
                 problem: UsageProblem::Rejected {
                     status: i64::from(response.status),
-                    refreshed_by: Some(REFRESHED_BY.to_owned()),
+                    refreshed_by: Some(login.store.provider().to_owned()),
                 },
             };
         }
@@ -1100,7 +1183,7 @@ impl UsageService {
                 token_hash: sha256_hex(credentials.access_token.as_bytes()),
                 account,
                 plan,
-                locator: None,
+                store: LoginStore::Daemon,
                 harness: HARNESS_LABEL.to_owned(),
             },
             mismatch,
@@ -1721,7 +1804,7 @@ mod tests {
             plan: None,
             id: "claude:acct.org".into(),
             cache_key: String::new(),
-            locator: None,
+            store: LoginStore::Daemon,
             harness: HARNESS_LABEL.to_owned(),
         };
         assert!(login.matches_observation(&credentials, &state, 0));
@@ -1904,7 +1987,7 @@ mod tests {
                 login_key: key.into(),
                 identity: None,
                 token_hash: String::new(),
-                locator: None,
+                store: LoginStore::Daemon,
                 harness: harness.into(),
             })
         };

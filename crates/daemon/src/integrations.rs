@@ -439,6 +439,13 @@ pub trait ClaudeUsageBackend: Send + Sync + 'static {
         None
     }
 
+    /// Pi's Anthropic login, found with only the variables in `locator` (`HOME`, `USERPROFILE`,
+    /// `PI_CODING_AGENT_DIR`). A backend without such a login keeps the default.
+    fn read_pi_credentials(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
+        let _ = locator;
+        None
+    }
+
     /// `GET https://api.anthropic.com/api/oauth/<path>` with the login's
     /// bearer token. `Err` is a transport failure (no HTTP status).
     fn fetch(&self, path: &str, access_token: &str) -> Result<ClaudeHttpResponse, String>;
@@ -462,6 +469,16 @@ impl ClaudeUsageBackend for SystemClaudeUsageBackend {
 
     fn read_credentials_at(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
         read_local_claude_login(&|key: &str| locator.get(key).cloned())
+    }
+
+    fn read_pi_credentials(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
+        let path = pi_auth_path(&|key: &str| locator.get(key).cloned())?;
+        let text = std::fs::read_to_string(&path).ok()?;
+        let route = format!(
+            "{{\"store\":\"pi\",\"path\":{}}}",
+            serde_json::Value::String(path.to_string_lossy().into_owned())
+        );
+        parse_pi_credentials(&text, route)
     }
 
     fn fetch(&self, path: &str, access_token: &str) -> Result<ClaudeHttpResponse, String> {
@@ -687,6 +704,46 @@ fn claude_credentials_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
     )
 }
 
+/// Upstream `piAuthPath`.
+fn pi_auth_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = || {
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .find_map(|key| env(key).filter(|value| !value.is_empty()))
+            .map(PathBuf::from)
+    };
+    let configured = env("PI_CODING_AGENT_DIR").unwrap_or_default();
+    let directory = match configured.trim() {
+        "" => home()?.join(".pi").join("agent"),
+        "~" => home()?,
+        value => match value.strip_prefix("~/") {
+            Some(rest) => home()?.join(rest),
+            None => std::path::absolute(value).ok()?,
+        },
+    };
+    Some(directory.join("auth.json"))
+}
+
+/// The Anthropic OAuth login in Pi's `auth.json` (`{"anthropic":{"type":"oauth",...}}`); `None`
+/// for an API key.
+fn parse_pi_credentials(text: &str, route: String) -> Option<ClaudeCredentials> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let login = value.get("anthropic")?;
+    if login.get("type")?.as_str()? != "oauth" {
+        return None;
+    }
+    let access_token = login.get("access")?.as_str()?;
+    (!access_token.is_empty()).then(|| ClaudeCredentials {
+        access_token: access_token.to_owned(),
+        expires_at_ms: login
+            .get("expires")
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as i64),
+        route,
+        ..ClaudeCredentials::default()
+    })
+}
+
 /// Parses Claude Code's credential JSON (`{"claudeAiOauth":{...}}`); `None`
 /// without an access token.
 pub fn parse_claude_credentials(text: &str, route: String) -> Option<ClaudeCredentials> {
@@ -723,6 +780,44 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_logins_are_read_from_the_agent_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let locator = |dir: Option<&str>| -> BTreeMap<String, String> {
+            [("HOME", home.path().to_str()), ("PI_CODING_AGENT_DIR", dir)]
+                .into_iter()
+                .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+                .collect()
+        };
+        let read = |dir| SystemClaudeUsageBackend.read_pi_credentials(&locator(dir));
+        let store = |dir: &str, login: serde_json::Value| {
+            let path = home.path().join(dir).join("auth.json");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, json!({"anthropic": login}).to_string()).unwrap();
+            path
+        };
+        assert_eq!(read(None), None);
+        let path = store(
+            ".pi/agent",
+            json!({"type":"oauth","access":"token","refresh":"r","expires":1_800_000_000_000_i64}),
+        );
+        let found = read(Some(" ")).unwrap();
+        assert_eq!(found, read(None).unwrap());
+        assert_eq!(found.access_token, "token");
+        assert_eq!(found.expires_at_ms, Some(1_800_000_000_000));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&found.route).unwrap(),
+            json!({"store":"pi","path":path})
+        );
+
+        store("other", json!({"type":"oauth","access":"other"}));
+        assert_eq!(read(Some("~/other")).unwrap().access_token, "other");
+        let absolute = home.path().join("other");
+        assert_eq!(read(absolute.to_str()).unwrap().access_token, "other");
+        store("other", json!({"type":"api_key","key":"secret"}));
+        assert_eq!(read(Some("~/other")), None);
+    }
 
     #[test]
     fn expo_push_body_preserves_notification_data_and_token_order() {
