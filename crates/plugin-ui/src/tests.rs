@@ -5173,7 +5173,8 @@ fn screen_and_panel_navigation_opens_agents_and_workspaces() {
                     throw new Error("invalid request succeeded");
                 }
                 navigation.openAgent({ agentId: "a" });
-                navigation.openWorkspace({ workspaceId: "w", serverId: "host" });
+                if (!navigation.supportsFocusHost) throw new Error("supportsFocusHost");
+                navigation.openWorkspace({ workspaceId: "w", serverId: "host", focusHost: true });
                 return null;
             };
             client.addScreen({ id: "screen", title: "Screen", Component });
@@ -5211,10 +5212,12 @@ fn screen_and_panel_navigation_opens_agents_and_workspaces() {
                 PluginUiEvent::OpenAgentRequested {
                     agent_id: "a".into(),
                     server_id: None,
+                    focus_host: false,
                 },
                 PluginUiEvent::OpenWorkspaceRequested {
                     workspace_id: "w".into(),
                     server_id: Some("host".into()),
+                    focus_host: true,
                 },
             ]
         );
@@ -5369,6 +5372,36 @@ fn use_query_fetches_shares_invalidates_and_retries() {
     settle(&["count success 11", "double 22"]);
     press("Invalidate");
     settle(&["count success 2", "double 4"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn dates_follow_the_requested_locale_and_options() {
+    let runtime = start_synthetic(
+        r#"import { createElement as h } from "react";
+        import { Text } from "react-native";
+        export default client => {
+            client.addWorkspacePanel({ id: "dates", title: "Dates", Component() {
+                const date = new Date(2026, 11, 25, 14, 5, 9);
+                return h(Text, {}, [
+                    date.toLocaleString(),
+                    date.toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+                    date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
+                    date.toLocaleString("ja-JP", { dateStyle: "full", timeStyle: "short" }),
+                    date.toLocaleDateString("en-GB"),
+                    new Date(0).toLocaleTimeString("en-US", { timeZone: "UTC", timeZoneName: "short" }),
+                    new Date(NaN).toLocaleString(),
+                ].join("|"));
+            } });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("dates", input()).unwrap();
+    assert_eq!(
+        texts(&tree).concat(),
+        "12/25/2026, 2:05:09 PM|Dec 25|2:05 PM|2026年12月25日金曜日 14:05|25/12/2026|12:00:00 AM UTC|Invalid Date"
+    );
     runtime.shutdown().unwrap();
 }
 

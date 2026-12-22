@@ -1500,7 +1500,12 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             if let Some(image) = props
                 .get("src")
                 .and_then(|source| source.get("uri").unwrap_or(source).as_str())
-                .and_then(crate::plugin_icons::source_image)
+                .and_then(|uri| match context.state {
+                    Some(state) if crate::file_links::is_web_link(uri) => {
+                        state.compose.plugin_images.resolver(0, None, "", state)(uri)
+                    }
+                    _ => crate::plugin_icons::source_image(uri),
+                })
             {
                 let fit = match style_string(props, "resizeMode") {
                     Some("contain" | "center") => rune::SurfaceFit::Fit,

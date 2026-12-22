@@ -817,6 +817,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             });
                     }
                     state.compose.markdown_images.retry_failed_web_images();
+                    state.compose.plugin_images.retry_failed_web_images();
                 }
                 let disconnected_reason = match &status {
                     ConnectionStatus::Disconnected { reason } => Some(reason.clone()),
@@ -1380,11 +1381,23 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::OpenPluginAgent {
                 agent_id,
                 server_id,
-            } => sidebar_actions::open_plugin_agent(state, &server_id, &agent_id),
+                focus_host,
+            } => {
+                sidebar_actions::open_plugin_agent(state, &server_id, &agent_id);
+                if focus_host {
+                    state.focus_sidebar_host(&server_id);
+                }
+            }
             BridgeEvent::OpenPluginWorkspace {
                 workspace_id,
                 server_id,
-            } => sidebar_actions::open_host_workspace(state, &server_id, &workspace_id),
+                focus_host,
+            } => {
+                sidebar_actions::open_host_workspace(state, &server_id, &workspace_id);
+                if focus_host {
+                    state.focus_sidebar_host(&server_id);
+                }
+            }
             BridgeEvent::OpenPluginUrl(url) => sidebar_actions::open_plugin_link(state, tx, &url),
             BridgeEvent::OpenPluginScreen(route) => state.open_plugin_screen(route),
             BridgeEvent::PluginComposer(event) => state.apply_plugin_composer(event),
@@ -1990,8 +2003,11 @@ mod host_tests {
         let open_agent = |server_id: &str, agent_id: &str| BridgeEvent::OpenPluginAgent {
             agent_id: agent_id.into(),
             server_id: server_id.into(),
+            focus_host: false,
         };
+        rt.state.set_sidebar_project_filters(vec!["project".into()]);
         send(&mut rt, open_agent(&host, &agent));
+        assert_eq!(rt.state.sidebar_layout.project_filters, ["project"]);
         assert_eq!(rt.state.page, Page::Workspace);
         assert_eq!(rt.state.selected_workspace, target);
         assert_eq!(rt.state.selected_agent, agent);
@@ -2001,8 +2017,11 @@ mod host_tests {
             BridgeEvent::OpenPluginWorkspace {
                 workspace_id: original.clone(),
                 server_id: host.clone(),
+                focus_host: true,
             },
         );
+        assert_eq!(rt.state.sidebar_layout.host_filters, [host.as_str()]);
+        assert!(rt.state.sidebar_layout.project_filters.is_empty());
         assert_eq!(rt.state.page, Page::Workspace);
         assert_eq!(rt.state.selected_workspace, original);
 

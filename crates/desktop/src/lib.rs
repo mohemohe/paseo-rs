@@ -94,6 +94,7 @@ pub use state::State;
 /// sidebar first refusal before the focused composer can interrupt a running agent.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_icons.begin_frame(cx.env().scale);
+    state.compose.plugin_images.begin_frame();
     plugin_icons::with_frame(state, || view::view(state, cx)).on_key_preview(
         |state: &mut State, event, tx| {
             state.attention.activity();
@@ -166,7 +167,8 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         | state
             .compose
             .plugin_media_images
-            .poll(&state.compose.image_cache);
+            .poll(&state.compose.image_cache)
+        | state.compose.plugin_images.poll(&state.compose.image_cache);
     let file_images = state.poll_file_images();
     let file_scroll = state.poll_file_scroll(tx);
     workspace_switcher::poll(state, seconds, tx)

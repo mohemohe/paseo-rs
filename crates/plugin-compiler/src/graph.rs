@@ -19,7 +19,10 @@ const CLIENT_ENTRY_TS: &str = "index.client.ts";
 const CLIENT_ENTRY_TSX: &str = "index.client.tsx";
 const SERVER_ENTRY_TS: &str = "index.server.ts";
 const SERVER_ENTRY_TSX: &str = "index.server.tsx";
+/// What an import without an extension may resolve to.
 const SUPPORTED_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx"];
+/// What only an import naming the extension resolves to.
+const EXPLICIT_EXTENSIONS: &[&str] = &["mts", "mjs"];
 const SHARED_HOSTS: &[&str] = &["@getpaseo/plugin", "zod"];
 const CLIENT_ONLY_HOSTS: &[&str] = &[
     "@getpaseo/plugin/client",
@@ -203,27 +206,6 @@ fn discover_entries(root: &Path) -> Result<Entries, CompileError> {
             expected_server: "index.server.ts or index.server.tsx",
             legacy_entry: legacy_entry.map(|entry| entry.to_owned()),
         }));
-    }
-
-    for name in names {
-        if matches!(
-            name.as_str(),
-            CLIENT_ENTRY_TS | CLIENT_ENTRY_TSX | SERVER_ENTRY_TS | SERVER_ENTRY_TSX
-        ) {
-            continue;
-        }
-        let implementation = name.rsplit('.').next().is_some_and(|extension| {
-            matches!(
-                extension,
-                "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs"
-            )
-        });
-        if implementation {
-            return Err(CompileError::InvalidEntry(InvalidEntryError {
-                path: root.join(name),
-                reason: "implementation modules must be named index.client.ts[x] or index.server.ts[x], or live in client/, server/, or shared/".to_owned(),
-            }));
-        }
     }
 
     Ok(Entries {
@@ -581,21 +563,27 @@ impl GraphCompiler {
         let explicit_json = extension_of(&base) == Some("json");
         let unsupported = |extension: &str| {
             !(SUPPORTED_EXTENSIONS.contains(&extension)
+                || EXPLICIT_EXTENSIONS.contains(&extension)
                 || (explicit_svg && extension == "svg")
                 || (explicit_json && extension == "json"))
         };
-        if extension_of(&base).is_some_and(unsupported) {
-            return Err(CompileError::UnsupportedModule(self.unsupported(
+        let unsupported_extension = |resolver: &Self| {
+            CompileError::UnsupportedModule(resolver.unsupported(
                 importer,
                 specifier,
                 span,
                 UnsupportedModuleKind::UnsupportedExtension,
-                "only .ts, .tsx, .js, .jsx, explicit .svg and .json relative imports are supported",
-            )));
+                "only .ts, .tsx, .js, .jsx, explicit .mts, .mjs, .svg and .json relative imports are supported",
+            ))
+        };
+        // "./notes.client" names no extension: it stands for "./notes.client.ts".
+        let dotted_name = extension_of(&base).is_some_and(unsupported);
+        if dotted_name && self.root.join(&base).is_file() {
+            return Err(unsupported_extension(self));
         }
 
         let mut candidates = Vec::new();
-        if let Some(extension) = extension_of(&base) {
+        if let Some(extension) = extension_of(&base).filter(|_| !dotted_name) {
             candidates.push(base.clone());
             // TypeScript ESM source imports its emitted JavaScript extension
             // ("./protocol.js"); resolve it back to the authored TS file.
@@ -656,18 +644,15 @@ impl GraphCompiler {
                     })
                 })?;
                 if extension_of(&key).is_some_and(unsupported) {
-                    return Err(CompileError::UnsupportedModule(self.unsupported(
-                        importer,
-                        specifier,
-                        span,
-                        UnsupportedModuleKind::UnsupportedExtension,
-                        "only .ts, .tsx, .js, .jsx, and explicit .svg relative imports are supported",
-                    )));
+                    return Err(unsupported_extension(self));
                 }
                 return Ok(key);
             }
         }
 
+        if dotted_name {
+            return Err(unsupported_extension(self));
+        }
         Err(CompileError::UnsupportedModule(self.unsupported(
             importer,
             specifier,

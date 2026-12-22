@@ -2998,10 +2998,12 @@ pub enum BridgeEvent {
     OpenPluginAgent {
         agent_id: String,
         server_id: String,
+        focus_host: bool,
     },
     OpenPluginWorkspace {
         workspace_id: String,
         server_id: String,
+        focus_host: bool,
     },
     OpenPluginBrowser {
         plugin_id: String,

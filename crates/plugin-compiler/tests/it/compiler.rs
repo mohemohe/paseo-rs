@@ -288,13 +288,39 @@ fn rejects_relative_path_escape() {
 }
 
 #[test]
-fn rejects_unsupported_root_implementation_module() {
+fn root_files_only_matter_when_a_module_imports_them() {
+    let tooling = ("eslint.config.mjs", "export default [];\n");
+    let temporary = write_plugin(&[("index.server.ts", "export default () => {};\n"), tooling]);
+    compile_test_plugin(&temporary).unwrap();
     let temporary = write_plugin(&[
-        ("index.server.ts", "export {};\n"),
-        ("extra.ts", "export {};\n"),
+        (
+            "index.server.ts",
+            "import config from './eslint.config.mjs'; export default config;\n",
+        ),
+        tooling,
     ]);
     let error = compile_test_plugin(&temporary).unwrap_err();
-    assert!(matches!(error, CompileError::InvalidEntry(_)));
+    assert!(matches!(error, CompileError::BoundaryViolation(_)));
+}
+
+#[test]
+fn resolves_dotted_names_and_explicit_mjs() {
+    let temporary = write_plugin(&[
+        (
+            "index.client.ts",
+            "import { a } from './client/notes.client'; import { b } from './client/util.mjs';\nexport default () => a + b;\n",
+        ),
+        ("client/notes.client.ts", "export const a = 1;\n"),
+        ("client/util.mjs", "export const b = 2;\n"),
+    ]);
+    let compiled = compile_test_plugin(&temporary).unwrap();
+    let modules = &compiled.client.as_ref().unwrap().modules;
+    for module in ["client/notes.client.ts", "client/util.mjs"] {
+        assert!(
+            modules.contains_key(&ModuleSpecifier::Local(module.to_owned())),
+            "{module}"
+        );
+    }
 }
 
 #[test]

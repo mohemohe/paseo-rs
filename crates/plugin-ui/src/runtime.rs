@@ -716,6 +716,11 @@ impl ClientWorker {
         crate::host::install_window(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install window.open: {error}"))
         })?;
+        context
+            .eval(boa_engine::Source::from_bytes(include_str!("locale.js")))
+            .map_err(|error| {
+                PluginError::invalid_bundle(format!("failed to install date formatting: {error}"))
+            })?;
         install_console(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install plugin console: {error}"))
         })?;
@@ -2326,11 +2331,11 @@ fn create_panel_props(
     Ok(props.build())
 }
 
-/// The `navigation` prop of screens and workspace panels. `supportsFocusHost` stays undefined
-/// because the desktop has no host filter to change.
+/// The `navigation` prop of screens and workspace panels.
 fn host_navigation(browser_available: bool, context: &mut Context) -> JsObject {
     let mut navigation = ObjectInitializer::new(context);
     navigation
+        .property(js_string!("supportsFocusHost"), true, Attribute::all())
         .function(
             NativeFunction::from_copy_closure(navigation_open_agent),
             js_string!("openAgent"),
@@ -2495,12 +2500,12 @@ fn open_screen(_: &JsValue, args: &[JsValue], context: &mut Context) -> Result<J
     Ok(JsValue::undefined())
 }
 
-/// Reads the `{ [id], serverId? }` input shared by `openAgent` and `openWorkspace`.
+/// Reads the `{ [id], serverId?, focusHost? }` input shared by `openAgent` and `openWorkspace`.
 fn navigation_target(
     args: &[JsValue],
     id: &str,
     context: &mut Context,
-) -> Result<(String, Option<String>), JsError> {
+) -> Result<(String, Option<String>, bool), JsError> {
     let invalid = || crate::host::type_error(format!("{id} is required."));
     let options = args
         .first()
@@ -2512,7 +2517,8 @@ fn navigation_target(
         .map(|value| value.to_std_string_escaped())
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(invalid)?;
-    Ok((target, navigation_server(&options, context)?))
+    let focus_host = options.get(js_string!("focusHost"), context)?.to_boolean();
+    Ok((target, navigation_server(&options, context)?, focus_host))
 }
 
 fn navigation_server(options: &JsObject, context: &mut Context) -> Result<Option<String>, JsError> {
@@ -2531,12 +2537,13 @@ fn navigation_open_agent(
     args: &[JsValue],
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
-    let (agent_id, server_id) = navigation_target(args, "agentId", context)?;
+    let (agent_id, server_id, focus_host) = navigation_target(args, "agentId", context)?;
     emit_event(
         &HostStateHandle::get(context)?.0.borrow().shared,
         PluginUiEvent::OpenAgentRequested {
             agent_id,
             server_id,
+            focus_host,
         },
     );
     Ok(JsValue::undefined())
@@ -2547,12 +2554,13 @@ fn navigation_open_workspace(
     args: &[JsValue],
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
-    let (workspace_id, server_id) = navigation_target(args, "workspaceId", context)?;
+    let (workspace_id, server_id, focus_host) = navigation_target(args, "workspaceId", context)?;
     emit_event(
         &HostStateHandle::get(context)?.0.borrow().shared,
         PluginUiEvent::OpenWorkspaceRequested {
             workspace_id,
             server_id,
+            focus_host,
         },
     );
     Ok(JsValue::undefined())

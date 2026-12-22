@@ -444,11 +444,14 @@ pub enum PluginUiEvent {
     OpenAgentRequested {
         agent_id: String,
         server_id: Option<String>,
+        /// Show only that host in the sidebar.
+        focus_host: bool,
     },
     /// `navigation.openWorkspace`; no server means the plugin's own host.
     OpenWorkspaceRequested {
         workspace_id: String,
         server_id: Option<String>,
+        focus_host: bool,
     },
     OpenBrowserRequested {
         url: String,

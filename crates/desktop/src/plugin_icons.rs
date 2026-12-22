@@ -118,7 +118,7 @@ fn resolve_agent_provider(
     })
 }
 
-/// The decoded picture of an `Image` whose source is a data URI. Remote sources are not fetched.
+/// The decoded picture of an `Image` whose source is a data URI.
 pub(crate) fn source_image(uri: &str) -> Option<Image> {
     FRAME.with_borrow(|frame| {
         let frame = frame.as_ref()?;

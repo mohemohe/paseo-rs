@@ -1728,6 +1728,7 @@ impl SupervisorState {
                     PluginUiEvent::OpenAgentRequested {
                         agent_id,
                         server_id,
+                        focus_host,
                     } => {
                         let _ = emit(
                             &self.events,
@@ -1735,12 +1736,14 @@ impl SupervisorState {
                             BridgeEvent::OpenPluginAgent {
                                 agent_id,
                                 server_id: server_id.unwrap_or_else(|| self.server_id.clone()),
+                                focus_host,
                             },
                         );
                     }
                     PluginUiEvent::OpenWorkspaceRequested {
                         workspace_id,
                         server_id,
+                        focus_host,
                     } => {
                         let _ = emit(
                             &self.events,
@@ -1748,6 +1751,7 @@ impl SupervisorState {
                             BridgeEvent::OpenPluginWorkspace {
                                 workspace_id,
                                 server_id: server_id.unwrap_or_else(|| self.server_id.clone()),
+                                focus_host,
                             },
                         );
                     }

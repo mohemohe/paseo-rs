@@ -197,6 +197,19 @@ impl State {
         }
         self.set_sidebar_host_filters(filters);
     }
+    /// Upstream `focusHost`: an explicit navigation target must not be hidden by another host's
+    /// facets.
+    pub(crate) fn focus_sidebar_host(&mut self, server_id: &str) {
+        let id = server_id.trim();
+        if sidebar_host_entries(self)
+            .iter()
+            .any(|(host, _)| host == id)
+        {
+            self.set_sidebar_host_filters(vec![id.to_owned()]);
+            self.set_sidebar_project_filters(Vec::new());
+            self.set_sidebar_label_filters(Vec::new());
+        }
+    }
     pub(crate) fn clear_sidebar_host_filters(&mut self) {
         self.set_sidebar_host_filters(Vec::new());
     }

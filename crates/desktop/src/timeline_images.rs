@@ -18,25 +18,32 @@ pub(crate) struct Images(Rc<RefCell<Cache>>);
 
 impl Default for Images {
     fn default() -> Self {
-        Self(Rc::new(RefCell::new(Cache {
-            limit_bytes: 64 * 1024 * 1024,
-            ..Default::default()
-        })))
+        Self::with_limits(64 * 1024 * 1024, 64)
     }
 }
 
 #[derive(Default)]
 struct Cache {
     limit_bytes: usize,
+    limit_images: usize,
     placeholder: Option<Image>,
     pending: HashMap<Source, Pending>,
-    finished: VecDeque<(Source, Option<Image>)>,
+    finished: VecDeque<Finished>,
+    /// Counts rendered frames where the store tracks what is on screen, else stays 0.
+    frame: u64,
     versions: HashMap<u64, u64>,
     decoder: Option<Sender<ImageJob>>,
     downloader: Option<Sender<ImageJob>>,
     local_loader: Option<Sender<ImageJob>>,
     reconnect_generation: u64,
     failed_urls: HashMap<String, HashSet<u64>>,
+}
+
+struct Finished {
+    source: Source,
+    image: Option<Image>,
+    /// The frame that last looked it up.
+    shown: u64,
 }
 
 #[derive(Eq, PartialEq, Hash)]
@@ -176,6 +183,15 @@ fn worker(wake: Option<rune::Waker>, load: fn(&str) -> Option<Vec<u8>>) -> Sende
 }
 
 impl Cache {
+    fn finished(&mut self, source: &Source) -> Option<Option<Image>> {
+        let entry = self
+            .finished
+            .iter_mut()
+            .find(|entry| entry.source == *source)?;
+        entry.shown = self.frame;
+        Some(entry.image.clone())
+    }
+
     // Rune Kit treats unready handles as broken, and MissingImage is document-wide.
     fn placeholder(&mut self, cache: &ImageCache) -> Image {
         self.placeholder
@@ -189,20 +205,27 @@ impl Cache {
 }
 
 impl Images {
-    pub(crate) fn with_limit_bytes(limit_bytes: usize) -> Self {
+    pub(crate) fn with_limits(limit_bytes: usize, limit_images: usize) -> Self {
         Self(Rc::new(RefCell::new(Cache {
             limit_bytes,
+            limit_images,
             ..Default::default()
         })))
     }
 
     pub(crate) fn clear(&self) {
         let mut cache = self.0.borrow_mut();
-        let limit_bytes = cache.limit_bytes;
         *cache = Cache {
-            limit_bytes,
+            limit_bytes: cache.limit_bytes,
+            limit_images: cache.limit_images,
             ..Default::default()
         };
+    }
+
+    /// Keeps what the last frame showed out of eviction, for views that look their images up on
+    /// every frame: they would download an evicted one again right away.
+    pub(crate) fn begin_frame(&self) {
+        self.0.borrow_mut().frame += 1;
     }
 
     /// Only deterministic scenes block on decoding before the first frame.
@@ -211,7 +234,11 @@ impl Images {
         let key = Source::Data(Sha256::digest(data.as_bytes()).into());
         let image = load_preview(cache, png);
         image.wait().expect("valid scene PNG");
-        self.0.borrow_mut().finished.push_back((key, Some(image)));
+        self.0.borrow_mut().finished.push_back(Finished {
+            source: key,
+            image: Some(image),
+            shown: 0,
+        });
         format!("data:image/png;base64,{data}")
     }
 
@@ -272,8 +299,8 @@ impl Images {
                 }
             };
             let mut cache = images.0.borrow_mut();
-            if let Some((_, image)) = cache.finished.iter().find(|(k, _)| k == &key) {
-                return image.clone();
+            if let Some(finished) = cache.finished(&key) {
+                return finished;
             }
             if let Some(pending) = cache.pending.get_mut(&key) {
                 pending.replies.insert(reply_id);
@@ -336,8 +363,8 @@ impl Images {
             }
             let key = Source::Local(src.to_owned());
             let mut cache = images.0.borrow_mut();
-            if let Some((_, image)) = cache.finished.iter().find(|(k, _)| k == &key) {
-                return image.clone();
+            if let Some(finished) = cache.finished(&key) {
+                return finished;
             }
             if let Some(pending) = cache.pending.get_mut(&key) {
                 pending.replies.insert(reply_id);
@@ -366,8 +393,10 @@ impl Images {
         let mut images = self.0.borrow_mut();
         let Cache {
             limit_bytes,
+            limit_images,
             pending,
             finished,
+            frame,
             versions,
             failed_urls,
             reconnect_generation,
@@ -423,16 +452,26 @@ impl Images {
                 failed_urls.insert(url, request.replies);
                 continue;
             }
-            finished.push_back((key, image));
-            while finished.len() > 64
+            finished.push_back(Finished {
+                source: key,
+                image,
+                shown: *frame,
+            });
+            while finished.len() > *limit_images
                 || finished
                     .iter()
-                    .filter_map(|(_, image)| image.as_ref())
+                    .filter_map(|entry| entry.image.as_ref())
                     .map(Image::decoded_bytes)
                     .sum::<usize>()
                     > *limit_bytes
             {
-                finished.pop_front();
+                let Some(unused) = finished
+                    .iter()
+                    .position(|entry| *frame == 0 || entry.shown + 1 < *frame)
+                else {
+                    break;
+                };
+                finished.remove(unused);
             }
         }
         changed
@@ -605,4 +644,77 @@ fn web_images_use_bounded_downloads_and_cache_failures() {
         assert!(rx.try_recv().is_err());
     }
     assert_eq!(images.version(1), 2);
+}
+
+#[test]
+fn plugin_images_download_once_while_they_are_shown() {
+    use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
+    let state = crate::State::default();
+    let images = &state.compose.plugin_images;
+    let (tx, rx) = mpsc::channel();
+    images.0.borrow_mut().downloader = Some(tx);
+    let url = "https://host/avatar.png";
+    let tree = NeutralUiTree {
+        panel_id: "panel".into(),
+        instance_id: 1,
+        revision: 1,
+        root: NeutralNode::Element {
+            component: HostComponentKind::View,
+            key: None,
+            props: [("src".to_owned(), serde_json::json!({ "uri": url }))].into(),
+            style: Default::default(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: Default::default(),
+            children: Vec::new(),
+        },
+    };
+    let palette = crate::plugin_view::PluginPalette::new(crate::theme::theme(true));
+    let render = || {
+        crate::plugin_view::render_panel_tree(&state, &tree, "plugin", &palette, "root");
+    };
+    render();
+    render();
+    let (source, reply) = rx.try_recv().unwrap();
+    assert_eq!(source, url);
+    let cache = &state.compose.image_cache;
+    let png = rune::FramePixels {
+        width: 1,
+        height: 1,
+        scale: 1.0,
+        rgba: vec![255; 4].into(),
+    }
+    .to_png()
+    .unwrap();
+    reply.send(Some(png.clone()));
+    while !images.poll(cache) {
+        std::thread::yield_now();
+    }
+    render();
+    assert!(rx.try_recv().is_err());
+    assert!(images.resolver(0, None, "", &state)(url).is_some());
+
+    // Over the limit, what the last frame showed stays and the rest goes.
+    images.0.borrow_mut().limit_images = 1;
+    images.begin_frame();
+    render();
+    let other = images.resolver(0, None, "", &state);
+    for (name, kept) in [("https://host/b.png", 2), ("https://host/c.png", 2)] {
+        images.begin_frame();
+        images.begin_frame();
+        render();
+        assert!(other(name).is_some());
+        rx.try_recv().unwrap().1.send(Some(png.clone()));
+        while !images.poll(cache) {
+            std::thread::yield_now();
+        }
+        let cache = images.0.borrow();
+        assert_eq!(cache.finished.len(), kept);
+        assert!(
+            cache
+                .finished
+                .iter()
+                .any(|entry| entry.source == Source::Web(url.into()))
+        );
+    }
 }
