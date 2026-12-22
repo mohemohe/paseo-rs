@@ -102,6 +102,7 @@ The fake implements only the scripted cases the tests need. Running against a re
 - `default`
 - `session-streaming` (a reply streaming, with the composer's Fast and Ultracode toggles on)
 - `timeline-thinking` (expanded reasoning) and `turn-stats` (the footer hover card)
+- `context-details` (the hover card of the composer's context ring, with plugin usage)
 - `sidebar-row-menu`, `sidebar-label-create`, `sidebar-selection` and `archive-confirm`
 - `timeline-tools` (the top of the default turn, a tool-call summary expanded with an edit's diff open)
 - `pending-permission`
