@@ -769,6 +769,20 @@ pub fn usage_list_reports_request(
     }))
 }
 
+/// `usage.list_reports.request` for the account `agent_id` runs under.
+pub fn agent_usage_reports_request(
+    request_id: &str,
+    agent_id: &str,
+    force_refresh: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::UsageListReports(Box::new(UsageListReportsRequestPayload {
+        agent_id: Some(agent_id.to_owned()),
+        request_id: request_id.to_owned(),
+        report_ids: None,
+        force_refresh,
+    }))
+}
+
 /// `checkout_status_request` (upstream `getCheckoutStatus`).
 pub fn checkout_status_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
     SessionInboundMessage::CheckoutStatus {

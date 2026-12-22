@@ -25,6 +25,8 @@ pub enum WorkspaceStatus {
     NeedsInput,
     Failed,
     Running,
+    /// No turn runs, but an agent waits on work it started.
+    Waiting,
     Attention,
     Done,
 }
@@ -314,6 +316,20 @@ pub struct WorkspaceDescriptor {
     pub background: Option<bool>,
     pub archiving_at: Option<String>,
     pub status: WorkspaceStatus,
+    /// The sum of `waitingOn` over the non-background agents. Older daemons omit it.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub waiting_on: Option<u64>,
+    /// The active heartbeats on the non-background agents. Older daemons omit it.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub heartbeat_count: Option<u64>,
     pub status_entered_at: Option<String>,
     pub activity_at: RequiredNullable<String>,
     #[serde(
@@ -405,6 +421,10 @@ struct WorkspaceDescriptorWire {
     #[serde(default)]
     archiving_at: Option<String>,
     status: WorkspaceStatus,
+    #[serde(default, deserialize_with = "opt")]
+    waiting_on: Option<u64>,
+    #[serde(default, deserialize_with = "opt")]
+    heartbeat_count: Option<u64>,
     #[serde(default)]
     status_entered_at: Option<String>,
     activity_at: RequiredNullable<String>,
@@ -462,6 +482,8 @@ impl<'de> Deserialize<'de> for WorkspaceDescriptor {
             background: w.background,
             archiving_at: w.archiving_at,
             status: w.status,
+            waiting_on: w.waiting_on,
+            heartbeat_count: w.heartbeat_count,
             status_entered_at: w.status_entered_at,
             activity_at: w.activity_at,
             created_at: w.created_at,

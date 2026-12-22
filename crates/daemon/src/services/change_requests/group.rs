@@ -30,9 +30,9 @@ pub(super) struct Group {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Watcher {
-    agent_id: String,
+    pub agent_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    started_at: Option<String>,
+    pub started_at: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

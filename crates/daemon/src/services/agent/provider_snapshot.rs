@@ -443,15 +443,19 @@ impl AgentService {
             }
         };
 
-        let new_order: Vec<String> = registry.iter().map(|r| r.id.clone()).collect();
-        let active_ids: BTreeSet<&str> = registry.iter().map(|r| r.id.as_str()).collect();
+        let plugin_metadata = super::plugin_provider_metadata(&self.inner);
+        let mut new_order: Vec<String> = registry.iter().map(|r| r.id.clone()).collect();
+        new_order.extend(
+            plugin_metadata
+                .iter()
+                .map(|(_, provider)| provider.id.clone()),
+        );
+        let active_ids: BTreeSet<String> = new_order.iter().cloned().collect();
         let old_map = old_overrides.and_then(Result::ok).unwrap_or_default();
         let new_map = overrides.clone().unwrap_or_default();
 
         // Remove deleted providers from the cached records.
-        state
-            .records
-            .retain(|id, _| active_ids.contains(id.as_str()));
+        state.records.retain(|id, _| active_ids.contains(id));
         state.order = new_order;
 
         // Determine which providers to probe.
@@ -499,12 +503,18 @@ impl AgentService {
         let fetched_at = iso8601_utc_now();
         let target = CatalogTarget::resolve(None);
         let inner = &self.inner;
-        let probed = futures_util::future::join_all(
+        let mut probed = futures_util::future::join_all(
             to_probe
                 .iter()
                 .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false)),
         )
         .await;
+        let mut plugin_probed =
+            super::plugin_provider_entries(&self.inner, target.cwd.as_deref(), &fetched_at).await;
+        if let Some(ids) = &filter_set {
+            plugin_probed.retain(|entry| ids.contains(&entry.provider));
+        }
+        probed.extend(plugin_probed);
 
         let background = !changed && reason != Refresh::Manual;
         let claude_incomplete = background

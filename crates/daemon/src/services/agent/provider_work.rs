@@ -108,6 +108,18 @@ pub(super) async fn forward_usage(
     usage.enqueue_observation(windows);
 }
 
+pub(super) fn forward_account_usage(
+    inner: &Weak<AgentServiceInner>,
+    agent_id: &str,
+    usage: paseo_agent::providers::ObservedAccountUsage,
+) {
+    if let Some(inner) = inner.upgrade()
+        && let Some(sender) = inner.account_usage.get()
+    {
+        let _ = sender.send((agent_id.to_owned(), usage));
+    }
+}
+
 pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: AgentStreamEvent) {
     let mut observed_mode = None;
     let (messages, publish) = match event {
@@ -151,7 +163,12 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
         AgentStreamEvent::BackgroundWorkChanged { items, .. } => {
             let mut state = inner.state.lock().await;
             let live = state.live.entry(id.to_owned()).or_default();
-            (vec![live.background.replace(id, items)], true)
+            let mut update = live.background.replace(id, items);
+            if let SessionOutboundMessage::AgentBackgroundWorkUpdate { payload } = &mut update {
+                let work = inner.storage.work().get(id);
+                payload.items.extend(work::items(&work));
+            }
+            (vec![update], true)
         }
         _ => return,
     };
@@ -212,7 +229,7 @@ pub(super) async fn retire_children(
     }
 }
 
-async fn deliver(inner: &AgentServiceInner, id: &str, message: SessionOutboundMessage) {
+pub(super) async fn deliver(inner: &AgentServiceInner, id: &str, message: SessionOutboundMessage) {
     let category = match message {
         SessionOutboundMessage::ProviderSubagentUpdate { .. } => {
             SessionEventSubscription::AgentProviderSubagentsUpdate

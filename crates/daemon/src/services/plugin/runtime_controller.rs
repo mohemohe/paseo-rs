@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -10,7 +10,8 @@ use futures_util::future::{BoxFuture, FutureExt, Shared, join_all};
 use paseo_plugin_compiler::{CompiledPlugin, PluginRequirements, emit_client_bundle};
 use paseo_plugin_runtime::{
     PluginError, PluginHostEvent, PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream,
-    PluginOutput, PluginRuntime, RuntimePluginBundle,
+    PluginOutput, PluginProviderMetadata, PluginRuntime, PluginTunnelProviderMetadata,
+    RuntimePluginBundle,
 };
 use serde_json::Value;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use super::paseo::PaseoDelivery;
 use super::subscriptions::Events;
 use super::supervisor::{Host, Process};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
+use crate::services::usage::plugin_sources::PluginUsageSource;
 
 mod agent_tools;
 pub(super) mod worktree;
@@ -209,6 +211,8 @@ pub(crate) struct PluginRuntimeController {
     agent: Option<crate::services::agent::AgentService>,
     services: super::paseo::ServicesCell,
     pub(super) events: Arc<EventSources>,
+    /// `<paseo_home>/plugin-settings`; each plugin gets `<root>/<pluginId>`.
+    settings_root: Option<PathBuf>,
     states: Arc<Mutex<HashMap<String, PluginRuntimeState>>>,
     draining: Arc<Mutex<HashMap<String, DrainingWorker>>>,
     shutdown_timeout: Duration,
@@ -223,7 +227,7 @@ pub(crate) struct PluginRuntimeController {
 
 impl Default for PluginRuntimeController {
     fn default() -> Self {
-        Self::new(Arc::default(), None)
+        Self::new(Arc::default(), None, None)
     }
 }
 
@@ -239,11 +243,13 @@ impl PluginRuntimeController {
     pub(super) fn new(
         events: Arc<EventSources>,
         agent: Option<crate::services::agent::AgentService>,
+        settings_root: Option<PathBuf>,
     ) -> Self {
         Self {
             agent,
             services: Arc::new(OnceLock::new()),
             events,
+            settings_root,
             states: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(Mutex::new(HashMap::new())),
             shutdown_timeout: PLUGIN_SHUTDOWN_TIMEOUT,
@@ -419,6 +425,10 @@ impl PluginRuntimeController {
             ));
         }
         let (store, sink) = self.log_store_and_sink(&bundle.plugin_id);
+        let settings_directory = self
+            .settings_root
+            .as_ref()
+            .map(|root| root.join(&bundle.plugin_id));
         if let Some(path) = self.host.binary()? {
             let plugin_id = bundle.plugin_id.clone();
             let process = Process::start(
@@ -428,6 +438,8 @@ impl PluginRuntimeController {
                 self.shutting_down.subscribe(),
                 self.agent.clone(),
                 Arc::clone(&self.services),
+                settings_directory,
+                Arc::clone(&self.events),
             )
             .await?;
             let changes = process.phase_changes();
@@ -442,7 +454,7 @@ impl PluginRuntimeController {
         }
         let plugin_id = bundle.plugin_id.clone();
         let runtime = tokio::task::spawn_blocking(move || {
-            PluginRuntime::start_bundle_with_log_sink(bundle, sink, store)
+            PluginRuntime::start_bundle_with_settings(bundle, sink, store, settings_directory)
         })
         .await
         .map_err(|e| format!("plugin runtime start task failed: {e}"))?
@@ -452,6 +464,7 @@ impl PluginRuntimeController {
         let agent = self.agent.clone();
         let services = Arc::clone(&self.services);
         let handle = tokio::runtime::Handle::current();
+        let settings_events = Arc::clone(&self.events);
         let notifications = Mutex::new(super::notifications::Dispatcher::default());
         let paseo_host = {
             let delivery_worker = worker.clone();
@@ -590,6 +603,13 @@ impl PluginRuntimeController {
                     }
                     PluginHostEvent::PaseoRelease { subscription_id } => {
                         paseo_host.release(subscription_id);
+                    }
+                    PluginHostEvent::SettingsChanged { settings_id } => {
+                        let events = Arc::clone(&settings_events);
+                        let plugin_id = plugin_id.clone();
+                        handle.spawn(async move {
+                            events.settings_changed(&plugin_id, settings_id).await;
+                        });
                     }
                     _ => {}
                 }
@@ -818,6 +838,165 @@ impl PluginRuntimeController {
             .collect::<Vec<_>>();
         entries.sort_by(|(left, _), (right, _)| left.cmp(right));
         entries
+    }
+
+    pub(crate) fn plugin_providers(&self) -> Vec<(String, PluginProviderMetadata)> {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        let mut entries = states
+            .iter()
+            .filter_map(|(plugin_id, state)| match state {
+                PluginRuntimeState::Running(running) if running.failure().is_none() => {
+                    match &running.runtime {
+                        Some(Worker::Process(process)) => Some(
+                            process
+                                .providers()
+                                .into_iter()
+                                .map(|provider| (plugin_id.clone(), provider))
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        entries.sort_by(|(left_plugin, left), (right_plugin, right)| {
+            (left_plugin, &left.id).cmp(&(right_plugin, &right.id))
+        });
+        entries
+    }
+
+    pub(crate) fn plugin_usage_sources(&self) -> Vec<PluginUsageSource> {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        let mut entries = states
+            .iter()
+            .filter_map(|(plugin_id, state)| match state {
+                PluginRuntimeState::Running(running) if running.failure().is_none() => {
+                    match &running.runtime {
+                        Some(Worker::Process(process)) => Some(
+                            process
+                                .usage_sources()
+                                .into_iter()
+                                .map(|(instance, metadata)| PluginUsageSource {
+                                    plugin_id: plugin_id.clone(),
+                                    instance,
+                                    metadata,
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        entries.sort_by(|left, right| {
+            (&left.plugin_id, &left.metadata.id).cmp(&(&right.plugin_id, &right.metadata.id))
+        });
+        entries
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn plugin_tunnel_providers(&self) -> Vec<(String, PluginTunnelProviderMetadata)> {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        let mut entries = states
+            .iter()
+            .filter_map(|(plugin_id, state)| match state {
+                PluginRuntimeState::Running(running) if running.failure().is_none() => {
+                    match &running.runtime {
+                        Some(Worker::Process(process)) => Some(
+                            process
+                                .tunnel_providers()
+                                .into_iter()
+                                .map(|provider| (plugin_id.clone(), provider))
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        entries.sort_by(|(left_plugin, left), (right_plugin, right)| {
+            (left_plugin, &left.id).cmp(&(right_plugin, &right.id))
+        });
+        entries
+    }
+
+    fn provider_process(&self, plugin_id: &str) -> Result<Process, String> {
+        let states = self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned");
+        let Some(PluginRuntimeState::Running(running)) = states.get(plugin_id) else {
+            return Err(format!("Plugin is not available: {plugin_id}"));
+        };
+        match &running.runtime {
+            Some(Worker::Process(process)) if !process.finished() => Ok(process.clone()),
+            _ => Err(format!(
+                "Plugin {plugin_id} does not contribute a provider host"
+            )),
+        }
+    }
+
+    pub(crate) async fn provider_status(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+    ) -> Result<Value, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .provider_status(plugin_id, provider_id, request, self.rpc_timeout)
+            .await
+    }
+
+    pub(crate) async fn provider_catalog(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        options: Value,
+    ) -> Result<Value, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .provider_catalog(plugin_id, provider_id, options, self.rpc_timeout)
+            .await
+    }
+
+    pub(crate) async fn usage_discover(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        scope: Value,
+    ) -> Result<Value, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .usage_discover(plugin_id, source_id, scope, self.rpc_timeout)
+            .await
+    }
+
+    pub(crate) async fn usage_fetch(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        input: Value,
+    ) -> Result<Value, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .usage_fetch(plugin_id, source_id, input, self.rpc_timeout)
+            .await
     }
 
     fn worker(&self, plugin_id: &str, kind: &str, method: &str) -> Result<Worker, String> {

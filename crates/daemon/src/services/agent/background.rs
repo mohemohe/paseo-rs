@@ -5,8 +5,8 @@ use paseo_protocol::{
     AgentBackgroundWorkUpdatePayload, ProviderBackgroundTask,
 };
 
-const UNAVAILABLE: &str = "Background work inventory is unavailable";
-const STALE: &str = "Background work is no longer available to stop";
+pub(super) const UNAVAILABLE: &str = "Background work inventory is unavailable";
+pub(super) const STALE: &str = "Background work is no longer available to stop";
 
 /// None until the provider sends its first inventory, which may itself be empty.
 #[derive(Clone, Default)]
@@ -67,10 +67,11 @@ impl Inventory {
         self.0.as_ref().map(|items| AgentBackgroundWorkSummary {
             count: items.len() as u64,
             running_count: None,
+            heartbeat_count: None,
         })
     }
 
-    fn list(&self) -> Result<&[AgentBackgroundWorkItem], &'static str> {
+    pub(super) fn list(&self) -> Result<&[AgentBackgroundWorkItem], &'static str> {
         self.0.as_deref().ok_or(UNAVAILABLE)
     }
 
@@ -105,8 +106,14 @@ impl AgentService {
         agent_id: String,
     ) {
         let result = self.background_inventory(&agent_id, <[_]>::to_vec).await;
+        let daemon = work::items(&self.inner.storage.work().get(&agent_id));
         let (items, error) = match result {
-            Ok(items) => (items, None),
+            Ok(mut items) => {
+                items.extend(daemon);
+                (items, None)
+            }
+            // The daemon's own items outlive the provider session.
+            Err(error) if error == UNAVAILABLE && !daemon.is_empty() => (daemon, None),
             Err(error) => (Vec::new(), Some(error)),
         };
         ctx.send_session(SessionOutboundMessage::AgentBackgroundWorkListResponse {
@@ -128,9 +135,17 @@ impl AgentService {
         item_id: String,
         stop_token: String,
     ) {
-        let result = self
-            .request_stop(&agent_id, item_id.clone(), stop_token)
-            .await;
+        let result = if work::is_daemon_item(&item_id) {
+            if ctx.has_any_permission(&[paseo_protocol::DaemonPermission::AutomationManage]) {
+                self.stop_daemon_work(&agent_id, &item_id, &stop_token)
+                    .await
+            } else {
+                Err("Managing automation is required to stop daemon background work".into())
+            }
+        } else {
+            self.request_stop(&agent_id, item_id.clone(), stop_token)
+                .await
+        };
         ctx.send_session(SessionOutboundMessage::AgentBackgroundWorkStopResponse {
             payload: Box::new(AgentBackgroundWorkStopResponsePayload {
                 request_id,

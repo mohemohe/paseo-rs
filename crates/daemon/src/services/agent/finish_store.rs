@@ -72,6 +72,8 @@ impl AgentServiceInner {
     }
 
     pub(super) async fn forget_subscriptions(&self, ids: Vec<String>) {
+        // The watches left memory first, so their callers wait on one agent less.
+        work::sync(self).await;
         if !ids.is_empty()
             && let Err(error) = self
                 .update_subscriptions(|records| records.retain(|record| !ids.contains(&record.id)))

@@ -710,6 +710,7 @@ fn route_hello(scope_id: &str, app_version: Option<String>) -> WSInboundMessage 
         "projected_subagent_timeline",
         "workspace_setup_blocked",
         "workspace_setup_observation",
+        "workspace_waiting_status",
     ] {
         extra.insert(key.to_owned(), Value::Bool(true));
     }
@@ -3007,6 +3008,7 @@ fn plugin_session_context(
         plugin_timeline_items: true,
         timeline_provider_switches: true,
         reasoning_merge_enum: true,
+        workspace_waiting_status: true,
         ..Default::default()
     });
     let mut server_info = services.server_info().clone();

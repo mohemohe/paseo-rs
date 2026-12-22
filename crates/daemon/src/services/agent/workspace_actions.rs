@@ -170,12 +170,16 @@ pub(crate) fn workspace_statuses(
         let Some(root) = workspace_root(agent, &agents) else {
             continue;
         };
-        let status = if root.id == agent.id {
-            bucket(agent)
-        } else if agent.last_status == Status::Running {
-            WorkspaceStatus::Running
-        } else {
-            continue;
+        let waiting = storage.work().get(&agent.id).waiting_on() > 0;
+        let status = match bucket(agent) {
+            WorkspaceStatus::Attention | WorkspaceStatus::Done if waiting => {
+                WorkspaceStatus::Waiting
+            }
+            status if root.id == agent.id => status,
+            // A descendant contributes only that it is busy.
+            _ if agent.last_status == Status::Running => WorkspaceStatus::Running,
+            _ if waiting => WorkspaceStatus::Waiting,
+            _ => continue,
         };
         let timestamp = agent
             .attention_timestamp
@@ -190,6 +194,26 @@ pub(crate) fn workspace_statuses(
         {
             *winning = status;
             entered_at.clone_from(timestamp);
+        }
+    }
+    Ok(result)
+}
+
+/// What the foreground agents of each workspace wait on, and their active heartbeats
+/// (upstream sums `waitingOn` and `heartbeatCount` over them).
+pub(crate) fn workspace_work(storage: &AgentStorage) -> io::Result<HashMap<String, (u64, u64)>> {
+    let mut result: HashMap<String, (u64, u64)> = HashMap::new();
+    for agent in storage.list_active()? {
+        if !visible(&agent) || agent.background == Some(true) {
+            continue;
+        }
+        let work = storage.work().get(&agent.id);
+        if let Some(workspace_id) = agent.workspace_id
+            && (work.waiting_on() > 0 || work.heartbeats() > 0)
+        {
+            let total = result.entry(workspace_id).or_default();
+            total.0 += work.waiting_on();
+            total.1 += work.heartbeats();
         }
     }
     Ok(result)

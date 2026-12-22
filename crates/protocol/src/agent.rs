@@ -2464,6 +2464,13 @@ pub struct AgentBackgroundWorkSummary {
         skip_serializing_if = "Option::is_none"
     )]
     pub running_count: Option<u64>,
+    /// How many of the items are active heartbeats, which never count as running.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub heartbeat_count: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

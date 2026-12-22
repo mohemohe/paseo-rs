@@ -614,9 +614,19 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) plugin_timeline_items: bool,
     pub(crate) timeline_provider_switches: bool,
     pub(crate) terminal_chunked_replay: bool,
+    pub(crate) workspace_waiting_status: bool,
 }
 
 impl DeliveryCapabilities {
+    /// Older clients reject a workspace whose status is "waiting" and drop it; they showed this
+    /// state as "running" before it had its own value (upstream `workspaceStatusForClient`).
+    pub(crate) fn adapt_workspace(&self, workspace: &mut paseo_protocol::WorkspaceDescriptor) {
+        use paseo_protocol::WorkspaceStatus;
+        if !self.workspace_waiting_status && workspace.status == WorkspaceStatus::Waiting {
+            workspace.status = WorkspaceStatus::Running;
+        }
+    }
+
     pub(crate) fn supports_timeline_item(&self, kind: &str) -> bool {
         match kind {
             "notification" => self.timeline_notifications,
@@ -3483,26 +3493,39 @@ async fn handle_usage_list_reports(
     ctx: &SessionContext,
     payload: UsageListReportsRequestPayload,
 ) {
-    let mut reports = Vec::new();
-    let agent = payload.agent_id.as_deref().map(|id| (&services.agent, id));
-    let outcome = services
-        .usage
-        .list_reports(
-            payload.report_ids.as_deref(),
-            agent,
-            payload.force_refresh == Some(true),
-            |report| reports.push(report),
-        )
-        .await;
-    for report in reports {
-        ctx.send_session(SessionOutboundMessage::UsageListReportsUpdate {
-            payload: Box::new(UsageListReportsUpdatePayload {
-                request_id: payload.request_id.clone(),
-                report: Box::new(report),
-            }),
-        })
-        .await;
-    }
+    let (reports, mut resolved) = tokio::sync::mpsc::unbounded_channel();
+    let list = async {
+        let agent = payload.agent_id.as_deref().map(|id| (&services.agent, id));
+        let report_ids = payload.report_ids.as_deref();
+        let force = payload.force_refresh == Some(true);
+        // Dropped with this future, which ends the loop below.
+        let reports = reports;
+        let (outcome, ()) = tokio::join!(
+            services
+                .usage
+                .list_reports(report_ids, agent, force, |report| {
+                    let _ = reports.send(report);
+                }),
+            services
+                .plugin_usage
+                .list_reports(report_ids, agent, force, |report| {
+                    let _ = reports.send(report);
+                }),
+        );
+        outcome
+    };
+    let send = async {
+        while let Some(report) = resolved.recv().await {
+            ctx.send_session(SessionOutboundMessage::UsageListReportsUpdate {
+                payload: Box::new(UsageListReportsUpdatePayload {
+                    request_id: payload.request_id.clone(),
+                    report: Box::new(report),
+                }),
+            })
+            .await;
+        }
+    };
+    let (outcome, ()) = tokio::join!(list, send);
     ctx.send_session(SessionOutboundMessage::UsageListReportsResponse {
         payload: Box::new(UsageListReportsResponsePayload {
             request_id: payload.request_id,

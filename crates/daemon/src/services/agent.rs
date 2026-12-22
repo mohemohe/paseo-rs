@@ -27,12 +27,13 @@ pub(super) mod run_start;
 mod timeline_search;
 mod tool_actions;
 mod turn_metrics;
+pub(crate) mod work;
 mod workspace_actions;
 mod workspace_create;
 
 use directory::{DirectoryFilter, effective_thinking, subscriber_accepts};
-pub(crate) use workspace_actions::workspace_statuses;
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
+pub(crate) use workspace_actions::{workspace_statuses, workspace_work};
 
 use super::SharedRegistries;
 use super::schedule::service::ScheduleService;
@@ -238,6 +239,8 @@ struct AgentServiceInner {
     paseo_mcp: std::sync::OnceLock<super::paseo_tools::ToolContext>,
     daemon_config: Option<super::daemon_config::DaemonConfigStore>,
     usage: Option<super::usage::UsageService>,
+    /// Takes the account usage agents report, for the plugin usage sources.
+    account_usage: std::sync::OnceLock<AccountUsageSender>,
     attention: std::sync::OnceLock<attention::Delivery>,
     paseo_home: PathBuf,
     claude_executable: Option<PathBuf>,
@@ -250,6 +253,8 @@ struct AgentServiceInner {
     directory_publication: Mutex<()>,
     state: Mutex<AgentServiceState>,
     finish_store: finish_store::Store,
+    /// Agents whose work changed and have to be published again.
+    work_changes: work::Changes,
     sessions: Mutex<HashMap<String, AgentSessionHandle>>,
     resume: AgentResumer,
     next_session_generation: AtomicU64,
@@ -268,6 +273,8 @@ struct AgentServiceInner {
     claude_versions: config::VersionCache,
     availability: catalog::AvailabilityCache,
     snapshots: provider_snapshot::SnapshotManager,
+    /// Plugin providers registered by enabled server plugins (weak to avoid a cycle).
+    plugin: std::sync::OnceLock<std::sync::Weak<super::PluginService>>,
     /// Creations and background queue resumes can outlive the requesting connection.
     /// Teardown drains both before releasing the daemon home.
     creations: std::sync::Mutex<CreationTasks>,
@@ -345,6 +352,31 @@ impl Drop for AgentServiceInner {
         for session in self.sessions.get_mut().values() {
             session.join.abort();
         }
+    }
+}
+
+/// Observations by agent id.
+pub(crate) type AccountUsageSender =
+    mpsc::UnboundedSender<(String, paseo_agent::providers::ObservedAccountUsage)>;
+
+/// Upstream `AgentUsageSession`.
+pub(crate) struct AgentUsageScope {
+    generation: u64,
+    pub(crate) provider: String,
+    pub(crate) model: Option<String>,
+    /// The environment the session was launched with.
+    pub(crate) env: BTreeMap<String, String>,
+}
+
+impl AgentUsageScope {
+    /// Upstream `agentSessionIdentity`.
+    pub(crate) fn identity(&self) -> String {
+        format!(
+            "{}\0{}\0{}",
+            self.generation,
+            self.provider,
+            self.model.as_deref().unwrap_or_default()
+        )
     }
 }
 
@@ -659,6 +691,14 @@ pub(crate) struct AgentService {
 }
 
 impl AgentService {
+    pub(crate) fn set_account_usage_sender(&self, sender: AccountUsageSender) {
+        let _ = self.inner.account_usage.set(sender);
+    }
+
+    pub(crate) fn attach_plugin(&self, plugin: std::sync::Weak<super::PluginService>) {
+        let _ = self.inner.plugin.set(plugin);
+    }
+
     /// Test-only override of the interrupt response timeout, so integration tests do not
     /// wait [`INTERRUPT_SESSION_TIMEOUT`] for a Claude that never answers.
     pub(crate) fn set_interrupt_session_timeout(&self, timeout: std::time::Duration) {
@@ -775,7 +815,9 @@ impl AgentService {
                 idle_cleanup: Default::default(),
                 agent_changes: watch::channel(0).0,
                 paseo_mcp: Default::default(),
+                account_usage: Default::default(),
                 finish_store: Default::default(),
+                work_changes: Default::default(),
                 schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
                 queue_sync: Default::default(),
@@ -783,6 +825,7 @@ impl AgentService {
                 claude_versions: Default::default(),
                 availability: Default::default(),
                 snapshots: Default::default(),
+                plugin: std::sync::OnceLock::new(),
                 creations: std::sync::Mutex::default(),
                 interrupt_session_timeout_ms: AtomicU64::new(
                     u64::try_from(INTERRUPT_SESSION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
@@ -792,6 +835,7 @@ impl AgentService {
                 subscription_hooks: SubscriptionTestHooks::default(),
             }),
         };
+        work::start(&service.inner);
         let weak = Arc::downgrade(&service.inner);
         service
             .inner
@@ -872,6 +916,57 @@ impl AgentService {
         } else {
             Err(format!("Unknown agent: {id}"))
         }
+    }
+
+    /// Where an open session reads its usage from, for plugin usage sources. `None` without a
+    /// session, or when its provider has no usage of its own (upstream `usageSession`).
+    pub(crate) async fn usage_scope(&self, id: &str) -> Option<AgentUsageScope> {
+        let generation = {
+            let sessions = self.inner.sessions.lock().await;
+            let session = sessions.get(id)?;
+            (!session.commands.is_closed()).then_some(session.generation)?
+        };
+        let record = lookup_agent_record(&self.inner, id).await.ok()??;
+        let resolved = provider_registry(&self.inner)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|provider| provider.id == record.provider)?;
+        let base = resolved.derived_from.as_deref().unwrap_or(&resolved.id);
+        let provider = match resolved.kind {
+            ProviderKind::Claude
+            | ProviderKind::Codex
+            | ProviderKind::OpenCode
+            | ProviderKind::Pi
+            | ProviderKind::Omp => resolved.kind.as_str(),
+            ProviderKind::GenericAcp if base == "cursor" => "cursor",
+            ProviderKind::Copilot
+            | ProviderKind::Antigravity
+            | ProviderKind::Muse
+            | ProviderKind::GenericAcp => return None,
+        };
+        // Resolved again as a launch would, so the session never keeps a copy of credentials.
+        let mut overrides = if resolved.kind == ProviderKind::Claude {
+            claude_provider_for(&self.inner, &record.provider)
+                .await
+                .ok()?
+                .env
+                .unwrap_or_default()
+        } else {
+            resolved.env
+        };
+        overrides.extend(record.launch_env.clone().unwrap_or_default());
+        let config = record.config.as_option();
+        Some(AgentUsageScope {
+            generation,
+            provider: provider.to_owned(),
+            model: record
+                .runtime_info
+                .as_ref()
+                .and_then(|runtime| runtime.model.as_option().cloned())
+                .or_else(|| config.and_then(|config| config.model.as_option().cloned())),
+            env: paseo_agent::login_shell::launch_env(overrides),
+        })
     }
 
     /// Whether `agent_id` has a live provider session (upstream
@@ -5238,7 +5333,9 @@ async fn snapshot_from_record_live(
     } else {
         None
     };
-    snapshot_from_captured_live(record, live, usage, provider.as_ref())
+    let mut snapshot = snapshot_from_captured_live(record, live, usage, provider.as_ref());
+    work::apply(&mut snapshot, &inner.storage.work().get(&record.id));
+    snapshot
 }
 
 fn snapshot_from_captured_live(
@@ -5268,7 +5365,6 @@ fn snapshot_from_captured_live(
             None => OptionalNullable::Null,
         };
         snapshot.pending_permissions = live.pending_permissions.into_values().collect();
-        snapshot.background_work = live.background.summary();
         if let Some(mode) = live.mode {
             snapshot.current_mode_id = mode;
         }
@@ -5772,6 +5868,229 @@ pub(super) fn read_provider_registry(
         .map(|(id, ov)| (id.clone(), override_to_input(ov)))
         .collect();
     Ok(resolve_provider_registry(&inputs))
+}
+
+fn plugin_provider_metadata(
+    inner: &AgentServiceInner,
+) -> Vec<(String, paseo_plugin_runtime::PluginProviderMetadata)> {
+    inner
+        .plugin
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .map(|plugin| plugin.provider_registrations())
+        .unwrap_or_default()
+}
+
+fn plugin_metadata_from_value(
+    value: Option<&Value>,
+) -> Option<std::collections::BTreeMap<String, Value>> {
+    let object = value?.as_object()?;
+    Some(
+        object
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+fn plugin_model_from_value(
+    provider: &str,
+    value: &Value,
+) -> Option<paseo_protocol::AgentModelDefinition> {
+    let object = value.as_object()?;
+    let id = object.get("id")?.as_str()?.to_owned();
+    let label = object
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_owned();
+    let thinking_options = object
+        .get("thinkingOptions")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| {
+                    let option = option.as_object()?;
+                    Some(paseo_protocol::AgentSelectOption {
+                        id: option.get("id")?.as_str()?.to_owned(),
+                        label: option
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        description: option
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        is_default: option.get("isDefault").and_then(Value::as_bool),
+                        metadata: plugin_metadata_from_value(option.get("metadata")),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|options: &Vec<_>| !options.is_empty());
+    Some(paseo_protocol::AgentModelDefinition {
+        provider: provider.to_owned(),
+        id,
+        aliases: object
+            .get("aliases")
+            .and_then(Value::as_array)
+            .map(|aliases| {
+                aliases
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            }),
+        is_selectable: object.get("isSelectable").and_then(Value::as_bool),
+        label,
+        description: object
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        is_default: object.get("isDefault").and_then(Value::as_bool),
+        metadata: plugin_metadata_from_value(object.get("metadata")),
+        context_window_max_tokens: object.get("contextWindowMaxTokens").and_then(Value::as_u64),
+        thinking_options,
+        default_thinking_option_id: object
+            .get("defaultThinkingOptionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        legacy: None,
+    })
+}
+
+fn plugin_mode_from_value(value: &Value) -> Option<paseo_protocol::AgentMode> {
+    let object = value.as_object()?;
+    let id = object.get("id")?.as_str()?.to_owned();
+    Some(paseo_protocol::AgentMode {
+        id,
+        label: object
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        description: object
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        icon: object
+            .get("icon")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        color_tier: object
+            .get("colorTier")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        is_unattended: object.get("isUnattended").and_then(Value::as_bool),
+    })
+}
+
+async fn plugin_provider_entries(
+    inner: &AgentServiceInner,
+    cwd: Option<&str>,
+    fetched_at: &str,
+) -> Vec<paseo_protocol::ProviderSnapshotEntry> {
+    let Some(plugin) = inner.plugin.get().and_then(std::sync::Weak::upgrade) else {
+        return Vec::new();
+    };
+    let registrations = plugin.provider_registrations();
+    let mut entries = Vec::with_capacity(registrations.len());
+    for (plugin_id, provider) in registrations {
+        let mut entry = paseo_protocol::ProviderSnapshotEntry {
+            provider: provider.id.clone(),
+            status: paseo_protocol::ProviderStatus::Unavailable,
+            enabled: Some(true),
+            source: Some("plugin".to_owned()),
+            error: None,
+            models: None,
+            modes: None,
+            fetched_at: Some(fetched_at.to_owned()),
+            label: Some(provider.label.clone()),
+            description: provider.description.clone(),
+            icon_svg: None,
+            docs_url: provider.docs_url.clone(),
+            default_mode_id: OptionalNullable::Null,
+            launch_wrap: provider.launch_wrap.filter(|value| *value).map(|_| true),
+            shown_models: None,
+        };
+        if provider.has_status {
+            match plugin
+                .provider_status(&plugin_id, &provider.id, json!({}))
+                .await
+            {
+                Ok(status) => {
+                    let available = status
+                        .get("available")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !available {
+                        entry.status = paseo_protocol::ProviderStatus::Unavailable;
+                        entry.error = status
+                            .get("diagnostic")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.trim().is_empty())
+                            .map(str::to_owned);
+                        entries.push(entry);
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    entry.status = paseo_protocol::ProviderStatus::Error;
+                    entry.error = Some(error);
+                    entries.push(entry);
+                    continue;
+                }
+            }
+        }
+        let options = match cwd {
+            Some(cwd) => json!({"scope": "workspace", "cwd": cwd}),
+            None => json!({"scope": "global"}),
+        };
+        match plugin
+            .provider_catalog(&plugin_id, &provider.id, options)
+            .await
+        {
+            Ok(catalog) => {
+                entry.status = paseo_protocol::ProviderStatus::Ready;
+                entry.models = Some(
+                    catalog
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|models| {
+                            models
+                                .iter()
+                                .filter_map(|model| plugin_model_from_value(&provider.id, model))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                );
+                let modes = catalog
+                    .get("modes")
+                    .and_then(Value::as_array)
+                    .map(|modes| {
+                        modes
+                            .iter()
+                            .filter_map(plugin_mode_from_value)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if !modes.is_empty() {
+                    entry.modes = Some(modes);
+                }
+                if let Some(default_mode) = catalog.get("defaultMode").and_then(Value::as_str) {
+                    entry.default_mode_id = OptionalNullable::Value(default_mode.to_owned());
+                }
+            }
+            Err(error) => {
+                entry.status = paseo_protocol::ProviderStatus::Error;
+                entry.error = Some(error);
+            }
+        }
+        entries.push(entry);
+    }
+    entries
 }
 
 async fn provider_registry(
@@ -6869,6 +7188,7 @@ async fn monitor_session(
     idle: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut observations = None;
+    let mut account_usage = session.take_account_usage();
     let mut accepting_commands = true;
     loop {
         // A prompt after rewind can replace the CLI and its usage channel.
@@ -6883,6 +7203,10 @@ async fn monitor_session(
                 event = next_event => SessionIo::Event(event),
                 Some(windows) = async { observations.as_mut()?.recv().await } => {
                     provider_work::forward_usage(&inner, &windows).await;
+                    continue;
+                }
+                Some(usage) = async { account_usage.as_mut()?.recv().await } => {
+                    provider_work::forward_account_usage(&inner, &agent_id, usage);
                     continue;
                 }
                 _ = peer_window::elapsed(&inner, &agent_id), if accepting_commands => {
@@ -9371,6 +9695,7 @@ async fn broadcast_agent_upsert(
     only_subscription: Option<String>,
 ) {
     note_agent_change(&inner);
+    work::sync(&inner).await;
     let placement = placement_for_record(inner.clone(), &record)
         .await
         .unwrap_or_default();
@@ -10350,7 +10675,9 @@ mod tests {
             idle_cleanup: Default::default(),
             agent_changes: watch::channel(0).0,
             paseo_mcp: Default::default(),
+            account_usage: Default::default(),
             finish_store: Default::default(),
+            work_changes: Default::default(),
             schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
             queue_sync: Default::default(),
@@ -10358,6 +10685,7 @@ mod tests {
             claude_versions: Default::default(),
             availability: Default::default(),
             snapshots: Default::default(),
+            plugin: std::sync::OnceLock::new(),
             creations: std::sync::Mutex::default(),
             interrupt_session_timeout_ms: AtomicU64::new(
                 u64::try_from(INTERRUPT_SESSION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),

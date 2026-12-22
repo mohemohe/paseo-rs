@@ -150,6 +150,8 @@ pub(crate) fn describe_workspace_record(
         background: Some(workspace.background),
         archiving_at: None,
         status: WorkspaceStatus::Done,
+        waiting_on: Some(0),
+        heartbeat_count: Some(0),
         status_entered_at: None,
         activity_at: RequiredNullable::null(),
         created_at: Some(workspace.created_at.clone()),
@@ -202,7 +204,8 @@ pub(crate) fn status_priority(status: WorkspaceStatus) -> u64 {
         WorkspaceStatus::NeedsInput => 0,
         WorkspaceStatus::Failed => 1,
         WorkspaceStatus::Running => 2,
-        WorkspaceStatus::Attention => 3,
-        WorkspaceStatus::Done => 4,
+        WorkspaceStatus::Waiting => 3,
+        WorkspaceStatus::Attention => 4,
+        WorkspaceStatus::Done => 5,
     }
 }

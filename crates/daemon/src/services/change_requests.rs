@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use paseo_core::agent_work::DaemonWork;
 use paseo_core::atomic_file::write_json_file_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -162,6 +163,7 @@ pub(crate) struct ChangeRequestWatches {
     timing: WatchTiming,
     other_poll_interval: Duration,
     state: Mutex<State>,
+    work: std::sync::OnceLock<super::agent::work::Publisher>,
     // Withdrawal must also see rows whose queue admission is already in flight.
     handoffs: tokio::sync::RwLock<()>,
 }
@@ -269,8 +271,40 @@ impl ChangeRequestWatches {
             timing: timing.unwrap_or_default(),
             other_poll_interval,
             state: Mutex::default(),
+            work: Default::default(),
             handoffs: Default::default(),
         })
+    }
+
+    pub(crate) fn publish_work_to(&self, publisher: super::agent::work::Publisher) {
+        let _ = self.work.set(publisher);
+    }
+
+    /// Each watch is work its agent waits on, until the change request settles.
+    fn publish_work(&self, groups: &Groups) {
+        const PREFIX: &str = "daemon:change-request-watch:";
+        let Some(work) = self.work.get() else { return };
+        let items = groups
+            .values()
+            .flat_map(|group| {
+                group.watchers.iter().map(|watcher| {
+                    (
+                        watcher.agent_id.clone(),
+                        DaemonWork {
+                            id: format!("{PREFIX}{}", group.url),
+                            kind: "monitor",
+                            description: Some(group.url.clone()),
+                            started_at: watcher
+                                .started_at
+                                .clone()
+                                .unwrap_or_else(crate::router::iso8601_utc_now),
+                            stop_token: String::new(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        work.set(|id| id.starts_with(PREFIX), items);
     }
 
     // Serialize file writes with state changes. Neither reads from the forge
@@ -281,7 +315,9 @@ impl ChangeRequestWatches {
         tokio::task::spawn_blocking(move || write_json_file_atomic(&path, &records))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.publish_work(groups);
+        Ok(())
     }
 
     async fn commit(&self, state: &mut State, group: Group) -> Result<(), String> {
@@ -348,6 +384,7 @@ impl ChangeRequestWatches {
             self.flush(&url).await;
         }
         let mut state = self.state.lock().await;
+        self.publish_work(&state.groups);
         if !state.closed {
             for group in state.groups.values().cloned().collect::<Vec<_>>() {
                 if !group.watchers.is_empty() || group.pending_digest.is_some() {

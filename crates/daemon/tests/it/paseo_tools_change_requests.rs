@@ -90,6 +90,31 @@ async fn unsubscribe(f: &mut Fixture, removed: bool) {
 }
 
 #[tokio::test]
+async fn a_watch_makes_its_workspace_wait() {
+    let mut f = Fixture::with_launch(None, fake_gh).await;
+    let (mut modern, _) = crate::workspace_rpc::Client::connect_with_capabilities(
+        &f.daemon,
+        None,
+        Some(json!({"workspace_waiting_status":true})),
+    )
+    .await;
+    let list = json!({"type":"fetch_workspaces_request"});
+    let response = "fetch_workspaces_response";
+    subscribe(&mut f).await;
+    let row = modern.request(list.clone(), response).await["entries"][0].take();
+    assert_eq!(row["status"], "waiting", "{row}");
+    assert_eq!(row["waitingOn"], 1);
+    // Clients that do not know the status read it as running.
+    let row = f.client.request(list.clone(), response).await["entries"][0].take();
+    assert_eq!(row["status"], "running", "{row}");
+    unsubscribe(&mut f, true).await;
+    let row = modern.request(list, response).await["entries"][0].take();
+    assert_ne!(row["status"], "waiting", "{row}");
+    assert_eq!(row["waitingOn"], 0);
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn subscription_contract_and_validation() {
     let mut f = Fixture::with_launch(None, fake_gh).await;
     for name in [SUBSCRIBE, UNSUBSCRIBE] {

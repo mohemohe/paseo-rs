@@ -297,6 +297,30 @@ fn take_withdrawn_turns_only_returns_watches_bound_to_withdrawn_turns() {
 }
 
 impl FinishSubscriptions {
+    /// How many agents each caller still waits to hear from.
+    pub(super) fn awaited(&self) -> HashMap<String, u64> {
+        let edges: HashSet<(&str, &str)> = self
+            .pending
+            .values()
+            .chain(
+                self.active
+                    .values()
+                    .flat_map(|callers| callers.values().map(|watch| &watch.record)),
+            )
+            .map(|record| {
+                (
+                    record.caller_agent_id.as_str(),
+                    record.child_agent_id.as_str(),
+                )
+            })
+            .collect();
+        let mut counts = HashMap::new();
+        for (caller, _) in edges {
+            *counts.entry(caller.to_owned()).or_default() += 1;
+        }
+        counts
+    }
+
     pub(super) fn has_pending_for_caller(&self, caller_agent_id: &str) -> bool {
         self.pending
             .values()

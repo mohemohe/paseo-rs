@@ -1,6 +1,8 @@
 use super::{cron, store::Store};
+use crate::services::AgentService;
 use paseo_core::{
     PaseoHome,
+    agent_work::DaemonWork,
     home::time::{OffsetDateTime, format_description::well_known::Rfc3339},
 };
 use paseo_protocol::{
@@ -271,6 +273,33 @@ impl ScheduleService {
             running: Default::default(),
         }
     }
+    /// Shows active schedules that prompt an agent as that agent's heartbeats (upstream
+    /// `syncHeartbeat`).
+    pub(in crate::services) fn track_heartbeats(&self, agents: &AgentService) {
+        let (store, publish) = (self.store.clone(), agents.work_publisher());
+        tokio::task::spawn_blocking(move || {
+            store.observe(move |id, record| {
+                let id = format!("{}{id}", DaemonWork::HEARTBEAT_PREFIX);
+                let item = record.and_then(|record| match &record.target {
+                    ScheduleTarget::Agent { agent_id } if record.status == Status::Active => {
+                        Some((
+                            agent_id.clone(),
+                            DaemonWork {
+                                id: id.clone(),
+                                kind: "heartbeat",
+                                description: record.name.0.clone(),
+                                started_at: record.created_at.clone(),
+                                stop_token: String::new(),
+                            },
+                        ))
+                    }
+                    _ => None,
+                });
+                publish.set(|other| other == id, item.into_iter().collect());
+            });
+        });
+    }
+
     pub(in crate::services) fn expiry_after(&self, seconds: u64) -> Result<String, String> {
         let expiry = i128::from((self.clock)()) + i128::from(seconds) * 1000;
         iso(expiry.try_into().map_err(|_| "Expiry out of range")?)

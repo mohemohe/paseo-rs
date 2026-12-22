@@ -95,6 +95,87 @@ async fn lifecycle_and_live_policy() {
 }
 
 #[tokio::test]
+async fn heartbeats_are_counted_and_stopped_as_background_work() {
+    async fn counts(f: &mut Fixture) -> [Value; 4] {
+        let agent = f
+            .client
+            .request(
+                json!({"type":"fetch_agent_request","agentId":f.id}),
+                "fetch_agent_response",
+            )
+            .await["agent"]
+            .take();
+        let list = f
+            .client
+            .request(
+                json!({"type":"fetch_workspaces_request"}),
+                "fetch_workspaces_response",
+            )
+            .await;
+        let row = &list["entries"][0];
+        [
+            agent["backgroundWork"]["heartbeatCount"].clone(),
+            agent["waitingOn"].clone(),
+            row["heartbeatCount"].clone(),
+            row["waitingOn"].clone(),
+        ]
+    }
+    let mut f = Fixture::new(None).await;
+    let agent = f.id.clone();
+    assert_eq!(counts(&mut f).await[2], 0);
+    let heartbeat = call(
+        &mut f,
+        "create_heartbeat",
+        json!({"prompt":"ping","name":"Ping","cron":"0 0 1 1 *"}),
+    )
+    .await;
+    // A heartbeat is not something the agent waits on.
+    let expected = [json!(1), json!(0), json!(1), json!(0)];
+    assert_eq!(counts(&mut f).await, expected);
+    f = f.restart().await;
+    timeout_until(&mut f, &expected, counts).await;
+
+    let list = f
+        .client
+        .request(
+            json!({"type":"agent.background_work.list.request","agentId":agent}),
+            "agent.background_work.list.response",
+        )
+        .await;
+    let item = &list["items"][0];
+    assert_eq!(item["kind"], "heartbeat", "{list}");
+    assert_eq!(item["description"], "Ping");
+    let id = format!("heartbeat:{}", heartbeat["id"].as_str().unwrap());
+    assert_eq!(item["id"], id);
+    let stop = f
+        .client
+        .request(
+            json!({"type":"agent.background_work.stop.request","agentId":agent,
+                   "itemId":id,"stopToken":item["stopToken"]}),
+            "agent.background_work.stop.response",
+        )
+        .await;
+    assert_eq!(stop["error"], Value::Null, "{stop}");
+    assert_eq!(counts(&mut f).await[2], 0);
+    f.shutdown().await;
+}
+
+/// The daemon reads stored schedules in the background as it starts.
+async fn timeout_until(
+    f: &mut Fixture,
+    expected: &[Value; 4],
+    counts: impl AsyncFn(&mut Fixture) -> [Value; 4],
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while counts(f).await != *expected {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("heartbeat counts after a restart");
+}
+
+#[tokio::test]
 async fn heartbeat_is_private_to_caller() {
     let mut f = Fixture::new(None).await;
     let other = f.create_agent().await;

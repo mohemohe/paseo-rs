@@ -107,6 +107,7 @@ struct SubscriberSnapshot {
 struct WorkspaceDelivery {
     outbound: crate::router::OutboundSender,
     generation: Option<String>,
+    capabilities: crate::router::DeliveryCapabilities,
 }
 
 impl WorkspaceDelivery {
@@ -124,6 +125,9 @@ impl WorkspaceDelivery {
             if generation.is_none() {
                 *seq = None;
             }
+        }
+        if let WorkspaceUpdateKind::Upsert { workspace, .. } = &mut update {
+            self.capabilities.adapt_workspace(workspace);
         }
         self.outbound
             .send_session(SessionOutboundMessage::WorkspaceUpdate {
@@ -440,6 +444,7 @@ impl WorkspaceService {
                 connection_id: ctx.connection_id(),
                 subscription_id: ids.response_id.clone(),
                 ctx: WorkspaceDelivery {
+                    capabilities: ctx.delivery_capabilities(),
                     outbound: ctx.subscription_outbound(&registration_id),
                     generation: payload.sync.as_ref().map(|_| {
                         self.inner
@@ -510,7 +515,10 @@ impl WorkspaceService {
         };
 
         match listing {
-            Ok(page) => {
+            Ok(mut page) => {
+                for workspace in &mut page.entries {
+                    ctx.delivery_capabilities().adapt_workspace(workspace);
+                }
                 self.kick_observer();
                 if let Some(registration_id) = subscription_id.as_deref()
                     && let Some(subscriber) = self
@@ -2064,6 +2072,8 @@ fn derive_project_key_for_checkout(
 #[derive(Default)]
 struct WorkspaceActivity {
     statuses: HashMap<String, (paseo_protocol::WorkspaceStatus, String)>,
+    /// What each workspace's agents wait on, and their active heartbeats.
+    work: HashMap<String, (u64, u64)>,
     messages: HashMap<String, String>,
 }
 
@@ -2078,7 +2088,12 @@ impl WorkspaceActivity {
             std::iter::empty::<&str>(),
         )?;
         let statuses = crate::services::agent::workspace_statuses(storage)?;
-        Ok(Self { statuses, messages })
+        let work = crate::services::agent::workspace_work(storage)?;
+        Ok(Self {
+            statuses,
+            work,
+            messages,
+        })
     }
 }
 
@@ -2100,6 +2115,13 @@ impl WorkspaceServiceInner {
         if let Some((status, _)) = contribution {
             descriptor.status = *status;
         }
+        let (waiting_on, heartbeats) = activity
+            .work
+            .get(&workspace.workspace_id)
+            .copied()
+            .unwrap_or_default();
+        descriptor.waiting_on = Some(waiting_on);
+        descriptor.heartbeat_count = Some(heartbeats);
         // On first observation use the newest contributing timestamp. When
         // clearing a higher priority status reveals another one, it starts now.
         let mut history = self

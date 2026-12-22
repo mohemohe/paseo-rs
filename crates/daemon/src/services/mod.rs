@@ -8,6 +8,7 @@ use self::events::EventSources;
 use self::git::GitRuntimeService;
 use self::plugin::PluginService;
 use self::usage::UsageService;
+use self::usage::plugin_sources::PluginUsageService;
 use self::workspace::WorkspaceService;
 use crate::integrations::DaemonIntegrations;
 
@@ -125,6 +126,7 @@ pub(crate) struct DaemonServices {
     pub(crate) config_gate: Arc<tokio::sync::RwLock<()>>,
     pub(crate) plugin: Arc<PluginService>,
     pub(crate) usage: UsageService,
+    pub(crate) plugin_usage: PluginUsageService,
     /// Sessions with `session.events.set_subscription` subscriptions, for the
     /// daemon-wide events (`checkout_status_update`, usage report changes).
     pub(crate) events: Arc<EventSources>,
@@ -211,6 +213,7 @@ impl DaemonServices {
             )),
         ));
         agent.set_schedule_service(Arc::downgrade(&schedule));
+        schedule.track_heartbeats(&agent);
         let browser = browser::BrowserToolsBroker::default();
         let workspace = Arc::new(workspace);
         let change_requests = change_requests::ChangeRequestWatches::new(
@@ -223,12 +226,14 @@ impl DaemonServices {
             agent::change_request_delivery::sink(&agent),
             launch.options.change_request_watch_timing.clone(),
         );
+        change_requests.publish_work_to(agent.work_publisher());
         let plugin = Arc::new(PluginService::new(
             paseo_home.clone(),
             Arc::clone(&events),
             daemon_config.clone(),
             agent.clone(),
         ));
+        agent.attach_plugin(Arc::downgrade(&plugin));
         let tool_context = paseo_tools::ToolContext {
             plugin_tools: paseo_tools::plugin_tools::Registry::new(&plugin),
             workspace: paseo_tools::WorkspaceTools {
@@ -279,6 +284,11 @@ impl DaemonServices {
             schedule,
             push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
+            plugin_usage: PluginUsageService::new(
+                Arc::clone(&plugin),
+                usage.clone(),
+                agent.clone(),
+            ),
             plugin,
             usage,
             events,

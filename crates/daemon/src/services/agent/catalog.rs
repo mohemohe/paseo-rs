@@ -538,6 +538,16 @@ impl CatalogTarget {
     ) -> Result<ProviderSnapshotEntry, String> {
         let registry = provider_registry(inner).await?;
         let Some(resolved) = registry.into_iter().find(|p| p.id == provider) else {
+            let entries =
+                super::plugin_provider_entries(inner, self.cwd.as_deref(), fetched_at).await;
+            if let Some(entry) = entries.into_iter().find(|entry| entry.provider == provider) {
+                if entry.status == ProviderStatus::Error {
+                    return Err(entry
+                        .error
+                        .unwrap_or_else(|| format!("Failed to list {kind} for {provider}")));
+                }
+                return Ok(entry);
+            }
             return Err(format!("Unknown provider: {provider}"));
         };
         let entry = self.entry_for(inner, &resolved, fetched_at, true).await;
@@ -796,7 +806,7 @@ impl AgentService {
 
     pub(crate) async fn provider_entries(&self) -> Vec<ProviderSnapshotEntry> {
         let Ok(registry) = provider_registry(&self.inner).await else {
-            return Vec::new();
+            return super::plugin_provider_entries(&self.inner, None, &iso8601_utc_now()).await;
         };
         let target = CatalogTarget::resolve(None);
         let fetched_at = iso8601_utc_now();
@@ -804,7 +814,9 @@ impl AgentService {
         let futures = registry
             .iter()
             .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false));
-        futures_util::future::join_all(futures).await
+        let mut entries = futures_util::future::join_all(futures).await;
+        entries.extend(super::plugin_provider_entries(inner, None, &fetched_at).await);
+        entries
     }
 
     pub(crate) async fn provider_catalog(
@@ -831,6 +843,22 @@ impl AgentService {
     ) -> Result<(Vec<AgentOptionControl>, ProviderOptions), String> {
         let registry = provider_registry(&self.inner).await?;
         let Some(resolved) = registry.into_iter().find(|p| p.id == draft.provider) else {
+            if super::plugin_provider_metadata(&self.inner)
+                .iter()
+                .any(|(_, provider)| provider.id == draft.provider)
+            {
+                let mut opts: ProviderOptions = BTreeMap::new();
+                for (k, v) in fold_feature_values(
+                    draft.feature_values.as_ref(),
+                    draft.provider_options.as_ref(),
+                )
+                .into_iter()
+                .flatten()
+                {
+                    opts.insert(k, v);
+                }
+                return Ok((Vec::new(), opts));
+            }
             return Err(unsupported_provider(&draft.provider));
         };
         if !resolved.enabled {
@@ -928,6 +956,18 @@ impl AgentService {
         request: ListAvailableProvidersRequestPayload,
     ) {
         let mut providers = Vec::new();
+        let fetched_at = iso8601_utc_now();
+        for entry in super::plugin_provider_entries(&self.inner, None, &fetched_at).await {
+            providers.push(ProviderAvailability {
+                provider: entry.provider,
+                available: entry.status == ProviderStatus::Ready,
+                error: match (entry.status == ProviderStatus::Ready, entry.error) {
+                    (true, _) => OptionalNullable::Null,
+                    (false, Some(error)) => OptionalNullable::Value(error),
+                    (false, None) => OptionalNullable::Null,
+                },
+            });
+        }
         if let Ok(registry) = provider_registry(&self.inner).await {
             for resolved in registry {
                 if resolved.kind == ProviderKind::Claude && resolved.id == "claude" {

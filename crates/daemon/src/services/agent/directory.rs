@@ -5,6 +5,7 @@ use crate::services::text_match::{
 };
 
 use crate::services::workspace::iso8601_to_unix_ms;
+use paseo_core::agent_work::AgentWork;
 use paseo_protocol::{AgentListOrder, AgentSort, AgentSortKey, AttentionReason, SortDirection};
 use std::cmp::Ordering;
 
@@ -18,6 +19,7 @@ struct DirectoryRow {
     record: StoredAgentRecord,
     priority: u8,
     live: Option<Box<LiveAgentState>>,
+    work: AgentWork,
     usage: Option<paseo_protocol::AgentUsage>,
     match_class: MatchClass,
     project: paseo_protocol::ProjectPlacement,
@@ -28,13 +30,15 @@ impl DirectoryRow {
         self,
         provider: Option<&paseo_core::config::ProviderOverride>,
     ) -> AgentDirectoryResponseEntry {
+        let mut agent = snapshot_from_captured_live(
+            &self.record,
+            self.live.map(|live| *live),
+            self.usage,
+            provider.filter(|_| self.record.provider == "claude"),
+        );
+        work::apply(&mut agent, &self.work);
         AgentDirectoryResponseEntry {
-            agent: snapshot_from_captured_live(
-                &self.record,
-                self.live.map(|live| *live),
-                self.usage,
-                provider.filter(|_| self.record.provider == "claude"),
-            ),
+            agent,
             project: self.project,
             search_score: None,
             search_matches: None,
@@ -46,8 +50,6 @@ impl DirectoryRow {
         if let Some(live) = live {
             if !live.pending_permissions.is_empty() {
                 self.priority = 0;
-            } else if live.background.summary().is_some_and(|work| work.count > 0) {
-                self.priority = self.priority.min(2);
             }
             self.live = Some(Box::new(live.clone()));
         }
@@ -120,10 +122,12 @@ fn status_priority(agent: &AgentSnapshot) -> u8 {
     } else if agent.requires_attention == Some(true) && reason == Some(&AttentionReason::Error) {
         1
     } else if agent.status == AgentStatus::Running
-        || agent
-            .background_work
-            .as_ref()
-            .is_some_and(|work| work.running_count.unwrap_or(work.count) > 0)
+        || agent.waiting_on.unwrap_or_else(|| {
+            agent
+                .background_work
+                .as_ref()
+                .map_or(0, |work| work.running_count.unwrap_or(work.count))
+        }) > 0
     {
         2
     } else if agent.status == AgentStatus::Initializing {
@@ -560,6 +564,10 @@ pub(super) async fn list(
         let state = inner.state.lock().await;
         for row in &mut rows {
             row.capture_live(state.live.get(&row.record.id));
+            row.work = inner.storage.work().get(&row.record.id);
+            if row.work.waiting_on() > 0 {
+                row.priority = row.priority.min(2);
+            }
             row.usage = state.last_usage.get(&row.record.id).cloned();
         }
     }
@@ -975,6 +983,7 @@ fn directory_rows(
             }
             Some(DirectoryRow {
                 priority: status_priority(&snapshot),
+                work: AgentWork::default(),
                 live: None,
                 usage: None,
                 record: record.clone(),
@@ -1352,6 +1361,7 @@ mod tests {
         agent.background_work = Some(paseo_protocol::AgentBackgroundWorkSummary {
             count: 1,
             running_count: None,
+            heartbeat_count: None,
         });
         assert_eq!(status_priority(&agent), 2);
         agent.background_work.as_mut().unwrap().running_count = Some(0);

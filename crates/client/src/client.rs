@@ -3683,6 +3683,7 @@ fn default_capabilities(identity: &ClientIdentity, codecs: &[String]) -> HelloCa
         "projected_subagent_timeline",
         "workspace_setup_blocked",
         "workspace_setup_observation",
+        "workspace_waiting_status",
     ] {
         extra.insert(key.to_owned(), Value::Bool(true));
     }

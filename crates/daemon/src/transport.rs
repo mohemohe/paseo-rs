@@ -1165,6 +1165,9 @@ fn set_delivery_capabilities(
             .and_then(|caps| caps.extra.get("plugin_binary_payloads"))
             == Some(&Value::Bool(true)),
         background_agents: capabilities.and_then(|caps| caps.background_agents) == Some(true),
+        workspace_waiting_status: capabilities
+            .and_then(|caps| caps.extra.get("workspace_waiting_status"))
+            == Some(&Value::Bool(true)),
         agent_active_turn_behaviors: capabilities
             .and_then(|caps| caps.extra.get("agent_active_turn_behaviors"))
             == Some(&Value::Bool(true)),

@@ -11,7 +11,9 @@ use std::time::Duration;
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use paseo_plugin_runtime::{
     LifecycleCapabilities, LifecycleReply, PluginError, PluginHostCommand, PluginHostEvent,
-    PluginLogSink, PluginLogStream, PluginOutput, RpcMethodDescriptor, RuntimePluginBundle,
+    PluginLogSink, PluginLogStream, PluginOutput, PluginProviderMetadata,
+    PluginTunnelProviderMetadata, PluginUsageSourceMetadata, RpcMethodDescriptor,
+    RuntimePluginBundle,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -158,6 +160,9 @@ enum Phase {
         generation: u64,
         methods: Vec<RpcMethodDescriptor>,
         lifecycle: LifecycleCapabilities,
+        providers: Vec<PluginProviderMetadata>,
+        usage_sources: Vec<PluginUsageSourceMetadata>,
+        tunnel_providers: Vec<PluginTunnelProviderMetadata>,
         #[cfg(test)]
         pid: u32,
     },
@@ -207,6 +212,7 @@ pub(super) struct Process {
 }
 
 impl Process {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         path: PathBuf,
         bundle: RuntimePluginBundle,
@@ -214,6 +220,8 @@ impl Process {
         shutting_down: watch::Receiver<bool>,
         agent: Option<AgentService>,
         services: super::paseo::ServicesCell,
+        settings_directory: Option<PathBuf>,
+        events: Arc<super::EventSources>,
     ) -> Result<Self, String> {
         let (phase_tx, phase) = watch::channel(Phase::Starting);
         let (calls, requests) = mpsc::unbounded_channel();
@@ -222,6 +230,8 @@ impl Process {
         let supervisor = Supervisor {
             agent,
             services,
+            settings_directory,
+            events,
             notifications: Default::default(),
             path,
             bundle,
@@ -285,6 +295,159 @@ impl Process {
             Phase::Ready { lifecycle, .. } => lifecycle.clone(),
             _ => LifecycleCapabilities::default(),
         }
+    }
+
+    pub(super) fn providers(&self) -> Vec<PluginProviderMetadata> {
+        match &*self.phase.borrow() {
+            Phase::Ready { providers, .. } => providers.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The sources with the process generation that registered them.
+    pub(super) fn usage_sources(&self) -> Vec<(u64, PluginUsageSourceMetadata)> {
+        match &*self.phase.borrow() {
+            Phase::Ready {
+                generation,
+                usage_sources,
+                ..
+            } => usage_sources
+                .iter()
+                .map(|source| (*generation, source.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn tunnel_providers(&self) -> Vec<PluginTunnelProviderMetadata> {
+        match &*self.phase.borrow() {
+            Phase::Ready {
+                tunnel_providers, ..
+            } => tunnel_providers.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    async fn provider_command(
+        &self,
+        id: &str,
+        method: &str,
+        build: impl FnOnce(u64) -> PluginHostCommand,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, response) = oneshot::channel();
+        {
+            let phase = self.phase.borrow();
+            let Phase::Ready { generation, .. } = &*phase else {
+                return Err(format!("Plugin is not available: {id}"));
+            };
+            self.calls
+                .send(Call::Request(Request {
+                    generation: *generation,
+                    request_id,
+                    method: method.to_owned(),
+                    command: Box::new(build(request_id)),
+                    events: None,
+                    deadline: Instant::now() + timeout,
+                    reply,
+                }))
+                .map_err(|_| format!("Plugin is not available: {id}"))?;
+        }
+        match response.await {
+            Ok(Reply::Rpc(Ok(PluginOutput::Json(value)))) => Ok(value.unwrap_or(Value::Null)),
+            Ok(Reply::Rpc(Ok(PluginOutput::Binary(_)))) => {
+                Err("expected JSON provider result".into())
+            }
+            Ok(Reply::Rpc(Err(error))) => Err(error.to_string()),
+            Ok(Reply::Error(message)) => Err(message),
+            Ok(Reply::Stopped) | Err(_) => Err(format!("Plugin stopped: {id}")),
+        }
+    }
+
+    pub(super) async fn provider_status(
+        &self,
+        id: &str,
+        provider_id: &str,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let provider_id = provider_id.to_owned();
+        self.provider_command(
+            id,
+            "provider.status",
+            move |request_id| PluginHostCommand::ProviderStatus {
+                request_id,
+                provider_id,
+                request,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    pub(super) async fn provider_catalog(
+        &self,
+        id: &str,
+        provider_id: &str,
+        options: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let provider_id = provider_id.to_owned();
+        self.provider_command(
+            id,
+            "provider.catalog",
+            move |request_id| PluginHostCommand::ProviderCatalog {
+                request_id,
+                provider_id,
+                options,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    pub(super) async fn usage_discover(
+        &self,
+        id: &str,
+        source_id: &str,
+        scope: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let source_id = source_id.to_owned();
+        self.provider_command(
+            id,
+            "usage.discover",
+            move |request_id| PluginHostCommand::UsageDiscover {
+                request_id,
+                source_id,
+                scope,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    pub(super) async fn usage_fetch(
+        &self,
+        id: &str,
+        source_id: &str,
+        input: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let source_id = source_id.to_owned();
+        self.provider_command(
+            id,
+            "usage.fetch",
+            move |request_id| PluginHostCommand::UsageFetch {
+                request_id,
+                source_id,
+                input,
+            },
+            timeout,
+        )
+        .await
     }
 
     pub(super) fn agent_instance(&self, require_hook: bool) -> Option<u64> {
@@ -542,6 +705,9 @@ struct Supervisor {
     notifications: super::notifications::Dispatcher,
     agent: Option<AgentService>,
     services: super::paseo::ServicesCell,
+    /// `<paseo_home>/plugin-settings/<pluginId>`, sent with `initialize`.
+    settings_directory: Option<PathBuf>,
+    events: Arc<super::EventSources>,
     path: PathBuf,
     bundle: RuntimePluginBundle,
     log: PluginLogSink,
@@ -586,6 +752,7 @@ async fn plugin_agent_messages(
         plugin_timeline_items: true,
         timeline_provider_switches: true,
         reasoning_merge_enum: true,
+        workspace_waiting_status: true,
         ..Default::default()
     });
     agent.handle(&ctx, request).await;
@@ -833,9 +1000,10 @@ impl Supervisor {
         // A blocked pipe write must never prevent reading events, enforcing
         // a deadline, or killing the child.
         let (commands, rx) = mpsc::unbounded_channel();
-        let _ = commands.send(PluginHostCommand::initialize(
+        let _ = commands.send(PluginHostCommand::initialize_with_settings_directory(
             &self.bundle.plugin_id,
             self.bundle.clone(),
+            self.settings_directory.clone(),
         ));
         let mut writer = tokio::spawn(write_commands(stdin, rx));
         let mut initialized = false;
@@ -949,12 +1117,20 @@ impl Supervisor {
                         Err(_) => None,
                     };
                     match event {
-                        Some(PluginHostEvent::Ready { plugin_id, methods, lifecycle })
+                        Some(PluginHostEvent::Ready {
+                            plugin_id,
+                            methods,
+                            lifecycle,
+                            providers,
+                            usage_sources,
+                            tunnel_providers,
+                        })
                             if !initialized && plugin_id == self.bundle.plugin_id => {
                             if !self.desired() { break; }
                             initialized = true;
                             self.phase.send_replace(Phase::Ready {
                                 generation: self.generation, methods, lifecycle,
+                                providers, usage_sources, tunnel_providers,
                                 #[cfg(test)]
                                 pid,
                             });
@@ -1085,6 +1261,21 @@ impl Supervisor {
                         Some(PluginHostEvent::Error { error, .. }) => {
                             reason = Some(error.to_string());
                             break;
+                        }
+                        Some(PluginHostEvent::ProviderInstallationReport { .. }) => {}
+                        Some(PluginHostEvent::ProviderConnected { .. }) => {}
+                        Some(PluginHostEvent::ProviderConnectFailed { .. }) => {}
+                        Some(PluginHostEvent::ProviderAccepted { .. }) => {}
+                        Some(PluginHostEvent::ProviderRejected { .. }) => {}
+                        Some(PluginHostEvent::ProviderEvent { .. }) => {}
+                        Some(PluginHostEvent::ProviderClosed { .. }) => {}
+                        Some(PluginHostEvent::TunnelProvidersChanged { .. }) => {}
+                        Some(PluginHostEvent::SettingsChanged { settings_id }) => {
+                            let events = Arc::clone(&self.events);
+                            let plugin_id = self.bundle.plugin_id.clone();
+                            tokio::spawn(async move {
+                                events.settings_changed(&plugin_id, settings_id).await;
+                            });
                         }
                         Some(PluginHostEvent::ShutdownComplete { request_id: 0, cleanup_error })
                             if stopping.is_some() => {

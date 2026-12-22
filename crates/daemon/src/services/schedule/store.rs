@@ -9,10 +9,14 @@ use std::{
 };
 use uuid::Uuid;
 
+type Observer = Box<dyn Fn(&str, Option<&StoredSchedule>) + Send + Sync>;
+
 pub(super) struct Store {
     dir: PathBuf,
     mutations: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     reported_invalid: Mutex<HashSet<PathBuf>>,
+    /// Told of every written or deleted schedule, under that schedule's lock.
+    observer: std::sync::OnceLock<Observer>,
 }
 
 fn validate_id(id: &str) -> Result<(), String> {
@@ -91,6 +95,28 @@ impl Store {
             dir,
             mutations: Mutex::default(),
             reported_invalid: Mutex::default(),
+            observer: Default::default(),
+        }
+    }
+
+    pub(super) fn observe(
+        &self,
+        observer: impl Fn(&str, Option<&StoredSchedule>) + Send + Sync + 'static,
+    ) {
+        if self.observer.set(Box::new(observer)).is_err() {
+            return;
+        }
+        // Read each record again under its lock, so a concurrent write is never undone.
+        for record in self.list().unwrap_or_default() {
+            let lock = self.mutation_lock(&record.id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.notify(&record.id, self.get(&record.id).ok().as_ref());
+        }
+    }
+
+    fn notify(&self, id: &str, record: Option<&StoredSchedule>) {
+        if let Some(observer) = self.observer.get() {
+            observer(id, record);
         }
     }
 
@@ -187,6 +213,7 @@ impl Store {
             }
             validate(&record)?;
             write_json_file_atomic(&path, &record).map_err(|e| e.to_string())?;
+            self.notify(&record.id, Some(&record));
             return Ok(record);
         }
     }
@@ -232,6 +259,7 @@ impl Store {
             refresh(&mut current, record)?;
             validate(&current)?;
             write_json_file_atomic(&path, &current).map_err(|e| e.to_string())?;
+            self.notify(&current.id, Some(&current));
             return Ok(current);
         }
     }
@@ -253,6 +281,7 @@ impl Store {
         if record != original {
             validate(&record)?;
             write_json_file_atomic(&path, &record).map_err(|e| e.to_string())?;
+            self.notify(id, Some(&record));
         }
         Ok(record)
     }
@@ -262,9 +291,11 @@ impl Store {
         let lock = self.mutation_lock(id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+            _ => {
+                self.notify(id, None);
+                Ok(())
+            }
         }
     }
 }

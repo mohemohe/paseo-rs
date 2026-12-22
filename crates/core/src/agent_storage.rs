@@ -1142,6 +1142,7 @@ pub fn merge_stored_agent_snapshot(
 pub struct AgentStorage {
     base_dir: PathBuf,
     inner: Arc<Mutex<AgentStorageState>>,
+    work: crate::agent_work::AgentWorkStore,
     logger: Option<AgentStorageLogger>,
 }
 
@@ -1163,6 +1164,7 @@ impl AgentStorage {
         Self {
             base_dir: base_dir.into(),
             inner: Arc::new(Mutex::new(AgentStorageState::default())),
+            work: Default::default(),
             logger: None,
         }
     }
@@ -1171,8 +1173,14 @@ impl AgentStorage {
         Self {
             base_dir: base_dir.into(),
             inner: Arc::new(Mutex::new(AgentStorageState::default())),
+            work: Default::default(),
             logger: Some(logger),
         }
+    }
+
+    /// The unpersisted work of every agent, shared by all clones of this storage.
+    pub fn work(&self) -> &crate::agent_work::AgentWorkStore {
+        &self.work
     }
 
     pub fn initialize(&self) -> io::Result<()> {

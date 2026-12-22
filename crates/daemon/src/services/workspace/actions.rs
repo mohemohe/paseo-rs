@@ -42,6 +42,10 @@ impl WorkspaceService {
                 }
             }
         };
+        let mut workspace = workspace;
+        if let Some(descriptor) = &mut workspace {
+            ctx.delivery_capabilities().adapt_workspace(descriptor);
+        }
         ctx.send_session(SessionOutboundMessage::FetchWorkspaceResponse {
             payload: Box::new(FetchWorkspaceResponsePayload {
                 request_id,

@@ -14,7 +14,7 @@ use paseo_plugin_compiler::{
 };
 use paseo_plugin_runtime::{
     PluginLogEntry as RuntimePluginLogEntry, PluginLogStream as RuntimePluginLogStream,
-    PluginOutput,
+    PluginOutput, PluginProviderMetadata, PluginTunnelProviderMetadata,
 };
 use paseo_protocol::binary_frames::encode_plugin_output_frame;
 use paseo_protocol::{
@@ -62,7 +62,7 @@ pub(crate) use runtime_controller::worktree::{validate_worktree_path, worktree_p
 use runtime_controller::{PluginRuntimeController, PluginRuntimeStatus};
 use subscriptions::SubscriptionRelease;
 
-const PLUGIN_DAEMON_COMPATIBILITY_VERSION: &str = "0.20.3";
+use super::usage::plugin_sources::PluginUsageSource;
 
 pub(crate) enum PluginRequest {
     RegistryList(Box<PluginRegistryListRequestPayload>),
@@ -140,7 +140,11 @@ impl PluginService {
         daemon_config: super::daemon_config::DaemonConfigStore,
         agent: super::agent::AgentService,
     ) -> Self {
-        let runtime = Arc::new(PluginRuntimeController::new(events, Some(agent)));
+        let runtime = Arc::new(PluginRuntimeController::new(
+            events,
+            Some(agent),
+            Some(paseo_home.join("plugin-settings")),
+        ));
         runtime_controller::worktree::register(&paseo_home, &runtime);
         Self {
             daemon_config,
@@ -155,6 +159,63 @@ impl PluginService {
 
     pub(crate) fn attach_services(&self, services: std::sync::Weak<super::DaemonServices>) {
         self.runtime.attach_services(services);
+    }
+
+    pub(crate) fn provider_registrations(&self) -> Vec<(String, PluginProviderMetadata)> {
+        self.runtime.plugin_providers()
+    }
+
+    pub(crate) fn usage_sources(&self) -> Vec<PluginUsageSource> {
+        self.runtime.plugin_usage_sources()
+    }
+
+    pub(crate) async fn usage_discover(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        scope: Value,
+    ) -> Result<Value, String> {
+        self.runtime
+            .usage_discover(plugin_id, source_id, scope)
+            .await
+    }
+
+    pub(crate) async fn usage_fetch(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        input: Value,
+    ) -> Result<Value, String> {
+        self.runtime.usage_fetch(plugin_id, source_id, input).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn tunnel_provider_registrations(
+        &self,
+    ) -> Vec<(String, PluginTunnelProviderMetadata)> {
+        self.runtime.plugin_tunnel_providers()
+    }
+
+    pub(crate) async fn provider_status(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+    ) -> Result<Value, String> {
+        self.runtime
+            .provider_status(plugin_id, provider_id, request)
+            .await
+    }
+
+    pub(crate) async fn provider_catalog(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        options: Value,
+    ) -> Result<Value, String> {
+        self.runtime
+            .provider_catalog(plugin_id, provider_id, options)
+            .await
     }
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: PluginRequest) {
@@ -1799,18 +1860,22 @@ async fn path_is_directory(path: String) -> bool {
 }
 
 fn validate_manifest_compatibility(manifest: &PluginManifest) -> Result<(), OperationError> {
+    let compatibility_version = paseo_plugin_compiler::plugin_compatibility_version();
+    // Plugins predating requirements.paseo are legacy pre-0.8 plugins. They
+    // remain runnable when their runtime entry points can be compiled.
     let Some(requirement) = manifest
         .requirements
         .as_ref()
         .and_then(|requirements| requirements.paseo.as_ref())
     else {
-        return Err(OperationError::upstream(format!(
-            "Plugin \"{}\" requires Paseo <0.8.0. Your daemon is {}. This plugin has no requirements.paseo and targets Paseo before 0.8. Ask its author to migrate it: https://paseo.sh/docs/plugins/migration",
-            manifest.id, PLUGIN_DAEMON_COMPATIBILITY_VERSION
-        )));
+        return Ok(());
     };
-    let version = SemverVersion::parse(PLUGIN_DAEMON_COMPATIBILITY_VERSION)
-        .expect("the pinned plugin compatibility version is valid semver");
+    let version = SemverVersion::parse(&compatibility_version).map_err(|_| {
+        OperationError::upstream(format!(
+            "Plugin \"{}\" cannot be checked: PASEO_PLUGIN_COMPATIBILITY_VERSION ({}) is not valid semver.",
+            manifest.id, compatibility_version
+        ))
+    })?;
     if semver_requirement_matches(requirement, &version) {
         return Ok(());
     }
@@ -1818,10 +1883,9 @@ fn validate_manifest_compatibility(manifest: &PluginManifest) -> Result<(), Oper
         "Plugin \"{}\" requires Paseo {}. Your daemon is {}. Use a compatible plugin version or update the daemon.",
         manifest.id,
         requirement.as_str(),
-        PLUGIN_DAEMON_COMPATIBILITY_VERSION
+        compatibility_version
     )))
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PrereleaseIdentifier {
     Numeric(u64),
@@ -2196,6 +2260,27 @@ fn resolve_local_plugin_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_manifest_without_requirements_is_compatible() {
+        let manifest = PluginManifest {
+            id: paseo_plugin_compiler::PluginId::parse("legacy-plugin").unwrap(),
+            name: None,
+            description: None,
+            icon: None,
+            media: None,
+            requirements: None,
+            build: None,
+        };
+        assert!(validate_manifest_compatibility(&manifest).is_ok());
+
+        let mut incompatible = manifest;
+        incompatible.requirements = Some(CompilerPluginRequirements {
+            paseo: Some(SemverRequirement::parse_npm(">=99.0.0").unwrap()),
+            app: None,
+        });
+        assert!(validate_manifest_compatibility(&incompatible).is_err());
+    }
 
     #[tokio::test]
     async fn cancelled_save_holds_gate_until_blocking_write_finishes() {

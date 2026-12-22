@@ -9,6 +9,8 @@
 //! The login and the HTTP calls go through [`ClaudeUsageBackend`], so tests
 //! inject a fake and never read real credentials or reach the network.
 
+pub(crate) mod plugin_sources;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};

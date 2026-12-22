@@ -141,19 +141,7 @@ async fn exercise_usage() {
             paseo_home: home.path().into(),
             listen: "0".into(),
         },
-        DaemonIntegrations {
-            network_interfaces: std::sync::Arc::new(
-                paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
-            ),
-            tunnels: Vec::new(),
-            gh_program: home.path().join("missing-gh"),
-            tea_program: "/nonexistent/paseo-tests/tea".into(),
-            glab_program: home.path().join("missing-glab"),
-            ssh_program: home.path().join("missing-ssh"),
-            commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
-            git_poll_interval: Duration::from_secs(60),
-            claude_usage: backend.clone(),
-        },
+        offline(home.path(), backend.clone()),
     )
     .await
     .unwrap();
@@ -189,27 +177,15 @@ async fn exercise_usage() {
     );
     assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
 
-    send(
+    let agent = create_agent(
         &mut socket,
-        json!({
-            "type":"agent.create.request","requestId":"create",
-            "config":{"provider":"claude","cwd":home.path(),"model":"claude-sonnet-4-5"},
-            "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"rate-limit-observation",
-                   "ANTHROPIC_API_KEY":"","ANTHROPIC_AUTH_TOKEN":"","CLAUDE_CODE_OAUTH_TOKEN":"",
-                   "ANTHROPIC_BASE_URL":"","CLAUDE_CODE_USE_BEDROCK":"0",
-                   "CLAUDE_CODE_USE_VERTEX":"0","CLAUDE_CODE_USE_FOUNDRY":"0"}
-        }),
+        json!({"provider":"claude","cwd":home.path(),"model":"claude-sonnet-4-5"}),
+        json!({"PASEO_FAKE_CLAUDE_SCRIPT":"rate-limit-observation",
+               "ANTHROPIC_API_KEY":"","ANTHROPIC_AUTH_TOKEN":"","CLAUDE_CODE_OAUTH_TOKEN":"",
+               "ANTHROPIC_BASE_URL":"","CLAUDE_CODE_USE_BEDROCK":"0",
+               "CLAUDE_CODE_USE_VERTEX":"0","CLAUDE_CODE_USE_FOUNDRY":"0"}),
     )
     .await;
-    let agent = loop {
-        let msg = next(&mut socket).await;
-        if msg["type"] == "agent.create.response" {
-            break msg["payload"]["agent"]["id"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{msg}"))
-                .to_owned();
-        }
-    };
     let reports = list(&mut socket, json!({"agentId":agent}), None).await;
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["id"], report_id);
@@ -322,6 +298,337 @@ async fn exercise_usage() {
     assert!(list(&mut socket, json!({}), None).await.is_empty());
     assert!(list(&mut socket, selected, None).await.is_empty());
     daemon.shutdown().await.unwrap();
+}
+
+const PLUGIN_SOURCES: &str = r#"
+import { existsSync } from "node:fs";
+import { z } from "zod";
+export default function contribute(server) {
+  let fetches = 0;
+  const available = usedPct => ({
+    status: "available",
+    planLabel: existsSync(".") ? "Team" : "none",
+    windows: [{ id: "month", label: "Month", usedPct, remainingPct: 100 - usedPct }]
+  });
+  server.registerUsageSource({
+    id: "acme",
+    label: "Acme",
+    input: z.object({ home: z.string() }),
+    async discover(scope) {
+      if (scope.kind === "global") return [{ key: "host", input: { home: "/host" } }];
+      if (scope.provider !== "claude" || scope.model !== "claude-sonnet-4-5") return [];
+      // The broken login comes first, so its fallback must supply the report.
+      return [
+        { key: "work", label: "Work", input: { home: "/broken" } },
+        { key: "work", input: { home: scope.env.ACME_HOME } }
+      ];
+    },
+    async fetch({ home }) {
+      if (home === "/broken") throw new Error("no login");
+      fetches += 1;
+      return available(home === "/agent" ? 40 + fetches : fetches);
+    }
+  });
+  server.registerUsageSource({
+    id: "manual",
+    label: "Manual",
+    refresh: "manual",
+    input: z.null(),
+    async discover(scope) { return scope.kind === "session" ? [{ key: "me", input: null }] : []; },
+    async fetch() { return { status: "error", error: "quota check failed" }; }
+  });
+  server.registerUsageSource({
+    id: "broken",
+    label: "Broken",
+    input: z.null(),
+    async discover() { throw new Error("no store"); },
+    async fetch() { return available(1); }
+  });
+  return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn plugin_usage_sources_report_the_host_and_the_agents_own_login() {
+    timeout(Duration::from_secs(25), exercise_plugin_sources())
+        .await
+        .expect("plugin usage timed out");
+}
+
+async fn exercise_plugin_sources() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = fake_claude::find().expect("required fake Claude binary");
+    let plugin = home.path().join("acme-plugin");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("paseo-plugin.json"),
+        r#"{"id":"acme-plugin","requirements":{"paseo":">=0.22.0"}}"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("index.server.ts"), PLUGIN_SOURCES).unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {"acme-plugin": {"source": "directory", "path": plugin, "enabled": true}},
+            "agents": {"providers": {"claude": {"command": [fake]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let backend = Arc::new(Backend::default());
+    // No Claude login: every report comes from the plugin.
+    backend.scenario.store(5, Ordering::SeqCst);
+    let daemon = start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.path().into(),
+            listen: "0".into(),
+        },
+        offline(home.path(), backend),
+    )
+    .await
+    .unwrap();
+    let mut socket = connect(daemon.local_addr(), "plugin-usage").await;
+
+    let host = loop {
+        let reports = list(&mut socket, json!({}), None).await;
+        if !reports.is_empty() {
+            break reports;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(host.len(), 1, "{host:?}");
+    assert_eq!(host[0]["id"], "acme:host");
+    assert_eq!(host[0]["sourceLabel"], "Acme");
+    assert_eq!(host[0]["report"]["planLabel"], "Team");
+    assert_eq!(host[0]["report"]["windows"][0]["usedPct"], 1.0);
+    // Cached for five minutes.
+    assert_eq!(list(&mut socket, json!({}), None).await, host);
+
+    let agent = create_agent(
+        &mut socket,
+        json!({"provider":"claude","cwd":home.path(),"model":"claude-sonnet-4-5"}),
+        json!({"PASEO_FAKE_CLAUDE_SCRIPT":"stream","ACME_HOME":"/agent"}),
+    )
+    .await;
+    let mut reports = list(&mut socket, json!({"agentId":agent}), None).await;
+    reports.sort_by_key(|report| report["id"].to_string());
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert_eq!(reports[0]["id"], "acme:work");
+    assert_eq!(reports[0]["account"]["label"], "Work");
+    assert_eq!(reports[0]["report"]["windows"][0]["usedPct"], 42.0);
+    assert_eq!(reports[0]["loginErrors"], Value::Null);
+    // A manual source waits for the user.
+    assert_eq!(reports[1]["id"], "manual:me");
+    assert_eq!(reports[1]["refresh"], "manual");
+    assert_eq!(reports[1]["report"]["status"], "not_fetched");
+
+    let forced = json!({"agentId":agent,"forceRefresh":true});
+    let mut refreshed = list(&mut socket, forced, None).await;
+    refreshed.sort_by_key(|report| report["id"].to_string());
+    assert_eq!(refreshed[0]["report"]["windows"][0]["usedPct"], 43.0);
+    assert_eq!(refreshed[1]["report"]["error"], "quota check failed");
+    assert_eq!(refreshed[1]["loginErrors"][0]["harness"], "Manual");
+    // The refreshed results answer the next list, by agent or by id.
+    let selected = list(&mut socket, json!({"reportIds":["acme:work"]}), None).await;
+    assert_eq!(selected, refreshed[..1]);
+    let mut again = list(&mut socket, json!({"agentId":agent}), None).await;
+    again.sort_by_key(|report| report["id"].to_string());
+    assert_eq!(again, refreshed);
+    daemon.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+const FAKE_CODEX: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    results = {
+        "model/list": {"data": [{"id": "gpt-test", "displayName": "Test", "isDefault": True}],
+                       "nextCursor": None},
+        "thread/start": {"thread": {"id": "thread"}},
+        "turn/start": {"turn": {"id": "turn"}},
+    }
+    if "id" in request:
+        send({"id": request["id"], "result": results.get(method, {})})
+    if method == "turn/start":
+        send({"method": "turn/started", "params": {"turn": {"id": "turn"}}})
+        send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 71, "windowDurationMins": 300, "resetsAt": 1800000000},
+            "credits": {"balance": "4.5"}}}})
+        send({"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}})
+"#;
+
+#[cfg(unix)]
+const CODEX_SOURCE: &str = r#"
+import { existsSync } from "node:fs";
+import { z } from "zod";
+export default function contribute(server) {
+  let fetches = 0;
+  server.registerUsageSource({
+    id: "codex",
+    label: "Codex",
+    input: z.object({ home: z.string() }),
+    async discover(scope) {
+      // Routing an observation must not ask the vendor who the account is.
+      if (scope.kind === "session" && (!scope.offline || scope.provider !== "codex"))
+        throw new Error("expected an offline Codex session");
+      return [{ key: "acct", input: { home: "/codex" } }];
+    },
+    async fetch() {
+      fetches += 1;
+      return {
+        status: "available",
+        planLabel: existsSync(".") ? "Pro" : "none",
+        windows: [
+          { id: "five_hour", label: "5-hour", usedPct: fetches },
+          { id: "weekly", label: "Weekly", usedPct: 20 }
+        ]
+      };
+    }
+  });
+  return () => {};
+}
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_rate_limits_update_the_plugin_sources_report() {
+    timeout(Duration::from_secs(25), exercise_codex_observation())
+        .await
+        .expect("Codex usage timed out");
+}
+
+#[cfg(unix)]
+async fn exercise_codex_observation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let codex = home.path().join("fake-codex");
+    fs::write(&codex, FAKE_CODEX).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let plugin = home.path().join("codex-usage");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("paseo-plugin.json"),
+        r#"{"id":"codex-usage","requirements":{"paseo":">=0.22.0"}}"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("index.server.ts"), CODEX_SOURCE).unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {"codex-usage": {"source": "directory", "path": plugin, "enabled": true}},
+            "agents": {"providers": {"codex": {"command": [codex]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let backend = Arc::new(Backend::default());
+    backend.scenario.store(5, Ordering::SeqCst);
+    let daemon = start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.path().into(),
+            listen: "0".into(),
+        },
+        offline(home.path(), backend),
+    )
+    .await
+    .unwrap();
+    let mut socket = connect(daemon.local_addr(), "codex-usage").await;
+    let host = loop {
+        let reports = list(&mut socket, json!({}), None).await;
+        if !reports.is_empty() {
+            break reports;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(host[0]["id"], "codex:acct");
+    assert_eq!(host[0]["report"]["windows"][0]["usedPct"], 1.0);
+
+    send(
+        &mut socket,
+        json!({"type":"session.events.set_subscription.request","requestId":"subscribe",
+               "events":["status.usage_report_changed"]}),
+    )
+    .await;
+    while next(&mut socket).await["type"] != "session.events.set_subscription.response" {}
+    let agent = create_agent(
+        &mut socket,
+        json!({"provider":"codex","cwd":home.path(),"model":"gpt-test"}),
+        json!({}),
+    )
+    .await;
+    send(
+        &mut socket,
+        json!({"type":"send_agent_message_request","requestId":"turn",
+               "agentId":agent,"text":"Begin"}),
+    )
+    .await;
+    let changed = loop {
+        let mut msg = next(&mut socket).await;
+        if msg["type"] == "status" && msg["payload"]["status"] == "usage_report_changed" {
+            break msg["payload"]["report"].take();
+        }
+    };
+    assert_eq!(changed["id"], "codex:acct");
+    let report = &changed["report"];
+    assert_eq!(report["windows"][0]["usedPct"], 71.0);
+    assert_eq!(report["windows"][0]["remainingPct"], 29.0);
+    assert_eq!(report["windows"][0]["tone"], "warning");
+    assert_eq!(report["windows"][0]["resetsAt"], "2027-01-15T08:00:00.000Z");
+    assert_eq!(report["windows"][1], host[0]["report"]["windows"][1]);
+    assert_eq!(report["planLabel"], "Pro");
+    assert_eq!(report["balances"][0]["remaining"], 4.5);
+    // The next list answers with the observation instead of fetching again.
+    assert_eq!(list(&mut socket, json!({}), None).await, [changed]);
+    daemon.shutdown().await.unwrap();
+}
+
+async fn create_agent(socket: &mut Socket, config: Value, env: Value) -> String {
+    send(
+        socket,
+        json!({
+            "type":"agent.create.request","requestId":"create",
+            "config":config,
+            "env":env
+        }),
+    )
+    .await;
+    loop {
+        let msg = next(socket).await;
+        if msg["type"] == "agent.create.response" {
+            return msg["payload"]["agent"]["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{msg}"))
+                .to_owned();
+        }
+    }
+}
+
+fn offline(home: &std::path::Path, claude_usage: Arc<Backend>) -> DaemonIntegrations {
+    DaemonIntegrations {
+        network_interfaces: Arc::new(
+            paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+        ),
+        tunnels: Vec::new(),
+        gh_program: home.join("missing-gh"),
+        tea_program: "/nonexistent/paseo-tests/tea".into(),
+        glab_program: home.join("missing-glab"),
+        ssh_program: home.join("missing-ssh"),
+        commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
+        git_poll_interval: Duration::from_secs(60),
+        claude_usage,
+    }
 }
 
 async fn connect(address: std::net::SocketAddr, client_id: &str) -> Socket {
