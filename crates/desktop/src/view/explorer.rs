@@ -9,8 +9,9 @@ use crate::{
     plugin_view::PluginPalette,
     theme::{Theme, type_scale},
 };
+use paseo_protocol::CheckoutDiffMode;
 use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
+use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput, context_menu};
 
 pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
     let lang = s.settings.lang();
@@ -187,11 +188,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
                     .h(36.)
                     .px(8.)
                     .center_y()
-                    .child(
-                        text(tr(lang, "未コミット"))
-                            .font(type_scale::base())
-                            .color(t.foreground_muted),
-                    )
+                    .child(comparison_menu(s, t, kit, layer))
                     .child(spacer())
                     .child(
                         icon_button(
@@ -317,6 +314,56 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             ))
             .child(body),
     )
+}
+
+/// Upstream `DiffModeMenu`.
+fn comparison_menu(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = s.settings.lang();
+    let current = s.diff_comparison();
+    let open = s.explorer_model().is_some_and(|m| m.comparison_open);
+    let choices = [
+        (CheckoutDiffMode::All, "すべての変更"),
+        (CheckoutDiffMode::Uncommitted, "未コミット"),
+        (CheckoutDiffMode::Base, "コミット済み"),
+    ];
+    let label = choices.iter().find(|(mode, _)| *mode == current);
+    let trigger = row()
+        .key("changes-diff-status-trigger")
+        .role("button")
+        .label(tr(lang, "差分モード"))
+        .focusable(true)
+        .expanded(open)
+        .center_y()
+        .gap(4.)
+        .px(6.)
+        .py(4.)
+        .radius(6.)
+        .hover_fill(t.surface_hover)
+        .children(label.map(|(_, label)| {
+            text(tr(lang, label))
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+        }))
+        .child(icon(&icons::CHEVRON_DOWN, 12.).color(t.foreground_extra_muted))
+        .on_press(move |s: &mut State| s.explorer_model_mut().comparison_open = !open);
+    let mut menu = Menu::new("changes-diff-status-menu")
+        .label(tr(lang, "差分モード"))
+        .trigger(trigger)
+        .open(open)
+        .min_width(200.);
+    for (mode, label) in choices {
+        if mode == CheckoutDiffMode::All && !s.host_supports("checkoutDiffAll") {
+            continue;
+        }
+        menu = menu.item(
+            MenuItem::new(tr(lang, label))
+                .key(format!("changes-diff-mode-{mode:?}").to_lowercase())
+                .checked(mode == current)
+                .on_select(move |s: &mut State| s.select_diff_comparison(mode)),
+        );
+    }
+    menu.on_close(|s: &mut State| s.explorer_model_mut().comparison_open = false)
+        .build(kit, layer)
 }
 
 fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {

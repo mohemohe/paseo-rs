@@ -8,6 +8,7 @@ use crate::{
         ActiveTab, ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab,
     },
 };
+use paseo_protocol::CheckoutDiffMode;
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -85,6 +86,9 @@ pub(crate) struct Model {
     changes_request: Option<u64>,
     changes_fallback: bool,
     pub(crate) diff_too_large: bool,
+    /// What the Changes tab compares, and whether its menu is open.
+    pub(crate) comparison: CheckoutDiffMode,
+    pub(crate) comparison_open: bool,
     pub(crate) collapsed_diffs: BTreeSet<String>,
     pub(crate) changes: Option<Result<Vec<paseo_protocol::checkout::ParsedDiffFile>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
@@ -115,6 +119,8 @@ impl Default for Model {
             changes_request: None,
             changes_fallback: false,
             diff_too_large: false,
+            comparison: CheckoutDiffMode::All,
+            comparison_open: false,
             collapsed_diffs: BTreeSet::new(),
             changes: None,
             expanded: BTreeSet::new(),
@@ -679,6 +685,34 @@ impl State {
         }
     }
 
+    /// Shows the Changes tab, as the composer's diff pill does.
+    pub(crate) fn open_changes(&mut self) {
+        self.explorer_open = true;
+        self.select_explorer_tab(ExplorerTab::Changes);
+    }
+
+    /// The comparison in use. A daemon without `checkoutDiffAll` cannot show every change.
+    pub(crate) fn diff_comparison(&self) -> CheckoutDiffMode {
+        let chosen = self
+            .explorer_model()
+            .map_or(CheckoutDiffMode::All, |m| m.comparison);
+        if chosen == CheckoutDiffMode::All && !self.host_supports("checkoutDiffAll") {
+            return CheckoutDiffMode::Uncommitted;
+        }
+        chosen
+    }
+
+    pub(crate) fn select_diff_comparison(&mut self, comparison: CheckoutDiffMode) {
+        let m = self.explorer_model_mut();
+        m.comparison_open = false;
+        if m.comparison != comparison {
+            m.comparison = comparison;
+            m.changes = None;
+            m.diff_too_large = false;
+            self.refresh_changes();
+        }
+    }
+
     pub(crate) fn open_working_diff(&mut self, path: &str) {
         self.explorer_model_mut().collapsed_diffs.remove(path);
         open_workspace_tab(self, WorkspaceTab::WorkingDiff);
@@ -691,7 +725,7 @@ impl State {
         }
     }
 
-    // Every visible pane shares the explorer's uncommitted snapshot.
+    // Every visible pane shares the explorer's snapshot.
     pub(crate) fn sync_changes(&mut self) {
         if !self.live_mode {
             return;
@@ -731,12 +765,14 @@ impl State {
         self.explorer_generation += 1;
         let generation = self.explorer_generation;
         let workspace = self.selected_workspace.clone();
+        let mode = self.diff_comparison();
         let m = self.explorer_model_mut();
         m.changes_request = Some(generation);
         m.changes_fallback = false;
         let command = BridgeCommand::ExplorerChanges {
             workspace: workspace.clone(),
             cwd,
+            mode,
             generation,
         };
         if !self

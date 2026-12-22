@@ -3920,8 +3920,12 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
             .is_some()
     );
     rt.click("composer-diff-pill");
-    assert_eq!(rt.state.open_menu, Some(crate::state::ShellMenu::Git));
-    rt.update(|state, _| crate::state::set_open_menu(state, None));
+    assert!(rt.state.explorer_open);
+    assert_eq!(
+        rt.state.explorer_tab(),
+        crate::explorer::ExplorerTab::Changes
+    );
+    rt.update(|state, _| state.toggle_explorer());
     rt.frame(1.0 / 60.0);
 
     drain(&received);
@@ -4218,39 +4222,6 @@ fn mode_labels_are_sentence_cased_like_upstream() {
     assert_eq!(thinking_label("xhigh", "Extra High"), "非常に高い");
     assert_eq!(thinking_label("high", "High"), "High");
     assert_eq!(thinking_label("max", ""), "Max");
-}
-
-/// A clean, pushed feature branch can still open the Git menu without a primary action.
-#[test]
-fn the_diff_pill_of_a_pushed_branch_opens_git_actions() {
-    let (mut state, _received) = live_state();
-    let workspace_id = state.selected_workspace.clone();
-    let workspace = state
-        .workspaces
-        .iter_mut()
-        .find(|workspace| workspace.id == workspace_id)
-        .expect("selected workspace");
-    workspace.diff_stat = Some(crate::sidebar_model::DiffStat {
-        additions: 12,
-        deletions: 3,
-    });
-    workspace.git = Some(crate::state::GitSummary {
-        is_dirty: false,
-        ahead: Some(0),
-        behind: Some(0),
-        ahead_of_base: 4,
-        has_remote: true,
-        is_paseo_owned_worktree: false,
-        ..Default::default()
-    });
-    assert!(crate::sidebar_actions::primary_git_action(workspace).is_none());
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-
-    assert!(rt.find("composer-diff-pill").is_some(), "the diff shows");
-    rt.click("composer-diff-pill");
-    assert_eq!(rt.state.open_menu, Some(crate::state::ShellMenu::Git));
-    assert!(rt.find("changes-menu-pull").is_some());
 }
 
 /// While a draft's agent is being created, its controls keep what it was sent with.

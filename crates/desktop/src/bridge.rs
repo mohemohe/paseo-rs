@@ -622,6 +622,7 @@ pub enum BridgeCommand {
     ExplorerChanges {
         workspace: String,
         cwd: String,
+        mode: paseo_protocol::CheckoutDiffMode,
         generation: u64,
     },
     ExplorerChangesUnsubscribe {
@@ -2419,11 +2420,13 @@ impl DiffSubscriptions {
         client: &mut DaemonClient,
         workspace: &str,
         cwd: &str,
+        mode: paseo_protocol::CheckoutDiffMode,
         generation: u64,
     ) -> Result<ExplorerReply, String> {
         self.unsubscribe(client, workspace).await;
         let compare = paseo_protocol::CheckoutDiffCompare {
-            mode: paseo_protocol::CheckoutDiffMode::Uncommitted,
+            mode,
+            // The daemon compares with the checkout's own base branch.
             base_ref: None,
             ignore_whitespace: None,
         };
@@ -11231,11 +11234,12 @@ async fn control_loop(
                 let result = if let BridgeCommand::ExplorerChanges {
                     workspace,
                     cwd,
+                    mode,
                     generation,
                 } = &*command
                 {
                     diffs
-                        .subscribe(&mut client, workspace, cwd, *generation)
+                        .subscribe(&mut client, workspace, cwd, *mode, *generation)
                         .await
                 // The HTTP download route is only reachable on a direct connection to the
                 // displayed host; a routed session downloads over its session socket instead.

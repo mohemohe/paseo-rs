@@ -159,6 +159,30 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
 }
 
 #[test]
+fn changes_compare_every_change_until_another_comparison_is_chosen() {
+    use paseo_protocol::CheckoutDiffMode::{All, Base, Uncommitted};
+    let (mut s, rx) = fixture();
+    let requested = || {
+        rx.try_iter().find_map(|command| match command {
+            BridgeCommand::ExplorerChanges { mode, .. } => Some(mode),
+            _ => None,
+        })
+    };
+    // An older daemon only compares the working tree.
+    s.open_changes();
+    assert_eq!(requested(), Some(Uncommitted));
+    let server = s.server_info.as_mut().unwrap();
+    server.features.insert("checkoutDiffAll".into());
+    s.explorer_refresh();
+    assert_eq!(requested(), Some(All));
+    s.select_diff_comparison(Base);
+    assert_eq!(requested(), Some(Base));
+    assert!(s.explorer_model().unwrap().changes.is_none());
+    s.select_diff_comparison(Base);
+    assert_eq!(requested(), None);
+}
+
+#[test]
 fn explorer_f12_page_visibility_releases_and_restores_changes() {
     for diff_only in [false, true] {
         let (mut s, rx) = fixture();

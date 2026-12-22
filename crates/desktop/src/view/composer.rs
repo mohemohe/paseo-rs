@@ -531,23 +531,13 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
                     .font(type_scale::sm())
                     .color(t.status_danger),
             );
-        // Upstream's pill opens the Changes tab, which the desktop does not have yet: it opens
-        // the header's git menu, including on a fully pushed branch.
-        diff_pill = if workspace.git.is_some() {
-            diff_pill
-                .role("button")
-                .hover_fill(t.surface2)
-                .label(tr(lang, "Git 操作を開く"))
-                .help(tr(lang, "Git 操作を開く"))
-                .focusable(true)
-                .on_press(|state: &mut State| set_open_menu(state, Some(ShellMenu::Git)))
-        } else {
-            let summary = format!("+{} -{}", diff.additions, diff.deletions);
-            diff_pill
-                .role("status")
-                .label(trf(lang, "ベースブランチとの差分 {0}", &[&summary]))
-                .help(tr(lang, "ベースブランチとの差分"))
-        };
+        diff_pill = diff_pill
+            .role("button")
+            .hover_fill(t.surface2)
+            .label(tr(lang, "変更タブを開く"))
+            .help(tr(lang, "変更タブを開く"))
+            .focusable(true)
+            .on_press(State::open_changes);
         pills.push(diff_pill);
     }
     if pills.is_empty() {

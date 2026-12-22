@@ -1339,6 +1339,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("workspaceBaseBranch".to_owned(), Value::Bool(true)),
                 ("checkoutRefresh".to_owned(), Value::Bool(true)),
                 ("checkoutCommitPaths".to_owned(), Value::Bool(true)),
+                ("checkoutDiffAll".to_owned(), Value::Bool(true)),
                 ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
                 ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
                 ("workspaceLabels".to_owned(), Value::Bool(true)),

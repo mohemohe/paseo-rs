@@ -319,6 +319,7 @@ async fn explorer_round_trip() {
         Command::ExplorerChanges {
             workspace: "test".into(),
             cwd: repo.path().to_string_lossy().into_owned(),
+            mode: paseo_protocol::CheckoutDiffMode::Uncommitted,
             generation: 100,
         },
         100,
