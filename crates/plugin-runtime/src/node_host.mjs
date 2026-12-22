@@ -1396,6 +1396,31 @@ async function invokeLifecycle(requestId, name, payload) {
 // Server contribution context
 // ---------------------------------------------------------------------------
 
+function parseSettingsEnvelope(raw) {
+  const envelope = JSON.parse(raw);
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope))
+    throw new Error("Invalid settings envelope");
+  if (!Number.isSafeInteger(envelope.version) || envelope.version <= 0)
+    throw new Error("Invalid settings version");
+  if (!Object.hasOwn(envelope, "values")) throw new Error("Invalid settings values");
+  return envelope;
+}
+
+// Upstream `z.json().parse`: what a schema transform returns must survive storage.
+function requireJson(value) {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number" && Number.isFinite(value)) return;
+  if (Array.isArray(value)) return value.forEach(requireJson);
+  if (typeof value === "object") {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype === null || Object.getPrototypeOf(prototype) === null) {
+      Object.values(value).forEach(requireJson);
+      return;
+    }
+  }
+  throw new Error("Invalid input");
+}
+
 // Mirrors upstream PluginSettingsStore; `root` is the daemon-provided
 // <paseo_home>/plugin-settings/<pluginId>.
 function createSettingsStore(root) {
@@ -1461,9 +1486,7 @@ function createSettingsStore(root) {
             let values = {};
             let version = definition.version;
             if (stored.raw !== null) {
-              const envelope = JSON.parse(stored.raw);
-              if (!envelope || typeof envelope !== "object" || !Number.isSafeInteger(envelope.version))
-                throw new Error("Invalid saved settings");
+              const envelope = parseSettingsEnvelope(stored.raw);
               version = envelope.version;
               values = envelope.values ?? {};
             }
@@ -1475,6 +1498,7 @@ function createSettingsStore(root) {
               values = await definition.migrate(values, version);
             }
             const parsed = await definition.schema.parseAsync(values);
+            requireJson(parsed);
             let revision = stored.revision;
             if (version !== definition.version) {
               revision = await persist(definition, parsed);
@@ -1494,11 +1518,12 @@ function createSettingsStore(root) {
           let parsed;
           try {
             if (intent === "save" && stored.raw !== null) {
-              const envelope = JSON.parse(stored.raw);
+              const envelope = parseSettingsEnvelope(stored.raw);
               if (envelope.version !== definition.version)
                 throw new Error("Reload or reset settings before saving a different schema version");
             }
             parsed = await definition.schema.parseAsync(input.values);
+            requireJson(parsed);
           } catch (error) {
             return { status: "invalid", error: errorMessage(error) };
           }

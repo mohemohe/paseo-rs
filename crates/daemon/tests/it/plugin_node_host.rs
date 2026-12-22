@@ -330,7 +330,11 @@ import { z } from "zod";
 export default function contribute(server) {
   server.registerSettings(defineSettings({
     id: "display", scope: "host", version: 1,
-    schema: z.object({ title: z.string().default("Agent monitor") }),
+    schema: z.object({ title: z.string().default("Agent monitor"), note: z.string().optional() }),
+  }));
+  server.registerSettings(defineSettings({
+    id: "dated", scope: "host", version: 1,
+    schema: z.object({}).transform(() => ({ at: new Date(0) })),
   }));
   return () => {};
 }
@@ -405,6 +409,20 @@ async fn plugin_settings_persist_under_paseo_home_and_broadcast_changes() {
             }
             other => panic!("expected plugin_settings_changed, received {other:?}"),
         }
+        // Values that JSON cannot hold, and files without a version or values, are invalid.
+        let dated = invoke_plugin_rpc(&mut client, plugin_id, "settings.dated.read", json!({}));
+        assert_eq!(dated.await["status"], "invalid");
+        for envelope in [r#"{"version":1}"#, r#"{"version":0,"values":{}}"#] {
+            let file = home.path().join("plugin-settings").join(plugin_id);
+            fs::write(file.join("display.json"), envelope).unwrap();
+            let read =
+                invoke_plugin_rpc(&mut client, plugin_id, "settings.display.read", json!({}));
+            assert_eq!(read.await["status"], "invalid", "{envelope}");
+        }
+        let file = home.path().join("plugin-settings").join(plugin_id);
+        fs::write(file.join("display.json"), r#"{"version":1,"values":null}"#).unwrap();
+        let read = invoke_plugin_rpc(&mut client, plugin_id, "settings.display.read", json!({}));
+        assert_eq!(read.await["values"], json!({"title": "Agent monitor"}));
     }
 
     bounded(handle.shutdown()).await.expect("daemon shutdown");

@@ -497,6 +497,8 @@ struct SupervisorState {
     catalog_cache: BundleCache,
     catalog_retry: bool,
     restart_pending: BTreeSet<String>,
+    /// The language the runtimes started in.
+    presented_in: Option<Lang>,
     catalog_in_flight: bool,
     catalog_stale: bool,
     panel_workspaces: BTreeMap<String, String>,
@@ -535,6 +537,7 @@ impl SupervisorState {
             catalog_cache: BundleCache::default(),
             catalog_retry: false,
             restart_pending: BTreeSet::new(),
+            presented_in: None,
             catalog_in_flight: false,
             catalog_stale: false,
             panel_workspaces: BTreeMap::new(),
@@ -562,11 +565,29 @@ impl SupervisorState {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
             if open {
+                self.follow_language();
                 self.poll_shutdowns();
                 self.drain_runtime_events();
             }
         }
         self.shutdown_all_runtimes();
+    }
+
+    /// Plugins resolve their labels while they register, so a new language restarts them.
+    fn follow_language(&mut self) {
+        let lang = self.lang.get();
+        if self.presented_in == Some(lang) {
+            return;
+        }
+        if self.presented_in.replace(lang).is_none() {
+            return;
+        }
+        let running = self.entries.iter().filter(|(_, e)| e.runtime.is_some());
+        let running: Vec<_> = running.map(|(id, _)| id.clone()).collect();
+        if !running.is_empty() {
+            self.restart_pending.extend(running);
+            self.request_catalog();
+        }
     }
 
     fn process_command(&mut self, command: PluginPanelCommand) {
@@ -1044,6 +1065,7 @@ impl SupervisorState {
             self.control_commands.clone(),
         );
         host.timelines = self.timelines.clone();
+        host.lang = self.lang.get();
         let host = Arc::new(host);
         host.replace_agents(self.agents.clone());
         let runtime = match PluginUiRuntime::start_bundle_with_host(bundle, host.clone()) {
@@ -2045,6 +2067,7 @@ struct DesktopPluginHost {
     cancellations: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
     subscriptions: Mutex<BTreeMap<u64, tokio::sync::oneshot::Sender<()>>>,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
+    lang: Lang,
 }
 
 impl DesktopPluginHost {
@@ -2066,6 +2089,7 @@ impl DesktopPluginHost {
             cancellations: Arc::new(Mutex::new(BTreeMap::new())),
             subscriptions: Mutex::default(),
             timelines: tokio_mpsc::unbounded_channel().0,
+            lang: Lang::En,
         }
     }
 
@@ -2120,6 +2144,10 @@ impl DesktopPluginHost {
 }
 
 impl PluginClientHost for DesktopPluginHost {
+    fn locale(&self) -> String {
+        crate::state::registry_locale(self.lang).into()
+    }
+
     fn validate_browser_request(
         &self,
         url: &str,
@@ -2466,6 +2494,29 @@ mod tests {
         assert!(
             matches!(updates.try_iter().last(), Some(BridgeEvent::PluginPanelsUpdated { plugins }) if plugins.is_empty())
         );
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn a_new_language_restarts_the_running_plugins() {
+        let (control, mut requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        state.catalog_loaded(vec![catalog_entry("one")]);
+        state.follow_language();
+        while requests.try_recv().is_ok() {}
+        state.follow_language();
+        assert!(requests.try_recv().is_err());
+        state.lang.set(Lang::En);
+        state.follow_language();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(ControlCommand::FetchPluginCatalog { .. })
+        ));
+        state.catalog_loaded(vec![catalog_entry("one")]);
+        assert!(state.pending_shutdowns.contains_key(ID));
         state.shutdown_all_runtimes();
     }
 

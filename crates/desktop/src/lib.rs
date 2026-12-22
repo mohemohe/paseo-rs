@@ -46,6 +46,7 @@ mod plugin_bundle_cache;
 mod plugin_composer;
 #[cfg(test)]
 mod plugin_composer_tests;
+mod plugin_funding;
 mod plugin_icons;
 mod plugin_panel;
 mod plugin_view;

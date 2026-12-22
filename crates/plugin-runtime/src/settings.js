@@ -25,6 +25,21 @@
     return { version: envelope.version, values: envelope.values };
   }
 
+  // Upstream `z.json().parse`: what a schema transform returns must survive storage.
+  function requireJson(value) {
+    if (value === null || typeof value === "string" || typeof value === "boolean") return;
+    if (typeof value === "number" && Number.isFinite(value)) return;
+    if (Array.isArray(value)) return value.forEach(requireJson);
+    if (typeof value === "object") {
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype === null || Object.getPrototypeOf(prototype) === null) {
+        Object.values(value).forEach(requireJson);
+        return;
+      }
+    }
+    throw new Error("Invalid input");
+  }
+
   function copyState(state) {
     if (state.status === "invalid") return { ...state };
     return { ...state, values: JSON.parse(JSON.stringify(state.values)) };
@@ -64,6 +79,7 @@
           values = await definition.migrate(values, envelope.version);
         }
         const parsed = await definition.schema.parseAsync(values);
+        requireJson(parsed);
         const migrated = envelope !== null && envelope.version !== definition.version;
         const revision = migrated ? persist(definition, parsed) : stored.revision;
         const result = { status: "ready", values: parsed, revision };
@@ -92,6 +108,7 @@
             throw new Error("Reload or reset settings before saving a different schema version");
         }
         parsed = await definition.schema.parseAsync(values);
+        requireJson(parsed);
       } catch (error) {
         return { status: "invalid", error: message(error) };
       }

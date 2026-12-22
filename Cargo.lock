@@ -4858,6 +4858,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "unicode-width",
+ "url",
  "vt100",
  "wry",
 ]

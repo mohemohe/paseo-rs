@@ -6330,6 +6330,15 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         review_note_count: Some(0),
         published_at: Some("2026-12-15T00:00:00Z".into()),
         updated_at: Some("2026-12-16T00:00:00Z".into()),
+        links: vec![crate::state::PluginActionLink {
+            label: "Docs".into(),
+            url: "https://example.com/docs".into(),
+            icon: Some("book".into()),
+        }],
+        funding: vec![crate::state::PluginFundingLink {
+            url: "https://github.com/sponsors/supermomonga".into(),
+            ..Default::default()
+        }],
         ..Default::default()
     };
     let mut related = entry.clone();
@@ -6454,6 +6463,8 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         "plugin-details-local-example",
         "plugin-author-card-supermomonga/paseo-harness",
         "plugin-tags-local-example",
+        "plugin-link-0",
+        "plugin-funding-0",
         "plugin-related-supermomonga/other-plugin",
     ] {
         assert!(rt.find(key).is_some(), "{key}");
@@ -6466,6 +6477,8 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         "MIT",
         "Providers",
         "Orchestration",
+        "Docs",
+        "GitHub でスポンサー",
         "関連プラグイン",
     ] {
         assert!(
@@ -6608,6 +6621,10 @@ fn listed_plugins_show_localized_listing_text_images_and_the_installed_version()
         "{discover:?}"
     );
     assert!(discover.iter().any(|text| text == "ポートを公開します"));
+    // Upstream's `matches` also searches the author.
+    rt.update(|state, _| state.plugin_search = TextEdit::new("ACME"));
+    rt.frame(0.0);
+    assert!(rt.find("plugin-install-acme/tunnel").is_some());
 
     rt.update(|state, _| {
         state.plugin_search = TextEdit::new("");

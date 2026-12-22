@@ -32,11 +32,12 @@ use crate::plugin_view::contribution_lines;
 use crate::sidebar_layout::{Grouping, Sort};
 use crate::state::{
     ConnectionStatus, MOCK_COUNTER_PANEL_TITLE, MOCK_COUNTER_PLUGIN_ID, PluginActionKind,
-    PluginActionState, PluginActionStatus, PluginHealthDetail, PluginHealthSignalDetail,
-    PluginInstallation, PluginLogRequestState, PluginLogStream, PluginPageTab,
-    PluginRegistryDetail, PluginRegistryEntry, PluginReviewDetail, PluginReviewItemDetail,
-    PluginRevisionDetail, PluginStatus, SettingsSection, State, close_plugin_page, close_settings,
-    reload_plugin, select_plugin, select_settings_section, toggle_plugin,
+    PluginActionState, PluginActionStatus, PluginFundingLink, PluginHealthDetail,
+    PluginHealthSignalDetail, PluginInstallation, PluginLogRequestState, PluginLogStream,
+    PluginPageTab, PluginRegistryDetail, PluginRegistryEntry, PluginReviewDetail,
+    PluginReviewItemDetail, PluginRevisionDetail, PluginStatus, SettingsSection, State,
+    close_plugin_page, close_settings, reload_plugin, select_plugin, select_settings_section,
+    toggle_plugin,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
@@ -1343,16 +1344,15 @@ pub(crate) fn matches_installed_query(state: &State, plugin: &PluginInstallation
                 .map(String::as_str)
         })
         .unwrap_or_default();
-    if state.matches_plugin_search(&plugin.id, &plugin.title, own_description) {
+    if state.matches_plugin_search(&[&plugin.id, &plugin.title, own_description]) {
         return true;
     }
     let locale = crate::state::registry_locale(state.settings.lang());
     plugin_registry_entry(state, plugin).is_some_and(|entry| {
-        state.matches_plugin_search(
-            "",
+        state.matches_plugin_search(&[
             entry.localized_title(locale),
             entry.localized_description(locale),
-        )
+        ])
     })
 }
 
@@ -1998,6 +1998,9 @@ fn listed_plugin_page(
                 sidebar.push_child(glance);
             }
             sidebar.push_child(listed_details_card(state, plugin, entry, detail, t));
+            if let Some(links) = listing_links_card(lang, entry, t) {
+                sidebar.push_child(links);
+            }
             if let Some(author) = author_card(state, entry, t) {
                 sidebar.push_child(author);
             }
@@ -3295,7 +3298,109 @@ fn author_card(state: &State, entry: &PluginRegistryEntry, t: &Theme) -> Option<
     if has_links {
         card.push_child(links);
     }
+    for (index, funding) in entry.funding.iter().enumerate() {
+        card.push_child(funding_button(lang, index, funding, t));
+    }
     Some(card)
+}
+
+/// Upstream `FundingButton`.
+fn funding_button(lang: Lang, index: usize, funding: &PluginFundingLink, t: &Theme) -> El {
+    let platform = crate::plugin_funding::platform(funding);
+    let label = funding
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| tr(lang, platform.map_or("スポンサー", |p| p.label)))
+        .to_owned();
+    let (mark, ink, fill, border) = platform.map_or(
+        (icons::named("Heart"), t.status_danger, t.surface0, t.border),
+        |p| {
+            let palette = if t.dark { &p.dark } else { &p.light };
+            let color = |hex: &str| rune::color::hex(hex).unwrap_or(t.foreground);
+            (
+                &p.mark,
+                color(palette.icon),
+                color(palette.fill.0).alpha(palette.fill.1),
+                color(palette.border.0).alpha(palette.border.1),
+            )
+        },
+    );
+    let url = funding.url.clone();
+    row()
+        .key(format!("plugin-funding-{index}"))
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .gap(8.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(icon(mark, 14.0).color(ink))
+        .child(
+            text(label)
+                .font(type_scale::sm_medium())
+                .color(t.foreground)
+                .truncate(),
+        )
+        .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
+            crate::sidebar_actions::open_plugin_link(state, tx, &url);
+        })
+}
+
+/// The links upstream adds to the plugin's action menu.
+fn listing_links_card(lang: Lang, entry: &PluginRegistryEntry, t: &Theme) -> Option<El> {
+    if entry.links.is_empty() {
+        return None;
+    }
+    let links = entry.links.iter().enumerate().map(|(index, link)| {
+        let glyph = match link.icon.as_deref() {
+            Some("globe") => "Globe",
+            Some("book") => "BookOpen",
+            Some("bug") => "Bug",
+            Some("message") => "MessageSquare",
+            Some("code") => "Code",
+            Some("heart") => "Heart",
+            Some("changelog") => "History",
+            _ => "ExternalLink",
+        };
+        let url = link.url.clone();
+        row()
+            .key(format!("plugin-link-{index}"))
+            .role("button")
+            .label(link.label.clone())
+            .focusable(true)
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(icon(icons::named(glyph), 14.0).color(t.foreground_extra_muted))
+            .child(
+                text(link.label.clone())
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .truncate(),
+            )
+            .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
+                crate::sidebar_actions::open_plugin_link(state, tx, &url);
+            })
+    });
+    Some(
+        col()
+            .key("plugin-links-card")
+            .role("group")
+            .label(tr(lang, "リンク"))
+            .w_full()
+            .padding(16.0)
+            .gap(10.0)
+            .radius(8.0)
+            .fill(t.surface1)
+            .border(1.0, t.border)
+            .children(links),
+    )
 }
 
 fn author_link(key: String, label: String, url: String, t: &Theme) -> El {

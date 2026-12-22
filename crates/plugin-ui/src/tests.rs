@@ -5375,6 +5375,62 @@ fn use_query_fetches_shares_invalidates_and_retries() {
     runtime.shutdown().unwrap();
 }
 
+struct JapaneseHost;
+
+impl PluginClientHost for JapaneseHost {
+    fn locale(&self) -> String {
+        "ja".into()
+    }
+    fn invoke_rpc(&self, _: RpcInvocation, _: RpcCompletion) {}
+    fn list_agents(
+        &self,
+        _: AgentListInvocation,
+        _: AgentEventSink,
+        _: HostCompletion<Result<(), HostCallError>>,
+    ) {
+    }
+}
+
+#[test]
+fn plugin_text_follows_the_apps_language() {
+    let source = r#"import { createElement as h } from "react";
+        import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
+        import { Text } from "react-native";
+        const messages = defineTranslations({ resources: {
+            en: { title: "Notes", only: "English", total: "{{amount, number}}", items_zero: "No notes", items_one: "{{count}} note", items_other: "{{ count }} notes" },
+            ja: { title: "メモ", items_other: "メモ {{count}} 件" },
+        } });
+        export default client => {
+            client.addWorkspacePanel({ id: "notes", title: messages.message("title"), Component() {
+                const { locale, t } = useTranslation(messages);
+                return h(Text, {}, [
+                    locale, t("only"), t("total", { amount: 1234567.5 }), t("items", { count: 0 }), t("items", { count: 1 }), t("items", { count: 2 }),
+                    new Date(2026, 11, 25).toLocaleDateString(),
+                ].join("|"));
+            } });
+            return () => {};
+        }"#;
+    for (host, title, text) in [
+        (
+            Arc::new(FakeHost::default()) as Arc<dyn PluginClientHost>,
+            "Notes",
+            "en|English|1,234,567.5|No notes|1 note|2 notes|12/25/2026",
+        ),
+        (
+            Arc::new(JapaneseHost),
+            "メモ",
+            "ja|English|1,234,567.5|メモ 0 件|メモ 1 件|メモ 2 件|2026/12/25",
+        ),
+    ] {
+        let runtime =
+            PluginUiRuntime::start_bundle_with_host(synthetic_bundle(source), host).unwrap();
+        assert_eq!(runtime.contributions().workspace_panels[0].title, title);
+        let tree = runtime.render_workspace_panel("notes", input()).unwrap();
+        assert_eq!(texts(&tree).concat(), text);
+        runtime.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn dates_follow_the_requested_locale_and_options() {
     let runtime = start_synthetic(

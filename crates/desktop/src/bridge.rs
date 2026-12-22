@@ -12419,9 +12419,34 @@ fn plugin_registry_entry(
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default(),
+        links: listing_links(
+            &listing.extra,
+            "links",
+            |link: &crate::state::PluginActionLink| &link.url,
+        ),
+        funding: crate::plugin_funding::distinct(listing_links(
+            &listing.extra,
+            "funding",
+            |link: &crate::state::PluginFundingLink| &link.url,
+        )),
         published_at: Some(listing.published_at),
         updated_at: Some(listing.updated_at),
     }
+}
+
+/// The listing's links to `https:` addresses (upstream `pluginSafeLinks`).
+fn listing_links<T: serde::de::DeserializeOwned>(
+    extra: &BTreeMap<String, Value>,
+    field: &str,
+    url: fn(&T) -> &str,
+) -> Vec<T> {
+    let links = extra.get(field).and_then(Value::as_array);
+    links
+        .into_iter()
+        .flatten()
+        .filter_map(|link| serde_json::from_value(link.clone()).ok())
+        .filter(|link| url(link).starts_with("https://"))
+        .collect()
 }
 
 fn plugin_registry_detail(
@@ -12545,6 +12570,15 @@ fn plugin_registry_listing_and_detail_map_scorecard_history_and_author_facts() {
         "installs": 32,
         "license": "MIT",
         "requirements": {"paseo": ">=0.18.1"},
+        "links": [
+            {"label": "Docs", "url": "https://example.com/docs", "icon": "book"},
+            {"label": "Unsafe", "url": "http://example.com"}
+        ],
+        "funding": [
+            {"url": "https://github.com/sponsors/supermomonga"},
+            {"url": "https://www.github.com/Sponsors/supermomonga/", "platform": "github"},
+            {"url": "https://example.com/tip", "label": "Tip"}
+        ],
         "scorecardSummary": {
             "health": {"grade": "excellent"},
             "review": {"status": "passed", "score": 4, "noteCount": 0}
@@ -12558,6 +12592,16 @@ fn plugin_registry_listing_and_detail_map_scorecard_history_and_author_facts() {
     assert_eq!(entry.categories, vec!["Providers".to_owned()]);
     assert_eq!(entry.requirements_paseo.as_deref(), Some(">=0.18.1"));
     assert_eq!(entry.license.as_deref(), Some("MIT"));
+    let urls: Vec<_> = entry.links.iter().map(|link| link.url.as_str()).collect();
+    assert_eq!(urls, ["https://example.com/docs"]);
+    let urls: Vec<_> = entry.funding.iter().map(|link| link.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://github.com/sponsors/supermomonga",
+            "https://example.com/tip"
+        ]
+    );
     assert_eq!(entry.scorecard_health_grade.as_deref(), Some("excellent"));
     assert_eq!(entry.review_status.as_deref(), Some("passed"));
     assert_eq!(entry.review_score, Some(4));

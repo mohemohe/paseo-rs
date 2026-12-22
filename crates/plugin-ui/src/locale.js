@@ -1,6 +1,7 @@
 // Boa has no Intl data, so its Date.prototype.toLocale*String ignore both arguments. These
-// write what a browser writes in English, and in Japanese when a plugin asks for it.
-(() => {
+// write what a browser writes in English and Japanese. `appLocale` is what a plugin gets
+// without naming a locale.
+(appLocale) => {
     const LONG = {
         en: {
             months: ["January", "February", "March", "April", "May", "June", "July", "August",
@@ -22,7 +23,7 @@
     const pad = (value, width = 2) => String(value).padStart(width, "0");
 
     const language = (locales) => {
-        for (const locale of [locales ?? []].flat()) {
+        for (const locale of [locales ?? [], appLocale].flat()) {
             const [name, region] = String(locale).toLowerCase().split("-");
             if (name === "en" && region === "gb") return "gb";
             if (name === "ja" || name === "en") return name;
@@ -168,4 +169,4 @@
     define("toLocaleString", [...DATE, ...TIME], { ...date, ...time });
     define("toLocaleDateString", DATE, date);
     define("toLocaleTimeString", TIME, time);
-})();
+}

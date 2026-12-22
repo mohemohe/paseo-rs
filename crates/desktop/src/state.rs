@@ -1234,6 +1234,27 @@ pub struct PluginRegistryEntry {
     pub updated_at: Option<String>,
     /// The listing's `translations`, keyed by locale tag.
     pub translations: BTreeMap<String, PluginListingTranslation>,
+    pub links: Vec<PluginActionLink>,
+    pub funding: Vec<PluginFundingLink>,
+}
+
+/// A link the author put on the listing (upstream `PluginActionLinkSchema`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+pub struct PluginActionLink {
+    pub label: String,
+    pub url: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// A way to support the author (upstream `PluginFundingLinkSchema`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+pub struct PluginFundingLink {
+    pub url: String,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// One locale of a registry listing's `translations` (upstream `PluginListingTranslationSchema`).
@@ -3397,10 +3418,10 @@ impl State {
         self.pending_plugin_removal = None;
     }
 
-    pub fn matches_plugin_search(&self, id: &str, title: &str, description: &str) -> bool {
+    pub fn matches_plugin_search(&self, fields: &[&str]) -> bool {
         let query = self.plugin_search.text.trim().to_lowercase();
         query.is_empty()
-            || [id, title, description]
+            || fields
                 .iter()
                 .any(|field| field.to_lowercase().contains(&query))
     }

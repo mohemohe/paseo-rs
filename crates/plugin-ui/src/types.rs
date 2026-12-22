@@ -728,6 +728,11 @@ pub struct AgentListInvocation {
 /// called on the Boa worker thread, but implementations must complete through
 /// the supplied owned handles and may use their own threads.
 pub trait PluginClientHost: Send + Sync + 'static {
+    /// The language tag plugin text is presented in. Read when the runtime starts.
+    fn locale(&self) -> String {
+        "en".into()
+    }
+
     /// Let a host with a workspace directory reject navigation synchronously in JS.
     fn validate_browser_request(
         &self,

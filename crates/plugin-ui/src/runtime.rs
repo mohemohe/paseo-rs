@@ -716,8 +716,14 @@ impl ClientWorker {
         crate::host::install_window(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install window.open: {error}"))
         })?;
+        let locale = state.0.borrow().locale.clone();
         context
             .eval(boa_engine::Source::from_bytes(include_str!("locale.js")))
+            .and_then(|install| {
+                let install = install.as_callable().expect("locale.js is a function");
+                let locale = boa_engine::JsString::from(locale);
+                install.call(&JsValue::undefined(), &[locale.into()], &mut context)
+            })
             .map_err(|error| {
                 PluginError::invalid_bundle(format!("failed to install date formatting: {error}"))
             })?;

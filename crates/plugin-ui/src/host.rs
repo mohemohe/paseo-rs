@@ -16,7 +16,7 @@ use boa_engine::builtins::proxy::Proxy;
 use boa_engine::module::{Module, SyntheticModule, SyntheticModuleInitializer};
 use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise, JsUint8Array};
 use boa_engine::object::{FunctionObjectBuilder, JsObject, ObjectInitializer};
-use boa_engine::property::{Attribute, PropertyKey};
+use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue,
     NativeFunction, Trace, js_string,
@@ -324,6 +324,7 @@ pub(crate) struct RenderingState {
 /// on the dedicated Boa worker thread.
 pub(crate) struct PluginClientHostState {
     pub host: Arc<dyn PluginClientHost>,
+    pub locale: String,
     pub commands: Sender<WorkerCommand>,
     pub shared: SharedStateHandle,
     pub shallow_equal: JsFunction,
@@ -375,6 +376,7 @@ impl PluginClientHostState {
         shallow_equal: JsFunction,
     ) -> Self {
         Self {
+            locale: host.locale(),
             host,
             commands,
             shared,
@@ -5166,7 +5168,100 @@ fn define_translations(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
         .property(js_string!("resources"), resources, Attribute::all())
         .property(js_string!("message"), message, Attribute::all())
         .build();
+    // Kept with the messages so that `t` stays the same function between renders.
+    let t = NativeFunction::from_copy_closure_with_captures(
+        |this, args, messages, context| {
+            let args = [&[messages.clone().into()], args].concat();
+            translation_t(this, &args, context)
+        },
+        result.clone(),
+    )
+    .to_js_function(context.realm());
+    let hidden = PropertyDescriptor::builder().value(t).enumerable(false);
+    result.define_property_or_throw(js_string!("__paseoT"), hidden, context)?;
     Ok(result.into())
+}
+
+/// The text of `key` as i18next resolves it: in the presenting locale, its base language, then
+/// English, with the plural form of `count` before the bare key.
+fn translate(
+    resources: &JsObject,
+    key: &str,
+    options: Option<&JsObject>,
+    context: &mut Context,
+) -> JsResult<Option<String>> {
+    let locale = presenting_locale(context)?;
+    let base = locale.split('-').next().unwrap_or_default();
+    let count = match options {
+        Some(options) => options.get(js_string!("count"), context)?.as_number(),
+        None => None,
+    };
+    for language in [locale.as_str(), base, "en"] {
+        if let Some(count) = count {
+            let singular = count == 1.0 && !language.starts_with("ja");
+            let form = if singular { "one" } else { "other" };
+            for form in (count == 0.0).then_some("zero").into_iter().chain([form]) {
+                let key = format!("{key}_{form}");
+                if let Some(text) = lookup_translation(resources, language, &key, options, context)?
+                {
+                    return Ok(Some(text));
+                }
+            }
+        }
+        if let Some(text) = lookup_translation(resources, language, key, options, context)? {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
+/// Replaces `{{name}}`, the unescaped `{{- name}}` and the formatted `{{name, number}}`.
+fn interpolate(text: &str, name: &str, value: &str) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some((before, (inner, after))) = rest
+        .split_once("{{")
+        .and_then(|(before, tail)| Some((before, tail.split_once("}}")?)))
+    {
+        result.push_str(before);
+        let (inner_name, format) = inner.split_once(',').unwrap_or((inner, ""));
+        let inner_name = inner_name.trim();
+        if inner_name.strip_prefix('-').unwrap_or(inner_name).trim() == name {
+            match value.parse::<f64>() {
+                Ok(number) if format.trim() == "number" => result.push_str(&grouped(number)),
+                _ => result.push_str(value),
+            }
+        } else {
+            result.push_str("{{");
+            result.push_str(inner);
+            result.push_str("}}");
+        }
+        rest = after;
+    }
+    result + rest
+}
+
+/// `Intl.NumberFormat` as English and Japanese write a number: `1,234.568`.
+fn grouped(number: f64) -> String {
+    let text = format!("{:.3}", number.abs());
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let mut result = String::from(if number < 0.0 { "-" } else { "" });
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        result.push('.');
+        result.push_str(fraction);
+    }
+    result
+}
+
+fn presenting_locale(context: &Context) -> JsResult<String> {
+    Ok(HostStateHandle::get(context)?.0.borrow().locale.clone())
 }
 
 fn lookup_translation(
@@ -5199,10 +5294,7 @@ fn lookup_translation(
                         .get(key.clone(), context)?
                         .to_string(context)?
                         .to_std_string_escaped();
-                    let placeholder = format!("{{{{{}}}}}", name.to_std_string_escaped());
-                    text = text.replace(&placeholder, &value);
-                    let trimmed = format!("{{{{- {} }}}}", name.to_std_string_escaped());
-                    text = text.replace(&trimmed, &value);
+                    text = interpolate(&text, &name.to_std_string_escaped(), &value);
                 }
             }
             return Ok(Some(text));
@@ -5263,9 +5355,7 @@ fn translation_t(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             .and_then(|value| value.as_object())
             .or_else(|| rest.first().and_then(JsValue::as_object));
         if let Some(resources) = resources {
-            if let Some(text) =
-                lookup_translation(&resources, "en", &message_key, options.as_ref(), context)?
-            {
+            if let Some(text) = translate(&resources, &message_key, options.as_ref(), context)? {
                 return Ok(JsString::from(text).into());
             }
             return Ok(JsString::from(message_key).into());
@@ -5274,10 +5364,20 @@ fn translation_t(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     Ok(JsString::from(key).into())
 }
 
-fn use_translation(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let t = NativeFunction::from_copy_closure(translation_t).to_js_function(context.realm());
+fn use_translation(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let messages = args.first().and_then(JsValue::as_object);
+    let bound = match messages {
+        Some(messages) => messages.get(js_string!("__paseoT"), context)?,
+        None => JsValue::undefined(),
+    };
+    let t = bound.as_callable().unwrap_or_else(|| {
+        NativeFunction::from_copy_closure(translation_t)
+            .to_js_function(context.realm())
+            .into()
+    });
+    let locale = JsString::from(presenting_locale(context)?);
     let result = ObjectInitializer::new(context)
-        .property(js_string!("locale"), js_string!("en"), Attribute::all())
+        .property(js_string!("locale"), locale, Attribute::all())
         .property(js_string!("t"), t, Attribute::all())
         .build();
     Ok(result.into())
@@ -5441,8 +5541,9 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
     }
     let i18n = {
         let t = NativeFunction::from_copy_closure(translation_t).to_js_function(context.realm());
+        let locale = JsString::from(presenting_locale(context)?);
         ObjectInitializer::new(context)
-            .property(js_string!("locale"), js_string!("en"), Attribute::all())
+            .property(js_string!("locale"), locale, Attribute::all())
             .property(js_string!("t"), t, Attribute::all())
             .build()
     };
@@ -5663,8 +5764,7 @@ fn required_string(object: &JsObject, name: &str, context: &mut Context) -> JsRe
 }
 
 /// Upstream `normalizePluginText`: a trimmed string, or a `defineTranslations` message
-/// resolved for presentation. This runtime presents in `en` (see `useTranslation().locale`),
-/// so a message resolves in `en` and otherwise falls back to its key, like i18next.
+/// resolved for presentation, which falls back to its key, like i18next.
 /// Returns `None` for an empty string or any other value; callers keep their own errors.
 pub(crate) fn plugin_text(value: &JsValue, context: &mut Context) -> JsResult<Option<String>> {
     if let Some(text) = value.as_string() {
@@ -5690,7 +5790,7 @@ pub(crate) fn plugin_text(value: &JsValue, context: &mut Context) -> JsResult<Op
     let options = object
         .get(js_string!("__paseoOptions"), context)?
         .as_object();
-    let text = lookup_translation(&resources, "en", &key, options.as_ref(), context)?
+    let text = translate(&resources, &key, options.as_ref(), context)?
         .unwrap_or(key)
         .trim()
         .to_owned();

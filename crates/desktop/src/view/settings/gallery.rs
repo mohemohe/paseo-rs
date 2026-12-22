@@ -466,11 +466,12 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
         let rows: Vec<_> = entries
             .iter()
             .filter(|entry| {
-                state.matches_plugin_search(
+                state.matches_plugin_search(&[
                     &entry.id,
                     entry.localized_title(locale),
                     entry.localized_description(locale),
-                )
+                    entry.author.as_deref().unwrap_or_default(),
+                ])
             })
             .map(|entry| {
                 let title = entry.localized_title(locale);
