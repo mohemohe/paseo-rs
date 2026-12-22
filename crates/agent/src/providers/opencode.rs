@@ -24,8 +24,8 @@ use crate::translator::ObservedUsageWindow;
 
 use super::common::{
     assistant_message, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    map_tool_detail, mode_changed, new_id, permission_event, permission_is_allow, reasoning_item,
-    timeline_event, tool_call_item, turn_completed, turn_failed, turn_started,
+    is_paseo_mcp, map_tool_detail, mode_changed, new_id, permission_event, permission_is_allow,
+    reasoning_item, timeline_event, tool_call_item, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::{OPENCODE_MODES, apply_merged_env};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
@@ -394,6 +394,79 @@ async fn detect_api_version_from_server(target: &HttpTarget) -> OpenCodeApiVersi
     OpenCodeApiVersion::V1
 }
 
+/// Upstream `configureMcpServers`. OpenCode offers a server to every session of the directory, so
+/// only an OpenCode server of the agent's own takes them.
+async fn register_mcp_servers(
+    target: &HttpTarget,
+    api_version: OpenCodeApiVersion,
+    own_server: bool,
+    spec: &ProviderLaunchSpec,
+) -> Result<(), String> {
+    let path = format!("/mcp?directory={}", url_encode(&spec.cwd.to_string_lossy()));
+    for (name, config) in &spec.mcp_servers {
+        let paseo = is_paseo_mcp(config);
+        if api_version == OpenCodeApiVersion::V2 || !own_server {
+            if paseo {
+                continue;
+            }
+            return Err(if own_server {
+                "MCP servers are not supported for OpenCode 2 yet".to_owned()
+            } else {
+                "MCP servers cannot be added to the shared server in OPENCODE_SERVER_URL".to_owned()
+            });
+        }
+        let body = json!({ "name": name, "config": opencode_mcp_config(config) });
+        let error = match target
+            .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
+            .await
+        {
+            Ok(status) if status[name]["status"] == "failed" => status[name]["error"]
+                .as_str()
+                .unwrap_or("OpenCode reported that the server failed")
+                .to_owned(),
+            Ok(_) => continue,
+            Err(error) => error,
+        };
+        let normalized = error.to_lowercase();
+        if ["already", "exists", "connected"]
+            .iter()
+            .any(|token| normalized.contains(token))
+        {
+            continue;
+        }
+        // An agent still works without Paseo's own tools.
+        if !paseo {
+            return Err(format!(
+                "Failed to add OpenCode MCP server '{name}': {error}"
+            ));
+        }
+        eprintln!("OpenCode did not accept Paseo's MCP server: {error}");
+    }
+    Ok(())
+}
+
+/// Upstream `toOpenCodeMcpConfig`.
+fn opencode_mcp_config(config: &Value) -> Value {
+    let mut output = json!({ "enabled": true });
+    if config["type"] == "stdio" {
+        let command: Vec<_> = std::iter::once(&config["command"])
+            .chain(config["args"].as_array().into_iter().flatten())
+            .collect();
+        output["type"] = json!("local");
+        output["command"] = json!(command);
+        if let Some(env) = config.get("env") {
+            output["environment"] = env.clone();
+        }
+    } else {
+        output["type"] = json!("remote");
+        output["url"] = config["url"].clone();
+        if let Some(headers) = config.get("headers") {
+            output["headers"] = headers.clone();
+        }
+    }
+    output
+}
+
 struct OpenCodeSharedState {
     process_state: ClaudeProcessState,
     session_id: Option<String>,
@@ -425,6 +498,7 @@ impl OpenCodeAgentSession {
         command.extend(spec.args.clone());
         let (target, api_version, child) =
             resolve_server(&spec.provider_id, &command, &spec.env, &spec.cwd).await?;
+        register_mcp_servers(&target, api_version, child.is_some(), &spec).await?;
 
         let session_id = if let Some(resume_id) = spec.resume_session_id.as_deref() {
             target

@@ -33,7 +33,7 @@ pub use manifest::{
 pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog};
-pub use pi::{PiAgentSession, discover_pi_catalog};
+pub use pi::{PiAgentSession, discover_pi_catalog, pi_agent_dir};
 pub use plugin::{
     PLUGIN_CAPABILITIES, PLUGIN_PROTOCOL_VERSION, PluginAgentSession, PluginConnection, PluginInput,
 };

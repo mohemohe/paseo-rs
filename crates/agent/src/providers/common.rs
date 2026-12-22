@@ -150,6 +150,13 @@ pub(crate) fn map_tool_detail(name: &str, input: &Value, output: Option<&str>) -
     }
 }
 
+/// Whether the daemon added this MCP server to serve its own tools to one agent.
+pub(crate) fn is_paseo_mcp(config: &Value) -> bool {
+    config["url"]
+        .as_str()
+        .is_some_and(|url| url.contains("/mcp/agents?callerAgentId="))
+}
+
 /// Build default capability flags for non-Claude providers.
 pub(crate) fn default_provider_capabilities() -> AgentCapabilityFlags {
     AgentCapabilityFlags {

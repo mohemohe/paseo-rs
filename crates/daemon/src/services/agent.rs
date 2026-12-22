@@ -6644,12 +6644,7 @@ async fn start_non_claude_for_record(
     }
     let mut mcp_servers: BTreeMap<String, Value> =
         paseo_mcp::configured_servers(record).into_iter().collect();
-    if !mcp_servers.is_empty()
-        && matches!(
-            provider.kind,
-            ProviderKind::OpenCode | ProviderKind::Pi | ProviderKind::Omp | ProviderKind::Muse
-        )
-    {
+    if !mcp_servers.is_empty() && matches!(provider.kind, ProviderKind::Omp | ProviderKind::Muse) {
         return Err(format!(
             "MCP servers are not supported for {} yet",
             provider.label

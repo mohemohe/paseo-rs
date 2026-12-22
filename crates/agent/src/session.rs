@@ -20,7 +20,8 @@ use crate::wire::{
     ClaudeWireCodec, btree_to_json_map,
 };
 use paseo_protocol::{
-    AgentPermissionResponse, AgentRewindMode, AgentStreamEvent, PermissionRequestKind,
+    AgentPermissionResponse, AgentRewindMode, AgentStreamEvent, AgentTimelineItem,
+    NotificationLevel, PermissionRequestKind,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -432,6 +433,7 @@ struct Relaunch {
     initialize_timeout: Duration,
     flags: ClaudeFlagSettings,
     pending: bool,
+    notice: Option<AgentStreamEvent>,
 }
 
 /// Owned native Claude CLI session. Public methods expose typed provider
@@ -649,6 +651,7 @@ impl ClaudeAgentSession {
                 initialize_timeout,
                 flags: ClaudeFlagSettings::default(),
                 pending: false,
+                notice: None,
             }),
             control,
             shared,
@@ -706,7 +709,7 @@ impl ClaudeAgentSession {
     /// daemon to consume buffered events before it decides to retire this session.
     pub fn can_stop_runtime(&self) -> bool {
         matches!(self.process_state(), ClaudeProcessState::Ready { .. })
-            && self.events.is_empty()
+            && self.received_event_count() == 0
             && self.shared.user_turn_ids().is_empty()
             && !self.shared.has_pending_work()
     }
@@ -736,17 +739,36 @@ impl ClaudeAgentSession {
         if self.launch.pending {
             return std::future::pending().await;
         }
+        if let Some(notice) = self.launch.notice.take() {
+            return Some(notice);
+        }
         self.events.recv().await
     }
 
     /// The next event already received, without waiting for one.
     pub fn try_next_event(&mut self) -> Option<AgentStreamEvent> {
-        self.events.try_recv().ok()
+        self.launch
+            .notice
+            .take()
+            .or_else(|| self.events.try_recv().ok())
+    }
+
+    /// Show a warning in the agent's timeline ahead of what the CLI sends.
+    pub fn warn(&mut self, message: String) {
+        self.launch.notice = Some(AgentStreamEvent::Timeline {
+            provider: PROVIDER.to_owned(),
+            item: Box::new(AgentTimelineItem::Notification {
+                level: NotificationLevel::Warning,
+                message,
+            }),
+            turn_id: None,
+            turn_metrics: None,
+        });
     }
 
     /// How many provider events are already received and waiting to be drained.
     pub fn received_event_count(&self) -> usize {
-        self.events.len()
+        self.events.len() + usize::from(self.launch.notice.is_some())
     }
 
     /// Send a prompt. Text, base64 images and rendered attachments are sent
@@ -2743,6 +2765,7 @@ mod tests {
             initialize_timeout: DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT,
             flags: ClaudeFlagSettings::default(),
             pending: false,
+            notice: None,
         })
     }
 

@@ -31,7 +31,9 @@ pub(super) async fn start(
     let mut servers = configured_servers(record);
     // The user's own server of this name replaces the built-in one, even where it is skipped.
     let own_paseo = servers.contains_key(SDK_SERVER_INFO.name);
+    let mut warning = None;
     if !takes_servers && !servers.is_empty() {
+        warning = Some(skipped_servers_warning(&servers, version));
         tracing::warn!(
             agent_id = %record.id,
             servers = ?servers.keys().collect::<Vec<_>>(),
@@ -69,7 +71,32 @@ pub(super) async fn start(
         }
     }
     let servers = (!servers.is_empty()).then_some(Value::Object(servers));
-    ClaudeAgentSession::start_with_mcp(spec, handler, servers).await
+    let mut session = ClaudeAgentSession::start_with_mcp(spec, handler, servers).await?;
+    if let Some(warning) = warning {
+        session.warn(warning);
+    }
+    Ok(session)
+}
+
+/// Upstream `formatSkippedExternalMcpServersWarning`.
+fn skipped_servers_warning(servers: &Map<String, Value>, version: Option<&str>) -> String {
+    let mut names: Vec<_> = servers.keys().map(|name| format!("'{name}'")).collect();
+    names.sort();
+    let (plural, pronoun) = if names.len() == 1 {
+        ("", "it")
+    } else {
+        ("s", "them")
+    };
+    let version = version
+        .and_then(paseo_agent::parse_claude_code_version)
+        .map_or_else(
+            || "this Claude Code binary".to_owned(),
+            |[major, minor, patch]| format!("Claude Code {major}.{minor}.{patch}"),
+        );
+    format!(
+        "Skipped external MCP server{plural} {} because {version} is older than 2.1.326. Update Claude Code to 2.1.326 or later to re-enable {pronoun}.",
+        names.join(", ")
+    )
 }
 
 /// The `mcpServers` the agent was created with.

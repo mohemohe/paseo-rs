@@ -26,6 +26,8 @@ use super::common::{
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 
+mod mcp;
+
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const PI_THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -53,11 +55,102 @@ pub struct PiAgentSession {
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
     capabilities: AgentCapabilityFlags,
+    /// Pi can read it again when it reloads its extensions.
+    _mcp_file: Option<mcp::TempFile>,
+}
+
+/// A started Pi process with its answers to `get_state` and `get_commands`.
+struct PiProcess {
+    rpc: JsonlRpcProcess,
+    incoming: mpsc::UnboundedReceiver<JsonlRpcIncoming>,
+    state: Value,
+    commands: Value,
+}
+
+impl PiProcess {
+    async fn start(spec: &ProviderLaunchSpec, args: &[String]) -> Result<Self, String> {
+        let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
+        let (rpc, incoming) =
+            JsonlRpcProcess::spawn(&spec.provider_id, &executable, args, &spec.cwd, &spec.env)?;
+        let state = rpc
+            .request(json!({ "type": "get_state" }), RPC_TIMEOUT)
+            .await
+            .map_err(|e| {
+                let stderr = rpc.stderr_tail();
+                if stderr.is_empty() {
+                    format!("Pi get_state failed: {e}")
+                } else {
+                    format!("Pi get_state failed: {e}\n{stderr}")
+                }
+            })?;
+        let commands = rpc
+            .request(json!({ "type": "get_commands" }), Duration::from_secs(10))
+            .await
+            .unwrap_or_default();
+        Ok(Self {
+            rpc,
+            incoming,
+            state,
+            commands,
+        })
+    }
+
+    /// Upstream `startOptimisticSession`: offer the servers to Pi's built-in MCP, and start again
+    /// with a config file when pi-mcp-adapter turns out to be loaded. The file is `None` for a Pi
+    /// without MCP.
+    async fn start_with_mcp(
+        spec: &ProviderLaunchSpec,
+        args: &[String],
+    ) -> Result<(Self, Option<mcp::TempFile>), String> {
+        let builtin = mcp::builtin_servers(&spec.mcp_servers);
+        let extension = mcp::extension(builtin.as_ref().unwrap_or(&json!({})))?;
+        let with =
+            |flag: &str, file: &mcp::TempFile| [args, &[flag.to_owned(), file.path()]].concat();
+        let process = Self::start(spec, &with("--extension", &extension)).await?;
+        if mcp::has_adapter(&process.commands) {
+            process.rpc.close().await;
+            let env = |key: &str| {
+                spec.env
+                    .get(key)
+                    .cloned()
+                    .or_else(|| crate::login_shell::var(key)?.into_string().ok())
+            };
+            let config = mcp::adapter_config(&spec.mcp_servers, pi_agent_dir(&env).as_deref())?;
+            let process = Self::start(spec, &with("--mcp-config", &config)).await?;
+            return Ok((process, Some(config)));
+        }
+        if !mcp::has_builtin(&process.commands) {
+            return Ok((process, None));
+        }
+        if let Err(error) = builtin {
+            process.rpc.close().await;
+            return Err(error);
+        }
+        Ok((process, Some(extension)))
+    }
+}
+
+/// Upstream `resolvePiAgentDir`.
+pub fn pi_agent_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = || {
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .find_map(|key| env(key).filter(|value| !value.is_empty()))
+            .map(PathBuf::from)
+    };
+    let configured = env("PI_CODING_AGENT_DIR").unwrap_or_default();
+    match configured.trim() {
+        "" => Some(home()?.join(".pi").join("agent")),
+        "~" => home(),
+        value => match value.strip_prefix("~/") {
+            Some(rest) => Some(home()?.join(rest)),
+            None => std::path::absolute(value).ok(),
+        },
+    }
 }
 
 impl PiAgentSession {
     pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
-        let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
         let mut args = spec.args.clone();
         if !has_mode_flag(&args) {
             args.push("--mode".to_owned());
@@ -82,21 +175,18 @@ impl PiAgentSession {
             args.push(session.to_owned());
         }
 
-        let (rpc, mut incoming_rx) =
-            JsonlRpcProcess::spawn(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)?;
+        let (process, mcp_file) = if spec.mcp_servers.is_empty() {
+            (PiProcess::start(&spec, &args).await?, None)
+        } else {
+            PiProcess::start_with_mcp(&spec, &args).await?
+        };
+        let PiProcess {
+            rpc,
+            incoming: mut incoming_rx,
+            state: state_res,
+            commands,
+        } = process;
         let rpc = Arc::new(rpc);
-
-        let state_res = rpc
-            .request(json!({ "type": "get_state" }), RPC_TIMEOUT)
-            .await
-            .map_err(|e| {
-                let stderr = rpc.stderr_tail();
-                if stderr.is_empty() {
-                    format!("Pi get_state failed: {e}")
-                } else {
-                    format!("Pi get_state failed: {e}\n{stderr}")
-                }
-            })?;
         let session_id = state_res
             .get("sessionId")
             .and_then(Value::as_str)
@@ -108,13 +198,7 @@ impl PiAgentSession {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        let commands = match rpc
-            .request(json!({ "type": "get_commands" }), Duration::from_secs(10))
-            .await
-        {
-            Ok(data) => parse_pi_commands(&data),
-            Err(_) => Vec::new(),
-        };
+        let commands = parse_pi_commands(&commands);
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Mutex::new(PiSharedState {
@@ -164,7 +248,11 @@ impl PiAgentSession {
             events_rx,
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
-            capabilities: default_provider_capabilities(),
+            capabilities: AgentCapabilityFlags {
+                supports_mcp_servers: mcp_file.is_some(),
+                ..default_provider_capabilities()
+            },
+            _mcp_file: mcp_file,
         })
     }
 

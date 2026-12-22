@@ -650,4 +650,73 @@ mod capability {
         drop(client);
         daemon.shutdown().await.unwrap();
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_old_claude_code_warns_about_the_servers_it_does_not_get() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join("claude");
+        let fake = crate::fake_claude::find().unwrap();
+        fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && echo '2.1.300 (Claude Code)' && exit\nexec '{}' \"$@\"\n",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            home.path().join("config.json"),
+            json!({"agents":{"providers":{"claude":{"command":[claude]}}}}).to_string(),
+        )
+        .unwrap();
+        let daemon = start(home.path()).await;
+        let (mut client, _) = Client::connect_with_capabilities(
+            &daemon,
+            None,
+            Some(json!({"timeline_notifications":true})),
+        )
+        .await;
+        let server = json!({"type":"stdio","command":"mcp-files"});
+        let created = client
+            .request(
+                json!({
+                    "type":"agent.create.request","config":{
+                        "provider":"claude","cwd":home.path(),
+                        "mcpServers":{"web":server,"files":server}
+                    }
+                }),
+                "agent.create.response",
+            )
+            .await;
+        assert!(created["error"].is_null(), "{created}");
+        let id = &created["agent"]["id"];
+        let warning = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let timeline = client
+                    .request(
+                        json!({"type":"fetch_agent_timeline_request","agentId":id}),
+                        "fetch_agent_timeline_response",
+                    )
+                    .await;
+                let entries = timeline["entries"].as_array().unwrap();
+                if let Some(entry) = entries.iter().find(|e| e["item"]["type"] == "notification") {
+                    break entry["item"].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            warning,
+            json!({"type":"notification","level":"warning","message":
+                "Skipped external MCP servers 'files', 'web' because Claude Code 2.1.300 is older than 2.1.326. Update Claude Code to 2.1.326 or later to re-enable them."})
+        );
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
 }

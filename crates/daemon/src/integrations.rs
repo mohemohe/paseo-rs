@@ -472,7 +472,8 @@ impl ClaudeUsageBackend for SystemClaudeUsageBackend {
     }
 
     fn read_pi_credentials(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
-        let path = pi_auth_path(&|key: &str| locator.get(key).cloned())?;
+        let env = |key: &str| locator.get(key).cloned();
+        let path = paseo_agent::providers::pi_agent_dir(&env)?.join("auth.json");
         let text = std::fs::read_to_string(&path).ok()?;
         let route = format!(
             "{{\"store\":\"pi\",\"path\":{}}}",
@@ -702,26 +703,6 @@ fn claude_credentials_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
             .join(".claude")
             .join(".credentials.json"),
     )
-}
-
-/// Upstream `piAuthPath`.
-fn pi_auth_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let home = || {
-        ["HOME", "USERPROFILE"]
-            .into_iter()
-            .find_map(|key| env(key).filter(|value| !value.is_empty()))
-            .map(PathBuf::from)
-    };
-    let configured = env("PI_CODING_AGENT_DIR").unwrap_or_default();
-    let directory = match configured.trim() {
-        "" => home()?.join(".pi").join("agent"),
-        "~" => home()?,
-        value => match value.strip_prefix("~/") {
-            Some(rest) => home()?.join(rest),
-            None => std::path::absolute(value).ok()?,
-        },
-    };
-    Some(directory.join("auth.json"))
 }
 
 /// The Anthropic OAuth login in Pi's `auth.json` (`{"anthropic":{"type":"oauth",...}}`); `None`
