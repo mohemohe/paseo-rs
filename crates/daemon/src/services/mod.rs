@@ -327,9 +327,14 @@ impl DaemonServices {
                         .await;
                 }
                 if let Some(reason) = change.attention() {
+                    let refs = services.workspace.active_workspace_refs().await;
+                    let legacy = services
+                        .workspace
+                        .terminals()
+                        .legacy_followers(&change, &refs);
                     services
                         .agent
-                        .deliver_terminal_attention(&change, reason)
+                        .deliver_terminal_attention(&change, reason, &legacy)
                         .await;
                 }
             }

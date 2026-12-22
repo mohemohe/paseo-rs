@@ -119,11 +119,14 @@ pub(crate) async fn token(
 
 // Read only enough to classify the route, then replay the bytes for either
 // parser. Unlike TCP peek, this also works on fragmented Unix socket requests.
+// `peer` is the TCP client. `agents_only` leaves just the routes local agents call.
 pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     (mut reader, mut writer): (R, W),
     services: &DaemonServices,
-    policy: Option<&tokio::sync::watch::Receiver<paseo_core::config::RequestPolicy>>,
+    peer: Option<std::net::IpAddr>,
+    agents_only: bool,
 ) -> io::Result<Option<impl AsyncRead + AsyncWrite + Unpin + use<R, W>>> {
+    let policy = peer.map(|_| &services.daemon_config.policy);
     const PREFIX: &[u8] = b"GET /api/files/download";
     let status_routes: &[&[u8]] = &[b"GET /api/status", b"OPTIONS /api/status"];
     const ACTIVITY: &[u8] = b"POST /api/terminal-activity";
@@ -156,14 +159,19 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if selects(ACTIVITY) {
         let mut reader = BufReader::new(reader);
         let head = tokio::time::timeout_at(deadline, read_head(&mut reader)).await??;
-        super::mcp_http::serve_terminal_activity(reader, writer, services, policy.is_some(), &head)
-            .await?;
+        super::mcp_http::serve_terminal_activity(reader, writer, services, peer, &head).await?;
         return Ok(None);
     }
     if mcp.iter().any(|route| selects(route)) {
         let mut reader = BufReader::new(reader);
         let head = tokio::time::timeout_at(deadline, read_head(&mut reader)).await??;
         super::mcp_http::serve(reader, writer, services, policy.is_some(), &head).await?;
+        return Ok(None);
+    }
+    if agents_only {
+        // Closing with the request unread would reset the reply.
+        tokio::time::timeout_at(deadline, read_head(BufReader::new(reader))).await??;
+        reject(&mut writer, "404 Not Found", "Not found").await?;
         return Ok(None);
     }
     let status = status_routes.iter().any(|route| selects(route));

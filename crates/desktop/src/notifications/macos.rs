@@ -290,10 +290,7 @@ unsafe fn add(title: &str, body: &str, target: Option<&super::NotificationTarget
             let _: () = msg_send![content_ptr, setTitle: ns(title)];
             let _: () = msg_send![content_ptr, setBody: ns(body)];
             if let Some(target) = target {
-                let info = [
-                    (super::SERVER_ID_KEY, target.server_id.as_str()),
-                    (super::AGENT_ID_KEY, target.agent_id.as_str()),
-                ];
+                let info = target.user_info();
                 let keys: Vec<*mut AnyObject> = info.iter().map(|(key, _)| ns(key)).collect();
                 let values: Vec<*mut AnyObject> = info.iter().map(|(_, value)| ns(value)).collect();
                 let dictionary: *mut AnyObject = msg_send![

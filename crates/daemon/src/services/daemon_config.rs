@@ -357,9 +357,8 @@ impl DaemonConfigStore {
                     let sets_hooks = patch.get("enableTerminalAgentHooks").is_some();
                     let (config, changed) = state.set(&home, doc, patch)?;
                     let hooks = config["enableTerminalAgentHooks"] == true;
-                    if sets_hooks && hooks != state.agent_hooks {
-                        apply_agent_hooks(config_store.agent_hooks.as_ref(), hooks);
-                        state.agent_hooks = hooks;
+                    if sets_hooks {
+                        state.switch_agent_hooks(config_store.agent_hooks.as_ref(), hooks);
                     }
                     toggle = state.plugins_enabled
                         != config["pluginsEnabled"].as_bool().unwrap_or(false);
@@ -403,6 +402,8 @@ impl DaemonConfigStore {
                             password_update = Some(hash);
                         }
                     }
+                    let hooks = doc.view["enableTerminalAgentHooks"] == true;
+                    state.switch_agent_hooks(config_store.agent_hooks.as_ref(), hooks);
                     let payload = state.reload(
                         request_id,
                         doc,
@@ -550,6 +551,16 @@ fn apply_agent_hooks(files: Option<&paseo_core::agent_hooks::AgentHookFiles>, in
 }
 
 impl Snapshots {
+    fn switch_agent_hooks(
+        &mut self,
+        files: Option<&paseo_core::agent_hooks::AgentHookFiles>,
+        enabled: bool,
+    ) {
+        if std::mem::replace(&mut self.agent_hooks, enabled) != enabled {
+            apply_agent_hooks(files, enabled);
+        }
+    }
+
     fn update_policy(&self, config: &PersistedConfig) {
         let merge = config
             .daemon
@@ -709,6 +720,7 @@ fn live_owner(path: &str) -> Option<&str> {
     match path {
         "daemon.appendSystemPrompt"
         | "daemon.autoArchiveAfterMerge"
+        | "daemon.enableTerminalAgentHooks"
         | "daemon.hostnames"
         | "daemon.cors.allowedOrigins"
         | "daemon.usage.enabled"

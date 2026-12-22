@@ -7813,6 +7813,7 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
         server_id: "peer".into(),
         workspace_id: "ws-peer".into(),
         file: None,
+        terminal: None,
     });
 
     // A late handshake from another routed host must not be mistaken for the manager.
@@ -7835,6 +7836,7 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
             server_id: "peer".into(),
             workspace_id: "ws-peer".into(),
             file: None,
+            terminal: None,
         })
     );
     assert_eq!(
@@ -7874,6 +7876,7 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
             server_id: "peer".into(),
             workspace_id: "ws-peer".into(),
             file: None,
+            terminal: None,
         })
     );
 }
@@ -7982,6 +7985,7 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
             server_id: "remote".into(),
             workspace_id: "ws-remote".into(),
             file: None,
+            terminal: None,
         })
     );
     assert_eq!(rt.state.selected_workspace, "");

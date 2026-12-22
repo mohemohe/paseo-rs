@@ -715,8 +715,21 @@ async fn start_daemon_internal(
     let main_dual_stack = crate::services::network_tunnel::listeners::ipv6_wildcard_is_dual_stack();
 
     let (published, local_addr) = listener.address();
-    if let Some(addr) = local_addr {
+    let reachable = local_addr.filter(|addr| addr.ip().is_unspecified() || addr.ip().is_loopback());
+    let mut agent_endpoint = None;
+    if let Some(addr) = reachable {
         let _ = password.mcp_addr.set(addr);
+    } else {
+        let bound = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .and_then(|listener| Ok((listener.local_addr()?, listener)));
+        match bound {
+            Ok((addr, listener)) => {
+                let _ = password.mcp_addr.set(addr);
+                agent_endpoint = Some(listener);
+            }
+            Err(error) => tracing::warn!(%error, "Failed to bind the loopback agent endpoint"),
+        }
     }
     let restart_listen = if local_addr.is_some() {
         published.clone()
@@ -875,6 +888,11 @@ async fn start_daemon_internal(
         shutdown_request,
         outbound_queue_limit: Arc::new(AtomicUsize::new(MAX_OUTBOUND_QUEUE_BYTES)),
     };
+    if let Some(listener) = agent_endpoint {
+        tasks
+            .accept_tasks
+            .spawn(listener::serve_agent_endpoint(listener, services.clone()));
+    }
     tasks.accept_tasks.spawn(accept_loop(
         listener,
         incoming,

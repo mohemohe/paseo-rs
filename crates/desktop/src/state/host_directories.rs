@@ -54,6 +54,36 @@ impl State {
         }
     }
 
+    /// Switches to the host of a terminal whose notification launched the app, once the hosts
+    /// are known.
+    pub(crate) fn follow_clicked_terminal(&mut self) {
+        let displayed = displayed_host_id(self);
+        let Some(pending) = self
+            .pending_host_workspace
+            .take_if(|pending| pending.terminal.is_some() && pending.server_id != displayed)
+        else {
+            return;
+        };
+        let online = self.connected_hosts.iter().any(|host| {
+            host.server_id.as_option() == Some(&pending.server_id)
+                && host.enabled
+                && host.status == paseo_protocol::HostStatus::Online
+        });
+        if displayed.is_empty()
+            || !online && !self.connected_hosts_loaded && self.manager_supports("connectedHosts")
+        {
+            self.pending_host_workspace = Some(pending);
+        } else if online || host_id(self) == Some(pending.server_id.as_str()) {
+            select_host(self, &pending.server_id);
+            if displayed_host_id(self) == pending.server_id {
+                self.pending_host_workspace = Some(pending);
+            }
+        } else {
+            let message = tr(self.settings.lang(), "ホストが接続されていません");
+            crate::sidebar_archive::toast(self, message);
+        }
+    }
+
     /// Selects a workspace requested before its host's directory arrived.
     pub(crate) fn resolve_pending_host_workspace(&mut self) {
         let Some(pending) = self.pending_host_workspace.clone() else {
@@ -68,6 +98,9 @@ impl State {
             select_workspace(self, &pending.workspace_id);
             if let Some(file) = pending.file {
                 crate::sidebar_actions::open_pending_host_file(self, &file);
+            }
+            if let Some(terminal_id) = pending.terminal {
+                open_workspace_tab(self, WorkspaceTab::Terminal { terminal_id });
             }
         }
     }

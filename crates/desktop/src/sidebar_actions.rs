@@ -76,8 +76,35 @@ pub(crate) fn open_host_workspace(state: &mut State, server_id: &str, workspace_
             server_id: server_id.to_owned(),
             workspace_id: workspace_id.to_owned(),
             file: None,
+            terminal: None,
         });
     }
+}
+
+/// Opens the terminal a notification is about, once its workspace is there to show it.
+pub(crate) fn open_host_terminal(
+    state: &mut State,
+    server_id: &str,
+    workspace_id: &str,
+    terminal_id: &str,
+) {
+    crate::state::close_settings(state);
+    state.row_menu = None;
+    state.pending_agent_link = None;
+    // No host is displayed yet when the click launched the app.
+    if !crate::state::displayed_host_id(state).is_empty() {
+        crate::state::select_host(state, server_id);
+        if crate::state::displayed_host_id(state) != server_id {
+            return;
+        }
+    }
+    state.pending_host_workspace = Some(PendingHostWorkspace {
+        server_id: server_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        file: None,
+        terminal: Some(terminal_id.to_owned()),
+    });
+    state.resolve_pending_host_workspace();
 }
 
 /// Opens a reply link's file on the originating host: switches to that host, selects the
@@ -104,6 +131,7 @@ fn open_host_workspace_file(
             server_id: server_id.to_owned(),
             workspace_id: workspace_id.to_owned(),
             file: Some(file),
+            terminal: None,
         });
     }
 }

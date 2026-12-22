@@ -14,17 +14,50 @@ use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_secs(15);
 
-/// The agent a notification click should open.
+/// What a notification click should open.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NotificationTarget {
-    pub server_id: String,
-    pub agent_id: String,
+pub(crate) enum NotificationTarget {
+    Agent {
+        server_id: String,
+        agent_id: String,
+    },
+    Terminal {
+        server_id: String,
+        workspace_id: String,
+        terminal_id: String,
+    },
 }
 
 #[cfg(any(target_os = "macos", test))]
 const SERVER_ID_KEY: &str = "serverId";
 #[cfg(any(target_os = "macos", test))]
 const AGENT_ID_KEY: &str = "agentId";
+#[cfg(any(target_os = "macos", test))]
+const WORKSPACE_ID_KEY: &str = "workspaceId";
+#[cfg(any(target_os = "macos", test))]
+const TERMINAL_ID_KEY: &str = "terminalId";
+
+#[cfg(any(target_os = "macos", test))]
+impl NotificationTarget {
+    /// The `userInfo` entries that [`parse_target_user_info`] reads back.
+    fn user_info(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Agent {
+                server_id,
+                agent_id,
+            } => vec![(SERVER_ID_KEY, server_id), (AGENT_ID_KEY, agent_id)],
+            Self::Terminal {
+                server_id,
+                workspace_id,
+                terminal_id,
+            } => vec![
+                (SERVER_ID_KEY, server_id),
+                (WORKSPACE_ID_KEY, workspace_id),
+                (TERMINAL_ID_KEY, terminal_id),
+            ],
+        }
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 fn user_info_field<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -38,8 +71,18 @@ fn user_info_field<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a s
 /// Parses the `userInfo` dictionary of a clicked notification into its navigation target.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_target_user_info(pairs: &[(String, String)]) -> Option<NotificationTarget> {
-    Some(NotificationTarget {
-        server_id: user_info_field(pairs, SERVER_ID_KEY)?.to_owned(),
+    let server_id = user_info_field(pairs, SERVER_ID_KEY)?.to_owned();
+    if let Some((workspace_id, terminal_id)) =
+        user_info_field(pairs, WORKSPACE_ID_KEY).zip(user_info_field(pairs, TERMINAL_ID_KEY))
+    {
+        return Some(NotificationTarget::Terminal {
+            server_id,
+            workspace_id: workspace_id.to_owned(),
+            terminal_id: terminal_id.to_owned(),
+        });
+    }
+    Some(NotificationTarget::Agent {
+        server_id,
         agent_id: user_info_field(pairs, AGENT_ID_KEY)?.to_owned(),
     })
 }
@@ -90,10 +133,27 @@ pub(crate) fn drain_click(state: &mut State, tx: &mut rune::Tx) -> bool {
     let Some(target) = latest else {
         return false;
     };
-    state.pending_agent_link = Some(crate::internal_link::AgentLink {
-        server_id: target.server_id,
-        agent_id: target.agent_id,
-    });
+    match target {
+        NotificationTarget::Agent {
+            server_id,
+            agent_id,
+        } => {
+            state.pending_agent_link = Some(crate::internal_link::AgentLink {
+                server_id,
+                agent_id,
+            });
+        }
+        NotificationTarget::Terminal {
+            server_id,
+            workspace_id,
+            terminal_id,
+        } => crate::sidebar_actions::open_host_terminal(
+            state,
+            &server_id,
+            &workspace_id,
+            &terminal_id,
+        ),
+    }
     if let Some(key) = tx.window_key() {
         tx.focus_window(key.to_owned());
     }
@@ -519,10 +579,19 @@ pub(crate) fn deliver_terminal(state: &State, payload: &TerminalAttentionRequire
         TerminalAttentionReason::Finished => prefs.events.terminal_finished,
     };
     if payload.should_notify && prefs.enabled && enabled {
+        let server_id = payload.server_id.as_deref().or(displayed_host(state));
+        let target =
+            server_id
+                .zip(payload.workspace_id.as_deref())
+                .map(|(server_id, workspace_id)| NotificationTarget::Terminal {
+                    server_id: server_id.to_owned(),
+                    workspace_id: workspace_id.to_owned(),
+                    terminal_id: payload.terminal_id.clone(),
+                });
         state
             .attention
             .sink
-            .send(&payload.title, &payload.body, None);
+            .send(&payload.title, &payload.body, target.as_ref());
     }
 }
 
@@ -581,7 +650,7 @@ pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload
     let Some(time) = crate::sidebar_model::iso_millis(&payload.timestamp) else {
         return;
     };
-    let target = source_server.map(|server_id| NotificationTarget {
+    let target = source_server.map(|server_id| NotificationTarget::Agent {
         server_id: server_id.to_owned(),
         agent_id: payload.agent_id.clone(),
     });
@@ -920,7 +989,7 @@ mod tests {
                 (
                     "remote/agent-other".into(),
                     "body".into(),
-                    Some(NotificationTarget {
+                    Some(NotificationTarget::Agent {
                         server_id: "remote".into(),
                         agent_id: "agent-other".into(),
                     })
@@ -928,7 +997,7 @@ mod tests {
                 (
                     format!("here/{local_agent}"),
                     "body".into(),
-                    Some(NotificationTarget {
+                    Some(NotificationTarget::Agent {
                         server_id: "here".into(),
                         agent_id: local_agent,
                     })
@@ -1891,7 +1960,7 @@ mod tests {
             [(
                 "エージェントが完了しました".into(),
                 "完了しました".into(),
-                Some(NotificationTarget {
+                Some(NotificationTarget::Agent {
                     server_id: "host".into(),
                     agent_id: "agent-x".into(),
                 })
@@ -1908,7 +1977,7 @@ mod tests {
                 pair("agentId", " agent-a "),
                 pair("serverId", " host "),
             ]),
-            Some(NotificationTarget {
+            Some(NotificationTarget::Agent {
                 server_id: "host".into(),
                 agent_id: "agent-a".into(),
             })
@@ -1968,5 +2037,58 @@ mod tests {
         assert_eq!(rt.state.selected_workspace, "ws-paseo");
         assert_eq!(rt.state.selected_agent, "agent-review");
         assert!(rt.state.pending_agent_link.is_none());
+
+        let terminal = NotificationTarget::Terminal {
+            server_id: "host".into(),
+            workspace_id: "ws-paseo".into(),
+            terminal_id: "term".into(),
+        };
+        let pairs: Vec<_> = terminal
+            .user_info()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        rt.state.page = Page::History;
+        rt.state.directory_loaded = false;
+        clicked_pairs(&pairs);
+        rt.update(|state, tx| {
+            assert!(drain_click(state, tx));
+        });
+        assert!(rt.state.pending_host_workspace.is_some());
+        // The workspace directory arrives after the click that launched the app.
+        rt.state.directory_loaded = true;
+        rt.state.resolve_pending_host_workspace();
+        assert_eq!(rt.state.page, Page::Workspace);
+        assert_eq!(
+            rt.state.active_tab,
+            ActiveTab::Other(crate::state::WorkspaceTab::Terminal {
+                terminal_id: "term".into()
+            })
+        );
+
+        // A click that launched the app may be about a host that connects only later.
+        rt.state.pending_host_workspace = Some(crate::state::PendingHostWorkspace {
+            server_id: "peer".into(),
+            workspace_id: "ws-peer".into(),
+            file: None,
+            terminal: Some("term".into()),
+        });
+        rt.state.server_info.as_mut().unwrap().features = ["connectedHosts".into()].into();
+        rt.state.connected_hosts_loaded = false;
+        rt.state.connected_hosts.clear();
+        rt.state.follow_clicked_terminal();
+        assert_eq!(crate::state::displayed_host_id(&rt.state), "host");
+        rt.state.connected_hosts = vec![
+            serde_json::from_value(serde_json::json!({
+                "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
+                "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                "status": "online", "targetDescription": "remote",
+                "lastOnlineAt": null, "nextRetryAt": null, "error": null
+            }))
+            .unwrap(),
+        ];
+        rt.state.follow_clicked_terminal();
+        assert_eq!(crate::state::displayed_host_id(&rt.state), "peer");
+        assert!(rt.state.pending_host_workspace.is_some());
     }
 }

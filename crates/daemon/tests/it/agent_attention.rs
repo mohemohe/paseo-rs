@@ -4,8 +4,7 @@ use crate::fake_claude;
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use crate::workspace_rpc::{Client, offline, start};
-use paseo_daemon::{PushSender, start_daemon_with_push_sender};
-use paseo_protocol::agent::AttentionNotification;
+use paseo_daemon::{PushNotification, PushSender, start_daemon_with_push_sender};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{sync::mpsc, time::timeout};
@@ -253,10 +252,10 @@ async fn permission_attention_reaches_an_observer_without_notification_opt_in() 
     daemon.shutdown().await.unwrap();
 }
 
-struct Recorder(mpsc::UnboundedSender<(Vec<String>, AttentionNotification)>);
+struct Recorder(mpsc::UnboundedSender<(Vec<String>, PushNotification)>);
 
 impl PushSender for Recorder {
-    fn send(&self, tokens: &[String], notification: &AttentionNotification) {
+    fn send(&self, tokens: &[String], notification: &PushNotification) {
         self.0
             .send((tokens.to_vec(), notification.clone()))
             .unwrap();
@@ -292,7 +291,10 @@ async fn absent_client_push_honors_persisted_preferences_and_revoke() {
         .unwrap()
         .unwrap();
     assert_eq!(tokens, ["phone"]);
-    assert_eq!(json!(notification), event["notification"]);
+    assert_eq!(
+        json!({"title":notification.title,"body":notification.body,"data":notification.data}),
+        event["notification"]
+    );
 
     let mut phone = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
     phone

@@ -154,22 +154,42 @@ impl Incoming {
         services: &crate::services::DaemonServices,
     ) -> Option<Box<dyn Stream>> {
         match self {
-            Self::Tcp(stream) => Some(Box::new(
-                file_download::route(
-                    stream.into_split(),
-                    services,
-                    Some(&services.daemon_config.policy),
-                )
-                .await
-                .ok()??,
-            )),
+            Self::Tcp(stream) => {
+                let peer = stream.peer_addr().ok()?.ip();
+                Some(Box::new(
+                    file_download::route(stream.into_split(), services, Some(peer), false)
+                        .await
+                        .ok()??,
+                ))
+            }
             #[cfg(unix)]
             Self::Unix(stream) => Some(Box::new(
-                file_download::route(stream.into_split(), services, None)
+                file_download::route(stream.into_split(), services, None, false)
                     .await
                     .ok()??,
             )),
         }
+    }
+}
+
+/// Upstream `createLoopbackAgentEndpoint`: where agents on this machine call and report to a
+/// daemon whose main listener they cannot reach over loopback.
+pub(super) async fn serve_agent_endpoint(
+    listener: TcpListener,
+    services: std::sync::Arc<crate::services::DaemonServices>,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            continue;
+        };
+        while connections.try_join_next().is_some() {}
+        let services = std::sync::Arc::clone(&services);
+        connections.spawn(async move {
+            let _ =
+                file_download::route(stream.into_split(), &services, Some(peer.ip()), true).await;
+        });
     }
 }
 

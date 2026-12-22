@@ -137,7 +137,7 @@ impl SdkMcpHandler for Paseo {
 }
 
 impl super::super::password::PasswordStore {
-    /// Where processes on this machine reach the main listener without credentials of their own.
+    /// Where processes on this machine reach the daemon without credentials of their own.
     pub(in crate::services) fn loopback_addr(&self) -> Option<std::net::SocketAddr> {
         let mut addr = *self.mcp_addr.get()?;
         if addr.ip().is_unspecified() {

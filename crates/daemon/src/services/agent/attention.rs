@@ -1,7 +1,11 @@
 //! Agent attention is independent of timeline subscriptions and sequence numbers.
 use super::*;
+use crate::integrations::PushNotification;
 use crate::router::{WORKSPACE_READ_OR_HUB_EXECUTE, unix_time_ms};
-use crate::services::{push::PushService, workspace::iso8601_to_unix_ms};
+use crate::services::{
+    push::{PushKind, PushService},
+    workspace::iso8601_to_unix_ms,
+};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionNotification, AttentionNotificationData,
     AttentionReason, ClientHeartbeatPayload, PluginNotificationOpen, PluginNotificationPayload,
@@ -114,6 +118,15 @@ fn subscribed(source: &SessionContext, event: SessionEventSubscription) -> Optio
     })
 }
 
+/// A connection that predates owned subscriptions always takes part in the notification.
+fn legacy_recipient(source: &SessionContext) -> Recipient {
+    Recipient {
+        heartbeat: source.heartbeat(),
+        stream: false,
+        frames: vec![(source.outbound(), None, true)],
+    }
+}
+
 impl AgentService {
     async fn event_recipients(&self, event: SessionEventSubscription) -> BTreeMap<u64, Recipient> {
         self.inner
@@ -123,22 +136,34 @@ impl AgentService {
             .delivery_connections
             .iter()
             .filter(|(_, source)| crate::services::events::event_allowed(source, event))
+            // A legacy source hears of the terminals it lists instead.
+            .filter(|(_, source)| {
+                source.owned_subscriptions()
+                    || event != SessionEventSubscription::TerminalAttentionRequired
+            })
             .filter_map(|(&id, source)| Some((id, subscribed(source, event)?)))
             .collect()
     }
 
-    /// Upstream `broadcastTerminalAttention`, for clients that own their subscriptions.
+    /// Upstream `broadcastTerminalAttention`. `legacy` are the connections that list the terminal
+    /// without owning their subscriptions.
     pub(in crate::services) async fn deliver_terminal_attention(
         &self,
         change: &crate::services::terminal::activity::ActivityChange,
         reason: TerminalAttentionReason,
+        legacy: &HashMap<u64, SessionContext>,
     ) {
         let Some(delivery) = self.inner.attention.get() else {
             return;
         };
-        let recipients = self
-            .event_recipients(SessionEventSubscription::TerminalAttentionRequired)
-            .await;
+        let event = SessionEventSubscription::TerminalAttentionRequired;
+        let mut recipients = self.event_recipients(event).await;
+        recipients.extend(
+            legacy
+                .iter()
+                .filter(|(_, source)| crate::services::events::event_allowed(source, event))
+                .map(|(&id, source)| (id, legacy_recipient(source))),
+        );
         let plan = plan(
             unix_time_ms(),
             Some(Target::Terminal(&change.terminal_id)),
@@ -150,6 +175,21 @@ impl AgentService {
             TerminalAttentionReason::NeedsInput => "Terminal needs input",
             TerminalAttentionReason::Finished => "Terminal finished",
         };
+        if plan == Plan::Push {
+            delivery.push.send(
+                PushKind::Terminal(reason),
+                &PushNotification {
+                    title: title.to_owned(),
+                    body: change.name.clone(),
+                    data: json!({
+                        "serverId": delivery.server_id,
+                        "terminalId": change.terminal_id,
+                        "cwd": change.cwd,
+                        "workspaceId": change.workspace_id,
+                    }),
+                },
+            );
+        }
         for (id, recipient) in recipients {
             let mut selected = plan == Plan::Client(id);
             for (sender, subscription_id, opted_in) in recipient.frames {
@@ -259,9 +299,8 @@ async fn recipients(
                 recipients.insert(
                     source.connection_id(),
                     Recipient {
-                        heartbeat: source.heartbeat(),
                         stream: source.receives_attention_stream_events(),
-                        frames: vec![(source.outbound(), None, true)],
+                        ..legacy_recipient(&source)
                     },
                 );
             }
@@ -317,7 +356,7 @@ pub(super) async fn broadcast(
         );
     }
     if plan == Plan::Push {
-        delivery.push.send(&notification);
+        delivery.push.send_agent(&notification);
     }
     for (id, recipient) in recipients {
         let mut selected = plan == Plan::Client(id);

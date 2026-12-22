@@ -17,8 +17,8 @@ mod services;
 mod transport;
 
 pub use integrations::{
-    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations, PushSender,
-    SystemClaudeUsageBackend,
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations,
+    PushNotification, PushSender, SystemClaudeUsageBackend,
 };
 pub use paseo_core::agent_hooks::AgentHookFiles;
 pub use services::browser::{BrowserExecutionContext, BrowserToolsBroker};

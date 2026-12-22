@@ -4,15 +4,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use paseo_core::{ensure_private_file, write_private_file_atomic};
+use paseo_protocol::TerminalAttentionReason;
 use paseo_protocol::agent::{AttentionNotification, AttentionReason};
 use paseo_protocol::session::NotificationPreferences;
 use serde_json::{Value, json};
 
 use super::workspace::iso8601_to_unix_ms;
-use crate::integrations::PushSender;
+use crate::integrations::{PushNotification, PushSender};
 use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
 
 const LEASE_MS: i64 = 48 * 60 * 60 * 1_000;
+
+/// What a push is about, which each device's preferences select by.
+#[derive(Clone, Copy)]
+pub(crate) enum PushKind {
+    Agent(AttentionReason),
+    Terminal(TerminalAttentionReason),
+}
 
 pub(crate) struct PushService {
     store: Mutex<TokenStore>,
@@ -51,10 +59,19 @@ impl PushService {
         }
     }
 
-    pub(crate) fn send(self: &Arc<Self>, notification: &AttentionNotification) {
-        let tokens = self
-            .store()
-            .recipients(notification.data.reason, unix_time_ms());
+    pub(crate) fn send_agent(self: &Arc<Self>, notification: &AttentionNotification) {
+        self.send(
+            PushKind::Agent(notification.data.reason),
+            &PushNotification {
+                title: notification.title.clone(),
+                body: notification.body.clone(),
+                data: json!(notification.data),
+            },
+        );
+    }
+
+    pub(crate) fn send(self: &Arc<Self>, kind: PushKind, notification: &PushNotification) {
+        let tokens = self.store().recipients(kind, unix_time_ms());
         if !tokens.is_empty() {
             let service = Arc::downgrade(self);
             self.sender.send_with_revocation(
@@ -117,16 +134,24 @@ impl Subscription {
         })
     }
 
-    fn accepts(&self, reason: AttentionReason) -> bool {
+    fn accepts(&self, kind: PushKind) -> bool {
         let Some(prefs) = &self.preferences else {
             // Clients predating pushNotificationPreferences opt into finishes.
-            return reason != AttentionReason::Error;
+            return !matches!(kind, PushKind::Agent(AttentionReason::Error));
         };
         prefs.enabled == Some(true)
-            && prefs.events.as_ref().is_some_and(|events| match reason {
-                AttentionReason::Permission => events.agent_permission == Some(true),
-                AttentionReason::Error => events.agent_error == Some(true),
-                AttentionReason::Finished => events.agent_finished == Some(true),
+            && prefs.events.as_ref().is_some_and(|events| match kind {
+                PushKind::Agent(AttentionReason::Permission) => {
+                    events.agent_permission == Some(true)
+                }
+                PushKind::Agent(AttentionReason::Error) => events.agent_error == Some(true),
+                PushKind::Agent(AttentionReason::Finished) => events.agent_finished == Some(true),
+                PushKind::Terminal(TerminalAttentionReason::NeedsInput) => {
+                    events.terminal_needs_input == Some(true)
+                }
+                PushKind::Terminal(TerminalAttentionReason::Finished) => {
+                    events.terminal_finished == Some(true)
+                }
             })
     }
 }
@@ -220,7 +245,7 @@ impl TokenStore {
         self.persist(next);
     }
 
-    fn recipients(&mut self, reason: AttentionReason, now: i64) -> Vec<String> {
+    fn recipients(&mut self, kind: PushKind, now: i64) -> Vec<String> {
         if self.entries.iter().any(|entry| entry.expires_at <= now) {
             let mut active = self.entries.clone();
             active.retain(|entry| entry.expires_at > now);
@@ -228,7 +253,7 @@ impl TokenStore {
         }
         self.entries
             .iter()
-            .filter(|entry| entry.expires_at > now && entry.accepts(reason))
+            .filter(|entry| entry.expires_at > now && entry.accepts(kind))
             .map(|entry| entry.token.clone())
             .collect()
     }
@@ -273,17 +298,17 @@ mod tests {
         assert_eq!(restored.entries.len(), 1);
         assert_eq!(restored.entries[0].expires_at, expires);
         assert_eq!(
-            restored.recipients(AttentionReason::Error, expires - 1),
+            restored.recipients(PushKind::Agent(AttentionReason::Error), expires - 1),
             ["phone"]
         );
         assert!(
             restored
-                .recipients(AttentionReason::Finished, expires - 1)
+                .recipients(PushKind::Agent(AttentionReason::Finished), expires - 1)
                 .is_empty()
         );
         assert!(
             restored
-                .recipients(AttentionReason::Permission, expires)
+                .recipients(PushKind::Agent(AttentionReason::Permission), expires)
                 .is_empty()
         );
         assert!(TokenStore::load(path, expires).entries.is_empty());
@@ -297,11 +322,17 @@ mod tests {
         let mut store = TokenStore::load(path.clone(), 0);
         store.renew("modern", Some(NotificationPreferences::default()), 1);
         assert_eq!(
-            store.recipients(AttentionReason::Permission, 1),
+            store.recipients(PushKind::Agent(AttentionReason::Permission), 1),
             ["old", "modern"]
         );
-        assert_eq!(store.recipients(AttentionReason::Error, 1), ["modern"]);
-        assert_eq!(store.recipients(AttentionReason::Finished, 1), ["old"]);
+        assert_eq!(
+            store.recipients(PushKind::Agent(AttentionReason::Error), 1),
+            ["modern"]
+        );
+        assert_eq!(
+            store.recipients(PushKind::Agent(AttentionReason::Finished), 1),
+            ["old"]
+        );
         store.renew(
             "old",
             Some(NotificationPreferences {
@@ -312,9 +343,18 @@ mod tests {
         );
         let mut restored = TokenStore::load(path, 3);
         assert_eq!(
-            restored.recipients(AttentionReason::Permission, 3),
+            restored.recipients(PushKind::Agent(AttentionReason::Permission), 3),
             ["modern"]
         );
-        assert!(restored.recipients(AttentionReason::Finished, 3).is_empty());
+        assert!(
+            restored
+                .recipients(PushKind::Agent(AttentionReason::Finished), 3)
+                .is_empty()
+        );
+        restored.renew("older", None, 3);
+        let needs_input = PushKind::Terminal(TerminalAttentionReason::NeedsInput);
+        let finished = PushKind::Terminal(TerminalAttentionReason::Finished);
+        assert_eq!(restored.recipients(needs_input, 3), ["modern", "older"]);
+        assert_eq!(restored.recipients(finished, 3), ["older"]);
     }
 }

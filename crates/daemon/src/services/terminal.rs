@@ -64,6 +64,25 @@ struct Inner {
     changes: broadcast::Sender<String>,
     activity: broadcast::Sender<ActivityChange>,
     host: OnceLock<Arc<shell::Host>>,
+    /// The terminal lists that connections without owned subscriptions follow.
+    legacy_directories: Mutex<Vec<Arc<LegacyDirectory>>>,
+}
+
+struct LegacyDirectory {
+    source: SessionContext,
+    cwd: Option<String>,
+    workspace_id: Option<String>,
+}
+
+/// Forgets the list once its subscription ends.
+struct LegacyDirectoryGuard(TerminalService, Arc<LegacyDirectory>);
+
+impl Drop for LegacyDirectoryGuard {
+    fn drop(&mut self) {
+        self.0
+            .legacy_directories()
+            .retain(|directory| !Arc::ptr_eq(directory, &self.1));
+    }
 }
 
 #[derive(Clone)]
@@ -79,6 +98,7 @@ impl Default for TerminalService {
                 changes: broadcast::channel(256).0,
                 activity: broadcast::channel(256).0,
                 host: OnceLock::new(),
+                legacy_directories: Mutex::default(),
             }),
         }
     }
@@ -105,6 +125,41 @@ fn lock(sessions: &Mutex<Vec<Arc<TerminalSession>>>) -> MutexGuard<'_, Vec<Arc<T
 impl TerminalService {
     fn sessions(&self) -> MutexGuard<'_, Vec<Arc<TerminalSession>>> {
         lock(&self.inner.sessions)
+    }
+
+    fn legacy_directories(&self) -> MutexGuard<'_, Vec<Arc<LegacyDirectory>>> {
+        self.inner
+            .legacy_directories
+            .lock()
+            .expect("terminal directories poisoned")
+    }
+
+    fn follow_legacy_directory(&self, directory: LegacyDirectory) -> LegacyDirectoryGuard {
+        let directory = Arc::new(directory);
+        self.legacy_directories().push(Arc::clone(&directory));
+        LegacyDirectoryGuard(self.clone(), directory)
+    }
+
+    /// Upstream `hasDirectorySubscription`, for connections without owned subscriptions.
+    pub(crate) fn legacy_followers(
+        &self,
+        change: &ActivityChange,
+        refs: &[(String, String)],
+    ) -> HashMap<u64, SessionContext> {
+        self.legacy_directories()
+            .iter()
+            .filter(|directory| {
+                directory
+                    .workspace_id
+                    .as_ref()
+                    .is_none_or(|id| *id == change.workspace_id)
+                    && directory
+                        .cwd
+                        .as_deref()
+                        .is_none_or(|root| belongs_to_root(root, &change.cwd, refs))
+            })
+            .map(|directory| (directory.source.connection_id(), directory.source.clone()))
+            .collect()
     }
 
     pub(crate) fn notify(&self, cwd: &str) {
@@ -600,6 +655,15 @@ pub(crate) async fn subscribe_terminals(
         cwd: request.cwd,
         workspace_id: request.workspace_id,
     };
+    let followed = delivery.legacy.then(|| {
+        workspace
+            .terminals()
+            .follow_legacy_directory(LegacyDirectory {
+                source: ctx.clone(),
+                cwd: delivery.cwd.clone(),
+                workspace_id: delivery.workspace_id.clone(),
+            })
+    });
     let (cancel, mut cancelled) = watch::channel(false);
     for release in ctx.register_subscription(
         &family,
@@ -618,6 +682,7 @@ pub(crate) async fn subscribe_terminals(
     let workspace = Arc::clone(workspace);
     let mut disconnect = ctx.disconnect_watch();
     tokio::spawn(async move {
+        let _followed = followed;
         loop {
             let changed = tokio::select! {
                 biased;

@@ -330,10 +330,10 @@ impl Request<'_> {
         &self,
         reader: impl AsyncBufRead + Unpin,
         services: &DaemonServices,
-        tcp: bool,
+        peer: Option<std::net::IpAddr>,
     ) -> Response {
         use paseo_protocol::TerminalActivityState;
-        if tcp
+        if peer.is_some()
             && !self
                 .header("Host")
                 .is_some_and(|h| services.daemon_config.policy.borrow().allows_host(h))
@@ -342,6 +342,10 @@ impl Request<'_> {
                 StatusCode::FORBIDDEN,
                 json!({"error":"Invalid Host header"}),
             );
+        }
+        // Only the hooks of agents on this machine report.
+        if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+            return json_response(StatusCode::FORBIDDEN, json!({"error":"Forbidden"}));
         }
         let body = self.body(reader.take(ACTIVITY_LIMIT));
         let report = match tokio::time::timeout(Duration::from_secs(10), body).await {
@@ -380,13 +384,13 @@ pub(super) async fn serve_terminal_activity(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
     services: &DaemonServices,
-    tcp: bool,
+    peer: Option<std::net::IpAddr>,
     head: &[u8],
 ) -> io::Result<()> {
     let Some(request) = Request::parse(head) else {
         return Ok(());
     };
-    let response = request.record_activity(reader, services, tcp).await;
+    let response = request.record_activity(reader, services, peer).await;
     write_response(writer, response, "").await
 }
 

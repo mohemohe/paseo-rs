@@ -567,6 +567,7 @@ fn live_app() -> App<State> {
         let changed = live::poll(state, seconds, tx);
         if changed {
             internal_link::resolve(state);
+            state.follow_clicked_terminal();
         }
         // Projects can arrive independently, after the initial directory.
         if changed

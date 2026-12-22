@@ -2132,12 +2132,13 @@ pub(crate) struct PendingHostSwitch {
 }
 
 /// A workspace to select once the host switched to for it delivers its directory, and a reply
-/// link file to open in that workspace's file tab once it is selected.
+/// link file or a terminal to open in that workspace once it is selected.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingHostWorkspace {
     pub(crate) server_id: String,
     pub(crate) workspace_id: String,
     pub(crate) file: Option<PendingHostFile>,
+    pub(crate) terminal: Option<String>,
 }
 
 /// A file tab target opened on another host after navigating to its workspace (upstream

@@ -145,8 +145,7 @@ async fn terminal_agent_hooks_persist_explicit_values_across_reload() {
         let saved: Value =
             serde_json::from_slice(&fs::read(home.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(saved["daemon"]["enableTerminalAgentHooks"], enabled);
-        // Both explicit values differ from the absent startup key.
-        reload(&mut client, &[], &["daemon.enableTerminalAgentHooks"], &[]).await;
+        reload(&mut client, &[], &[], &[]).await;
         assert_eq!(get(&mut client).await["enableTerminalAgentHooks"], enabled);
     }
     daemon.shutdown().await.unwrap();
@@ -357,13 +356,14 @@ async fn unrelated_set_preserves_pending_reload_and_compacts_changed_paths() {
         "pluginsEnabled":true
     }).to_string()).unwrap();
     set(&mut client, json!({"appendSystemPrompt":"new"})).await;
-    let pending = &[
-        "agents.metadataGeneration",
-        "daemon.enableTerminalAgentHooks",
-    ];
+    let pending = &["agents.metadataGeneration"];
     reload(
         &mut client,
-        &["agents.skills.selection", "worktrees.root"],
+        &[
+            "agents.skills.selection",
+            "daemon.enableTerminalAgentHooks",
+            "worktrees.root",
+        ],
         pending,
         &[],
     )
@@ -375,6 +375,7 @@ async fn unrelated_set_preserves_pending_reload_and_compacts_changed_paths() {
         &[
             "agents.skills.selection",
             "daemon.appendSystemPrompt",
+            "daemon.enableTerminalAgentHooks",
             "pluginsEnabled",
             "worktrees.root",
         ],

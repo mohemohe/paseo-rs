@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use paseo_protocol::agent::AttentionNotification;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -79,16 +78,24 @@ impl CommitMessageGenerator for OfflineCommitMessageGenerator {
     }
 }
 
-/// Receives agent alerts after push lease and preference filtering.
+/// What a phone shows, and where tapping it leads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PushNotification {
+    pub title: String,
+    pub body: String,
+    pub data: Value,
+}
+
+/// Receives alerts after push lease and preference filtering.
 /// Implementations should queue any blocking network work off the runtime.
 pub trait PushSender: Send + Sync {
-    fn send(&self, tokens: &[String], notification: &AttentionNotification);
+    fn send(&self, tokens: &[String], notification: &PushNotification);
 
     /// Transports with delivery tickets can report permanently invalid tokens.
     fn send_with_revocation(
         &self,
         tokens: &[String],
-        notification: &AttentionNotification,
+        notification: &PushNotification,
         _revoke: Arc<dyn Fn(&str) + Send + Sync>,
     ) {
         self.send(tokens, notification);
@@ -98,7 +105,7 @@ pub trait PushSender: Send + Sync {
 pub struct NoopPushSender;
 
 impl PushSender for NoopPushSender {
-    fn send(&self, _: &[String], _: &AttentionNotification) {}
+    fn send(&self, _: &[String], _: &PushNotification) {}
 }
 
 const EXPO_PUSH_URL: &str = "https://exp.host/--/api/v2/push/send";
@@ -108,14 +115,14 @@ const EXPO_TIMEOUT: Duration = Duration::from_secs(15);
 struct ExpoPushSender;
 
 impl PushSender for ExpoPushSender {
-    fn send(&self, tokens: &[String], notification: &AttentionNotification) {
+    fn send(&self, tokens: &[String], notification: &PushNotification) {
         self.send_with_revocation(tokens, notification, Arc::new(|_| {}));
     }
 
     fn send_with_revocation(
         &self,
         tokens: &[String],
-        notification: &AttentionNotification,
+        notification: &PushNotification,
         revoke: Arc<dyn Fn(&str) + Send + Sync>,
     ) {
         for batch in tokens.chunks(EXPO_BATCH_SIZE) {
@@ -131,7 +138,7 @@ impl PushSender for ExpoPushSender {
     }
 }
 
-fn expo_body(tokens: &[String], notification: &AttentionNotification) -> Value {
+fn expo_body(tokens: &[String], notification: &PushNotification) -> Value {
     Value::Array(
         tokens
             .iter()
@@ -151,7 +158,7 @@ fn expo_body(tokens: &[String], notification: &AttentionNotification) -> Value {
 
 fn send_expo_batch(
     tokens: &[String],
-    notification: &AttentionNotification,
+    notification: &PushNotification,
     revoke: &dyn Fn(&str),
 ) -> Result<(), String> {
     // Keep push tokens and notification content out of argv.
@@ -803,10 +810,10 @@ mod tests {
     #[test]
     fn expo_push_body_preserves_notification_data_and_token_order() {
         let data = json!({"serverId":"server", "agentId":"agent", "workspaceId":"space", "reason":"finished"});
-        let notification = AttentionNotification {
+        let notification = PushNotification {
             title: "Agent finished".into(),
             body: "Done".into(),
-            data: serde_json::from_value(data.clone()).unwrap(),
+            data: data.clone(),
         };
         let tokens: Vec<_> = (0..101)
             .map(|i| format!("ExponentPushToken[device-{i}]"))
