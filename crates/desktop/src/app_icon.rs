@@ -85,8 +85,8 @@ mod tests {
         let mut pos = 8;
         while pos < MACOS_APP_ICON.len() {
             let tag: [u8; 4] = MACOS_APP_ICON[pos..pos + 4].try_into().unwrap();
-            let len = u32::from_be_bytes(MACOS_APP_ICON[pos + 4..pos + 8].try_into().unwrap())
-                as usize;
+            let len =
+                u32::from_be_bytes(MACOS_APP_ICON[pos + 4..pos + 8].try_into().unwrap()) as usize;
             assert!(len >= 8 + PNG_SIGNATURE.len());
             assert!(pos + len <= MACOS_APP_ICON.len());
             let payload = &MACOS_APP_ICON[pos + 8..pos + len];
@@ -117,7 +117,9 @@ mod tests {
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         assert!(!has_bundle_icon(&exe));
 
-        let icon = dir.path().join("Paseo.rs.app/Contents/Resources/AppIcon.icns");
+        let icon = dir
+            .path()
+            .join("Paseo.rs.app/Contents/Resources/AppIcon.icns");
         std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
         std::fs::write(&icon, b"icns").unwrap();
         assert!(has_bundle_icon(&exe));

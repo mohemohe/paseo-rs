@@ -323,7 +323,8 @@ impl Screen {
                 for l in first..=last {
                     let cells = self.read_line(l).cells;
                     if l == line {
-                        clicked_index = all_cells.len() + usize::from(col).min(cells.len().saturating_sub(1));
+                        clicked_index =
+                            all_cells.len() + usize::from(col).min(cells.len().saturating_sub(1));
                     }
                     for (c, cell) in cells.into_iter().enumerate() {
                         all_cells.push(cell);
@@ -331,10 +332,13 @@ impl Screen {
                     }
                 }
                 let (start_idx, end_idx) = word_span(&all_cells, clicked_index);
-                let start = map
-                    .get(start_idx)
-                    .copied()
-                    .map_or(Point { line: first, col: 0 }, |(l, c)| Point { line: l, col: c });
+                let start = map.get(start_idx).copied().map_or(
+                    Point {
+                        line: first,
+                        col: 0,
+                    },
+                    |(l, c)| Point { line: l, col: c },
+                );
                 let end = if end_idx == 0 {
                     start
                 } else if let Some(&(l, c)) = map.get(end_idx - 1) {
@@ -394,7 +398,11 @@ impl Screen {
                     if cell.continuation {
                         continue;
                     }
-                    let ch_str = if cell.text.is_empty() { " " } else { &cell.text };
+                    let ch_str = if cell.text.is_empty() {
+                        " "
+                    } else {
+                        &cell.text
+                    };
                     let width = if cell.wide { 2u16 } else { 1u16 };
                     let col_u16 = u16::try_from(col).unwrap_or(u16::MAX);
                     let start_byte = text.len();
@@ -1469,7 +1477,12 @@ fn scroll_to_active_match(state: &mut State) {
     let Some(terminal_id) = state.terminals.find.terminal_id.clone() else {
         return;
     };
-    let Some(active) = state.terminals.find.matches.get(state.terminals.find.current) else {
+    let Some(active) = state
+        .terminals
+        .find
+        .matches
+        .get(state.terminals.find.current)
+    else {
         return;
     };
     let target_line = active.line;
@@ -3448,10 +3461,7 @@ mod tests {
             },
             metrics,
         );
-        assert_eq!(
-            selected_text(&mut state, "term-r").as_deref(),
-            Some("beta")
-        );
+        assert_eq!(selected_text(&mut state, "term-r").as_deref(), Some("beta"));
     }
 
     #[test]
@@ -3464,8 +3474,9 @@ mod tests {
             } else {
                 format!("filler line {i}")
             };
-            view.screen
-                .apply(TerminalStreamEvent::Output(format!("{line}\r\n").into_bytes()));
+            view.screen.apply(TerminalStreamEvent::Output(
+                format!("{line}\r\n").into_bytes(),
+            ));
         }
         state.terminals.views.insert("term-f".into(), view);
         let tab = WorkspaceTab::Terminal {
@@ -3556,11 +3567,7 @@ mod tests {
             "Terminal"
         );
         assert_eq!(
-            crate::i18n::tr_en(
-                crate::i18n::Lang::En,
-                "プロファイルを編集",
-                "Edit profiles"
-            ),
+            crate::i18n::tr_en(crate::i18n::Lang::En, "プロファイルを編集", "Edit profiles"),
             "Edit profiles"
         );
         assert_eq!(
