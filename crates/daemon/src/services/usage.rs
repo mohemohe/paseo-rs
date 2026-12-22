@@ -29,8 +29,12 @@ use paseo_protocol::{
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
+use super::agent::{AgentService, ProviderUsageEnvironment};
 use super::events::EventSources;
-use crate::integrations::{ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, sha256_hex};
+use crate::integrations::{
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, sha256_hex,
+    suppresses_local_claude_auth,
+};
 use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
 use crate::services::workspace::iso8601_to_unix_ms;
 
@@ -78,12 +82,107 @@ struct UsageState {
     backoff: HashMap<String, Backoff>,
     profiles: VecDeque<CachedProfile>,
     known: HashMap<String, Profile>,
-    reports: HashMap<String, Arc<Login>>,
+    /// Every login found for an account, in fallback order.
+    reports: HashMap<String, Vec<Arc<Login>>>,
     active_report: Option<String>,
     waits: HashMap<String, LoginWait>,
 }
 
 impl UsageState {
+    /// The first login of the account whose usage is current.
+    fn healthy_login(&self, id: &str) -> Option<&Arc<Login>> {
+        self.reports.get(id)?.iter().find(|login| {
+            self.cache
+                .get(&login.cache_key)
+                .is_some_and(|cached| is_current(&cached.entry))
+        })
+    }
+
+    /// Upstream `fetchWithFallback` over one entry per login: the first login in order with
+    /// usage, else every failure. An earlier success outlives the failures only while every
+    /// login waits for its vendor.
+    fn account_entry(
+        &self,
+        logins: &[Arc<Login>],
+        entries: Vec<UsageReportEntry>,
+    ) -> Option<UsageReportEntry> {
+        if let Some(current) = entries.iter().position(is_current) {
+            return entries.into_iter().nth(current);
+        }
+        // A login that never succeeded waits without a deferred entry of its own.
+        let now = unix_time_ms();
+        let waits = entries.iter().map(|entry| match &entry.refresh_deferred {
+            Some(deferred) => iso8601_to_unix_ms(deferred.retry_at.as_str()),
+            None => scheduled_backoff(&entry.report, now).map(|(_, retry_at)| retry_at),
+        });
+        if let Some(retry_at) = waits.collect::<Option<Vec<_>>>()
+            && let Some(retry_at) = retry_at.into_iter().min()
+            && let Some(kept) = entries
+                .iter()
+                .position(|entry| entry.refresh_deferred.is_some())
+        {
+            let mut entry = entries.into_iter().nth(kept)?;
+            entry.refresh_deferred.as_mut()?.retry_at = iso(retry_at);
+            return Some(entry);
+        }
+        let mut errors = Vec::new();
+        let mut last_successful: Option<UsageLastSuccessful> = None;
+        let mut last = None;
+        for (login, mut entry) in logins.iter().zip(entries) {
+            if entry.refresh_deferred.is_some()
+                && let Some(backoff) = self.backoff.get(&login.cache_key)
+            {
+                entry = failed_entry(
+                    &entry.id,
+                    &entry.account,
+                    entry.fetched_at,
+                    backoff.report.clone(),
+                    self.successful.get(&login.cache_key).cloned(),
+                );
+            }
+            for mut error in entry.login_errors.take().into_iter().flatten() {
+                error.harness.clone_from(&login.harness);
+                errors.push(error);
+            }
+            if let Some(success) = entry.last_successful.take()
+                && last_successful
+                    .as_ref()
+                    .is_none_or(|known| known.fetched_at < success.fetched_at)
+            {
+                last_successful = Some(success);
+            }
+            last = Some(entry);
+        }
+        Some(UsageReportEntry {
+            login_errors: Some(errors),
+            last_successful,
+            ..last?
+        })
+    }
+
+    /// The account as its logins' cached entries describe it.
+    fn cached_account_entry(&self, id: &str) -> Option<UsageReportEntry> {
+        let logins: Vec<_> = self
+            .reports
+            .get(id)?
+            .iter()
+            .filter(|login| self.cache.contains_key(&login.cache_key))
+            .cloned()
+            .collect();
+        let entries = logins
+            .iter()
+            .map(|login| self.cache[&login.cache_key].entry.clone())
+            .collect();
+        self.account_entry(&logins, entries)
+    }
+
+    /// Put the host's own login first without dropping the account's other logins.
+    fn remember_own(&mut self, login: Arc<Login>) {
+        let logins = self.reports.entry(login.id.clone()).or_default();
+        logins.retain(|known| known.login_key != login.login_key);
+        logins.insert(0, login);
+    }
+
     // Observations can change the cached entry during grace. Only the backoff
     // deadlines identify the timer; use the latest successful windows.
     fn promote_due(
@@ -132,6 +231,12 @@ const ACCOUNT_CHANGED: &str =
     "This Claude login now belongs to a different account. Refresh the usage list.";
 const PROFILE_TTL_MS: i64 = 24 * 60 * 60_000;
 
+/// Upstream `resolveDefaultEnabled` for this source.
+async fn default_enabled(agents: &AgentService) -> Option<bool> {
+    let active = agents.active_usage_providers().await?;
+    (!active.contains(SOURCE_ID)).then_some(false)
+}
+
 fn local_key(credentials: &ClaudeCredentials) -> Option<String> {
     Some(format!(
         "{}.{}",
@@ -149,6 +254,47 @@ struct Login {
     login_key: String,
     identity: Option<String>,
     token_hash: String,
+    /// Where a configured provider keeps the login; `None` for the daemon's own.
+    locator: Option<Locator>,
+    harness: String,
+}
+
+/// The variables that locate a login, without the provider's other environment.
+type Locator = BTreeMap<String, String>;
+
+const LOCATOR_ENV_KEYS: [&str; 5] = [
+    "HOME",
+    "USERPROFILE",
+    "USER",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+];
+
+/// Upstream `sessionRoutes` for a Claude provider: `None` when it signs in another way.
+fn provider_locator(environment: &ProviderUsageEnvironment) -> Option<Locator> {
+    let env = &environment.env;
+    let launch = &environment.launch;
+    (environment.provider == SOURCE_ID
+        && paseo_agent::stock_claude_launch(&launch.command, &launch.args)
+        && !suppresses_local_claude_auth(&|key: &str| env.get(key).cloned()))
+    .then(|| {
+        LOCATOR_ENV_KEYS
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), env.get(key)?.clone())))
+            .collect()
+    })
+}
+
+/// A login discovery found, with the credentials it read.
+struct FoundLogin {
+    login: Arc<Login>,
+    credentials: ClaudeCredentials,
+    mismatch: bool,
+}
+
+/// Usage that did not come from an earlier success kept through a vendor backoff.
+fn is_current(entry: &UsageReportEntry) -> bool {
+    matches!(entry.report, UsageEntryReport::Available(_)) && entry.refresh_deferred.is_none()
 }
 
 impl UsageService {
@@ -187,71 +333,158 @@ impl UsageService {
     /// passed to `on_report` as it resolves. `Err` is the response's `error`.
     pub(crate) async fn list_reports(
         &self,
+        agents: &AgentService,
         report_ids: Option<&[String]>,
-        agent: Option<(&super::agent::AgentService, &str)>,
+        agent_id: Option<&str>,
         force_refresh: bool,
         mut on_report: impl FnMut(UsageReportEntry),
     ) -> Result<(), String> {
         if !self.is_enabled() {
             return Err(USAGE_OFF_MESSAGE.to_owned());
         }
-        if agent.is_some() && report_ids.is_some() {
+        if agent_id.is_some() && report_ids.is_some() {
             return Err("agentId and reportIds cannot be combined".to_owned());
         }
-        let session = if let Some((agents, id)) = agent {
+        let session = if let Some(id) = agent_id {
             let Some(generation) = agents.usage_session(id).await? else {
                 return Ok(());
             };
-            Some((agents, id, generation))
+            Some((id, generation))
         } else {
             None
         };
         let _guard = self.inner.fetch_lock.lock().await;
         if let Some(ids) = report_ids {
+            let default_enabled = default_enabled(agents).await;
             let mut seen = std::collections::HashSet::new();
             for id in ids.iter().filter(|id| seen.insert(*id)) {
-                let login = self.state().reports.get(id).cloned();
-                if let Some(login) = login {
-                    on_report(self.fetch_entry(&login, force_refresh, None).await);
+                let logins = self.state().reports.get(id).cloned().unwrap_or_default();
+                let entries = futures_util::future::join_all(
+                    logins
+                        .iter()
+                        .map(|login| self.fetch_login(login, force_refresh, None)),
+                )
+                .await;
+                let entry = self.state().account_entry(&logins, entries);
+                if let Some(entry) = entry {
+                    on_report(UsageReportEntry {
+                        default_enabled,
+                        ..entry
+                    });
                 }
             }
             return Ok(());
         }
-        let Some(credentials) = self.read_credentials().await else {
-            let mut state = self.state();
-            state.active_report = None;
-            state.reports.clear();
-            return Ok(());
-        };
-        let (login, mismatch) = self.discover_login(&credentials).await;
-        let login = Arc::new(login);
-        if let Some((agents, id, generation)) = session
-            && agents.usage_session(id).await.ok().flatten() != Some(generation)
-        {
+        let own = self.find_login(None, HARNESS_LABEL).await;
+        if let Some((id, generation)) = session {
+            if agents.usage_session(id).await.ok().flatten() != Some(generation) {
+                return Ok(());
+            }
+            self.set_active_report(own.as_ref());
+            if let Some(found) = own {
+                self.state().remember_own(found.login.clone());
+                on_report(self.fetch_found(found, force_refresh).await);
+            }
             return Ok(());
         }
-        {
-            let mut state = self.state();
-            state.active_report = (!mismatch).then(|| login.id.clone());
-            state.reports.insert(login.id.clone(), login.clone());
+        self.set_active_report(own.as_ref());
+        // The host's own login comes first in its account's fallback order.
+        let mut accounts: Vec<Vec<FoundLogin>> = own.into_iter().map(|own| vec![own]).collect();
+        for environment in agents.provider_usage_environments().await {
+            let Some(locator) = provider_locator(&environment) else {
+                continue;
+            };
+            let Some(found) = self.find_login(Some(locator), &environment.label).await else {
+                continue;
+            };
+            let same_store = |known: &FoundLogin| known.login.login_key == found.login.login_key;
+            if accounts.iter().flatten().any(same_store) {
+                continue;
+            }
+            match accounts
+                .iter_mut()
+                .find(|logins| logins[0].login.id == found.login.id)
+            {
+                Some(logins) => logins.push(found),
+                None => accounts.push(vec![found]),
+            }
         }
-        on_report(
-            self.fetch_entry(
-                &login,
-                force_refresh || mismatch,
-                Some((credentials, mismatch)),
+        let default_enabled = default_enabled(agents).await;
+        self.state().reports.clear();
+        for found in accounts {
+            let logins: Vec<_> = found.iter().map(|found| found.login.clone()).collect();
+            self.state()
+                .reports
+                .insert(logins[0].id.clone(), logins.clone());
+            let entries = futures_util::future::join_all(
+                found
+                    .into_iter()
+                    .map(|found| self.fetch_found(found, force_refresh)),
             )
-            .await,
-        );
+            .await;
+            let entry = self.state().account_entry(&logins, entries);
+            if let Some(entry) = entry {
+                on_report(UsageReportEntry {
+                    default_enabled,
+                    ..entry
+                });
+            }
+        }
         Ok(())
     }
 
-    async fn read_credentials(&self) -> Option<ClaudeCredentials> {
+    /// Observations of agents on the daemon's login belong to this account.
+    fn set_active_report(&self, own: Option<&FoundLogin>) {
+        let mut state = self.state();
+        state.active_report = own
+            .filter(|found| !found.mismatch)
+            .map(|found| found.login.id.clone());
+        if own.is_none() {
+            state.reports.retain(|_, logins| {
+                logins.retain(|login| login.locator.is_some());
+                !logins.is_empty()
+            });
+        }
+    }
+
+    async fn find_login(&self, locator: Option<Locator>, harness: &str) -> Option<FoundLogin> {
+        let credentials = self.read_credentials(locator.as_ref()).await?;
+        let (login, mismatch) = self.discover_login(&credentials).await;
+        Some(FoundLogin {
+            login: Arc::new(Login {
+                locator,
+                harness: harness.to_owned(),
+                ..login
+            }),
+            credentials,
+            mismatch,
+        })
+    }
+
+    async fn fetch_found(&self, found: FoundLogin, force_refresh: bool) -> UsageReportEntry {
+        let FoundLogin {
+            login,
+            credentials,
+            mismatch,
+        } = found;
+        self.fetch_login(
+            &login,
+            force_refresh || mismatch,
+            Some((credentials, mismatch)),
+        )
+        .await
+    }
+
+    async fn read_credentials(&self, locator: Option<&Locator>) -> Option<ClaudeCredentials> {
         let backend = self.inner.backend.clone();
-        tokio::task::spawn_blocking(move || backend.read_credentials())
-            .await
-            .ok()
-            .flatten()
+        let locator = locator.cloned();
+        tokio::task::spawn_blocking(move || match locator {
+            Some(locator) => backend.read_credentials_at(&locator),
+            None => backend.read_credentials(),
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     // One FIFO consumer can wait for a refresh without blocking the agent monitor.
@@ -281,7 +514,7 @@ impl UsageService {
         if self.state().active_report.is_none() {
             return;
         }
-        let Some(credentials) = self.read_credentials().await else {
+        let Some(credentials) = self.read_credentials(None).await else {
             return;
         };
         let changed = {
@@ -289,15 +522,23 @@ impl UsageService {
             let Some(id) = state.active_report.as_ref() else {
                 return;
             };
-            let Some(login) = state.reports.get(id).cloned() else {
+            // Agents observed here run on the daemon's own login.
+            let Some(login) = state
+                .reports
+                .get(id)
+                .and_then(|logins| logins.iter().find(|login| login.locator.is_none()))
+                .cloned()
+            else {
                 return;
             };
             if !login.matches_observation(&credentials, &state, unix_time_ms()) {
                 return;
             }
-            let key = &login.cache_key;
             let now = unix_time_ms();
-            state.promote_due(key, now, None);
+            state.promote_due(&login.cache_key, now, None);
+            // The account may be shown through another of its logins.
+            let shown = state.healthy_login(&login.id).cloned().unwrap_or(login);
+            let key = &shown.cache_key;
             let Some(cached) = state.cache.get_mut(key) else {
                 return;
             };
@@ -308,13 +549,13 @@ impl UsageService {
             };
             let entry = cached.entry.clone();
             state.successful.insert(key.clone(), success);
-            entry
+            state.cached_account_entry(&shown.id).unwrap_or(entry)
         };
         self.announce(&changed).await;
     }
 
     /// Upstream `fetchId` for one login.
-    async fn fetch_entry(
+    async fn fetch_login(
         &self,
         login: &Login,
         force_refresh: bool,
@@ -497,10 +738,14 @@ impl UsageService {
                 return;
             };
             let service = UsageService { inner };
-            let promoted =
-                service
-                    .state()
-                    .promote_due(&cache_key, unix_time_ms(), Some((at_ms, retry_ms)));
+            let promoted = {
+                let mut state = service.state();
+                state
+                    .promote_due(&cache_key, unix_time_ms(), Some((at_ms, retry_ms)))
+                    .map(|entry| state.cached_account_entry(&entry.id).unwrap_or(entry))
+                    // Another login of the account still answers for it.
+                    .filter(|entry| !is_current(entry))
+            };
             let Some(promoted) = promoted else { return };
             service.announce(&promoted).await;
         });
@@ -518,7 +763,7 @@ impl UsageService {
     }
 
     async fn refresh_login(&self, login: &Login) -> Result<UsageEntryReport, &'static str> {
-        let Some(credentials) = self.read_credentials().await else {
+        let Some(credentials) = self.read_credentials(login.locator.as_ref()).await else {
             return Err("Claude login store no longer exists");
         };
         if sha256_hex(canonical_json(&credentials.route).as_bytes()) != login.login_key {
@@ -855,6 +1100,8 @@ impl UsageService {
                 token_hash: sha256_hex(credentials.access_token.as_bytes()),
                 account,
                 plan,
+                locator: None,
+                harness: HARNESS_LABEL.to_owned(),
             },
             mismatch,
         )
@@ -1474,6 +1721,8 @@ mod tests {
             plan: None,
             id: "claude:acct.org".into(),
             cache_key: String::new(),
+            locator: None,
+            harness: HARNESS_LABEL.to_owned(),
         };
         assert!(login.matches_observation(&credentials, &state, 0));
         credentials.access_token = "b".into();
@@ -1641,6 +1890,109 @@ mod tests {
         assert_eq!(promoted.last_successful, Some(observed));
         assert!(matches!(promoted.report, UsageEntryReport::Error(_)));
         assert!(state.promote_due("id", deadline, None).is_none());
+    }
+
+    #[test]
+    fn an_account_keeps_an_earlier_success_only_while_every_login_waits() {
+        let account = UsageAccount::default();
+        let login = |key: &str, harness: &str| {
+            Arc::new(Login {
+                account: UsageAccount::default(),
+                plan: None,
+                id: "id".into(),
+                cache_key: key.into(),
+                login_key: key.into(),
+                identity: None,
+                token_hash: String::new(),
+                locator: None,
+                harness: harness.into(),
+            })
+        };
+        let usage = AvailableUsageReport {
+            plan_label: None,
+            observed_at: None,
+            windows: Vec::new(),
+            balances: None,
+            details: None,
+        };
+        let deferred = |retry_ms| UsageReportEntry {
+            refresh_deferred: Some(UsageRefreshDeferred {
+                reason: "wait".into(),
+                retry_at: iso(retry_ms),
+            }),
+            ..base_entry(
+                "id",
+                &account,
+                "now".into(),
+                UsageEntryReport::Available(usage.clone()),
+            )
+        };
+        let failed = |error: &str| {
+            failed_entry(
+                "id",
+                &account,
+                "now".into(),
+                error_report(error.into()),
+                None,
+            )
+        };
+        let success = UsageLastSuccessful {
+            fetched_at: "earlier".into(),
+            report: TaggedAvailableUsageReport {
+                status: Default::default(),
+                report: usage.clone(),
+            },
+        };
+        let logins = vec![login("a", "Claude"), login("b", "Work")];
+        let mut state = UsageState::default();
+        state.reports.insert("id".into(), logins.clone());
+        state.successful.insert("a".into(), success.clone());
+        state.backoff.insert(
+            "a".into(),
+            Backoff {
+                started_at_ms: 0,
+                retry_at_ms: 2_000,
+                report: error_report("wait".into()),
+            },
+        );
+
+        let both = state.account_entry(&logins, vec![deferred(2_000), deferred(1_000)]);
+        assert_eq!(both, Some(deferred(1_000)));
+        // The other login never succeeded, and waits too.
+        let retry = unix_time_ms() + 60_000;
+        let waiting = failed_entry("id", &account, "now".into(), rate_limited(retry), None);
+        let kept = state.account_entry(&logins, vec![deferred(retry + 1_000), waiting]);
+        assert_eq!(kept, Some(deferred(retry)));
+
+        for (key, entry) in [("a", deferred(2_000)), ("b", failed("down"))] {
+            state.cache.insert(
+                key.into(),
+                CachedEntry {
+                    entry,
+                    stale_at_ms: 0,
+                },
+            );
+        }
+        let mixed = state.cached_account_entry("id").unwrap();
+        assert_eq!(mixed.report, error_report("down".into()));
+        assert_eq!(mixed.last_successful, Some(success));
+        assert_eq!(mixed.refresh_deferred, None);
+        let errors: Vec<_> = mixed
+            .login_errors
+            .iter()
+            .flatten()
+            .map(|error| (error.harness.as_str(), error.report.clone()))
+            .collect();
+        let failure = |error: &str| {
+            UsageLoginErrorReport::Error(UsageErrorReport {
+                error: error.into(),
+                retry_at: None,
+            })
+        };
+        assert_eq!(
+            errors,
+            [("Claude", failure("wait")), ("Work", failure("down"))]
+        );
     }
 
     #[test]

@@ -366,6 +366,62 @@ pub(crate) struct AgentUsageScope {
     pub(crate) model: Option<String>,
     /// The environment the session was launched with.
     pub(crate) env: BTreeMap<String, String>,
+    pub(crate) launch: UsageLaunch,
+}
+
+/// The command of upstream `buildProviderUsageLaunch`; its env travels beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UsageLaunch {
+    pub(crate) command: String,
+    pub(crate) args: Vec<String>,
+}
+
+/// Upstream `ProviderUsageEnvironment`: an enabled provider with its own env or command, whose
+/// login host usage discovery looks for.
+#[derive(Clone, Debug)]
+pub(crate) struct ProviderUsageEnvironment {
+    /// The base provider of a derived one, or its own id.
+    pub(crate) provider: String,
+    pub(crate) label: String,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) configured_env_keys: Vec<String>,
+    pub(crate) launch: UsageLaunch,
+}
+
+/// Whether the user gave the provider, or the one it derives from, its own command.
+fn configures_command(
+    overrides: &BTreeMap<String, paseo_core::config::ProviderOverride>,
+    resolved: &ResolvedProviderConfig,
+) -> bool {
+    [Some(resolved.id.as_str()), resolved.derived_from.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| overrides.get(id))
+        .any(|provider| provider.command.as_ref().is_some_and(|c| !c.is_empty()))
+}
+
+fn usage_launch(
+    overrides: &BTreeMap<String, paseo_core::config::ProviderOverride>,
+    resolved: &ResolvedProviderConfig,
+) -> UsageLaunch {
+    // Paseo's own arguments, such as Codex's `app-server`, are not the user's. ACP commands
+    // include theirs.
+    let own_args = matches!(
+        resolved.kind,
+        ProviderKind::Claude
+            | ProviderKind::Codex
+            | ProviderKind::OpenCode
+            | ProviderKind::Pi
+            | ProviderKind::Omp
+    ) && !configures_command(overrides, resolved);
+    UsageLaunch {
+        command: resolved.program().unwrap_or_default().to_owned(),
+        args: if own_args {
+            Vec::new()
+        } else {
+            resolved.args().to_vec()
+        },
+    }
 }
 
 impl AgentUsageScope {
@@ -927,11 +983,11 @@ impl AgentService {
             (!session.commands.is_closed()).then_some(session.generation)?
         };
         let record = lookup_agent_record(&self.inner, id).await.ok()??;
-        let resolved = provider_registry(&self.inner)
-            .await
-            .ok()?
+        let (overrides, registry) = self.usage_providers().await.ok()?;
+        let resolved = registry
             .into_iter()
             .find(|provider| provider.id == record.provider)?;
+        let launch = usage_launch(&overrides, &resolved);
         let base = resolved.derived_from.as_deref().unwrap_or(&resolved.id);
         let provider = match resolved.kind {
             ProviderKind::Claude
@@ -946,7 +1002,7 @@ impl AgentService {
             | ProviderKind::GenericAcp => return None,
         };
         // Resolved again as a launch would, so the session never keeps a copy of credentials.
-        let mut overrides = if resolved.kind == ProviderKind::Claude {
+        let mut env = if resolved.kind == ProviderKind::Claude {
             claude_provider_for(&self.inner, &record.provider)
                 .await
                 .ok()?
@@ -955,7 +1011,7 @@ impl AgentService {
         } else {
             resolved.env
         };
-        overrides.extend(record.launch_env.clone().unwrap_or_default());
+        env.extend(record.launch_env.clone().unwrap_or_default());
         let config = record.config.as_option();
         Some(AgentUsageScope {
             generation,
@@ -965,8 +1021,78 @@ impl AgentService {
                 .as_ref()
                 .and_then(|runtime| runtime.model.as_option().cloned())
                 .or_else(|| config.and_then(|config| config.model.as_option().cloned())),
-            env: paseo_agent::login_shell::launch_env(overrides),
+            env: paseo_agent::login_shell::launch_env(env),
+            launch,
         })
+    }
+
+    async fn usage_providers(
+        &self,
+    ) -> Result<
+        (
+            BTreeMap<String, paseo_core::config::ProviderOverride>,
+            Vec<ResolvedProviderConfig>,
+        ),
+        String,
+    > {
+        let home = self.inner.paseo_home.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok((
+                read_provider_overrides(&home)?,
+                read_provider_registry(&home)?,
+            ))
+        })
+        .await
+        .map_err(|error| format!("config read task failed: {error}"))?
+    }
+
+    /// Upstream `listProviderEnvironments`.
+    pub(crate) async fn provider_usage_environments(&self) -> Vec<ProviderUsageEnvironment> {
+        let (overrides, registry) = match self.usage_providers().await {
+            Ok(providers) => providers,
+            Err(error) => {
+                eprintln!("usage discovery cannot read the providers: {error}");
+                return Vec::new();
+            }
+        };
+        registry
+            .into_iter()
+            .filter(|provider| {
+                provider.enabled
+                    && (!provider.env.is_empty() || configures_command(&overrides, provider))
+            })
+            .map(|provider| ProviderUsageEnvironment {
+                launch: usage_launch(&overrides, &provider),
+                configured_env_keys: provider.env.keys().cloned().collect(),
+                env: paseo_agent::login_shell::launch_env(provider.env),
+                provider: provider.derived_from.unwrap_or(provider.id),
+                label: provider.label,
+            })
+            .collect()
+    }
+
+    /// Upstream `isProviderActiveForUsage` for every provider at once: the ids that are enabled
+    /// and installed, with the providers they derive from. `None` when that cannot be told.
+    pub(crate) async fn active_usage_providers(&self) -> Option<BTreeSet<String>> {
+        let registry = provider_registry(&self.inner).await.ok()?;
+        // A plugin's provider is registered only while the plugin runs.
+        let plugins = plugin_provider_metadata(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            registry
+                .into_iter()
+                .filter(|provider| {
+                    provider.enabled
+                        && provider.program().is_some_and(|program| {
+                            locate_executable(Path::new(program), &provider.env).is_ok()
+                        })
+                })
+                .flat_map(|provider| [Some(provider.id), provider.derived_from])
+                .flatten()
+                .chain(plugins.into_iter().map(|(_, provider)| provider.id))
+                .collect()
+        })
+        .await
+        .ok()
     }
 
     /// Whether `agent_id` has a live provider session (upstream

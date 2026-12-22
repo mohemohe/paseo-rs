@@ -349,7 +349,8 @@ enum FrameControlEffect {
     InterruptRejected(String),
 }
 
-fn stock_claude_launch(command: &str, args: &[String]) -> bool {
+/// Whether the command is Claude Code itself, with its own settings, rather than a wrapper.
+pub fn stock_claude_launch(command: &str, args: &[String]) -> bool {
     let command = command.trim();
     if command.is_empty() {
         return true;

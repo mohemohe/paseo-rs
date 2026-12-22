@@ -3495,7 +3495,7 @@ async fn handle_usage_list_reports(
 ) {
     let (reports, mut resolved) = tokio::sync::mpsc::unbounded_channel();
     let list = async {
-        let agent = payload.agent_id.as_deref().map(|id| (&services.agent, id));
+        let agent = payload.agent_id.as_deref();
         let report_ids = payload.report_ids.as_deref();
         let force = payload.force_refresh == Some(true);
         // Dropped with this future, which ends the loop below.
@@ -3503,7 +3503,7 @@ async fn handle_usage_list_reports(
         let (outcome, ()) = tokio::join!(
             services
                 .usage
-                .list_reports(report_ids, agent, force, |report| {
+                .list_reports(&services.agent, report_ids, agent, force, |report| {
                     let _ = reports.send(report);
                 }),
             services

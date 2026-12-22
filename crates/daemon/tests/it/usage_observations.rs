@@ -8,6 +8,7 @@ use paseo_daemon::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     sync::{
         Arc,
@@ -45,6 +46,18 @@ impl ClaudeUsageBackend for Backend {
         })
     }
 
+    fn read_credentials_at(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
+        assert!(!locator.contains_key("ACME_TOKEN"), "{locator:?}");
+        let dir = locator.get("CLAUDE_CONFIG_DIR")?;
+        Some(ClaudeCredentials {
+            access_token: format!("test-token-{}", self.scenario.load(Ordering::SeqCst)),
+            account_uuid: Some(dir.trim_start_matches('/').to_owned()),
+            organization_uuid: Some("org".into()),
+            route: json!({"store":"claude","path":dir}).to_string(),
+            ..ClaudeCredentials::default()
+        })
+    }
+
     fn fetch(&self, path: &str, token: &str) -> Result<ClaudeHttpResponse, String> {
         assert_eq!(
             token,
@@ -66,8 +79,9 @@ impl ClaudeUsageBackend for Backend {
             }
             _ => panic!("unexpected endpoint {path}"),
         };
+        let failing = path == "usage" && token == "test-token-6";
         Ok(ClaudeHttpResponse {
-            status: 200,
+            status: if failing { 500 } else { 200 },
             retry_after: None,
             body: body.to_string(),
         })
@@ -436,6 +450,168 @@ async fn exercise_plugin_sources() {
     let mut again = list(&mut socket, json!({"agentId":agent}), None).await;
     again.sort_by_key(|report| report["id"].to_string());
     assert_eq!(again, refreshed);
+    daemon.shutdown().await.unwrap();
+}
+
+/// Each account's label repeats the scope the source received.
+const SCOPE_SOURCES: &str = r#"
+import { z } from "zod";
+export default function contribute(server) {
+  const register = (id, options, key) => server.registerUsageSource({
+    id, label: id, input: z.string(), ...options,
+    async discover(scope) {
+      return key(scope) ? [{ key: key(scope), label: JSON.stringify(scope), input: key(scope) }] : [];
+    },
+    async fetch() { return { status: "error", error: "no quota" }; }
+  });
+  const session = scope => scope.kind === "session" && scope.env.CLAUDE_CONFIG_DIR?.slice(1);
+  const locatorEnvKeys = ["CLAUDE_CONFIG_DIR"];
+  register("owner", { provider: "claude", locatorEnvKeys }, session);
+  register("covers", { providers: ["claude"], locatorEnvKeys }, session);
+  register("undeclared", { providers: ["claude"] }, scope => scope.kind === "session" && "seen");
+  register("codex-only", { providers: ["codex"] }, scope => scope.kind === "global" && "host");
+  return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn host_usage_covers_the_logins_of_configured_providers() {
+    timeout(Duration::from_secs(25), exercise_provider_logins())
+        .await
+        .expect("provider logins timed out");
+}
+
+async fn exercise_provider_logins() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = fake_claude::find().expect("required fake Claude binary");
+    let stock = home
+        .path()
+        .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(&fake, &stock).unwrap();
+    let plugin = home.path().join("scopes");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("paseo-plugin.json"),
+        r#"{"id":"scopes","requirements":{"paseo":">=0.22.0"}}"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("index.server.ts"), SCOPE_SOURCES).unwrap();
+    let provider = |dir: &str, command: Value| {
+        json!({"extends":"claude","label":format!("Claude {dir}"),"command":command,
+               "env":{"CLAUDE_CONFIG_DIR":dir,"ACME_TOKEN":"secret",
+                      "ANTHROPIC_API_KEY":"","ANTHROPIC_AUTH_TOKEN":"",
+                      "CLAUDE_CODE_OAUTH_TOKEN":"","ANTHROPIC_BASE_URL":""}})
+    };
+    let mut off = provider("/off", json!([stock]));
+    off["enabled"] = json!(false);
+    fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {"scopes": {"source": "directory", "path": plugin, "enabled": true}},
+            "agents": {"providers": {
+                "claude": {"command": [stock]},
+                "codex": {"enabled": false},
+                "work": provider("/work", json!([stock, "--chrome"])),
+                "shared": provider("/acct", json!([stock])),
+                "wrapped": provider("/wrapped", json!([fake])),
+                "off": off,
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let backend = Arc::new(Backend::default());
+    let daemon = start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.path().into(),
+            listen: "0".into(),
+        },
+        offline(home.path(), backend.clone()),
+    )
+    .await
+    .unwrap();
+    let mut socket = connect(daemon.local_addr(), "provider-logins").await;
+    let reports = loop {
+        let mut reports = list(&mut socket, json!({}), None).await;
+        if reports.iter().any(|report| report["sourceId"] == "owner") {
+            reports.sort_by_key(|report| report["id"].to_string());
+            break reports;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let ids: Vec<_> = reports.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "claude:acct.org",
+            "claude:work.org",
+            "codex-only:host",
+            "covers:acct",
+            "covers:work",
+            "covers:wrapped",
+            "owner:acct",
+            "owner:work",
+            "owner:wrapped",
+        ]
+    );
+    assert_eq!(reports[1]["report"]["windows"][0]["usedPct"], 12.0);
+    for (report, enabled) in reports.iter().zip([
+        Value::Null,
+        Value::Null,
+        json!(false),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ]) {
+        assert_eq!(report["defaultEnabled"], enabled, "{report}");
+    }
+    let scope = |report: &Value| -> Value {
+        serde_json::from_str(report["account"]["label"].as_str().unwrap()).unwrap()
+    };
+    let covers = scope(&reports[4]);
+    assert_eq!(covers["provider"], "claude");
+    assert_eq!(covers["env"]["CLAUDE_CONFIG_DIR"], "/work");
+    assert_eq!(covers["env"]["ACME_TOKEN"], Value::Null);
+    assert_eq!(covers["launch"], Value::Null);
+    assert_eq!(reports[4]["loginErrors"][0]["harness"], "Claude /work");
+    let owner = scope(&reports[7]);
+    assert_eq!(owner["env"], covers["env"]);
+    assert_eq!(owner["launch"]["command"], json!(stock));
+    assert_eq!(owner["launch"]["args"], json!(["--chrome"]));
+    assert_eq!(owner["launch"]["env"]["ACME_TOKEN"], "secret");
+
+    // A known report is read again from its own store.
+    let selector = json!({"reportIds":["claude:work.org"],"forceRefresh":true});
+    let selected = list(&mut socket, selector, None).await;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0]["report"]["status"], "available");
+
+    // Another login of the account takes over once the host's own expires.
+    let selector = json!({"reportIds":["claude:acct.org"],"forceRefresh":true});
+    backend.scenario.store(4, Ordering::SeqCst);
+    let selected = list(&mut socket, selector.clone(), None).await;
+    assert_eq!(selected[0]["report"]["status"], "available", "{selected:?}");
+    // With every login failing, each failure is reported.
+    backend.scenario.store(6, Ordering::SeqCst);
+    for selector in [selector, json!({"forceRefresh":true})] {
+        let reports = list(&mut socket, selector, None).await;
+        let shared = reports.iter().find(|r| r["id"] == "claude:acct.org");
+        let shared = shared.expect("shared account");
+        assert_eq!(shared["report"]["status"], "error");
+        assert_eq!(shared["lastSuccessful"]["report"]["status"], "available");
+        let harnesses: Vec<_> = shared["loginErrors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["harness"].as_str().unwrap())
+            .collect();
+        assert_eq!(harnesses, ["Claude", "Claude /acct"]);
+    }
     daemon.shutdown().await.unwrap();
 }
 

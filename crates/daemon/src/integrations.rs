@@ -9,6 +9,7 @@
 
 use futures_util::future::BoxFuture;
 use paseo_protocol::{TunnelAvailability, TunnelStability, TunnelTarget};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -430,6 +431,14 @@ pub trait ClaudeUsageBackend: Send + Sync + 'static {
     /// The current Claude Code login, or `None` when there is none to report.
     fn read_credentials(&self) -> Option<ClaudeCredentials>;
 
+    /// The login that Claude Code finds with only the variables in `locator` (`HOME`, `USERPROFILE`,
+    /// `USER`, `CLAUDE_CONFIG_DIR`, `CLAUDE_SECURESTORAGE_CONFIG_DIR`), for a provider configured with
+    /// its own environment. A backend without such logins keeps the default.
+    fn read_credentials_at(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
+        let _ = locator;
+        None
+    }
+
     /// `GET https://api.anthropic.com/api/oauth/<path>` with the login's
     /// bearer token. `Err` is a transport failure (no HTTP status).
     fn fetch(&self, path: &str, access_token: &str) -> Result<ClaudeHttpResponse, String>;
@@ -448,19 +457,11 @@ impl ClaudeUsageBackend for SystemClaudeUsageBackend {
         if suppresses_local_claude_auth(&env) {
             return None;
         }
-        if cfg!(target_os = "macos") {
-            let route = claude_keychain_route(&env);
-            if let Some(credentials) = read_keychain_credentials(&route) {
-                return Some(credentials);
-            }
-        }
-        let path = claude_credentials_path(&env)?;
-        let text = std::fs::read_to_string(&path).ok()?;
-        let route = format!(
-            "{{\"store\":\"claude\",\"path\":{}}}",
-            serde_json::Value::String(path.to_string_lossy().into_owned())
-        );
-        parse_claude_credentials(&text, route)
+        read_local_claude_login(&env)
+    }
+
+    fn read_credentials_at(&self, locator: &BTreeMap<String, String>) -> Option<ClaudeCredentials> {
+        read_local_claude_login(&|key: &str| locator.get(key).cloned())
     }
 
     fn fetch(&self, path: &str, access_token: &str) -> Result<ClaudeHttpResponse, String> {
@@ -548,10 +549,25 @@ fn parse_http_response(raw: &str) -> Option<ClaudeHttpResponse> {
     }
 }
 
-/// Upstream `shouldSuppressLocalClaudeAuth` for a daemon-wide (global) scope:
-/// explicit env tokens or a non-Anthropic endpoint mean the local login is not
+fn read_local_claude_login(env: &dyn Fn(&str) -> Option<String>) -> Option<ClaudeCredentials> {
+    if cfg!(target_os = "macos") {
+        let route = claude_keychain_route(env);
+        if let Some(credentials) = read_keychain_credentials(&route) {
+            return Some(credentials);
+        }
+    }
+    let path = claude_credentials_path(env)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let route = format!(
+        "{{\"store\":\"claude\",\"path\":{}}}",
+        serde_json::Value::String(path.to_string_lossy().into_owned())
+    );
+    parse_claude_credentials(&text, route)
+}
+
+/// Upstream `shouldSuppressLocalClaudeAuth`, apart from its launch check: explicit env tokens or a non-Anthropic endpoint mean the local login is not
 /// the one Claude runs with.
-fn suppresses_local_claude_auth(env: &dyn Fn(&str) -> Option<String>) -> bool {
+pub(crate) fn suppresses_local_claude_auth(env: &dyn Fn(&str) -> Option<String>) -> bool {
     let non_empty = |key: &str| env(key).is_some_and(|value| !value.trim().is_empty());
     if non_empty("CLAUDE_CODE_OAUTH_TOKEN")
         || non_empty("ANTHROPIC_API_KEY")
@@ -661,7 +677,9 @@ fn claude_credentials_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
     if let Some(dir) = env("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(dir).join(".credentials.json"));
     }
-    let home = env("HOME").filter(|value| !value.is_empty())?;
+    let home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| env(key).filter(|value| !value.is_empty()))?;
     Some(
         PathBuf::from(home)
             .join(".claude")

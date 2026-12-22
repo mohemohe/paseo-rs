@@ -5,7 +5,7 @@
 //! its error backoff, transient-backoff grace and manual refresh, and the account usage agents
 //! observe while working. The built-in Claude source stays in [`UsageService`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -29,7 +29,9 @@ use super::{
 };
 use crate::integrations::sha256_hex;
 use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
-use crate::services::agent::{AgentService, AgentUsageScope};
+use crate::services::agent::{
+    AgentService, AgentUsageScope, ProviderUsageEnvironment, UsageLaunch,
+};
 use crate::services::plugin::PluginService;
 use crate::services::workspace::iso8601_to_unix_ms;
 
@@ -75,6 +77,8 @@ struct DiscoveredAccount {
     label: Option<String>,
     #[serde(default)]
     harness: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
     input: Value,
     #[serde(default)]
     report: Option<UsageEntryReport>,
@@ -89,10 +93,11 @@ fn parse_accounts(value: Value) -> Result<Vec<DiscoveredAccount>, String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     };
-    match accounts
-        .iter()
-        .find(|account| !valid_key(&account.key) || account.harness.as_deref() == Some(""))
-    {
+    match accounts.iter().find(|account| {
+        !valid_key(&account.key)
+            || account.harness.as_deref() == Some("")
+            || account.provider.as_deref() == Some("")
+    }) {
         Some(account) => Err(format!("Invalid usage account: {:?}", account.key)),
         None => Ok(accounts),
     }
@@ -102,6 +107,8 @@ fn parse_accounts(value: Value) -> Result<Vec<DiscoveredAccount>, String> {
 struct Login {
     input: Value,
     harness: String,
+    /// The provider the login belongs to, when the source names it.
+    provider: Option<String>,
 }
 
 /// An account: every login that leads to it, in fallback order.
@@ -115,13 +122,30 @@ struct KnownReport {
 impl KnownReport {
     fn add_login(&mut self, login: Login) {
         let input = canonical_json(&login.input);
-        if !self
+        match self
+            .logins
+            .iter_mut()
+            .find(|known| canonical_json(&known.input) == input)
+        {
+            None => self.logins.push(login),
+            Some(known) if known.provider.is_none() => known.provider = login.provider,
+            Some(_) => {}
+        }
+    }
+
+    /// Upstream `resolveDefaultEnabled`: `Some(false)` when none of the account's providers is
+    /// enabled and installed, so clients start with it hidden.
+    fn default_enabled(&self, active: Option<&BTreeSet<String>>) -> Option<bool> {
+        let active = active?;
+        let mut hinted: Vec<_> = self
             .logins
             .iter()
-            .any(|known| canonical_json(&known.input) == input)
-        {
-            self.logins.push(login);
+            .filter_map(|login| login.provider.as_ref())
+            .collect();
+        if hinted.is_empty() {
+            hinted.extend(self.source.metadata.providers.iter().flatten());
         }
+        (!hinted.is_empty() && !hinted.into_iter().any(|id| active.contains(id))).then_some(false)
     }
 
     /// Upstream `resultKey`: a manual result belongs to the account, others to its logins.
@@ -168,7 +192,8 @@ impl KnownReport {
     }
 }
 
-fn session_scope(session: &AgentUsageScope) -> Value {
+/// Only the source that owns the provider receives its launch.
+fn session_scope(source: &PluginUsageSource, session: &AgentUsageScope) -> Value {
     let mut scope = json!({
         "kind": "session",
         "provider": session.provider,
@@ -177,7 +202,107 @@ fn session_scope(session: &AgentUsageScope) -> Value {
     if let Some(model) = &session.model {
         scope["model"] = json!(model);
     }
+    if source.metadata.provider.as_ref() == Some(&session.provider) {
+        scope["launch"] = launch_scope(&session.launch, &session.env);
+    }
     scope
+}
+
+fn launch_scope(launch: &UsageLaunch, env: &BTreeMap<String, String>) -> Value {
+    json!({"command": launch.command, "args": launch.args, "env": env})
+}
+
+/// Upstream `BASE_USAGE_DISCOVERY_LOCATOR_ENV_KEYS`.
+const BASE_LOCATOR_ENV_KEYS: [&str; 7] = [
+    "HOME",
+    "USERPROFILE",
+    "USER",
+    "APPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// Upstream `selectProviderUsageEnv`: the variables that locate a login, so a source never sees
+/// the provider's tokens. `None` when the provider configures none of them.
+fn locator_env(
+    source: &PluginUsageSource,
+    environment: &ProviderUsageEnvironment,
+) -> Option<BTreeMap<String, String>> {
+    let allowed = |key: &str| {
+        BASE_LOCATOR_ENV_KEYS.contains(&key)
+            || source
+                .metadata
+                .locator_env_keys
+                .iter()
+                .flatten()
+                .any(|declared| declared == key)
+    };
+    environment
+        .configured_env_keys
+        .iter()
+        .any(|key| allowed(key))
+        .then(|| {
+            environment
+                .env
+                .iter()
+                .filter(|(key, _)| allowed(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+}
+
+/// One discovery call of a source.
+struct Discovery {
+    key: ScopeKey,
+    scope: Value,
+    /// Names the logins after the configured provider they were found through.
+    harness: Option<String>,
+}
+
+/// Upstream `resolveHostScopes`: the host's own logins, then those of each configured provider
+/// the source covers.
+fn host_scopes(
+    source: &PluginUsageSource,
+    environments: &[ProviderUsageEnvironment],
+) -> Vec<Discovery> {
+    let mut scopes = vec![Discovery {
+        key: ScopeKey::Host,
+        scope: json!({"kind": "global"}),
+        harness: None,
+    }];
+    for environment in environments {
+        let owner = source.metadata.provider.as_ref() == Some(&environment.provider);
+        let covers = source
+            .metadata
+            .providers
+            .iter()
+            .flatten()
+            .any(|id| *id == environment.provider);
+        let env = locator_env(source, environment);
+        if !owner && (!covers || env.is_none()) {
+            continue;
+        }
+        let mut scope = json!({
+            "kind": "session",
+            "provider": environment.provider,
+            "env": env.unwrap_or_default(),
+        });
+        if owner {
+            scope["launch"] = launch_scope(&environment.launch, &environment.env);
+        }
+        // The launch carries the provider's environment: keep its digest only.
+        let digest = sha256_hex(canonical_json(&scope).as_bytes());
+        let key = ScopeKey::Provider(format!("{}:{digest}", source.id()));
+        if scopes.iter().all(|known| known.key != key) {
+            scopes.push(Discovery {
+                key,
+                scope,
+                harness: Some(environment.label.clone()),
+            });
+        }
+    }
+    scopes
 }
 
 type Reports = BTreeMap<String, KnownReport>;
@@ -291,6 +416,8 @@ impl Backoff {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ScopeKey {
     Host,
+    /// A configured provider's own environment, for one source.
+    Provider(String),
     Agent(String),
 }
 
@@ -338,6 +465,38 @@ impl State {
         self.successful.retain(|key, _| active.contains(key));
         self.failures.retain(|key, _| active.contains(key));
         self.backoff.retain(|key, _| active.contains(key));
+    }
+
+    /// Starts the scope over when it belongs to another session.
+    fn open_scope(&mut self, key: &ScopeKey, identity: &str) {
+        if self
+            .scopes
+            .get(key)
+            .is_none_or(|stored| stored.identity != identity)
+        {
+            self.scopes.insert(
+                key.clone(),
+                ScopeReports {
+                    identity: identity.to_owned(),
+                    reports: Reports::new(),
+                },
+            );
+        }
+    }
+
+    /// Replaces the source's accounts in the scope; `false` when the scope is gone.
+    fn store(
+        &mut self,
+        key: &ScopeKey,
+        source: &Arc<PluginUsageSource>,
+        reports: &Reports,
+    ) -> bool {
+        let Some(stored) = self.scopes.get_mut(key) else {
+            return false;
+        };
+        stored.reports.retain(|_, known| known.source != *source);
+        stored.reports.extend(reports.clone());
+        true
     }
 
     /// Every scope's accounts, the host's logins first.
@@ -704,9 +863,14 @@ impl PluginUsageService {
                 }
             }
         }
-        let mut scope = session_scope(&session);
+        let mut scope = session_scope(source, &session);
         scope["offline"] = json!(true);
-        let (reports, _) = self.discover(source, &scope_key, &scope, false).await;
+        let discovery = Discovery {
+            key: scope_key,
+            scope,
+            harness: None,
+        };
+        let (reports, _) = self.discover(source, &discovery, false).await;
         let scope = ScopeReports { identity, reports };
         let found = ids(&scope);
         // An empty result is asked again, because the login may be rotating.
@@ -739,18 +903,27 @@ impl PluginUsageService {
     pub(crate) async fn list_reports(
         &self,
         report_ids: Option<&[String]>,
-        agent: Option<(&AgentService, &str)>,
+        agent_id: Option<&str>,
         force_refresh: bool,
         on_report: impl Fn(UsageReportEntry),
     ) {
-        if !self.inner.usage.is_enabled() || agent.is_some() && report_ids.is_some() {
+        if !self.inner.usage.is_enabled() || agent_id.is_some() && report_ids.is_some() {
             return;
         }
         let sources = self.sources();
         self.state().retain_sources(&sources);
+        if sources.is_empty() {
+            return;
+        }
+        let agents = &self.inner.agents;
         if let Some(ids) = report_ids {
             let mut reports = self.state().known();
             reports.retain(|id, _| ids.contains(id));
+            let active = agents.active_usage_providers().await;
+            let on_report = |known: &KnownReport, mut entry: UsageReportEntry| {
+                entry.default_enabled = known.default_enabled(active.as_ref());
+                on_report(entry);
+            };
             self.fetch_all(
                 reports,
                 &DiscoveredReports::new(),
@@ -760,79 +933,119 @@ impl PluginUsageService {
             .await;
             return;
         }
-        let (key, session) = match agent {
-            None => (ScopeKey::Host, None),
-            Some((agents, id)) => {
-                let key = ScopeKey::Agent(id.to_owned());
-                let Some(session) = agents.usage_scope(id).await else {
-                    self.state().scopes.remove(&key);
-                    return;
-                };
-                (key, Some(session))
-            }
-        };
-        let identity = session.as_ref().map(AgentUsageScope::identity);
-        let scope = session
-            .as_ref()
-            .map_or_else(|| json!({"kind": "global"}), session_scope);
-        {
-            // A resumed agent may use another login, so only its own session's accounts count.
-            let identity = identity.clone().unwrap_or_default();
-            let mut state = self.state();
-            if state
-                .scopes
-                .get(&key)
-                .is_none_or(|stored| stored.identity != identity)
-            {
-                state.scopes.insert(
-                    key.clone(),
-                    ScopeReports {
-                        identity,
-                        reports: Reports::new(),
-                    },
-                );
-            }
+        if let Some(id) = agent_id {
+            self.list_agent_reports(&sources, id, force_refresh, &on_report)
+                .await;
+        } else {
+            self.list_host_reports(&sources, force_refresh, &on_report)
+                .await;
         }
+    }
+
+    async fn list_agent_reports(
+        &self,
+        sources: &[Arc<PluginUsageSource>],
+        id: &str,
+        force_refresh: bool,
+        on_report: &impl Fn(UsageReportEntry),
+    ) {
+        let agents = &self.inner.agents;
+        let key = ScopeKey::Agent(id.to_owned());
+        let Some(session) = agents.usage_scope(id).await else {
+            self.state().scopes.remove(&key);
+            return;
+        };
+        let identity = session.identity();
+        // A resumed agent may use another login, so only its own session's accounts count.
+        self.state().open_scope(&key, &identity);
         // Each source streams on its own, so a slow one never delays the others.
         join_all(sources.iter().map(|source| async {
-            let (reports, discovered) = self.discover(source, &key, &scope, force_refresh).await;
-            if let Some((agents, id)) = agent
-                && agents
-                    .usage_scope(id)
-                    .await
-                    .as_ref()
-                    .map(AgentUsageScope::identity)
-                    != identity
+            let discovery = Discovery {
+                key: key.clone(),
+                scope: session_scope(source, &session),
+                harness: None,
+            };
+            let (reports, discovered) = self.discover(source, &discovery, force_refresh).await;
+            let current = agents.usage_scope(id).await;
+            if current.is_none_or(|session| session.identity() != identity)
+                || !self.state().store(&key, source, &reports)
             {
                 return;
             }
-            let reports = {
-                let mut state = self.state();
-                let Some(stored) = state.scopes.get_mut(&key) else {
-                    return;
-                };
-                stored.reports.retain(|_, known| known.source != *source);
-                stored.reports.extend(reports.clone());
-                match key {
-                    ScopeKey::Agent(_) => reports,
-                    ScopeKey::Host => {
+            self.fetch_all(reports, &discovered, force_refresh, &|_, entry| {
+                on_report(entry);
+            })
+            .await;
+        }))
+        .await;
+    }
+
+    async fn list_host_reports(
+        &self,
+        sources: &[Arc<PluginUsageSource>],
+        force_refresh: bool,
+        on_report: &impl Fn(UsageReportEntry),
+    ) {
+        let agents = &self.inner.agents;
+        let (environments, active) = tokio::join!(
+            agents.provider_usage_environments(),
+            agents.active_usage_providers()
+        );
+        let discoveries: Vec<_> = sources
+            .iter()
+            .map(|source| host_scopes(source, &environments))
+            .collect();
+        {
+            let keys: Vec<_> = discoveries.iter().flatten().map(|d| &d.key).collect();
+            let mut state = self.state();
+            state
+                .scopes
+                .retain(|key, _| !matches!(key, ScopeKey::Provider(_)) || keys.contains(&key));
+            for key in keys {
+                state.open_scope(key, "");
+            }
+        }
+        let on_report = |known: &KnownReport, mut entry: UsageReportEntry| {
+            entry.default_enabled = known.default_enabled(active.as_ref());
+            on_report(entry);
+        };
+        join_all(
+            sources
+                .iter()
+                .zip(&discoveries)
+                .map(|(source, discoveries)| async {
+                    let found = join_all(
+                        discoveries
+                            .iter()
+                            .map(|discovery| self.discover(source, discovery, force_refresh)),
+                    )
+                    .await;
+                    let mut discovered = DiscoveredReports::new();
+                    let known = {
+                        let mut state = self.state();
+                        for (discovery, (reports, own)) in discoveries.iter().zip(found) {
+                            state.store(&discovery.key, source, &reports);
+                            discovered.extend(own);
+                        }
                         let mut known = state.known();
                         known.retain(|_, known| known.source == *source);
                         known
-                    }
-                }
-            };
-            self.fetch_all(reports, &discovered, force_refresh, &on_report)
-                .await;
-        }))
+                    };
+                    self.fetch_all(known, &discovered, force_refresh, &on_report)
+                        .await;
+                }),
+        )
         .await;
     }
 
     async fn discover(
         &self,
         source: &Arc<PluginUsageSource>,
-        scope_key: &ScopeKey,
-        scope: &Value,
+        Discovery {
+            key: scope_key,
+            scope,
+            harness,
+        }: &Discovery,
         force_refresh: bool,
     ) -> (Reports, DiscoveredReports) {
         // The scope carries the agent's environment: keep its digest only.
@@ -881,9 +1094,11 @@ impl PluginUsageService {
             }
             let login = Login {
                 input: account.input,
-                harness: account
-                    .harness
+                harness: harness
+                    .clone()
+                    .or(account.harness)
                     .unwrap_or_else(|| source.metadata.label.clone()),
+                provider: account.provider,
             };
             reports
                 .entry(format!("{}:{}", source.id(), account.key))
@@ -902,16 +1117,17 @@ impl PluginUsageService {
         reports: Reports,
         discovered: &DiscoveredReports,
         force_refresh: bool,
-        on_report: &impl Fn(UsageReportEntry),
+        on_report: &impl Fn(&KnownReport, UsageReportEntry),
     ) {
         let mut fetches = reports
             .iter()
             .map(|(id, known)| async move {
-                known.present(self.fetch_entry(id, known, discovered, force_refresh).await)
+                let entry = self.fetch_entry(id, known, discovered, force_refresh).await;
+                (known, known.present(entry))
             })
             .collect::<FuturesUnordered<_>>();
-        while let Some(entry) = fetches.next().await {
-            on_report(entry);
+        while let Some((known, entry)) = fetches.next().await {
+            on_report(known, entry);
         }
     }
 
@@ -1129,6 +1345,7 @@ mod tests {
             known.add_login(Login {
                 input: input.clone(),
                 harness: "Acme CLI".into(),
+                provider: None,
             });
         }
         known

@@ -78,6 +78,7 @@ pub use rewind::{
 };
 pub use session::{
     ClaudeAgentSession, ClaudeProcessState, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, SdkMcpHandler,
+    stock_claude_launch,
 };
 pub use structured_generation::{
     StructuredGenerationError, StructuredGenerationRequest, StructuredGenerationSpec,
