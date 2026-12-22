@@ -12,6 +12,10 @@ use std::collections::BTreeMap;
 pub struct RuntimePluginBundle {
     pub plugin_id: String,
     pub server: RuntimeModuleGraph,
+    /// True when the server graph uses Node.js built-ins or server SDK
+    /// capabilities that need the Node-compatible host process.
+    #[serde(default)]
+    pub requires_node: bool,
 }
 
 impl RuntimePluginBundle {
@@ -20,9 +24,17 @@ impl RuntimePluginBundle {
             .server
             .as_ref()
             .ok_or(PluginError::MissingServerEntry)?;
+        let server = RuntimeModuleGraph::from_server_module_graph(server)?;
+        let requires_node = server.modules.values().any(|module| {
+            module.resolved_imports.values().any(|target| match target {
+                RuntimeModuleSpecifier::Host(specifier) => is_node_host_specifier(specifier),
+                RuntimeModuleSpecifier::Local(_) => false,
+            })
+        });
         Ok(Self {
             plugin_id: plugin.manifest.id.to_string(),
-            server: RuntimeModuleGraph::from_server_module_graph(server)?,
+            server,
+            requires_node,
         })
     }
 }
@@ -135,4 +147,57 @@ pub struct RpcMethodDescriptor {
     pub output: PluginSchemaShape,
     #[serde(default)]
     pub subscription: bool,
+}
+
+fn is_node_host_specifier(specifier: &str) -> bool {
+    specifier.starts_with("node:")
+        || matches!(
+            specifier,
+            "@getpaseo/plugin/server"
+                | "@getpaseo/plugin/server/provider"
+                | "@getpaseo/plugin/server/usage"
+                | "@getpaseo/plugin/server/acp"
+        )
+        || matches!(
+            specifier.split('/').next().unwrap_or(specifier),
+            "assert"
+                | "buffer"
+                | "child_process"
+                | "cluster"
+                | "console"
+                | "constants"
+                | "crypto"
+                | "dgram"
+                | "diagnostics_channel"
+                | "dns"
+                | "domain"
+                | "events"
+                | "fs"
+                | "http"
+                | "http2"
+                | "https"
+                | "inspector"
+                | "module"
+                | "net"
+                | "os"
+                | "path"
+                | "perf_hooks"
+                | "process"
+                | "punycode"
+                | "querystring"
+                | "readline"
+                | "repl"
+                | "stream"
+                | "string_decoder"
+                | "sys"
+                | "timers"
+                | "tls"
+                | "tty"
+                | "url"
+                | "util"
+                | "v8"
+                | "vm"
+                | "worker_threads"
+                | "zlib"
+        )
 }

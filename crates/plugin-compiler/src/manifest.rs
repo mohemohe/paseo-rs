@@ -72,20 +72,6 @@ pub(crate) fn read_manifest(
         }));
     }
 
-    // Upstream treats a missing `requirements.paseo` as the pre-0.8 legacy
-    // compatibility range. Paseo-rs must not silently execute that legacy shape.
-    if manifest
-        .requirements
-        .as_ref()
-        .and_then(|requirements| requirements.paseo.as_ref())
-        .is_none()
-    {
-        return Err(CompileError::Manifest(ManifestError {
-            path,
-            kind: ManifestErrorKind::LegacyRequirements,
-        }));
-    }
-
     // `build` is intentionally only parsed and retained. This compiler has no
     // process-spawning facility and never executes manifest build commands.
     if let Some(build) = &mut manifest.build {

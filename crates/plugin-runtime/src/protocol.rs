@@ -2,6 +2,7 @@ use crate::{PluginError, PluginLogEntry, RpcMethodDescriptor, RuntimePluginBundl
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LifecycleCapabilities {
@@ -14,6 +15,51 @@ pub struct WorktreeManagerCapabilities {
     pub create: bool,
     pub remove: bool,
     pub restore: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginProviderInstallationMetadata {
+    pub install_url: Option<String>,
+    pub update_url: Option<String>,
+    pub has_inspect: bool,
+    pub has_check_for_updates: bool,
+    pub has_update: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginProviderMetadata {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub icon_path: Option<String>,
+    pub docs_url: Option<String>,
+    pub requires_configuration: Option<bool>,
+    pub catalog_refresh: Option<String>,
+    pub has_catalog_cache_key: bool,
+    pub has_status: bool,
+    pub installation: Option<PluginProviderInstallationMetadata>,
+    pub command: Option<Vec<String>>,
+    pub launch_wrap: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginUsageSourceMetadata {
+    pub id: String,
+    pub label: String,
+    pub provider: Option<String>,
+    pub providers: Option<Vec<String>>,
+    pub locator_env_keys: Option<Vec<String>>,
+    pub icon: Option<String>,
+    pub refresh: Option<String>,
+    pub cache_ttl_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginTunnelProviderMetadata {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub docs_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +100,11 @@ pub enum PluginHostCommand {
         protocol: String,
         plugin_id: String,
         bundle: RuntimePluginBundle,
+        /// Host-scoped settings storage for this plugin,
+        /// `<paseo_home>/plugin-settings/<pluginId>`. Without it,
+        /// `registerSettings` fails like upstream's plugin process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings_directory: Option<PathBuf>,
     },
     #[serde(rename = "hook.cancel")]
     HookCancel {
@@ -154,6 +205,74 @@ pub enum PluginHostCommand {
         subscription_id: u64,
         error: Option<String>,
     },
+    #[serde(rename = "provider.status")]
+    ProviderStatus {
+        request_id: u64,
+        provider_id: String,
+        request: Value,
+    },
+    #[serde(rename = "provider.installation.inspect")]
+    ProviderInstallationInspect {
+        request_id: u64,
+        provider_id: String,
+        request: Value,
+    },
+    #[serde(rename = "provider.installation.check_updates")]
+    ProviderInstallationCheckUpdates {
+        request_id: u64,
+        provider_id: String,
+        request: Value,
+    },
+    #[serde(rename = "provider.installation.update")]
+    ProviderInstallationUpdate {
+        request_id: u64,
+        provider_id: String,
+        request: Value,
+    },
+    #[serde(rename = "provider.installation.cancel")]
+    ProviderInstallationCancel {
+        request_id: u64,
+    },
+    #[serde(rename = "provider.catalog_key")]
+    ProviderCatalogKey {
+        request_id: u64,
+        provider_id: String,
+        options: Value,
+    },
+    #[serde(rename = "provider.catalog")]
+    ProviderCatalog {
+        request_id: u64,
+        provider_id: String,
+        options: Value,
+    },
+    #[serde(rename = "provider.connect")]
+    ProviderConnect {
+        connection_id: String,
+        provider_id: String,
+        request: Value,
+    },
+    #[serde(rename = "provider.send")]
+    ProviderSend {
+        connection_id: String,
+        acceptance_id: String,
+        input: Value,
+    },
+    #[serde(rename = "provider.close")]
+    ProviderClose {
+        connection_id: String,
+    },
+    #[serde(rename = "usage.fetch")]
+    UsageFetch {
+        request_id: u64,
+        source_id: String,
+        input: Value,
+    },
+    #[serde(rename = "usage.discover")]
+    UsageDiscover {
+        request_id: u64,
+        source_id: String,
+        scope: Value,
+    },
     Release {
         subscription_id: u64,
     },
@@ -164,10 +283,19 @@ pub enum PluginHostCommand {
 
 impl PluginHostCommand {
     pub fn initialize(plugin_id: impl Into<String>, bundle: RuntimePluginBundle) -> Self {
+        Self::initialize_with_settings_directory(plugin_id, bundle, None)
+    }
+
+    pub fn initialize_with_settings_directory(
+        plugin_id: impl Into<String>,
+        bundle: RuntimePluginBundle,
+        settings_directory: Option<PathBuf>,
+    ) -> Self {
         Self::Initialize {
             protocol: PLUGIN_HOST_PROTOCOL.to_owned(),
             plugin_id: plugin_id.into(),
             bundle,
+            settings_directory,
         }
     }
 }
@@ -240,6 +368,12 @@ pub enum PluginHostEvent {
         methods: Vec<RpcMethodDescriptor>,
         #[serde(default)]
         lifecycle: LifecycleCapabilities,
+        #[serde(default)]
+        providers: Vec<PluginProviderMetadata>,
+        #[serde(default)]
+        usage_sources: Vec<PluginUsageSourceMetadata>,
+        #[serde(default)]
+        tunnel_providers: Vec<PluginTunnelProviderMetadata>,
     },
     LifecycleChanged {
         lifecycle: LifecycleCapabilities,
@@ -317,6 +451,44 @@ pub enum PluginHostEvent {
     SubscriptionClosed {
         subscription_id: u64,
         error: Option<String>,
+    },
+    ProviderInstallationReport {
+        request_id: u64,
+        report: Value,
+    },
+    ProviderConnected {
+        connection_id: String,
+        version: u32,
+        capabilities: Vec<String>,
+    },
+    ProviderConnectFailed {
+        connection_id: String,
+        error: String,
+    },
+    ProviderAccepted {
+        connection_id: String,
+        acceptance_id: String,
+    },
+    ProviderRejected {
+        connection_id: String,
+        acceptance_id: String,
+        error: String,
+    },
+    ProviderEvent {
+        connection_id: String,
+        event: Value,
+    },
+    ProviderClosed {
+        connection_id: String,
+        error: Option<String>,
+    },
+    TunnelProvidersChanged {
+        tunnel_providers: Vec<PluginTunnelProviderMetadata>,
+    },
+    /// A host-scoped settings file was saved, reset or migrated.
+    #[serde(rename = "settings.changed")]
+    SettingsChanged {
+        settings_id: String,
     },
     Error {
         request_id: Option<u64>,

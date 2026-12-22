@@ -20,6 +20,7 @@ struct FakeHost {
     agents_invocations: Mutex<Vec<AgentListInvocation>>,
     rpc_calls: Mutex<Vec<RpcCall>>,
     cancelled_agents: Mutex<Vec<u64>>,
+    copied: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -138,6 +139,14 @@ impl PluginClientHost for FakeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(operation_id);
+    }
+
+    fn copy_text(&self, text: &str) -> Result<(), String> {
+        self.copied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(text.to_owned());
+        Ok(())
     }
 }
 
@@ -423,20 +432,23 @@ fn agent_subscription_drives_pills_open_panel_and_cleanup_abort() {
         PluginAgent {
             id: "agent-1".to_owned(),
             workspace_id: Some("workspace-1".to_owned()),
+            ..Default::default()
         },
         PluginAgent {
             id: "detached".to_owned(),
             workspace_id: None,
+            ..Default::default()
         },
     ]);
     runtime.render_workspace_panel("counter", input()).unwrap();
     assert_eq!(runtime.contributions().composer_pills.len(), 1);
 
     host.sink().update(PluginAgentUpdate::Upsert {
-        agent: PluginAgent {
+        agent: Box::new(PluginAgent {
             id: "agent-2".to_owned(),
             workspace_id: Some("workspace-1".to_owned()),
-        },
+            ..Default::default()
+        }),
     });
     runtime.render_workspace_panel("counter", input()).unwrap();
     assert_eq!(runtime.contributions().composer_pills.len(), 2);
@@ -465,10 +477,11 @@ fn agent_subscription_drives_pills_open_panel_and_cleanup_abort() {
     assert!(runtime.contributions().composer_pills.is_empty());
     assert_eq!(host.agent_cancellations(), 1);
     host.sink().update(PluginAgentUpdate::Upsert {
-        agent: PluginAgent {
+        agent: Box::new(PluginAgent {
             id: "late".to_owned(),
             workspace_id: Some("workspace-1".to_owned()),
-        },
+            ..Default::default()
+        }),
     });
     assert!(runtime.contributions().composer_pills.is_empty());
 }
@@ -979,6 +992,7 @@ fn failed_agents_list_rejects_and_late_events_are_not_buffered() {
     host.sink().snapshot(vec![PluginAgent {
         id: "late-agent".to_owned(),
         workspace_id: Some("workspace-1".to_owned()),
+        ..Default::default()
     }]);
     runtime
         .render_workspace_panel("counter", input())
@@ -1631,6 +1645,54 @@ fn use_rpc_preserves_undefined_and_null_inputs() {
             ("inspect".into(), None),
             ("inspect".into(), Some(Value::Null))
         ]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn use_rpc_identity_stays_stable_and_effects_do_not_reload() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { useRpc } from "@getpaseo/plugin/client";
+        import { createElement, useCallback, useEffect, useState } from "react";
+        import { z } from "zod";
+        const view = defineRpc({
+            name: "models.view",
+            input: z.object({}),
+            output: z.object({ value: z.string() }),
+        });
+        export default function contribute(client) {
+            function Panel() {
+                const fetchView = useRpc(view);
+                const [value, setValue] = useState("loading");
+                const load = useCallback(async () => {
+                    const result = await fetchView({});
+                    setValue(result.value);
+                }, [fetchView]);
+                useEffect(() => { void load(); }, [load]);
+                return createElement("Text", null, value);
+            }
+            client.addWorkspacePanel({
+                id: "models", title: "Models", locations: ["workspace"], Component: Panel,
+            });
+            return () => {};
+        }"#,
+        host.clone(),
+    )
+    .unwrap();
+    let initial = runtime.render_workspace_panel("models", input()).unwrap();
+    assert_eq!(texts(&initial), ["loading"]);
+    assert_eq!(host.rpc_inputs().len(), 1, "effect should load once");
+    host.complete_rpc(Ok(json!({"value": "loaded"})));
+    let loaded = runtime
+        .render_workspace_panel("models", input())
+        .expect("RPC completion barrier");
+    assert_eq!(texts(&loaded), ["loaded"]);
+    assert!(
+        host.rpc_inputs().is_empty(),
+        "stable useRpc must not retrigger the effect: {:?}",
+        host.rpc_inputs()
     );
     runtime.shutdown().unwrap();
 }
@@ -3700,6 +3762,36 @@ fn catalog_esbuild_factory_loads_client_hosts_and_default_getter() {
 }
 
 #[test]
+fn catalog_factory_accepts_using_as_an_ordinary_identifier() {
+    let source = r#"(function(require) {
+        const jsx_runtime = require("react/jsx-runtime");
+        const native = require("react-native");
+        function contribute(client) {
+            const using = 2;
+            const label = using > 0 ? `${using} agents` : "none";
+            return client.addSettingsScreen({
+                id: "router",
+                title: "Model Router",
+                Component: () => (0, jsx_runtime.jsx)(native.Text, { children: label })
+            });
+        }
+        return { default: contribute };
+    })"#;
+    let runtime = start_catalog(source, Arc::default()).unwrap();
+    assert_eq!(
+        runtime.contributions().settings_screens,
+        [crate::types::SettingsScreenContribution {
+            id: "router".into(),
+            title: "Model Router".into(),
+            icon: None,
+        }]
+    );
+    let tree = runtime.render_settings_screen("router", input()).unwrap();
+    assert_eq!(texts(&tree), ["2 agents"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn catalog_factory_rejects_unknown_hosts_and_missing_setup_or_cleanup() {
     assert!(matches!(
         start_catalog(r#"(require => require("node:fs"))"#, Arc::default()),
@@ -3868,6 +3960,150 @@ fn host_settings_report_unavailable_rpc() {
 }
 
 #[test]
+fn host_settings_reload_when_notified_of_a_change() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { defineSettings } from "@getpaseo/plugin";
+        import { useSettings } from "@getpaseo/plugin/client";
+        import { createElement } from "react";
+        import { z } from "zod";
+        const display = defineSettings({id: "display", version: 1, scope: "host",
+            schema: z.object({title: z.string()})});
+        export default client => {
+            client.addWorkspacePanel({id:"prefs", title:"Prefs", Component() {
+                const s = useSettings(display);
+                return createElement("Text", null, s.status === "ready" ? s.values.title : s.status);
+            }});
+            return () => {};
+        }"#,
+        host.clone(),
+    )
+    .unwrap();
+    let render = || texts(&runtime.render_workspace_panel("prefs", input()).unwrap());
+    let ready =
+        |title: &str| json!({"status": "ready", "revision": title, "values": {"title": title}});
+    assert_eq!(render(), ["loading"]);
+    assert_eq!(host.rpc_inputs().len(), 1);
+    host.complete_rpc(Ok(ready("One")));
+    assert_eq!(render(), ["One"]);
+
+    // `complete_rpc` takes the pending call, so only new reads remain queued.
+    runtime.notify_settings_changed("other").unwrap();
+    assert_eq!(render(), ["One"]);
+    assert!(host.rpc_inputs().is_empty());
+
+    runtime.notify_settings_changed("display").unwrap();
+    assert_eq!(render(), ["One"]);
+    let calls = host.rpc_inputs();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "settings.display.read");
+    host.complete_rpc(Ok(ready("Two")));
+    assert_eq!(render(), ["Two"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn open_settings_requests_a_registered_settings_screen() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            client.addSettingsScreen({id: "display", title: "Display", Component() { return null; }});
+            client.addCommandCenterItem({id: "open", title: "Open",
+                onSelect({ openSettings }) { openSettings("display"); }});
+            client.addCommandCenterItem({id: "missing", title: "Missing",
+                onSelect({ openSettings }) { openSettings("general"); }});
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    runtime.drain_events();
+    runtime.select_command_center_item("open").unwrap();
+    let events = runtime.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            PluginUiEvent::OpenSettingsRequested { screen_id } if screen_id == "display"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PluginUiEvent::OpenScreenRequested { .. }))
+    );
+    let error = runtime.select_command_center_item("missing").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Plugin settings screen is unavailable: general"),
+        "{error}"
+    );
+    assert!(
+        !runtime
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, PluginUiEvent::OpenSettingsRequested { .. }))
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn translation_messages_are_accepted_wherever_plugin_text_is() {
+    let runtime = start_synthetic(
+        r#"import { defineTranslations } from "@getpaseo/plugin/client";
+        const messages = defineTranslations({resources: {
+            en: {title: "Notes", greeting: {named: "Hello {{name}}"}},
+            ja: {title: "ノート"},
+        }});
+        const title = messages.message("title");
+        const Component = () => null;
+        export default client => {
+            client.addScreen({id: "notes", title, Component});
+            client.addScreen({id: "dynamic", title: () => messages.message("title"), Component});
+            client.addSidebarHeaderItem({id: "notes", title, Component});
+            client.addWorkspacePanel({id: "panel", title: messages.message("greeting.named", {name: "Ada"}), Component});
+            client.addSettingsScreen({id: "notes", title, Component});
+            client.addCommandCenterItem({id: "missing", title: messages.message("missing.key"), onSelect() {}});
+            client.addAction({id: "act", title, context: "global"});
+            client.addSlashCommand({name: "notes", description: title, context: "workspace", onSubmit() {}});
+            for (const bad of [{}, 42]) {
+                try {
+                    client.addSettingsScreen({id: "bad", title: bad, Component});
+                    throw new Error("unexpected success");
+                } catch (error) {
+                    if (!String(error).includes("Invalid settings screen: bad")) throw error;
+                }
+            }
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let contributions = runtime.contributions();
+    let screen = |id: &str| {
+        contributions
+            .screens
+            .iter()
+            .find(|screen| screen.id == id)
+            .unwrap()
+            .title
+            .clone()
+    };
+    assert_eq!(screen("notes").as_deref(), Some("Notes"));
+    assert_eq!(screen("dynamic"), None);
+    assert_eq!(
+        runtime
+            .resolve_screen_title("dynamic", BTreeMap::new())
+            .unwrap(),
+        "Notes"
+    );
+    assert_eq!(contributions.sidebar_header_items[0].title, "Notes");
+    assert_eq!(contributions.workspace_panels[0].title, "Hello Ada");
+    assert_eq!(contributions.settings_screens[0].title, "Notes");
+    assert_eq!(contributions.settings_screens.len(), 1);
+    assert_eq!(contributions.command_center_items[0].title, "missing.key");
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn settings_screens_validate_registration_and_preserve_order() {
     let runtime = start_synthetic(
         r#"export default function contribute(client) {
@@ -3982,6 +4218,48 @@ fn settings_screen_dispatch_is_scoped_to_the_mounted_instance() {
             .unwrap()
             .instance_id,
         panel.instance_id
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn settings_section_neutralizes_its_trailing_react_node() {
+    let runtime = start_synthetic(
+        r#"import { SettingsSection } from "@getpaseo/plugin/client/ui";
+        import { createElement as h } from "react";
+        export default function contribute(client) {
+            return client.addSettingsScreen({
+                id: "section", title: "Section",
+                component() {
+                    return h(SettingsSection, {title: "Options", trailing: h("Text", {}, "Add")},
+                        h("Text", {}, "Body"));
+                },
+            });
+        }"#,
+    )
+    .unwrap();
+    let tree = runtime.render_settings_screen("section", input()).unwrap();
+    let NeutralNode::Element { children, .. } = tree.root else {
+        panic!("expected SettingsSection");
+    };
+    assert_eq!(children.len(), 2);
+    let NeutralNode::Element {
+        key,
+        children: trailing,
+        ..
+    } = &children[1]
+    else {
+        panic!("expected trailing wrapper");
+    };
+    assert_eq!(key.as_deref(), Some(crate::SETTINGS_SECTION_TRAILING_KEY));
+    let mut found = Vec::new();
+    for node in trailing {
+        walk(node, &mut found);
+    }
+    assert!(
+        found
+            .iter()
+            .any(|node| matches!(node, NeutralNode::Text { text } if text == "Add"))
     );
     runtime.shutdown().unwrap();
 }
@@ -4322,5 +4600,447 @@ fn provider_icon_exports_defaults_and_explicit_props_and_warns_once() {
             .count(),
         1
     );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn expanded_zod_schemas_parse_in_client_runtime() {
+    let runtime = start_synthetic(
+        r#"import { z } from "zod";
+        export default client => {
+            if (z.record(z.string(), z.number()).parse({a: 1}).a !== 1) throw new Error("record");
+            const du = z.discriminatedUnion("kind", [
+                z.object({kind: z.literal("a"), n: z.number()}),
+                z.object({kind: z.literal("b")}),
+            ]);
+            if (du.parse({kind: "a", n: 2}).n !== 2) throw new Error("discriminatedUnion");
+            if (z.enum(["x", "y"]).safeParse("z").success) throw new Error("enum");
+            if (z.tuple([z.string(), z.number()]).parse(["a", 1])[1] !== 1) throw new Error("tuple");
+            if (z.string().trim().min(2).parse("  hi  ") !== "hi") throw new Error("trim");
+            if (z.string().email().safeParse("bad").success) throw new Error("email");
+            if (z.string().url().safeParse("relative").success) throw new Error("url");
+            if (z.number().int().positive().parse(2) !== 2) throw new Error("positive");
+            if (z.coerce.number().parse("42") !== 42) throw new Error("coerce");
+            if (z.preprocess(v => String(v), z.string()).parse(5) !== "5") throw new Error("preprocess");
+            if (z.string().transform(v => v.length).parse("abc") !== 3) throw new Error("transform");
+            if (z.strictObject({a: z.number()}).safeParse({a: 1, b: 2}).success) throw new Error("strict");
+            const passthrough = z.object({a: z.number()}).passthrough().parse({a: 1, b: 2});
+            if (passthrough.b !== 2) throw new Error("passthrough");
+            const extended = z.object({a: z.string()}).extend({b: z.number()}).parse({a: "x", b: 2});
+            if (extended.b !== 2) throw new Error("extend");
+            if (z.object({a: z.string(), b: z.number()}).partial().parse({}).a !== undefined) throw new Error("partial");
+            if (z.lazy(() => z.string()).parse("x") !== "x") throw new Error("lazy");
+            if (!z.custom(v => v === 7).safeParse(7).success) throw new Error("custom");
+            if (z.literal([401, 403]).parse(403) !== 403) throw new Error("literal array");
+            return () => {};
+        }"#,
+    )
+    .expect("expanded zod schemas work");
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn nested_components_hooks_context_and_effects_render() {
+    let runtime = start_synthetic(
+        r#"import { createElement, useState, useEffect, useRef, useReducer, createContext, useContext, Fragment, memo, forwardRef } from "react";
+        const Ctx = createContext("default");
+        function Child({label}) {
+            const value = useContext(Ctx);
+            const ref = useRef(0);
+            ref.current += 1;
+            const [count, dispatch] = useReducer((state, action) => state + action, 1);
+            const [effect, setEffect] = useState("no");
+            useEffect(() => { setEffect("yes"); }, []);
+            return createElement("Text", null, [label, value, ref.current, count, effect].join(":"));
+        }
+        const MemoChild = memo(Child);
+        const Forward = forwardRef((props, ref) => createElement("Text", null, "forward"));
+        function Panel() {
+            return createElement(Fragment, null,
+                createElement(Ctx.Provider, {value: "ctx"}, createElement(MemoChild, {label: "a"})),
+                createElement(Forward));
+        }
+        export default client => {
+            client.addWorkspacePanel({id: "nested", title: "Nested", Component: Panel});
+            return () => {};
+        }"#,
+    )
+    .expect("nested components start");
+    let tree = runtime
+        .render_workspace_panel("nested", input())
+        .expect("nested panel renders");
+    let rendered = texts(&tree);
+    assert!(
+        rendered.iter().any(|text| text == "a:ctx:2:1:yes"),
+        "{rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|text| text == "forward"),
+        "{rendered:?}"
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn abort_controller_exposes_reason_listeners_and_static_helpers() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            const controller = new AbortController();
+            let seen = null;
+            controller.signal.addEventListener("abort", () => { seen = controller.signal.reason; });
+            const reason = new Error("stop");
+            controller.abort(reason);
+            if (!controller.signal.aborted || controller.signal.reason !== reason || seen !== reason)
+                throw new Error("abort listener failed");
+            try { controller.signal.throwIfAborted(); throw new Error("missing throw"); }
+            catch (error) { if (error !== reason) throw error; }
+            if (!AbortSignal.abort) { /* AbortSignal.abort is static */ }
+            if (!AbortSignal.abort().aborted) throw new Error("AbortSignal.abort failed");
+            const timeout = AbortSignal.timeout(1000);
+            if (timeout.aborted) throw new Error("timeout aborted immediately");
+            return () => {};
+        }"#,
+    )
+    .expect("AbortController works");
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn use_mutation_supports_status_callbacks_variables_and_reset() {
+    let runtime = start_synthetic(
+        r#"import { createElement, useState } from "react";
+        import { useMutation } from "@tanstack/react-query";
+        export default client => {
+            function Panel() {
+                const [log, setLog] = useState("");
+                const mutation = useMutation({
+                    mutationFn: async (value) => value * 2,
+                    onSuccess: (data, value) => setLog(current => current + `|success:${data}:${value}`),
+                    onSettled: (data, error) => setLog(current => current + `|settled:${data}:${error}`),
+                });
+                return createElement("Pressable", {
+                    accessibilityLabel: "run",
+                    onPress: () => mutation.mutate(3, {
+                        onSuccess: (data) => setLog(current => current + `|call:${data}`),
+                    }),
+                }, [mutation.status, mutation.isIdle, mutation.isPending, mutation.isSuccess, mutation.data, mutation.variables, mutation.error, log].join(","));
+            }
+            client.addWorkspacePanel({id: "mutation", title: "Mutation", Component: Panel});
+            return () => {};
+        }"#,
+    )
+    .expect("mutation panel starts");
+    let tree = runtime
+        .render_workspace_panel("mutation", input())
+        .expect("mutation panel renders");
+    assert!(texts(&tree)[0].starts_with("idle,true,false,false,,,,"));
+    let updated = runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "run"))
+        .expect("mutation press");
+    let rendered = texts(&updated)[0].clone();
+    assert!(
+        rendered.contains("success,false,false,true,6,3,"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("|success:6:3"), "{rendered}");
+    assert!(rendered.contains("|call:6"), "{rendered}");
+    assert!(rendered.contains("|settled:6:null"), "{rendered}");
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn copy_text_uses_the_client_host() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { createElement as h } from "react";
+        import { copyText } from "@getpaseo/plugin/client/ui";
+        export default client => {
+            client.addWorkspacePanel({
+                id: "copy", title: "Copy", Component() {
+                    return h("Pressable", {
+                        accessibilityLabel: "Copy",
+                        onPress: () => { copyText("copied value"); }
+                    }, "Copy");
+                }
+            });
+            return () => {};
+        };"#,
+        host.clone(),
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("copy", input()).unwrap();
+    runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Copy"))
+        .unwrap();
+    assert_eq!(
+        host.copied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_slice(),
+        ["copied value"]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn animated_toggle_updates_after_timing_completes() {
+    let runtime = start_synthetic(
+        r##"import { createElement as h, useEffect, useRef, useState } from "react";
+        import { Animated, Easing, Pressable, View } from "react-native";
+        export default client => {
+            client.addWorkspacePanel({
+                id: "toggle", title: "Toggle", Component() {
+                    const [on, setOn] = useState(false);
+                    const progress = useRef(new Animated.Value(0)).current;
+                    useEffect(() => {
+                        const slide = Animated.timing(progress, {
+                            toValue: on ? 1 : 0,
+                            duration: 180,
+                            easing: Easing.inOut(Easing.ease),
+                            useNativeDriver: false,
+                        });
+                        slide.start();
+                        return () => slide.stop();
+                    }, [progress, on]);
+                    return h(View, { key: "root" },
+                        h(Pressable, {
+                            accessibilityRole: "switch",
+                            accessibilityLabel: "Toggle",
+                            accessibilityState: { checked: on, disabled: false },
+                            onPress: () => setOn(!on),
+                        },
+                            h(Animated.View, {
+                                key: "track",
+                                style: {
+                                    width: 34,
+                                    height: 20,
+                                    backgroundColor: progress.interpolate({
+                                        inputRange: [0, 1],
+                                        outputRange: ["rgb(40, 44, 43)", "#00aa00"],
+                                    }),
+                                },
+                            },
+                                h(Animated.View, {
+                                    key: "thumb",
+                                    style: {
+                                        width: 16,
+                                        height: 16,
+                                        transform: [{
+                                            translateX: progress.interpolate({
+                                                inputRange: [0, 1],
+                                                outputRange: [0, 14],
+                                            }),
+                                        }],
+                                    },
+                                })
+                            )
+                        )
+                    );
+                }
+            });
+            return () => {};
+        };"##,
+    )
+    .unwrap();
+    fn find_style<'a>(node: &'a NeutralNode, key: &str) -> Option<&'a BTreeMap<String, Value>> {
+        match node {
+            NeutralNode::Element {
+                key: Some(node_key),
+                style,
+                ..
+            } if node_key == key => Some(style),
+            NeutralNode::Element { children, .. } => {
+                children.iter().find_map(|child| find_style(child, key))
+            }
+            _ => None,
+        }
+    }
+    let tree = runtime.render_workspace_panel("toggle", input()).unwrap();
+    let thumb = find_style(&tree.root, "thumb").expect("thumb");
+    assert_eq!(thumb["transform"][0]["translateX"], Value::from(0.0));
+    let track = find_style(&tree.root, "track").expect("track");
+    assert_eq!(track["backgroundColor"], Value::from("rgba(40, 44, 43, 1)"));
+    runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Toggle"))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let tree = runtime.render_workspace_panel("toggle", input()).unwrap();
+    let thumb = find_style(&tree.root, "thumb").expect("thumb");
+    assert_eq!(thumb["transform"][0]["translateX"], Value::from(14.0));
+    let track = find_style(&tree.root, "track").expect("track");
+    assert_eq!(track["backgroundColor"], Value::from("rgba(0, 170, 0, 1)"));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn modal_on_open_change_false_closes() {
+    let runtime = start_synthetic(
+        r#"import { createElement as h, useState } from "react";
+        import { Modal } from "@getpaseo/plugin/client/ui";
+        export default client => {
+            client.addWorkspacePanel({
+                id: "m", title: "M", Component() {
+                    const [open, setOpen] = useState(true);
+                    return open
+                        ? h(Modal, { title: "Dialog", open, onOpenChange: (next) => { if (!next) setOpen(false); } },
+                            h("Text", null, "Dialog body"))
+                        : h("Text", null, "Closed");
+                }
+            });
+            return () => {};
+        };"#,
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("m", input()).unwrap();
+    let handler = nodes(&tree)
+        .into_iter()
+        .find_map(|node| match node {
+            NeutralNode::Element {
+                component: HostComponentKind::Modal,
+                events,
+                ..
+            } => events.get("onOpenChange").copied(),
+            _ => None,
+        })
+        .expect("modal onOpenChange");
+    runtime
+        .dispatch_ui_event_with_payload(tree.revision, handler, Some(json!(false)))
+        .unwrap();
+    let tree = runtime.render_workspace_panel("m", input()).unwrap();
+    assert!(texts(&tree).contains(&"Closed".to_owned()));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn workspace_row_badges_render_once_per_workspace() {
+    let runtime = start_synthetic(
+        r#"
+        import {createElement, Fragment, memo} from "react";
+        import {WorkspaceRowBadge} from "@getpaseo/plugin/client/ui";
+        export default client => {
+            const badge = (props) => createElement(WorkspaceRowBadge, props);
+            const cases = {
+                full: {icon: "Gauge", label: "3 open", tone: "warning", accessibilityLabel: "Three"},
+                label: {label: "ok"},
+                icon: {icon: {svg: "<svg viewBox='0 0 1 1'></svg>"}},
+                blank: {label: ""},
+                component: {icon: () => null, label: "drawn"},
+                invalid: {icon: 3, label: "never"},
+            };
+            const item = {title: "State", icon: "Gauge"};
+            client.addWorkspaceRowBadgeItem({...item, id: "state", Component: memo(({workspaceId, host}) => {
+                if (workspaceId === "throws") throw new Error("boom");
+                if (workspaceId === "several") return createElement(Fragment, null, badge({label: host.id}), null, badge({label: "b"}));
+                return cases[workspaceId] ? badge(cases[workspaceId]) : null;
+            })});
+            const refused = [
+                {...item, id: "state", Component() {}},
+                {...item, id: "Bad", Component() {}},
+                {id: "x", title: "X", Component() {}},
+                {id: "x", icon: "Gauge", Component() {}},
+                {...item, id: "x"},
+            ];
+            for (const contribution of refused) {
+                let failed = false;
+                try { client.addWorkspaceRowBadgeItem(contribution); } catch { failed = true; }
+                if (!failed) throw new Error("accepted " + JSON.stringify(contribution));
+            }
+            return client.addWorkspaceRowBadgeItem({...item, id: "gone", icon: () => null, Component() { return null; }});
+        };
+    "#,
+    )
+    .unwrap();
+    let items = runtime.contributions().workspace_row_badge_items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        (items[0].id.as_str(), items[0].title.as_str()),
+        ("state", "State")
+    );
+    assert_eq!(items[0].icon, Some(PluginIcon::Named("Gauge".into())));
+    assert_eq!(items[1].icon, None);
+    let render = |workspace: &str| {
+        let mut input = PanelRenderInput::new(workspace, "");
+        input.host_id = "host-a".into();
+        runtime.render_workspace_row_badge_item("state", input)
+    };
+    let badge = |workspace: &str| {
+        let NeutralNode::Element {
+            component: HostComponentKind::WorkspaceRowBadge,
+            props,
+            accessibility_label,
+            ..
+        } = render(workspace).unwrap().root
+        else {
+            panic!("{workspace}")
+        };
+        (json!(props), accessibility_label.unwrap())
+    };
+    assert_eq!(
+        badge("full"),
+        (
+            json!({"icon": PluginIcon::Named("Gauge".into()), "label": "3 open", "tone": "warning"}),
+            "Three".into()
+        )
+    );
+    assert_eq!(badge("label"), (json!({"label": "ok"}), "ok".into()));
+    // A badge that is only a glyph is named after its item.
+    assert_eq!(badge("icon").1, "State");
+    assert_eq!(badge("component").0, json!({"label": "drawn"}));
+    for nothing in ["blank", "other"] {
+        assert_eq!(render(nothing).unwrap().root, NeutralNode::Empty);
+    }
+    for failing in ["invalid", "throws"] {
+        assert!(render(failing).is_err(), "{failing}");
+    }
+    let several = render("several").unwrap();
+    let NeutralNode::Element { children, .. } = &several.root else {
+        panic!("{several:?}")
+    };
+    assert_eq!(children.len(), 2);
+    assert!(json!(children[0]).to_string().contains("host-a"));
+    // Each workspace keeps its own instance.
+    assert_eq!(
+        render("full").unwrap().instance_id,
+        render("full").unwrap().instance_id
+    );
+    assert_ne!(
+        render("full").unwrap().instance_id,
+        render("label").unwrap().instance_id
+    );
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn workspace_row_badge_that_starts_failing_disappears() {
+    let runtime = start_synthetic(
+        r#"
+        import {createElement, useState, useEffect} from "react";
+        import {WorkspaceRowBadge} from "@getpaseo/plugin/client/ui";
+        export default client => client.addWorkspaceRowBadgeItem({
+            id: "state", title: "State", icon: "Gauge",
+            Component() {
+                const [failed, setFailed] = useState(false);
+                useEffect(() => { const id = setTimeout(() => setFailed(true), 1); return () => clearTimeout(id); }, []);
+                if (failed) throw new Error("boom");
+                return createElement(WorkspaceRowBadge, {label: "ok"});
+            },
+        });
+    "#,
+    )
+    .unwrap();
+    let tree = runtime
+        .render_workspace_row_badge_item("state", input())
+        .unwrap();
+    assert_ne!(tree.root, NeutralNode::Empty);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut cleared = false;
+    while !cleared && std::time::Instant::now() < deadline {
+        cleared = runtime.drain_events().iter().any(|event| {
+            matches!(event, PluginUiEvent::PanelRendered { tree: next }
+                if next.instance_id == tree.instance_id && next.root == NeutralNode::Empty)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(cleared);
     runtime.shutdown().unwrap();
 }

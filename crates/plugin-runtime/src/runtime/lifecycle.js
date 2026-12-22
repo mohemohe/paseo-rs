@@ -7,13 +7,57 @@
   const before = "worktree.create.before";
   const after = "worktree.create.after";
   const open = "agent.open.before";
+  const hookNames = new Set([
+    "workspace.create.before",
+    "workspace.create.after",
+    "workspace.archive.before",
+    "workspace.archive.after",
+    "worktree.create.before",
+    "worktree.create.after",
+    "agent.create.before",
+    "agent.create.after",
+    "agent.open.before",
+    "agent.close.after",
+    "agent.archive.after",
+    "agent.turn.before",
+    "agent.turn.after",
+    "agent.permission.before",
+    "agent.permission.after",
+    "terminal.create.before",
+    "command.run.before",
+  ]);
+  const beforeHooks = new Set([
+    "worktree.create.before",
+    "workspace.create.before",
+    "agent.create.before",
+    "agent.open.before",
+    "terminal.create.before",
+    "command.run.before",
+  ]);
+  const resultHooks = new Set([...beforeHooks, "workspace.archive.before"]);
+  const legacyEvents = {
+    "workspace.created": "workspace.create.after",
+    "workspace.archived": "workspace.archive.after",
+    "agent.created": "agent.create.after",
+    "agent.closed": "agent.close.after",
+    "agent.archived": "agent.archive.after",
+    "agent.turn_started": "agent.turn.before",
+    "agent.turn_ended": "agent.turn.after",
+    "agent.permission_requested": "agent.permission.before",
+    "agent.permission_resolved": "agent.permission.after",
+  };
+  const legacyRequests = {
+    "workspace.create": "workspace.create.before",
+    "agent.create": "agent.create.before",
+    "agent.session_open": "agent.open.before",
+  };
   const agentTools = new Map();
   function publish() {
-    changed(hooks.has(before), hooks.has(after), !!manager,
-            !!manager?.remove, !!manager?.restore, hooks.has(open));
+    changed([...hooks.keys()], !!manager,
+            !!manager?.remove, !!manager?.restore);
   }
-  server.addHook = (name, handler) => {
-    if (name !== before && name !== after && name !== open) return unsupported();
+  function registerHook(name, handler) {
+    if (!hookNames.has(name)) throw new Error("Unknown lifecycle hook: " + name);
     if (typeof handler !== "function") throw new Error("Invalid plugin hook handler");
     const handlers = hooks.get(name) ?? new Set();
     handlers.add(handler);
@@ -24,6 +68,20 @@
       if (!handlers.size) hooks.delete(name);
       publish();
     };
+  }
+  server.addHook = registerHook;
+  server.on = (name, handler) => {
+    if (!Object.hasOwn(legacyEvents, name)) throw new Error("Unknown lifecycle event: " + name);
+    return registerHook(legacyEvents[name], handler);
+  };
+  server.before = (name, handler) => {
+    if (!Object.hasOwn(legacyRequests, name)) throw new Error("Unknown before hook: " + name);
+    if (typeof handler !== "function") throw new Error("Invalid plugin hook handler");
+    return registerHook(legacyRequests[name], async (input, context) => {
+      const result = await handler(input, context);
+      if (result === undefined) return undefined;
+      return result.request ?? result;
+    });
   };
   server.registerWorktreeManager = value => {
     if (typeof value?.create !== "function")
@@ -123,26 +181,29 @@
       case "worktree.remove": return manager?.remove?.(input, context);
       case "worktree.restore": return manager?.restore?.(input, context);
     }
-    if (name !== before && name !== after) return unsupported();
+    if (!hookNames.has(name)) return unsupported();
     let replacement;
     for (const handler of hooks.get(name) ?? []) {
       signal.throwIfAborted();
-      if (name === before) {
-        const result = await handler({ request: clone(input) }, context);
+      if (resultHooks.has(name)) {
+        const result = beforeHooks.has(name)
+          ? await handler({ request: clone(input) }, context)
+          : await handler(clone(input), context);
         if (result === undefined) continue;
-        // Null would otherwise cross the lifecycle transport as a decline.
         if (result === null || typeof result !== "object" || Array.isArray(result))
-          throw new Error("Invalid worktree.create.before request");
-        // Keep read-only fields intact between handlers of this same plugin.
-        // The daemon also validates the complete replacement on receipt.
+          throw new Error("Invalid " + name + " request");
         const next = clone(result);
-        if (input.repoRoot !== next.repoRoot || input.sourceCheckout !== next.sourceCheckout)
-          throw new Error("worktree.create.before hooks cannot change repoRoot or sourceCheckout");
-        if (next.kind === "branch-off") {
-          const start = input.kind === "branch-off" ? input.startPoint : undefined;
-          if (next.startPoint !== undefined && next.startPoint !== start)
-            throw new Error("worktree.create.before hooks cannot change startPoint");
-          if (start !== undefined) next.startPoint = start;
+        if (name === before) {
+          // Keep read-only fields intact between handlers of this same plugin.
+          // The daemon also validates the complete replacement on receipt.
+          if (input.repoRoot !== next.repoRoot || input.sourceCheckout !== next.sourceCheckout)
+            throw new Error("worktree.create.before hooks cannot change repoRoot or sourceCheckout");
+          if (next.kind === "branch-off") {
+            const start = input.kind === "branch-off" ? input.startPoint : undefined;
+            if (next.startPoint !== undefined && next.startPoint !== start)
+              throw new Error("worktree.create.before hooks cannot change startPoint");
+            if (start !== undefined) next.startPoint = start;
+          }
         }
         input = replacement = next;
       } else {

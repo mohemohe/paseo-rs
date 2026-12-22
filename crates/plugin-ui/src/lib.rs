@@ -1,15 +1,19 @@
 //! Plugin host UI semantics and opaque view-tree bridging.
 //!
-//! This crate implements the local fixture's required client compatibility
-//! subset: workspace panels, command-center items, composer pills, attachment sources, fixture
-//! hooks, host components, accessibility metadata, inline SVG registration,
-//! event callback routing, subscriptions, and conversion into UI-thread-safe
-//! owned descriptions. Raw Boa objects never cross this crate's public API.
-//! General React, React Native, npm, Node, and community-plugin compatibility
-//! remain explicitly out of scope.
+//! This crate implements the plugin client compatibility surface: workspace
+//! and agent panels, screens, sidebar and command-center items, composer pills,
+//! attachment sources, React hooks and function components, React Native
+//! primitives, host UI components, accessibility metadata, inline SVG
+//! registration, React Query `useMutation`, `AbortController`, broad Zod
+//! validation, event callback routing, subscriptions, and conversion into
+//! UI-thread-safe owned descriptions. Raw Boa objects never cross this crate's
+//! public API. Arbitrary npm packages, Node, and full React/React Native parity
+//! remain out of scope.
 #![forbid(unsafe_code)]
 
 mod bundle;
+#[cfg(test)]
+mod composer_tests;
 mod host;
 mod loader;
 mod render;
@@ -17,6 +21,7 @@ mod runtime;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod timers;
 mod types;
 
 pub use bundle::ClientPluginBundle;
@@ -24,13 +29,14 @@ pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use schema::PluginSchemaShape;
 pub use types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
-    CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCallError,
-    HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PanelLayout, PanelRenderInput,
-    PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
-    PluginContributions, PluginIcon, PluginScreen, PluginSidebarHeaderItem, PluginUiDiagnostic,
-    PluginUiDiagnosticKind, PluginUiEvent, RpcEventSink, RpcInvocation, RpcOutput,
-    RpcSubscriptionEvent, TimelineRenderInput, TimelineRendererRegistration,
-    WorkspacePanelContribution,
+    CommandCenterItemContribution, ComposerPillBehavior, ComposerPillContribution,
+    ComposerPillMenuEntry, ComposerSurface, ConsoleStream, HostCallError, HostCompletion,
+    HostComponentKind, NeutralNode, NeutralUiTree, PanelLayout, PanelRenderInput, PanelTheme,
+    PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
+    PluginComposerPillItem, PluginContributions, PluginIcon, PluginScreen, PluginSidebarHeaderItem,
+    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
+    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
+    TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

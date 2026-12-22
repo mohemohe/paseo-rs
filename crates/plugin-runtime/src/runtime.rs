@@ -199,6 +199,18 @@ impl PluginRuntime {
         log_sink: PluginLogSink,
         log_store: PluginLogStore,
     ) -> Result<Self, PluginError> {
+        Self::start_bundle_with_settings(bundle, log_sink, log_store, None)
+    }
+
+    /// Like [`Self::start_bundle_with_log_sink`], with the plugin's host-scoped
+    /// settings directory (`<paseo_home>/plugin-settings/<pluginId>`). Without
+    /// one, `registerSettings` fails as it does upstream.
+    pub fn start_bundle_with_settings(
+        bundle: RuntimePluginBundle,
+        log_sink: PluginLogSink,
+        log_store: PluginLogStore,
+        settings_directory: Option<std::path::PathBuf>,
+    ) -> Result<Self, PluginError> {
         let plugin_id = bundle.plugin_id.clone();
         let (commands, command_rx) = channel::<ControlMessage>();
         let (initialize_tx, initialize_rx) =
@@ -216,6 +228,7 @@ impl PluginRuntime {
                     initialize_tx,
                     log_sink,
                     worker_lifecycle,
+                    settings_directory,
                 )
             })
             .map_err(|error| {
@@ -599,8 +612,9 @@ fn worker_main(
     initialize: Sender<Result<Vec<RpcMethodDescriptor>, PluginError>>,
     log_sink: PluginLogSink,
     lifecycle: Arc<Mutex<LifecycleCapabilities>>,
+    settings_directory: Option<std::path::PathBuf>,
 ) {
-    let mut worker = match PluginWorker::new(bundle, log_sink, lifecycle) {
+    let mut worker = match PluginWorker::new(bundle, log_sink, lifecycle, settings_directory) {
         Ok(worker) => worker,
         Err(error) => {
             let _ = initialize.send(Err(error));
@@ -641,17 +655,30 @@ fn worker_main(
                 }
             }
             ControlMessage::Announce(sink) => {
-                let mut state = worker.state.0.borrow_mut();
-                state.lifecycle_sink = Some(sink.clone());
-                let lifecycle = state
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let (plugin_id, methods, lifecycle, providers, usage_sources, tunnel_providers) = {
+                    let mut state = worker.state.0.borrow_mut();
+                    state.lifecycle_sink = Some(sink.clone());
+                    let lifecycle = state
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    (
+                        state.plugin_id.clone(),
+                        state.method_descriptors(),
+                        lifecycle,
+                        state.provider_metadata.clone(),
+                        state.usage_source_metadata.clone(),
+                        state.tunnel_provider_metadata.clone(),
+                    )
+                };
                 sink(&PluginHostEvent::Ready {
-                    plugin_id: state.plugin_id.clone(),
-                    methods: state.method_descriptors(),
+                    plugin_id,
+                    methods,
                     lifecycle,
+                    providers,
+                    usage_sources,
+                    tunnel_providers,
                 });
             }
             ControlMessage::TimelineSink(sink) => {
@@ -798,6 +825,42 @@ fn worker_main(
             worker.poll_pending(&mut pending);
         }
     }
+}
+
+fn install_abort_controller(context: &mut Context) -> Result<(), PluginError> {
+    let factory = context
+        .eval(boa_engine::Source::from_bytes(concat!(
+            "(",
+            include_str!("runtime/abort.js"),
+            ")"
+        )))
+        .map_err(|error| {
+            PluginError::invalid_bundle(format!("abort controller setup failed: {error}"))
+        })?;
+    let options = JsObject::with_object_proto(context.intrinsics());
+    let controller = factory
+        .as_callable()
+        .ok_or_else(|| PluginError::invalid_bundle("abort controller factory is not callable"))?
+        .call(&JsValue::undefined(), &[options.into()], context)
+        .map_err(|error| {
+            PluginError::invalid_bundle(format!("abort controller setup failed: {error}"))
+        })?;
+    let controller = controller.as_object().ok_or_else(|| {
+        PluginError::invalid_bundle("abort controller factory did not return a function")
+    })?;
+    for name in ["AbortController", "AbortSignal"] {
+        let value = controller
+            .get(JsString::from(name), context)
+            .map_err(|error| {
+                PluginError::invalid_bundle(format!("abort controller setup failed: {error}"))
+            })?;
+        context
+            .register_global_property(JsString::from(name), value, Default::default())
+            .map_err(|error| {
+                PluginError::invalid_bundle(format!("abort controller setup failed: {error}"))
+            })?;
+    }
+    Ok(())
 }
 
 enum HandlerReturn {
@@ -1017,6 +1080,7 @@ impl PluginWorker {
         bundle: RuntimePluginBundle,
         log_sink: PluginLogSink,
         lifecycle: Arc<Mutex<LifecycleCapabilities>>,
+        settings_directory: Option<std::path::PathBuf>,
     ) -> Result<Self, PluginError> {
         let entry_key = bundle.server.entry.clone();
         let loader = Rc::new(PluginModuleLoader::new(bundle.server));
@@ -1037,13 +1101,18 @@ impl PluginWorker {
         let json_traversal = capture_json_traversal_intrinsics(&mut context)?;
         context.insert_data(Rc::new(json_traversal));
         let timers = timers::install(&mut context)?;
+        install_abort_controller(&mut context)?;
         let subscriptions = subscriptions::Subscriptions::new(&mut context)?;
 
         let state = HostStateHandle(Rc::new(std::cell::RefCell::new(PluginHostState::new(
             bundle.plugin_id,
             log_sink,
         ))));
-        state.0.borrow_mut().lifecycle = lifecycle;
+        {
+            let mut state = state.0.borrow_mut();
+            state.lifecycle = lifecycle;
+            state.settings_directory = settings_directory;
+        }
         context.insert_data(state.clone());
         let server = create_server_context(&mut context);
         let lifecycle_dispatch = lifecycle::install(&mut context, &server)?;

@@ -4908,8 +4908,10 @@ dependencies = [
  "boa_gc",
  "paseo-plugin-compiler",
  "paseo-protocol",
+ "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 

@@ -4,8 +4,9 @@
 //! entries, recursively loads approved relative TypeScript/TSX/JSX modules,
 //! enforces fixture boundaries, transforms modules through Oxc, and preserves
 //! diagnostics. Client ESM graphs can be emitted as CommonJS catalog factories.
-//! The compiler never executes plugins. CommonJS source modules, arbitrary npm
-//! dependencies and Node builtins are unsupported.
+//! The compiler never executes plugins. CommonJS source modules and arbitrary
+//! npm dependencies are unsupported; server modules may import Node built-ins
+//! and the Node-side `@getpaseo/plugin/server/*` SDK modules.
 //! Transformation failure diagnostics prevent executable output. All output is
 //! kept in memory; no Oxc or plugin cache is written into `PASEO_HOME`.
 #![forbid(unsafe_code)]
@@ -17,6 +18,7 @@ mod transform;
 mod types;
 
 pub use bundle::emit_client_bundle;
+pub use transform::normalize_module_source_for_boa;
 pub use types::{
     BoundaryViolation, CompileDiagnostic, CompileError, CompiledModule, CompiledPlugin,
     ContentHash, DiagnosticPhase, DiagnosticSeverity, InvalidEntryError, InvalidPluginId, IoError,
@@ -26,6 +28,20 @@ pub use types::{
 };
 
 use std::path::Path;
+
+/// Paseo release whose plugin host API this implementation tracks. Plugin
+/// manifests are checked against this value unless
+/// `PASEO_PLUGIN_COMPATIBILITY_VERSION` overrides it at runtime.
+pub const PASEO_PLUGIN_COMPATIBILITY_VERSION: &str = "0.22.0";
+
+/// Resolve the Paseo version used for plugin manifest compatibility checks.
+pub fn plugin_compatibility_version() -> String {
+    std::env::var("PASEO_PLUGIN_COMPATIBILITY_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| PASEO_PLUGIN_COMPATIBILITY_VERSION.to_owned())
+}
 
 /// Stateless compiler facade. Compilation reads only the supplied plugin
 /// directory and returns an immutable in-memory representation.

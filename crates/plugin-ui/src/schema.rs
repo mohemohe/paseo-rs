@@ -1,6 +1,6 @@
-use paseo_plugin_runtime::{PluginSchemaShape as Primitive, validate_schema_value};
+use paseo_plugin_runtime::{PluginSchemaShape as Primitive, StringFormat};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::collections::BTreeMap;
 
 /// Owned client-side Zod subset, usable outside the Boa runtime thread.
@@ -12,129 +12,178 @@ pub enum PluginSchemaShape {
     Unknown,
     Uint8Array,
     Void,
-    Nullable { inner: Box<Self> },
-    Union { options: Vec<Self> },
+    Nullable {
+        inner: Box<Self>,
+    },
+    Union {
+        options: Vec<Self>,
+    },
     Number,
     String,
     Url,
     Array(Box<Self>),
     Optional(Box<Self>),
     Default(Box<Self>, Value),
-    Object { fields: BTreeMap<String, Self> },
+    Object {
+        fields: BTreeMap<String, Self>,
+    },
+    StrictObject {
+        fields: BTreeMap<String, Self>,
+    },
+    PassthroughObject {
+        fields: BTreeMap<String, Self>,
+    },
+    Catch(Box<Self>, Value),
+    Record {
+        key: Box<Self>,
+        value: Box<Self>,
+    },
+    Tuple(Vec<Self>),
+    Coerce(Box<Self>),
+    Trimmed(Box<Self>),
+    Lowercase(Box<Self>),
+    Uppercase(Box<Self>),
+    StringFormat {
+        inner: Box<Self>,
+        format: StringFormat,
+    },
+    Positive(Box<Self>),
+    Nonnegative(Box<Self>),
+    Negative(Box<Self>),
+    Finite(Box<Self>),
+    MultipleOf(Box<Self>, Number),
+    Enum {
+        values: Vec<String>,
+    },
+    Literal {
+        value: Value,
+    },
+    Described {
+        inner: Box<Self>,
+        description: String,
+    },
+    Bounded {
+        inner: Box<Self>,
+        min: Option<Number>,
+        max: Option<Number>,
+    },
 }
 
 impl PluginSchemaShape {
     pub fn validate(&self, input: &Value) -> Result<Value, String> {
-        self.parse(Some(input), "$")?
-            .ok_or_else(|| "schema returned undefined".to_owned())
+        self.to_primitive().validate(input)
     }
 
     pub(crate) fn validate_input(&self, input: Option<&Value>) -> Result<Option<Value>, String> {
-        self.parse(input, "$")
+        self.to_primitive().validate_input(input)
     }
 
-    // Missing properties (JS undefined) are distinct from explicit JSON null.
-    pub(crate) fn parse(&self, input: Option<&Value>, path: &str) -> Result<Option<Value>, String> {
+    pub(crate) fn to_primitive(&self) -> Primitive {
         match self {
-            Self::Unknown => return Ok(input.cloned()),
-            Self::Void if input.is_none() => return Ok(None),
-            Self::Nullable { inner } => {
-                return match input {
-                    Some(Value::Null) => Ok(Some(Value::Null)),
-                    _ => inner.parse(input, path),
-                };
-            }
-            Self::Union { options } => {
-                return options
+            Self::Boolean => Primitive::Boolean,
+            Self::Null => Primitive::Null,
+            Self::Integer => Primitive::Integer,
+            Self::Unknown => Primitive::Unknown,
+            Self::Uint8Array => Primitive::Uint8Array,
+            Self::Void => Primitive::Void,
+            Self::Nullable { inner } => Primitive::Nullable {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Union { options } => Primitive::Union {
+                options: options.iter().map(Self::to_primitive).collect(),
+            },
+            Self::Number => Primitive::Number,
+            Self::String => Primitive::String,
+            Self::Url => Primitive::StringFormat {
+                inner: Box::new(Primitive::String),
+                format: StringFormat::Url,
+            },
+            Self::Array(item) => Primitive::Array {
+                items: Box::new(item.to_primitive()),
+            },
+            Self::Optional(inner) => Primitive::Optional {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Default(inner, value) => Primitive::Default {
+                inner: Box::new(inner.to_primitive()),
+                value: value.clone(),
+            },
+            Self::Object { fields } => Primitive::Object {
+                fields: fields
                     .iter()
-                    .find_map(|schema| schema.parse(input, path).ok())
-                    .ok_or_else(|| format!("{path}: value did not match any union member"));
-            }
-            Self::Optional(inner) => {
-                return match input {
-                    None => Ok(None),
-                    Some(_) => inner.parse(input, path),
-                };
-            }
-            Self::Default(inner, value) => {
-                return match input {
-                    None => Ok(Some(value.clone())),
-                    Some(_) => inner.parse(input, path),
-                };
-            }
-            _ => {}
+                    .map(|(name, field)| (name.clone(), field.to_primitive()))
+                    .collect(),
+            },
+            Self::StrictObject { fields } => Primitive::StrictObject {
+                fields: fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), field.to_primitive()))
+                    .collect(),
+            },
+            Self::PassthroughObject { fields } => Primitive::PassthroughObject {
+                fields: fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), field.to_primitive()))
+                    .collect(),
+            },
+            Self::Catch(inner, value) => Primitive::Catch {
+                inner: Box::new(inner.to_primitive()),
+                value: value.clone(),
+            },
+            Self::Record { key, value } => Primitive::Record {
+                key: Box::new(key.to_primitive()),
+                value: Box::new(value.to_primitive()),
+            },
+            Self::Tuple(items) => Primitive::Tuple {
+                items: items.iter().map(Self::to_primitive).collect(),
+            },
+            Self::Coerce(inner) => Primitive::Coerce {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Trimmed(inner) => Primitive::Trimmed {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Lowercase(inner) => Primitive::Lowercase {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Uppercase(inner) => Primitive::Uppercase {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::StringFormat { inner, format } => Primitive::StringFormat {
+                inner: Box::new(inner.to_primitive()),
+                format: format.clone(),
+            },
+            Self::Positive(inner) => Primitive::Positive {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Nonnegative(inner) => Primitive::Nonnegative {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Negative(inner) => Primitive::Negative {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::Finite(inner) => Primitive::Finite {
+                inner: Box::new(inner.to_primitive()),
+            },
+            Self::MultipleOf(inner, value) => Primitive::MultipleOf {
+                inner: Box::new(inner.to_primitive()),
+                value: value.clone(),
+            },
+            Self::Enum { values } => Primitive::Enum {
+                values: values.clone(),
+            },
+            Self::Literal { value } => Primitive::Literal {
+                value: value.clone(),
+            },
+            Self::Described { inner, description } => Primitive::Described {
+                inner: Box::new(inner.to_primitive()),
+                description: description.clone(),
+            },
+            Self::Bounded { inner, min, max } => Primitive::Bounded {
+                inner: Box::new(inner.to_primitive()),
+                min: min.clone(),
+                max: max.clone(),
+            },
         }
-        let input = input.ok_or_else(|| format!("{path}: required field is missing"))?;
-        let normalized = match self {
-            Self::Boolean => validate_schema_value(&Primitive::Boolean, input, path)?,
-            Self::Null => validate_schema_value(&Primitive::Null, input, path)?,
-            Self::Integer => validate_schema_value(&Primitive::Integer, input, path)?,
-            Self::Uint8Array => validate_schema_value(&Primitive::Uint8Array, input, path)?,
-            Self::Void => validate_schema_value(&Primitive::Void, input, path)?,
-            Self::Number => validate_schema_value(&Primitive::Number, input, path)?,
-            Self::String => validate_schema_value(&Primitive::String, input, path)?,
-            Self::Url => {
-                if !input.as_str().is_some_and(is_absolute_url) {
-                    return Err(format!("{path}: expected URL"));
-                }
-                input.clone()
-            }
-            Self::Array(item) => {
-                let items = input
-                    .as_array()
-                    .ok_or_else(|| format!("{path}: expected array"))?;
-                let mut output = Vec::with_capacity(items.len());
-                for (index, value) in items.iter().enumerate() {
-                    let value = item.parse(Some(value), &format!("{path}[{index}]"))?;
-                    output.push(value.unwrap_or(Value::Null));
-                }
-                Value::Array(output)
-            }
-            Self::Object { fields } => {
-                let object = input
-                    .as_object()
-                    .ok_or_else(|| format!("{path}: expected object"))?;
-                let mut output = serde_json::Map::new();
-                for (name, schema) in fields {
-                    if let Some(value) =
-                        schema.parse(object.get(name), &format!("{path}.{name}"))?
-                    {
-                        output.insert(name.clone(), value);
-                    }
-                }
-                Value::Object(output)
-            }
-            Self::Unknown
-            | Self::Union { .. }
-            | Self::Nullable { .. }
-            | Self::Optional(_)
-            | Self::Default(..) => unreachable!(),
-        };
-        Ok(Some(normalized))
     }
-}
-
-// The synthetic module has no browser URL constructor. Accept absolute URLs
-// with a scheme and require a host for network URLs.
-fn is_absolute_url(value: &str) -> bool {
-    let Some((scheme, rest)) = value.trim().split_once(':') else {
-        return false;
-    };
-    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return false;
-    }
-    let network = matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http" | "https" | "ftp" | "ws" | "wss"
-    );
-    let Some(rest) = rest.strip_prefix("//") else {
-        return !network && !rest.is_empty();
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    (!network || !host.is_empty()) && !host.starts_with(':') && !host.contains(char::is_whitespace)
 }

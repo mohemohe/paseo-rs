@@ -30,7 +30,12 @@ const CLIENT_ONLY_HOSTS: &[&str] = &[
     "react-native",
     "@tanstack/react-query",
 ];
-const SERVER_ONLY_HOSTS: &[&str] = &["@getpaseo/plugin/server"];
+const SERVER_ONLY_HOSTS: &[&str] = &[
+    "@getpaseo/plugin/server",
+    "@getpaseo/plugin/server/provider",
+    "@getpaseo/plugin/server/usage",
+    "@getpaseo/plugin/server/acp",
+];
 const NODE_BARE_BUILTINS: &[&str] = &[
     "assert",
     "buffer",
@@ -59,6 +64,7 @@ const NODE_BARE_BUILTINS: &[&str] = &[
     "querystring",
     "readline",
     "repl",
+    "sqlite",
     "stream",
     "string_decoder",
     "sys",
@@ -159,6 +165,9 @@ fn discover_entries(root: &Path) -> Result<Entries, CompileError> {
         if entry.path().is_file()
             && let Some(name) = entry.file_name().to_str()
         {
+            if name.ends_with(".d.ts") || name.contains(".test.") || name.contains(".spec.") {
+                continue;
+            }
             names.push(name.to_owned());
         }
     }
@@ -283,7 +292,7 @@ impl GraphCompiler {
                 ),
             }));
         }
-        self.compile_canonical(canonical_path, &key, false)?;
+        self.compile_canonical(canonical_path, &key, false, false)?;
         Ok(key)
     }
 
@@ -324,6 +333,7 @@ impl GraphCompiler {
             canonical_path,
             &canonical_key,
             extension_of(key) == Some("svg"),
+            extension_of(key) == Some("json"),
         )
     }
 
@@ -332,6 +342,7 @@ impl GraphCompiler {
         absolute_path: PathBuf,
         key: &str,
         allow_svg: bool,
+        allow_json: bool,
     ) -> Result<(), CompileError> {
         let local_specifier = ModuleSpecifier::Local(key.to_owned());
         if self.modules.contains_key(&local_specifier) || !self.visiting.insert(key.to_owned()) {
@@ -348,6 +359,8 @@ impl GraphCompiler {
         })?;
         let transformed = if allow_svg && extension_of(key) == Some("svg") {
             svg_module(&source)
+        } else if allow_json && extension_of(key) == Some("json") {
+            json_module(&source, key)?
         } else {
             transform_module(&absolute_path, key, &source)?
         };
@@ -425,6 +438,10 @@ impl GraphCompiler {
         importer_location: ModuleLocation,
         import: &RequestedImport,
     ) -> Result<ClassifiedImport, CompileError> {
+        // Upstream erases type-only protocol imports from plugin bundles.
+        if import.is_type && import.specifier.starts_with("@getpaseo/protocol/") {
+            return Ok(ClassifiedImport::Host(import.specifier.clone()));
+        }
         self.classify_import(
             importer,
             importer_location,
@@ -559,10 +576,13 @@ impl GraphCompiler {
         let authored_location = location_for_key(&base);
         boundary_check(importer, importer_location, &base, authored_location, span)?;
 
-        // Probing must not select SVGs, even through a .ts symlink.
+        // Probing must not select SVGs or JSON, even through a .ts symlink.
         let explicit_svg = extension_of(&base) == Some("svg");
+        let explicit_json = extension_of(&base) == Some("json");
         let unsupported = |extension: &str| {
-            !(SUPPORTED_EXTENSIONS.contains(&extension) || (explicit_svg && extension == "svg"))
+            !(SUPPORTED_EXTENSIONS.contains(&extension)
+                || (explicit_svg && extension == "svg")
+                || (explicit_json && extension == "json"))
         };
         if extension_of(&base).is_some_and(unsupported) {
             return Err(CompileError::UnsupportedModule(self.unsupported(
@@ -570,17 +590,34 @@ impl GraphCompiler {
                 specifier,
                 span,
                 UnsupportedModuleKind::UnsupportedExtension,
-                "only .ts, .tsx, .js, .jsx, and explicit .svg relative imports are supported",
+                "only .ts, .tsx, .js, .jsx, explicit .svg and .json relative imports are supported",
             )));
         }
 
         let mut candidates = Vec::new();
-        if extension_of(&base).is_some() {
+        if let Some(extension) = extension_of(&base) {
             candidates.push(base.clone());
+            // TypeScript ESM source imports its emitted JavaScript extension
+            // ("./protocol.js"); resolve it back to the authored TS file.
+            let mapped = match extension {
+                "js" | "jsx" => Some(["ts", "tsx"].as_slice()),
+                "mjs" => Some(["mts", "ts"].as_slice()),
+                "cjs" => Some(["cts", "ts"].as_slice()),
+                _ => None,
+            };
+            if let Some(mapped) = mapped {
+                let stem = base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&base);
+                for extension in mapped {
+                    candidates.push(format!("{stem}.{extension}"));
+                }
+                candidates.push(format!("{stem}.d.ts"));
+            }
         } else {
             for extension in SUPPORTED_EXTENSIONS {
                 candidates.push(format!("{base}.{extension}"));
             }
+            candidates.push(format!("{base}.d.ts"));
+            candidates.push(format!("{base}.json"));
             for extension in SUPPORTED_EXTENSIONS {
                 candidates.push(format!("{base}/index.{extension}"));
             }
@@ -668,6 +705,36 @@ fn svg_module(source: &str) -> TransformedModule {
         unsupported_syntax: Vec::new(),
         diagnostics: Vec::new(),
         has_default_export: true,
+    }
+}
+
+fn json_module(source: &str, key: &str) -> Result<TransformedModule, CompileError> {
+    let value: serde_json::Value = serde_json::from_str(source).map_err(|error| {
+        CompileError::InvalidEntry(InvalidEntryError {
+            path: key.into(),
+            reason: format!("invalid JSON module: {error}"),
+        })
+    })?;
+    let literal = serde_json::to_string(&value).expect("JSON serializes");
+    let source = format!("export default {literal};");
+    Ok(TransformedModuleFromJson { source }.into_module())
+}
+
+struct TransformedModuleFromJson {
+    source: String,
+}
+
+impl TransformedModuleFromJson {
+    fn into_module(self) -> TransformedModule {
+        TransformedModule {
+            hash: ContentHash::sha256(self.source.as_bytes()),
+            source: self.source,
+            requested_imports: Vec::new(),
+            output_specifiers: Vec::new(),
+            unsupported_syntax: Vec::new(),
+            diagnostics: Vec::new(),
+            has_default_export: true,
+        }
     }
 }
 
@@ -765,7 +832,9 @@ fn host_allowed(location: ModuleLocation, specifier: &str) -> bool {
             SHARED_HOSTS.contains(&specifier) || CLIENT_ONLY_HOSTS.contains(&specifier)
         }
         ModuleLocation::Server => {
-            SHARED_HOSTS.contains(&specifier) || SERVER_ONLY_HOSTS.contains(&specifier)
+            SHARED_HOSTS.contains(&specifier)
+                || SERVER_ONLY_HOSTS.contains(&specifier)
+                || is_node_builtin(specifier)
         }
         ModuleLocation::Invalid => false,
     }

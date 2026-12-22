@@ -2,11 +2,13 @@ use crate::PluginSchemaShape;
 use crate::runtime::WorkerCommand;
 use crate::types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
-    CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCompletion,
-    PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
-    PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent, RpcEventSink, RpcInvocation,
+    CommandCenterItemContribution, ComposerPillBehavior, ComposerPillContribution,
+    ComposerPillMenuEntry, ComposerSurface, ConsoleStream, HostCompletion, PanelRenderInput,
+    PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
+    PluginContributions, PluginIcon, PluginUiEvent, RpcEventSink, RpcInvocation,
     RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle, TimelineRenderInput,
-    TimelineRendererRegistration, WorkspacePanelContribution, emit_event, replace_contributions,
+    TimelineRendererRegistration, WorkspacePanelContribution, emit_event, replace_composer_pills,
+    replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
@@ -61,6 +63,7 @@ enum ZodSchemaKind {
     Null,
     Number,
     String,
+    #[allow(dead_code)]
     Url,
     Array(JsObject),
     Unknown,
@@ -68,28 +71,52 @@ enum ZodSchemaKind {
     Uint8Array,
     Union(Vec<JsObject>),
     Object(BTreeMap<String, JsObject>),
+    StrictObject(BTreeMap<String, JsObject>),
+    PassthroughObject(BTreeMap<String, JsObject>),
+    Enum(Vec<String>),
+    Literal(#[unsafe_ignore_trace] serde_json::Value),
+    Described(JsObject, String),
+    Bounded(
+        JsObject,
+        #[unsafe_ignore_trace] Option<serde_json::Number>,
+        #[unsafe_ignore_trace] Option<serde_json::Number>,
+    ),
+    Catch(
+        JsObject,
+        JsValue,
+        #[unsafe_ignore_trace] Option<serde_json::Value>,
+    ),
+    Record(JsObject, JsObject),
+    Tuple(Vec<JsObject>),
+    Coerce(JsObject),
+    Trimmed(JsObject),
+    Lowercase(JsObject),
+    Uppercase(JsObject),
+    StringFormat(
+        JsObject,
+        #[unsafe_ignore_trace] paseo_plugin_runtime::StringFormat,
+    ),
+    Positive(JsObject),
+    Nonnegative(JsObject),
+    Negative(JsObject),
+    Finite(JsObject),
+    MultipleOf(JsObject, #[unsafe_ignore_trace] serde_json::Number),
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
-struct AbortControllerData {
-    id: u64,
-}
-
-#[derive(Clone, Trace, Finalize, JsData)]
-struct AbortSignalData {
-    id: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace, Finalize)]
+#[boa_gc(empty_trace)]
 pub(crate) enum RegistrationKind {
     TimelineRenderer,
     WorkspacePanel,
     Screen,
     SidebarHeaderItem,
+    WorkspaceRowBadgeItem,
     SettingsScreen,
     CommandCenterItem,
     AttachmentSource,
     ComposerPill,
+    ComposerPillItem,
+    Generic,
 }
 
 pub(crate) struct Registration {
@@ -106,13 +133,64 @@ pub(crate) struct ComponentRegistration<M> {
 pub(crate) struct CommandCenterRegistration {
     pub registration_id: u64,
     pub metadata: CommandCenterItemContribution,
-    pub on_select: JsFunction,
+    pub on_select: Option<JsFunction>,
 }
 
 pub(crate) struct ComposerPillRegistration {
     pub registration_id: u64,
     pub metadata: ComposerPillContribution,
-    pub on_press: JsFunction,
+    pub icon: Option<JsFunction>,
+    pub behavior: PillBehavior,
+}
+
+/// The JavaScript half of a [`ComposerPillBehavior`].
+#[derive(Clone)]
+pub(crate) enum PillBehavior {
+    Action(JsFunction),
+    Popover(JsFunction),
+    Menu(Vec<(String, PillBehavior)>),
+}
+
+impl PillBehavior {
+    /// The behavior of the menu item at `path`; an empty path is this behavior.
+    pub fn at(&self, path: &[String]) -> Option<&PillBehavior> {
+        let Some((id, rest)) = path.split_first() else {
+            return Some(self);
+        };
+        match self {
+            Self::Menu(items) => items.iter().find(|(item, _)| item == id)?.1.at(rest),
+            _ => None,
+        }
+    }
+}
+
+impl ComposerPillContribution {
+    /// Whether the menu item at `path` can be chosen; an empty path is the pill itself.
+    pub(crate) fn accepts_press(&self, path: &[String]) -> bool {
+        if self.hidden || self.disabled || self.pending {
+            return false;
+        }
+        let mut behavior = &self.behavior;
+        for step in path {
+            let ComposerPillBehavior::Menu { items } = behavior else {
+                return false;
+            };
+            let Some(next) = items.iter().find_map(|entry| match entry {
+                ComposerPillMenuEntry::Item {
+                    id,
+                    hidden: false,
+                    disabled: false,
+                    behavior,
+                    ..
+                } if id == step => Some(behavior),
+                _ => None,
+            }) else {
+                return false;
+            };
+            behavior = next;
+        }
+        true
+    }
 }
 
 pub(crate) enum PendingOperation {
@@ -150,21 +228,65 @@ pub(crate) struct AgentsOperation {
 pub(crate) struct MutationSlot {
     pub data: JsValue,
     pub error: JsValue,
+    pub variables: JsValue,
+    pub context: JsValue,
+    pub has_data: bool,
+    pub has_error: bool,
     pub is_pending: bool,
     pub generation: u64,
     pub mutation_fn: JsFunction,
+    pub on_mutate: Option<JsFunction>,
+    pub on_success: Option<JsFunction>,
+    pub on_error: Option<JsFunction>,
+    pub on_settled: Option<JsFunction>,
+    pub call_on_success: Option<JsFunction>,
+    pub call_on_error: Option<JsFunction>,
+    pub call_on_settled: Option<JsFunction>,
+    pub resolve: Option<JsFunction>,
+    pub reject: Option<JsFunction>,
     pub mutate: JsFunction,
+    pub mutate_async: JsFunction,
+    pub reset: JsFunction,
 }
 
 #[derive(Clone)]
 pub(crate) enum HookSlot {
-    State { value: JsValue, setter: JsFunction },
-    Memo { value: JsValue, deps: Vec<JsValue> },
-    Callback { value: JsValue, deps: Vec<JsValue> },
-    Workspace { value: JsValue },
+    State {
+        value: JsValue,
+        setter: JsFunction,
+    },
+    Reducer {
+        value: JsValue,
+        dispatch: JsFunction,
+    },
+    Memo {
+        value: JsValue,
+        deps: Vec<JsValue>,
+    },
+    Callback {
+        value: JsValue,
+        deps: Vec<JsValue>,
+    },
+    Ref {
+        value: JsObject,
+    },
+    Effect {
+        deps: Vec<JsValue>,
+        create: JsFunction,
+        cleanup: Option<JsFunction>,
+        #[allow(dead_code)]
+        layout: bool,
+        pending: bool,
+    },
+    Workspace {
+        value: JsValue,
+    },
     Mutation(MutationSlot),
     Subscription(SubscriptionSlot),
-    Settings { id: String, state: JsObject },
+    Settings {
+        id: String,
+        state: JsObject,
+    },
 }
 
 pub(crate) struct TimelineRenderer {
@@ -176,13 +298,13 @@ pub(crate) struct TimelineRenderer {
 
 pub(crate) struct ComponentInstance {
     pub timeline: Option<(Arc<TimelineRenderInput>, JsObject)>,
+    pub composer: Option<ComposerSurface>,
     pub id: u64,
     pub registration_id: u64,
     pub panel_id: String,
     pub component: JsFunction,
     pub input: PanelRenderInput,
     pub revision: u64,
-    pub hook_slots: Vec<HookSlot>,
     pub retained_handlers: BTreeSet<u64>,
     pub event_handlers: BTreeMap<u64, JsFunction>,
     pub last_tree: Option<crate::types::NeutralUiTree>,
@@ -190,8 +312,11 @@ pub(crate) struct ComponentInstance {
 
 pub(crate) struct RenderingState {
     pub instance_id: u64,
+    pub scope: String,
     pub hook_cursor: usize,
+    pub used_hooks: BTreeMap<String, usize>,
     pub input: PanelRenderInput,
+    pub context_stack: Vec<(u64, JsValue)>,
 }
 
 /// Rust-only host state stored in Boa's HostDefined slot. It is accessed only
@@ -213,18 +338,31 @@ pub(crate) struct PluginClientHostState {
     pub warned_popover: bool,
     pub screens: BTreeMap<u64, ComponentRegistration<crate::PluginScreen>>,
     pub sidebar_header_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarHeaderItem>>,
+    pub workspace_row_badge_items:
+        BTreeMap<u64, ComponentRegistration<crate::PluginWorkspaceRowBadgeItem>>,
     pub settings_screens: BTreeMap<u64, ComponentRegistration<SettingsScreenContribution>>,
     pub command_center_items: BTreeMap<String, CommandCenterRegistration>,
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
+    pub composer_pill_items: BTreeMap<u64, ComponentRegistration<crate::PluginComposerPillItem>>,
+    /// What each mounted pill item last passed to `openPopover`, by its instance.
+    pub composer_popovers: BTreeMap<u64, JsFunction>,
+    /// Effect cleanups of unmounted components, run by the worker outside any borrow.
+    pub pending_cleanups: Vec<JsFunction>,
     pub pending_operations: BTreeMap<u64, PendingOperation>,
     pub aborted_signals: BTreeSet<u64>,
+    pub hooks: BTreeMap<(u64, String), Vec<HookSlot>>,
     pub instances: BTreeMap<u64, ComponentInstance>,
     pub rendering: Option<RenderingState>,
     pub dirty_instances: BTreeSet<u64>,
     pub next_registration_id: u64,
     pub next_abort_id: u64,
+    pub next_context_id: u64,
     pub next_instance_id: u64,
+    pub client_paseo: Option<JsObject>,
+    pub workspace_layouts: BTreeMap<String, JsObject>,
+    /// Bumped per settings id when the daemon reports `plugin_settings_changed`.
+    pub settings_generations: BTreeMap<String, u64>,
 }
 
 impl PluginClientHostState {
@@ -251,18 +389,27 @@ impl PluginClientHostState {
             warned_popover: false,
             screens: BTreeMap::new(),
             sidebar_header_items: BTreeMap::new(),
+            workspace_row_badge_items: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
+            composer_pill_items: BTreeMap::new(),
+            composer_popovers: BTreeMap::new(),
+            pending_cleanups: Vec::new(),
             pending_operations: BTreeMap::new(),
             aborted_signals: BTreeSet::new(),
+            hooks: BTreeMap::new(),
             instances: BTreeMap::new(),
             rendering: None,
             dirty_instances: BTreeSet::new(),
             next_registration_id: 1,
             next_abort_id: 1,
+            next_context_id: 1,
             next_instance_id: 1,
+            client_paseo: None,
+            workspace_layouts: BTreeMap::new(),
+            settings_generations: BTreeMap::new(),
         }
     }
 
@@ -294,6 +441,11 @@ impl PluginClientHostState {
                 .values()
                 .map(|r| r.metadata.clone())
                 .collect(),
+            workspace_row_badge_items: self
+                .workspace_row_badge_items
+                .values()
+                .map(|r| r.metadata.clone())
+                .collect(),
             settings_screens: self
                 .settings_screens
                 .values()
@@ -315,22 +467,75 @@ impl PluginClientHostState {
                 .map(|item| item.metadata.clone())
                 .collect(),
             attachment_sources: self.attachment_sources.values().cloned().collect(),
-            composer_pills: self
-                .composer_pills
+            composer_pills: self.composer_pill_snapshot(),
+            composer_pill_items: self
+                .composer_pill_items
                 .values()
-                .map(|pill| pill.metadata.clone())
+                .map(|item| item.metadata.clone())
                 .collect(),
         }
+    }
+
+    /// Pills in registration order: keys sort as text, so `pill-1-10` would precede `pill-1-9`.
+    fn composer_pill_snapshot(&self) -> Vec<ComposerPillContribution> {
+        let mut pills: Vec<_> = self.composer_pills.values().collect();
+        pills.sort_by_key(|pill| pill.registration_id);
+        pills
+            .into_iter()
+            .map(|pill| pill.metadata.clone())
+            .collect()
+    }
+
+    pub fn publish_composer_pills(&self) {
+        replace_composer_pills(&self.shared, self.composer_pill_snapshot());
+    }
+
+    /// Drops a component's hooks: its subscriptions stop and its effect cleanups are queued.
+    pub fn drop_hooks(&mut self, slots: Vec<HookSlot>) {
+        cancel_removed_subscriptions(&slots, &[], self);
+        self.pending_cleanups
+            .extend(slots.into_iter().filter_map(|slot| match slot {
+                HookSlot::Effect { cleanup, .. } => cleanup,
+                _ => None,
+            }));
     }
 
     pub fn publish_contributions(&self) {
         replace_contributions(&self.shared, self.contribution_snapshot());
     }
 
+    /// Queue a re-render of every mounted instance that reads settings `id`.
+    pub fn mark_settings_dirty(&mut self, id: &str) {
+        for ((instance_id, _), slots) in &self.hooks {
+            if slots
+                .iter()
+                .any(|slot| matches!(slot, HookSlot::Settings { id: key, .. } if key == id))
+            {
+                self.dirty_instances.insert(*instance_id);
+            }
+        }
+    }
+
+    /// Settings `id` changed outside this runtime: host-scoped `useSettings` hooks load again.
+    pub fn settings_changed(&mut self, id: &str) {
+        *self.settings_generations.entry(id.to_owned()).or_default() += 1;
+        self.mark_settings_dirty(id);
+    }
+
     pub fn unmount_instance(&mut self, id: u64) {
         self.dirty_instances.remove(&id);
-        if let Some(instance) = self.instances.remove(&id) {
-            cancel_removed_subscriptions(&instance.hook_slots, &[], self);
+        let _ = self.instances.remove(&id);
+        self.composer_popovers.remove(&id);
+        let scopes: Vec<_> = self
+            .hooks
+            .keys()
+            .filter(|(instance_id, _)| *instance_id == id)
+            .cloned()
+            .collect();
+        for scope in scopes {
+            if let Some(slots) = self.hooks.remove(&scope) {
+                self.drop_hooks(slots);
+            }
         }
     }
 
@@ -340,11 +545,15 @@ impl PluginClientHostState {
         self.workspace_panels.clear();
         self.screens.clear();
         self.sidebar_header_items.clear();
+        self.workspace_row_badge_items.clear();
         self.settings_screens.clear();
         self.command_center_items.clear();
         self.attachment_sources.clear();
         self.composer_pills.clear();
+        self.composer_pill_items.clear();
+        self.composer_popovers.clear();
         self.instances.clear();
+        self.hooks.clear();
         self.dirty_instances.clear();
         self.rendering = None;
         self.publish_contributions();
@@ -1294,11 +1503,44 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         }
         HOST_PLUGIN_CLIENT => Ok(create_synthetic_module(
             specifier,
-            &["useWorkspace", "useRpc", "useSubscription", "useSettings"],
+            &[
+                "useWorkspace",
+                "useRpc",
+                "useSubscription",
+                "useSettings",
+                "useAgent",
+                "useAgents",
+                "useWorkspaces",
+                "useProjects",
+                "useTerminals",
+                "useWorkspaceLayout",
+                "usePaseo",
+                "useComposer",
+                "useComposers",
+                "useNewWorkspace",
+                "useFileUrl",
+                "useFileText",
+                "useFileBytes",
+                "useActionScope",
+                "useActionHandler",
+                "useTabState",
+                "useTranslation",
+                "defineTranslations",
+                "useHosts",
+                "getPaseoClient",
+                "openExternalUrl",
+                "PluginWorkspaceUnavailableError",
+            ],
             init_client_module,
             context,
         )),
-        HOST_PLUGIN_CLIENT_UI | HOST_PLUGIN_CLIENT_REACT_NATIVE => Ok(create_synthetic_module(
+        HOST_PLUGIN_CLIENT_UI => Ok(create_synthetic_module(
+            specifier,
+            CLIENT_UI_COMPONENTS,
+            init_client_ui_module,
+            context,
+        )),
+        HOST_PLUGIN_CLIENT_REACT_NATIVE => Ok(create_synthetic_module(
             specifier,
             CLIENT_UI_COMPONENTS,
             init_client_ui_module,
@@ -1306,13 +1548,7 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         )),
         HOST_REACT => Ok(create_synthetic_module(
             specifier,
-            &[
-                "useState",
-                "useMemo",
-                "useCallback",
-                "createElement",
-                "default",
-            ],
+            REACT_EXPORTS,
             init_react_module,
             context,
         )),
@@ -1324,16 +1560,7 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         )),
         HOST_REACT_NATIVE => Ok(create_synthetic_module(
             specifier,
-            &[
-                "View",
-                "Text",
-                "Pressable",
-                "ScrollView",
-                "ActivityIndicator",
-                "Platform",
-                "Linking",
-                "StyleSheet",
-            ],
+            REACT_NATIVE_EXPORTS,
             init_react_native_module,
             context,
         )),
@@ -1422,9 +1649,108 @@ const DEFINE_SETTINGS: &str = r#"(definition => {
 
 // Keep the device hook's JS state in a per-instance hook slot. The
 // only bridge to preferences is the host bound to this plugin installation.
-const DEVICE_SETTINGS_HOOK: &str = r#"((defineSettings, useDeviceState, storage) => definition => {
+const DEVICE_SETTINGS_HOOK: &str = r#"((defineSettings, useDeviceState, storage, useState, useEffect, invoke, useSettingsGeneration) => definition => {
     const { id, scope, version, schema } = defineSettings(definition);
-    if (scope !== "device") throw new Error("settingsRpc is unavailable on this daemon");
+    if (scope === "host") {
+        if (!schema) throw new Error("settingsRpc is unavailable on this daemon");
+        const [state, setState] = useState({
+            status: "loading", saving: false, saveError: null,
+        });
+        const applyResult = (result) => {
+            if (result && result.status === "ready") {
+                try {
+                    setState({
+                        status: "ready",
+                        revision: result.revision,
+                        values: schema.parse(result.values),
+                        saving: false,
+                        saveError: null,
+                    });
+                } catch (error) {
+                    setState({
+                        status: "invalid",
+                        revision: result.revision,
+                        error: String(error),
+                        saving: false,
+                        saveError: null,
+                    });
+                }
+            } else {
+                setState({
+                    status: "invalid",
+                    revision: result?.revision ?? "",
+                    error: result?.error ?? "Invalid settings",
+                    saving: false,
+                    saveError: null,
+                });
+            }
+        };
+        const load = () => {
+            invoke(`settings.${id}.read`, {}).then(applyResult, (error) => {
+                setState({
+                    status: "error",
+                    error: String(error),
+                    saving: false,
+                    saveError: null,
+                });
+            });
+        };
+        // `PluginUiRuntime::notify_settings_changed` bumps this, like upstream invalidating
+        // `pluginSettingsKey(id)` on `plugin_settings_changed`, so the load runs again.
+        const generation = useSettingsGeneration(id);
+        useEffect(() => { load(); }, [id, generation]);
+        const save = async (values, revision) => {
+            try {
+                const parsed = schema.parse(values);
+                setState({ ...state, saving: true, saveError: null });
+                const result = await invoke(`settings.${id}.write`, { revision, values: parsed });
+                if (result && result.status === "saved") {
+                    setState({
+                        status: "ready",
+                        revision: result.revision,
+                        values: schema.parse(result.values),
+                        saving: false,
+                        saveError: null,
+                    });
+                    return true;
+                }
+                setState({
+                    ...state,
+                    saving: false,
+                    saveError: result?.error ?? "Invalid settings",
+                });
+                return false;
+            } catch (error) {
+                setState({ ...state, saving: false, saveError: String(error) });
+                return false;
+            }
+        };
+        const reset = async () => {
+            try {
+                setState({ ...state, saving: true, saveError: null });
+                const result = await invoke(`settings.${id}.reset`, { revision: state.revision ?? "" });
+                if (result && result.status === "saved") {
+                    setState({
+                        status: "ready",
+                        revision: result.revision,
+                        values: schema.parse(result.values),
+                        saving: false,
+                        saveError: null,
+                    });
+                    return true;
+                }
+                setState({ ...state, saving: false, saveError: result?.error ?? "Invalid settings" });
+                return false;
+            } catch (error) {
+                setState({ ...state, saving: false, saveError: String(error) });
+                return false;
+            }
+        };
+        const reload = async () => { load(); };
+        if (state.status === "ready")
+            return { ...state, save, reset, reload };
+        return { ...state, save, reset, reload };
+    }
     const state = useDeviceState(id);
     const read = () => storage(id, "read");
     const revisionOf = raw => raw === undefined ? "missing" : JSON.stringify(raw);
@@ -1498,15 +1824,13 @@ fn settings_id(args: &[JsValue]) -> JsResult<String> {
 
 fn use_device_state(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let id = settings_id(args)?;
-    let (instance_id, index) = next_hook(context)?;
+    let (instance_id, scope, index) = next_hook(context)?;
     let handle = HostStateHandle::get(context)?;
     let mut host = handle.0.borrow_mut();
-    let slots = &mut host
-        .instances
-        .get_mut(&instance_id)
-        .ok_or_else(|| type_error("component instance is unavailable"))?
-        .hook_slots;
-    if let Some(HookSlot::Settings { id: old, state }) = slots.get(index)
+    if let Some(HookSlot::Settings { id: old, state }) = host
+        .hooks
+        .get(&hook_scope(instance_id, &scope))
+        .and_then(|slots| slots.get(index))
         && old == &id
     {
         return Ok(state.clone().into());
@@ -1516,11 +1840,7 @@ fn use_device_state(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         id,
         state: state.clone(),
     };
-    if index == slots.len() {
-        slots.push(slot);
-    } else {
-        slots[index] = slot;
-    }
+    set_hook_slot(&mut host, instance_id, &scope, index, slot)?;
     Ok(state.into())
 }
 
@@ -1551,25 +1871,79 @@ fn device_settings_storage(
             Ok(JsValue::undefined())
         }
         Some("refresh") => {
-            let mut state = state.0.borrow_mut();
-            let PluginClientHostState {
-                instances,
-                dirty_instances,
-                ..
-            } = &mut *state;
-            for instance in instances.values() {
-                if instance
-                    .hook_slots
-                    .iter()
-                    .any(|slot| matches!(slot, HookSlot::Settings { id: key, .. } if key == &id))
-                {
-                    dirty_instances.insert(instance.id);
-                }
-            }
+            state.0.borrow_mut().mark_settings_dirty(&id);
             Ok(JsValue::undefined())
         }
         _ => Err(type_error("Invalid settings operation")),
     }
+}
+
+/// Host-scoped `useSettings` hook: the slot lets `settings_changed` find the mounted
+/// instances, and the returned generation re-runs the hook's load effect when it changes.
+fn use_settings_generation(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let id = settings_id(args)?;
+    use_device_state(this, args, context)?;
+    let handle = HostStateHandle::get(context)?;
+    let generation = handle
+        .0
+        .borrow()
+        .settings_generations
+        .get(&id)
+        .copied()
+        .unwrap_or(0);
+    Ok(JsValue::from(generation as f64))
+}
+
+fn settings_invoke(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let method = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("settings invoke requires a method"))?
+        .to_std_string_escaped();
+    let input = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+    let input_json = if input.is_undefined() {
+        None
+    } else {
+        Some(input.to_json(context)?.unwrap_or(serde_json::Value::Null))
+    };
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let state = HostStateHandle::get(context)?;
+    let (operation_id, host, commands) = {
+        let mut state = state.0.borrow_mut();
+        if !state.active {
+            return Err(type_error("plugin client runtime is no longer active"));
+        }
+        let operation_id = state.allocate_operation_id();
+        state.pending_operations.insert(
+            operation_id,
+            PendingOperation::Rpc {
+                resolvers,
+                output: PluginSchemaShape::Unknown,
+                method: method.clone(),
+            },
+        );
+        (operation_id, state.host.clone(), state.commands.clone())
+    };
+    let completion_commands = commands.clone();
+    let completion = HostCompletion::new(move |result| {
+        let _ = completion_commands.send(WorkerCommand::RpcCompleted {
+            operation_id,
+            result,
+        });
+    });
+    host.invoke_rpc_output(
+        RpcInvocation {
+            operation_id,
+            method,
+            input: input_json,
+        },
+        completion,
+    );
+    Ok(promise.into())
 }
 
 fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
@@ -1578,12 +1952,26 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
     let state = NativeFunction::from_copy_closure(use_device_state).to_js_function(context.realm());
     let storage =
         NativeFunction::from_copy_closure(device_settings_storage).to_js_function(context.realm());
+    let use_state_fn = NativeFunction::from_copy_closure(use_state).to_js_function(context.realm());
+    let use_effect_fn =
+        NativeFunction::from_copy_closure(use_effect).to_js_function(context.realm());
+    let invoke = NativeFunction::from_copy_closure(settings_invoke).to_js_function(context.realm());
+    let generation =
+        NativeFunction::from_copy_closure(use_settings_generation).to_js_function(context.realm());
     let hook = factory
         .as_callable()
         .ok_or_else(|| type_error("invalid settings hook"))?
         .call(
             &JsValue::undefined(),
-            &[define, state.into(), storage.into()],
+            &[
+                define,
+                state.into(),
+                storage.into(),
+                use_state_fn.into(),
+                use_effect_fn.into(),
+                invoke.into(),
+                generation.into(),
+            ],
             context,
         )?;
     module.set_export(&js_string!("useSettings"), hook)?;
@@ -1591,28 +1979,232 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useWorkspace", use_workspace as NativeCallback),
         ("useRpc", use_rpc as NativeCallback),
         ("useSubscription", use_subscription as NativeCallback),
+        ("useAgent", use_agent),
+        ("useAgents", client_stub_hooks),
+        ("useWorkspaces", client_stub_hooks),
+        ("useProjects", client_stub_hooks),
+        ("useTerminals", client_stub_hooks),
+        ("useWorkspaceLayout", use_workspace_layout),
+        ("usePaseo", use_paseo),
+        ("useComposer", client_stub_hook),
+        ("useComposers", client_stub_hooks),
+        ("useNewWorkspace", client_stub_hook),
+        ("useFileUrl", client_stub_hook),
+        ("useFileText", client_stub_hook),
+        ("useFileBytes", client_stub_hook),
+        ("useActionScope", client_stub_hook),
+        ("useActionHandler", client_stub_hook),
+        ("useTabState", client_use_tab_state),
+        ("useTranslation", use_translation),
+        ("defineTranslations", define_translations),
+        ("useHosts", client_use_hosts),
+        ("getPaseoClient", client_get_paseo_client),
+        ("openExternalUrl", client_open_external_url),
     ] {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
         module.set_export(&JsString::from(name), function.into())?;
     }
+    let workspace_error = context.eval(boa_engine::Source::from_bytes(
+        r#"class PluginWorkspaceUnavailableError extends Error {
+            constructor(message = "The workspace is not available on this client.") {
+                super(message);
+                this.name = "PluginWorkspaceUnavailableError";
+            }
+        }"#,
+    ))?;
+    module.set_export(
+        &js_string!("PluginWorkspaceUnavailableError"),
+        workspace_error,
+    )?;
     Ok(())
 }
 
 const CLIENT_UI_COMPONENTS: &[&str] = &[
     "Markdown",
     "SidebarRow",
+    "SidebarSeparator",
     "ExternalLink",
     "SettingsSection",
+    "SettingsGroup",
+    "SettingsCard",
+    "SettingsRow",
+    "SettingsSelect",
+    "SettingsInput",
     "SettingsAction",
     "SettingsSwitch",
     "ProviderIcon",
+    "ProjectIcon",
+    "Icon",
+    "Modal",
+    "useToast",
+    "StreamedText",
+    "Shortcut",
+    "ScrollView",
+    "FlatList",
+    "copyText",
+    "TextInput",
+    "WorkspaceRowBadge",
+    "ComposerPill",
+    "Loading",
+    "DocumentFrame",
+    "HtmlFrame",
+    "AgentChat",
+    "Toggle",
+    "Select",
+    "Action",
+    "Combobox",
 ];
 
-fn init_client_ui_module(module: &SyntheticModule, _context: &mut Context) -> JsResult<()> {
-    for &name in CLIENT_UI_COMPONENTS {
+const REACT_NATIVE_EXPORTS: &[&str] = &[
+    "View",
+    "Text",
+    "Pressable",
+    "ScrollView",
+    "ActivityIndicator",
+    "TextInput",
+    "Modal",
+    "Switch",
+    "Image",
+    "SafeAreaView",
+    "KeyboardAvoidingView",
+    "TouchableOpacity",
+    "TouchableHighlight",
+    "FlatList",
+    "StatusBar",
+    "RefreshControl",
+    "Platform",
+    "Linking",
+    "AppState",
+    "StyleSheet",
+    "Dimensions",
+    "useWindowDimensions",
+    "useColorScheme",
+    "Animated",
+    "Easing",
+];
+
+fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
+    let components = [
+        "Markdown",
+        "SidebarRow",
+        "SidebarSeparator",
+        "ExternalLink",
+        "SettingsSection",
+        "SettingsGroup",
+        "SettingsCard",
+        "SettingsRow",
+        "SettingsSelect",
+        "SettingsInput",
+        "SettingsAction",
+        "SettingsSwitch",
+        "ProviderIcon",
+        "ProjectIcon",
+        "Icon",
+        "StreamedText",
+        "Shortcut",
+        "ScrollView",
+        "FlatList",
+        "TextInput",
+        "WorkspaceRowBadge",
+        "Loading",
+        "DocumentFrame",
+        "HtmlFrame",
+        "AgentChat",
+        "Toggle",
+        "Select",
+        "Action",
+        "Combobox",
+    ];
+    for name in components {
         module.set_export(&JsString::from(name), JsString::from(name).into())?;
     }
+    let factory = context.eval(boa_engine::Source::from_bytes(
+        r#"((createElement, copyNative, useState, useRef, reportFailure) => {
+            // The pending state and error toast around a pill's press.
+            function ComposerPill({ icon, label, title, disabled = false, onPress }) {
+                const pendingRef = useRef(false);
+                const [pending, setPending] = useState(false);
+                const failed = (error) => reportFailure(String(error?.message ?? error));
+                const press = () => {
+                    if (disabled || pendingRef.current) return;
+                    try {
+                        const result = onPress();
+                        if (typeof result?.then !== "function") return;
+                        pendingRef.current = true;
+                        setPending(true);
+                        Promise.resolve(result).catch(failed).finally(() => {
+                            pendingRef.current = false;
+                            setPending(false);
+                        });
+                    } catch (error) {
+                        failed(error);
+                    }
+                };
+                return createElement("ComposerPill", {
+                    icon, label, title, pending, disabled: disabled || pending, onPress: press,
+                });
+            }
+            function Modal(props) {
+                if (props && props.open === false) return null;
+                return createElement("Modal", props, props ? props.children : null);
+            }
+            Modal.Content = function ModalContent(props) {
+                return props ? props.children : null;
+            };
+            function useToast() {
+                const show = (message) => { console.log(message); };
+                return { show, error: (message) => console.error(message) };
+            }
+            function copyText(text) {
+                return copyNative(String(text ?? ""));
+            }
+            return { Modal, useToast, copyText, ComposerPill };
+        })"#,
+    ))?;
+    let create_element =
+        NativeFunction::from_copy_closure(jsx_create_element).to_js_function(context.realm());
+    let copy_text =
+        NativeFunction::from_copy_closure(client_copy_text).to_js_function(context.realm());
+    let state_hook = NativeFunction::from_copy_closure(use_state).to_js_function(context.realm());
+    let ref_hook = NativeFunction::from_copy_closure(use_ref).to_js_function(context.realm());
+    let report_failure =
+        NativeFunction::from_copy_closure(composer_pill_failed).to_js_function(context.realm());
+    let helpers = factory
+        .as_callable()
+        .ok_or_else(|| type_error("client UI helper factory is not callable"))?
+        .call(
+            &JsValue::undefined(),
+            &[
+                JsValue::from(create_element),
+                JsValue::from(copy_text),
+                JsValue::from(state_hook),
+                JsValue::from(ref_hook),
+                JsValue::from(report_failure),
+            ],
+            context,
+        )?;
+    let helpers = helpers
+        .as_object()
+        .ok_or_else(|| type_error("client UI helper factory did not return an object"))?;
+    for name in ["Modal", "useToast", "copyText", "ComposerPill"] {
+        let value = helpers.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), value)?;
+    }
     Ok(())
+}
+
+fn composer_pill_failed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let message = args
+        .first()
+        .and_then(JsValue::as_string)
+        .map(|value| value.to_std_string_escaped())
+        .unwrap_or_default();
+    let handle = HostStateHandle::get(context)?;
+    emit_event(
+        &handle.0.borrow().shared,
+        PluginUiEvent::ComposerPillFailed { message },
+    );
+    Ok(JsValue::undefined())
 }
 
 pub(crate) fn install_window(context: &mut Context) -> JsResult<()> {
@@ -1655,6 +2247,32 @@ fn is_external_http_url(url: &str) -> bool {
     !host.is_empty() && !host.contains(['[', ']', '<', '>', '^', '|'])
 }
 
+fn client_copy_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let text = args
+        .first()
+        .and_then(JsValue::as_string)
+        .map(|value| value.to_std_string_escaped())
+        .unwrap_or_default();
+    let host = HostStateHandle::get(context)?.0.borrow().host.clone();
+    let result = host.copy_text(&text);
+    let promise = match result {
+        Ok(()) => JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?,
+        Err(message) => {
+            let error: JsError = JsNativeError::error().with_message(message).into();
+            JsPromise::from_result(Err::<JsValue, JsError>(error), context)?
+        }
+    };
+    Ok(promise.into())
+}
+
+fn mark_instances_dirty(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let ids: Vec<u64> = state.0.borrow().instances.keys().copied().collect();
+    let mut state = state.0.borrow_mut();
+    state.dirty_instances.extend(ids);
+    Ok(JsValue::undefined())
+}
+
 fn open_external_url(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let url = args
         .first()
@@ -1672,36 +2290,281 @@ fn open_external_url(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
 }
 
 fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
-    for name in [
-        "View",
-        "Text",
-        "Pressable",
-        "ScrollView",
-        "ActivityIndicator",
-    ] {
-        module.set_export(&JsString::from(name), JsString::from(name).into())?;
+    let factory = context.eval(boa_engine::Source::from_bytes(
+        r##"((openExternal, requestRender) => {
+            const OS = "macos";
+            const Platform = {
+                OS,
+                Version: "14.0",
+                isPad: false,
+                isTV: false,
+                constants: { osVersion: "14.0", reactNativeVersion: { major: 0, minor: 81, patch: 0 } },
+                select(object) {
+                    if (object === null || object === undefined) return undefined;
+                    if (OS in object) return object[OS];
+                    if ("native" in object) return object.native;
+                    if ("default" in object) return object.default;
+                    return undefined;
+                },
+            };
+            const StyleSheet = {
+                create(styles) { return styles; },
+                flatten(style) {
+                    if (style === null || style === undefined) return {};
+                    if (!Array.isArray(style)) return style;
+                    return Object.assign({}, ...style.filter(Boolean).map((item) => StyleSheet.flatten(item)));
+                },
+                compose(a, b) { return [a, b]; },
+                absoluteFillObject: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
+                absoluteFill: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
+                hairlineWidth: 1,
+            };
+            const Dimensions = {
+                get(dimension) {
+                    return dimension === "screen"
+                        ? { width: 1000, height: 700, scale: 1, fontScale: 1 }
+                        : { width: 1000, height: 700, scale: 1, fontScale: 1 };
+                },
+                addEventListener() { return { remove() {} }; },
+                removeEventListener() {},
+            };
+            const Linking = {
+                openURL(url) {
+                    if (typeof openExternal === "function") return openExternal(url);
+                    return Promise.resolve();
+                },
+                canOpenURL() { return Promise.resolve(true); },
+                getInitialURL() { return Promise.resolve(null); },
+                addEventListener() { return { remove() {} }; },
+                removeEventListener() {},
+            };
+            const AppState = {
+                currentState: "active",
+                isAvailable: true,
+                addEventListener() { return { remove() {} }; },
+            };
+            function parseColor(value) {
+                if (typeof value !== "string") return null;
+                const text = value.trim();
+                const hex = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(text)?.[1];
+                if (hex) {
+                    const full = hex.length === 3 ? [...hex].map((digit) => digit + digit).join("") : hex;
+                    const channels = [0, 2, 4].map((at) => parseInt(full.slice(at, at + 2), 16));
+                    const alpha = full.length === 8 ? parseInt(full.slice(6, 8), 16) / 255 : 1;
+                    return [channels[0], channels[1], channels[2], alpha];
+                }
+                const match = /^rgba?\(([^)]+)\)$/i.exec(text);
+                if (!match) return null;
+                const parts = match[1].split(/[,\s/]+/).filter(Boolean);
+                if (parts.length < 3) return null;
+                const channel = (part) => part.endsWith("%") ? Number.parseFloat(part) * 2.55 : Number.parseFloat(part);
+                const alpha = parts[3] === undefined ? 1 : parts[3].endsWith("%") ? Number.parseFloat(parts[3]) / 100 : Number.parseFloat(parts[3]);
+                const rgba = [channel(parts[0]), channel(parts[1]), channel(parts[2]), alpha];
+                return rgba.every((n) => Number.isFinite(n)) ? rgba : null;
+            }
+            function interpolateValue(value, config) {
+                if (!config || typeof value !== "number") return value;
+                const input = Array.isArray(config.inputRange) ? config.inputRange : [0, 1];
+                const output = Array.isArray(config.outputRange) ? config.outputRange : [0, 1];
+                if (input.length < 2 || output.length < 2) return value;
+                const clamped = Math.min(Math.max(value, input[0]), input[input.length - 1]);
+                let index = 0;
+                while (index < input.length - 2 && clamped > input[index + 1]) index += 1;
+                const start = input[index];
+                const end = input[index + 1];
+                const ratio = end === start ? 0 : (clamped - start) / (end - start);
+                const from = output[index];
+                const to = output[index + 1];
+                if (typeof from === "number" && typeof to === "number")
+                    return from + (to - from) * ratio;
+                const fromColor = parseColor(from);
+                const toColor = parseColor(to);
+                if (fromColor && toColor) {
+                    const mix = fromColor.map((channel, at) => channel + (toColor[at] - channel) * ratio);
+                    return "rgba(" + Math.round(mix[0]) + ", " + Math.round(mix[1]) + ", " + Math.round(mix[2]) + ", " + mix[3] + ")";
+                }
+                return ratio < 0.5 ? from : to;
+            }
+            class AnimatedValue {
+                constructor(value) {
+                    this._value = typeof value === "number" ? value : 0;
+                    this._listeners = [];
+                    this._id = 1;
+                }
+                get value() { return this._value; }
+                setValue(value) {
+                    this._value = value;
+                    for (const listener of this._listeners.slice()) {
+                        try { listener({ value }); } catch {}
+                    }
+                }
+                interpolate(config) { return interpolateValue(this._value, config); }
+                addListener(listener) {
+                    const id = this._id++;
+                    this._listeners.push({ id, listener });
+                    return id;
+                }
+                removeListener(id) {
+                    this._listeners = this._listeners.filter((entry) => entry.id !== id);
+                }
+                removeAllListeners() { this._listeners = []; }
+                stopAnimation(callback) { if (typeof callback === "function") callback(this._value); }
+                resetAnimation(callback) { if (typeof callback === "function") callback(this._value); }
+                extractOffset() {}
+                flattenOffset() {}
+            }
+            function runAnimation(value, config) {
+                if (value instanceof AnimatedValue && config && typeof config.toValue === "number") {
+                    value.setValue(config.toValue);
+                    if (typeof requestRender === "function") requestRender();
+                }
+            }
+            const Animated = {
+                Value: AnimatedValue,
+                timing(value, config) {
+                    let stopped = false;
+                    return {
+                        start(callback) {
+                            if (stopped) return;
+                            const run = () => {
+                                if (stopped) return;
+                                runAnimation(value, config);
+                                if (typeof callback === "function") callback({ finished: true });
+                            };
+                            if (typeof setTimeout === "function") setTimeout(run, 0);
+                            else run();
+                        },
+                        stop() { stopped = true; },
+                        reset() { stopped = true; },
+                    };
+                },
+                spring(value, config) { return Animated.timing(value, config); },
+                decay(value, config) { return Animated.timing(value, config); },
+                delay(milliseconds) {
+                    return {
+                        start(callback) {
+                            if (typeof setTimeout === "function")
+                                setTimeout(() => callback && callback({ finished: true }), milliseconds || 0);
+                            else if (callback) callback({ finished: true });
+                        },
+                        stop() {},
+                    };
+                },
+                sequence(animations) {
+                    return {
+                        start(callback) {
+                            for (const animation of animations || []) animation && animation.start && animation.start();
+                            if (callback) callback({ finished: true });
+                        },
+                        stop() { for (const animation of animations || []) animation && animation.stop && animation.stop(); },
+                    };
+                },
+                parallel(animations) {
+                    return {
+                        start(callback) {
+                            for (const animation of animations || []) animation && animation.start && animation.start();
+                            if (callback) callback({ finished: true });
+                        },
+                        stop() { for (const animation of animations || []) animation && animation.stop && animation.stop(); },
+                    };
+                },
+                loop(animation) {
+                    return {
+                        start(callback) {
+                            if (animation && animation.start) animation.start();
+                            if (callback) callback({ finished: false });
+                        },
+                        stop() { if (animation && animation.stop) animation.stop(); },
+                    };
+                },
+                event() { return () => {}; },
+                add(value, animation) { return { start(cb) { animation.start(cb); }, stop() { animation.stop(); } }; },
+                divide(value, animation) { return animation; },
+                multiply(value, animation) { return animation; },
+                subtract(value, animation) { return animation; },
+                modulo(value, animation) { return animation; },
+                diffClamp(value, min, max) {
+                    return { __getValue() { return Math.min(Math.max(value.value, min), max); }, interpolate(c) { return interpolateValue(this.__getValue(), c); } };
+                },
+                View: "View",
+                Text: "Text",
+                Image: "Image",
+                ScrollView: "ScrollView",
+                FlatList: "FlatList",
+                createAnimatedComponent(component) { return component; },
+            };
+            const identity = (value) => value;
+            const Easing = {
+                linear: identity,
+                ease: identity,
+                quad: (t) => t * t,
+                cubic: (t) => t * t * t,
+                poly: (n) => (t) => Math.pow(t, n),
+                sin: (t) => 1 - Math.cos((t * Math.PI) / 2),
+                circle: (t) => 1 - Math.sqrt(1 - t * t),
+                exp: (t) => Math.pow(2, 10 * (t - 1)),
+                elastic(bounciness) { return (t) => t; },
+                back(s) { return (t) => t; },
+                bounce: identity,
+                bezier() { return identity; },
+                in(easing) { return easing; },
+                out(easing) { return (t) => 1 - easing(1 - t); },
+                inOut(easing) {
+                    return (t) => t < 0.5 ? easing(t * 2) / 2 : 1 - easing((1 - t) * 2) / 2;
+                },
+                step0: (t) => t > 0 ? 1 : 0,
+                step1: (t) => t >= 1 ? 1 : 0,
+            };
+            function useWindowDimensions() { return Dimensions.get("window"); }
+            function useColorScheme() { return "light"; }
+            return {
+                View: "View",
+                Text: "Text",
+                Pressable: "Pressable",
+                ScrollView: "ScrollView",
+                ActivityIndicator: "ActivityIndicator",
+                TextInput: "TextInput",
+                Modal: "Modal",
+                Switch: "Switch",
+                Image: "Image",
+                SafeAreaView: "SafeAreaView",
+                KeyboardAvoidingView: "KeyboardAvoidingView",
+                TouchableOpacity: "TouchableOpacity",
+                TouchableHighlight: "TouchableHighlight",
+                FlatList: "FlatList",
+                StatusBar: "StatusBar",
+                RefreshControl: "RefreshControl",
+                Platform,
+                Linking,
+                AppState,
+                StyleSheet,
+                Dimensions,
+                useWindowDimensions,
+                useColorScheme,
+                Animated,
+                Easing,
+            };
+        })"##,
+    ))?;
+    let open_external =
+        NativeFunction::from_copy_closure(open_external_url).to_js_function(context.realm());
+    let mark_dirty =
+        NativeFunction::from_copy_closure(mark_instances_dirty).to_js_function(context.realm());
+    let exports = factory
+        .as_callable()
+        .ok_or_else(|| type_error("react-native factory is not callable"))?
+        .call(
+            &JsValue::undefined(),
+            &[JsValue::from(open_external), JsValue::from(mark_dirty)],
+            context,
+        )?;
+    let exports = exports
+        .as_object()
+        .ok_or_else(|| type_error("react-native factory did not return an object"))?;
+    for &name in REACT_NATIVE_EXPORTS {
+        let value = exports.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), value)?;
     }
-    let platform = ObjectInitializer::new(context)
-        .property(js_string!("OS"), js_string!("macos"), Attribute::all())
-        .build();
-    module.set_export(&js_string!("Platform"), platform.into())?;
-    let linking = ObjectInitializer::new(context)
-        .function(
-            NativeFunction::from_copy_closure(open_external_url),
-            js_string!("openURL"),
-            1,
-        )
-        .build();
-    module.set_export(&js_string!("Linking"), linking.into())?;
-    let mut stylesheet = ObjectInitializer::new(context);
-    stylesheet.function(
-        NativeFunction::from_copy_closure(|_, args, _| {
-            Ok(args.first().cloned().unwrap_or_else(JsValue::undefined))
-        }),
-        js_string!("create"),
-        1,
-    );
-    module.set_export(&js_string!("StyleSheet"), stylesheet.build().into())?;
     Ok(())
 }
 
@@ -1711,44 +2574,161 @@ fn init_react_query_module(module: &SyntheticModule, context: &mut Context) -> J
     Ok(())
 }
 
+const REACT_EXPORTS: &[&str] = &[
+    "useState",
+    "useReducer",
+    "useMemo",
+    "useCallback",
+    "useRef",
+    "useEffect",
+    "useLayoutEffect",
+    "useContext",
+    "createContext",
+    "createElement",
+    "Fragment",
+    "memo",
+    "forwardRef",
+    "useId",
+    "useSyncExternalStore",
+    "useImperativeHandle",
+    "useDebugValue",
+    "useTransition",
+    "useDeferredValue",
+    "isValidElement",
+    "cloneElement",
+    "Children",
+    "default",
+];
+
 fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
+    let react = JsObject::with_object_proto(context.intrinsics());
     for (name, function) in [
         ("useState", use_state as NativeCallback),
+        ("useReducer", use_reducer as NativeCallback),
         ("useMemo", use_memo as NativeCallback),
         ("useCallback", use_callback as NativeCallback),
+        ("useRef", use_ref as NativeCallback),
+        ("useEffect", use_effect as NativeCallback),
+        ("useLayoutEffect", use_layout_effect as NativeCallback),
+        ("useContext", use_context as NativeCallback),
+        ("createContext", create_context as NativeCallback),
         ("createElement", jsx_create_element as NativeCallback),
     ] {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
-        module.set_export(&JsString::from(name), function.into())?;
+        module.set_export(&JsString::from(name), JsValue::from(function.clone()))?;
+        react.create_data_property_or_throw(
+            JsString::from(name),
+            JsValue::from(function),
+            context,
+        )?;
     }
-    let mut react = ObjectInitializer::new(context);
-    react.function(
-        NativeFunction::from_copy_closure(use_state),
-        js_string!("useState"),
-        1,
-    );
-    react.function(
-        NativeFunction::from_copy_closure(use_memo),
-        js_string!("useMemo"),
-        2,
-    );
-    react.function(
-        NativeFunction::from_copy_closure(use_callback),
-        js_string!("useCallback"),
-        2,
-    );
-    react.function(
-        NativeFunction::from_copy_closure(jsx_create_element),
-        js_string!("createElement"),
-        2,
-    );
-    module.set_export(&js_string!("default"), react.build().into())?;
+    let helpers = context.eval(boa_engine::Source::from_bytes(
+        r#"((Fragment, useReducer, useRef, useEffect) => {
+            function memo(Component, compare) {
+                if (typeof Component !== "function")
+                    throw new TypeError("memo expects a component function");
+                return { $$typeof: "paseo.react.memo", type: Component, compare };
+            }
+            function forwardRef(render) {
+                if (typeof render !== "function")
+                    throw new TypeError("forwardRef expects a render function");
+                return { $$typeof: "paseo.react.forwardRef", render };
+            }
+            function useId() {
+                return "paseo-" + Math.random().toString(36).slice(2);
+            }
+            function useSyncExternalStore(subscribe, getSnapshot) {
+                const [, render] = useReducer((count) => count + 1, 0);
+                const value = getSnapshot();
+                const latest = useRef(null);
+                latest.current = { value, getSnapshot };
+                useEffect(() => {
+                    const check = () => {
+                        const { value, getSnapshot } = latest.current;
+                        if (!Object.is(getSnapshot(), value)) render();
+                    };
+                    const unsubscribe = subscribe(check);
+                    // The store may have changed between the render and this effect.
+                    check();
+                    return unsubscribe;
+                }, [subscribe]);
+                return value;
+            }
+            function useImperativeHandle() {}
+            function useDebugValue() {}
+            function useTransition() {
+                return [false, (callback) => { if (typeof callback === "function") callback(); }];
+            }
+            function useDeferredValue(value) { return value; }
+            function isValidElement(value) {
+                return !!(value && typeof value === "object" && "type" in value && "props" in value);
+            }
+            function cloneElement(element, props, ...children) {
+                if (!isValidElement(element)) return element;
+                const next = { ...(element.props || {}), ...(props || {}) };
+                if (children.length === 1) next.children = children[0];
+                else if (children.length > 1) next.children = children;
+                return { ...element, props: next };
+            }
+            return {
+                Fragment, memo, forwardRef, useId, useSyncExternalStore,
+                useImperativeHandle, useDebugValue, useTransition,
+                useDeferredValue, isValidElement, cloneElement,
+                Children: {
+                    toArray(value) {
+                        if (value === null || value === undefined) return [];
+                        return Array.isArray(value) ? value.flat(Infinity) : [value];
+                    },
+                    map(value, fn) { return this.toArray(value).map(fn); },
+                    forEach(value, fn) { this.toArray(value).forEach(fn); },
+                    count(value) { return this.toArray(value).length; },
+                    only(value) {
+                        const items = this.toArray(value).filter((item) => item !== null && item !== undefined && item !== false);
+                        if (items.length !== 1) throw new Error("Children.only expected one child");
+                        return items[0];
+                    },
+                },
+            };
+        })"#,
+    ))?;
+    let fragment = JsSymbol::new(Some(js_string!("Paseo JSX Fragment")))
+        .ok_or_else(|| type_error("failed to create the JSX fragment symbol"))?;
+    let mut arguments = vec![JsValue::from(fragment.clone())];
+    for name in ["useReducer", "useRef", "useEffect"] {
+        arguments.push(react.get(JsString::from(name), context)?);
+    }
+    let helpers = helpers.as_callable().expect("react helpers factory").call(
+        &JsValue::undefined(),
+        &arguments,
+        context,
+    )?;
+    let helpers_object = helpers
+        .as_object()
+        .ok_or_else(|| type_error("react helpers factory did not return an object"))?;
+    module.set_export(&js_string!("Fragment"), JsValue::from(fragment.clone()))?;
+    react.create_data_property_or_throw(
+        js_string!("Fragment"),
+        JsValue::from(fragment),
+        context,
+    )?;
+    for key in helpers_object.own_property_keys(context)? {
+        let PropertyKey::String(name) = &key else {
+            continue;
+        };
+        let value = helpers_object.get(key.clone(), context)?;
+        module.set_export(name, value.clone())?;
+        react.create_data_property_or_throw(key, value, context)?;
+    }
+    module.set_export(&js_string!("default"), JsValue::from(react))?;
     Ok(())
 }
 
 const ZOD_EXPORTS: &[(&str, NativeCallback)] = &[
     ("object", z_object),
+    ("strictObject", z_strict_object),
     ("array", z_array),
+    ("enum", z_enum),
+    ("literal", z_literal),
     ("number", z_number),
     ("string", z_string),
     ("boolean", z_boolean),
@@ -1758,14 +2738,37 @@ const ZOD_EXPORTS: &[(&str, NativeCallback)] = &[
     ("any", z_unknown),
     ("instanceof", z_instanceof),
     ("union", z_union),
+    ("discriminatedUnion", z_discriminated_union),
+    ("record", z_record),
+    ("partialRecord", z_partial_record),
+    ("tuple", z_tuple),
+    ("preprocess", z_preprocess),
+    ("lazy", z_lazy),
+    ("custom", z_custom),
+    ("coerce", z_coerce),
+    ("iso", z_iso),
+    ("email", z_email),
+    ("url", z_url_factory),
+    ("uuid", z_uuid),
+    ("int", z_int_factory),
+    ("json", z_json),
 ];
 
 fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     let z = JsObject::with_object_proto(context.intrinsics());
+    let factory = context.eval(boa_engine::Source::from_bytes(include_str!(
+        "../../plugin-runtime/src/refinements.js"
+    )))?;
+    let wrap = factory.as_callable().expect("zod refinement factory");
     for &(name, function) in ZOD_EXPORTS {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
+        let function = wrap.call(
+            &JsValue::undefined(),
+            &[JsString::from(name).into(), function.into()],
+            context,
+        )?;
         z.create_data_property_or_throw(JsString::from(name), function.clone(), context)?;
-        module.set_export(&JsString::from(name), function.into())?;
+        module.set_export(&JsString::from(name), function)?;
     }
     module.set_export(&js_string!("z"), z.clone().into())?;
     module.set_export(&js_string!("default"), z.into())?;
@@ -1789,26 +2792,122 @@ fn init_jsx_runtime_module(module: &SyntheticModule, context: &mut Context) -> J
 
 // ---- zod subset ---------------------------------------------------------
 
-fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
-    let is_string = matches!(kind, ZodSchemaKind::String);
-    let number = matches!(kind, ZodSchemaKind::Number);
-    let mut schema = ObjectInitializer::with_native_data(ZodSchemaData { kind }, context);
-    if number {
-        schema.function(
-            NativeFunction::from_copy_closure(z_int),
-            js_string!("int"),
-            0,
-        );
+fn zod_schema_object(this: &JsValue, _context: &mut Context) -> JsResult<JsObject> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error("expected schema"))?;
+    if object.downcast_ref::<ZodSchemaData>().is_none() {
+        return Err(type_error("expected schema"));
     }
-    if is_string {
+    Ok(object)
+}
+
+fn zod_schema_kind(this: &JsValue, _context: &mut Context) -> JsResult<ZodSchemaKind> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error("expected schema"))?;
+    object
+        .downcast_ref::<ZodSchemaData>()
+        .map(|data| data.kind.clone())
+        .ok_or_else(|| type_error("expected schema"))
+}
+
+fn zod_parse_fn(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    parse_zod_input(this, args, context).map(|(normalized, _)| normalized)
+}
+
+fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
+    let mut schema = ObjectInitializer::with_native_data(ZodSchemaData { kind }, context);
+    schema.function(
+        NativeFunction::from_copy_closure(z_json_schema),
+        js_string!("toJSONSchema"),
+        0,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(|this, _, ctx| {
+            let kind = zod_schema_kind(this, ctx)?;
+            Ok(create_zod_schema(kind, ctx).into())
+        }),
+        js_string!("_clone"),
+        0,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_describe),
+        js_string!("describe"),
+        1,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(|this, _, ctx| {
+            let kind = zod_schema_kind(this, ctx)?;
+            Ok(create_zod_schema(kind, ctx).into())
+        }),
+        js_string!("refine"),
+        2,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_meta),
+        js_string!("meta"),
+        1,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_meta),
+        js_string!("brand"),
+        1,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(|this, _, ctx| {
+            let kind = zod_schema_kind(this, ctx)?;
+            Ok(create_zod_schema(kind, ctx).into())
+        }),
+        js_string!("readonly"),
+        0,
+    );
+    for (name, function, length) in [
+        ("min", z_bound as NativeCallback, 1usize),
+        ("max", z_bound_max, 1),
+        ("length", z_length, 1),
+        ("nonempty", z_nonempty, 0),
+        ("int", z_int, 0),
+        ("positive", z_positive, 0),
+        ("nonnegative", z_nonnegative, 0),
+        ("negative", z_negative, 0),
+        ("finite", z_finite, 0),
+        ("multipleOf", z_multiple_of, 1),
+        ("trim", z_trim, 0),
+        ("toLowerCase", z_lowercase, 0),
+        ("toUpperCase", z_uppercase, 0),
+        ("email", z_email_method, 0),
+        ("url", z_url_method, 0),
+        ("uuid", z_uuid_method, 0),
+        ("regex", z_regex, 2),
+        ("startsWith", z_starts_with, 1),
+        ("endsWith", z_ends_with, 1),
+        ("includes", z_includes, 1),
+        ("default", z_default, 1),
+        // A default already runs through the inner schema here, as Zod's `prefault` does.
+        ("prefault", z_default, 1),
+        ("catch", z_catch, 1),
+        ("optional", z_optional, 0),
+        ("nullable", z_nullable, 0),
+        ("nullish", z_nullish, 0),
+        ("strict", z_strict, 0),
+        ("passthrough", z_passthrough, 0),
+        ("strip", z_strip, 0),
+        ("extend", z_extend, 1),
+        ("merge", z_merge, 1),
+        ("pick", z_pick, 1),
+        ("omit", z_omit, 1),
+        ("partial", z_partial, 0),
+        ("required", z_required, 0),
+    ] {
         schema.function(
-            NativeFunction::from_copy_closure(z_url),
-            js_string!("url"),
-            0,
+            NativeFunction::from_copy_closure(function),
+            JsString::from(name),
+            length,
         );
     }
     schema.function(
-        NativeFunction::from_copy_closure(zod_parse),
+        NativeFunction::from_copy_closure(zod_parse_fn),
         js_string!("parse"),
         1,
     );
@@ -1822,33 +2921,370 @@ fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
         js_string!("parseAsync"),
         1,
     );
-    schema.function(
-        NativeFunction::from_copy_closure(z_default),
-        js_string!("default"),
-        1,
-    );
-    schema.function(
-        NativeFunction::from_copy_closure(z_optional),
-        js_string!("optional"),
-        0,
-    );
-    schema.function(
-        NativeFunction::from_copy_closure(z_nullable),
-        js_string!("nullable"),
-        0,
-    );
-    schema.function(
-        NativeFunction::from_copy_closure(z_nullish),
-        js_string!("nullish"),
-        0,
-    );
     schema.build()
 }
 
+fn z_json_schema(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let shape = schema_shape_from_value(this).map_err(type_error)?;
+    let schema = shape.to_primitive();
+    // Reuse the server runtime's JSON Schema conversion through a temporary module shape.
+    let value = serde_json::to_value(&schema).map_err(|error| type_error(error.to_string()))?;
+    let _ = value;
+    let json = runtime_input_schema(&schema);
+    JsValue::from_json(&json, context)
+}
+
+fn runtime_input_schema(shape: &paseo_plugin_runtime::PluginSchemaShape) -> serde_json::Value {
+    // The server schema's input_schema is crate-private; construct the same
+    // public shape via a round-trip validation schema object.
+    let mut schema = runtime_schema_node(shape);
+    schema["$schema"] = serde_json::json!("http://json-schema.org/draft-07/schema#");
+    schema
+}
+
+fn runtime_schema_node(shape: &paseo_plugin_runtime::PluginSchemaShape) -> serde_json::Value {
+    use paseo_plugin_runtime::PluginSchemaShape as S;
+    match shape {
+        S::Optional { inner } => runtime_schema_node(inner),
+        S::Nullable { inner } => {
+            serde_json::json!({"anyOf":[runtime_schema_node(inner), {"type":"null"}]})
+        }
+        S::Described { inner, description } => {
+            let mut schema = runtime_schema_node(inner);
+            schema["description"] = serde_json::json!(description);
+            schema
+        }
+        S::Bounded { inner, min, max } => {
+            let mut schema = runtime_schema_node(inner);
+            let kind = schema["type"].as_str().unwrap_or_default().to_owned();
+            if let Some(min) = min {
+                schema[match kind.as_str() {
+                    "string" => "minLength",
+                    "array" => "minItems",
+                    _ => "minimum",
+                }] = serde_json::json!(min);
+            }
+            if let Some(max) = max {
+                schema[match kind.as_str() {
+                    "string" => "maxLength",
+                    "array" => "maxItems",
+                    _ => "maximum",
+                }] = serde_json::json!(max);
+            }
+            schema
+        }
+        S::Number => serde_json::json!({"type":"number"}),
+        S::Integer => serde_json::json!({"type":"integer"}),
+        S::String => serde_json::json!({"type":"string"}),
+        S::Boolean => serde_json::json!({"type":"boolean"}),
+        S::Null => serde_json::json!({"type":"null"}),
+        S::Unknown | S::Void | S::Uint8Array => serde_json::json!({}),
+        S::Array { items } => {
+            serde_json::json!({"type":"array","items":runtime_schema_node(items)})
+        }
+        S::Enum { values } => serde_json::json!({"type":"string","enum":values}),
+        S::Literal { value } => serde_json::json!({"const":value}),
+        S::Union { options } => {
+            serde_json::json!({"anyOf":options.iter().map(runtime_schema_node).collect::<Vec<_>>()})
+        }
+        S::Object { fields } => runtime_object_node(fields),
+        S::StrictObject { fields } => {
+            let mut schema = runtime_object_node(fields);
+            schema["additionalProperties"] = serde_json::json!(false);
+            schema
+        }
+        S::PassthroughObject { fields } => runtime_object_node(fields),
+        S::Default { inner, value } => {
+            let mut schema = runtime_schema_node(inner);
+            schema["default"] = value.clone();
+            schema
+        }
+        S::Catch { inner, .. } | S::Coerce { inner } => runtime_schema_node(inner),
+        S::Record { value, .. } => {
+            serde_json::json!({"type":"object","additionalProperties":runtime_schema_node(value)})
+        }
+        S::Tuple { items } => {
+            serde_json::json!({"type":"array","items":items.iter().map(runtime_schema_node).collect::<Vec<_>>()})
+        }
+        S::Trimmed { inner } | S::Lowercase { inner } | S::Uppercase { inner } => {
+            runtime_schema_node(inner)
+        }
+        S::StringFormat { inner, format } => {
+            let mut schema = runtime_schema_node(inner);
+            match format {
+                paseo_plugin_runtime::StringFormat::Email => {
+                    schema["format"] = serde_json::json!("email")
+                }
+                paseo_plugin_runtime::StringFormat::Url => {
+                    schema["format"] = serde_json::json!("uri")
+                }
+                paseo_plugin_runtime::StringFormat::Uuid => {
+                    schema["format"] = serde_json::json!("uuid")
+                }
+                paseo_plugin_runtime::StringFormat::DateTime => {
+                    schema["format"] = serde_json::json!("date-time")
+                }
+                paseo_plugin_runtime::StringFormat::Date => {
+                    schema["format"] = serde_json::json!("date")
+                }
+                paseo_plugin_runtime::StringFormat::Time => {
+                    schema["format"] = serde_json::json!("time")
+                }
+                paseo_plugin_runtime::StringFormat::Regex { pattern } => {
+                    schema["pattern"] = serde_json::json!(pattern)
+                }
+                paseo_plugin_runtime::StringFormat::StartsWith { prefix } => {
+                    schema["pattern"] = serde_json::json!(format!("^{}", regex_escape(prefix)))
+                }
+                paseo_plugin_runtime::StringFormat::EndsWith { suffix } => {
+                    schema["pattern"] = serde_json::json!(format!("{}$", regex_escape(suffix)))
+                }
+                paseo_plugin_runtime::StringFormat::Includes { substring } => {
+                    schema["pattern"] = serde_json::json!(regex_escape(substring))
+                }
+            }
+            schema
+        }
+        S::Positive { inner } => {
+            let mut s = runtime_schema_node(inner);
+            s["exclusiveMinimum"] = serde_json::json!(0);
+            s
+        }
+        S::Nonnegative { inner } => {
+            let mut s = runtime_schema_node(inner);
+            s["minimum"] = serde_json::json!(0);
+            s
+        }
+        S::Negative { inner } => {
+            let mut s = runtime_schema_node(inner);
+            s["exclusiveMaximum"] = serde_json::json!(0);
+            s
+        }
+        S::Finite { inner } => runtime_schema_node(inner),
+        S::MultipleOf { inner, value } => {
+            let mut s = runtime_schema_node(inner);
+            s["multipleOf"] = serde_json::json!(value);
+            s
+        }
+    }
+}
+
+fn regex_escape(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if "\\.^$|?*+()[]{}".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn runtime_object_node(
+    fields: &BTreeMap<String, paseo_plugin_runtime::PluginSchemaShape>,
+) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for (name, field) in fields {
+        properties.insert(name.clone(), runtime_schema_node(field));
+        let accepts_undefined = matches!(
+            field,
+            paseo_plugin_runtime::PluginSchemaShape::Optional { .. }
+                | paseo_plugin_runtime::PluginSchemaShape::Unknown
+                | paseo_plugin_runtime::PluginSchemaShape::Void
+                | paseo_plugin_runtime::PluginSchemaShape::Default { .. }
+                | paseo_plugin_runtime::PluginSchemaShape::Catch { .. }
+        );
+        if !accepts_undefined {
+            required.push(name);
+        }
+    }
+    let mut schema = serde_json::json!({"type":"object","properties":properties});
+    if !required.is_empty() {
+        schema["required"] = serde_json::json!(required);
+    }
+    schema
+}
+
+fn z_meta(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    Ok(create_zod_schema(kind, context).into())
+}
+
+fn z_describe(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let description = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("describe expects a string"))?
+        .to_std_string_escaped();
+    let inner = zod_schema_object(this, context)?;
+    Ok(create_zod_schema(ZodSchemaKind::Described(inner, description), context).into())
+}
+
+fn z_bound(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let bound = args
+        .first()
+        .and_then(JsValue::as_number)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| type_error("expected a finite bound"))?;
+    let inner = zod_schema_object(this, context)?;
+    let n = if bound.fract() == 0.0 && bound.abs() <= 9_007_199_254_740_991.0 {
+        serde_json::Number::from(bound as i64)
+    } else {
+        serde_json::Number::from_f64(bound).ok_or_else(|| type_error("invalid bound"))?
+    };
+    Ok(create_zod_schema(ZodSchemaKind::Bounded(inner, Some(n), None), context).into())
+}
+fn z_bound_max(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let bound = args
+        .first()
+        .and_then(JsValue::as_number)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| type_error("expected a finite bound"))?;
+    let inner = zod_schema_object(this, context)?;
+    let n = if bound.fract() == 0.0 && bound.abs() <= 9_007_199_254_740_991.0 {
+        serde_json::Number::from(bound as i64)
+    } else {
+        serde_json::Number::from_f64(bound).ok_or_else(|| type_error("invalid bound"))?
+    };
+    Ok(create_zod_schema(ZodSchemaKind::Bounded(inner, None, Some(n)), context).into())
+}
+fn z_length(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let length = args
+        .first()
+        .and_then(JsValue::as_number)
+        .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+        .ok_or_else(|| type_error("expected a nonnegative integer length"))?;
+    let inner = zod_schema_object(this, context)?;
+    let n = serde_json::Number::from(length as i64);
+    Ok(create_zod_schema(
+        ZodSchemaKind::Bounded(inner, Some(n.clone()), Some(n)),
+        context,
+    )
+    .into())
+}
+fn z_nonempty(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let inner = zod_schema_object(this, context)?;
+    Ok(create_zod_schema(
+        ZodSchemaKind::Bounded(inner, Some(serde_json::Number::from(1)), None),
+        context,
+    )
+    .into())
+}
+
+fn wrap_kind(
+    this: &JsValue,
+    context: &mut Context,
+    build: impl FnOnce(JsObject) -> ZodSchemaKind,
+) -> JsResult<JsValue> {
+    let inner = zod_schema_object(this, context)?;
+    Ok(create_zod_schema(build(inner), context).into())
+}
+fn z_positive(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    wrap_kind(this, context, ZodSchemaKind::Positive)
+}
+fn z_nonnegative(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    wrap_kind(this, context, ZodSchemaKind::Nonnegative)
+}
+fn z_negative(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    wrap_kind(this, context, ZodSchemaKind::Negative)
+}
+fn z_finite(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    wrap_kind(this, context, ZodSchemaKind::Finite)
+}
+fn z_trim(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    wrap_kind(this, context, ZodSchemaKind::Trimmed)
+}
+fn z_lowercase(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    wrap_kind(this, context, ZodSchemaKind::Lowercase)
+}
+fn z_uppercase(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    wrap_kind(this, context, ZodSchemaKind::Uppercase)
+}
+fn z_format(
+    this: &JsValue,
+    context: &mut Context,
+    format: paseo_plugin_runtime::StringFormat,
+) -> JsResult<JsValue> {
+    wrap_kind(this, context, |inner| {
+        ZodSchemaKind::StringFormat(inner, format)
+    })
+}
+fn z_email_method(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    z_format(this, context, paseo_plugin_runtime::StringFormat::Email)
+}
+fn z_url_method(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    z_format(this, context, paseo_plugin_runtime::StringFormat::Url)
+}
+fn z_uuid_method(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    z_format(this, context, paseo_plugin_runtime::StringFormat::Uuid)
+}
+fn z_multiple_of(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = args
+        .first()
+        .and_then(JsValue::as_number)
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .and_then(serde_json::Number::from_f64)
+        .ok_or_else(|| type_error("multipleOf expects a positive finite number"))?;
+    wrap_kind(this, context, |inner| {
+        ZodSchemaKind::MultipleOf(inner, value)
+    })
+}
+fn z_regex(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let pattern = match args.first() {
+        Some(value) if value.is_string() => value.as_string().unwrap().to_std_string_escaped(),
+        Some(value) => value
+            .as_object()
+            .and_then(|object| object.get(js_string!("source"), context).ok())
+            .and_then(|source| source.as_string().map(|s| s.to_std_string_escaped()))
+            .ok_or_else(|| type_error("regex expects a pattern string or RegExp"))?,
+        None => return Err(type_error("regex expects a pattern")),
+    };
+    z_format(
+        this,
+        context,
+        paseo_plugin_runtime::StringFormat::Regex { pattern },
+    )
+}
+fn z_starts_with(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let prefix = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("startsWith expects a string"))?
+        .to_std_string_escaped();
+    z_format(
+        this,
+        context,
+        paseo_plugin_runtime::StringFormat::StartsWith { prefix },
+    )
+}
+fn z_ends_with(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let suffix = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("endsWith expects a string"))?
+        .to_std_string_escaped();
+    z_format(
+        this,
+        context,
+        paseo_plugin_runtime::StringFormat::EndsWith { suffix },
+    )
+}
+fn z_includes(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let substring = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("includes expects a string"))?
+        .to_std_string_escaped();
+    z_format(
+        this,
+        context,
+        paseo_plugin_runtime::StringFormat::Includes { substring },
+    )
+}
+
 fn z_default(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let inner = this
-        .as_object()
-        .ok_or_else(|| type_error("expected schema"))?;
+    let inner = zod_schema_object(this, context)?;
     let fallback = args.first().cloned().unwrap_or_else(JsValue::undefined);
     let literal = if fallback.as_callable().is_some() {
         None
@@ -1857,29 +3293,35 @@ fn z_default(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     };
     Ok(create_zod_schema(ZodSchemaKind::Default(inner, fallback, literal), context).into())
 }
+fn z_catch(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let inner = zod_schema_object(this, context)?;
+    let fallback = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let literal = if fallback.as_callable().is_some() {
+        None
+    } else {
+        fallback.to_json(context)?
+    };
+    Ok(create_zod_schema(ZodSchemaKind::Catch(inner, fallback, literal), context).into())
+}
 
 fn z_optional(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let inner = this
-        .as_object()
-        .ok_or_else(|| type_error("expected schema"))?;
+    let inner = zod_schema_object(this, context)?;
     Ok(create_zod_schema(ZodSchemaKind::Optional(inner), context).into())
 }
-
 fn z_nullable(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let inner = this
-        .as_object()
-        .ok_or_else(|| type_error("expected schema"))?;
+    let inner = zod_schema_object(this, context)?;
     Ok(create_zod_schema(ZodSchemaKind::Nullable(inner), context).into())
 }
-
 fn z_nullish(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     z_optional(&z_nullable(this, args, context)?, args, context)
 }
 
-fn z_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let shape = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let Some(shape_object) = shape.as_object() else {
-        return Err(type_error("z.object expects an object shape"));
+fn zod_fields_from_value(
+    value: &JsValue,
+    context: &mut Context,
+) -> JsResult<BTreeMap<String, JsObject>> {
+    let Some(shape_object) = value.as_object() else {
+        return Err(type_error("expected an object shape"));
     };
     let mut fields = BTreeMap::new();
     for (key, name) in own_string_keys(&shape_object, context)? {
@@ -1896,55 +3338,285 @@ fn z_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         }
         fields.insert(name, schema_object);
     }
-    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+    Ok(fields)
 }
 
-fn z_schema_object(value: &JsValue) -> JsResult<JsObject> {
-    value
-        .as_object()
-        .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
-        .ok_or_else(|| type_error("expected a supported zod schema"))
+fn z_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let shape = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let fields = zod_fields_from_value(&shape, context)?;
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+fn z_strict_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let shape = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let fields = zod_fields_from_value(&shape, context)?;
+    Ok(create_zod_schema(ZodSchemaKind::StrictObject(fields), context).into())
+}
+
+fn zod_object_fields(kind: &ZodSchemaKind) -> Option<BTreeMap<String, JsObject>> {
+    match kind {
+        ZodSchemaKind::Object(fields)
+        | ZodSchemaKind::StrictObject(fields)
+        | ZodSchemaKind::PassthroughObject(fields) => Some(fields.clone()),
+        ZodSchemaKind::Described(inner, _)
+        | ZodSchemaKind::Bounded(inner, _, _)
+        | ZodSchemaKind::Optional(inner)
+        | ZodSchemaKind::Nullable(inner)
+        | ZodSchemaKind::Default(inner, _, _)
+        | ZodSchemaKind::Catch(inner, _, _)
+        | ZodSchemaKind::Coerce(inner)
+        | ZodSchemaKind::Trimmed(inner)
+        | ZodSchemaKind::Lowercase(inner)
+        | ZodSchemaKind::Uppercase(inner)
+        | ZodSchemaKind::StringFormat(inner, _)
+        | ZodSchemaKind::Positive(inner)
+        | ZodSchemaKind::Nonnegative(inner)
+        | ZodSchemaKind::Negative(inner)
+        | ZodSchemaKind::Finite(inner)
+        | ZodSchemaKind::MultipleOf(inner, _) => inner
+            .downcast_ref::<ZodSchemaData>()
+            .and_then(|data| zod_object_fields(&data.kind)),
+        _ => None,
+    }
+}
+
+fn z_strict(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(fields) = zod_object_fields(&kind) else {
+        return Err(type_error("strict is only supported on object schemas"));
+    };
+    Ok(create_zod_schema(ZodSchemaKind::StrictObject(fields), context).into())
+}
+fn z_passthrough(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(fields) = zod_object_fields(&kind) else {
+        return Err(type_error(
+            "passthrough is only supported on object schemas",
+        ));
+    };
+    Ok(create_zod_schema(ZodSchemaKind::PassthroughObject(fields), context).into())
+}
+fn z_strip(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(fields) = zod_object_fields(&kind) else {
+        return Err(type_error("strip is only supported on object schemas"));
+    };
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+fn z_extend(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(mut fields) = zod_object_fields(&kind) else {
+        return Err(type_error("extend is only supported on object schemas"));
+    };
+    let extra = args
+        .first()
+        .ok_or_else(|| type_error("extend expects an object shape"))?;
+    fields.extend(zod_fields_from_value(extra, context)?);
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+fn z_merge(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(mut fields) = zod_object_fields(&kind) else {
+        return Err(type_error("merge is only supported on object schemas"));
+    };
+    let other = args
+        .first()
+        .ok_or_else(|| type_error("merge expects an object schema"))?;
+    let other_kind = zod_schema_kind(other, context)?;
+    let Some(other_fields) = zod_object_fields(&other_kind) else {
+        return Err(type_error("merge expects an object schema"));
+    };
+    fields.extend(other_fields);
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+fn z_keys(args: &[JsValue], context: &mut Context) -> JsResult<Vec<String>> {
+    let array = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("expected an array of keys"))?;
+    let array = JsArray::from_object(array)?;
+    let mut keys = Vec::new();
+    for index in 0..array.length(context)? {
+        let key = array.get(index, context)?;
+        keys.push(
+            key.as_string()
+                .ok_or_else(|| type_error("keys must be strings"))?
+                .to_std_string_escaped(),
+        );
+    }
+    Ok(keys)
+}
+fn z_pick(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(fields) = zod_object_fields(&kind) else {
+        return Err(type_error("pick is only supported on object schemas"));
+    };
+    let keys = z_keys(args, context)?;
+    let fields = fields
+        .into_iter()
+        .filter(|(name, _)| keys.contains(name))
+        .collect();
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+fn z_omit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(fields) = zod_object_fields(&kind) else {
+        return Err(type_error("omit is only supported on object schemas"));
+    };
+    let keys = z_keys(args, context)?;
+    let fields = fields
+        .into_iter()
+        .filter(|(name, _)| !keys.contains(name))
+        .collect();
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+fn z_partial(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(fields) = zod_object_fields(&kind) else {
+        return Err(type_error("partial is only supported on object schemas"));
+    };
+    let fields = fields
+        .into_iter()
+        .map(|(name, field)| {
+            let field_kind = field
+                .downcast_ref::<ZodSchemaData>()
+                .map(|data| data.kind.clone());
+            if matches!(field_kind, Some(ZodSchemaKind::Optional(_))) {
+                (name, field)
+            } else {
+                (
+                    name,
+                    create_zod_schema(ZodSchemaKind::Optional(field), context),
+                )
+            }
+        })
+        .collect();
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+}
+fn z_required(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let Some(fields) = zod_object_fields(&kind) else {
+        return Err(type_error("required is only supported on object schemas"));
+    };
+    let fields = fields
+        .into_iter()
+        .map(|(name, field)| {
+            let field_kind = field
+                .downcast_ref::<ZodSchemaData>()
+                .map(|data| data.kind.clone());
+            match field_kind.as_ref() {
+                Some(ZodSchemaKind::Optional(inner))
+                | Some(ZodSchemaKind::Default(inner, _, _)) => (name, inner.clone()),
+                _ => (name, field),
+            }
+        })
+        .collect();
+    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
 }
 
 fn z_array(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let item = args
         .first()
         .ok_or_else(|| type_error("z.array expects an item schema"))?;
-    Ok(create_zod_schema(ZodSchemaKind::Array(z_schema_object(item)?), context).into())
+    let item = item
+        .as_object()
+        .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+        .ok_or_else(|| type_error("z.array expects a supported schema"))?;
+    Ok(create_zod_schema(ZodSchemaKind::Array(item), context).into())
 }
-
-fn z_url(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Url, context).into())
+fn z_url_factory(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(
+        ZodSchemaKind::StringFormat(
+            create_zod_schema(ZodSchemaKind::String, context),
+            paseo_plugin_runtime::StringFormat::Url,
+        ),
+        context,
+    )
+    .into())
 }
-
+fn z_email(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(
+        ZodSchemaKind::StringFormat(
+            create_zod_schema(ZodSchemaKind::String, context),
+            paseo_plugin_runtime::StringFormat::Email,
+        ),
+        context,
+    )
+    .into())
+}
+fn z_uuid(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(
+        ZodSchemaKind::StringFormat(
+            create_zod_schema(ZodSchemaKind::String, context),
+            paseo_plugin_runtime::StringFormat::Uuid,
+        ),
+        context,
+    )
+    .into())
+}
+fn z_int_factory(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Integer, context).into())
+}
+fn z_json(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Unknown, context).into())
+}
+fn z_enum(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = args
+        .first()
+        .ok_or_else(|| type_error("z.enum expects an array of strings"))?;
+    let values = value
+        .to_json(context)?
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        .ok_or_else(|| type_error("z.enum expects an array of strings"))?;
+    Ok(create_zod_schema(ZodSchemaKind::Enum(values), context).into())
+}
+fn z_literal(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = args
+        .first()
+        .cloned()
+        .ok_or_else(|| type_error("z.literal expects a JSON scalar"))?;
+    if let Some(array) = value.as_object().filter(|object| object.is_array()) {
+        let array = JsArray::from_object(array)?;
+        let mut options = Vec::new();
+        for index in 0..array.length(context)? {
+            let item = array.get(index, context)?;
+            let item = item
+                .to_json(context)?
+                .ok_or_else(|| type_error("z.literal expects JSON values"))?;
+            options.push(create_zod_schema(ZodSchemaKind::Literal(item), context));
+        }
+        return Ok(create_zod_schema(ZodSchemaKind::Union(options), context).into());
+    }
+    let value = value
+        .to_json(context)?
+        .ok_or_else(|| type_error("z.literal expects a JSON scalar"))?;
+    Ok(create_zod_schema(ZodSchemaKind::Literal(value), context).into())
+}
 fn z_number(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::Number, context).into())
 }
-
-fn z_int(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Integer, context).into())
+fn z_int(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = zod_schema_kind(this, context)?;
+    let kind = match &kind {
+        ZodSchemaKind::Number | ZodSchemaKind::Integer => ZodSchemaKind::Integer,
+        _ => return Err(type_error("int is only supported on number schemas")),
+    };
+    Ok(create_zod_schema(kind, context).into())
 }
-
 fn z_string(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::String, context).into())
 }
-
 fn z_boolean(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::Boolean, context).into())
 }
-
 fn z_null(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::Null, context).into())
 }
-
 fn z_void(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::Void, context).into())
 }
-
 fn z_unknown(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(create_zod_schema(ZodSchemaKind::Unknown, context).into())
 }
-
 fn z_instanceof(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let uint8 = context
         .intrinsics()
@@ -1956,7 +3628,6 @@ fn z_instanceof(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     }
     Ok(create_zod_schema(ZodSchemaKind::Uint8Array, context).into())
 }
-
 fn z_union(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let array = args
         .first()
@@ -1965,20 +3636,205 @@ fn z_union(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     let array = JsArray::from_object(array)?;
     let mut options = Vec::new();
     for index in 0..array.length(context)? {
-        let option = array
-            .get(index, context)?
-            .as_object()
-            .filter(|object| object.is::<ZodSchemaData>())
-            .ok_or_else(|| type_error("z.union expects an array of schemas"))?;
-        options.push(option);
+        let option = array.get(index, context)?;
+        options.push(
+            option
+                .as_object()
+                .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+                .ok_or_else(|| type_error("z.union expects an array of schemas"))?,
+        );
     }
     Ok(create_zod_schema(ZodSchemaKind::Union(options), context).into())
+}
+fn z_discriminated_union(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let options_value = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+    let array = options_value
+        .as_object()
+        .ok_or_else(|| type_error("z.discriminatedUnion expects an array of schemas"))?;
+    let array = JsArray::from_object(array)?;
+    let mut options = Vec::new();
+    for index in 0..array.length(context)? {
+        let option = array.get(index, context)?;
+        options.push(
+            option
+                .as_object()
+                .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+                .ok_or_else(|| type_error("z.discriminatedUnion expects an array of schemas"))?,
+        );
+    }
+    Ok(create_zod_schema(ZodSchemaKind::Union(options), context).into())
+}
+fn z_record(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let schema_object = |value: &JsValue| -> JsResult<JsObject> {
+        value
+            .as_object()
+            .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+            .ok_or_else(|| type_error("expected a schema"))
+    };
+    let (key, value) = match args {
+        [key, value] => (schema_object(key)?, schema_object(value)?),
+        [value] => (
+            create_zod_schema(ZodSchemaKind::String, context),
+            schema_object(value)?,
+        ),
+        _ => {
+            return Err(type_error(
+                "z.record expects a value schema or key and value schemas",
+            ));
+        }
+    };
+    Ok(create_zod_schema(ZodSchemaKind::Record(key, value), context).into())
+}
+fn z_partial_record(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let [key, value] = args else {
+        return Err(type_error("z.partialRecord expects key and value schemas"));
+    };
+    let schema_object = |value: &JsValue| -> JsResult<JsObject> {
+        value
+            .as_object()
+            .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+            .ok_or_else(|| type_error("expected a schema"))
+    };
+    let key = schema_object(key)?;
+    let value = create_zod_schema(ZodSchemaKind::Optional(schema_object(value)?), context);
+    Ok(create_zod_schema(ZodSchemaKind::Record(key, value), context).into())
+}
+fn z_tuple(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let array = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("z.tuple expects an array of schemas"))?;
+    let array = JsArray::from_object(array)?;
+    let mut items = Vec::new();
+    for index in 0..array.length(context)? {
+        let item = array.get(index, context)?;
+        items.push(
+            item.as_object()
+                .filter(|object| object.downcast_ref::<ZodSchemaData>().is_some())
+                .ok_or_else(|| type_error("z.tuple expects an array of schemas"))?,
+        );
+    }
+    Ok(create_zod_schema(ZodSchemaKind::Tuple(items), context).into())
+}
+fn z_preprocess(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let schema = args
+        .get(1)
+        .ok_or_else(|| type_error("z.preprocess expects a schema"))?;
+    let object = schema
+        .as_object()
+        .ok_or_else(|| type_error("z.preprocess expects a schema"))?;
+    let data = object
+        .downcast_ref::<ZodSchemaData>()
+        .ok_or_else(|| type_error("z.preprocess expects a schema"))?;
+    let kind = data.kind.clone();
+    Ok(create_zod_schema(kind, context).into())
+}
+fn z_lazy(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Unknown, context).into())
+}
+fn z_custom(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(create_zod_schema(ZodSchemaKind::Unknown, context).into())
+}
+fn z_coerce(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let number = NativeFunction::from_copy_closure(|_, _, context| {
+        Ok(create_zod_schema(
+            ZodSchemaKind::Coerce(create_zod_schema(ZodSchemaKind::Number, context)),
+            context,
+        )
+        .into())
+    })
+    .to_js_function(context.realm());
+    let string = NativeFunction::from_copy_closure(|_, _, context| {
+        Ok(create_zod_schema(
+            ZodSchemaKind::Coerce(create_zod_schema(ZodSchemaKind::String, context)),
+            context,
+        )
+        .into())
+    })
+    .to_js_function(context.realm());
+    let boolean = NativeFunction::from_copy_closure(|_, _, context| {
+        Ok(create_zod_schema(
+            ZodSchemaKind::Coerce(create_zod_schema(ZodSchemaKind::Boolean, context)),
+            context,
+        )
+        .into())
+    })
+    .to_js_function(context.realm());
+    let date = NativeFunction::from_copy_closure(|_, _, context| {
+        Ok(create_zod_schema(
+            ZodSchemaKind::Coerce(create_zod_schema(ZodSchemaKind::String, context)),
+            context,
+        )
+        .into())
+    })
+    .to_js_function(context.realm());
+    let object = ObjectInitializer::new(context)
+        .property(js_string!("number"), number, Attribute::all())
+        .property(js_string!("string"), string, Attribute::all())
+        .property(js_string!("boolean"), boolean, Attribute::all())
+        .property(js_string!("date"), date, Attribute::all())
+        .build();
+    Ok(object.into())
+}
+fn z_iso(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let make = |format: paseo_plugin_runtime::StringFormat,
+                context: &mut Context|
+     -> JsResult<JsValue> {
+        Ok(create_zod_schema(
+            ZodSchemaKind::StringFormat(create_zod_schema(ZodSchemaKind::String, context), format),
+            context,
+        )
+        .into())
+    };
+    let datetime = NativeFunction::from_copy_closure(|_, _, context| {
+        Ok(create_zod_schema(
+            ZodSchemaKind::StringFormat(
+                create_zod_schema(ZodSchemaKind::String, context),
+                paseo_plugin_runtime::StringFormat::DateTime,
+            ),
+            context,
+        )
+        .into())
+    })
+    .to_js_function(context.realm());
+    let date = NativeFunction::from_copy_closure(|_, _, context| {
+        Ok(create_zod_schema(
+            ZodSchemaKind::StringFormat(
+                create_zod_schema(ZodSchemaKind::String, context),
+                paseo_plugin_runtime::StringFormat::Date,
+            ),
+            context,
+        )
+        .into())
+    })
+    .to_js_function(context.realm());
+    let time = NativeFunction::from_copy_closure(|_, _, context| {
+        Ok(create_zod_schema(
+            ZodSchemaKind::StringFormat(
+                create_zod_schema(ZodSchemaKind::String, context),
+                paseo_plugin_runtime::StringFormat::Time,
+            ),
+            context,
+        )
+        .into())
+    })
+    .to_js_function(context.realm());
+    let object = ObjectInitializer::new(context)
+        .property(js_string!("datetime"), datetime, Attribute::all())
+        .property(js_string!("date"), date, Attribute::all())
+        .property(js_string!("time"), time, Attribute::all())
+        .build();
+    let _ = make;
+    Ok(object.into())
 }
 
 fn zod_parse(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     parse_zod_input(this, args, context).map(|(normalized, _)| normalized)
 }
-
 fn zod_safe_parse(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let result = parse_zod_input(this, args, context);
     let mut object = ObjectInitializer::new(context);
@@ -1998,14 +3854,11 @@ fn zod_safe_parse(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     }
     Ok(object.build().into())
 }
-
 fn zod_parse_async(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let result = parse_zod_input(this, args, context).map(|(normalized, _)| normalized);
     Ok(JsPromise::from_result(result, context)?.into())
 }
 
-// Defaults can be JS functions, so resolve them on the Boa worker before
-// validating against the serializable schema. Never mutate the caller's object.
 fn resolve_defaults(schema: &JsObject, input: JsValue, context: &mut Context) -> JsResult<JsValue> {
     let data = schema
         .downcast_ref::<ZodSchemaData>()
@@ -2021,9 +3874,32 @@ fn resolve_defaults(schema: &JsObject, input: JsValue, context: &mut Context) ->
             };
             resolve_defaults(inner, value, context)
         }
-        ZodSchemaKind::Nullable(inner) | ZodSchemaKind::Optional(inner) => {
-            resolve_defaults(inner, input, context)
+        ZodSchemaKind::Catch(inner, fallback, _) => {
+            match resolve_defaults(inner, input.clone(), context) {
+                Ok(value) => Ok(value),
+                Err(_) => {
+                    if let Some(factory) = fallback.as_callable() {
+                        factory.call(&JsValue::undefined(), &[], context)
+                    } else {
+                        Ok(fallback.clone())
+                    }
+                }
+            }
         }
+        ZodSchemaKind::Nullable(inner)
+        | ZodSchemaKind::Optional(inner)
+        | ZodSchemaKind::Described(inner, _)
+        | ZodSchemaKind::Bounded(inner, _, _)
+        | ZodSchemaKind::Coerce(inner)
+        | ZodSchemaKind::Trimmed(inner)
+        | ZodSchemaKind::Lowercase(inner)
+        | ZodSchemaKind::Uppercase(inner)
+        | ZodSchemaKind::StringFormat(inner, _)
+        | ZodSchemaKind::Positive(inner)
+        | ZodSchemaKind::Nonnegative(inner)
+        | ZodSchemaKind::Negative(inner)
+        | ZodSchemaKind::Finite(inner)
+        | ZodSchemaKind::MultipleOf(inner, _) => resolve_defaults(inner, input, context),
         ZodSchemaKind::Array(item) => {
             let Some(source) = input.as_object().filter(|object| object.is_array()) else {
                 return Ok(input);
@@ -2036,15 +3912,61 @@ fn resolve_defaults(schema: &JsObject, input: JsValue, context: &mut Context) ->
             }
             Ok(result.into())
         }
-        ZodSchemaKind::Object(fields) => {
+        ZodSchemaKind::Tuple(items) => {
+            let Some(source) = input.as_object().filter(|object| object.is_array()) else {
+                return Ok(input);
+            };
+            let source = JsArray::from_object(source)?;
+            let result = JsArray::new(context)?;
+            for (index, item) in items.iter().enumerate() {
+                let value = source
+                    .get(index as u32, context)
+                    .ok()
+                    .unwrap_or_else(JsValue::undefined);
+                result.push(resolve_defaults(item, value, context)?, context)?;
+            }
+            Ok(result.into())
+        }
+        ZodSchemaKind::Record(_, value_schema) => {
             let Some(source) = input.as_object().filter(|object| !object.is_array()) else {
                 return Ok(input);
             };
             let result = JsObject::with_object_proto(context.intrinsics());
+            for key in source.own_property_keys(context)? {
+                let value = source.get(key.clone(), context)?;
+                let value = resolve_defaults(value_schema, value, context)?;
+                result.create_data_property_or_throw(key, value, context)?;
+            }
+            Ok(result.into())
+        }
+        ZodSchemaKind::Object(fields)
+        | ZodSchemaKind::StrictObject(fields)
+        | ZodSchemaKind::PassthroughObject(fields) => {
+            let Some(source) = input.as_object().filter(|object| !object.is_array()) else {
+                return Ok(input);
+            };
+            let result = JsObject::with_object_proto(context.intrinsics());
+            for key in source.own_property_keys(context)? {
+                let PropertyKey::String(name) = &key else {
+                    continue;
+                };
+                let name_string = name.to_std_string_escaped();
+                let value = source.get(key.clone(), context)?;
+                let value = if let Some(field) = fields.get(&name_string) {
+                    resolve_defaults(field, value, context)?
+                } else {
+                    value
+                };
+                if !value.is_undefined() {
+                    result.create_data_property_or_throw(key, value, context)?;
+                }
+            }
             for (key, field) in fields {
+                if source.has_own_property(JsString::from(key.as_str()), context)? {
+                    continue;
+                }
                 let name = JsString::from(key.as_str());
-                let value = source.get(name.clone(), context)?;
-                let value = resolve_defaults(field, value, context)?;
+                let value = resolve_defaults(field, JsValue::undefined(), context)?;
                 if !value.is_undefined() {
                     result.create_data_property_or_throw(name, value, context)?;
                 }
@@ -2106,10 +4028,13 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
     let Some(data) = object.downcast_ref::<ZodSchemaData>() else {
         return Err("schema object was not created by the supported zod subset".to_owned());
     };
+    let inner_shape = |inner: &JsObject| -> Result<Box<PluginSchemaShape>, String> {
+        Ok(Box::new(schema_shape_from_object(inner)?))
+    };
     match &data.kind {
         ZodSchemaKind::Default(inner, _, None) => schema_shape_from_object(inner),
         ZodSchemaKind::Nullable(inner) => Ok(PluginSchemaShape::Nullable {
-            inner: Box::new(schema_shape_from_object(inner)?),
+            inner: inner_shape(inner)?,
         }),
         ZodSchemaKind::Union(options) => Ok(PluginSchemaShape::Union {
             options: options
@@ -2126,16 +4051,16 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
         ZodSchemaKind::Number => Ok(PluginSchemaShape::Number),
         ZodSchemaKind::String => Ok(PluginSchemaShape::String),
         ZodSchemaKind::Url => Ok(PluginSchemaShape::Url),
-        ZodSchemaKind::Array(item) => Ok(PluginSchemaShape::Array(Box::new(
-            schema_shape_from_object(item)?,
-        ))),
-        ZodSchemaKind::Optional(inner) => Ok(PluginSchemaShape::Optional(Box::new(
-            schema_shape_from_object(inner)?,
-        ))),
+        ZodSchemaKind::Array(item) => Ok(PluginSchemaShape::Array(inner_shape(item)?)),
+        ZodSchemaKind::Optional(inner) => Ok(PluginSchemaShape::Optional(inner_shape(inner)?)),
         ZodSchemaKind::Default(inner, _, Some(value)) => Ok(PluginSchemaShape::Default(
-            Box::new(schema_shape_from_object(inner)?),
+            inner_shape(inner)?,
             value.clone(),
         )),
+        ZodSchemaKind::Catch(inner, _, Some(value)) => {
+            Ok(PluginSchemaShape::Catch(inner_shape(inner)?, value.clone()))
+        }
+        ZodSchemaKind::Catch(inner, _, None) => schema_shape_from_object(inner),
         ZodSchemaKind::Object(fields) => {
             let mut shape = BTreeMap::new();
             for (name, object) in fields {
@@ -2143,6 +4068,63 @@ fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, Stri
             }
             Ok(PluginSchemaShape::Object { fields: shape })
         }
+        ZodSchemaKind::StrictObject(fields) => {
+            let mut shape = BTreeMap::new();
+            for (name, object) in fields {
+                shape.insert(name.clone(), schema_shape_from_object(object)?);
+            }
+            Ok(PluginSchemaShape::StrictObject { fields: shape })
+        }
+        ZodSchemaKind::PassthroughObject(fields) => {
+            let mut shape = BTreeMap::new();
+            for (name, object) in fields {
+                shape.insert(name.clone(), schema_shape_from_object(object)?);
+            }
+            Ok(PluginSchemaShape::PassthroughObject { fields: shape })
+        }
+        ZodSchemaKind::Enum(values) => Ok(PluginSchemaShape::Enum {
+            values: values.clone(),
+        }),
+        ZodSchemaKind::Literal(value) => Ok(PluginSchemaShape::Literal {
+            value: value.clone(),
+        }),
+        ZodSchemaKind::Described(inner, description) => Ok(PluginSchemaShape::Described {
+            inner: inner_shape(inner)?,
+            description: description.clone(),
+        }),
+        ZodSchemaKind::Bounded(inner, min, max) => Ok(PluginSchemaShape::Bounded {
+            inner: inner_shape(inner)?,
+            min: min.clone(),
+            max: max.clone(),
+        }),
+        ZodSchemaKind::Record(key, value) => Ok(PluginSchemaShape::Record {
+            key: inner_shape(key)?,
+            value: inner_shape(value)?,
+        }),
+        ZodSchemaKind::Tuple(items) => Ok(PluginSchemaShape::Tuple(
+            items
+                .iter()
+                .map(schema_shape_from_object)
+                .collect::<Result<_, _>>()?,
+        )),
+        ZodSchemaKind::Coerce(inner) => Ok(PluginSchemaShape::Coerce(inner_shape(inner)?)),
+        ZodSchemaKind::Trimmed(inner) => Ok(PluginSchemaShape::Trimmed(inner_shape(inner)?)),
+        ZodSchemaKind::Lowercase(inner) => Ok(PluginSchemaShape::Lowercase(inner_shape(inner)?)),
+        ZodSchemaKind::Uppercase(inner) => Ok(PluginSchemaShape::Uppercase(inner_shape(inner)?)),
+        ZodSchemaKind::StringFormat(inner, format) => Ok(PluginSchemaShape::StringFormat {
+            inner: inner_shape(inner)?,
+            format: format.clone(),
+        }),
+        ZodSchemaKind::Positive(inner) => Ok(PluginSchemaShape::Positive(inner_shape(inner)?)),
+        ZodSchemaKind::Nonnegative(inner) => {
+            Ok(PluginSchemaShape::Nonnegative(inner_shape(inner)?))
+        }
+        ZodSchemaKind::Negative(inner) => Ok(PluginSchemaShape::Negative(inner_shape(inner)?)),
+        ZodSchemaKind::Finite(inner) => Ok(PluginSchemaShape::Finite(inner_shape(inner)?)),
+        ZodSchemaKind::MultipleOf(inner, value) => Ok(PluginSchemaShape::MultipleOf(
+            inner_shape(inner)?,
+            value.clone(),
+        )),
     }
 }
 
@@ -2291,22 +4273,38 @@ fn copy_jsx_props(
 // ---- AbortController subset --------------------------------------------
 
 pub(crate) fn install_abort_controller(context: &mut Context) -> JsResult<()> {
-    let constructor = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_copy_closure(abort_controller_constructor),
-    )
-    .name(js_string!("AbortController"))
-    .length(0)
-    .constructor(true)
-    .build();
-    context.register_global_property(js_string!("AbortController"), constructor, Attribute::all())
+    let factory = context.eval(boa_engine::Source::from_bytes(concat!(
+        "(",
+        include_str!("../../plugin-runtime/src/runtime/abort.js"),
+        ")"
+    )))?;
+    let options = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_copy_closure(abort_create_id),
+            js_string!("createId"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure(abort_notify),
+            js_string!("notifyAbort"),
+            2,
+        )
+        .build();
+    let controller = factory
+        .as_callable()
+        .ok_or_else(|| type_error("abort controller factory is not callable"))?
+        .call(&JsValue::undefined(), &[options.into()], context)?;
+    let controller = controller
+        .as_object()
+        .ok_or_else(|| type_error("abort controller factory did not return a function"))?;
+    for name in ["AbortController", "AbortSignal"] {
+        let value = controller.get(JsString::from(name), context)?;
+        context.register_global_property(JsString::from(name), value, Attribute::all())?;
+    }
+    Ok(())
 }
 
-fn abort_controller_constructor(
-    _this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn abort_create_id(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let state = HostStateHandle::get(context)?;
     let id = {
         let mut state = state.0.borrow_mut();
@@ -2314,36 +4312,23 @@ fn abort_controller_constructor(
         state.next_abort_id += 1;
         id
     };
-    let signal = {
-        let mut signal = ObjectInitializer::with_native_data(AbortSignalData { id }, context);
-        signal.build()
-    };
-    let mut controller = ObjectInitializer::with_native_data(AbortControllerData { id }, context);
-    controller.property(js_string!("signal"), signal, Attribute::all());
-    controller.function(
-        NativeFunction::from_copy_closure(abort_controller_abort),
-        js_string!("abort"),
-        0,
-    );
-    Ok(controller.build().into())
+    Ok(JsValue::from(id as f64))
 }
 
-fn abort_controller_abort(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(object) = this.as_object() else {
-        return Err(type_error(
-            "AbortController.abort called without a controller",
-        ));
+fn abort_notify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(abort_id) = args
+        .first()
+        .and_then(JsValue::as_number)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value as u64)
+    else {
+        return Ok(JsValue::undefined());
     };
-    let Some(data) = object.downcast_ref::<AbortControllerData>() else {
-        return Err(type_error(
-            "AbortController.abort called with an incompatible receiver",
-        ));
-    };
-    let abort_id = data.id;
+    notify_abort_signal(abort_id, context)?;
+    Ok(JsValue::undefined())
+}
+
+pub(crate) fn notify_abort_signal(abort_id: u64, context: &mut Context) -> JsResult<()> {
     let state = HostStateHandle::get(context)?;
     let (host, cancellations, rejections) = {
         let mut state = state.0.borrow_mut();
@@ -2386,46 +4371,45 @@ fn abort_controller_abort(
             .reject
             .call(&JsValue::undefined(), &[error], context);
     }
-    Ok(JsValue::undefined())
+    Ok(())
+}
+
+pub(crate) fn abort_signal_id(signal: &JsValue, context: &mut Context) -> JsResult<Option<u64>> {
+    let Some(object) = signal.as_object() else {
+        return Ok(None);
+    };
+    let id = object.get(js_string!("__paseoAbortId"), context)?;
+    Ok(id
+        .as_number()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value as u64))
+}
+
+pub(crate) fn abort_signal_is_aborted(signal: &JsValue, context: &mut Context) -> JsResult<bool> {
+    let Some(object) = signal.as_object() else {
+        return Ok(false);
+    };
+    Ok(object.get(js_string!("aborted"), context)?.to_boolean())
 }
 
 // ---- client context and contribution registry ---------------------------
 
-fn register_surface(
-    _this: &JsValue,
-    args: &[JsValue],
-    sidebar: &bool,
+/// A component as a callable. React wrappers are valid components: memo/forwardRef resolve when
+/// they render.
+pub(crate) fn component_function(
+    value: &JsValue,
     context: &mut Context,
-) -> JsResult<JsValue> {
-    let (kind, name) = if *sidebar {
-        (RegistrationKind::SidebarHeaderItem, "sidebar header item")
-    } else {
-        (RegistrationKind::Screen, "screen")
+) -> JsResult<Option<JsFunction>> {
+    let Some(object) = value.as_object() else {
+        return Ok(None);
     };
-    let source = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("expected { id, title, Component }"))?;
-    let id = required_string(&source, "id", context)?.trim().to_owned();
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid {name} id: {id}")));
+    if let Some(function) = JsFunction::from_object(object.clone()) {
+        return Ok(Some(function));
     }
-    let value = source.get(js_string!("title"), context)?;
-    let title = value
-        .as_string()
-        .map(|s| s.to_std_string_escaped().trim().to_owned())
-        .filter(|s| !s.is_empty());
-    if title.is_none() && (*sidebar || !value.is_callable()) {
-        return Err(type_error(format!("Invalid {name} title: {id}")));
+    if !object.has_property(js_string!("$$typeof"), context)? {
+        return Ok(None);
     }
-    let object = source
-        .get(js_string!("Component"), context)?
-        .as_object()
-        .ok_or_else(|| type_error(format!("{name} {id} is not a component")))?;
-    let component = if let Some(function) = JsFunction::from_object(object.clone()) {
-        function
-    } else if object.has_property(js_string!("$$typeof"), context)? {
-        // React wrappers are valid registrations. Resolve memo/forwardRef at render time.
+    Ok(Some(
         NativeFunction::from_copy_closure_with_captures(
             |this, args, wrapper, context| {
                 let field = if wrapper.has_property(js_string!("type"), context)? {
@@ -2437,10 +4421,52 @@ fn register_surface(
             },
             object,
         )
-        .to_js_function(context.realm())
-    } else {
-        return Err(type_error(format!("{name} {id} is not a component")));
+        .to_js_function(context.realm()),
+    ))
+}
+
+fn register_surface(
+    _this: &JsValue,
+    args: &[JsValue],
+    kind: &RegistrationKind,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let kind = *kind;
+    let name = match kind {
+        RegistrationKind::SidebarHeaderItem => "sidebar header item",
+        RegistrationKind::WorkspaceRowBadgeItem => "workspace row badge item",
+        RegistrationKind::ComposerPillItem => "composer pill item",
+        _ => "screen",
     };
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("expected { id, title, Component }"))?;
+    let id = required_string(&source, "id", context)?.trim().to_owned();
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid {name} id: {id}")));
+    }
+    let value = source.get(js_string!("title"), context)?;
+    let title = if value.is_callable() {
+        None
+    } else {
+        plugin_text(&value, context)?
+    };
+    if title.is_none() && (kind != RegistrationKind::Screen || !value.is_callable()) {
+        return Err(type_error(format!("Invalid {name} title: {id}")));
+    }
+    let icon = if kind == RegistrationKind::WorkspaceRowBadgeItem {
+        let icon = source.get(js_string!("icon"), context)?;
+        if icon.is_null_or_undefined() {
+            return Err(type_error(format!("{name} {id} has no icon")));
+        }
+        parse_component_icon(&source, context)?
+    } else {
+        None
+    };
+    let component = source.get(js_string!("Component"), context)?;
+    let component = component_function(&component, context)?
+        .ok_or_else(|| type_error(format!("{name} {id} is not a component")))?;
     let snapshot = ObjectInitializer::new(context)
         .property(js_string!("title"), value, Attribute::all())
         .build();
@@ -2448,27 +4474,57 @@ fn register_surface(
     let mut state = handle.0.borrow_mut();
     ensure_unique_contribution(&state, kind, &id)?;
     let registration_id = state.allocate_registration_id();
-    if *sidebar {
-        state.sidebar_header_items.insert(
-            registration_id,
-            ComponentRegistration {
+    match kind {
+        RegistrationKind::SidebarHeaderItem => {
+            state.sidebar_header_items.insert(
                 registration_id,
-                metadata: crate::PluginSidebarHeaderItem {
-                    id,
-                    title: title.expect("validated sidebar title"),
+                ComponentRegistration {
+                    registration_id,
+                    metadata: crate::PluginSidebarHeaderItem {
+                        id,
+                        title: title.expect("validated sidebar title"),
+                    },
+                    component,
                 },
-                component,
-            },
-        );
-    } else {
-        state.screens.insert(
-            registration_id,
-            ComponentRegistration {
+            );
+        }
+        RegistrationKind::WorkspaceRowBadgeItem => {
+            state.workspace_row_badge_items.insert(
                 registration_id,
-                metadata: crate::PluginScreen { id, title },
-                component,
-            },
-        );
+                ComponentRegistration {
+                    registration_id,
+                    metadata: crate::PluginWorkspaceRowBadgeItem {
+                        id,
+                        title: title.expect("validated badge title"),
+                        icon,
+                    },
+                    component,
+                },
+            );
+        }
+        RegistrationKind::ComposerPillItem => {
+            state.composer_pill_items.insert(
+                registration_id,
+                ComponentRegistration {
+                    registration_id,
+                    metadata: crate::PluginComposerPillItem {
+                        id,
+                        title: title.expect("validated pill item title"),
+                    },
+                    component,
+                },
+            );
+        }
+        _ => {
+            state.screens.insert(
+                registration_id,
+                ComponentRegistration {
+                    registration_id,
+                    metadata: crate::PluginScreen { id, title },
+                    component,
+                },
+            );
+        }
     }
     state.registrations.insert(
         registration_id,
@@ -2481,6 +4537,667 @@ fn register_surface(
     Ok(registration_remover(registration_id, context))
 }
 
+/// The pre-0.11 `addSurface(id, Component)`: a screen titled by its id.
+fn add_surface(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let [id, component, ..] = args else {
+        return add_component_contribution(this, args, context);
+    };
+    if !id.is_string() {
+        return add_component_contribution(this, args, context);
+    }
+    let source = ObjectInitializer::new(context)
+        .property(js_string!("id"), id.clone(), Attribute::all())
+        .property(js_string!("title"), id.clone(), Attribute::all())
+        .property(js_string!("Component"), component.clone(), Attribute::all())
+        .build();
+    register_surface(this, &[source.into()], &RegistrationKind::Screen, context)
+}
+
+fn register_generic_contribution(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("expected a contribution object"))?;
+    if let Some(id) = optional_string(&source, "id", context)?
+        && !valid_contribution_id(&id)
+    {
+        return Err(type_error(format!("Invalid contribution ID: {id}")));
+    }
+    let state = HostStateHandle::get(context)?;
+    let registration_id = {
+        let mut state = state.0.borrow_mut();
+        let registration_id = state.allocate_registration_id();
+        state.registrations.insert(
+            registration_id,
+            Registration {
+                kind: RegistrationKind::Generic,
+                source,
+            },
+        );
+        registration_id
+    };
+    Ok(registration_remover(registration_id, context))
+}
+
+fn add_action(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addAction expects a registration object"))?;
+    let id = required_string(&source, "id", context)?;
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid contribution ID: {id}")));
+    }
+    let _ = required_plugin_text(&source, "title", context)?;
+    let context_value =
+        optional_string(&source, "context", context)?.unwrap_or_else(|| "global".to_owned());
+    if !matches!(context_value.as_str(), "global" | "workspace" | "agent") {
+        return Err(type_error(format!(
+            "Invalid action context: {context_value:?}"
+        )));
+    }
+    let _ = optional_function(&source, "run", context)?;
+    register_generic_contribution(_this, args, context)
+}
+
+fn add_slash_command(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addSlashCommand expects a registration object"))?;
+    let name = required_string(&source, "name", context)?;
+    if name.trim().is_empty() || name.contains(char::is_whitespace) {
+        return Err(type_error(format!("Invalid slash command name: {name}")));
+    }
+    let _ = required_plugin_text(&source, "description", context)?;
+    let context_value =
+        optional_string(&source, "context", context)?.unwrap_or_else(|| "workspace".to_owned());
+    if !matches!(context_value.as_str(), "workspace" | "agent") {
+        return Err(type_error(format!(
+            "Invalid slash command context: {context_value:?}"
+        )));
+    }
+    let _ = extract_function(&source, "onSubmit", context)?;
+    register_generic_contribution(_this, args, context)
+}
+
+fn add_component_contribution(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("expected a registration object"))?;
+    let id = required_string(&source, "id", context)?;
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid contribution ID: {id}")));
+    }
+    let component = extract_function(&source, "Component", context)?;
+    let _ = component;
+    register_generic_contribution(_this, args, context)
+}
+
+fn add_header_button(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addHeaderButton expects a registration object"))?;
+    let id = required_string(&source, "id", context)?;
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid contribution ID: {id}")));
+    }
+    let state = HostStateHandle::get(context)?;
+    let registration_id = {
+        let mut state = state.0.borrow_mut();
+        let registration_id = state.allocate_registration_id();
+        state.registrations.insert(
+            registration_id,
+            Registration {
+                kind: RegistrationKind::Generic,
+                source,
+            },
+        );
+        registration_id
+    };
+    Ok(registration_object(registration_id, context).into())
+}
+
+fn add_theme(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addTheme expects a registration object"))?;
+    let _ = required_string(&source, "id", context)?;
+    register_generic_contribution(_this, args, context)
+}
+
+fn add_keybinding(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addKeybinding expects a registration object"))?;
+    let _ = required_string(&source, "action", context)?;
+    let _ = required_string(&source, "combo", context)?;
+    register_generic_contribution(_this, args, context)
+}
+
+fn workspace_layout_state(context: &mut Context) -> JsResult<JsValue> {
+    let panes = JsArray::new(context)?;
+    let tabs = JsArray::new(context)?;
+    let explorer = ObjectInitializer::new(context)
+        .property(js_string!("visible"), false, Attribute::all())
+        .build();
+    let state = ObjectInitializer::new(context)
+        .property(js_string!("panes"), panes, Attribute::all())
+        .property(js_string!("tabs"), tabs, Attribute::all())
+        .property(
+            js_string!("focusedPaneId"),
+            JsValue::null(),
+            Attribute::all(),
+        )
+        .property(
+            js_string!("focusedTabId"),
+            JsValue::null(),
+            Attribute::all(),
+        )
+        .property(js_string!("explorer"), explorer, Attribute::all())
+        .build();
+    Ok(state.into())
+}
+
+fn workspace_layout_open(
+    _this: &JsValue,
+    args: &[JsValue],
+    workspace_id: &str,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let target = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("workspaceLayout.open expects a panel target"))?;
+    let panel_id = target
+        .get(js_string!("panelId"), context)?
+        .as_string()
+        .map(|value| value.to_std_string_escaped())
+        .ok_or_else(|| type_error("workspaceLayout.open requires a panelId"))?;
+    let panel_id = panel_id
+        .split_once('/')
+        .map_or(panel_id.as_str(), |(_, local)| local)
+        .to_owned();
+    let params = target.get(js_string!("params"), context)?;
+    let agent_id = params
+        .as_object()
+        .and_then(|params| params.get(js_string!("agentId"), context).ok())
+        .and_then(|value| value.as_string().map(|s| s.to_std_string_escaped()));
+    let location = args
+        .get(1)
+        .and_then(JsValue::as_object)
+        .and_then(|options| options.get(js_string!("placement"), context).ok())
+        .and_then(|placement| placement.as_object())
+        .and_then(|placement| {
+            placement
+                .get(js_string!("type"), context)
+                .ok()
+                .and_then(|kind| kind.as_string().map(|s| s.to_std_string_escaped()))
+        })
+        .and_then(|kind| (kind == "explorer").then_some("explorer".to_owned()));
+    let state = HostStateHandle::get(context)?;
+    let (shared, tab_id) = {
+        let mut state = state.0.borrow_mut();
+        let tab_id = state.allocate_operation_id();
+        (state.shared.clone(), tab_id)
+    };
+    emit_event(
+        &shared,
+        PluginUiEvent::OpenPanelRequested {
+            panel_id,
+            workspace_id: if workspace_id.is_empty() {
+                None
+            } else {
+                Some(workspace_id.to_owned())
+            },
+            agent_id,
+            location,
+        },
+    );
+    let result = ObjectInitializer::new(context)
+        .property(
+            js_string!("tabId"),
+            JsString::from(format!("tab-{tab_id}")),
+            Attribute::all(),
+        )
+        .property(js_string!("paneId"), JsValue::null(), Attribute::all())
+        .build();
+    Ok(result.into())
+}
+
+fn workspace_layout_noop(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
+fn workspace_layout_get(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    workspace_layout_state(context)
+}
+
+fn workspace_layout_subscribe(
+    _: &JsValue,
+    _: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(
+        NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
+            .to_js_function(context.realm())
+            .into(),
+    )
+}
+
+pub(crate) fn create_workspace_layout_handle(
+    workspace_id: &str,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    let state = HostStateHandle::get(context)?;
+    if let Some(handle) = state.0.borrow().workspace_layouts.get(workspace_id) {
+        return Ok(handle.clone());
+    }
+    let explorer = {
+        let mut explorer = ObjectInitializer::new(context);
+        for name in ["show", "hide", "toggle"] {
+            explorer.function(
+                NativeFunction::from_copy_closure(workspace_layout_noop),
+                JsString::from(name),
+                0,
+            );
+        }
+        explorer.build()
+    };
+    let mut handle = ObjectInitializer::new(context);
+    handle.property(
+        js_string!("workspaceId"),
+        JsString::from(workspace_id),
+        Attribute::all(),
+    );
+    handle.function(
+        NativeFunction::from_copy_closure_with_captures(
+            |this, args, id: &String, context| workspace_layout_open(this, args, id, context),
+            workspace_id.to_owned(),
+        ),
+        js_string!("open"),
+        2,
+    );
+    for name in ["focus", "close", "closePane"] {
+        handle.function(
+            NativeFunction::from_copy_closure(workspace_layout_noop),
+            JsString::from(name),
+            1,
+        );
+    }
+    handle.function(
+        NativeFunction::from_copy_closure(|_, args, context| {
+            let Some(target) = args.first().and_then(JsValue::as_object) else {
+                return Ok(JsValue::undefined());
+            };
+            let tab_id = target
+                .get(js_string!("tabId"), context)
+                .ok()
+                .and_then(|value| value.as_string().map(|s| s.to_std_string_escaped()))
+                .unwrap_or_default();
+            Ok(ObjectInitializer::new(context)
+                .property(
+                    js_string!("tabId"),
+                    JsString::from(tab_id),
+                    Attribute::all(),
+                )
+                .property(js_string!("paneId"), JsValue::null(), Attribute::all())
+                .build()
+                .into())
+        }),
+        js_string!("move"),
+        2,
+    );
+    handle.property(js_string!("explorer"), explorer, Attribute::all());
+    handle.function(
+        NativeFunction::from_copy_closure(workspace_layout_get),
+        js_string!("get"),
+        0,
+    );
+    handle.function(
+        NativeFunction::from_copy_closure(workspace_layout_subscribe),
+        js_string!("subscribe"),
+        1,
+    );
+    let handle = handle.build();
+    state
+        .0
+        .borrow_mut()
+        .workspace_layouts
+        .insert(workspace_id.to_owned(), handle.clone());
+    Ok(handle)
+}
+
+fn use_workspace_layout(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let workspace_id = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("useWorkspaceLayout requires a workspace id"))?
+        .to_std_string_escaped();
+    let handle = create_workspace_layout_handle(&workspace_id, context)?;
+    if let Some(selector) = args
+        .get(1)
+        .and_then(|value| value.as_object())
+        .and_then(JsFunction::from_object)
+    {
+        let state = workspace_layout_state(context)?;
+        selector.call(&JsValue::undefined(), &[state], context)
+    } else {
+        Ok(handle.into())
+    }
+}
+
+fn use_agent(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = match args.first() {
+        Some(value) if value.is_string() => value.as_string().unwrap().to_std_string_escaped(),
+        Some(value) => value
+            .as_object()
+            .and_then(|object| object.get(js_string!("id"), context).ok())
+            .and_then(|id| id.as_string().map(|s| s.to_std_string_escaped()))
+            .ok_or_else(|| type_error("useAgent requires an agent id"))?,
+        None => return Err(type_error("useAgent requires an agent id")),
+    };
+    let selector = args
+        .get(1)
+        .and_then(|value| value.as_object())
+        .and_then(JsFunction::from_object);
+    let input = render_input(context).unwrap_or_else(|| PanelRenderInput::new("", ""));
+    let matches = input.agent_id.as_deref() == Some(id.as_str());
+    let agent = if matches {
+        let labels = JsObject::with_object_proto(context.intrinsics());
+        let metadata = JsObject::with_object_proto(context.intrinsics());
+        let mut agent = ObjectInitializer::new(context);
+        for (name, value) in [
+            ("id", JsString::from(id.as_str()).into()),
+            (
+                "workspaceId",
+                JsString::from(input.workspace_id.as_str()).into(),
+            ),
+            ("provider", js_string!("").into()),
+            ("title", JsValue::null()),
+            ("status", js_string!("idle").into()),
+            ("model", JsValue::null()),
+            ("modeId", JsValue::null()),
+            ("thinkingOptionId", JsValue::null()),
+            ("parentAgentId", JsValue::null()),
+            ("background", JsValue::from(false)),
+            ("labels", labels.into()),
+            ("metadata", metadata.into()),
+        ] {
+            agent.property(JsString::from(name), value, Attribute::all());
+        }
+        agent.build().into()
+    } else {
+        JsValue::null()
+    };
+    if let Some(selector) = selector {
+        selector.call(&JsValue::undefined(), &[agent], context)
+    } else {
+        Ok(agent)
+    }
+}
+
+fn use_paseo(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    Ok(state
+        .0
+        .borrow()
+        .client_paseo
+        .clone()
+        .map_or_else(JsValue::undefined, JsValue::from))
+}
+
+fn define_translations(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let definition = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("defineTranslations expects a definition object"))?;
+    let resources = definition.get(js_string!("resources"), context)?;
+    let message = NativeFunction::from_copy_closure_with_captures(
+        |_, args, resources, context| {
+            let key = args
+                .first()
+                .and_then(JsValue::as_string)
+                .map(|value| value.to_std_string_escaped())
+                .unwrap_or_default();
+            let options = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+            let result = ObjectInitializer::new(context)
+                .property(
+                    js_string!("__paseoResources"),
+                    resources.clone(),
+                    Attribute::all(),
+                )
+                .property(
+                    js_string!("__paseoKey"),
+                    JsString::from(key),
+                    Attribute::all(),
+                )
+                .property(js_string!("__paseoOptions"), options, Attribute::all())
+                .build();
+            Ok(result.into())
+        },
+        resources.clone(),
+    )
+    .to_js_function(context.realm());
+    let result = ObjectInitializer::new(context)
+        .property(js_string!("resources"), resources, Attribute::all())
+        .property(js_string!("message"), message, Attribute::all())
+        .build();
+    Ok(result.into())
+}
+
+fn lookup_translation(
+    resources: &JsObject,
+    locale: &str,
+    key: &str,
+    options: Option<&JsObject>,
+    context: &mut Context,
+) -> JsResult<Option<String>> {
+    let Some(locale_table) = resources
+        .get(JsString::from(locale), context)
+        .ok()
+        .and_then(|value| value.as_object())
+    else {
+        return Ok(None);
+    };
+    let mut current = locale_table;
+    for segment in key.split('.') {
+        let next = current.get(JsString::from(segment), context)?;
+        if let Some(object) = next.as_object() {
+            current = object;
+        } else if let Some(text) = next.as_string() {
+            let mut text = text.to_std_string_escaped();
+            if let Some(options) = options {
+                for key in options.own_property_keys(context)? {
+                    let PropertyKey::String(name) = &key else {
+                        continue;
+                    };
+                    let value = options
+                        .get(key.clone(), context)?
+                        .to_string(context)?
+                        .to_std_string_escaped();
+                    let placeholder = format!("{{{{{}}}}}", name.to_std_string_escaped());
+                    text = text.replace(&placeholder, &value);
+                    let trimmed = format!("{{{{- {} }}}}", name.to_std_string_escaped());
+                    text = text.replace(&trimmed, &value);
+                }
+            }
+            return Ok(Some(text));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+fn translation_t(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let messages = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let key = args
+        .get(1)
+        .and_then(JsValue::as_string)
+        .map(|value| value.to_std_string_escaped())
+        .unwrap_or_default();
+    let rest: Vec<JsValue> = args.iter().skip(2).cloned().collect();
+    let message = if let Some(object) = messages.as_object() {
+        if let Some(message_fn) = object
+            .get(js_string!("message"), context)?
+            .as_object()
+            .and_then(JsFunction::from_object)
+        {
+            message_fn.call(
+                &JsValue::undefined(),
+                &[JsString::from(key.as_str()).into()],
+                context,
+            )?
+        } else {
+            messages.clone()
+        }
+    } else {
+        messages.clone()
+    };
+    if let Some(text) = message.as_string() {
+        return Ok(JsString::from(text.to_std_string_escaped()).into());
+    }
+    if let Some(object) = message.as_object() {
+        let resources = object
+            .get(js_string!("__paseoResources"), context)
+            .ok()
+            .and_then(|value| value.as_object())
+            .or_else(|| {
+                object
+                    .get(js_string!("resources"), context)
+                    .ok()
+                    .and_then(|value| value.as_object())
+            });
+        let message_key = object
+            .get(js_string!("__paseoKey"), context)
+            .ok()
+            .and_then(|value| value.as_string().map(|s| s.to_std_string_escaped()))
+            .unwrap_or_else(|| key.clone());
+        let options = object
+            .get(js_string!("__paseoOptions"), context)
+            .ok()
+            .and_then(|value| value.as_object())
+            .or_else(|| rest.first().and_then(JsValue::as_object));
+        if let Some(resources) = resources {
+            if let Some(text) =
+                lookup_translation(&resources, "en", &message_key, options.as_ref(), context)?
+            {
+                return Ok(JsString::from(text).into());
+            }
+            return Ok(JsString::from(message_key).into());
+        }
+    }
+    Ok(JsString::from(key).into())
+}
+
+fn use_translation(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let t = NativeFunction::from_copy_closure(translation_t).to_js_function(context.realm());
+    let result = ObjectInitializer::new(context)
+        .property(js_string!("locale"), js_string!("en"), Attribute::all())
+        .property(js_string!("t"), t, Attribute::all())
+        .build();
+    Ok(result.into())
+}
+
+fn client_play_audio(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
+}
+
+fn client_use_hosts(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(JsArray::new(context)?.into())
+}
+
+fn client_get_paseo_client(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    use_paseo(&JsValue::undefined(), &[], context)
+}
+
+fn client_open_external_url(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    open_external_url(&JsValue::undefined(), args, context)
+}
+
+fn client_stub_hook(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::null())
+}
+
+fn client_stub_hooks(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    Ok(JsArray::new(context)?.into())
+}
+
+fn client_use_tab_state(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let schema = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let input = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+    if schema.is_undefined() || schema.is_null() {
+        return Ok(JsValue::null());
+    }
+    let safe = schema
+        .as_object()
+        .and_then(|object| object.get(js_string!("safeParse"), context).ok())
+        .and_then(|value| value.as_object().and_then(JsFunction::from_object));
+    if let Some(safe) = safe {
+        let result = safe.call(&JsValue::undefined(), &[input], context)?;
+        if let Some(result) = result.as_object() {
+            let success = result.get(js_string!("success"), context)?.to_boolean();
+            if success {
+                return result.get(js_string!("data"), context);
+            }
+        }
+    }
+    Ok(JsValue::null())
+}
+
+/// `paseo.agents.ref(id)`: the SDK's timeline handle over the host's fetch and stream.
+const AGENT_REF: &str = r#"((fetchTimeline, openTimeline) => (agent) => {
+    const id = typeof agent === "string" ? agent : agent.id;
+    return {
+        id,
+        timeline: {
+            refetch: (options) => fetchTimeline(id, options ?? {}),
+            subscribe(handler) {
+                const handle = openTimeline(id, handler, (closed) => {
+                    if (!closed.error) return;
+                    const error = String(closed.error.message ?? closed.error);
+                    handler({ agentId: id, event: { type: "error", error } });
+                });
+                const stop = () => { handle(); };
+                return Object.assign(stop, {
+                    ready: handle.ready,
+                    release: handle.release,
+                    subscriptionId: null,
+                });
+            },
+        },
+    };
+})"#;
+
 pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject> {
     let agents = {
         let mut agents = ObjectInitializer::new(context);
@@ -2489,68 +5206,248 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
             js_string!("list"),
             1,
         );
-        agents.build()
+        let agents = agents.build();
+        let factory = context.eval(boa_engine::Source::from_bytes(AGENT_REF))?;
+        let fetch =
+            NativeFunction::from_copy_closure(fetch_timeline).to_js_function(context.realm());
+        let subscribe =
+            NativeFunction::from_copy_closure(subscribe_timeline).to_js_function(context.realm());
+        let agent_ref = factory
+            .as_callable()
+            .ok_or_else(|| type_error("agent ref factory is not callable"))?
+            .call(
+                &JsValue::undefined(),
+                &[fetch.into(), subscribe.into()],
+                context,
+            )?;
+        agents.create_data_property_or_throw(js_string!("ref"), agent_ref, context)?;
+        agents
+    };
+    let workspaces_ref = NativeFunction::from_copy_closure(|_, args, context| {
+        let id = args
+            .first()
+            .and_then(JsValue::as_string)
+            .map(|value| value.to_std_string_escaped())
+            .unwrap_or_default();
+        let promise = |context: &mut Context| {
+            JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)
+        };
+        let handle = ObjectInitializer::new(context)
+            .property(js_string!("id"), JsString::from(id), Attribute::all())
+            .function(
+                NativeFunction::from_copy_closure(|_, _, context| {
+                    Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::null()), context)?.into())
+                }),
+                js_string!("refresh"),
+                0,
+            )
+            .function(
+                NativeFunction::from_copy_closure(|_, _, context| {
+                    Ok(
+                        JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?
+                            .into(),
+                    )
+                }),
+                js_string!("archive"),
+                0,
+            )
+            .build();
+        let _ = promise;
+        Ok(handle.into())
+    })
+    .to_js_function(context.realm());
+    let workspaces = {
+        let mut workspaces = ObjectInitializer::new(context);
+        workspaces.property(js_string!("ref"), workspaces_ref, Attribute::all());
+        workspaces.build()
     };
     let paseo = {
         let mut paseo = ObjectInitializer::new(context);
         paseo.property(js_string!("agents"), agents, Attribute::all());
+        paseo.property(js_string!("workspaces"), workspaces, Attribute::all());
         paseo.build()
     };
+    {
+        let state = HostStateHandle::get(context)?;
+        state.0.borrow_mut().client_paseo = Some(paseo.clone());
+    }
+    let i18n = {
+        let t = NativeFunction::from_copy_closure(translation_t).to_js_function(context.realm());
+        ObjectInitializer::new(context)
+            .property(js_string!("locale"), js_string!("en"), Attribute::all())
+            .property(js_string!("t"), t, Attribute::all())
+            .build()
+    };
+    let sidebar_view = {
+        let subscribe = NativeFunction::from_copy_closure(|_, _, context| {
+            Ok(
+                NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
+                    .to_js_function(context.realm())
+                    .into(),
+            )
+        })
+        .to_js_function(context.realm());
+        let mut view = ObjectInitializer::new(context);
+        view.function(
+            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::from(false))),
+            js_string!("isActive"),
+            1,
+        );
+        for name in ["select", "selectDefault", "toggle"] {
+            view.function(
+                NativeFunction::from_copy_closure(|_, _, context| {
+                    Ok(
+                        JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?
+                            .into(),
+                    )
+                }),
+                JsString::from(name),
+                1,
+            );
+        }
+        view.property(js_string!("subscribe"), subscribe, Attribute::all());
+        view.build()
+    };
     let mut client = ObjectInitializer::new(context);
-    client.function(
-        NativeFunction::from_copy_closure(add_settings_screen),
-        js_string!("addSettingsScreen"),
-        1,
-    );
-    client.function(
-        NativeFunction::from_copy_closure(add_timeline_renderer),
-        js_string!("addTimelineRenderer"),
-        1,
-    );
-    client.function(
-        NativeFunction::from_copy_closure(add_workspace_panel),
-        js_string!("addWorkspacePanel"),
-        1,
-    );
-    client.function(
-        NativeFunction::from_copy_closure(add_agent_panel),
-        js_string!("addAgentPanel"),
-        1,
-    );
-    client.function(
-        NativeFunction::from_copy_closure(add_command_center_item),
-        js_string!("addCommandCenterItem"),
-        1,
-    );
-    client.function(
-        NativeFunction::from_copy_closure(add_attachment_source),
-        js_string!("addAttachmentSource"),
-        1,
-    );
-    client.function(
-        NativeFunction::from_copy_closure(add_composer_pill),
-        js_string!("addComposerPill"),
-        1,
-    );
-    client.function(
-        NativeFunction::from_copy_closure(client_open_panel),
-        js_string!("openPanel"),
-        2,
-    );
+    for (name, function) in [
+        ("addSettingsScreen", add_settings_screen as NativeCallback),
+        ("addTimelineRenderer", add_timeline_renderer),
+        ("addWorkspacePanel", add_workspace_panel),
+        ("addAgentPanel", add_agent_panel),
+        ("addCommandCenterItem", add_command_center_item),
+        ("addAttachmentSource", add_attachment_source),
+        ("addComposerPill", add_composer_pill),
+        ("addAction", add_action),
+        ("addSlashCommand", add_slash_command),
+        ("addChatFooterItem", add_component_contribution),
+        ("addSidebarView", add_component_contribution),
+        ("addSidebarFooterItem", add_component_contribution),
+        ("addComposerItem", add_component_contribution),
+        ("addNewWorkspaceItem", add_component_contribution),
+        ("addFilePanel", add_component_contribution),
+        ("addSurface", add_surface),
+        ("addSidebarItem", register_generic_contribution),
+        ("addHeaderButton", add_header_button),
+        ("addTheme", add_theme),
+        ("addKeybinding", add_keybinding),
+        ("addTimelineTransformer", register_generic_contribution),
+        ("onNotificationOpen", register_generic_contribution),
+        ("openPanel", client_open_panel),
+        ("openScreen", client_open_screen),
+        ("openSettings", client_open_settings),
+        ("openSurface", client_open_screen),
+        ("playAudio", client_play_audio),
+    ] {
+        client.function(
+            NativeFunction::from_copy_closure(function),
+            JsString::from(name),
+            if matches!(name, "openPanel" | "openScreen" | "openSettings") {
+                2
+            } else {
+                1
+            },
+        );
+    }
     client.function(
         NativeFunction::from_copy_closure(client_subscribe),
         js_string!("subscribe"),
         3,
     );
+    client.function(
+        NativeFunction::from_copy_closure(|_, args, context| {
+            let workspace_id = args
+                .first()
+                .and_then(JsValue::as_string)
+                .map(|value| value.to_std_string_escaped())
+                .unwrap_or_default();
+            Ok(create_workspace_layout_handle(&workspace_id, context)?.into())
+        }),
+        js_string!("workspaceLayout"),
+        1,
+    );
     client.property(js_string!("paseo"), paseo, Attribute::all());
-    for (name, sidebar) in [("addScreen", false), ("addSidebarHeaderItem", true)] {
+    client.property(js_string!("i18n"), i18n, Attribute::all());
+    client.property(js_string!("sidebarView"), sidebar_view, Attribute::all());
+    for (name, kind) in [
+        ("addScreen", RegistrationKind::Screen),
+        ("addSidebarHeaderItem", RegistrationKind::SidebarHeaderItem),
+        (
+            "addWorkspaceRowBadgeItem",
+            RegistrationKind::WorkspaceRowBadgeItem,
+        ),
+        ("addComposerPillItem", RegistrationKind::ComposerPillItem),
+    ] {
         client.function(
-            NativeFunction::from_copy_closure_with_captures(register_surface, sidebar),
+            NativeFunction::from_copy_closure_with_captures(register_surface, kind),
             JsString::from(name),
             1,
         );
     }
     Ok(client.build())
+}
+
+pub(crate) fn client_open_screen(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let input = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("openScreen expects an object"))?;
+    let screen_id = input
+        .get(js_string!("screenId"), context)?
+        .as_string()
+        .map(|value| value.to_std_string_escaped())
+        .ok_or_else(|| type_error("openScreen requires a screenId"))?;
+    let mut params = BTreeMap::new();
+    if let Some(params_object) = input.get(js_string!("params"), context)?.as_object() {
+        for key in params_object.own_property_keys(context)? {
+            let PropertyKey::String(name) = &key else {
+                continue;
+            };
+            if let Some(value) = params_object.get(key.clone(), context)?.as_string() {
+                params.insert(name.to_std_string_escaped(), value.to_std_string_escaped());
+            }
+        }
+    }
+    let shared = HostStateHandle::get(context)?.0.borrow().shared.clone();
+    emit_event(
+        &shared,
+        PluginUiEvent::OpenScreenRequested { screen_id, params },
+    );
+    Ok(JsValue::undefined())
+}
+
+pub(crate) fn client_open_settings(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let screen_id = args
+        .first()
+        .and_then(JsValue::as_string)
+        .map(|value| value.to_std_string_escaped())
+        .unwrap_or_default();
+    let (registered, shared) = {
+        let handle = HostStateHandle::get(context)?;
+        let state = handle.0.borrow();
+        let registered = state
+            .settings_screens
+            .values()
+            .any(|screen| screen.metadata.id == screen_id);
+        (registered, state.shared.clone())
+    };
+    // Upstream actions.ts: `throw new Error(...)` for an id this plugin never registered.
+    if !registered {
+        return Err(JsNativeError::error()
+            .with_message(format!(
+                "Plugin settings screen is unavailable: {screen_id}"
+            ))
+            .into());
+    }
+    emit_event(&shared, PluginUiEvent::OpenSettingsRequested { screen_id });
+    Ok(JsValue::undefined())
 }
 
 fn registration_object(id: u64, context: &mut Context) -> JsObject {
@@ -2596,6 +5493,72 @@ fn required_string(object: &JsObject, name: &str, context: &mut Context) -> JsRe
     Ok(value)
 }
 
+/// Upstream `normalizePluginText`: a trimmed string, or a `defineTranslations` message
+/// resolved for presentation. This runtime presents in `en` (see `useTranslation().locale`),
+/// so a message resolves in `en` and otherwise falls back to its key, like i18next.
+/// Returns `None` for an empty string or any other value; callers keep their own errors.
+pub(crate) fn plugin_text(value: &JsValue, context: &mut Context) -> JsResult<Option<String>> {
+    if let Some(text) = value.as_string() {
+        let text = text.to_std_string_escaped().trim().to_owned();
+        return Ok((!text.is_empty()).then_some(text));
+    }
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
+    let Some(resources) = object
+        .get(js_string!("__paseoResources"), context)?
+        .as_object()
+    else {
+        return Ok(None);
+    };
+    let Some(key) = object
+        .get(js_string!("__paseoKey"), context)?
+        .as_string()
+        .map(|key| key.to_std_string_escaped())
+    else {
+        return Ok(None);
+    };
+    let options = object
+        .get(js_string!("__paseoOptions"), context)?
+        .as_object();
+    let text = lookup_translation(&resources, "en", &key, options.as_ref(), context)?
+        .unwrap_or(key)
+        .trim()
+        .to_owned();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// A required `PluginText` field (`string | PluginMessage`), resolved to its display text.
+fn required_plugin_text(object: &JsObject, name: &str, context: &mut Context) -> JsResult<String> {
+    let value = object.get(JsString::from(name), context)?;
+    plugin_text(&value, context)?.ok_or_else(|| {
+        type_error(format!(
+            "contribution field {name:?} must be a non-empty string or a translation message"
+        ))
+    })
+}
+
+/// An optional `PluginText` field; `undefined`/`null` is absent and strings pass through
+/// unchanged, as with `optional_string`.
+fn optional_plugin_text(
+    object: &JsObject,
+    name: &str,
+    context: &mut Context,
+) -> JsResult<Option<String>> {
+    let value = object.get(JsString::from(name), context)?;
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    if let Some(text) = value.as_string() {
+        return Ok(Some(text.to_std_string_escaped()));
+    }
+    plugin_text(&value, context)?.map(Some).ok_or_else(|| {
+        type_error(format!(
+            "contribution field {name:?} must be a string or a translation message"
+        ))
+    })
+}
+
 fn optional_string(
     object: &JsObject,
     name: &str,
@@ -2638,6 +5601,20 @@ pub(crate) fn parse_icon(object: &JsObject, context: &mut Context) -> JsResult<O
     validate_inline_svg(&svg)
         .map_err(|message| type_error(format!("invalid inline icon: {message}")))?;
     Ok(Some(PluginIcon::InlineSvg(svg)))
+}
+
+/// Like `parse_icon`, but an icon that is a component is accepted and left out: the host cannot
+/// draw it.
+pub(crate) fn parse_component_icon(
+    object: &JsObject,
+    context: &mut Context,
+) -> JsResult<Option<PluginIcon>> {
+    if let Some(icon) = object.get(js_string!("icon"), context)?.as_object()
+        && (icon.is_callable() || icon.has_property(js_string!("$$typeof"), context)?)
+    {
+        return Ok(None);
+    }
+    parse_icon(object, context)
 }
 
 const MAX_INLINE_SVG_BYTES: usize = 64 * 1024;
@@ -2993,7 +5970,7 @@ fn validate_panel(
     if !valid_contribution_id(&id) {
         return Err(type_error(format!("Invalid contribution ID: {id}")));
     }
-    let title = required_string(source, "title", context)?;
+    let title = required_plugin_text(source, "title", context)?;
     let icon = parse_icon(source, context)?;
     let locations_value = source.get(js_string!("locations"), context)?;
     let mut locations = Vec::new();
@@ -3044,21 +6021,30 @@ fn validate_panel(
 fn validate_command_center_item(
     source: &JsObject,
     context: &mut Context,
-) -> JsResult<(CommandCenterItemContribution, JsFunction)> {
+) -> JsResult<(CommandCenterItemContribution, Option<JsFunction>)> {
     let id = required_string(source, "id", context)?;
     if !valid_contribution_id(&id) {
         return Err(type_error(format!("Invalid contribution ID: {id}")));
     }
-    let title = required_string(source, "title", context)?;
+    let action = optional_string(source, "action", context)?;
+    let title = if action.is_some() {
+        optional_plugin_text(source, "title", context)?.unwrap_or_else(|| id.clone())
+    } else {
+        required_plugin_text(source, "title", context)?
+    };
     let icon = parse_icon(source, context)?;
     let context_value =
         optional_string(source, "context", context)?.unwrap_or_else(|| "workspace".to_owned());
-    if context_value != "workspace" {
-        return Err(type_error(
-            "command-center items support only context \"workspace\"",
-        ));
+    if !matches!(context_value.as_str(), "workspace" | "agent" | "global") {
+        return Err(type_error(format!(
+            "Invalid command-center item context: {context_value:?}"
+        )));
     }
-    let on_select = extract_function(source, "onSelect", context)?;
+    let on_select = if action.is_some() {
+        optional_function(source, "onSelect", context)?
+    } else {
+        Some(extract_function(source, "onSelect", context)?)
+    };
     Ok((
         CommandCenterItemContribution {
             id,
@@ -3075,7 +6061,7 @@ fn validate_composer_pill(
     registration_id: u64,
     runtime_generation: u64,
     context: &mut Context,
-) -> JsResult<(ComposerPillRegistration,)> {
+) -> JsResult<Option<ComposerPillRegistration>> {
     let id = required_string(source, "id", context)?;
     if !valid_contribution_id(&id) {
         return Err(type_error(format!("Invalid contribution ID: {id}")));
@@ -3086,24 +6072,22 @@ fn validate_composer_pill(
     let Some(button) = button.as_object() else {
         return Err(type_error("composer pill requires a button object"));
     };
-    let title = required_string(&button, "title", context)?;
-    let icon = parse_icon(&button, context)?;
-    let label = optional_string(&button, "label", context)?;
-    let behavior = button.get(js_string!("behavior"), context)?;
-    let Some(behavior) = behavior.as_object() else {
-        return Err(type_error(
-            "composer pill button requires a behavior object",
-        ));
+    let title = required_plugin_text(&button, "title", context)?;
+    let icon = parse_component_icon(&button, context)?;
+    let icon_value = button.get(js_string!("icon"), context)?;
+    let icon_component = if icon.is_none() {
+        component_function(&icon_value, context)?
+    } else {
+        None
     };
-    let kind = required_string(&behavior, "kind", context)?;
-    if kind != "action" {
-        return Err(type_error(
-            "composer pill supports only behavior kind \"action\"",
-        ));
-    }
-    let on_press = extract_function(&behavior, "onPress", context)?;
+    let label = optional_plugin_text(&button, "label", context)?;
+    let hidden = !optional_button_flag(&button, "visible", true, context)?;
+    let disabled = optional_button_flag(&button, "disabled", false, context)?;
+    let Some((behavior, handlers)) = validate_pill_behavior(&button, context)? else {
+        return Ok(None);
+    };
     let key = format!("pill-{runtime_generation}-{registration_id}");
-    Ok((ComposerPillRegistration {
+    Ok(Some(ComposerPillRegistration {
         registration_id,
         metadata: ComposerPillContribution {
             key,
@@ -3112,10 +6096,129 @@ fn validate_composer_pill(
             agent_id,
             title,
             icon,
+            component_icon: icon_component.is_some(),
             label,
+            hidden,
+            disabled,
+            pending: false,
+            behavior,
         },
-        on_press,
-    },))
+        icon: icon_component,
+        behavior: handlers,
+    }))
+}
+
+fn optional_button_flag(
+    object: &JsObject,
+    name: &str,
+    fallback: bool,
+    context: &mut Context,
+) -> JsResult<bool> {
+    let value = object.get(JsString::from(name), context)?;
+    if value.is_undefined() {
+        return Ok(fallback);
+    }
+    value
+        .as_boolean()
+        .ok_or_else(|| type_error("Plugin button visibility and disabled state must be booleans"))
+}
+
+/// Upstream `validateBehavior`: `None` for a behavior kind this host does not know, which skips
+/// the button (or its menu item) with a warning.
+fn validate_pill_behavior(
+    owner: &JsObject,
+    context: &mut Context,
+) -> JsResult<Option<(ComposerPillBehavior, PillBehavior)>> {
+    let behavior = owner
+        .get(js_string!("behavior"), context)?
+        .as_object()
+        .ok_or_else(|| type_error("Invalid plugin button behavior"))?;
+    let kind = required_string(&behavior, "kind", context)?;
+    match kind.as_str() {
+        "action" => {
+            let on_press = extract_function(&behavior, "onPress", context)
+                .map_err(|_| type_error("Plugin button action needs onPress"))?;
+            Ok(Some((
+                ComposerPillBehavior::Action,
+                PillBehavior::Action(on_press),
+            )))
+        }
+        "popover" => {
+            let content = behavior.get(js_string!("Content"), context)?;
+            let content = component_function(&content, context)?
+                .ok_or_else(|| type_error("Plugin button popover needs Content"))?;
+            Ok(Some((
+                ComposerPillBehavior::Popover,
+                PillBehavior::Popover(content),
+            )))
+        }
+        "menu" => {
+            let source = behavior
+                .get(js_string!("items"), context)?
+                .as_object()
+                .filter(JsObject::is_array)
+                .ok_or_else(|| type_error("Plugin button menu needs items"))?;
+            let length = source
+                .get(js_string!("length"), context)?
+                .to_length(context)?;
+            let mut seen = BTreeSet::new();
+            let mut items = Vec::new();
+            let mut handlers = Vec::new();
+            for index in 0..length {
+                let item = source
+                    .get(index, context)?
+                    .as_object()
+                    .ok_or_else(|| type_error("Invalid plugin button menu entry"))?;
+                let id = required_string(&item, "id", context)?.trim().to_owned();
+                if id.is_empty() {
+                    return Err(type_error("Invalid plugin button menu item id"));
+                }
+                if !seen.insert(id.clone()) {
+                    return Err(type_error(format!(
+                        "Duplicate plugin button menu item: {id}"
+                    )));
+                }
+                match required_string(&item, "kind", context)?.as_str() {
+                    "separator" => items.push(ComposerPillMenuEntry::Separator { id }),
+                    "item" => {
+                        let Some((behavior, handler)) = validate_pill_behavior(&item, context)?
+                        else {
+                            continue;
+                        };
+                        items.push(ComposerPillMenuEntry::Item {
+                            title: required_plugin_text(&item, "title", context)?,
+                            icon: parse_component_icon(&item, context)?,
+                            hidden: !optional_button_flag(&item, "visible", true, context)?,
+                            disabled: optional_button_flag(&item, "disabled", false, context)?,
+                            id: id.clone(),
+                            behavior,
+                        });
+                        handlers.push((id, handler));
+                    }
+                    kind => warn_skipped(
+                        &format!("plugin button menu entry {id}: unsupported kind {kind:?}"),
+                        context,
+                    )?,
+                }
+            }
+            Ok(Some((
+                ComposerPillBehavior::Menu { items },
+                PillBehavior::Menu(handlers),
+            )))
+        }
+        kind => {
+            warn_skipped(
+                &format!("plugin button: unsupported behavior kind {kind:?}"),
+                context,
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+fn warn_skipped(what: &str, context: &mut Context) -> JsResult<()> {
+    let message = JsString::from(format!("[Plugins] Skipping {what}"));
+    emit_console(&[message.into()], ConsoleStream::Stderr, context).map(|_| ())
 }
 
 fn ensure_unique_contribution(
@@ -3129,6 +6232,14 @@ fn ensure_unique_contribution(
             .sidebar_header_items
             .values()
             .any(|r| r.metadata.id == id),
+        RegistrationKind::WorkspaceRowBadgeItem => state
+            .workspace_row_badge_items
+            .values()
+            .any(|r| r.metadata.id == id),
+        RegistrationKind::ComposerPillItem => state
+            .composer_pill_items
+            .values()
+            .any(|r| r.metadata.id == id),
         RegistrationKind::WorkspacePanel | RegistrationKind::CommandCenterItem => {
             state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
         }
@@ -3139,7 +6250,7 @@ fn ensure_unique_contribution(
             state.attachment_sources.values().any(|item| item.id == id)
         }
         RegistrationKind::TimelineRenderer => state.timeline_renderers.contains_key(id),
-        RegistrationKind::ComposerPill => false,
+        RegistrationKind::ComposerPill | RegistrationKind::Generic => false,
     };
     if duplicate && kind == RegistrationKind::TimelineRenderer {
         return Err(type_error(format!("Duplicate timeline renderer: {id}")));
@@ -3166,12 +6277,10 @@ fn add_settings_screen(
     if !valid_contribution_id(&id) {
         return Err(type_error(format!("Invalid settings screen id: {id}")));
     }
-    let title = required_string(&source, "title", context)?
-        .trim()
-        .to_owned();
-    if title.is_empty() {
+    let title_value = source.get(js_string!("title"), context)?;
+    let Some(title) = plugin_text(&title_value, context)? else {
         return Err(type_error(format!("Invalid settings screen: {id}")));
-    }
+    };
     let icon = parse_icon(&source, context)?;
     let field = if source.has_property(js_string!("Component"), context)? {
         "Component"
@@ -3403,11 +6512,9 @@ fn add_attachment_source(
         .then(|| schema_shape_from_value(&output).map_err(type_error))
         .transpose()?;
     let mut label = |key| {
-        let text = required_string(&source, key, context)?.trim().to_owned();
-        if text.is_empty() {
-            return Err(type_error(format!("attachment source requires {key}")));
-        }
-        Ok(text)
+        let value = source.get(JsString::from(key), context)?;
+        plugin_text(&value, context)?
+            .ok_or_else(|| type_error(format!("attachment source requires {key}")))
     };
     let metadata = AttachmentSourceContribution {
         output,
@@ -3448,7 +6555,11 @@ fn add_composer_pill(
         let mut state = state.0.borrow_mut();
         (state.allocate_registration_id(), state.runtime_generation)
     };
-    let (pill,) = validate_composer_pill(&source, registration_id, runtime_generation, context)?;
+    let Some(pill) = validate_composer_pill(&source, registration_id, runtime_generation, context)?
+    else {
+        // Nothing was registered, so the handle's `update` and `remove` do nothing.
+        return Ok(registration_object(registration_id, context).into());
+    };
     {
         let mut state = state.0.borrow_mut();
         if state.composer_pills.values().any(|existing| {
@@ -3469,7 +6580,7 @@ fn add_composer_pill(
                 source,
             },
         );
-        state.publish_contributions();
+        state.publish_composer_pills();
     }
     Ok(registration_object(registration_id, context).into())
 }
@@ -3495,9 +6606,13 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         | RegistrationKind::TimelineRenderer
         | RegistrationKind::Screen
         | RegistrationKind::SidebarHeaderItem
+        | RegistrationKind::WorkspaceRowBadgeItem
+        | RegistrationKind::ComposerPillItem
         | RegistrationKind::SettingsScreen => {
             state.screens.remove(&id);
+            state.composer_pill_items.remove(&id);
             state.sidebar_header_items.remove(&id);
+            state.workspace_row_badge_items.remove(&id);
             state
                 .timeline_renderers
                 .retain(|_, renderer| renderer.registration_id != id);
@@ -3505,15 +6620,7 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
                 .workspace_panels
                 .retain(|_, panel| panel.registration_id != id);
             state.settings_screens.remove(&id);
-            let disposed_instances = state
-                .instances
-                .values()
-                .filter(|instance| instance.registration_id == id)
-                .map(|instance| instance.id)
-                .collect::<Vec<_>>();
-            for instance_id in disposed_instances {
-                state.unmount_instance(instance_id);
-            }
+            unmount_registration(&mut state, id);
         }
         RegistrationKind::CommandCenterItem => {
             state
@@ -3527,9 +6634,25 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
             state
                 .composer_pills
                 .retain(|_, pill| pill.registration_id != id);
+            unmount_registration(&mut state, id);
+            state.publish_composer_pills();
+            return;
         }
+        RegistrationKind::Generic => {}
     }
     state.publish_contributions();
+}
+
+fn unmount_registration(state: &mut PluginClientHostState, id: u64) {
+    let instances = state
+        .instances
+        .values()
+        .filter(|instance| instance.registration_id == id)
+        .map(|instance| instance.id)
+        .collect::<Vec<_>>();
+    for instance_id in instances {
+        state.unmount_instance(instance_id);
+    }
 }
 
 fn copy_own_properties(
@@ -3599,6 +6722,14 @@ fn registration_update_candidate(
 ) -> JsResult<JsObject> {
     let candidate = JsObject::with_object_proto(context.intrinsics());
     copy_own_properties(source, &candidate, context)?;
+    if kind == RegistrationKind::ComposerPill
+        && !patch.has_own_property(js_string!("button"), context)?
+    {
+        // The SDK's `update(patch: Partial<PluginButton>)`.
+        let button = merge_button_patch(source, patch.clone().into(), context)?;
+        candidate.create_data_property_or_throw(js_string!("button"), button, context)?;
+        return Ok(candidate);
+    }
     for key in patch.own_property_keys(context)? {
         let mut value = patch.get(key.clone(), context)?;
         if kind == RegistrationKind::ComposerPill && property_key_is(&key, "button") {
@@ -3632,7 +6763,10 @@ fn registration_update(
         RegistrationKind::AttachmentSource => {
             return Err(type_error("attachment sources do not support updates"));
         }
-        RegistrationKind::Screen | RegistrationKind::SidebarHeaderItem => {
+        RegistrationKind::Screen
+        | RegistrationKind::SidebarHeaderItem
+        | RegistrationKind::WorkspaceRowBadgeItem
+        | RegistrationKind::ComposerPillItem => {
             return Err(type_error("surface registrations only support removal"));
         }
         RegistrationKind::SettingsScreen => {
@@ -3680,9 +6814,23 @@ fn registration_update(
                 item.on_select = on_select;
             }
         }
+        RegistrationKind::Generic => {
+            let mut state = state.0.borrow_mut();
+            if let Some(registration) = state.registrations.get_mut(id) {
+                registration.source = candidate;
+            }
+            state.publish_contributions();
+            return Ok(JsValue::undefined());
+        }
         RegistrationKind::ComposerPill => {
             let runtime_generation = state.0.borrow().runtime_generation;
-            let (pill,) = validate_composer_pill(&candidate, *id, runtime_generation, context)?;
+            let Some(mut pill) =
+                validate_composer_pill(&candidate, *id, runtime_generation, context)?
+            else {
+                return Ok(JsValue::undefined());
+            };
+            // Reading the patch can run plugin getters, so do it before borrowing the state.
+            let new_behavior = !patch.get(js_string!("behavior"), context)?.is_undefined();
             let mut state = state.0.borrow_mut();
             let existing = state
                 .composer_pills
@@ -3700,11 +6848,41 @@ fn registration_update(
                 ));
             }
             if let Some(existing_pill) = state.composer_pills.get_mut(&existing) {
-                existing_pill.metadata.title = pill.metadata.title;
-                existing_pill.metadata.icon = pill.metadata.icon;
-                existing_pill.metadata.label = pill.metadata.label;
-                existing_pill.on_press = pill.on_press;
+                // Upstream keeps an open popover only while it shows the same Content.
+                let same_content = match (&existing_pill.behavior, &pill.behavior) {
+                    (PillBehavior::Action(_), PillBehavior::Action(_)) => true,
+                    (PillBehavior::Popover(old), PillBehavior::Popover(new)) => {
+                        JsObject::equals(old, new)
+                    }
+                    (PillBehavior::Menu(_), PillBehavior::Menu(_)) => !new_behavior,
+                    _ => false,
+                };
+                pill.metadata.pending = existing_pill.metadata.pending;
+                let close = pill.metadata.hidden || pill.metadata.disabled || !same_content;
+                *existing_pill = pill;
+                if close {
+                    emit_event(
+                        &state.shared,
+                        PluginUiEvent::ComposerPopover {
+                            surface: ComposerSurface::PillPopover {
+                                key: existing.clone(),
+                                path: Vec::new(),
+                            },
+                            workspace_id: state.composer_pills[&existing]
+                                .metadata
+                                .workspace_id
+                                .clone(),
+                            agent_id: state.composer_pills[&existing].metadata.agent_id.clone(),
+                            open: false,
+                        },
+                    );
+                }
             }
+            if let Some(registration) = state.registrations.get_mut(id) {
+                registration.source = candidate;
+            }
+            state.publish_composer_pills();
+            return Ok(JsValue::undefined());
         }
     }
     {
@@ -3817,11 +6995,8 @@ fn agents_list(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
         .get(js_string!("subscribe"), context)?
         .is_undefined();
     let signal = options.get(js_string!("signal"), context)?;
-    let abort_signal = signal.as_object().and_then(|object| {
-        object
-            .downcast_ref::<AbortSignalData>()
-            .map(|signal| signal.id)
-    });
+    let abort_signal = abort_signal_id(&signal, context)?;
+    let signal_aborted = abort_signal_is_aborted(&signal, context)?;
     let (promise, resolvers) = JsPromise::new_pending(context);
     let state = HostStateHandle::get(context)?;
     let (operation_id, host, commands, already_aborted) = {
@@ -3830,9 +7005,10 @@ fn agents_list(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
             return Err(type_error("plugin client runtime is no longer active"));
         }
         let operation_id = state.allocate_operation_id();
-        let already_aborted = abort_signal
-            .map(|id| state.aborted_signals.contains(&id))
-            .unwrap_or(false);
+        let already_aborted = signal_aborted
+            || abort_signal
+                .map(|id| state.aborted_signals.contains(&id))
+                .unwrap_or(false);
         state.pending_operations.insert(
             operation_id,
             PendingOperation::Agents(AgentsOperation {
@@ -4014,61 +7190,34 @@ pub(crate) fn dispatch_agent_event(
     Ok(())
 }
 
+/// `{ agent, project }`, as a directory entry and an upsert both carry it.
+fn agent_entry_json(mut agent: PluginAgent) -> JsResult<serde_json::Value> {
+    let project = agent.project.take();
+    let agent = serde_json::to_value(agent).map_err(|error| type_error(error.to_string()))?;
+    Ok(serde_json::json!({ "agent": agent, "project": project }))
+}
+
 fn agent_entry_value(agent: PluginAgent, context: &mut Context) -> JsResult<JsValue> {
-    let agent_object = {
-        let mut agent_object = ObjectInitializer::new(context);
-        agent_object.property(js_string!("id"), JsString::from(agent.id), Attribute::all());
-        agent_object.property(
-            js_string!("workspaceId"),
-            agent.workspace_id.map_or(JsValue::null(), |workspace_id| {
-                JsString::from(workspace_id).into()
-            }),
-            Attribute::all(),
-        );
-        agent_object.build()
-    };
-    let mut entry = ObjectInitializer::new(context);
-    entry.property(js_string!("agent"), agent_object, Attribute::all());
-    Ok(entry.build().into())
+    JsValue::from_json(&agent_entry_json(agent)?, context)
 }
 
 fn agent_update_value(update: PluginAgentUpdate, context: &mut Context) -> JsResult<JsValue> {
-    let (kind, agent_id, agent_object) = match update {
-        PluginAgentUpdate::Remove { agent_id } => ("remove", Some(agent_id), None),
+    let payload = match update {
+        PluginAgentUpdate::Remove { agent_id } => {
+            serde_json::json!({ "kind": "remove", "agentId": agent_id })
+        }
         PluginAgentUpdate::Upsert { agent } => {
-            let object = {
-                let mut object = ObjectInitializer::new(context);
-                object.property(js_string!("id"), JsString::from(agent.id), Attribute::all());
-                object.property(
-                    js_string!("workspaceId"),
-                    agent.workspace_id.map_or(JsValue::null(), |workspace_id| {
-                        JsString::from(workspace_id).into()
-                    }),
-                    Attribute::all(),
-                );
-                object.build()
-            };
-            ("upsert", None, Some(object))
+            let mut entry = agent_entry_json(*agent)?;
+            entry["kind"] = "upsert".into();
+            entry
         }
     };
-    let mut payload = ObjectInitializer::new(context);
-    payload.property(js_string!("kind"), js_string!(kind), Attribute::all());
-    if let Some(agent_id) = agent_id {
-        payload.property(
-            js_string!("agentId"),
-            JsString::from(agent_id),
-            Attribute::all(),
-        );
-    }
-    if let Some(agent_object) = agent_object {
-        payload.property(js_string!("agent"), agent_object, Attribute::all());
-    }
-    Ok(payload.build().into())
+    JsValue::from_json(&payload, context)
 }
 
 // ---- useWorkspace/useRpc/useMutation/react hooks subset ------------------
 
-fn next_hook(context: &mut Context) -> JsResult<(u64, usize)> {
+fn next_hook(context: &mut Context) -> JsResult<(u64, String, usize)> {
     let state = HostStateHandle::get(context)?;
     let mut state = state.0.borrow_mut();
     let Some(rendering) = state.rendering.as_mut() else {
@@ -4078,7 +7227,16 @@ fn next_hook(context: &mut Context) -> JsResult<(u64, usize)> {
     };
     let index = rendering.hook_cursor;
     rendering.hook_cursor += 1;
-    Ok((rendering.instance_id, index))
+    let scope = rendering.scope.clone();
+    let used = rendering.used_hooks.entry(scope.clone()).or_insert(0);
+    if *used < index + 1 {
+        *used = index + 1;
+    }
+    Ok((rendering.instance_id, scope, index))
+}
+
+fn hook_scope(instance_id: u64, scope: &str) -> (u64, String) {
+    (instance_id, scope.to_owned())
 }
 
 fn deps_from_value(value: Option<&JsValue>, context: &mut Context) -> JsResult<Vec<JsValue>> {
@@ -4109,15 +7267,39 @@ fn deps_equal(left: &[JsValue], right: &[JsValue]) -> bool {
             .all(|(left, right)| left.strict_equals(right))
 }
 
+fn set_hook_slot(
+    state: &mut PluginClientHostState,
+    instance_id: u64,
+    scope: &str,
+    index: usize,
+    slot: HookSlot,
+) -> JsResult<()> {
+    if !state.instances.contains_key(&instance_id) {
+        return Err(type_error("component instance is unavailable"));
+    }
+    let slots = state
+        .hooks
+        .entry(hook_scope(instance_id, scope))
+        .or_default();
+    if slots.len() == index {
+        slots.push(slot);
+    } else if index < slots.len() {
+        slots[index] = slot;
+    } else {
+        return Err(type_error("hook order changed"));
+    }
+    Ok(())
+}
+
 fn use_state(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (instance_id, index) = next_hook(context)?;
+    let (instance_id, scope, index) = next_hook(context)?;
     let state = HostStateHandle::get(context)?;
     if let Some(HookSlot::State { value, setter }) = state
         .0
         .borrow()
-        .instances
-        .get(&instance_id)
-        .and_then(|instance| instance.hook_slots.get(index))
+        .hooks
+        .get(&hook_scope(instance_id, &scope))
+        .and_then(|slots| slots.get(index))
     {
         return Ok(JsArray::from_iter([value.clone(), setter.clone().into()], context).into());
     }
@@ -4126,31 +7308,23 @@ fn use_state(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         Some(init) => init.call(&JsValue::undefined(), &[], context)?,
         None => initial,
     };
-    let setter =
-        NativeFunction::from_copy_closure_with_captures(set_state, (instance_id, index as u64))
-            .to_js_function(context.realm());
-    let mut state = state.0.borrow_mut();
-    let slots = &mut state
-        .instances
-        .get_mut(&instance_id)
-        .ok_or_else(|| type_error("component instance is unavailable"))?
-        .hook_slots;
+    let setter = NativeFunction::from_copy_closure_with_captures(
+        set_state,
+        (instance_id, scope.clone(), index as u64),
+    )
+    .to_js_function(context.realm());
     let slot = HookSlot::State {
         value: value.clone(),
         setter: setter.clone(),
     };
-    if slots.len() == index {
-        slots.push(slot);
-    } else {
-        slots[index] = slot;
-    }
+    set_hook_slot(&mut state.0.borrow_mut(), instance_id, &scope, index, slot)?;
     Ok(JsArray::from_iter([value, setter.into()], context).into())
 }
 
 fn set_state(
     _this: &JsValue,
     args: &[JsValue],
-    (instance_id, index): &(u64, u64),
+    (instance_id, scope, index): &(u64, String, u64),
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let state = HostStateHandle::get(context)?;
@@ -4159,9 +7333,9 @@ fn set_state(
         let current = {
             let state = state.0.borrow();
             let Some(HookSlot::State { value, .. }) = state
-                .instances
-                .get(instance_id)
-                .and_then(|instance| instance.hook_slots.get(*index as usize))
+                .hooks
+                .get(&hook_scope(*instance_id, scope))
+                .and_then(|slots| slots.get(*index as usize))
             else {
                 return Ok(JsValue::undefined());
             };
@@ -4172,14 +7346,169 @@ fn set_state(
         update
     };
     let mut state = state.0.borrow_mut();
-    if let Some(instance) = state.instances.get_mut(instance_id)
-        && let Some(HookSlot::State { value, .. }) = instance.hook_slots.get_mut(*index as usize)
+    if let Some(HookSlot::State { value, .. }) = state
+        .hooks
+        .get_mut(&hook_scope(*instance_id, scope))
+        .and_then(|slots| slots.get_mut(*index as usize))
         && !JsValue::same_value(value, &next)
     {
         *value = next;
         state.dirty_instances.insert(*instance_id);
     }
     Ok(JsValue::undefined())
+}
+
+fn use_reducer(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let reducer = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| type_error("useReducer requires a reducer function"))?;
+    let (instance_id, scope, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    if let Some(HookSlot::Reducer { value, dispatch }) = state
+        .0
+        .borrow()
+        .hooks
+        .get(&hook_scope(instance_id, &scope))
+        .and_then(|slots| slots.get(index))
+    {
+        return Ok(JsArray::from_iter([value.clone(), dispatch.clone().into()], context).into());
+    }
+    let initial_arg = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+    let initializer = args.get(2).cloned().unwrap_or_else(JsValue::undefined);
+    let value = if let Some(init) = initializer.as_callable() {
+        init.call(&JsValue::undefined(), &[initial_arg], context)?
+    } else if let Some(init) = initial_arg.as_callable() {
+        init.call(&JsValue::undefined(), &[], context)?
+    } else {
+        initial_arg
+    };
+    let dispatch = NativeFunction::from_copy_closure_with_captures(
+        dispatch_reducer,
+        (instance_id, scope.clone(), index as u64, reducer),
+    )
+    .to_js_function(context.realm());
+    let slot = HookSlot::Reducer {
+        value: value.clone(),
+        dispatch: dispatch.clone(),
+    };
+    set_hook_slot(&mut state.0.borrow_mut(), instance_id, &scope, index, slot)?;
+    Ok(JsArray::from_iter([value, dispatch.into()], context).into())
+}
+
+fn dispatch_reducer(
+    _this: &JsValue,
+    args: &[JsValue],
+    (instance_id, scope, index, reducer): &(u64, String, u64, JsFunction),
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let action = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let current = {
+        let state = state.0.borrow();
+        let Some(HookSlot::Reducer { value, .. }) = state
+            .hooks
+            .get(&hook_scope(*instance_id, scope))
+            .and_then(|slots| slots.get(*index as usize))
+        else {
+            return Ok(JsValue::undefined());
+        };
+        value.clone()
+    };
+    let next = reducer.call(&JsValue::undefined(), &[current, action], context)?;
+    let mut state = state.0.borrow_mut();
+    if let Some(HookSlot::Reducer { value, .. }) = state
+        .hooks
+        .get_mut(&hook_scope(*instance_id, scope))
+        .and_then(|slots| slots.get_mut(*index as usize))
+        && !JsValue::same_value(value, &next)
+    {
+        *value = next;
+        state.dirty_instances.insert(*instance_id);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn use_ref(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (instance_id, scope, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    if let Some(HookSlot::Ref { value }) = state
+        .0
+        .borrow()
+        .hooks
+        .get(&hook_scope(instance_id, &scope))
+        .and_then(|slots| slots.get(index))
+    {
+        return Ok(value.clone().into());
+    }
+    let initial = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let object = ObjectInitializer::new(context)
+        .property(js_string!("current"), initial, Attribute::all())
+        .build();
+    set_hook_slot(
+        &mut state.0.borrow_mut(),
+        instance_id,
+        &scope,
+        index,
+        HookSlot::Ref {
+            value: object.clone(),
+        },
+    )?;
+    Ok(object.into())
+}
+
+fn use_effect(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    register_effect(args, false, context)?;
+    Ok(JsValue::undefined())
+}
+
+fn use_layout_effect(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    register_effect(args, true, context)?;
+    Ok(JsValue::undefined())
+}
+
+fn register_effect(args: &[JsValue], layout: bool, context: &mut Context) -> JsResult<()> {
+    let create = args
+        .first()
+        .and_then(|value| value.as_object())
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| type_error("useEffect requires a function"))?;
+    let deps = deps_from_value(args.get(1), context)?;
+    let (instance_id, scope, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    let existing = state
+        .hooks
+        .get(&hook_scope(instance_id, &scope))
+        .and_then(|slots| slots.get(index))
+        .cloned();
+    let changed = match &existing {
+        Some(HookSlot::Effect {
+            deps: old, pending, ..
+        }) => !*pending && !deps_equal(old, &deps),
+        _ => true,
+    };
+    let cleanup = match existing {
+        Some(HookSlot::Effect { cleanup, .. }) => cleanup,
+        _ => None,
+    };
+    if !changed {
+        return Ok(());
+    }
+    let slot = HookSlot::Effect {
+        deps,
+        create,
+        cleanup,
+        layout,
+        pending: true,
+    };
+    set_hook_slot(&mut state, instance_id, &scope, index, slot)?;
+    Ok(())
 }
 
 fn use_memo(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -4189,40 +7518,32 @@ fn use_memo(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         .and_then(JsFunction::from_object)
         .ok_or_else(|| type_error("useMemo requires a factory function"))?;
     let deps = deps_from_value(args.get(1), context)?;
-    let (instance_id, index) = next_hook(context)?;
+    let (instance_id, scope, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    let key = hook_scope(instance_id, &scope);
     let cached = {
-        let state = HostStateHandle::get(context)?;
         let state = state.0.borrow();
-        state.instances.get(&instance_id).and_then(|instance| {
-            match instance.hook_slots.get(index) {
-                Some(HookSlot::Memo { value, deps: old }) if deps_equal(old, &deps) => {
-                    Some(value.clone())
-                }
-                _ => None,
+        match state.hooks.get(&key).and_then(|slots| slots.get(index)) {
+            Some(HookSlot::Memo { value, deps: old }) if deps_equal(old, &deps) => {
+                Some(value.clone())
             }
-        })
+            _ => None,
+        }
     };
     if let Some(cached) = cached {
         return Ok(cached);
     }
     let value = factory.call(&JsValue::undefined(), &[], context)?;
-    let state = HostStateHandle::get(context)?;
-    let mut state = state.0.borrow_mut();
-    let instance = state
-        .instances
-        .get_mut(&instance_id)
-        .ok_or_else(|| type_error("component instance is unavailable"))?;
-    if instance.hook_slots.len() == index {
-        instance.hook_slots.push(HookSlot::Memo {
+    set_hook_slot(
+        &mut state.0.borrow_mut(),
+        instance_id,
+        &scope,
+        index,
+        HookSlot::Memo {
             value: value.clone(),
             deps,
-        });
-    } else {
-        instance.hook_slots[index] = HookSlot::Memo {
-            value: value.clone(),
-            deps,
-        };
-    }
+        },
+    )?;
     Ok(value)
 }
 
@@ -4236,39 +7557,31 @@ fn use_callback(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         return Err(type_error("useCallback requires a function"));
     }
     let deps = deps_from_value(args.get(1), context)?;
-    let (instance_id, index) = next_hook(context)?;
+    let (instance_id, scope, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    let key = hook_scope(instance_id, &scope);
     let cached = {
-        let state = HostStateHandle::get(context)?;
         let state = state.0.borrow();
-        state.instances.get(&instance_id).and_then(|instance| {
-            match instance.hook_slots.get(index) {
-                Some(HookSlot::Callback { value, deps: old }) if deps_equal(old, &deps) => {
-                    Some(value.clone())
-                }
-                _ => None,
+        match state.hooks.get(&key).and_then(|slots| slots.get(index)) {
+            Some(HookSlot::Callback { value, deps: old }) if deps_equal(old, &deps) => {
+                Some(value.clone())
             }
-        })
+            _ => None,
+        }
     };
     if let Some(cached) = cached {
         return Ok(cached);
     }
-    let state = HostStateHandle::get(context)?;
-    let mut state = state.0.borrow_mut();
-    let instance = state
-        .instances
-        .get_mut(&instance_id)
-        .ok_or_else(|| type_error("component instance is unavailable"))?;
-    if instance.hook_slots.len() == index {
-        instance.hook_slots.push(HookSlot::Callback {
+    set_hook_slot(
+        &mut state.0.borrow_mut(),
+        instance_id,
+        &scope,
+        index,
+        HookSlot::Callback {
             value: callback.clone(),
             deps,
-        });
-    } else {
-        instance.hook_slots[index] = HookSlot::Callback {
-            value: callback.clone(),
-            deps,
-        };
-    }
+        },
+    )?;
     Ok(callback)
 }
 
@@ -4278,7 +7591,7 @@ fn use_workspace(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         .get(1)
         .and_then(|value| value.as_object())
         .and_then(JsFunction::from_object);
-    let (instance_id, index) = next_hook(context)?;
+    let (instance_id, scope, index) = next_hook(context)?;
     let input = {
         let state = HostStateHandle::get(context)?;
         let state = state.0.borrow();
@@ -4325,10 +7638,11 @@ fn use_workspace(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     let state = HostStateHandle::get(context)?;
     let previous = {
         let state = state.0.borrow();
-        let Some(instance) = state.instances.get(&instance_id) else {
-            return Err(type_error("component instance is unavailable"));
-        };
-        match instance.hook_slots.get(index) {
+        match state
+            .hooks
+            .get(&hook_scope(instance_id, &scope))
+            .and_then(|slots| slots.get(index))
+        {
             Some(HookSlot::Workspace { value: old }) => Some(old.clone()),
             _ => None,
         }
@@ -4340,21 +7654,126 @@ fn use_workspace(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     if let Some(reused) = reused {
         return Ok(reused);
     }
-    let mut state = state.0.borrow_mut();
-    let instance = state
-        .instances
-        .get_mut(&instance_id)
-        .ok_or_else(|| type_error("component instance is unavailable"))?;
-    if instance.hook_slots.len() == index {
-        instance.hook_slots.push(HookSlot::Workspace {
+    set_hook_slot(
+        &mut state.0.borrow_mut(),
+        instance_id,
+        &scope,
+        index,
+        HookSlot::Workspace {
             value: selected.clone(),
-        });
-    } else {
-        instance.hook_slots[index] = HookSlot::Workspace {
-            value: selected.clone(),
-        };
-    }
+        },
+    )?;
     Ok(selected)
+}
+
+fn create_context(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let default_value = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let state = HostStateHandle::get(context)?;
+    let id = {
+        let mut state = state.0.borrow_mut();
+        let id = state.next_context_id;
+        state.next_context_id += 1;
+        id
+    };
+    let provider = ObjectInitializer::new(context)
+        .property(
+            js_string!("$$typeof"),
+            js_string!("paseo.context.provider"),
+            Attribute::all(),
+        )
+        .property(
+            js_string!("_contextId"),
+            JsValue::from(id as f64),
+            Attribute::all(),
+        )
+        .build();
+    let context_object = ObjectInitializer::new(context)
+        .property(
+            js_string!("_contextId"),
+            JsValue::from(id as f64),
+            Attribute::all(),
+        )
+        .property(js_string!("_currentValue"), default_value, Attribute::all())
+        .property(js_string!("Provider"), provider.clone(), Attribute::all())
+        .property(js_string!("Consumer"), provider, Attribute::all())
+        .build();
+    Ok(context_object.into())
+}
+
+fn use_context(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(context_object) = args.first().and_then(JsValue::as_object) else {
+        return Err(type_error("useContext expects a context object"));
+    };
+    let id = context_object
+        .get(js_string!("_contextId"), context)?
+        .as_number()
+        .map(|value| value as u64)
+        .ok_or_else(|| type_error("useContext expects a context created by createContext"))?;
+    let state = HostStateHandle::get(context)?;
+    let state = state.0.borrow();
+    if let Some(rendering) = &state.rendering {
+        for (stack_id, value) in rendering.context_stack.iter().rev() {
+            if *stack_id == id {
+                return Ok(value.clone());
+            }
+        }
+    }
+    context_object.get(js_string!("_currentValue"), context)
+}
+
+pub(crate) fn push_component_scope(
+    scope: String,
+    context: &mut Context,
+) -> JsResult<(String, usize)> {
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    let Some(rendering) = state.rendering.as_mut() else {
+        return Err(type_error("component rendering is unavailable"));
+    };
+    let previous_scope = std::mem::replace(&mut rendering.scope, scope);
+    let previous_cursor = std::mem::replace(&mut rendering.hook_cursor, 0);
+    Ok((previous_scope, previous_cursor))
+}
+
+pub(crate) fn pop_component_scope(previous: (String, usize), context: &mut Context) {
+    if let Ok(state) = HostStateHandle::get(context) {
+        let mut state = state.0.borrow_mut();
+        if let Some(rendering) = state.rendering.as_mut() {
+            rendering.scope = previous.0;
+            rendering.hook_cursor = previous.1;
+        }
+    }
+}
+
+pub(crate) fn push_context_value(
+    context_id: u64,
+    value: JsValue,
+    context: &mut Context,
+) -> JsResult<()> {
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    let Some(rendering) = state.rendering.as_mut() else {
+        return Err(type_error(
+            "context provider rendered outside a component render",
+        ));
+    };
+    rendering.context_stack.push((context_id, value));
+    Ok(())
+}
+
+pub(crate) fn pop_context_value(context: &mut Context) {
+    if let Ok(state) = HostStateHandle::get(context) {
+        let mut state = state.0.borrow_mut();
+        if let Some(rendering) = state.rendering.as_mut() {
+            rendering.context_stack.pop();
+        }
+    }
+}
+
+pub(crate) fn render_input(context: &mut Context) -> Option<PanelRenderInput> {
+    HostStateHandle::get(context)
+        .ok()
+        .and_then(|state| state.0.borrow().rendering.as_ref().map(|r| r.input.clone()))
 }
 
 fn shallow_equal(left: &JsValue, right: &JsValue, context: &mut Context) -> JsResult<bool> {
@@ -4377,11 +7796,37 @@ fn use_rpc(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     let Some(contract) = contract.as_object() else {
         return Err(type_error("useRpc expects an RPC contract object"));
     };
-    Ok(
-        NativeFunction::from_copy_closure_with_captures(call_rpc_contract, (contract,))
-            .to_js_function(context.realm())
-            .into(),
-    )
+    let deps = vec![contract.clone().into()];
+    let (instance_id, scope, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    let key = hook_scope(instance_id, &scope);
+    let cached = {
+        let state = state.0.borrow();
+        match state.hooks.get(&key).and_then(|slots| slots.get(index)) {
+            Some(HookSlot::Memo {
+                value,
+                deps: old_deps,
+            }) if deps_equal(old_deps, &deps) => Some(value.clone()),
+            _ => None,
+        }
+    };
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let function = NativeFunction::from_copy_closure_with_captures(call_rpc_contract, (contract,))
+        .to_js_function(context.realm());
+    let value: JsValue = function.into();
+    set_hook_slot(
+        &mut state.0.borrow_mut(),
+        instance_id,
+        &scope,
+        index,
+        HookSlot::Memo {
+            value: value.clone(),
+            deps,
+        },
+    )?;
+    Ok(value)
 }
 
 fn call_rpc_contract(
@@ -4442,76 +7887,130 @@ fn call_rpc_contract(
     Ok(promise.into())
 }
 
+fn optional_function(
+    object: &JsObject,
+    name: &str,
+    context: &mut Context,
+) -> JsResult<Option<JsFunction>> {
+    let value = object.get(JsString::from(name), context)?;
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    let Some(object) = value.as_object() else {
+        return Err(type_error(format!("{name} must be a function")));
+    };
+    JsFunction::from_object(object)
+        .map(Some)
+        .ok_or_else(|| type_error(format!("{name} must be a function")))
+}
+
 fn use_mutation(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let options = args.first().cloned().unwrap_or_else(JsValue::undefined);
     let Some(options) = options.as_object() else {
         return Err(type_error("useMutation expects an options object"));
     };
     let mutation_fn = extract_function(&options, "mutationFn", context)?;
-    let (instance_id, index) = next_hook(context)?;
+    let on_mutate = optional_function(&options, "onMutate", context)?;
+    let on_success = optional_function(&options, "onSuccess", context)?;
+    let on_error = optional_function(&options, "onError", context)?;
+    let on_settled = optional_function(&options, "onSettled", context)?;
+    let (instance_id, scope, index) = next_hook(context)?;
     let state = HostStateHandle::get(context)?;
-    let ensure = {
-        let state = state.0.borrow();
-        !matches!(
-            state
-                .instances
-                .get(&instance_id)
-                .and_then(|i| i.hook_slots.get(index)),
-            Some(HookSlot::Mutation(_))
-        )
-    };
-    if ensure {
+    let key = hook_scope(instance_id, &scope);
+    let existing = state
+        .0
+        .borrow()
+        .hooks
+        .get(&key)
+        .and_then(|slots| slots.get(index))
+        .cloned();
+    if !matches!(existing, Some(HookSlot::Mutation(_))) {
         let mutate = NativeFunction::from_copy_closure_with_captures(
             mutation_mutate,
-            (instance_id, index as u64),
+            (instance_id, scope.clone(), index as u64, false),
         )
         .to_js_function(context.realm());
-        let mut state = state.0.borrow_mut();
-        let instance = state
-            .instances
-            .get_mut(&instance_id)
-            .ok_or_else(|| type_error("component instance is unavailable"))?;
-        let slot = MutationSlot {
+        let mutate_async = NativeFunction::from_copy_closure_with_captures(
+            mutation_mutate,
+            (instance_id, scope.clone(), index as u64, true),
+        )
+        .to_js_function(context.realm());
+        let reset = NativeFunction::from_copy_closure_with_captures(
+            mutation_reset,
+            (instance_id, scope.clone(), index as u64),
+        )
+        .to_js_function(context.realm());
+        let slot = HookSlot::Mutation(MutationSlot {
             data: JsValue::undefined(),
             error: JsValue::null(),
+            variables: JsValue::undefined(),
+            context: JsValue::undefined(),
+            has_data: false,
+            has_error: false,
             is_pending: false,
             generation: 0,
             mutation_fn: mutation_fn.clone(),
+            on_mutate: on_mutate.clone(),
+            on_success: on_success.clone(),
+            on_error: on_error.clone(),
+            on_settled: on_settled.clone(),
+            call_on_success: None,
+            call_on_error: None,
+            call_on_settled: None,
+            resolve: None,
+            reject: None,
             mutate,
-        };
-        if instance.hook_slots.len() == index {
-            instance.hook_slots.push(HookSlot::Mutation(slot));
-        } else {
-            instance.hook_slots[index] = HookSlot::Mutation(slot);
-        }
+            mutate_async,
+            reset,
+        });
+        set_hook_slot(&mut state.0.borrow_mut(), instance_id, &scope, index, slot)?;
     } else {
         let mut state = state.0.borrow_mut();
-        if let Some(instance) = state.instances.get_mut(&instance_id)
-            && let Some(HookSlot::Mutation(slot)) = instance.hook_slots.get_mut(index)
+        if let Some(HookSlot::Mutation(slot)) = state
+            .hooks
+            .get_mut(&key)
+            .and_then(|slots| slots.get_mut(index))
         {
             slot.mutation_fn = mutation_fn;
+            slot.on_mutate = on_mutate;
+            slot.on_success = on_success;
+            slot.on_error = on_error;
+            slot.on_settled = on_settled;
         }
     }
 
-    let getters = [("data", 0u8), ("error", 1u8), ("isPending", 2u8)].map(|(name, field)| {
+    let getters = [
+        ("data", 0u8),
+        ("error", 1u8),
+        ("variables", 2u8),
+        ("isPending", 3u8),
+        ("isError", 4u8),
+        ("isSuccess", 5u8),
+        ("isIdle", 6u8),
+        ("status", 7u8),
+    ]
+    .map(|(name, field)| {
         (
             name,
             NativeFunction::from_copy_closure_with_captures(
                 mutation_getter,
-                (instance_id, index as u64, field),
+                (instance_id, scope.clone(), index as u64, field),
             )
             .to_js_function(context.realm()),
         )
     });
-    let mutate = {
+    let (mutate, mutate_async, reset) = {
         let state = state.0.borrow();
-        let Some(instance) = state.instances.get(&instance_id) else {
-            return Err(type_error("component instance is unavailable"));
-        };
-        let Some(HookSlot::Mutation(slot)) = instance.hook_slots.get(index) else {
+        let Some(HookSlot::Mutation(slot)) =
+            state.hooks.get(&key).and_then(|slots| slots.get(index))
+        else {
             return Err(type_error("mutation hook order changed"));
         };
-        slot.mutate.clone()
+        (
+            slot.mutate.clone(),
+            slot.mutate_async.clone(),
+            slot.reset.clone(),
+        )
     };
     let mut result = ObjectInitializer::new(context);
     for (name, getter) in getters {
@@ -4523,123 +8022,285 @@ fn use_mutation(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         );
     }
     result.property(js_string!("mutate"), mutate, Attribute::all());
+    result.property(js_string!("mutateAsync"), mutate_async, Attribute::all());
+    result.property(js_string!("reset"), reset, Attribute::all());
     Ok(result.build().into())
 }
 
 fn mutation_getter(
     _this: &JsValue,
     _args: &[JsValue],
-    (instance_id, index, field): &(u64, u64, u8),
+    (instance_id, scope, index, field): &(u64, String, u64, u8),
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let state = HostStateHandle::get(context)?;
     let state = state.0.borrow();
-    let Some(instance) = state.instances.get(instance_id) else {
-        return Ok(JsValue::undefined());
-    };
-    let Some(HookSlot::Mutation(slot)) = instance.hook_slots.get(*index as usize) else {
+    let Some(HookSlot::Mutation(slot)) = state
+        .hooks
+        .get(&hook_scope(*instance_id, scope))
+        .and_then(|slots| slots.get(*index as usize))
+    else {
         return Ok(JsValue::undefined());
     };
     Ok(match field {
         0 => slot.data.clone(),
         1 => slot.error.clone(),
-        _ => slot.is_pending.into(),
+        2 => slot.variables.clone(),
+        3 => slot.is_pending.into(),
+        4 => slot.has_error.into(),
+        5 => slot.has_data.into(),
+        6 => (!slot.is_pending && !slot.has_data && !slot.has_error).into(),
+        _ => JsString::from(if slot.is_pending {
+            "pending"
+        } else if slot.has_error {
+            "error"
+        } else if slot.has_data {
+            "success"
+        } else {
+            "idle"
+        })
+        .into(),
     })
 }
 
 fn mutation_mutate(
     _this: &JsValue,
     args: &[JsValue],
-    (instance_id, index): &(u64, u64),
+    (instance_id, scope, index, as_promise): &(u64, String, u64, bool),
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let state = HostStateHandle::get(context)?;
-    let (mutation_fn, generation) = {
+    let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let call_options = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+    let call_on_success = call_options
+        .as_object()
+        .map(|object| optional_function(&object, "onSuccess", context))
+        .transpose()?
+        .flatten();
+    let call_on_error = call_options
+        .as_object()
+        .map(|object| optional_function(&object, "onError", context))
+        .transpose()?
+        .flatten();
+    let call_on_settled = call_options
+        .as_object()
+        .map(|object| optional_function(&object, "onSettled", context))
+        .transpose()?
+        .flatten();
+    let (promise, resolve, reject) = if *as_promise {
+        let (promise, resolvers) = JsPromise::new_pending(context);
+        (
+            Some(promise),
+            Some(resolvers.resolve),
+            Some(resolvers.reject),
+        )
+    } else {
+        (None, None, None)
+    };
+    let (mutation_fn, on_mutate, generation) = {
         let mut state = state.0.borrow_mut();
         let mutation = {
-            let Some(instance) = state.instances.get_mut(instance_id) else {
-                return Err(type_error("component instance is unavailable"));
-            };
-            let Some(HookSlot::Mutation(slot)) = instance.hook_slots.get_mut(*index as usize)
+            let Some(HookSlot::Mutation(slot)) = state
+                .hooks
+                .get_mut(&hook_scope(*instance_id, scope))
+                .and_then(|slots| slots.get_mut(*index as usize))
             else {
                 return Err(type_error("mutation hook is unavailable"));
             };
             slot.generation += 1;
             slot.is_pending = true;
+            slot.has_error = false;
             slot.error = JsValue::null();
-            (slot.mutation_fn.clone(), slot.generation)
+            slot.variables = input.clone();
+            slot.context = JsValue::undefined();
+            slot.call_on_success = call_on_success;
+            slot.call_on_error = call_on_error;
+            slot.call_on_settled = call_on_settled;
+            slot.resolve = resolve;
+            slot.reject = reject;
+            (
+                slot.mutation_fn.clone(),
+                slot.on_mutate.clone(),
+                slot.generation,
+            )
         };
         state.dirty_instances.insert(*instance_id);
         mutation
     };
-    let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let result = match mutation_fn.call(&JsValue::undefined(), &[input], context) {
-        Ok(result) => result,
-        Err(error) => {
-            let opaque = error.into_opaque(context)?;
-            mutation_rejected(
-                &JsValue::undefined(),
-                &[opaque],
-                &(*instance_id, *index, generation),
-                context,
-            )?;
-            return Ok(JsValue::undefined());
+    let context_value = if let Some(on_mutate) = on_mutate {
+        match on_mutate.call(&JsValue::undefined(), std::slice::from_ref(&input), context) {
+            Ok(value) => value,
+            Err(error) => {
+                let opaque = error.into_opaque(context)?;
+                mutation_rejected(
+                    &JsValue::undefined(),
+                    &[opaque],
+                    &(*instance_id, scope.clone(), *index, generation),
+                    context,
+                )?;
+                return Ok(promise.map_or(JsValue::undefined(), JsValue::from));
+            }
         }
+    } else {
+        JsValue::undefined()
     };
+    {
+        let mut state = state.0.borrow_mut();
+        if let Some(HookSlot::Mutation(slot)) = state
+            .hooks
+            .get_mut(&hook_scope(*instance_id, scope))
+            .and_then(|slots| slots.get_mut(*index as usize))
+            && slot.generation == generation
+        {
+            slot.context = context_value.clone();
+        }
+    }
+    let result =
+        match mutation_fn.call(&JsValue::undefined(), std::slice::from_ref(&input), context) {
+            Ok(result) => result,
+            Err(error) => {
+                let opaque = error.into_opaque(context)?;
+                mutation_rejected(
+                    &JsValue::undefined(),
+                    &[opaque],
+                    &(*instance_id, scope.clone(), *index, generation),
+                    context,
+                )?;
+                return Ok(promise.map_or(JsValue::undefined(), JsValue::from));
+            }
+        };
     let Some(object) = result.as_object() else {
         mutation_resolved(
             &JsValue::undefined(),
             &[result],
-            &(*instance_id, *index, generation),
+            &(*instance_id, scope.clone(), *index, generation),
             context,
         )?;
-        return Ok(JsValue::undefined());
+        return Ok(promise.map_or(JsValue::undefined(), JsValue::from));
     };
-    let Ok(promise) = JsPromise::from_object(object) else {
+    let Ok(js_promise) = JsPromise::from_object(object) else {
         mutation_resolved(
             &JsValue::undefined(),
             &[result],
-            &(*instance_id, *index, generation),
+            &(*instance_id, scope.clone(), *index, generation),
             context,
         )?;
-        return Ok(JsValue::undefined());
+        return Ok(promise.map_or(JsValue::undefined(), JsValue::from));
     };
     let resolved = NativeFunction::from_copy_closure_with_captures(
         mutation_resolved,
-        (*instance_id, *index, generation),
+        (*instance_id, scope.clone(), *index, generation),
     )
     .to_js_function(context.realm());
     let rejected = NativeFunction::from_copy_closure_with_captures(
         mutation_rejected,
-        (*instance_id, *index, generation),
+        (*instance_id, scope.clone(), *index, generation),
     )
     .to_js_function(context.realm());
-    promise.then(Some(resolved), Some(rejected), context)?;
+    js_promise.then(Some(resolved), Some(rejected), context)?;
+    Ok(promise.map_or(JsValue::undefined(), JsValue::from))
+}
+
+fn mutation_reset(
+    _this: &JsValue,
+    _args: &[JsValue],
+    (instance_id, scope, index): &(u64, String, u64),
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    if let Some(HookSlot::Mutation(slot)) = state
+        .hooks
+        .get_mut(&hook_scope(*instance_id, scope))
+        .and_then(|slots| slots.get_mut(*index as usize))
+    {
+        slot.generation += 1;
+        slot.data = JsValue::undefined();
+        slot.error = JsValue::null();
+        slot.variables = JsValue::undefined();
+        slot.context = JsValue::undefined();
+        slot.has_data = false;
+        slot.has_error = false;
+        slot.is_pending = false;
+        slot.call_on_success = None;
+        slot.call_on_error = None;
+        slot.call_on_settled = None;
+        slot.resolve = None;
+        slot.reject = None;
+        state.dirty_instances.insert(*instance_id);
+    }
     Ok(JsValue::undefined())
 }
 
 fn mutation_resolved(
     _this: &JsValue,
     args: &[JsValue],
-    (instance_id, index, generation): &(u64, u64, u64),
+    (instance_id, scope, index, generation): &(u64, String, u64, u64),
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let value = args.first().cloned().unwrap_or_else(JsValue::undefined);
     let state = HostStateHandle::get(context)?;
-    let mut state = state.0.borrow_mut();
-    let updated = if let Some(instance) = state.instances.get_mut(instance_id)
-        && let Some(HookSlot::Mutation(slot)) = instance.hook_slots.get_mut(*index as usize)
-        && slot.generation == *generation
-    {
-        slot.data = value;
-        slot.error = JsValue::null();
-        slot.is_pending = false;
-        true
-    } else {
-        false
+    let (updated, details) = {
+        let mut state = state.0.borrow_mut();
+        let mut result = None;
+        if let Some(HookSlot::Mutation(slot)) = state
+            .hooks
+            .get_mut(&hook_scope(*instance_id, scope))
+            .and_then(|slots| slots.get_mut(*index as usize))
+            && slot.generation == *generation
+        {
+            slot.data = value.clone();
+            slot.error = JsValue::null();
+            slot.has_data = true;
+            slot.has_error = false;
+            slot.is_pending = false;
+            result = Some((
+                slot.variables.clone(),
+                slot.context.clone(),
+                slot.on_success.clone(),
+                slot.call_on_success.take(),
+                slot.on_settled.clone(),
+                slot.call_on_settled.take(),
+                slot.resolve.take(),
+            ));
+        }
+        if result.is_some() {
+            state.dirty_instances.insert(*instance_id);
+        }
+        (result.is_some(), result)
     };
     if updated {
-        state.dirty_instances.insert(*instance_id);
+        let (
+            variables,
+            mutation_context,
+            on_success,
+            call_on_success,
+            on_settled,
+            call_on_settled,
+            resolve,
+        ) = details.unwrap();
+        for callback in [on_success, call_on_success].into_iter().flatten() {
+            let _ = callback.call(
+                &JsValue::undefined(),
+                &[value.clone(), variables.clone(), mutation_context.clone()],
+                context,
+            );
+        }
+        for callback in [on_settled, call_on_settled].into_iter().flatten() {
+            let _ = callback.call(
+                &JsValue::undefined(),
+                &[
+                    value.clone(),
+                    JsValue::null(),
+                    variables.clone(),
+                    mutation_context.clone(),
+                ],
+                context,
+            );
+        }
+        if let Some(resolve) = resolve {
+            let _ = resolve.call(&JsValue::undefined(), &[value], context);
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -4647,24 +8308,70 @@ fn mutation_resolved(
 fn mutation_rejected(
     _this: &JsValue,
     args: &[JsValue],
-    (instance_id, index, generation): &(u64, u64, u64),
+    (instance_id, scope, index, generation): &(u64, String, u64, u64),
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let value = args.first().cloned().unwrap_or_else(JsValue::undefined);
     let state = HostStateHandle::get(context)?;
-    let mut state = state.0.borrow_mut();
-    let updated = if let Some(instance) = state.instances.get_mut(instance_id)
-        && let Some(HookSlot::Mutation(slot)) = instance.hook_slots.get_mut(*index as usize)
-        && slot.generation == *generation
-    {
-        slot.error = value;
-        slot.is_pending = false;
-        true
-    } else {
-        false
+    let (updated, details) = {
+        let mut state = state.0.borrow_mut();
+        let mut details = None;
+        if let Some(HookSlot::Mutation(slot)) = state
+            .hooks
+            .get_mut(&hook_scope(*instance_id, scope))
+            .and_then(|slots| slots.get_mut(*index as usize))
+            && slot.generation == *generation
+        {
+            slot.error = value.clone();
+            slot.has_error = true;
+            slot.is_pending = false;
+            details = Some((
+                slot.variables.clone(),
+                slot.context.clone(),
+                slot.on_error.clone(),
+                slot.call_on_error.take(),
+                slot.on_settled.clone(),
+                slot.call_on_settled.take(),
+                slot.reject.take(),
+            ));
+        }
+        if details.is_some() {
+            state.dirty_instances.insert(*instance_id);
+        }
+        (details.is_some(), details)
     };
     if updated {
-        state.dirty_instances.insert(*instance_id);
+        let (
+            variables,
+            mutation_context,
+            on_error,
+            call_on_error,
+            on_settled,
+            call_on_settled,
+            reject,
+        ) = details.unwrap();
+        for callback in [on_error, call_on_error].into_iter().flatten() {
+            let _ = callback.call(
+                &JsValue::undefined(),
+                &[value.clone(), variables.clone(), mutation_context.clone()],
+                context,
+            );
+        }
+        for callback in [on_settled, call_on_settled].into_iter().flatten() {
+            let _ = callback.call(
+                &JsValue::undefined(),
+                &[
+                    JsValue::undefined(),
+                    value.clone(),
+                    variables.clone(),
+                    mutation_context.clone(),
+                ],
+                context,
+            );
+        }
+        if let Some(reject) = reject {
+            let _ = reject.call(&JsValue::undefined(), &[value], context);
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -4759,7 +8466,7 @@ pub(crate) struct SubscriptionSlot {
 }
 
 enum SubscriptionObserver {
-    Hook(u64, usize),
+    Hook(u64, String, usize),
     Client {
         callback: JsFunction,
         closed: Option<JsFunction>,
@@ -4822,6 +8529,31 @@ fn start_subscription(
     input_schema
         .validate_input(input.as_ref())
         .map_err(type_error)?;
+    let invocation = RpcInvocation {
+        operation_id,
+        method,
+        input,
+    };
+    open_subscription(
+        operation_id,
+        schema,
+        observer,
+        ready,
+        abort_signal,
+        context,
+        |host, events| host.subscribe_rpc(invocation, events),
+    )
+}
+
+fn open_subscription(
+    operation_id: u64,
+    schema: PluginSchemaShape,
+    observer: SubscriptionObserver,
+    ready: Option<ResolvingFunctions>,
+    abort_signal: Option<u64>,
+    context: &mut Context,
+    start: impl FnOnce(&dyn PluginClientHost, RpcEventSink),
+) -> JsResult<()> {
     let state = HostStateHandle::get(context)?;
     let mut state = state.0.borrow_mut();
     if !state.active || abort_signal.is_some_and(|id| state.aborted_signals.contains(&id)) {
@@ -4849,15 +8581,76 @@ fn start_subscription(
     );
     let host = state.host.clone();
     drop(state);
-    host.subscribe_rpc(
-        RpcInvocation {
-            operation_id,
-            method,
-            input,
-        },
-        events,
-    );
+    start(host.as_ref(), events);
     Ok(())
+}
+
+fn timeline_agent_id(args: &[JsValue]) -> JsResult<String> {
+    args.first()
+        .and_then(JsValue::as_string)
+        .map(|id| id.to_std_string_escaped())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| type_error("agents.ref requires an agent id"))
+}
+
+fn subscribe_timeline(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let agent_id = timeline_agent_id(args)?;
+    let function = |index: usize| {
+        args.get(index)
+            .and_then(JsValue::as_object)
+            .and_then(JsFunction::from_object)
+    };
+    let callback = function(1).ok_or_else(|| type_error("timeline handler required"))?;
+    let closed = function(2);
+    let operation_id = HostStateHandle::get(context)?
+        .0
+        .borrow_mut()
+        .allocate_operation_id();
+    let (promise, ready) = JsPromise::new_pending(context);
+    open_subscription(
+        operation_id,
+        PluginSchemaShape::Unknown,
+        SubscriptionObserver::Client { callback, closed },
+        Some(ready),
+        None,
+        context,
+        |host, events| host.subscribe_agent_timeline(operation_id, &agent_id, events),
+    )?;
+    subscription_handle(operation_id, promise, context)
+}
+
+fn fetch_timeline(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let agent_id = timeline_agent_id(args)?;
+    let options = match args.get(1) {
+        Some(options) => options.to_json(context)?.unwrap_or_default(),
+        None => serde_json::Value::Null,
+    };
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let state = HostStateHandle::get(context)?;
+    let (operation_id, host, commands) = {
+        let mut state = state.0.borrow_mut();
+        if !state.active {
+            return Err(type_error("plugin client runtime is no longer active"));
+        }
+        let operation_id = state.allocate_operation_id();
+        state.pending_operations.insert(
+            operation_id,
+            PendingOperation::Rpc {
+                resolvers,
+                output: PluginSchemaShape::Unknown,
+                method: "agent timeline".to_owned(),
+            },
+        );
+        (operation_id, state.host.clone(), state.commands.clone())
+    };
+    let completion = HostCompletion::new(move |result| {
+        let _ = commands.send(WorkerCommand::RpcCompleted {
+            operation_id,
+            result,
+        });
+    });
+    host.fetch_agent_timeline(operation_id, &agent_id, options, completion);
+    Ok(promise.into())
 }
 
 fn use_subscription(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -4870,14 +8663,15 @@ fn use_subscription(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         .as_object()
         .and_then(JsFunction::from_object)
         .ok_or_else(|| type_error("subscription callback required"))?;
-    let (id, index) = next_hook(context)?;
+    let (id, scope, index) = next_hook(context)?;
     let state = HostStateHandle::get(context)?;
+    let key = hook_scope(id, &scope);
     let previous = state
         .0
         .borrow()
-        .instances
-        .get(&id)
-        .and_then(|i| i.hook_slots.get(index))
+        .hooks
+        .get(&key)
+        .and_then(|slots| slots.get(index))
         .cloned();
     let slot = if let Some(HookSlot::Subscription(old)) = previous
         && old.contract.strict_equals(contract)
@@ -4890,7 +8684,7 @@ fn use_subscription(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
             operation_id,
             contract,
             input,
-            SubscriptionObserver::Hook(id, index),
+            SubscriptionObserver::Hook(id, scope.clone(), index),
             None,
             None,
             context,
@@ -4907,17 +8701,13 @@ fn use_subscription(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         }
     };
     let result = slot.status.clone();
-    let mut state = state.0.borrow_mut();
-    let slots = &mut state
-        .instances
-        .get_mut(&id)
-        .ok_or_else(|| type_error("component instance is unavailable"))?
-        .hook_slots;
-    if slots.len() == index {
-        slots.push(HookSlot::Subscription(slot));
-    } else {
-        slots[index] = HookSlot::Subscription(slot);
-    }
+    set_hook_slot(
+        &mut state.0.borrow_mut(),
+        id,
+        &scope,
+        index,
+        HookSlot::Subscription(slot),
+    )?;
     Ok(result)
 }
 
@@ -4936,10 +8726,8 @@ fn client_subscribe(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
             .get(js_string!("onClosed"), context)?
             .as_object()
             .and_then(JsFunction::from_object);
-        let signal = options
-            .get(js_string!("signal"), context)?
-            .as_object()
-            .and_then(|object| object.downcast_ref::<AbortSignalData>().map(|s| s.id));
+        let signal_value = options.get(js_string!("signal"), context)?;
+        let signal = abort_signal_id(&signal_value, context)?;
         (closed, signal)
     } else {
         (None, None)
@@ -4958,7 +8746,16 @@ fn client_subscribe(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         signal,
         context,
     )?;
-    let release = |as_promise| {
+    subscription_handle(operation_id, promise, context)
+}
+
+/// A callable that releases the subscription, with the SDK's `ready` and `release`.
+fn subscription_handle(
+    operation_id: u64,
+    promise: JsPromise,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let release = |as_promise, context: &mut Context| {
         NativeFunction::from_copy_closure_with_captures(
             |_, _, (id, as_promise): &(u64, bool), context| {
                 let state = HostStateHandle::get(context)?;
@@ -5003,8 +8800,8 @@ fn client_subscribe(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         )
         .to_js_function(context.realm())
     };
-    let handle = release(false);
-    let release = release(true);
+    let handle = release(false, context);
+    let release = release(true, context);
     handle.create_data_property_or_throw(js_string!("ready"), promise, context)?;
     handle.create_data_property_or_throw(js_string!("release"), release, context)?;
     Ok(handle.into())
@@ -5087,7 +8884,7 @@ pub(crate) fn deliver_subscription(
         }
     }
     let callback = match &operation.observer {
-        SubscriptionObserver::Hook(id, index) => {
+        SubscriptionObserver::Hook(id, scope, index) => {
             let status = if error.is_some() {
                 "error"
             } else if closed {
@@ -5097,9 +8894,9 @@ pub(crate) fn deliver_subscription(
             };
             let mut data = state.0.borrow_mut();
             let Some(HookSlot::Subscription(slot)) = data
-                .instances
-                .get_mut(id)
-                .and_then(|instance| instance.hook_slots.get_mut(*index))
+                .hooks
+                .get_mut(&hook_scope(*id, scope))
+                .and_then(|slots| slots.get_mut(*index))
             else {
                 return Ok(());
             };

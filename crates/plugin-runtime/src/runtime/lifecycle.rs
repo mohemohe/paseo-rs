@@ -15,9 +15,9 @@ pub(super) fn install(context: &mut Context, server: &JsObject) -> Result<JsFunc
     let mut setup = || -> JsResult<JsValue> {
         let factory = context.eval(Source::from_bytes(concat!(
             include_str!("lifecycle.js"),
-            "(",
+            "((",
             include_str!("abort.js"),
-            ")"
+            ")({}))"
         )))?;
         let publish = NativeFunction::from_copy_closure(changed).to_js_function(context.realm());
         let unsupported = NativeFunction::from_copy_closure(crate::host::unsupported_server_method)
@@ -39,21 +39,22 @@ fn changed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     let state = HostStateHandle::get(context)?;
     let state = state.0.borrow();
     let mut hooks = Vec::new();
-    if args[0].to_boolean() {
-        hooks.push("worktree.create.before".into());
-    }
-    if args[1].to_boolean() {
-        hooks.push("worktree.create.after".into());
-    }
-    if args[5].to_boolean() {
-        hooks.push("agent.open.before".into());
+    if let Some(list) = args.first().and_then(JsValue::as_object) {
+        let length = list
+            .get(boa_engine::js_string!("length"), context)?
+            .to_length(context)?;
+        for index in 0..length {
+            if let Some(name) = list.get(index, context)?.as_string() {
+                hooks.push(name.to_std_string_escaped());
+            }
+        }
     }
     let lifecycle = LifecycleCapabilities {
         hooks,
-        worktree_manager: args[2].to_boolean().then(|| WorktreeManagerCapabilities {
+        worktree_manager: args[1].to_boolean().then(|| WorktreeManagerCapabilities {
             create: true,
-            remove: args[3].to_boolean(),
-            restore: args[4].to_boolean(),
+            remove: args[2].to_boolean(),
+            restore: args[3].to_boolean(),
         }),
     };
     let mut latest = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,17 +177,7 @@ impl PluginRuntime {
         respond: impl FnOnce(Result<Option<Value>, PluginError>) + Send + 'static,
     ) -> Result<(), PluginError> {
         let method = match target {
-            LifecycleTarget::Hook(ref name)
-                if matches!(
-                    name.as_str(),
-                    "worktree.create.before" | "worktree.create.after"
-                ) =>
-            {
-                name.as_str()
-            }
-            LifecycleTarget::Hook(name) => {
-                return Err(PluginError::RpcUnknownMethod { method: name });
-            }
+            LifecycleTarget::Hook(ref name) => name.as_str(),
             LifecycleTarget::Manager(WorktreeManagerMethod::Create) => "worktree.create",
             LifecycleTarget::Manager(WorktreeManagerMethod::Remove) => "worktree.remove",
             LifecycleTarget::Manager(WorktreeManagerMethod::Restore) => "worktree.restore",

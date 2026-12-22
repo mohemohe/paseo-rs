@@ -5,3 +5,4 @@ mod agent_tools;
 mod paseo_api;
 mod refinements;
 mod runtime;
+mod settings;

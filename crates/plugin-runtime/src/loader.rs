@@ -42,7 +42,9 @@ impl PluginModuleLoader {
             )));
         };
         let path = virtual_path(key);
-        let source = Source::from_bytes(compiled.source.as_str()).with_path(path.as_path());
+        let normalized =
+            paseo_plugin_compiler::normalize_module_source_for_boa(compiled.source.as_str());
+        let source = Source::from_bytes(normalized.as_str()).with_path(path.as_path());
         let module = Module::parse(source, None, context).map_err(|error| {
             module_error(format!(
                 "failed to parse compiled plugin module {key:?}: {error}"

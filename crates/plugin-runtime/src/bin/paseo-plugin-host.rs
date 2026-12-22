@@ -5,6 +5,7 @@ use paseo_plugin_runtime::{
     PluginRuntime, WorktreeManagerMethod,
 };
 use std::io::{self, BufRead, BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -74,10 +75,14 @@ fn run() -> i32 {
         protocol,
         plugin_id,
         bundle,
+        settings_directory,
     } = initialize
     else {
         unreachable!()
     };
+    if bundle.requires_node {
+        return run_node_host(&first_line, lines);
+    }
     if protocol != PLUGIN_HOST_PROTOCOL {
         write_protocol_error(
             &writer,
@@ -102,10 +107,11 @@ fn run() -> i32 {
     let log_sink = PluginLogSink::from_handler(move |entry| {
         write_event(&log_writer, &PluginHostEvent::Log { entry });
     });
-    let runtime = match PluginRuntime::start_bundle_with_log_sink(
+    let runtime = match PluginRuntime::start_bundle_with_settings(
         bundle,
         log_sink,
         PluginLogStore::default(),
+        settings_directory,
     ) {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
@@ -341,6 +347,7 @@ fn run() -> i32 {
                 shutdown_request = Some(request_id);
                 break;
             }
+            _ => {}
         }
     }
 
@@ -365,6 +372,101 @@ fn run() -> i32 {
         }
     }
     0
+}
+
+/// Delegate a plugin that needs Node.js built-ins or the Node-side SDK to a
+/// small embedded Node host. The host speaks the same JSON-lines protocol, so
+/// the supervisor cannot tell the difference.
+fn run_node_host(initialize_line: &str, lines: mpsc::Receiver<io::Result<String>>) -> i32 {
+    let node = std::env::var_os("PASEO_NODE_BIN")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "node".into());
+    let mut script = include_str!("../node_host.mjs").to_owned();
+    script = script.replace("/*__PASEO_FACTORY__*/", include_str!("../runtime/paseo.js"));
+    let script_path =
+        std::env::temp_dir().join(format!("paseo-node-plugin-host-{}.mjs", std::process::id()));
+    if let Err(error) = std::fs::write(&script_path, script) {
+        write_event(
+            &Arc::new(Mutex::new(io::stdout())),
+            &PluginHostEvent::Error {
+                request_id: None,
+                error: PluginError::transport(format!(
+                    "failed to write Node plugin host script {}: {error}",
+                    script_path.display()
+                )),
+            },
+        );
+        return 2;
+    }
+    let mut child = match std::process::Command::new(&node)
+        .arg("--experimental-vm-modules")
+        .arg("--no-warnings")
+        .arg(&script_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_file(&script_path);
+            write_event(
+                &Arc::new(Mutex::new(io::stdout())),
+                &PluginHostEvent::Error {
+                    request_id: None,
+                    error: PluginError::transport(format!(
+                        "failed to start Node plugin host with {}: {error}",
+                        PathBuf::from(&node).display()
+                    )),
+                },
+            );
+            return 2;
+        }
+    };
+    let stdout = child.stdout.take().expect("node stdout is piped");
+    let copy_out = thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut out = io::stdout();
+        let _ = io::copy(&mut stdout, &mut out);
+        let _ = out.flush();
+    });
+    let mut stdin = child.stdin.take().expect("node stdin is piped");
+    if stdin
+        .write_all(initialize_line.as_bytes())
+        .and_then(|_| stdin.write_all(b"\n"))
+        .and_then(|_| stdin.flush())
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = copy_out.join();
+        let _ = std::fs::remove_file(&script_path);
+        return 1;
+    }
+    let writer = thread::spawn(move || {
+        for line in lines {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .and_then(|_| stdin.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let status = child.wait();
+    drop(writer);
+    let _ = copy_out.join();
+    let _ = std::fs::remove_file(&script_path);
+    match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    }
 }
 
 fn subscribe(

@@ -1,0 +1,546 @@
+//! Composer pills: button behaviors, component icons, popovers and declarative pill items.
+
+use crate::{
+    AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillBehavior,
+    ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface, HostCallError,
+    HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PanelRenderInput, PluginAgent,
+    PluginClientHost, PluginIcon, PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation,
+    RpcOutput, RpcSubscriptionEvent,
+};
+use paseo_plugin_runtime::{RuntimeCompiledModule, RuntimeModuleGraph};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+type Page = HostCompletion<Result<RpcOutput, HostCallError>>;
+
+#[derive(Default)]
+struct TimelineHost {
+    agents: Vec<PluginAgent>,
+    streams: Mutex<BTreeMap<u64, (String, RpcEventSink)>>,
+    pages: Mutex<Vec<(String, Value, Page)>>,
+}
+
+impl PluginClientHost for TimelineHost {
+    fn invoke_rpc(&self, _: RpcInvocation, _: HostCompletion<Result<Value, HostCallError>>) {}
+
+    fn list_agents(
+        &self,
+        _: AgentListInvocation,
+        events: AgentEventSink,
+        completion: HostCompletion<Result<(), HostCallError>>,
+    ) {
+        events.snapshot(self.agents.clone());
+        completion.complete(Ok(()));
+    }
+
+    fn fetch_agent_timeline(&self, _: u64, agent_id: &str, options: Value, completion: Page) {
+        self.pages
+            .lock()
+            .unwrap()
+            .push((agent_id.to_owned(), options, completion));
+    }
+
+    fn subscribe_agent_timeline(&self, operation_id: u64, agent_id: &str, events: RpcEventSink) {
+        self.streams
+            .lock()
+            .unwrap()
+            .insert(operation_id, (agent_id.to_owned(), events));
+    }
+
+    fn cancel_rpc(&self, operation_id: u64) {
+        if let Some((_, events)) = self.streams.lock().unwrap().remove(&operation_id) {
+            events.send(RpcSubscriptionEvent::Closed(None));
+        }
+    }
+}
+
+fn start(source: &str) -> PluginUiRuntime {
+    start_with(source, Arc::default())
+}
+
+fn start_with(source: &str, host: Arc<TimelineHost>) -> PluginUiRuntime {
+    let entry = "index.client.js".to_owned();
+    PluginUiRuntime::start_bundle_with_host(
+        ClientPluginBundle {
+            plugin_id: "pills".to_owned(),
+            client: RuntimeModuleGraph {
+                entry: entry.clone(),
+                modules: BTreeMap::from([(
+                    entry,
+                    RuntimeCompiledModule {
+                        source: source.to_owned(),
+                        resolved_imports: BTreeMap::new(),
+                        hash: "pills".to_owned(),
+                    },
+                )]),
+            },
+        },
+        host,
+    )
+    .expect("runtime starts")
+}
+
+fn input() -> PanelRenderInput {
+    PanelRenderInput {
+        agent_id: Some("agent-1".into()),
+        ..PanelRenderInput::new("workspace-1", "Workspace")
+    }
+}
+
+fn pill(runtime: &PluginUiRuntime) -> ComposerPillContribution {
+    runtime.contributions().composer_pills.remove(0)
+}
+
+fn text(tree: &NeutralUiTree) -> String {
+    fn collect(node: &NeutralNode, output: &mut String) {
+        match node {
+            NeutralNode::Text { text } => output.push_str(text),
+            NeutralNode::Element { children, .. } => {
+                children.iter().for_each(|child| collect(child, output));
+            }
+            NeutralNode::Empty => {}
+        }
+    }
+    let mut output = String::new();
+    collect(&tree.root, &mut output);
+    output
+}
+
+fn popovers(runtime: &PluginUiRuntime) -> Vec<(ComposerSurface, bool)> {
+    runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::ComposerPopover {
+                surface,
+                workspace_id,
+                agent_id,
+                open,
+            } => {
+                assert_eq!((&*workspace_id, &*agent_id), ("workspace-1", "agent-1"));
+                Some((surface, open))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn popover(pill: &ComposerPillContribution, path: &[&str]) -> ComposerSurface {
+    ComposerSurface::PillPopover {
+        key: pill.key.clone(),
+        path: path.iter().map(|step| (*step).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn popover_pill_draws_its_component_icon_and_live_content_from_a_store() {
+    let runtime = start(
+        r#"import { jsx } from "react/jsx-runtime";
+        import { useEffect, useSyncExternalStore } from "react";
+        import { AppState, Text } from "react-native";
+        export default (client) => {
+            let value = "59:20";
+            const listeners = new Set();
+            const subscribe = (listener) => {
+                listeners.add(listener);
+                console.log("open " + listeners.size);
+                return () => { listeners.delete(listener); console.log("closed " + listeners.size); };
+            };
+            const read = () => useSyncExternalStore(subscribe, () => value);
+            const Icon = (props) => {
+                useEffect(() => {
+                    const subscription = AppState.addEventListener("change", () => {});
+                    return () => subscription.remove();
+                }, []);
+                return jsx(Text, { children: ["icon", props.size, props.context, props.agentId, read()].join(" ") });
+            };
+            const Content = ({ close, workspaceId }) =>
+                jsx(Text, { onPress: close, children: workspaceId + " " + read() });
+            const registration = client.addComposerPill({
+                id: "countdown", workspaceId: "workspace-1", agentId: "agent-1",
+                button: { title: "Countdown", icon: Icon, label: value, behavior: { kind: "popover", Content } },
+            });
+            client.addCommandCenterItem({ id: "tick", title: "Tick", onSelect() {
+                value = "59:19";
+                for (const listener of [...listeners]) listener();
+                registration.update({ label: value });
+            }});
+            return () => {};
+        }"#,
+    );
+    let added = pill(&runtime);
+    assert!(added.component_icon && added.icon.is_none());
+    assert_eq!(added.behavior, ComposerPillBehavior::Popover);
+    let icon = ComposerSurface::Icon {
+        key: added.key.clone(),
+    };
+    let content = popover(&added, &[]);
+    let drawn = runtime.render_composer_surface(&icon, input()).unwrap();
+    assert_eq!(text(&drawn), "icon 14 agent agent-1 59:20");
+    let opened = runtime.render_composer_surface(&content, input()).unwrap();
+    assert_eq!(text(&opened), "workspace-1 59:20");
+    assert_ne!(drawn.instance_id, opened.instance_id);
+    runtime.drain_events();
+
+    runtime.select_command_center_item("tick").unwrap();
+    let events = runtime.drain_events();
+    let rendered: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::PanelRendered { tree } => Some((tree.instance_id, text(tree))),
+            _ => None,
+        })
+        .collect();
+    assert!(rendered.contains(&(drawn.instance_id, "icon 14 agent agent-1 59:19".into())));
+    assert!(rendered.contains(&(opened.instance_id, "workspace-1 59:19".into())));
+    // A ticking label must not ask for the plugin's other surfaces to render again.
+    assert!(events.contains(&PluginUiEvent::ComposerPillsChanged));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PluginUiEvent::ContributionsChanged { .. }))
+    );
+    assert_eq!(pill(&runtime).label.as_deref(), Some("59:19"));
+
+    let opened = runtime.render_composer_surface(&content, input()).unwrap();
+    let NeutralNode::Element { events, .. } = &opened.root else {
+        panic!("text")
+    };
+    runtime
+        .dispatch_ui_event(opened.revision, events["onPress"])
+        .unwrap();
+    assert_eq!(popovers(&runtime), [(content, false)]);
+
+    // Unmounting runs effect cleanups, so a store observed only while visible stops.
+    runtime.unmount_workspace_panel(opened.instance_id).unwrap();
+    runtime.unmount_workspace_panel(drawn.instance_id).unwrap();
+    runtime.select_command_center_item("tick").unwrap();
+    let log: Vec<_> = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(log, ["closed 1", "closed 0"]);
+}
+
+#[test]
+fn menu_pill_runs_nested_actions_and_skips_unknown_behaviors() {
+    let runtime = start(
+        r#"import { jsx } from "react/jsx-runtime";
+        import { Text } from "react-native";
+        export default (client) => {
+            const action = (name) => ({ kind: "action", onPress() { console.log(name); } });
+            const base = { workspaceId: "workspace-1", agentId: "agent-1" };
+            client.addComposerPill({ ...base, id: "menu", button: { title: "Menu", icon: "Gauge", behavior: { kind: "menu", items: [
+                { kind: "item", id: "first", title: "First", icon: "Check", behavior: action("first") },
+                { kind: "separator", id: "line" },
+                { kind: "item", id: "off", title: "Off", disabled: true, behavior: action("off") },
+                { kind: "item", id: "more", title: "More", behavior: { kind: "menu", items: [
+                    { kind: "item", id: "deep", title: "Deep", behavior: action("deep") },
+                    { kind: "item", id: "about", title: "About", behavior: { kind: "popover", Content: () => jsx(Text, { children: "about" }) } },
+                ] } },
+                { kind: "item", id: "future", title: "Future", behavior: { kind: "hologram" } },
+            ] } } });
+            const skipped = client.addComposerPill({ ...base, id: "future", button: { title: "Future", icon: "Gauge", behavior: { kind: "hologram" } } });
+            skipped.update({ label: "late" });
+            skipped.remove();
+            return () => {};
+        }"#,
+    );
+    let pills = runtime.contributions().composer_pills;
+    assert_eq!(pills.len(), 1);
+    let ComposerPillBehavior::Menu { items } = &pills[0].behavior else {
+        panic!("menu")
+    };
+    assert_eq!(items.len(), 4);
+    assert!(matches!(
+        &items[0],
+        ComposerPillMenuEntry::Item { title, icon: Some(PluginIcon::Named(icon)), .. }
+            if title == "First" && icon == "Check"
+    ));
+    runtime.drain_events();
+    for path in [
+        vec!["first".to_owned()],
+        vec!["off".to_owned()],
+        vec!["more".to_owned(), "deep".to_owned()],
+        vec![],
+    ] {
+        runtime
+            .press_composer_pill_item(&pills[0].key, &path)
+            .unwrap();
+    }
+    let log: Vec<_> = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(log, ["first", "deep"]);
+    let about = popover(&pills[0], &["more", "about"]);
+    let tree = runtime.render_composer_surface(&about, input()).unwrap();
+    assert_eq!(text(&tree), "about");
+    let missing = popover(&pills[0], &["first"]);
+    assert!(runtime.render_composer_surface(&missing, input()).is_err());
+}
+
+#[test]
+fn a_pending_press_blocks_the_pill_and_a_failure_is_reported() {
+    let runtime = start(
+        r#"export default (client) => {
+            let settle, presses = 0;
+            client.addComposerPill({ id: "slow", workspaceId: "workspace-1", agentId: "agent-1",
+                button: { title: "Slow", icon: "Gauge", behavior: { kind: "action", onPress() {
+                    console.log("press " + ++presses);
+                    return new Promise((_, reject) => { settle = () => reject(new Error("too slow")); });
+                } } } });
+            client.addCommandCenterItem({ id: "settle", title: "Settle", onSelect() { settle(); } });
+            return () => {};
+        }"#,
+    );
+    let key = pill(&runtime).key;
+    runtime.press_composer_pill(&key).unwrap();
+    assert!(pill(&runtime).pending);
+    runtime.press_composer_pill(&key).unwrap();
+    runtime.select_command_center_item("settle").unwrap();
+    assert!(!pill(&runtime).pending);
+    let events = runtime.drain_events();
+    assert!(events.contains(&PluginUiEvent::ComposerPillFailed {
+        message: "too slow".into()
+    }));
+    assert!(!events.iter().any(
+        |event| matches!(event, PluginUiEvent::Console { message, .. } if message == "press 2")
+    ));
+}
+
+#[test]
+fn replacing_a_popover_closes_it_and_label_updates_keep_it() {
+    let runtime = start(
+        r#"export default (client) => {
+            const registration = client.addComposerPill({ id: "swap", workspaceId: "workspace-1", agentId: "agent-1",
+                button: { title: "Swap", icon: "Gauge", behavior: { kind: "popover", Content: () => "one" } } });
+            const patches = {
+                label: { label: "Label" },
+                content: { behavior: { kind: "popover", Content: () => "two" } },
+                hide: { visible: false },
+            };
+            for (const id of Object.keys(patches))
+                client.addCommandCenterItem({ id, title: id, onSelect() { registration.update(patches[id]); } });
+            return () => {};
+        }"#,
+    );
+    let added = pill(&runtime);
+    let surface = popover(&added, &[]);
+    let first = runtime.render_composer_surface(&surface, input()).unwrap();
+    assert_eq!(text(&first), "one");
+    runtime.drain_events();
+    runtime.select_command_center_item("label").unwrap();
+    assert_eq!(popovers(&runtime), []);
+    runtime.select_command_center_item("content").unwrap();
+    assert_eq!(popovers(&runtime), [(surface.clone(), false)]);
+    let second = runtime.render_composer_surface(&surface, input()).unwrap();
+    assert_eq!(text(&second), "two");
+    assert_ne!(first.instance_id, second.instance_id);
+    runtime.select_command_center_item("hide").unwrap();
+    assert!(pill(&runtime).hidden);
+    assert!(runtime.render_composer_surface(&surface, input()).is_err());
+}
+
+#[test]
+fn pill_items_draw_per_agent_and_open_their_own_popover() {
+    let runtime = start(
+        r#"import { jsx } from "react/jsx-runtime";
+        import { useState } from "react";
+        import { Text } from "react-native";
+        import { ComposerPill } from "@getpaseo/plugin/client/ui";
+        export default (client) => {
+            const Details = ({ agentId, close }) => jsx(Text, { onPress: close, children: "details " + agentId });
+            const remove = client.addComposerPillItem({ id: "branch", title: "Branch", Component({ agentId, openPopover }) {
+                const [count, setCount] = useState(0);
+                if (agentId === "quiet") return null;
+                return jsx(ComposerPill, { icon: "GitBranch", label: agentId + " " + count, onPress() {
+                    setCount(count + 1);
+                    openPopover(Details);
+                } });
+            } });
+            client.addComposerPillItem({ id: "throws", title: "Throws", Component() { throw new Error("broken"); } });
+            let duplicate = "";
+            try { client.addComposerPillItem({ id: "branch", title: "Again", Component: () => null }); }
+            catch (error) { duplicate = error.message; }
+            client.addCommandCenterItem({ id: "remove", title: duplicate, onSelect: remove });
+            return () => {};
+        }"#,
+    );
+    let contributions = runtime.contributions();
+    assert_eq!(contributions.composer_pill_items.len(), 2);
+    assert!(
+        contributions.command_center_items[0]
+            .title
+            .contains("Duplicate")
+    );
+    let item = |id: &str| ComposerSurface::Item { id: id.into() };
+    let details = ComposerSurface::ItemPopover {
+        id: "branch".into(),
+    };
+    assert!(
+        runtime
+            .render_composer_surface(&item("throws"), input())
+            .is_err()
+    );
+    assert!(runtime.render_composer_surface(&details, input()).is_err());
+    let quiet = PanelRenderInput {
+        agent_id: Some("quiet".into()),
+        ..input()
+    };
+    let quiet = runtime
+        .render_composer_surface(&item("branch"), quiet)
+        .unwrap();
+    assert_eq!(quiet.root, NeutralNode::Empty);
+
+    let tree = runtime
+        .render_composer_surface(&item("branch"), input())
+        .unwrap();
+    let NeutralNode::Element {
+        component: HostComponentKind::ComposerPill,
+        props,
+        events,
+        accessibility_label,
+        ..
+    } = &tree.root
+    else {
+        panic!("pill: {tree:?}")
+    };
+    assert_eq!(props["label"], "agent-1 0");
+    assert_eq!(props["icon"], json!(PluginIcon::Named("GitBranch".into())));
+    assert_eq!(accessibility_label.as_deref(), Some("agent-1 0"));
+    runtime.drain_events();
+    let pressed = runtime
+        .dispatch_ui_event(tree.revision, events["onPress"])
+        .unwrap();
+    let NeutralNode::Element { props, .. } = &pressed.root else {
+        panic!("pill")
+    };
+    assert_eq!(props["label"], "agent-1 1");
+    assert_eq!(popovers(&runtime), [(details.clone(), true)]);
+    let opened = runtime.render_composer_surface(&details, input()).unwrap();
+    assert_eq!(text(&opened), "details agent-1");
+    let NeutralNode::Element { events, .. } = &opened.root else {
+        panic!("details")
+    };
+    runtime
+        .dispatch_ui_event(opened.revision, events["onPress"])
+        .unwrap();
+    assert_eq!(popovers(&runtime), [(details.clone(), false)]);
+
+    runtime.select_command_center_item("remove").unwrap();
+    assert_eq!(runtime.contributions().composer_pill_items.len(), 1);
+    assert!(runtime.render_composer_surface(&details, input()).is_err());
+}
+
+#[test]
+fn agent_refs_read_and_stream_timelines() {
+    let host = Arc::new(TimelineHost {
+        agents: vec![PluginAgent {
+            id: "agent-1".into(),
+            workspace_id: Some("workspace-1".into()),
+            provider: "claude".into(),
+            labels: BTreeMap::from([("ttl".into(), "5m".into())]),
+            project: Some(json!({ "projectName": "Paseo" })),
+            ..PluginAgent::default()
+        }],
+        ..TimelineHost::default()
+    });
+    let runtime = start_with(
+        r#"export default (client) => {
+            const log = (value) => console.log(JSON.stringify(value));
+            client.paseo.agents.list({ scope: "active", subscribe: {} }).then(({ subscription }) => {
+                subscription.subscribe({ update() {}, error() {}, snapshot({ entries }) {
+                    const [{ agent, project }] = entries;
+                    log([agent.provider, agent.labels.ttl, agent.archivedAt, project.projectName]);
+                    const { timeline } = client.paseo.agents.ref(agent.id);
+                    const stream = timeline.subscribe((update) => log(update));
+                    stream.ready.then(async () => {
+                        const page = await timeline.refetch({ direction: "tail", limit: 100 });
+                        log(page.epoch);
+                        await stream.release();
+                        log("released");
+                    });
+                } });
+            });
+            return () => {};
+        }"#,
+        host.clone(),
+    );
+    let log = || {
+        // A synchronous request waits until the worker has run everything queued before it.
+        runtime
+            .resolve_screen_title("barrier", BTreeMap::new())
+            .unwrap();
+        runtime
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                PluginUiEvent::Console { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(log(), [r#"["claude","5m",null,"Paseo"]"#]);
+    let (agent, events) = host
+        .streams
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .cloned()
+        .unwrap();
+    assert_eq!(agent, "agent-1");
+    let update = json!({ "agentId": "agent-1", "event": { "type": "replacement", "epoch": "e2" } });
+    events.send(RpcSubscriptionEvent::Ready);
+    events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(update))));
+    assert_eq!(
+        log(),
+        [r#"{"agentId":"agent-1","event":{"type":"replacement","epoch":"e2"}}"#]
+    );
+    let (agent, options, page) = host.pages.lock().unwrap().remove(0);
+    assert_eq!(agent, "agent-1");
+    assert_eq!(options, json!({ "direction": "tail", "limit": 100 }));
+    page.complete(Ok(RpcOutput::Json(Some(json!({ "epoch": "e2" })))));
+    let mut finished = log();
+    finished.extend(log());
+    assert_eq!(finished, [r#""e2""#, r#""released""#]);
+    assert!(host.streams.lock().unwrap().is_empty());
+}
+
+#[test]
+fn prefaulted_settings_and_legacy_surfaces_do_not_stop_a_plugin_with_pills() {
+    let runtime = start(
+        r#"import { z } from "zod";
+        import { useSyncExternalStore } from "react";
+        const level = z.object({ enabled: z.boolean().default(false) });
+        const schema = z.object({ warning: level.prefault({}) }).prefault({});
+        const Inner = () => { useSyncExternalStore(() => () => {}, () => 0); return null; };
+        export default (client) => {
+            const remove = client.addSurface("sessions", () => null);
+            client.addComposerPill({ id: "pill", workspaceId: "workspace-1", agentId: "agent-1",
+                button: { title: "Pill", icon: Inner, label: JSON.stringify(schema.parse(undefined)),
+                    behavior: { kind: "action", onPress: remove } } });
+            return () => {};
+        }"#,
+    );
+    let contributions = runtime.contributions();
+    assert_eq!(contributions.screens[0].id, "sessions");
+    assert_eq!(
+        contributions.composer_pills[0].label.as_deref(),
+        Some(r#"{"warning":{"enabled":false}}"#)
+    );
+    runtime
+        .press_composer_pill(&contributions.composer_pills[0].key)
+        .unwrap();
+    assert!(runtime.contributions().screens.is_empty());
+}

@@ -230,7 +230,7 @@ fn plugin_init_json_runs_without_daemon() {
     let manifest: Value =
         serde_json::from_slice(&fs::read(directory.join("paseo-plugin.json")).unwrap()).unwrap();
     assert_eq!(manifest["id"], "hello-1");
-    assert_eq!(manifest["requirements"]["paseo"], ">=0.20.3");
+    assert_eq!(manifest["requirements"]["paseo"], ">=0.22.0");
     let output = run_cli(home.path(), &["plugin", "install", ".", "--ref", "main"]);
     assert!(!output.status.success());
     assert!(stderr_text(&output).contains("Plugin --ref is only valid for Git sources"));

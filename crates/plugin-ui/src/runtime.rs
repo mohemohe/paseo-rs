@@ -8,15 +8,16 @@ use crate::host::{
 use crate::loader::ClientModuleLoader;
 use crate::render::neutralize_root;
 use crate::types::{
-    HostCallError, NeutralNode, NeutralUiTree, PanelRenderInput, PluginAgentSubscriptionEvent,
-    PluginClientHost, PluginContributions, PluginUiDiagnostic, PluginUiDiagnosticKind,
-    PluginUiEvent, SharedPluginState, SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
+    ComposerSurface, HostCallError, NeutralNode, NeutralUiTree, PanelRenderInput,
+    PluginAgentSubscriptionEvent, PluginClientHost, PluginContributions, PluginUiDiagnostic,
+    PluginUiDiagnosticKind, PluginUiEvent, SharedPluginState, SharedStateHandle, emit_diagnostic,
+    emit_event, lock_shared,
 };
 use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent, TimelineRenderInput};
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::error::{EngineError, RuntimeLimitError};
 use boa_engine::job::JobExecutor;
-use boa_engine::object::builtins::{JsFunction, JsPromise};
+use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise};
 use boa_engine::object::{IntegrityLevel, JsObject, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsError, JsNativeError, JsString, JsValue, NativeFunction, js_string};
@@ -52,7 +53,21 @@ pub(crate) enum RenderTarget {
     SidebarHeaderItem {
         item_id: String,
     },
+    WorkspaceRowBadgeItem(String),
     SettingsScreen(String),
+    Composer(ComposerSurface),
+}
+
+/// Keeps one agent's icon, item and popovers in separate component instances.
+fn composer_location(surface: &ComposerSurface) -> String {
+    match surface {
+        ComposerSurface::Item { .. } => "composer-item".to_owned(),
+        ComposerSurface::ItemPopover { .. } => "composer-item-popover".to_owned(),
+        ComposerSurface::Icon { .. } => "composer-icon".to_owned(),
+        ComposerSurface::PillPopover { path, .. } => {
+            format!("composer-popover:{}", serde_json::json!(path))
+        }
+    }
 }
 
 pub(crate) enum WorkerCommand {
@@ -73,6 +88,7 @@ pub(crate) enum WorkerCommand {
     DispatchUiEvent {
         revision: u64,
         handler_id: u64,
+        payload: Option<serde_json::Value>,
         respond: Sender<Result<NeutralUiTree, PluginError>>,
     },
     SelectCommandCenterItem {
@@ -81,9 +97,11 @@ pub(crate) enum WorkerCommand {
     },
     PressComposerPill {
         pill_key: String,
+        path: Vec<String>,
         respond: Sender<Result<(), PluginError>>,
     },
     UnmountPanel(u64),
+    SettingsChanged(String),
     SubscriptionEvent {
         operation_id: u64,
         sink: RpcEventSink,
@@ -263,6 +281,28 @@ impl PluginUiRuntime {
         )
     }
 
+    /// One instance per workspace: `input.workspace_id` names the row the item is drawn on.
+    pub fn render_workspace_row_badge_item(
+        &self,
+        item_id: &str,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        self.render_component(
+            RenderTarget::WorkspaceRowBadgeItem(item_id.to_owned()),
+            input,
+        )
+    }
+
+    /// One instance per agent: `input` names the workspace and agent whose composer shows it.
+    pub fn render_composer_surface(
+        &self,
+        surface: &ComposerSurface,
+        mut input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        input.location = composer_location(surface);
+        self.render_component(RenderTarget::Composer(surface.clone()), input)
+    }
+
     pub fn unmount_screen(&self, instance_id: u64) -> Result<(), PluginError> {
         self.send_control(WorkerCommand::UnmountPanel(instance_id))
     }
@@ -331,15 +371,35 @@ impl PluginUiRuntime {
         revision: u64,
         handler_id: u64,
     ) -> Result<NeutralUiTree, PluginError> {
+        self.dispatch_ui_event_with_payload(revision, handler_id, None)
+    }
+
+    /// Dispatches a UI event with an optional JSON argument (for example a text input's
+    /// `onChangeText` value or a select's `onValueChange` option).
+    pub fn dispatch_ui_event_with_payload(
+        &self,
+        revision: u64,
+        handler_id: u64,
+        payload: Option<serde_json::Value>,
+    ) -> Result<NeutralUiTree, PluginError> {
         let (respond, response) = channel();
         self.send_control(WorkerCommand::DispatchUiEvent {
             revision,
             handler_id,
+            payload,
             respond,
         })?;
         response.recv().map_err(|_| {
             PluginError::transport("plugin client runtime stopped during UI event dispatch")
         })?
+    }
+
+    /// The daemon reported `plugin_settings_changed` for this plugin's `settings_id`: every
+    /// mounted `useSettings(settings_id)` hook reads its settings again, like upstream
+    /// invalidating `pluginSettingsKey(settingsId)`. Re-rendered trees arrive as
+    /// `PluginUiEvent::PanelRendered`.
+    pub fn notify_settings_changed(&self, settings_id: &str) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::SettingsChanged(settings_id.to_owned()))
     }
 
     pub fn select_command_center_item(&self, item_id: &str) -> Result<(), PluginError> {
@@ -354,9 +414,20 @@ impl PluginUiRuntime {
     }
 
     pub fn press_composer_pill(&self, pill_key: &str) -> Result<(), PluginError> {
+        self.press_composer_pill_item(pill_key, &[])
+    }
+
+    /// Runs the action of the menu item at `path`, or of the pill itself when it is empty. A
+    /// hidden, disabled or pending target ignores the press, as in upstream.
+    pub fn press_composer_pill_item(
+        &self,
+        pill_key: &str,
+        path: &[String],
+    ) -> Result<(), PluginError> {
         let (respond, response) = channel();
         self.send_control(WorkerCommand::PressComposerPill {
             pill_key: pill_key.to_owned(),
+            path: path.to_vec(),
             respond,
         })?;
         response.recv().map_err(|_| {
@@ -483,7 +554,30 @@ fn worker_main(
         return;
     }
 
-    for command in commands {
+    loop {
+        let next_delay = worker.timers.borrow().next_delay();
+        let command = match next_delay {
+            Some(delay) => match commands.recv_timeout(delay) {
+                Ok(command) => command,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(error) = crate::timers::fire_next(
+                        &worker.timers,
+                        &mut worker.context,
+                        &worker.executor,
+                    ) {
+                        record_error(&worker.state, PluginUiDiagnosticKind::Job, "timer", &error);
+                    }
+                    worker.render_dirty_instances(false);
+                    worker.run_pending_cleanups();
+                    continue;
+                }
+                Err(_) => break,
+            },
+            None => match commands.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            },
+        };
         match command {
             WorkerCommand::ResolveScreenTitle {
                 screen_id,
@@ -517,18 +611,27 @@ fn worker_main(
             WorkerCommand::DispatchUiEvent {
                 revision,
                 handler_id,
+                payload,
                 respond,
             } => {
-                let _ = respond.send(worker.dispatch_ui_event(revision, handler_id));
+                let _ = respond.send(worker.dispatch_ui_event(revision, handler_id, payload));
             }
             WorkerCommand::SelectCommandCenterItem { item_id, respond } => {
                 let _ = respond.send(worker.select_command_center_item(&item_id));
             }
-            WorkerCommand::PressComposerPill { pill_key, respond } => {
-                let _ = respond.send(worker.press_composer_pill(&pill_key));
+            WorkerCommand::PressComposerPill {
+                pill_key,
+                path,
+                respond,
+            } => {
+                let _ = respond.send(worker.press_composer_pill(&pill_key, &path));
             }
             WorkerCommand::UnmountPanel(id) => {
                 worker.state.0.borrow_mut().unmount_instance(id);
+            }
+            WorkerCommand::SettingsChanged(id) => {
+                worker.state.0.borrow_mut().settings_changed(&id);
+                worker.render_dirty_instances(false);
             }
             WorkerCommand::SubscriptionEvent { operation_id, sink } => {
                 if let Some(event) = sink.dequeue() {
@@ -548,10 +651,12 @@ fn worker_main(
                 event,
             } => worker.agent_subscription_event(operation_id, event),
             WorkerCommand::Shutdown { respond } => {
+                worker.timers.borrow_mut().clear();
                 let _ = respond.send(worker.shutdown());
                 break;
             }
         }
+        worker.run_pending_cleanups();
     }
 }
 
@@ -559,6 +664,7 @@ struct ClientWorker {
     context: Context,
     executor: Rc<PluginJobExecutor>,
     state: HostStateHandle,
+    timers: crate::timers::Timers,
 }
 
 enum DispatchError {
@@ -604,6 +710,9 @@ impl ClientWorker {
             PluginClientHostState::new(host, command_sender, shared, shallow_equal),
         )));
         context.insert_data(state.clone());
+        let timers = crate::timers::install(&mut context).map_err(|error| {
+            PluginError::invalid_bundle(format!("failed to install timers: {error}"))
+        })?;
         crate::host::install_window(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install window.open: {error}"))
         })?;
@@ -642,6 +751,7 @@ impl ClientWorker {
             context,
             executor,
             state,
+            timers,
         })
     }
 
@@ -666,12 +776,10 @@ impl ClientWorker {
         let result = title
             .call(&JsValue::undefined(), &[params], &mut self.context)
             .ok()?;
-        let text = result
-            .as_string()?
-            .to_std_string_escaped()
-            .trim()
-            .to_owned();
-        (!text.is_empty()).then_some(text)
+        // Upstream resolves the function's `PluginText` result like a static title.
+        crate::host::plugin_text(&result, &mut self.context)
+            .ok()
+            .flatten()
     }
 
     fn render_panel(
@@ -704,6 +812,18 @@ impl ClientWorker {
         let (panel_id, registration_id, component, timeline, existing) = {
             let state = self.state.0.borrow();
             let (panel_id, registration_id, component, timeline) = match target {
+                RenderTarget::Composer(surface) => {
+                    let (registration_id, component) = composer_component(&state, surface, &input)
+                        .ok_or_else(|| PluginError::ContributionValidation {
+                            message: format!("unavailable composer surface {surface:?}"),
+                        })?;
+                    (
+                        format!("{}:{registration_id}", input.location),
+                        registration_id,
+                        component,
+                        None,
+                    )
+                }
                 RenderTarget::Timeline(key, item) => {
                     let renderer = state.timeline_renderers.get(key).ok_or_else(|| {
                         PluginError::ContributionValidation {
@@ -766,6 +886,21 @@ impl ClientWorker {
                         None,
                     )
                 }
+                RenderTarget::WorkspaceRowBadgeItem(id) => {
+                    let item = state
+                        .workspace_row_badge_items
+                        .values()
+                        .find(|item| item.metadata.id == *id)
+                        .ok_or_else(|| PluginError::ContributionValidation {
+                            message: format!("unknown workspace row badge item {id:?}"),
+                        })?;
+                    (
+                        id.clone(),
+                        item.registration_id,
+                        item.component.clone(),
+                        None,
+                    )
+                }
                 RenderTarget::SettingsScreen(id) => {
                     let screen = state
                         .settings_screens
@@ -800,6 +935,20 @@ impl ClientWorker {
                 .map(|instance| instance.id);
             (panel_id, registration_id, component, timeline, existing)
         };
+        let composer = match target {
+            RenderTarget::Composer(surface) => Some(surface.clone()),
+            _ => None,
+        };
+        // Another Content in the same popover is another component: its hooks start over.
+        let existing = existing.filter(|id| {
+            let mut state = self.state.0.borrow_mut();
+            let same =
+                composer.is_none() || JsObject::equals(&state.instances[id].component, &component);
+            if !same {
+                state.unmount_instance(*id);
+            }
+            same
+        });
         let instance_id = if let Some(instance_id) = existing {
             let mut state = self.state.0.borrow_mut();
             if let Some(instance) = state.instances.get_mut(&instance_id) {
@@ -818,10 +967,10 @@ impl ClientWorker {
                     registration_id,
                     panel_id,
                     timeline,
+                    composer,
                     component,
                     input,
                     revision: 0,
-                    hook_slots: Vec::new(),
                     retained_handlers: Default::default(),
                     event_handlers: BTreeMap::new(),
                     last_tree: None,
@@ -854,9 +1003,9 @@ impl ClientWorker {
         instance_id: u64,
         subscription: bool,
     ) -> Result<NeutralUiTree, PluginError> {
-        let (component, input, panel_id, hook_snapshot, timeline) = {
+        let (component, input, panel_id, hook_snapshot, timeline, composer) = {
             let mut state = self.state.0.borrow_mut();
-            let (component, revision_input, panel_id, hook_snapshot, timeline) = {
+            let (component, revision_input, panel_id, timeline, composer) = {
                 let Some(instance) = state.instances.get_mut(&instance_id) else {
                     return Err(PluginError::job(
                         "workspace panel render",
@@ -867,16 +1016,32 @@ impl ClientWorker {
                     instance.component.clone(),
                     instance.input.clone(),
                     instance.panel_id.clone(),
-                    instance.hook_slots.clone(),
                     instance.timeline.clone(),
+                    instance.composer.clone(),
                 )
             };
+            let hook_snapshot: BTreeMap<String, Vec<crate::host::HookSlot>> = state
+                .hooks
+                .iter()
+                .filter(|((id, _), _)| *id == instance_id)
+                .map(|((_, scope), slots)| (scope.clone(), slots.clone()))
+                .collect();
             state.rendering = Some(RenderingState {
                 instance_id,
+                scope: String::new(),
                 hook_cursor: 0,
+                used_hooks: BTreeMap::new(),
                 input: revision_input.clone(),
+                context_stack: Vec::new(),
             });
-            (component, revision_input, panel_id, hook_snapshot, timeline)
+            (
+                component,
+                revision_input,
+                panel_id,
+                hook_snapshot,
+                timeline,
+                composer,
+            )
         };
 
         let kind = {
@@ -886,19 +1051,11 @@ impl ClientWorker {
                 .get(&state.instances[&instance_id].registration_id)
                 .map(|r| r.kind)
         };
-        let props = create_panel_props(&input, timeline, kind, &mut self.context);
+        let composer = composer.map(|surface| (instance_id, surface));
+        let props = create_panel_props(&input, timeline, kind, composer, &mut self.context);
         let call_result = props.and_then(|props| {
             component.call(&JsValue::undefined(), &[props.into()], &mut self.context)
         });
-        let hook_count = {
-            let state = self.state.0.borrow();
-            state
-                .rendering
-                .as_ref()
-                .map(|rendering| rendering.hook_cursor)
-                .unwrap_or(0)
-        };
-        self.state.0.borrow_mut().rendering = None;
 
         let mut event_handlers = BTreeMap::new();
         let render_result = (|| {
@@ -916,20 +1073,37 @@ impl ClientWorker {
                 },
             )
         })();
+        let used_hooks = {
+            let mut state = self.state.0.borrow_mut();
+            state
+                .rendering
+                .take()
+                .map(|rendering| rendering.used_hooks)
+                .unwrap_or_default()
+        };
         let mut root = match render_result {
             Ok(root) => root,
             Err(error) => {
                 let mut state = self.state.0.borrow_mut();
-                if let Some(instance) = state.instances.get_mut(&instance_id) {
-                    let failed = std::mem::replace(&mut instance.hook_slots, hook_snapshot);
-                    let restored = instance.hook_slots.clone();
-                    crate::host::cancel_removed_subscriptions(&failed, &restored, &mut state);
+                let scopes: Vec<_> = state
+                    .hooks
+                    .keys()
+                    .filter(|(id, _)| *id == instance_id)
+                    .cloned()
+                    .collect();
+                for key in scopes {
+                    if let Some(slots) = state.hooks.remove(&key) {
+                        crate::host::cancel_removed_subscriptions(&slots, &[], &mut state);
+                    }
+                }
+                for (scope, slots) in hook_snapshot {
+                    state.hooks.insert((instance_id, scope), slots);
                 }
                 return Err(error);
             }
         };
 
-        let tree = {
+        let (tree, unchanged) = {
             let mut state = self.state.0.borrow_mut();
             let Some(instance) = state.instances.get_mut(&instance_id) else {
                 return Err(PluginError::job(
@@ -967,20 +1141,151 @@ impl ClientWorker {
                 root,
             };
             let published_tree = tree.clone();
-            instance.hook_slots.truncate(hook_count);
             instance.revision = revision;
             instance.event_handlers = event_handlers;
             instance.last_tree = Some(published_tree);
-            let current = instance.hook_slots.clone();
-            crate::host::cancel_removed_subscriptions(&hook_snapshot, &current, &mut state);
-            if unchanged {
-                return Ok(tree);
+
+            // Truncate hooks after conditional branches and drop scopes that
+            // unmounted during this render.
+            let scopes: Vec<_> = state
+                .hooks
+                .keys()
+                .filter(|(id, _)| *id == instance_id)
+                .cloned()
+                .collect();
+            for key in scopes {
+                let scope = key.1.clone();
+                if let Some(used) = used_hooks.get(&scope) {
+                    if let Some(slots) = state.hooks.get_mut(&key) {
+                        slots.truncate(*used);
+                    }
+                } else if let Some(slots) = state.hooks.remove(&key) {
+                    state.drop_hooks(slots);
+                }
             }
-            tree
+            for (scope, old_slots) in &hook_snapshot {
+                let new_slots = state.hooks.get(&(instance_id, scope.clone())).cloned();
+                if let Some(new_slots) = new_slots {
+                    crate::host::cancel_removed_subscriptions(old_slots, &new_slots, &mut state);
+                }
+            }
+            (tree, unchanged)
         };
+
+        self.run_pending_effects(instance_id)?;
+        if unchanged {
+            return Ok(tree);
+        }
         let shared = self.state.0.borrow().shared.clone();
         emit_event(&shared, PluginUiEvent::PanelRendered { tree: tree.clone() });
         Ok(tree)
+    }
+
+    /// Runs the effect cleanups of components that unmounted. They can set state or unmount more.
+    fn run_pending_cleanups(&mut self) {
+        loop {
+            let cleanups = std::mem::take(&mut self.state.0.borrow_mut().pending_cleanups);
+            if cleanups.is_empty() {
+                return;
+            }
+            for cleanup in cleanups {
+                let _ = cleanup.call(&JsValue::undefined(), &[], &mut self.context);
+            }
+            if let Err(error) = pump_jobs(&mut self.context, &self.executor, "useEffect cleanup") {
+                record_error(
+                    &self.state,
+                    PluginUiDiagnosticKind::Job,
+                    "useEffect cleanup",
+                    &error,
+                );
+            }
+            self.render_dirty_instances(false);
+        }
+    }
+
+    fn run_pending_effects(&mut self, instance_id: u64) -> Result<(), PluginError> {
+        loop {
+            let pending: Vec<(String, usize, JsFunction, Option<JsFunction>)> = {
+                let mut state = self.state.0.borrow_mut();
+                let mut pending = Vec::new();
+                for ((id, scope), slots) in state.hooks.iter_mut() {
+                    if *id != instance_id {
+                        continue;
+                    }
+                    for (index, slot) in slots.iter_mut().enumerate() {
+                        if let crate::host::HookSlot::Effect {
+                            create,
+                            cleanup,
+                            pending: is_pending,
+                            ..
+                        } = slot
+                            && *is_pending
+                        {
+                            *is_pending = false;
+                            pending.push((scope.clone(), index, create.clone(), cleanup.take()));
+                        }
+                    }
+                }
+                pending
+            };
+            if pending.is_empty() {
+                break;
+            }
+            for (scope, index, create, cleanup) in pending {
+                if let Some(cleanup) = cleanup {
+                    let _ = cleanup.call(&JsValue::undefined(), &[], &mut self.context);
+                }
+                let result = create.call(&JsValue::undefined(), &[], &mut self.context);
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return Err(js_error_as_plugin("useEffect", &error, |message| {
+                            PluginError::job("useEffect", message)
+                        }));
+                    }
+                };
+                let cleanup = value.as_object().and_then(JsFunction::from_object);
+                let mut state = self.state.0.borrow_mut();
+                if let Some(crate::host::HookSlot::Effect {
+                    cleanup: slot_cleanup,
+                    ..
+                }) = state
+                    .hooks
+                    .get_mut(&(instance_id, scope))
+                    .and_then(|slots| slots.get_mut(index))
+                {
+                    *slot_cleanup = cleanup;
+                }
+            }
+            pump_jobs(&mut self.context, &self.executor, "useEffect")?;
+        }
+        Ok(())
+    }
+
+    /// A row badge or pill item that starts failing disappears; other surfaces keep their last
+    /// tree.
+    fn clear_failed_item(&mut self, instance_id: u64) {
+        let mut state = self.state.0.borrow_mut();
+        let state = &mut *state;
+        let Some(instance) = state.instances.get_mut(&instance_id) else {
+            return;
+        };
+        let item = matches!(instance.composer, Some(ComposerSurface::Item { .. }));
+        if !item
+            && !state
+                .workspace_row_badge_items
+                .contains_key(&instance.registration_id)
+        {
+            return;
+        }
+        let tree = NeutralUiTree {
+            panel_id: instance.panel_id.clone(),
+            instance_id,
+            revision: instance.revision,
+            root: crate::NeutralNode::Empty,
+        };
+        instance.last_tree = Some(tree.clone());
+        emit_event(&state.shared, PluginUiEvent::PanelRendered { tree });
     }
 
     fn render_dirty_instances(
@@ -1005,6 +1310,7 @@ impl ClientWorker {
                         "reactive workspace panel render",
                         &error,
                     );
+                    self.clear_failed_item(instance_id);
                     failures.insert(instance_id, error);
                 }
             }
@@ -1016,8 +1322,9 @@ impl ClientWorker {
         &mut self,
         revision: u64,
         handler_id: u64,
+        payload: Option<serde_json::Value>,
     ) -> Result<NeutralUiTree, PluginError> {
-        match self.dispatch_ui_event_inner(revision, handler_id) {
+        match self.dispatch_ui_event_inner(revision, handler_id, payload) {
             Ok(tree) => Ok(tree),
             Err(DispatchError::Recorded(error)) => Err(error),
             Err(DispatchError::Unrecorded(error)) => {
@@ -1036,6 +1343,7 @@ impl ClientWorker {
         &mut self,
         revision: u64,
         handler_id: u64,
+        payload: Option<serde_json::Value>,
     ) -> Result<NeutralUiTree, DispatchError> {
         let (instance_id, handler) = {
             let state = self.state.0.borrow();
@@ -1058,13 +1366,22 @@ impl ClientWorker {
             };
             (instance_id, handler)
         };
-        let result = handler
-            .call(&JsValue::undefined(), &[], &mut self.context)
-            .map_err(|error| {
-                js_error_as_plugin("UI event dispatch", &error, |message| {
-                    PluginError::job("UI event dispatch", message)
-                })
+        let result = if let Some(payload) = payload {
+            let value = JsValue::from_json(&payload, &mut self.context).map_err(|error| {
+                DispatchError::Unrecorded(PluginError::job(
+                    "UI event dispatch",
+                    format!("UI event payload is not JSON-compatible: {error}"),
+                ))
             })?;
+            handler.call(&JsValue::undefined(), &[value], &mut self.context)
+        } else {
+            handler.call(&JsValue::undefined(), &[], &mut self.context)
+        }
+        .map_err(|error| {
+            js_error_as_plugin("UI event dispatch", &error, |message| {
+                PluginError::job("UI event dispatch", message)
+            })
+        })?;
         observe_returned_promise(&result, "UI event dispatch", &mut self.context);
         pump_jobs(&mut self.context, &self.executor, "UI event dispatch")?;
         let (rendered, render_failures) = self.render_dirty_instances(false);
@@ -1097,12 +1414,47 @@ impl ClientWorker {
             };
             item.on_select.clone()
         };
+        let Some(on_select) = on_select else {
+            return Ok(());
+        };
+        let layout = crate::host::create_workspace_layout_handle("", &mut self.context)
+            .map_err(|error| PluginError::job("command-center selection", error.to_string()))?;
+        let paseo = self
+            .state
+            .0
+            .borrow()
+            .client_paseo
+            .clone()
+            .map_or_else(JsValue::undefined, JsValue::from);
+        let empty_workspace = ObjectInitializer::new(&mut self.context)
+            .property(js_string!("id"), js_string!(""), Attribute::all())
+            .build();
         let helpers = {
             let mut helpers = ObjectInitializer::new(&mut self.context);
             helpers.function(
                 NativeFunction::from_copy_closure(crate::host::command_open_panel),
                 js_string!("openPanel"),
                 2,
+            );
+            helpers.function(
+                NativeFunction::from_copy_closure(crate::host::client_open_screen),
+                js_string!("openScreen"),
+                2,
+            );
+            helpers.function(
+                NativeFunction::from_copy_closure(crate::host::client_open_settings),
+                js_string!("openSettings"),
+                2,
+            );
+            helpers.property(js_string!("workspaceLayout"), layout, Attribute::all());
+            helpers.property(js_string!("workspace"), empty_workspace, Attribute::all());
+            helpers.property(js_string!("paseo"), paseo, Attribute::all());
+            helpers.function(
+                NativeFunction::from_copy_closure(
+                    |_, _, context| Ok(JsArray::new(context)?.into()),
+                ),
+                js_string!("composers"),
+                1,
             );
             helpers.build()
         };
@@ -1123,7 +1475,7 @@ impl ClientWorker {
         Ok(())
     }
 
-    fn press_composer_pill(&mut self, pill_key: &str) -> Result<(), PluginError> {
+    fn press_composer_pill(&mut self, pill_key: &str, path: &[String]) -> Result<(), PluginError> {
         let on_press = {
             let state = self.state.0.borrow();
             let Some(pill) = state.composer_pills.get(pill_key) else {
@@ -1131,19 +1483,60 @@ impl ClientWorker {
                     message: format!("unknown composer pill {pill_key:?}"),
                 });
             };
-            pill.on_press.clone()
+            match pill.behavior.at(path) {
+                Some(crate::host::PillBehavior::Action(on_press))
+                    if pill.metadata.accepts_press(path) =>
+                {
+                    on_press.clone()
+                }
+                _ => return Ok(()),
+            }
         };
-        let result = on_press
-            .call(&JsValue::undefined(), &[], &mut self.context)
-            .map_err(|error| {
-                js_error_as_plugin("composer pill press", &error, |message| {
+        let result = match on_press.call(&JsValue::undefined(), &[], &mut self.context) {
+            Ok(result) => result,
+            Err(error) => {
+                let failure = js_error_as_plugin("composer pill press", &error, |message| {
                     PluginError::job("composer pill press", message)
-                })
-            })?;
+                });
+                if let Ok(reason) = error.into_opaque(&mut self.context) {
+                    emit_pill_failure(&reason, &mut self.context);
+                }
+                return Err(failure);
+            }
+        };
         observe_returned_promise(&result, "composer pill press", &mut self.context);
+        self.track_pending_press(pill_key, &result);
         pump_jobs(&mut self.context, &self.executor, "composer pill press")?;
         self.render_dirty_instances(false);
         Ok(())
+    }
+
+    /// Marks the pill pending until the promise its press returned settles.
+    fn track_pending_press(&mut self, pill_key: &str, result: &JsValue) {
+        let Some(promise) = result
+            .as_object()
+            .and_then(|object| JsPromise::from_object(object).ok())
+        else {
+            return;
+        };
+        set_pill_pending(&self.state, pill_key, true);
+        let settled = |failed: bool, context: &mut Context| {
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, (key, failed): &(String, bool), context| {
+                    if *failed {
+                        let reason = args.first().cloned().unwrap_or_default();
+                        emit_pill_failure(&reason, context);
+                    }
+                    set_pill_pending(&HostStateHandle::get(context)?, key, false);
+                    Ok(JsValue::undefined())
+                },
+                (pill_key.to_owned(), failed),
+            )
+            .to_js_function(context.realm())
+        };
+        let resolved = settled(false, &mut self.context);
+        let rejected = settled(true, &mut self.context);
+        let _ = promise.then(Some(resolved), Some(rejected), &mut self.context);
     }
 
     fn subscription_event(
@@ -1414,6 +1807,76 @@ impl ClientWorker {
     }
 }
 
+fn set_pill_pending(state: &HostStateHandle, pill_key: &str, pending: bool) {
+    let mut state = state.0.borrow_mut();
+    if let Some(pill) = state.composer_pills.get_mut(pill_key) {
+        pill.metadata.pending = pending;
+        state.publish_composer_pills();
+    }
+}
+
+fn emit_pill_failure(reason: &JsValue, context: &mut Context) {
+    let message = describe_js_value(reason, context);
+    if let Ok(state) = HostStateHandle::get(context) {
+        emit_event(
+            &state.0.borrow().shared,
+            PluginUiEvent::ComposerPillFailed { message },
+        );
+    }
+}
+
+/// The component a composer surface draws, with the registration that owns it.
+fn composer_component(
+    state: &PluginClientHostState,
+    surface: &ComposerSurface,
+    input: &PanelRenderInput,
+) -> Option<(u64, JsFunction)> {
+    let pill = |key: &str| {
+        state.composer_pills.get(key).filter(|pill| {
+            pill.metadata.workspace_id == input.workspace_id
+                && Some(&pill.metadata.agent_id) == input.agent_id.as_ref()
+        })
+    };
+    let item = |id: &str| {
+        state
+            .composer_pill_items
+            .values()
+            .find(|item| item.metadata.id == id)
+    };
+    match surface {
+        ComposerSurface::Item { id } => {
+            let item = item(id)?;
+            Some((item.registration_id, item.component.clone()))
+        }
+        ComposerSurface::ItemPopover { id } => {
+            let registration_id = item(id)?.registration_id;
+            let owner = state.instances.values().find(|instance| {
+                instance.registration_id == registration_id
+                    && matches!(instance.composer, Some(ComposerSurface::Item { .. }))
+                    && instance.input.workspace_id == input.workspace_id
+                    && instance.input.agent_id == input.agent_id
+            })?;
+            let content = state.composer_popovers.get(&owner.id)?;
+            Some((registration_id, content.clone()))
+        }
+        ComposerSurface::Icon { key } => {
+            let pill = pill(key)?;
+            Some((pill.registration_id, pill.icon.clone()?))
+        }
+        ComposerSurface::PillPopover { key, path } => {
+            let pill = pill(key)?;
+            match pill.behavior.at(path)? {
+                crate::host::PillBehavior::Popover(content)
+                    if !pill.metadata.hidden && !pill.metadata.disabled =>
+                {
+                    Some((pill.registration_id, content.clone()))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 fn observe_returned_promise(value: &JsValue, phase: &'static str, context: &mut Context) {
     let Some(object) = value.as_object() else {
         return;
@@ -1453,7 +1916,22 @@ pub(crate) fn accepts_bytes(schema: &PluginSchemaShape) -> bool {
     use PluginSchemaShape::*;
     match schema {
         Uint8Array | Unknown => true,
-        Optional(inner) | Default(inner, _) | Nullable { inner } => accepts_bytes(inner),
+        Optional(inner)
+        | Default(inner, _)
+        | Catch(inner, _)
+        | Coerce(inner)
+        | Trimmed(inner)
+        | Lowercase(inner)
+        | Uppercase(inner)
+        | Positive(inner)
+        | Nonnegative(inner)
+        | Negative(inner)
+        | Finite(inner)
+        | MultipleOf(inner, _)
+        | Described { inner, .. }
+        | Bounded { inner, .. }
+        | StringFormat { inner, .. }
+        | Nullable { inner } => accepts_bytes(inner),
         Union { options } => options.iter().any(accepts_bytes),
         _ => false,
     }
@@ -1544,6 +2022,7 @@ fn create_panel_props(
     input: &PanelRenderInput,
     timeline: Option<(Arc<TimelineRenderInput>, JsObject)>,
     kind: Option<crate::host::RegistrationKind>,
+    composer: Option<(u64, ComposerSurface)>,
     context: &mut Context,
 ) -> Result<JsObject, JsError> {
     let colors = {
@@ -1652,7 +2131,97 @@ fn create_panel_props(
             .property(js_string!("layout"), layout, Attribute::all())
             .build());
     }
+    if let Some((instance_id, surface)) = composer {
+        let mut props = ObjectInitializer::new(context);
+        props
+            .property(js_string!("host"), host, Attribute::all())
+            .property(js_string!("theme"), theme, Attribute::all())
+            .property(js_string!("layout"), layout, Attribute::all())
+            .property(
+                js_string!("workspaceId"),
+                JsString::from(input.workspace_id.as_str()),
+                Attribute::all(),
+            )
+            .property(
+                js_string!("agentId"),
+                JsString::from(input.agent_id.as_deref().unwrap_or_default()),
+                Attribute::all(),
+            );
+        if matches!(
+            surface,
+            ComposerSurface::Icon { .. } | ComposerSurface::PillPopover { .. }
+        ) {
+            props.property(js_string!("context"), js_string!("agent"), Attribute::all());
+        }
+        match surface {
+            ComposerSurface::Icon { .. } => {
+                props
+                    .property(
+                        js_string!("size"),
+                        COMPOSER_PILL_ICON_SIZE,
+                        Attribute::all(),
+                    )
+                    .property(
+                        js_string!("color"),
+                        JsString::from(
+                            input
+                                .theme
+                                .colors
+                                .get("foregroundMuted")
+                                .map_or("", String::as_str),
+                        ),
+                        Attribute::all(),
+                    );
+            }
+            ComposerSurface::Item { .. } => {
+                props
+                    .function(
+                        composer_callback(composer_open_popover, instance_id),
+                        js_string!("openPopover"),
+                        1,
+                    )
+                    .function(
+                        composer_callback(composer_open_screen, instance_id),
+                        js_string!("openScreen"),
+                        1,
+                    );
+            }
+            ComposerSurface::ItemPopover { .. } => {
+                props
+                    .function(
+                        composer_callback(composer_close_popover, instance_id),
+                        js_string!("close"),
+                        0,
+                    )
+                    .function(
+                        composer_callback(composer_open_screen, instance_id),
+                        js_string!("openScreen"),
+                        1,
+                    );
+            }
+            ComposerSurface::PillPopover { .. } => {
+                props.function(
+                    composer_callback(composer_close_popover, instance_id),
+                    js_string!("close"),
+                    0,
+                );
+            }
+        }
+        return Ok(props.build());
+    }
     use crate::host::RegistrationKind;
+    if kind == Some(RegistrationKind::WorkspaceRowBadgeItem) {
+        return Ok(ObjectInitializer::new(context)
+            .property(js_string!("host"), host, Attribute::all())
+            .property(js_string!("theme"), theme, Attribute::all())
+            .property(js_string!("layout"), layout, Attribute::all())
+            .property(
+                js_string!("workspaceId"),
+                JsString::from(input.workspace_id.as_str()),
+                Attribute::all(),
+            )
+            .build());
+    }
     if let Some(RegistrationKind::Screen | RegistrationKind::SidebarHeaderItem) = kind {
         let sidebar = kind == Some(RegistrationKind::SidebarHeaderItem);
         let route = match &input.current_screen {
@@ -1701,6 +2270,32 @@ fn create_panel_props(
         params.create_data_property_or_throw(js_string!("agentId"), id.clone(), context)?;
     }
     params.set_integrity_level(IntegrityLevel::Frozen, context)?;
+    let tab_id = format!(
+        "{}:{}:{}",
+        input.workspace_id,
+        input.agent_id.as_deref().unwrap_or(""),
+        input.location
+    );
+    let tab = {
+        let noop = || {
+            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
+                .to_js_function(context.realm())
+        };
+        let set_modified = noop();
+        let set_title = noop();
+        let set_state = noop();
+        let mut tab = ObjectInitializer::new(context);
+        tab.property(
+            js_string!("id"),
+            JsString::from(tab_id.as_str()),
+            Attribute::all(),
+        );
+        tab.property(js_string!("state"), JsValue::undefined(), Attribute::all());
+        tab.property(js_string!("setModified"), set_modified, Attribute::all());
+        tab.property(js_string!("setTitle"), set_title, Attribute::all());
+        tab.property(js_string!("setState"), set_state, Attribute::all());
+        tab.build()
+    };
     let mut props = ObjectInitializer::new(context);
     if !input.workspace_id.is_empty() {
         let panel_context = if let Some(id) = agent_id {
@@ -1711,6 +2306,8 @@ fn create_panel_props(
         };
         props.property(js_string!("context"), panel_context, Attribute::all());
         props.property(js_string!("params"), params, Attribute::all());
+        props.property(js_string!("tab"), tab, Attribute::all());
+        props.property(js_string!("revision"), 0.0, Attribute::all());
         props.property(
             js_string!("workspaceId"),
             JsString::from(input.workspace_id.as_str()),
@@ -1725,10 +2322,94 @@ fn create_panel_props(
     props.property(js_string!("host"), host, Attribute::all());
     props.property(js_string!("theme"), theme, Attribute::all());
     props.property(js_string!("layout"), layout, Attribute::all());
+    props.function(
+        NativeFunction::from_copy_closure(open_screen),
+        js_string!("openScreen"),
+        1,
+    );
     if let Some(navigation) = navigation {
         props.property(js_string!("navigation"), navigation, Attribute::all());
     }
     Ok(props.build())
+}
+
+type ComposerCallback = fn(&JsValue, &[JsValue], &(u64,), &mut Context) -> Result<JsValue, JsError>;
+
+fn composer_callback(callback: ComposerCallback, instance_id: u64) -> NativeFunction {
+    NativeFunction::from_copy_closure_with_captures(callback, (instance_id,))
+}
+
+/// Upstream `PILL_ICON_SIZE`.
+const COMPOSER_PILL_ICON_SIZE: u32 = 14;
+
+/// Tells the host to show or hide the popover that belongs to a mounted composer surface.
+fn request_composer_popover(
+    instance_id: u64,
+    open: bool,
+    context: &Context,
+) -> Result<(), JsError> {
+    let handle = HostStateHandle::get(context)?;
+    let state = handle.0.borrow();
+    let Some(instance) = state.instances.get(&instance_id) else {
+        return Ok(());
+    };
+    let surface = match &instance.composer {
+        Some(ComposerSurface::Item { id }) => ComposerSurface::ItemPopover { id: id.clone() },
+        Some(surface) => surface.clone(),
+        None => return Ok(()),
+    };
+    emit_event(
+        &state.shared,
+        PluginUiEvent::ComposerPopover {
+            surface,
+            workspace_id: instance.input.workspace_id.clone(),
+            agent_id: instance.input.agent_id.clone().unwrap_or_default(),
+            open,
+        },
+    );
+    Ok(())
+}
+
+fn composer_open_popover(
+    _: &JsValue,
+    args: &[JsValue],
+    (instance_id,): &(u64,),
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let content = args.first().cloned().unwrap_or_default();
+    let content = crate::host::component_function(&content, context)?
+        .ok_or_else(|| crate::host::type_error("openPopover takes a component"))?;
+    {
+        let handle = HostStateHandle::get(context)?;
+        let mut state = handle.0.borrow_mut();
+        if !state.instances.contains_key(instance_id) {
+            return Ok(JsValue::undefined());
+        }
+        state.composer_popovers.insert(*instance_id, content);
+    }
+    request_composer_popover(*instance_id, true, context)?;
+    Ok(JsValue::undefined())
+}
+
+fn composer_close_popover(
+    _: &JsValue,
+    _: &[JsValue],
+    (instance_id,): &(u64,),
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    request_composer_popover(*instance_id, false, context)?;
+    Ok(JsValue::undefined())
+}
+
+fn composer_open_screen(
+    this: &JsValue,
+    args: &[JsValue],
+    (instance_id,): &(u64,),
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    open_screen(this, args, context)?;
+    request_composer_popover(*instance_id, false, context)?;
+    Ok(JsValue::undefined())
 }
 
 fn open_popover(_: &JsValue, _: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {

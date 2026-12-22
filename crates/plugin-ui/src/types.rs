@@ -46,7 +46,7 @@ pub struct CommandCenterItemContribution {
 
 /// Owned composer pill metadata. `key` is runtime-unique because the same
 /// contribution id may legitimately be registered once per agent/workspace.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComposerPillContribution {
     pub key: String,
     pub id: String,
@@ -54,7 +54,68 @@ pub struct ComposerPillContribution {
     pub agent_id: String,
     pub title: String,
     pub icon: Option<PluginIcon>,
+    /// The icon is a component, drawn as [`ComposerSurface::Icon`].
+    #[serde(default)]
+    pub component_icon: bool,
     pub label: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    /// The last press returned a promise that has not settled.
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub behavior: ComposerPillBehavior,
+}
+
+/// What pressing a composer pill, or an item of its menu, does.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ComposerPillBehavior {
+    #[default]
+    Action,
+    Popover,
+    Menu {
+        items: Vec<ComposerPillMenuEntry>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ComposerPillMenuEntry {
+    Separator {
+        id: String,
+    },
+    Item {
+        id: String,
+        title: String,
+        icon: Option<PluginIcon>,
+        hidden: bool,
+        disabled: bool,
+        behavior: ComposerPillBehavior,
+    },
+}
+
+/// A component drawn above the composer of one visible agent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ComposerSurface {
+    /// An `addComposerPillItem` component, by item id.
+    Item { id: String },
+    /// The content its item last passed to `openPopover`.
+    ItemPopover { id: String },
+    /// A pill's component icon, by pill key.
+    Icon { key: String },
+    /// A pill's popover, or that of the menu item at `path`.
+    PillPopover { key: String, path: Vec<String> },
+}
+
+/// A declarative composer pill item, mounted for each visible agent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginComposerPillItem {
+    pub id: String,
+    pub title: String,
 }
 
 /// Owned picker metadata and the serializable shape used by the search RPC.
@@ -104,6 +165,15 @@ pub struct PluginSidebarHeaderItem {
     pub title: String,
 }
 
+/// Part of the line under a workspace's title, on every workspace of the plugin's host.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginWorkspaceRowBadgeItem {
+    pub id: String,
+    pub title: String,
+    /// None when the plugin draws its icon with a component.
+    pub icon: Option<PluginIcon>,
+}
+
 /// Current active contribution snapshot maintained by the worker.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginContributions {
@@ -111,6 +181,8 @@ pub struct PluginContributions {
     pub screens: Vec<PluginScreen>,
     #[serde(default)]
     pub sidebar_header_items: Vec<PluginSidebarHeaderItem>,
+    #[serde(default)]
+    pub workspace_row_badge_items: Vec<PluginWorkspaceRowBadgeItem>,
     #[serde(default)]
     pub settings_screens: Vec<SettingsScreenContribution>,
     #[serde(default)]
@@ -120,6 +192,8 @@ pub struct PluginContributions {
     #[serde(default)]
     pub attachment_sources: Vec<AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
+    #[serde(default)]
+    pub composer_pill_items: Vec<PluginComposerPillItem>,
 }
 
 /// Structured non-fatal or fatal diagnostic emitted by the compatibility runtime.
@@ -177,14 +251,25 @@ pub enum HostComponentKind {
     View,
     Text,
     Pressable,
+    TextInput,
+    Modal,
     Markdown,
     SidebarRow,
     ExternalLink,
     SettingsSection,
+    SettingsCard,
+    SettingsRow,
+    SettingsSelect,
     SettingsAction,
     SettingsSwitch,
     ProviderIcon,
+    Icon,
+    ComposerPill,
+    WorkspaceRowBadge,
 }
+
+/// Synthetic child key carrying a `SettingsSection`'s `trailing` React node to the host renderer.
+pub const SETTINGS_SECTION_TRAILING_KEY: &str = "paseo-settings-section-trailing";
 
 /// One owned UI tree node. Event callbacks are represented only by opaque IDs;
 /// no Boa object or function ever leaves the runtime worker.
@@ -307,12 +392,31 @@ pub enum PluginUiEvent {
     ContributionsChanged {
         contributions: PluginContributions,
     },
+    /// Only composer pills changed: a pill's label may tick several times a second, so this
+    /// does not ask for the other surfaces to render again.
+    ComposerPillsChanged,
+    /// A plugin opened or closed the popover `surface` for one agent's composer.
+    ComposerPopover {
+        surface: ComposerSurface,
+        workspace_id: String,
+        agent_id: String,
+        open: bool,
+    },
+    /// A composer pill's press threw or rejected.
+    ComposerPillFailed {
+        message: String,
+    },
     PanelRendered {
         tree: NeutralUiTree,
     },
     OpenScreenRequested {
         screen_id: String,
         params: BTreeMap<String, String>,
+    },
+    /// `openSettings(screenId)`: open this plugin's settings page on a registered
+    /// settings screen (upstream `navigation.openSettings`), not an `addScreen` route.
+    OpenSettingsRequested {
+        screen_id: String,
     },
     OpenExternalUrlRequested {
         url: String,
@@ -344,18 +448,32 @@ pub enum ConsoleStream {
     Stderr,
 }
 
-/// Snapshot agent shape used by the fixture subscription subset.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// The agent fields plugins read from the agent directory.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PluginAgent {
     pub id: String,
     pub workspace_id: Option<String>,
+    pub provider: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub archived_at: Option<String>,
+    pub parent_agent_id: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    /// The directory entry's `project` placement.
+    #[serde(skip)]
+    pub project: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PluginAgentUpdate {
     Remove { agent_id: String },
-    Upsert { agent: PluginAgent },
+    Upsert { agent: Box<PluginAgent> },
 }
 
 /// Events a host may send for one active `agents.list` subscription.
@@ -603,6 +721,11 @@ pub trait PluginClientHost: Send + Sync + 'static {
         Err("Device settings storage is unavailable".into())
     }
 
+    /// Copies plain text to the client clipboard for `copyText` in the plugin UI kit.
+    fn copy_text(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     fn invoke_rpc(
         &self,
         invocation: RpcInvocation,
@@ -628,6 +751,24 @@ pub trait PluginClientHost: Send + Sync + 'static {
     fn subscribe_rpc(&self, _invocation: RpcInvocation, events: RpcEventSink) {
         events.send(RpcSubscriptionEvent::Closed(Some(
             "RPC subscriptions are unavailable".into(),
+        )));
+    }
+
+    /// Read one timeline page: `options` are the SDK's `timeline.refetch` options.
+    fn fetch_agent_timeline(
+        &self,
+        _operation_id: u64,
+        _agent_id: &str,
+        _options: Value,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        completion.complete(Err(HostCallError::new("Agent timelines are unavailable")));
+    }
+
+    /// Stream one agent's live timeline events until [`Self::cancel_rpc`].
+    fn subscribe_agent_timeline(&self, _operation_id: u64, _agent_id: &str, events: RpcEventSink) {
+        events.send(RpcSubscriptionEvent::Closed(Some(
+            "Agent timelines are unavailable".into(),
         )));
     }
 
@@ -673,6 +814,21 @@ pub(crate) fn emit_diagnostic(shared: &SharedStateHandle, diagnostic: PluginUiDi
     shared
         .events
         .push_back(PluginUiEvent::Diagnostic { diagnostic });
+}
+
+/// Publish composer pills alone. Nothing is sent when a tick left them unchanged.
+pub(crate) fn replace_composer_pills(
+    shared: &SharedStateHandle,
+    pills: Vec<ComposerPillContribution>,
+) {
+    let mut shared = lock_shared(shared);
+    if shared.contributions.composer_pills == pills {
+        return;
+    }
+    shared.contributions.composer_pills = pills;
+    if shared.events.back() != Some(&PluginUiEvent::ComposerPillsChanged) {
+        shared.events.push_back(PluginUiEvent::ComposerPillsChanged);
+    }
 }
 
 pub(crate) fn replace_contributions(

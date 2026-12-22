@@ -1,6 +1,13 @@
-use crate::host::{HostStateHandle, type_error};
-use crate::types::{ConsoleStream, HostComponentKind, NeutralNode, PluginUiEvent, emit_event};
+use crate::host::{
+    HostStateHandle, pop_component_scope, pop_context_value, push_component_scope,
+    push_context_value, type_error,
+};
+use crate::types::{
+    ConsoleStream, HostComponentKind, NeutralNode, PluginUiEvent, SETTINGS_SECTION_TRAILING_KEY,
+    emit_event,
+};
 use boa_engine::object::JsObject;
+use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::property::PropertyKey;
 use boa_engine::{Context, JsError, JsValue, js_string};
@@ -22,6 +29,7 @@ pub(crate) fn neutralize_root(
         context,
         &mut children,
         0,
+        "",
         event_handlers,
     )?;
     Ok(match children.len() {
@@ -40,12 +48,21 @@ pub(crate) fn neutralize_root(
     })
 }
 
+fn child_path(parent: &str, index: usize) -> String {
+    if parent.is_empty() {
+        format!("{index}")
+    } else {
+        format!("{parent}/{index}")
+    }
+}
+
 fn neutralize_child(
     value: JsValue,
     instance_id: u64,
     context: &mut Context,
     output: &mut Vec<NeutralNode>,
     depth: usize,
+    path: &str,
     event_handlers: &mut BTreeMap<u64, JsFunction>,
 ) -> Result<(), JsError> {
     if depth >= MAX_TREE_DEPTH {
@@ -91,38 +108,377 @@ fn neutralize_child(
                 context,
                 output,
                 depth + 1,
+                &child_path(path, index as usize),
                 event_handlers,
             )?;
         }
         return Ok(());
     }
     let type_value = object.get(js_string!("type"), context)?;
+    let props_value = object.get(js_string!("props"), context)?;
     if type_value
         .as_symbol()
         .and_then(|symbol| symbol.description())
         == Some(js_string!("Paseo JSX Fragment"))
     {
-        if let Some(props) = object.get(js_string!("props"), context)?.as_object() {
-            neutralize_child(
-                props.get(js_string!("children"), context)?,
+        neutralize_children_value(
+            props_value
+                .as_object()
+                .and_then(|props| props.get(js_string!("children"), context).ok())
+                .unwrap_or_else(JsValue::undefined),
+            instance_id,
+            context,
+            output,
+            depth + 1,
+            path,
+            event_handlers,
+        )?;
+        return Ok(());
+    }
+    if type_value.is_string() {
+        output.push(neutralize_element(
+            &object,
+            type_value,
+            instance_id,
+            context,
+            depth + 1,
+            path,
+            event_handlers,
+        )?);
+        return Ok(());
+    }
+    if let Some(type_object) = type_value.as_object() {
+        let marker = type_object
+            .get(js_string!("$$typeof"), context)
+            .ok()
+            .and_then(|value| value.as_string().map(|s| s.to_std_string_escaped()));
+        if marker.as_deref() == Some("paseo.context.provider") {
+            let context_id = type_object
+                .get(js_string!("_contextId"), context)?
+                .as_number()
+                .map(|value| value as u64)
+                .ok_or_else(|| type_error("context provider is missing its context ID"))?;
+            let props_object = props_value
+                .as_object()
+                .unwrap_or_else(|| JsObject::with_object_proto(context.intrinsics()));
+            let value = props_object.get(js_string!("value"), context)?;
+            push_context_value(context_id, value, context)?;
+            let children = props_object.get(js_string!("children"), context)?;
+            let result = neutralize_children_value(
+                children,
                 instance_id,
                 context,
                 output,
                 depth + 1,
+                path,
+                event_handlers,
+            );
+            pop_context_value(context);
+            result?;
+            return Ok(());
+        }
+        let callable = match marker.as_deref() {
+            Some("paseo.react.memo") => type_object
+                .get(js_string!("type"), context)?
+                .as_object()
+                .and_then(JsFunction::from_object),
+            Some("paseo.react.forwardRef") => type_object
+                .get(js_string!("render"), context)?
+                .as_object()
+                .and_then(JsFunction::from_object),
+            _ => JsFunction::from_object(type_object.clone()),
+        };
+        if let Some(callable) = callable {
+            let is_forward_ref = marker.as_deref() == Some("paseo.react.forwardRef");
+            let props = props_value
+                .as_object()
+                .map(JsValue::from)
+                .unwrap_or_else(|| JsObject::with_object_proto(context.intrinsics()).into());
+            // A component that returns another component keeps the same path: nest the scope, or
+            // the two would share one list of hooks.
+            let path = &format!("{path}>");
+            let previous = push_component_scope(path.clone(), context)?;
+            let args = if is_forward_ref {
+                let ref_value = props
+                    .as_object()
+                    .and_then(|object| object.get(js_string!("ref"), context).ok())
+                    .unwrap_or_else(JsValue::undefined);
+                vec![props.clone(), ref_value]
+            } else {
+                vec![props]
+            };
+            let result = callable.call(&JsValue::undefined(), &args, context);
+            pop_component_scope(previous, context);
+            let rendered = result?;
+            neutralize_child(
+                rendered,
+                instance_id,
+                context,
+                output,
+                depth + 1,
+                path,
+                event_handlers,
+            )?;
+            return Ok(());
+        }
+        return Err(type_error(
+            "unsupported component type in plugin UI: expected a host or function component",
+        ));
+    }
+    if type_value.as_callable().is_some() {
+        // Callable values that are not objects are unusual, but treat them as components.
+        let props = props_value
+            .as_object()
+            .map(JsValue::from)
+            .unwrap_or_else(|| JsObject::with_object_proto(context.intrinsics()).into());
+        let path = &format!("{path}>");
+        let previous = push_component_scope(path.clone(), context)?;
+        let result =
+            type_value
+                .as_callable()
+                .unwrap()
+                .call(&JsValue::undefined(), &[props], context);
+        pop_component_scope(previous, context);
+        neutralize_child(
+            result?,
+            instance_id,
+            context,
+            output,
+            depth + 1,
+            path,
+            event_handlers,
+        )?;
+        return Ok(());
+    }
+    Err(type_error(
+        "unsupported component type in plugin UI: expected a host or function component",
+    ))
+}
+
+fn neutralize_children_value(
+    value: JsValue,
+    instance_id: u64,
+    context: &mut Context,
+    output: &mut Vec<NeutralNode>,
+    depth: usize,
+    path: &str,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<(), JsError> {
+    if let Some(object) = value.as_object()
+        && object.is_array()
+    {
+        let length = object
+            .get(js_string!("length"), context)?
+            .to_length(context)?;
+        for index in 0..length {
+            neutralize_child(
+                object.get(index, context)?,
+                instance_id,
+                context,
+                output,
+                depth,
+                &child_path(path, index as usize),
                 event_handlers,
             )?;
         }
         return Ok(());
     }
-    output.push(neutralize_element(
-        &object,
-        type_value,
+    neutralize_child(
+        value,
         instance_id,
         context,
-        depth + 1,
+        output,
+        depth,
+        &child_path(path, 0),
         event_handlers,
-    )?);
-    Ok(())
+    )
+}
+
+fn host_component_kind(name: &str) -> Option<HostComponentKind> {
+    Some(match name {
+        "View"
+        | "ScrollView"
+        | "SafeAreaView"
+        | "KeyboardAvoidingView"
+        | "Image"
+        | "FlatList"
+        | "Animated.View"
+        | "SidebarSeparator"
+        | "DocumentFrame"
+        | "HtmlFrame"
+        | "AgentChat"
+        | "Toggle"
+        | "Select"
+        | "Action"
+        | "Combobox"
+        | "StatusBar"
+        | "RefreshControl" => HostComponentKind::View,
+        "Text" | "ActivityIndicator" | "Animated.Text" | "StreamedText" | "Loading"
+        | "Shortcut" => HostComponentKind::Text,
+        "Pressable" | "TouchableOpacity" | "TouchableHighlight" => HostComponentKind::Pressable,
+        "TextInput" | "SettingsInput" => HostComponentKind::TextInput,
+        "Switch" | "SettingsSwitch" => HostComponentKind::SettingsSwitch,
+        "Modal" => HostComponentKind::Modal,
+        "Markdown" => HostComponentKind::Markdown,
+        "SidebarRow" => HostComponentKind::SidebarRow,
+        "ExternalLink" => HostComponentKind::ExternalLink,
+        "SettingsSection" | "SettingsGroup" => HostComponentKind::SettingsSection,
+        "SettingsCard" => HostComponentKind::SettingsCard,
+        "SettingsRow" => HostComponentKind::SettingsRow,
+        "SettingsSelect" => HostComponentKind::SettingsSelect,
+        "SettingsAction" => HostComponentKind::SettingsAction,
+        "ProviderIcon" | "ProjectIcon" => HostComponentKind::ProviderIcon,
+        "Icon" => HostComponentKind::Icon,
+        "ComposerPill" => HostComponentKind::ComposerPill,
+        "WorkspaceRowBadge" => HostComponentKind::WorkspaceRowBadge,
+        _ => return None,
+    })
+}
+
+/// A badge with neither glyph nor label draws nothing; an invalid icon fails the whole item.
+fn neutralize_row_badge(
+    source: &JsObject,
+    key: Option<String>,
+    instance_id: u64,
+    context: &mut Context,
+) -> Result<NeutralNode, JsError> {
+    let text = |name: &str, context: &mut Context| -> Result<Option<String>, JsError> {
+        Ok(source
+            .get(boa_engine::JsString::from(name), context)?
+            .as_string()
+            .map(|value| value.to_std_string_escaped()))
+    };
+    let mut props = BTreeMap::new();
+    if let Some(icon) = crate::host::parse_component_icon(source, context)? {
+        props.insert("icon".to_owned(), serde_json::json!(icon));
+    }
+    let label = text("label", context)?.filter(|label| !label.is_empty());
+    if let Some(label) = &label {
+        props.insert("label".to_owned(), Value::String(label.clone()));
+    }
+    if props.is_empty() {
+        return Ok(NeutralNode::Empty);
+    }
+    if let Some(tone) = text("tone", context)? {
+        props.insert("tone".to_owned(), Value::String(tone));
+    }
+    let accessibility_label = text("accessibilityLabel", context)?.or(label).or_else(|| {
+        let handle = HostStateHandle::get(context).ok()?;
+        let state = handle.0.borrow();
+        let registration = state.instances.get(&instance_id)?.registration_id;
+        let item = state.workspace_row_badge_items.get(&registration)?;
+        Some(item.metadata.title.clone())
+    });
+    Ok(NeutralNode::Element {
+        component: HostComponentKind::WorkspaceRowBadge,
+        key,
+        props,
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        accessibility_label,
+        events: BTreeMap::new(),
+        children: Vec::new(),
+    })
+}
+
+/// A pill's text, state and press. A component icon is drawn into its only child.
+fn neutralize_composer_pill(
+    source: &JsObject,
+    key: Option<String>,
+    instance_id: u64,
+    context: &mut Context,
+    depth: usize,
+    path: &str,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<NeutralNode, JsError> {
+    let mut text = |name: &str| -> Result<Option<String>, JsError> {
+        Ok(source
+            .get(boa_engine::JsString::from(name), context)?
+            .as_string()
+            .map(|value| value.to_std_string_escaped()))
+    };
+    let label = text("label")?.unwrap_or_default();
+    let title = text("title")?
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty());
+    let mut props = BTreeMap::from([("label".to_owned(), Value::String(label.clone()))]);
+    if let Some(title) = &title {
+        props.insert("title".to_owned(), Value::String(title.clone()));
+    }
+    for name in ["disabled", "pending"] {
+        let on = source
+            .get(boa_engine::JsString::from(name), context)?
+            .to_boolean();
+        props.insert(name.to_owned(), Value::Bool(on));
+    }
+    let mut children = Vec::new();
+    if let Some(icon) = crate::host::parse_component_icon(source, context)? {
+        props.insert("icon".to_owned(), serde_json::json!(icon));
+    } else {
+        let icon = source.get(js_string!("icon"), context)?;
+        if crate::host::component_function(&icon, context)?.is_some() {
+            let color = {
+                let handle = HostStateHandle::get(context)?;
+                let state = handle.0.borrow();
+                state
+                    .instances
+                    .get(&instance_id)
+                    .and_then(|instance| instance.input.theme.colors.get("foregroundMuted"))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let attribute = boa_engine::property::Attribute::all();
+            let icon_props = ObjectInitializer::new(context)
+                .property(js_string!("size"), 14, attribute)
+                .property(
+                    js_string!("color"),
+                    boa_engine::JsString::from(color),
+                    attribute,
+                )
+                .build();
+            let element = ObjectInitializer::new(context)
+                .property(js_string!("type"), icon, attribute)
+                .property(js_string!("props"), icon_props, attribute)
+                .build();
+            neutralize_child(
+                element.into(),
+                instance_id,
+                context,
+                &mut children,
+                depth,
+                &child_path(path, 0),
+                event_handlers,
+            )?;
+        }
+    }
+    let mut events = BTreeMap::new();
+    if let Some(press) = source
+        .get(js_string!("onPress"), context)?
+        .as_object()
+        .and_then(JsFunction::from_object)
+    {
+        let id = register_event_handler(instance_id, press, context, event_handlers)?;
+        events.insert("onPress".to_owned(), id);
+    }
+    let accessibility_label = title
+        .or_else(|| Some(label.trim().to_owned()).filter(|label| !label.is_empty()))
+        .or_else(|| {
+            let handle = HostStateHandle::get(context).ok()?;
+            let state = handle.0.borrow();
+            let registration = state.instances.get(&instance_id)?.registration_id;
+            let item = state.composer_pill_items.get(&registration)?;
+            Some(item.metadata.title.clone())
+        });
+    Ok(NeutralNode::Element {
+        component: HostComponentKind::ComposerPill,
+        key,
+        props,
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        accessibility_label,
+        events,
+        children,
+    })
 }
 
 fn neutralize_element(
@@ -131,6 +487,7 @@ fn neutralize_element(
     instance_id: u64,
     context: &mut Context,
     depth: usize,
+    path: &str,
     event_handlers: &mut BTreeMap<u64, JsFunction>,
 ) -> Result<NeutralNode, JsError> {
     let Some(type_name) = type_value.as_string() else {
@@ -139,22 +496,10 @@ fn neutralize_element(
         ));
     };
     let type_name = type_name.to_std_string_escaped();
-    let component = match type_name.as_str() {
-        "View" | "ScrollView" => HostComponentKind::View,
-        "Text" | "ActivityIndicator" => HostComponentKind::Text,
-        "Pressable" => HostComponentKind::Pressable,
-        "Markdown" => HostComponentKind::Markdown,
-        "SidebarRow" => HostComponentKind::SidebarRow,
-        "ExternalLink" => HostComponentKind::ExternalLink,
-        "SettingsSection" => HostComponentKind::SettingsSection,
-        "SettingsAction" => HostComponentKind::SettingsAction,
-        "SettingsSwitch" => HostComponentKind::SettingsSwitch,
-        "ProviderIcon" => HostComponentKind::ProviderIcon,
-        other => {
-            return Err(type_error(format!(
-                "unsupported host component {other:?} in plugin UI"
-            )));
-        }
+    let Some(component) = host_component_kind(&type_name) else {
+        return Err(type_error(format!(
+            "unsupported host component {type_name:?} in plugin UI"
+        )));
     };
     let key_value = object.get(js_string!("key"), context)?;
     let key = key_value
@@ -210,6 +555,20 @@ fn neutralize_element(
                 }
             }
         }
+    }
+    if component == HostComponentKind::ComposerPill {
+        return neutralize_composer_pill(
+            &props_object,
+            key,
+            instance_id,
+            context,
+            depth,
+            path,
+            event_handlers,
+        );
+    }
+    if component == HostComponentKind::WorkspaceRowBadge {
+        return neutralize_row_badge(&props_object, key, instance_id, context);
     }
     if component == HostComponentKind::ProviderIcon {
         let provider = props_object
@@ -276,6 +635,7 @@ fn neutralize_element(
     let mut accessibility_label = None;
     let mut children_values = Vec::new();
     let mut children = Vec::new();
+    let mut trailing_children = Vec::new();
 
     for key_name in props_object.own_property_keys(context)? {
         let name = match &key_name {
@@ -289,7 +649,6 @@ fn neutralize_element(
             continue;
         }
         if component == HostComponentKind::SidebarRow && name == "trailing" {
-            // Commit optional content and its handlers only after the entire subtree succeeds.
             let mut handlers = BTreeMap::new();
             let result = props_object.get(key_name, context).and_then(|value| {
                 neutralize_child(
@@ -298,6 +657,7 @@ fn neutralize_element(
                     context,
                     &mut children,
                     depth,
+                    &child_path(path, 0),
                     &mut handlers,
                 )
             });
@@ -311,18 +671,40 @@ fn neutralize_element(
         let value = props_object.get(key_name, context)?;
         match name.as_str() {
             "children" => children_values.push(value),
-            "style" => merge_style(&value, context, &mut style, 0)?,
+            "style" => merge_style(&value, &props_object, context, &mut style, 0)?,
             "accessibilityRole" => {
                 accessibility_role = value.as_string().map(|value| value.to_std_string_escaped());
             }
             "accessibilityLabel" => {
                 accessibility_label = value.as_string().map(|value| value.to_std_string_escaped());
             }
+            "trailing" if component == HostComponentKind::SettingsSection => {
+                if !value.is_undefined() && !value.is_null() {
+                    let mut nodes = Vec::new();
+                    neutralize_child(
+                        value,
+                        instance_id,
+                        context,
+                        &mut nodes,
+                        depth,
+                        &format!("{path}/trailing"),
+                        event_handlers,
+                    )?;
+                    trailing_children.push(NeutralNode::Element {
+                        component: HostComponentKind::View,
+                        key: Some(SETTINGS_SECTION_TRAILING_KEY.to_owned()),
+                        props: BTreeMap::new(),
+                        style: BTreeMap::new(),
+                        accessibility_role: None,
+                        accessibility_label: None,
+                        events: BTreeMap::new(),
+                        children: nodes,
+                    });
+                }
+            }
             "key" | "ref" => {}
             event_name if event_name.starts_with("on") => {
                 if let Some(function) = value.as_object().and_then(JsFunction::from_object) {
-                    // The desktop dispatches only an opaque ID. Bind the next
-                    // controlled value on this render, regardless of prop order.
                     let function = if component == HostComponentKind::SettingsSwitch
                         && event_name == "onValueChange"
                     {
@@ -365,16 +747,71 @@ fn neutralize_element(
         }
         children_values = vec![js_string!("Loading…").into()];
     }
+    if type_name == "StreamedText"
+        && let Ok(text) = props_object.get(js_string!("text"), context)
+        && !text.is_undefined()
+    {
+        children_values = vec![text];
+    }
+    if type_name == "Image"
+        && let Some(source) = props.get("source")
+    {
+        props.insert("src".into(), source.clone());
+    }
+    if type_name == "TextInput" || type_name == "SettingsInput" {
+        if let Some(placeholder) = props.get("placeholder").cloned() {
+            props.entry("placeholder".to_owned()).or_insert(placeholder);
+        }
+        if props.contains_key("secureTextEntry") {
+            props.insert("secure".into(), props["secureTextEntry"].clone());
+        }
+    }
+    if type_name == "FlatList" {
+        let data = props_object.get(js_string!("data"), context)?.as_object();
+        let render_item = props_object
+            .get(js_string!("renderItem"), context)?
+            .as_object()
+            .and_then(JsFunction::from_object);
+        if let (Some(data), Some(render_item)) = (data, render_item) {
+            if data.is_array() {
+                let length = data
+                    .get(js_string!("length"), context)?
+                    .to_length(context)?;
+                for index in 0..length {
+                    let item = data.get(index, context)?;
+                    let info = ObjectInitializer::new(context)
+                        .property(
+                            js_string!("item"),
+                            item,
+                            boa_engine::property::Attribute::all(),
+                        )
+                        .property(
+                            js_string!("index"),
+                            JsValue::from(index as f64),
+                            boa_engine::property::Attribute::all(),
+                        )
+                        .build();
+                    let rendered =
+                        render_item.call(&JsValue::undefined(), &[info.into()], context)?;
+                    children_values.push(rendered);
+                }
+            } else {
+                children_values.clear();
+            }
+        }
+    }
     for child in children_values {
-        neutralize_child(
+        neutralize_children_value(
             child,
             instance_id,
             context,
             &mut children,
             depth,
+            path,
             event_handlers,
         )?;
     }
+    children.extend(trailing_children);
 
     Ok(NeutralNode::Element {
         component,
@@ -408,24 +845,58 @@ fn register_event_handler(
 
 fn merge_style(
     value: &JsValue,
+    props: &JsObject,
     context: &mut Context,
     result: &mut BTreeMap<String, Value>,
     depth: usize,
 ) -> Result<(), JsError> {
+    if depth >= MAX_TREE_DEPTH {
+        return Err(type_error(
+            "plugin UI style exceeded the neutral depth limit",
+        ));
+    }
+    if let Some(callable) = value.as_callable() {
+        let disabled = props.get(js_string!("disabled"), context)?.to_boolean();
+        let state = ObjectInitializer::new(context)
+            .property(
+                js_string!("pressed"),
+                false,
+                boa_engine::property::Attribute::all(),
+            )
+            .property(
+                js_string!("focused"),
+                false,
+                boa_engine::property::Attribute::all(),
+            )
+            .property(
+                js_string!("hovered"),
+                false,
+                boa_engine::property::Attribute::all(),
+            )
+            .property(
+                js_string!("disabled"),
+                disabled,
+                boa_engine::property::Attribute::all(),
+            )
+            .build();
+        let resolved = callable.call(&JsValue::undefined(), &[state.into()], context)?;
+        return merge_style(&resolved, props, context, result, depth + 1);
+    }
     let Some(object) = value.as_object() else {
         return Ok(());
     };
     if object.is_array() {
-        if depth >= MAX_TREE_DEPTH {
-            return Err(type_error(
-                "plugin UI style exceeded the neutral depth limit",
-            ));
-        }
         let length = object
             .get(js_string!("length"), context)?
             .to_length(context)?;
         for index in 0..length {
-            merge_style(&object.get(index, context)?, context, result, depth + 1)?;
+            merge_style(
+                &object.get(index, context)?,
+                props,
+                context,
+                result,
+                depth + 1,
+            )?;
         }
         return Ok(());
     }

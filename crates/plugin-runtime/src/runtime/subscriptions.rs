@@ -32,9 +32,9 @@ impl Subscriptions {
         let start = context
             .eval(Source::from_bytes(concat!(
                 include_str!("subscriptions.js"),
-                "(",
+                "((",
                 include_str!("abort.js"),
-                ")"
+                ")({}))"
             )))
             .map_err(|error| {
                 PluginError::invalid_bundle(format!("subscription setup failed: {error}"))

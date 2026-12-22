@@ -74,6 +74,7 @@ fn manual_bundle_with_imports(
     );
     RuntimePluginBundle {
         plugin_id: "local-example".to_owned(),
+        requires_node: false,
         server: RuntimeModuleGraph {
             entry: "index.server.ts".to_owned(),
             modules,

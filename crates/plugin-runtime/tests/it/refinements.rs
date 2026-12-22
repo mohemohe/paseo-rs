@@ -1,6 +1,7 @@
 use crate::runtime::compile_source;
-use paseo_plugin_runtime::PluginRuntime;
+use paseo_plugin_runtime::{PluginLogSink, PluginLogStore, PluginRuntime, RuntimePluginBundle};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::Duration;
 
 #[test]
@@ -88,4 +89,147 @@ export default server => {
     let fallback = call(json!({"text":"ok","choice":{"n":0,"key":"fallback"}}));
     assert_eq!(fallback["text"], "ok3");
     assert_eq!(fallback["structuredContent"], json!({"key":"fallback"}));
+}
+
+pub(super) fn start_with_settings(source: &str, settings_directory: &Path) -> PluginRuntime {
+    let bundle = RuntimePluginBundle::from_compiled(&compile_source(source)).unwrap();
+    let store = PluginLogStore::default();
+    PluginRuntime::start_bundle_with_settings(
+        bundle,
+        PluginLogSink::memory(store.clone()),
+        store,
+        Some(settings_directory.to_path_buf()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn expanded_zod_settings_hooks_and_abort_controller() {
+    let settings_root = tempfile::tempdir().unwrap();
+    let runtime = start_with_settings(
+        r#"
+import { z } from "zod";
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
+export default server => {
+  if (z.record(z.string(), z.number()).parse({a: 1}).a !== 1) throw Error("record");
+  const du = z.discriminatedUnion("kind", [
+    z.object({kind: z.literal("a"), n: z.number()}),
+    z.object({kind: z.literal("b")}),
+  ]);
+  if (du.parse({kind: "a", n: 2}).n !== 2) throw Error("discriminatedUnion");
+  if (z.enum(["x", "y"]).safeParse("z").success) throw Error("enum");
+  if (z.tuple([z.string(), z.number()]).parse(["a", 1])[1] !== 1) throw Error("tuple");
+  if (z.string().trim().min(2).parse("  hi  ") !== "hi") throw Error("trim");
+  if (z.string().email().safeParse("bad").success) throw Error("email");
+  if (z.string().url().safeParse("relative").success) throw Error("url");
+  if (z.number().int().positive().parse(2) !== 2) throw Error("positive");
+  if (z.coerce.number().parse("42") !== 42) throw Error("coerce");
+  if (z.preprocess(v => String(v), z.string()).parse(5) !== "5") throw Error("preprocess");
+  if (z.string().transform(v => v.length).parse("abc") !== 3) throw Error("transform");
+  if (z.strictObject({a: z.number()}).safeParse({a: 1, b: 2}).success) throw Error("strict");
+  if (z.object({a: z.number()}).passthrough().parse({a: 1, b: 2}).b !== 2) throw Error("passthrough");
+  if (z.object({a: z.string()}).extend({b: z.number()}).parse({a: "x", b: 2}).b !== 2) throw Error("extend");
+  if (z.lazy(() => z.string()).parse("x") !== "x") throw Error("lazy");
+  if (!z.custom(v => v === 7).safeParse(7).success) throw Error("custom");
+  if (z.literal([401, 403]).parse(403) !== 403) throw Error("literal array");
+
+  const controller = new AbortController();
+  let seen = null;
+  controller.signal.addEventListener("abort", () => { seen = controller.signal.reason; });
+  const reason = new Error("stop");
+  controller.abort(reason);
+  if (!controller.signal.aborted || controller.signal.reason !== reason || seen !== reason)
+    throw Error("abort listener failed");
+  try { controller.signal.throwIfAborted(); throw Error("missing throw"); }
+  catch (error) { if (error !== reason) throw error; }
+  if (!AbortSignal.abort().aborted) throw Error("AbortSignal.abort failed");
+
+  const settings = server.registerSettings(defineSettings({
+    id: "prefs", scope: "host", version: 1,
+    schema: z.object({
+      title: z.string().default("Default"),
+      count: z.number().int().positive().default(1),
+    }),
+  }));
+  server.handle(defineRpc({
+    name: "check",
+    input: z.object({ value: z.coerce.number() }),
+    output: z.object({ value: z.number(), title: z.string() }),
+  }), async (input) => {
+    const state = await settings.read();
+    if (state.status !== "ready") throw Error("settings read");
+    return { value: input.value, title: state.values.title };
+  });
+  server.addHook("agent.create.after", async ({agent}) => {
+    if (agent.id !== "a") throw Error("hook");
+  });
+  server.addHook("workspace.archive.before", async ({workspace}) => ({warnings: ["w:" + workspace.id]}));
+  return () => {};
+};
+"#,
+        settings_root.path(),
+    );
+    assert!(
+        runtime
+            .lifecycle_capabilities()
+            .hooks
+            .contains(&"agent.create.after".to_owned())
+    );
+    assert!(
+        runtime
+            .lifecycle_capabilities()
+            .hooks
+            .contains(&"workspace.archive.before".to_owned())
+    );
+    assert_eq!(
+        runtime
+            .invoke("check", json!({"value": "7"}))
+            .unwrap()
+            .unwrap(),
+        json!({"value": 7, "title": "Default"})
+    );
+    assert_eq!(
+        runtime
+            .invoke_hook(
+                "agent.create.after",
+                json!({"agent": {"id": "a"}}),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        runtime
+            .invoke_hook(
+                "workspace.archive.before",
+                json!({"workspace": {"id": "w"}}),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        Some(json!({"warnings": ["w:w"]}))
+    );
+    let read = runtime
+        .invoke("settings.prefs.read", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read["status"], "ready");
+    assert_eq!(read["revision"], "missing");
+    assert_eq!(read["values"], json!({"title": "Default", "count": 1}));
+    let saved = runtime
+        .invoke(
+            "settings.prefs.write",
+            json!({"revision": "missing", "values": {"title": "Hi", "count": 2}}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(saved["values"], json!({"title": "Hi", "count": 2}));
+    assert_eq!(
+        runtime
+            .invoke("check", json!({"value": "3"}))
+            .unwrap()
+            .unwrap()["title"],
+        "Hi"
+    );
+    runtime.shutdown().unwrap();
 }

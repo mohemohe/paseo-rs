@@ -174,7 +174,7 @@ fn compile_test_plugin(
 }
 
 #[test]
-fn rejects_invalid_manifest_id_and_legacy_requirements() {
+fn rejects_invalid_manifest_id_and_accepts_legacy_requirements() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("plugin");
     fs::create_dir_all(&root).unwrap();
@@ -186,11 +186,13 @@ fn rejects_invalid_manifest_id_and_legacy_requirements() {
     ));
 
     write_file(&root, "paseo-plugin.json", r#"{"id":"local-example"}"#);
-    let error = compile_directory(&root, None).unwrap_err();
-    assert!(matches!(
-        error,
-        CompileError::Manifest(manifest) if manifest.kind == ManifestErrorKind::LegacyRequirements
-    ));
+    write_file(
+        &root,
+        "index.server.ts",
+        "export default function contribute() {}\n",
+    );
+    let compiled = compile_directory(&root, None).expect("legacy manifest must compile");
+    assert!(compiled.manifest.requirements.is_none());
 }
 
 #[cfg(unix)]
@@ -378,7 +380,7 @@ fn rejects_inline_import_type_path_escape() {
 }
 
 #[test]
-fn rejects_unknown_npm_and_node_imports() {
+fn rejects_unknown_npm_but_allows_node_imports_in_server_modules() {
     let temporary = write_plugin(&[(
         "index.server.ts",
         "import value from 'left-pad';\nexport { value };\n",
@@ -391,13 +393,40 @@ fn rejects_unknown_npm_and_node_imports() {
 
     let temporary = write_plugin(&[(
         "index.server.ts",
-        "import fs from 'node:fs';\nexport { fs };\n",
+        "import fs from 'node:fs';\nexport default function contribute() { return fs; }\n",
     )]);
-    let error = compile_test_plugin(&temporary).unwrap_err();
-    assert!(matches!(
-        error,
-        CompileError::UnsupportedModule(unsupported) if unsupported.kind == UnsupportedModuleKind::NodeBuiltin
-    ));
+    let compiled =
+        compile_test_plugin(&temporary).expect("node builtins are available to server plugins");
+    assert!(
+        compiled
+            .server
+            .as_ref()
+            .unwrap()
+            .entry_module()
+            .unwrap()
+            .imports
+            .contains(&ModuleSpecifier::Host("node:fs".to_owned()))
+    );
+}
+
+#[test]
+fn resolves_typescript_esm_javascript_specifiers_to_authored_ts_files() {
+    let temporary = write_plugin(&[
+        (
+            "index.server.ts",
+            "import { value } from './server/value.js';\nexport default function contribute() { return value; }\n",
+        ),
+        ("server/value.ts", "export const value = 1;\n"),
+    ]);
+    let compiled = compile_test_plugin(&temporary).expect("TS .js specifier resolves to .ts");
+    assert!(
+        compiled
+            .server
+            .as_ref()
+            .unwrap()
+            .modules
+            .contains_key(&ModuleSpecifier::Local("server/value.ts".to_owned()))
+    );
 }
 
 #[test]
@@ -419,6 +448,41 @@ fn rejects_commonjs_and_computed_dynamic_import() {
         (
             "index.server.ts",
             "export async function load(path: string) { return import(path); }\n",
+        ),
+        ("server/value.ts", "export const value = 1;\n"),
+    ]);
+    let error = compile_test_plugin(&temporary).unwrap_err();
+    assert!(matches!(
+        error,
+        CompileError::UnsupportedModule(unsupported) if unsupported.kind == UnsupportedModuleKind::DynamicImport
+    ));
+}
+
+#[test]
+fn accepts_const_string_dynamic_import_but_rejects_mutable_binding() {
+    let temporary = write_plugin(&[
+        (
+            "index.server.ts",
+            "const specifier = './server/value';\nexport default async function load() { return import(specifier); }\n",
+        ),
+        ("server/value.ts", "export const value = 1;\n"),
+    ]);
+    let compiled = compile_test_plugin(&temporary).expect("const string import compiles");
+    assert!(
+        compiled
+            .server
+            .as_ref()
+            .unwrap()
+            .entry_module()
+            .unwrap()
+            .imports
+            .contains(&ModuleSpecifier::Local("server/value.ts".to_owned()))
+    );
+
+    let temporary = write_plugin(&[
+        (
+            "index.server.ts",
+            "let specifier = './server/value';\nexport default async function load() { return import(specifier); }\n",
         ),
         ("server/value.ts", "export const value = 1;\n"),
     ]);
@@ -1253,7 +1317,6 @@ fn skips_svg_when_probing_and_rejects_other_assets() {
         ("./icons", UnsupportedModuleKind::MissingRelative),
         ("./icon.png", UnsupportedModuleKind::UnsupportedExtension),
         ("./icon.css", UnsupportedModuleKind::UnsupportedExtension),
-        ("./icon.json", UnsupportedModuleKind::UnsupportedExtension),
     ] {
         let temporary = write_plugin(&[
             (
@@ -1274,6 +1337,31 @@ fn skips_svg_when_probing_and_rejects_other_assets() {
             "{error:?}"
         );
     }
+}
+
+#[test]
+fn compiles_explicit_json_imports_as_default_values() {
+    let temporary = write_plugin(&[
+        (
+            "index.client.ts",
+            "export { default } from './client/main';",
+        ),
+        (
+            "client/main.ts",
+            "import data from './data.json'; export default data;",
+        ),
+        ("client/data.json", r#"{"title":"Hello","count":2}"#),
+    ]);
+    let compiled = compile_test_plugin(&temporary).expect("JSON imports compile");
+    let client = compiled.client.as_ref().unwrap();
+    let module = client
+        .modules
+        .get(&ModuleSpecifier::Local("client/data.json".to_owned()))
+        .expect("JSON module is part of the graph");
+    assert_eq!(
+        module.source,
+        r#"export default {"title":"Hello","count":2};"#
+    );
 }
 
 fn client_factory(files: &[(&str, &str)]) -> String {

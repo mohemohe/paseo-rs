@@ -588,9 +588,9 @@ pub struct PluginManifest {
     pub description: Option<String>,
     pub icon: Option<String>,
     pub media: Option<Vec<PluginMedia>>,
-    /// Strict upstream requirements object. The compiler accepts only modern
-    /// manifests with an explicit `paseo` requirement; absence is reported as
-    /// a legacy-manifest error rather than silently using `<0.8.0`.
+    /// Strict upstream requirements object. Legacy manifests without an
+    /// explicit `paseo` requirement are accepted and keep `requirements` as
+    /// parsed so callers can treat them as pre-0.8-compatible plugins.
     pub requirements: Option<PluginRequirements>,
     /// Validated build argv arrays. They are metadata for acquisition systems;
     /// this compiler never executes them.
@@ -914,7 +914,7 @@ fn manifest_kind_message(kind: &ManifestErrorKind) -> String {
             message,
         } => format!("invalid requirements.{field} {value:?}: {message}"),
         ManifestErrorKind::LegacyRequirements => {
-            "missing requirements.paseo; legacy pre-0.8 plugins are unsupported".to_owned()
+            "missing requirements.paseo; legacy pre-0.8 plugin".to_owned()
         }
         ManifestErrorKind::ExpectedIdMismatch { expected, actual } => {
             format!("manifest id {actual} does not match expected id {expected}")

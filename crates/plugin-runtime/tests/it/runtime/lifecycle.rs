@@ -99,12 +99,11 @@ fn lifecycle_errors() {
             .contains("timed out")
     );
     let unsupported = PluginRuntime::start_bundle(manual_bundle(
-        r#"export default server => { server.addHook("agent.create.before", () => {}); return () => {}; }"#,
+        r#"export default server => { server.addHook("unknown.hook", () => {}); return () => {}; }"#,
     )).unwrap_err();
     assert!(
-        unsupported
-            .to_string()
-            .contains("unsupported in the Boa server runtime")
+        unsupported.to_string().contains("Unknown lifecycle hook"),
+        "{unsupported}"
     );
     let error = PluginRuntime::start_bundle(manual_bundle(
         r#"
