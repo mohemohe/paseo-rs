@@ -300,14 +300,14 @@ async fn exercise_usage() {
     daemon.shutdown().await.unwrap();
 }
 
+// Imports nothing that needs Node.js: registering a usage source must select the Node host.
 const PLUGIN_SOURCES: &str = r#"
-import { existsSync } from "node:fs";
 import { z } from "zod";
 export default function contribute(server) {
   let fetches = 0;
   const available = usedPct => ({
     status: "available",
-    planLabel: existsSync(".") ? "Team" : "none",
+    planLabel: "Team",
     windows: [{ id: "month", label: "Month", usedPct, remainingPct: 100 - usedPct }]
   });
   server.registerUsageSource({

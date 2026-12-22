@@ -655,7 +655,7 @@ fn worker_main(
                 }
             }
             ControlMessage::Announce(sink) => {
-                let (plugin_id, methods, lifecycle, providers, usage_sources, tunnel_providers) = {
+                let (plugin_id, methods, lifecycle, providers, tunnel_providers) = {
                     let mut state = worker.state.0.borrow_mut();
                     state.lifecycle_sink = Some(sink.clone());
                     let lifecycle = state
@@ -668,7 +668,6 @@ fn worker_main(
                         state.method_descriptors(),
                         lifecycle,
                         state.provider_metadata.clone(),
-                        state.usage_source_metadata.clone(),
                         state.tunnel_provider_metadata.clone(),
                     )
                 };
@@ -677,7 +676,8 @@ fn worker_main(
                     methods,
                     lifecycle,
                     providers,
-                    usage_sources,
+                    // This runtime cannot answer usage calls, so it must not offer the sources.
+                    usage_sources: Vec::new(),
                     tunnel_providers,
                 });
             }
