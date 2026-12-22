@@ -4619,6 +4619,10 @@ fn expanded_zod_schemas_parse_in_client_runtime() {
             if (z.string().trim().min(2).parse("  hi  ") !== "hi") throw new Error("trim");
             if (z.string().email().safeParse("bad").success) throw new Error("email");
             if (z.string().url().safeParse("relative").success) throw new Error("url");
+            const uri = z.string().regex(/^(?:https:\/\/|data:image[/]png,)/);
+            if (!uri.safeParse("https://paseo.sh").success) throw new Error("regex escaped slash");
+            if (!uri.safeParse("data:image/png,").success) throw new Error("regex slash");
+            if (uri.safeParse("http://paseo.sh").success) throw new Error("regex mismatch");
             if (z.number().int().positive().parse(2) !== 2) throw new Error("positive");
             if (z.coerce.number().parse("42") !== 42) throw new Error("coerce");
             if (z.preprocess(v => String(v), z.string()).parse(5) !== "5") throw new Error("preprocess");

@@ -121,6 +121,8 @@ export default server => {
   if (z.tuple([z.string(), z.number()]).parse(["a", 1])[1] !== 1) throw Error("tuple");
   if (z.string().trim().min(2).parse("  hi  ") !== "hi") throw Error("trim");
   if (z.string().email().safeParse("bad").success) throw Error("email");
+  if (!z.string().regex(/^https:\/\//).safeParse("https://paseo.sh").success)
+    throw Error("regex escaped slash");
   if (z.string().url().safeParse("relative").success) throw Error("url");
   if (z.number().int().positive().parse(2) !== 2) throw Error("positive");
   if (z.coerce.number().parse("42") !== 42) throw Error("coerce");

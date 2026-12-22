@@ -858,6 +858,9 @@ fn z_regex(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<
             .as_object()
             .and_then(|object| object.get(js_string!("source"), context).ok())
             .and_then(|source| source.as_string().map(|s| s.to_std_string_escaped()))
+            // Boa puts a backslash before every `/` of the source, even one the literal
+            // already escaped, so `\/` would otherwise come back as `\\/`.
+            .map(|source| source.replace(r"\/", "/"))
             .ok_or_else(|| type_error("regex expects a pattern string or RegExp"))?,
         None => return Err(type_error("regex expects a pattern")),
     };
