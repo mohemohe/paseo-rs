@@ -162,6 +162,7 @@ fn two_host_state() -> State {
         name: "Local".into(),
         root_path: "/src/local".into(),
         view_key: "local-view-key".into(),
+        non_git: false,
     }];
     state.host_directories.insert(
         "remote".into(),
@@ -181,6 +182,7 @@ fn two_host_state() -> State {
                 name: "Remote".into(),
                 root_path: "/src/remote".into(),
                 view_key: "remote-view-key".into(),
+                non_git: false,
             }],
             loaded: true,
         },
@@ -567,6 +569,7 @@ fn rows_with_the_same_workspace_id_on_two_hosts_keep_distinct_keys() {
         name: "Local".into(),
         root_path: "/src/local".into(),
         view_key: "local-view-key".into(),
+        non_git: false,
     }];
     state.host_directories.insert(
         "remote".into(),
@@ -586,6 +589,7 @@ fn rows_with_the_same_workspace_id_on_two_hosts_keep_distinct_keys() {
                 name: "Remote".into(),
                 root_path: "/src/remote".into(),
                 view_key: "remote-view-key".into(),
+                non_git: false,
             }],
             loaded: true,
         },

@@ -1265,6 +1265,7 @@ pub(crate) fn project_infos<'a>(
                     name: custom_or(&project.project_custom_name, &project.project_display_name),
                     root_path: project.project_root_path.clone(),
                     view_key: String::new(),
+                    non_git: project.project_kind != paseo_protocol::ProjectKind::Git,
                 },
                 project.project_key.as_deref(),
             ));
@@ -1281,6 +1282,7 @@ pub(crate) fn project_infos<'a>(
                     ),
                     root_path: workspace.project_root_path.clone(),
                     view_key: String::new(),
+                    non_git: false,
                 },
                 None,
             ));
@@ -1302,7 +1304,7 @@ pub(crate) fn project_infos<'a>(
         .collect()
 }
 
-fn custom_or(custom: &OptionalNullable<String>, display: &str) -> String {
+pub(crate) fn custom_or(custom: &OptionalNullable<String>, display: &str) -> String {
     custom
         .as_value()
         .filter(|name| !name.trim().is_empty())

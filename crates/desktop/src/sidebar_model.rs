@@ -338,6 +338,8 @@ pub struct ProjectInfo {
     /// Upstream's project view key (`projectKey` when it is unique on the host, else
     /// `["<serverId>","<projectId>"]`), which seeds the avatar colour. Empty when unknown.
     pub view_key: String,
+    /// The daemon listed the project as a plain directory, which has no worktrees.
+    pub non_git: bool,
 }
 
 /// One project block of the sidebar.
@@ -362,6 +364,7 @@ impl ProjectGroup<'_> {
             name: self.name.clone(),
             root_path: self.root_path.clone(),
             view_key: self.avatar_key.clone(),
+            non_git: false,
         }
     }
 }
@@ -1439,6 +1442,7 @@ mod tests {
             name: String::new(),
             root_path: "/src/zzz-empty".to_owned(),
             view_key: String::new(),
+            non_git: false,
         }];
         let groups = sidebar_groups(&rows, &extra);
         assert_eq!(ids(&groups.pinned), ["second", "first"]);

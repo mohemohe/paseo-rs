@@ -112,14 +112,15 @@ async fn add_project_suggests_and_registers_empty_projects() {
     assert_eq!(std::path::Path::new(&recent[0].root_path), cwd);
 
     let register = |action, name: &str| {
-        let AddProjectResult::Added(id) = request(action).unwrap() else {
-            panic!("expected a project id")
+        let AddProjectResult::Added(added) = request(action).unwrap() else {
+            panic!("expected a project")
         };
+        assert_eq!(added.name, name);
         wait_for(&bridge, |event| match event {
             BridgeEvent::Projects { projects } => sidebar_groups(&[], &projects)
                 .projects
                 .iter()
-                .any(|project| project.key == id && project.name == name)
+                .any(|project| project.key == added.id && project.name == name)
                 .then_some(()),
             BridgeEvent::Directory { workspaces } => {
                 assert!(workspaces.is_empty());

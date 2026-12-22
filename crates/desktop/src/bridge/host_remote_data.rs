@@ -345,6 +345,7 @@ async fn read_directory(
             name: project.name,
             root_path: project.root_path,
             view_key: project.view_key,
+            non_git: project.non_git,
         })
         .collect();
     let lang = lang.get();

@@ -63,7 +63,7 @@ fn search(state: &State) -> Option<Search> {
                 .map(|a| &a.config.cwd)
         })
         .filter(|path| !path.trim().is_empty())
-        .unwrap_or(&state.selected_workspace()?.path)
+        .or_else(|| Some(&state.selected_workspace()?.path))?
         .clone();
     let draft = if owner.is_draft() && token.kind == Kind::Command {
         let view = controls_view(state)?;

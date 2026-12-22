@@ -212,19 +212,14 @@ pub(crate) fn finish_workspace_pin(state: &mut State, workspace_id: &str, error:
     }
 }
 
-fn added_project(state: &State) -> Option<&ProjectInfo> {
-    let id = state.selected_project.as_ref().or_else(|| {
-        state
-            .initial_project
-            .as_ref()
-            .map(|target| &target.project_id)
-    })?;
-    state.projects.iter().find(|p| p.id == *id)
+fn opened_project(state: &State) -> Option<&ProjectInfo> {
+    let target = state.initial_project.as_ref()?;
+    state.projects.iter().find(|p| p.id == target.project_id)
 }
 
-/// Prefer the just-added or newly opened empty project until a workspace is selected.
+/// Prefer the newly opened empty project until a workspace is selected.
 pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
-    if let Some(project) = added_project(state) {
+    if let Some(project) = opened_project(state) {
         return Some(project.clone());
     }
     if state.initial_project.is_some() {
@@ -256,33 +251,23 @@ fn project_of(workspace: &Workspace) -> ProjectInfo {
             workspace.project_root_path.clone()
         },
         view_key: String::new(),
+        non_git: false,
     }
 }
 
 /// The sidebar's + and ⌘N open upstream's New workspace form for the current project, where the
-/// user picks the isolation. A project that was just added has no workspace to show the form in,
-/// so its first one is created directly.
+/// user picks the isolation.
 pub(crate) fn new_workspace(state: &mut State) {
-    if state.creating_workspace.is_some() {
-        return;
-    }
     match current_project(state) {
-        Some(project) if added_project(state).is_none() => new_workspace_in(state, project),
-        Some(project) => create_workspace_in_project(state, &project.id, &project.root_path),
+        Some(project) => new_workspace_in(state, project),
         None => add_project(state),
     }
 }
 
-/// Upstream opens the form with the project chosen. It needs a workspace to hold its tab, so
-/// without one the workspace is created in the project directory at once.
+/// Upstream opens the form with the project chosen.
 pub(crate) fn new_workspace_in(state: &mut State, project: ProjectInfo) {
-    if state.creating_workspace.is_some() {
-        return;
-    }
-    if state.selected_workspace().is_some() {
+    if state.creating_workspace.is_none() {
         crate::composer::open_workspace_form(state, project);
-    } else {
-        create_workspace_in_project(state, &project.id, &project.root_path);
     }
 }
 

@@ -495,6 +495,7 @@ fn host_label_follows_the_host_row_item_switch() {
             name: "Local".into(),
             root_path: "/src/local".into(),
             view_key: "local-view-key".into(),
+            non_git: false,
         }];
         state.host_directories.insert(
             "remote".into(),
@@ -514,6 +515,7 @@ fn host_label_follows_the_host_row_item_switch() {
                     name: "Remote".into(),
                     root_path: "/src/remote".into(),
                     view_key: "remote-view-key".into(),
+                    non_git: false,
                 }],
                 loaded: true,
             },
@@ -681,11 +683,17 @@ fn live_pin_sends_the_request_and_waits_for_the_daemon() {
 }
 
 #[test]
-fn project_new_workspace_creates_in_that_project_and_opens_a_draft() {
+fn a_workspace_created_in_a_project_opens_a_draft() {
     let mut state = State::default();
     state.selected_workspace.clear();
     let mut rt = runtime(state);
-    rt.click("project-proj-awayuki-new-workspace");
+    rt.update(|state, _| {
+        sidebar_actions::create_workspace_in_project(
+            state,
+            "proj-awayuki",
+            "/workspaces/awayuki-desktop",
+        )
+    });
     assert!(
         rt.state
             .outgoing_actions
@@ -702,7 +710,6 @@ fn project_new_workspace_creates_in_that_project_and_opens_a_draft() {
         ActiveTab::Other(WorkspaceTab::NewAgent { .. })
     ));
 
-    // A project's ghost row creates in that project.
     rt.update(|state, _| {
         sidebar_actions::create_workspace_in_project(state, "proj-saidebar", "/workspaces/saidebar")
     });
@@ -799,6 +806,7 @@ fn a_projects_new_workspace_button_opens_the_form_for_that_project() {
             name: "saidebar".into(),
             root_path: "/workspaces/saidebar".into(),
             view_key: String::new(),
+            non_git: false,
         });
     }
     let mut rt = runtime(state);
@@ -817,11 +825,17 @@ fn a_projects_new_workspace_button_opens_the_form_for_that_project() {
 }
 
 #[test]
-fn live_new_workspace_sends_create_and_opens_it_once_listed() {
+fn live_workspace_creation_opens_it_once_listed() {
     let (mut state, received) = live_state();
     state.selected_workspace.clear();
     let mut rt = runtime(state);
-    rt.click("project-proj-awayuki-new-workspace");
+    rt.update(|state, _| {
+        sidebar_actions::create_workspace_in_project(
+            state,
+            "proj-awayuki",
+            "/workspaces/awayuki-desktop",
+        )
+    });
     match received.try_recv() {
         Ok(BridgeCommand::CreateWorkspace { project_id, path }) => {
             assert_eq!(project_id.as_deref(), Some("proj-awayuki"));
@@ -5521,6 +5535,7 @@ fn sidebar_lists_workspaces_from_other_hosts_with_their_server_id() {
         name: "Local".into(),
         root_path: "/src/local".into(),
         view_key: "local-view-key".into(),
+        non_git: false,
     }];
     state.host_directories.insert(
         "remote".into(),
@@ -5540,6 +5555,7 @@ fn sidebar_lists_workspaces_from_other_hosts_with_their_server_id() {
                 name: "Remote".into(),
                 root_path: "/src/remote".into(),
                 view_key: "remote-view-key".into(),
+                non_git: false,
             }],
             loaded: true,
         },

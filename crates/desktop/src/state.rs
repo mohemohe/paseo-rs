@@ -2344,7 +2344,6 @@ pub struct State {
     pub merge_toast: Option<(String, Option<f64>)>,
     pub git_actions: BTreeMap<String, GitActionState>,
     pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
-    pub(crate) selected_project: Option<String>,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
     pub setup: SetupState,
@@ -2805,12 +2804,14 @@ impl Default for State {
                     name: "saidebar".to_owned(),
                     root_path: "/workspaces/saidebar".to_owned(),
                     view_key: String::new(),
+                    non_git: false,
                 },
                 ProjectInfo {
                     id: "proj-darwind".to_owned(),
                     name: "darwind".to_owned(),
                     root_path: "/workspaces/darwind".to_owned(),
                     view_key: String::new(),
+                    non_git: false,
                 },
             ],
             expanded_groups: BTreeSet::new(),
@@ -2839,7 +2840,6 @@ impl Default for State {
             merge_toast: None,
             git_actions: BTreeMap::new(),
             add_project_dialog: None,
-            selected_project: None,
             editors: mock_editors(),
             setup: SetupState::default(),
             server_info: None,
@@ -4246,11 +4246,15 @@ impl State {
             self.selected_workspace = id;
             self.initial_project = None;
         }
-        let selection_valid = !restoring
-            && self
-                .selected_workspace_tabs()
-                .iter()
-                .any(|s| s.listed_agent() == Some(self.selected_agent.as_str()));
+        // The form stays until its agent is created, and then until the new workspace is listed.
+        let form = self.standalone_form()
+            || self.selected_workspace.is_empty() && self.compose.pending_selection.is_some();
+        let selection_valid = form
+            || !restoring
+                && self
+                    .selected_workspace_tabs()
+                    .iter()
+                    .any(|s| s.listed_agent() == Some(self.selected_agent.as_str()));
         if !selection_valid {
             if let Some(workspace) = self
                 .workspaces
@@ -4272,9 +4276,8 @@ impl State {
                 self.selected_agent.clear();
             }
         }
-        if restoring
-            || self.selected_workspace != previous_workspace
-            || self.selected_workspace().is_none()
+        if self.selected_workspace != previous_workspace
+            || !form && (restoring || self.selected_workspace().is_none())
         {
             // Another workspace's tab with the same identity must not become active, and a
             // menu of the workspace that went away must not reopen with the next one.
@@ -5625,8 +5628,9 @@ impl State {
             .collect::<BTreeSet<_>>();
         self.layout.dirty = true;
         self.layout.visits.retain(|id| workspace_ids.contains(id));
+        let form = self.standalone_form();
         self.workspace_tabs
-            .retain(|id, _| workspace_ids.contains(id));
+            .retain(|id, _| workspace_ids.contains(id) || (form && id.is_empty()));
         self.prune_workspace_browsers(false);
         let mut focus_changed = false;
         let mut promoted = false;
@@ -5909,9 +5913,32 @@ impl State {
 
     /// The composer the main pane shows: the remote agent's, a draft tab's, the selected
     /// agent's, or a workspace without agents' draft.
+    /// Makes room for the New workspace form, which the first directory must not replace with
+    /// the last session's workspace.
+    pub(crate) fn leave_workspace(&mut self) {
+        self.close_remote_agent();
+        self.selected_workspace.clear();
+        self.initial_project = None;
+        self.layout.explicit = true;
+    }
+
+    /// Whether the New workspace form is open without a workspace to hold its tab.
+    pub(crate) fn standalone_form(&self) -> bool {
+        self.selected_workspace.is_empty()
+            && matches!(
+                self.active_tab,
+                ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+            )
+    }
+
     pub(crate) fn selected_composer_key(&self) -> Option<ComposerDraftKey> {
         if let Some(view) = &self.remote_agent {
             return Some(ComposerDraftKey::remote(&view.server_id, &view.agent_id));
+        }
+        if let ActiveTab::Other(WorkspaceTab::NewWorkspace { id }) = &self.active_tab
+            && self.standalone_form()
+        {
+            return Some(ComposerDraftKey::draft_tab("", *id));
         }
         let workspace = self.selected_workspace()?;
         if self.compose.pending_selection.is_some() {
@@ -6853,7 +6880,6 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
         state.close_remote_agent();
-        state.selected_project = None;
         state.initial_project = None;
         state.layout.explicit = true;
         state
@@ -6890,7 +6916,6 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
     if exists && !state.pending_archives.contains_key(agent_id) {
         state.close_remote_agent();
         state.attention.request_focus();
-        state.selected_project = None;
         state.initial_project = None;
         state.compose.pending_selection = None;
         state.remember_workspace_tab();
@@ -8029,7 +8054,6 @@ fn reset_displayed_host(state: &mut State) {
     state.projects_loaded = false;
     state.workspace_tabs.clear();
     state.initial_project = None;
-    state.selected_project = None;
     state.open_created_workspace = None;
     state.creating_workspace = None;
     state.pending_archives.clear();
@@ -8491,7 +8515,8 @@ pub(crate) fn close_settings(state: &mut State) {
 pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     state.history_controls.reopening = None;
     state.open_menu = None;
-    if state.selected_workspace().is_none() {
+    let form = matches!(tab, WorkspaceTab::NewWorkspace { .. });
+    if state.selected_workspace().is_none() && !form {
         return;
     }
     let layout = state
@@ -8581,7 +8606,11 @@ pub(crate) fn open_new_agent_tab(state: &mut State) {
 }
 
 pub(crate) fn open_draft_tab(state: &mut State, draft: Option<composer::DraftConfig>) {
-    if state.selected_workspace().is_none() {
+    let form = draft
+        .as_ref()
+        .and_then(|draft| draft.fork.as_ref())
+        .is_some_and(|setup| setup.new_workspace.is_some());
+    if state.selected_workspace().is_none() && !form {
         state.open_menu = None;
         return;
     }

@@ -61,6 +61,17 @@ pub(super) fn main_pane(
         if let Some(error) = &state.visible_error {
             pane.push_child(error_banner(error, t));
         }
+        if state.standalone_form() {
+            return pane.child(draft_pane(
+                state,
+                None,
+                "new-workspace-form",
+                tr(lang, NEW_WORKSPACE),
+                t,
+                chrome,
+                layer,
+            ));
+        }
         return pane.child(empty_state(
             None,
             "empty-session",

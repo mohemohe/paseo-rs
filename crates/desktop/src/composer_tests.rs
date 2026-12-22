@@ -243,6 +243,106 @@ fn fork_workspace_submits_source_checkout_and_selects_destination_in_either_orde
     }
 }
 
+/// The first project of a host has no workspace whose tab strip could hold the form.
+#[test]
+fn an_added_project_opens_the_form_without_a_workspace() {
+    let (mut state, received) = live_state();
+    let listed = state.workspaces[0].clone();
+    state.replace_live_workspaces(Vec::new());
+    state.projects.clear();
+    state.compose.catalog_key = Some(selected_catalog(&state));
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: std::collections::BTreeSet::from(["projectAdd".to_owned()]),
+        ..Default::default()
+    });
+    let mut rt = runtime(state);
+    rt.update(|state, _| crate::view::add_project::open(state));
+    rt.update(|state, _| crate::view::add_project::submit_path(state, "/repo"));
+    let reply = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::AddProject { reply, .. } => Some(reply),
+            _ => None,
+        })
+        .expect("the project is added");
+    let project = crate::sidebar_model::ProjectInfo {
+        id: "proj-new".to_owned(),
+        name: "repo".to_owned(),
+        root_path: "/repo".to_owned(),
+        view_key: String::new(),
+        non_git: true,
+    };
+    reply.send(Ok(crate::bridge::AddProjectResult::Added(project)));
+    rt.update(|state, tx| assert!(crate::view::add_project::poll(state, tx)));
+    rt.frame(0.0);
+    assert!(rt.state.add_project_dialog.is_none());
+    assert!(rt.state.selected_workspace().is_none());
+    assert!(rt.find("new-workspace-form").is_some());
+    assert!(rt.find(view::COMPOSER_INPUT_KEY).is_some());
+    // A plain directory has no worktrees to offer.
+    assert!(rt.find("new-workspace-worktree").is_none());
+
+    // The next directory update leaves the form and its text alone.
+    rt.update(|state, _| {
+        state
+            .selected_composer_mut()
+            .replace_text("first task".to_owned())
+    });
+    rt.update(|state, _| {
+        state.replace_live_workspaces(vec![listed.clone()]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("new-workspace-form").is_some());
+    assert_eq!(rt.state.composer.text, "first task");
+
+    drain(&received);
+    let key = rt.state.selected_composer_key().unwrap();
+    let attempt = |rt: &mut Runtime<State>| {
+        rt.update(submit);
+        let commands = drain(&received);
+        let [BridgeCommand::CreateForkAgent(request, setup)] = commands.as_slice() else {
+            panic!("expected one workspace submission, got {commands:?}");
+        };
+        assert_eq!(request.prompt, "first task");
+        assert_eq!(request.cwd, "/repo");
+        assert_eq!(setup.new_workspace.as_ref().unwrap().project.id, "proj-new");
+    };
+    attempt(&mut rt);
+    // A failed creation gives the prompt back to the form.
+    rt.update(|state, _| {
+        agent_create_failed(state, "", &key.agent_id, "retry".to_owned(), false);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("new-workspace-form").is_some());
+    attempt(&mut rt);
+
+    rt.update(|state, _| {
+        fork_workspace_created(state, "", &key.agent_id, "new-workspace", "new-agent")
+    });
+    // An update that does not list the new workspace yet selects nothing else.
+    rt.update(|state, _| {
+        state.replace_live_workspaces(vec![listed.clone()]);
+        select_pending_agent(state);
+    });
+    assert!(rt.state.selected_workspace.is_empty());
+    rt.update(|state, _| {
+        let created = crate::state::Workspace {
+            id: "new-workspace".to_owned(),
+            agents: vec![AgentSession {
+                id: "new-agent".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.replace_live_workspaces(vec![listed.clone(), created]);
+        select_pending_agent(state);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.selected_workspace, "new-workspace");
+    assert_eq!(rt.state.selected_agent, "new-agent");
+    assert!(!rt.state.workspace_tabs.contains_key(""));
+}
+
 #[test]
 fn fork_workspace_retry_tracks_the_source_settings_and_history() {
     let (mut state, received) = live_state();
@@ -442,6 +542,7 @@ fn workspace_picker_search_and_checkout_use_the_new_project() {
         name: "Empty".into(),
         root_path: "/empty".into(),
         view_key: String::new(),
+        non_git: false,
     });
     crate::sidebar_actions::new_workspace(&mut state);
     let key = state.selected_composer_key().unwrap();
@@ -502,6 +603,7 @@ fn workspace_form_sources_and_branch_validation() {
         name: "Empty".into(),
         root_path: "/empty".into(),
         view_key: String::new(),
+        non_git: false,
     });
     choose_project(&mut state, &key, "empty");
     choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);

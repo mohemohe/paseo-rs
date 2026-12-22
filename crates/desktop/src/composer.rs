@@ -772,12 +772,13 @@ fn open_agent_draft(
 }
 
 /// The sidebar's + buttons and ⌘N use the same form without a source conversation.
-/// The selected workspace holds its tab.
+/// The selected workspace holds its tab. Without one the form stands alone, under an empty id.
 pub(crate) fn open_workspace_form(state: &mut State, project: crate::sidebar_model::ProjectInfo) {
-    let Some(workspace_id) = state.selected_workspace().map(|ws| ws.id.clone()) else {
-        return;
-    };
-    let is_git = project_is_git(state, &project.id);
+    let workspace_id = state
+        .selected_workspace()
+        .map(|ws| ws.id.clone())
+        .unwrap_or_default();
+    let is_git = !project.non_git && project_is_git(state, &project.id);
     let draft = DraftConfig {
         fork: Some(Box::new(ForkSetup {
             from_agent: false,
@@ -803,19 +804,26 @@ pub(crate) fn open_workspace_form(state: &mut State, project: crate::sidebar_mod
     open_seeded_draft(state, &workspace_id, draft);
 }
 
-/// Empty projects have no checkout descriptor yet.
+/// Empty projects have no checkout descriptor yet, only the project's own kind.
 fn project_is_git(state: &State, id: &str) -> bool {
     state
         .workspaces
         .iter()
         .find(|ws| crate::sidebar_model::project_key(ws) == id)
-        .is_none_or(|ws| ws.supports_worktrees())
+        .map_or_else(
+            || !state.projects.iter().any(|p| p.id == id && p.non_git),
+            |ws| ws.supports_worktrees(),
+        )
 }
 
 fn open_seeded_draft(state: &mut State, workspace_id: &str, draft: DraftConfig) {
     state.page = crate::state::Page::Workspace;
     state.row_menu = None;
-    crate::state::select_workspace(state, workspace_id);
+    if workspace_id.is_empty() {
+        state.leave_workspace();
+    } else {
+        crate::state::select_workspace(state, workspace_id);
+    }
     crate::state::open_draft_tab(state, Some(draft));
 }
 
@@ -2057,7 +2065,7 @@ pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
     if key.is_remote() {
         return None;
     }
-    let workspace = state.selected_workspace()?;
+    let workspace = state.selected_workspace();
     let (cwd, is_git) = if key.is_draft() {
         match state
             .compose
@@ -2069,24 +2077,26 @@ pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
                 Some(form) => (&form.project.checkout, Some(form.project.is_git)),
                 None => (&setup.cwd, setup.source_is_git),
             },
-            None => (&workspace.path, None),
+            None => (&workspace?.path, None),
         }
     } else {
         let config = &state.selected_agent()?.config;
         (&config.cwd, config.project.as_ref().map(|p| p.is_git))
     };
     let cwd = if cwd.trim().is_empty() {
-        &workspace.path
+        &workspace?.path
     } else {
         cwd
     };
     let is_git = is_git.unwrap_or_else(|| {
-        let target = state
+        state
             .workspaces
             .iter()
             .find(|w| w.path == *cwd)
-            .unwrap_or(workspace);
-        target.kind != crate::state::WorkspaceKind::Directory || target.git.is_some()
+            .or(workspace)
+            .is_some_and(|target| {
+                target.kind != crate::state::WorkspaceKind::Directory || target.git.is_some()
+            })
     });
     (is_git && !cwd.trim().is_empty()).then_some(cwd)
 }
@@ -4986,6 +4996,7 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
         .workspaces
         .iter()
         .any(|workspace| workspace.id == key.workspace_id)
+        || (key.workspace_id.is_empty() && state.standalone_form())
     {
         let layout = state
             .workspace_tabs

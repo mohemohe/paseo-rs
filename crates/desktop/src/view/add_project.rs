@@ -51,6 +51,11 @@ pub(crate) fn open(state: &mut State) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn submit_path(state: &mut State, path: &str) {
+    request(state, Action::Add(path.to_owned()));
+}
+
 fn close(state: &mut State) {
     state.add_project_dialog = None;
 }
@@ -139,7 +144,7 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             }
         }
     }
-    let mut registered = false;
+    let mut registered = None;
     for slot in [
         &mut form.recent_reply,
         &mut form.directory_reply,
@@ -165,12 +170,8 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
                     message,
                 });
             }
-            Ok(Response::Added(id)) => {
-                state.expanded_groups.insert(id.clone());
-                state.sidebar_open = true;
-                tx.focus_when_shown(format!("project-{id}-ghost-new-workspace"), true);
-                state.selected_project = Some(id);
-                registered = true;
+            Ok(Response::Added(project)) => {
+                registered = Some(project);
                 break;
             }
             Ok(Response::Recent(items)) => {
@@ -183,8 +184,11 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             Ok(Response::Repositories(items)) => form.repositories = items,
         }
     }
-    if registered {
+    // Upstream goes on to the New workspace form of the project it added.
+    if let Some(project) = registered {
         close(state);
+        state.expanded_groups.insert(project.id.clone());
+        crate::sidebar_actions::new_workspace_in(state, project);
         return true;
     }
     if waiting {

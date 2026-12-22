@@ -71,7 +71,7 @@ impl AddProjectAction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AddProjectResult {
-    Added(String),
+    Added(crate::sidebar_model::ProjectInfo),
     Recent(Vec<ProjectSuggestion>),
     Directories(Vec<String>),
     Repositories(Vec<(String, String)>),
@@ -148,7 +148,16 @@ impl AddProjectResult {
             .as_option()
             .ok_or_else(|| tr(lang, "プロジェクトを追加できませんでした"))?;
         register(project);
-        Ok(Self::Added(project.project_id.clone()))
+        Ok(Self::Added(crate::sidebar_model::ProjectInfo {
+            id: project.project_id.clone(),
+            name: crate::bridge_sidebar::custom_or(
+                &project.project_custom_name,
+                &project.project_display_name,
+            ),
+            root_path: project.project_root_path.clone(),
+            view_key: String::new(),
+            non_git: project.project_kind != paseo_protocol::ProjectKind::Git,
+        }))
     }
 }
 
