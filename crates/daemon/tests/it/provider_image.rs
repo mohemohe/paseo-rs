@@ -18,7 +18,7 @@ fn screenshot_pair(items: &[Value]) -> &[Value] {
     let pair = &items[index..index + 2];
     assert_eq!(
         pair[0]["detail"]["output"],
-        "Captured browser screenshot (1x1).[image]"
+        json!({"output":"Captured browser screenshot (1x1).[image]"})
     );
     assert!(!pair[0].to_string().contains(PNG));
     assert_eq!(pair[1]["type"], "assistant_message");

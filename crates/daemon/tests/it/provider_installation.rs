@@ -517,11 +517,14 @@ async fn diagnostic_inspection_and_cached_channel_checks() {
         rpc(&mut client, CHECK, "claude", true).await["updateCheck"],
         json!({"status":"current"})
     );
-    for _ in 0..2 {
-        let result = rpc(&mut client, CHECK, "claude", true).await;
-        assert_eq!(result["updateCheck"]["status"], "unknown");
-        assert!(result["updateCheck"]["message"].is_string());
-    }
+    // An unreadable release is inconclusive, a failed lookup is an error.
+    let result = rpc(&mut client, CHECK, "claude", true).await;
+    assert_eq!(result["updateCheck"]["status"], "unknown");
+    assert!(result["updateCheck"]["message"].is_string());
+    assert_eq!(
+        rpc(&mut client, CHECK, "claude", true).await["updateCheck"],
+        json!({"status":"error","message":"offline"})
+    );
     handle.shutdown().await.unwrap();
 }
 
