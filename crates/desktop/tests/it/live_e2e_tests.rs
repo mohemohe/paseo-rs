@@ -1092,7 +1092,7 @@ fn connected_hosts_routes_remote_settings_data() {
 }
 
 #[test]
-fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
+fn connected_hosts_routes_provider_settings_and_plugin_enable() {
     with_connected_hosts(|rt, tokio, remote, home| {
         let ConnectionStatus::Connected { endpoint } = &rt.state.connection else {
             panic!("manager disconnected");
@@ -1139,7 +1139,7 @@ fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
         assert_eq!(support::remote_server_id(&rt.state).unwrap(), id);
         rt.click("settings-nav-plugins");
         pump_until(rt, started, "routed plugin settings", |rt| {
-            !support::remote_config(&rt.state).busy && rt.find("plugin-global-toggle").is_some()
+            !support::remote_config(&rt.state).busy && rt.find("plugin-plugins-off").is_some()
         });
         assert!(rt.find("plugin-remote-note").is_some());
         assert!(rt.find("plugin-tabs").is_none());
@@ -1147,11 +1147,12 @@ fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
             support::remote_config(&rt.state).plugins_enabled,
             Some(false)
         );
-        rt.click("plugin-global-toggle");
+        rt.click("plugin-plugins-enable");
         pump_until(rt, started, "routed plugin change", |rt| {
             assert_eq!(support::remote_config(&rt.state).error, None);
             support::remote_config(&rt.state).plugins_enabled == Some(true)
         });
+        assert!(rt.find("plugin-plugins-off").is_none());
         assert_eq!(
             tokio
                 .block_on(b.get_daemon_config())

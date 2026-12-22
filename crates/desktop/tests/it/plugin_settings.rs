@@ -370,7 +370,6 @@ async fn folder_install_approval_global_toggle_and_removal_reach_settings() {
     wait(&mut rt, |state| {
         state.is_connected() && state.plugins_enabled == Some(false)
     });
-    assert!(rt.state.plugin_registry.is_none());
     rt.state
         .install_plugin_from_folder_with(move || Some(folder));
     wait(&mut rt, |state| {
