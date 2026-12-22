@@ -36,8 +36,8 @@ use crate::state::{
     PluginHealthSignalDetail, PluginInstallation, PluginLogRequestState, PluginLogStream,
     PluginPageTab, PluginRegistryDetail, PluginRegistryEntry, PluginReviewDetail,
     PluginReviewItemDetail, PluginRevisionDetail, PluginStatus, SettingsSection, State,
-    close_plugin_page, close_settings, reload_plugin, select_plugin, select_settings_section,
-    toggle_plugin,
+    close_plugin_page, close_settings, open_plugin_listing, reload_plugin, select_plugin,
+    select_settings_section, toggle_plugin,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
@@ -879,7 +879,13 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
         return page.child(gallery::remote_installed(state, t));
     }
 
-    if state.plugin_page
+    if let Some(listing) = state.open_listing() {
+        let entries = state.plugin_registry.as_deref().unwrap_or_default();
+        if let Some(entry) = entries.iter().find(|entry| entry.id == listing) {
+            let plugin = listing_installation(entry, lang);
+            return plugin_detail_page(state, &plugin, t, kit, layer);
+        }
+    } else if state.plugin_page
         && let Some(plugin) = state
             .plugins
             .iter()
@@ -1669,6 +1675,26 @@ pub(crate) fn switch(
     }
 }
 
+/// What the plugin page draws for a listing that is not installed.
+fn listing_installation(entry: &PluginRegistryEntry, lang: Lang) -> PluginInstallation {
+    PluginInstallation {
+        id: entry.id.clone(),
+        registry_id: Some(entry.id.clone()),
+        title: entry
+            .localized_title(crate::state::registry_locale(lang))
+            .to_owned(),
+        version: String::new(),
+        source: entry.source.clone(),
+        enabled: false,
+        status: PluginStatus::Disabled,
+        directory: String::new(),
+        error: None,
+        description: None,
+        icon: None,
+        media: Vec::new(),
+    }
+}
+
 fn plugin_detail_page(
     state: &State,
     plugin: &PluginInstallation,
@@ -1821,6 +1847,7 @@ fn listed_plugin_page(
             state.plugin_approval(&plugin.id),
             state.compose.plugin_media_images.version(9_100_000),
         ),
+        state.open_listing().and(state.plugin_error.clone()),
     );
     let hero = rune::memo(format!("plugin-hero-{}", plugin.id), hero_version, || {
         col()
@@ -2100,6 +2127,7 @@ fn listed_plugin_hero(
                 .find(|runtime| runtime.plugin_id == plugin.id)
                 .and_then(|runtime| runtime.error.clone())
         });
+    let install_error = state.open_listing().and(state.plugin_error.as_ref());
     let failed = plugin.status == PluginStatus::Failed || error.is_some();
     let mut name_row = row().w_full().gap(8.0).center_y().child(
         text(plugin.title.clone())
@@ -2172,7 +2200,10 @@ fn listed_plugin_hero(
                 .child(name_row)
                 .child(meta),
         )
-        .child(plugin_detail_controls(state, plugin, t));
+        .child(match state.open_listing() {
+            Some(_) => gallery::install_button(state, entry, t),
+            None => plugin_detail_controls(state, plugin, t),
+        });
     let mut hero = col()
         .key("plugin-page-hero")
         .w_full()
@@ -2203,6 +2234,14 @@ fn listed_plugin_hero(
                 .w_full()
                 .wrap(),
         );
+    }
+    if let Some(error) = install_error {
+        hero.push_child(message_row(
+            "plugin-management-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
     }
     if let Some(error) = error {
         hero.push_child(
@@ -3473,11 +3512,7 @@ fn related_plugin_card(state: &State, entry: &PluginRegistryEntry, t: &Theme) ->
     let lang = state.settings.lang();
     let locale = crate::state::registry_locale(lang);
     let title = entry.localized_title(locale);
-    let installed_id = state
-        .plugins
-        .iter()
-        .find(|plugin| plugin.registry_id.as_deref() == Some(entry.id.as_str()))
-        .map(|plugin| plugin.id.clone());
+    let listing = entry.id.clone();
     let mut card = col()
         .key(format!("plugin-related-{}", entry.id))
         .role("button")
@@ -3556,13 +3591,9 @@ fn related_plugin_card(state: &State, entry: &PluginRegistryEntry, t: &Theme) ->
         );
     }
     card.push_child(footer);
-    if let Some(plugin_id) = installed_id {
-        card = card
-            .focusable(true)
-            .hover_fill(t.surface2)
-            .on_press(move |state: &mut State| select_plugin(state, &plugin_id));
-    }
-    card
+    card.focusable(true)
+        .hover_fill(t.surface2)
+        .on_press(move |state: &mut State| open_plugin_listing(state, &listing))
 }
 fn plugin_settings_tab_content(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     let lang = state.settings.lang();

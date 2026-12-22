@@ -453,6 +453,117 @@ pub(super) fn remote_row(
         ))
 }
 
+pub(super) fn install_button(state: &State, entry: &PluginRegistryEntry, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let title = entry.localized_title(crate::state::registry_locale(lang));
+    let installed = state.listing_plugin(&entry.id).is_some();
+    let source = entry.source.clone();
+    let label = if installed {
+        tr(lang, "インストール済み")
+    } else {
+        tr(lang, "インストール")
+    };
+    action_button(
+        format!("plugin-install-{}", entry.id),
+        label,
+        format!("{title} · {label}"),
+        can_manage(state) && !installed,
+        t.surface3,
+        t.foreground,
+        move |s, _| s.install_plugin(source.clone()),
+    )
+}
+
+/// Featured listings in the maintainer's order, two to a row.
+fn featured(state: &State, entries: &[PluginRegistryEntry], t: &Theme) -> Option<El> {
+    let mut featured: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.featured_rank?, entry)))
+        .collect();
+    if featured.is_empty() || !state.plugin_search.text.trim().is_empty() {
+        return None;
+    }
+    featured.sort_by_key(|(rank, _)| *rank);
+    let rows = featured.chunks(2).map(|pair| {
+        let mut row = row().w_full().gap(12.0);
+        for (_, entry) in pair {
+            row.push_child(featured_card(state, entry, t));
+        }
+        if pair.len() == 1 {
+            row.push_child(el().grow(1.0).shrink().min_w(0.0));
+        }
+        row
+    });
+    let title = tr(state.settings.lang(), "おすすめ");
+    Some(section("plugin-featured", title, t).child(col().w_full().gap(12.0).children(rows)))
+}
+
+fn featured_card(state: &State, entry: &PluginRegistryEntry, t: &Theme) -> El {
+    let locale = crate::state::registry_locale(state.settings.lang());
+    let title = entry.localized_title(locale);
+    let listing = entry.id.clone();
+    let media = el().w_full().h(140.0).fill(t.surface2);
+    let image = entry.images(locale).into_iter().next().and_then(|url| {
+        state
+            .compose
+            .plugin_media_images
+            .resolver(9_400_000, None, "", state)(&url)
+    });
+    let media = match image {
+        Some(image) => media.pixels_fit(image.pixels(), rune::SurfaceFit::Fill),
+        None => media,
+    };
+    col()
+        .key(format!("plugin-featured-{}", entry.id))
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(t.surface1)
+        .border(1.0, t.border)
+        .hover_fill(t.surface2)
+        .child(media)
+        .child(
+            col()
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(plugin_tile_url(
+                            state,
+                            title,
+                            entry.icon.as_deref(),
+                            32.0,
+                            t,
+                        ))
+                        .child(
+                            text(title.to_owned())
+                                .font(type_scale::base_medium())
+                                .color(t.foreground)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(entry.localized_description(locale).to_owned())
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted)
+                        .w_full()
+                        .max_lines(2),
+                ),
+        )
+        .on_press(move |state: &mut State| crate::state::open_plugin_listing(state, &listing))
+}
+
 pub(super) fn discover(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let locale = crate::state::registry_locale(lang);
@@ -475,25 +586,7 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
             })
             .map(|entry| {
                 let title = entry.localized_title(locale);
-                let installed = state
-                    .plugins
-                    .iter()
-                    .any(|plugin| plugin.registry_id.as_deref() == Some(entry.id.as_str()));
-                let source = entry.source.clone();
-                let label = if installed {
-                    tr(lang, "インストール済み")
-                } else {
-                    tr(lang, "インストール")
-                };
-                let install = action_button(
-                    format!("plugin-install-{}", entry.id),
-                    label,
-                    format!("{title} · {label}"),
-                    can_manage(state) && !installed,
-                    t.surface3,
-                    t.foreground,
-                    move |s, _| s.install_plugin(source.clone()),
-                );
+                let listing = entry.id.clone();
                 row()
                     .key(format!("plugin-registry-row-{}", entry.id))
                     .w_full()
@@ -506,6 +599,13 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
                     )
                     .child(
                         col()
+                            .key(format!("plugin-listing-{}", entry.id))
+                            .role("button")
+                            .label(title.to_owned())
+                            .focusable(true)
+                            .on_press(move |state: &mut State| {
+                                crate::state::open_plugin_listing(state, &listing)
+                            })
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
@@ -525,7 +625,7 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
                                     .wrap(),
                             ),
                     )
-                    .child(install)
+                    .child(install_button(state, entry, t))
             })
             .collect();
         if rows.is_empty() {
@@ -573,7 +673,8 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
         t.foreground,
         |s, _| s.install_plugin_from_folder(),
     ));
-    content.child(list)
+    let entries = state.plugin_registry.as_deref().unwrap_or_default();
+    content.children(featured(state, entries, t)).child(list)
 }
 
 /// Changes a recorded decision. Unreviewed plugins ask through the approval prompt instead.

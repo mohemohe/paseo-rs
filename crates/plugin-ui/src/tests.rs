@@ -1,8 +1,8 @@
 use crate::{
-    AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
-    HostComponentKind, NeutralNode, NeutralUiTree, PanelRenderInput, PluginAgent,
-    PluginAgentUpdate, PluginClientHost, PluginIcon, PluginUiDiagnosticKind, PluginUiEvent,
-    PluginUiRuntime, RpcInvocation,
+    AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillBehavior,
+    ComposerPillMenuEntry, HostCallError, HostCompletion, HostComponentKind, NeutralNode,
+    NeutralUiTree, PanelRenderInput, PluginAgent, PluginAgentUpdate, PluginClientHost, PluginIcon,
+    PluginUiDiagnosticKind, PluginUiEvent, PluginUiRuntime, RpcInvocation,
 };
 use paseo_plugin_compiler::compile_directory;
 use paseo_plugin_runtime::{PluginError, RuntimeCompiledModule, RuntimeModuleGraph};
@@ -4115,8 +4115,8 @@ fn translation_messages_are_accepted_wherever_plugin_text_is() {
     let runtime = start_synthetic(
         r#"import { defineTranslations } from "@getpaseo/plugin/client";
         const messages = defineTranslations({resources: {
-            en: {title: "Notes", greeting: {named: "Hello {{name}}"}},
-            ja: {title: "ノート"},
+            en: {title: "Notes", greeting: {named: "Hello {{name}}"}, placeholder: "Find {{thing}}"},
+            ja: {title: "ノート", greeting: {named: "こんにちは {{name}}"}},
         }});
         const title = messages.message("title");
         const Component = () => null;
@@ -4126,7 +4126,26 @@ fn translation_messages_are_accepted_wherever_plugin_text_is() {
             client.addSidebarHeaderItem({id: "notes", title, Component});
             client.addWorkspacePanel({id: "panel", title: messages.message("greeting.named", {name: "Ada"}), Component});
             client.addSettingsScreen({id: "notes", title, Component});
-            client.addCommandCenterItem({id: "missing", title: messages.message("missing.key"), onSelect() {}});
+            const behavior = {kind: "menu", items: [
+                {kind: "item", id: "open", title, behavior: {kind: "action", onPress() {}}},
+            ]};
+            client.addComposerPill({id: "pill", workspaceId: "w", agentId: "a",
+                button: {title, icon: "X", label: title, behavior}});
+            const fails = (run, message) => {
+                try { run(); } catch (error) {
+                    if (error.message !== message) throw error;
+                    return;
+                }
+                throw new Error(`expected ${message}`);
+            };
+            fails(() => messages.message("missing.key"), "Unknown translation key: missing.key");
+            fails(() => messages.message("placeholder"), "Missing translation value: thing (placeholder)");
+            const define = resources => () => defineTranslations({resources});
+            fails(define({en: {}}), "Plugin translations require English messages");
+            fails(define({en: {a: "A"}, "pt-br": {}}), "Translation locale must be canonical: pt-br");
+            fails(define({en: {a: "A"}, ja: {b: "B"}}), "Unknown translation key in ja: b");
+            fails(define({en: {a: "{{x}}"}, ja: {a: "{{y}}"}}), "Translation placeholders differ in ja: a");
+            fails(define({en: {"a.b": "A"}}), "Invalid translation key: a.b");
             client.addAction({id: "act", title, context: "global"});
             client.addSlashCommand({name: "notes", description: title, context: "workspace", onSubmit() {}});
             for (const bad of [{}, 42]) {
@@ -4163,7 +4182,28 @@ fn translation_messages_are_accepted_wherever_plugin_text_is() {
     assert_eq!(contributions.workspace_panels[0].title, "Hello Ada");
     assert_eq!(contributions.settings_screens[0].title, "Notes");
     assert_eq!(contributions.settings_screens.len(), 1);
-    assert_eq!(contributions.command_center_items[0].title, "missing.key");
+    assert!(contributions.command_center_items.is_empty());
+
+    // Another language reaches every label without a restart.
+    runtime.set_locale("ja").unwrap();
+    let shown = runtime.contributions();
+    assert_eq!(shown.screens[0].title.as_deref(), Some("ノート"));
+    assert_eq!(
+        runtime
+            .resolve_screen_title("dynamic", BTreeMap::new())
+            .unwrap(),
+        "ノート"
+    );
+    assert_eq!(shown.sidebar_header_items[0].title, "ノート");
+    assert_eq!(shown.workspace_panels[0].title, "こんにちは Ada");
+    assert_eq!(shown.settings_screens[0].title, "ノート");
+    let pill = &shown.composer_pills[0];
+    assert_eq!(pill.title, "ノート");
+    assert_eq!(pill.label.as_deref(), Some("ノート"));
+    let ComposerPillBehavior::Menu { items } = &pill.behavior else {
+        panic!("{pill:?}");
+    };
+    assert!(matches!(&items[0], ComposerPillMenuEntry::Item { title, .. } if title == "ノート"));
     runtime.shutdown().unwrap();
 }
 
@@ -5432,6 +5472,68 @@ fn plugin_text_follows_the_apps_language() {
 }
 
 #[test]
+fn a_new_language_keeps_the_state_of_mounted_components() {
+    let runtime = start_synthetic(
+        r#"import { createElement as h, useMemo, useState } from "react";
+        import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
+        import { Pressable, Text, View } from "react-native";
+        const messages = defineTranslations({ resources: {
+            en: { title: "Notes", friend: "A friend", friend_close: "{{name}}, a close friend",
+                price: "{{amount, currency(USD)}}", yen: "{{amount, currency(JPY)}}",
+                exact: "{{amount, number(minimumFractionDigits: 2)}}",
+                day: "{{at, datetime}}", long: "{{at, datetime(month: long; day: numeric)}}",
+                nested: "See $t(title) for $t(items, {\"count\": {{n}}})",
+                items_one: "{{count}} item", items_other: "{{count}} items" },
+            ja: { title: "メモ" },
+        } });
+        export default client => {
+            client.addWorkspacePanel({ id: "notes", title: messages.message("title"), Component() {
+                const { t } = useTranslation(messages);
+                const [presses, setPresses] = useState(0);
+                const title = useMemo(() => t("title"), [t]);
+                const at = new Date(2026, 11, 25);
+                return h(View, {},
+                    h(Pressable, { accessibilityRole: "button", accessibilityLabel: "Press", onPress: () => setPresses(n => n + 1) }, "Press"),
+                    h(Text, {}, [title, client.i18n.locale, presses].join("|")),
+                    h(Text, {}, [
+                        t("friend", { context: "close", name: "Ada" }), t("friend", { context: "far" }),
+                        t("price", { amount: -1234.5 }), t("yen", { amount: 1234.5 }), t("exact", { amount: 3 }),
+                        t("price", { amount: 1000, formatParams: { amount: { currency: "JPY" } } }), t("price", { amount: 0.125 }), t("price", { amount: 1.005 }), t("price", { amount: 0.25, formatParams: { amount: { style: "percent" } } }),
+                        t("day", { at }), t("long", { at: at.getTime() }), t("nested", { n: 1 }),
+                    ].join("|")));
+            } });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("notes", input()).unwrap();
+    assert!(
+        texts(&tree).contains(&"Notes|en|0".to_owned()),
+        "{:?}",
+        texts(&tree)
+    );
+    assert!(
+        texts(&tree).contains(
+            &"Ada, a close friend|A friend|-$1,234.50|¥1,235|3.00|¥1,000|$0.13|$1.00|25%|12/25/2026|December 25|See Notes for 1 item"
+                .to_owned()
+        ),
+        "{:?}",
+        texts(&tree)
+    );
+    runtime
+        .dispatch_ui_event(tree.revision, labeled_press_handler(&tree, "Press"))
+        .unwrap();
+    runtime.set_locale("ja").unwrap();
+    let tree = runtime.render_workspace_panel("notes", input()).unwrap();
+    assert!(
+        texts(&tree).contains(&"メモ|ja|1".to_owned()),
+        "{:?}",
+        texts(&tree)
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn dates_follow_the_requested_locale_and_options() {
     let runtime = start_synthetic(
         r#"import { createElement as h } from "react";
@@ -5507,5 +5609,69 @@ fn animated_xy_values_drive_transforms_and_pan_responder_is_inert() {
     assert!(runtime.drain_events().iter().any(
         |event| matches!(event, PluginUiEvent::Console { message, .. } if message == "3,0 3,4")
     ));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn icons_modals_and_pressables_accept_every_upstream_form() {
+    let runtime = start_synthetic(
+        r#"import { createElement as h, memo } from "react";
+        import { Modal, Pressable, Text } from "react-native";
+        import { Icon } from "@getpaseo/plugin/client/ui";
+        import { PluginFileConflictError, PluginFileDeletedError, useProject, useTerminal } from "@getpaseo/plugin/client";
+        const Glyph = memo(({ size, color }) => h(Text, null, `glyph ${size} ${color}`));
+        export default client => {
+            client.addWorkspacePanel({ id: "p", title: "P", Component() {
+                const conflict = new PluginFileConflictError();
+                return h("View", null,
+                    h(Icon, { icon: { svg: "<svg viewBox='0 0 1 1'></svg>" }, size: 12 }),
+                    h(Icon, { icon: { svg: "<p></p>" } }),
+                    h(Icon, { icon: 4 }),
+                    h(Icon, {}),
+                    h(Icon, { name: "Settings" }),
+                    h(Icon, { icon: Glyph, size: 9, color: "red" }),
+                    h(Modal, { visible: false }, h(Text, null, "hidden")),
+                    h(Modal, { visible: true, onRequestClose() {} }, h(Text, null, "shown")),
+                    h(Pressable, { disabled: true }, ({ pressed, disabled }) => h(Text, null, `${pressed} ${disabled}`)),
+                    h(Text, null, [conflict instanceof Error, conflict.name, conflict.message,
+                        new PluginFileDeletedError().message, useProject({}), useTerminal({})].join("|")));
+            } });
+            return () => {};
+        };"#,
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("p", input()).unwrap();
+    assert_eq!(
+        texts(&tree),
+        [
+            "glyph 9 red",
+            "shown",
+            "false true",
+            "true|PluginFileConflictError|The file changed on disk.|The file was deleted.||",
+        ]
+    );
+    let icons: Vec<_> = nodes(&tree)
+        .into_iter()
+        .filter_map(|node| match node {
+            NeutralNode::Element {
+                component: HostComponentKind::Icon,
+                props,
+                ..
+            } => Some(json!(props)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        icons,
+        [
+            json!({"icon": {"kind": "inlineSvg", "value": "<svg viewBox='0 0 1 1'></svg>"}, "size": 12, "color": "currentColor"}),
+            json!({"name": "Settings", "size": 24, "color": "currentColor"}),
+        ]
+    );
+    let closes = nodes(&tree).into_iter().any(|node| {
+        matches!(node, NeutralNode::Element { component: HostComponentKind::Modal, events, .. }
+            if events.contains_key("onOpenChange"))
+    });
+    assert!(closes);
     runtime.shutdown().unwrap();
 }

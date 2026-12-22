@@ -1230,6 +1230,8 @@ pub struct PluginRegistryEntry {
     pub review_status: Option<String>,
     pub review_score: Option<u8>,
     pub review_note_count: Option<u64>,
+    /// The listing's place among the registry's featured plugins.
+    pub featured_rank: Option<usize>,
     pub published_at: Option<String>,
     pub updated_at: Option<String>,
     /// The listing's `translations`, keyed by locale tag.
@@ -2192,6 +2194,8 @@ pub struct State {
     pub selected_plugin: String,
     /// Whether the settings plugin gallery shows the selected plugin's detail page.
     pub plugin_page: bool,
+    /// The registry listing the page shows while no installed plugin came from it.
+    pub(crate) plugin_listing: Option<String>,
     pub plugin_page_tab: PluginPageTab,
     pub plugin_registry_details: BTreeMap<String, Result<PluginRegistryDetail, String>>,
     pub plugin_registry_detail_pending: BTreeSet<String>,
@@ -2695,6 +2699,7 @@ impl Default for State {
             }],
             selected_plugin: "local-example".to_owned(),
             plugin_page: false,
+            plugin_listing: None,
             plugin_page_tab: PluginPageTab::Settings,
             plugin_registry_details: BTreeMap::new(),
             plugin_registry_detail_pending: BTreeSet::new(),
@@ -3178,9 +3183,15 @@ impl State {
         }
     }
 
+    /// The listing whose page is open, when it is not an installed plugin's.
+    pub(crate) fn open_listing(&self) -> Option<&str> {
+        self.plugin_listing.as_deref().filter(|_| self.plugin_page)
+    }
+
     pub(crate) fn plugin_settings_screens(&self) -> Vec<&PluginWorkspacePanelSnapshot> {
         self.plugin_runtime_snapshots
             .iter()
+            .filter(|_| self.open_listing().is_none())
             .filter(|runtime| runtime.plugin_id == self.selected_plugin)
             .flat_map(|runtime| &runtime.panels)
             .filter(|panel| panel.location == "settings")
@@ -3216,7 +3227,6 @@ impl State {
             && self.settings_section == SettingsSection::Plugins
             && self.plugin_page
             && self.managed_host.is_none()
-            && self.plugin_tab == PluginTab::Installed
             && self.plugins_enabled != Some(false)
             // The plugin page is its own route upstream, so the Installed search does not
             // hide its settings screen.
@@ -3811,7 +3821,7 @@ impl State {
             self.selected_plugin = next;
             changed
         };
-        if !selection_valid || self.plugins.is_empty() {
+        if self.open_listing().is_none() && !selection_valid {
             self.plugin_page = false;
         }
         let plugin_ids = self
@@ -3846,6 +3856,15 @@ impl State {
         self.plugin_updates
             .retain(|plugin_id, _| plugin_ids.contains(plugin_id));
 
+        let installed = self
+            .open_listing()
+            .and_then(|listing| self.listing_plugin(listing))
+            .map(|plugin| plugin.id.clone());
+        if let Some(plugin_id) = installed {
+            let tab = self.plugin_page_tab;
+            select_plugin(self, &plugin_id);
+            self.plugin_page_tab = tab;
+        }
         self.sync_settings_screen();
         if self.plugin_page {
             self.request_plugin_registry_detail();
@@ -3860,18 +3879,26 @@ impl State {
         }
     }
 
+    /// The installed plugin that came from a registry listing.
+    pub(crate) fn listing_plugin(&self, listing: &str) -> Option<&PluginInstallation> {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.registry_id.as_deref() == Some(listing))
+    }
+
     pub(crate) fn request_plugin_registry_detail(&mut self) {
         if !self.live_mode || !self.is_connected() || self.managed_host.is_some() {
             return;
         }
-        let Some(plugin) = self
-            .plugins
-            .iter()
-            .find(|plugin| plugin.id == self.selected_plugin)
-        else {
-            return;
+        let listing = match self.open_listing() {
+            Some(listing) => Some(listing.to_owned()),
+            None => self
+                .plugins
+                .iter()
+                .find(|plugin| plugin.id == self.selected_plugin)
+                .and_then(|plugin| plugin.registry_id.clone()),
         };
-        let Some(id) = plugin.registry_id.clone() else {
+        let Some(id) = listing else {
             return;
         };
         if self.plugin_registry_details.contains_key(&id)
@@ -7419,7 +7446,7 @@ pub(crate) fn respond_to_permission_for(
 pub(crate) fn select_plugin(state: &mut State, plugin_id: &str) {
     if state.plugins.iter().any(|plugin| plugin.id == plugin_id) {
         state.pending_plugin_removal = None;
-        if state.selected_plugin != plugin_id {
+        if state.plugin_listing.take().is_some() || state.selected_plugin != plugin_id {
             state.compose.plugin_media_images.clear();
         }
         state.selected_plugin = plugin_id.to_owned();
@@ -7434,8 +7461,25 @@ pub(crate) fn select_plugin(state: &mut State, plugin_id: &str) {
     }
 }
 
+/// Opens a registry listing's page: the installed plugin's own page once it is installed.
+pub(crate) fn open_plugin_listing(state: &mut State, listing: &str) {
+    if let Some(plugin) = state.listing_plugin(listing) {
+        let plugin_id = plugin.id.clone();
+        return select_plugin(state, &plugin_id);
+    }
+    state.pending_plugin_removal = None;
+    state.compose.plugin_media_images.clear();
+    state.plugin_listing = Some(listing.to_owned());
+    state.plugin_page = true;
+    state.plugin_page_tab = PluginPageTab::Overview;
+    state.plugin_select_open = None;
+    state.sync_settings_screen();
+    state.request_plugin_registry_detail();
+}
+
 pub(crate) fn close_plugin_page(state: &mut State) {
     state.plugin_page = false;
+    state.plugin_listing = None;
     state.pending_plugin_removal = None;
     state.plugin_select_open = None;
     state.compose.plugin_media_images.clear();

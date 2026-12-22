@@ -1,5 +1,6 @@
 use crate::PluginSchemaShape;
 use crate::runtime::WorkerCommand;
+use crate::translations::{client_i18n, define_translations, message_text, use_translation};
 use crate::types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
     CommandCenterItemContribution, ComposerPillBehavior, ComposerPillContribution,
@@ -16,7 +17,7 @@ use boa_engine::builtins::proxy::Proxy;
 use boa_engine::module::{Module, SyntheticModule, SyntheticModuleInitializer};
 use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise, JsUint8Array};
 use boa_engine::object::{FunctionObjectBuilder, JsObject, ObjectInitializer};
-use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
+use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue,
     NativeFunction, Trace, js_string,
@@ -1520,6 +1521,8 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
                 "useWorkspaces",
                 "useProjects",
                 "useTerminals",
+                "useProject",
+                "useTerminal",
                 "useWorkspaceLayout",
                 "usePaseo",
                 "useComposer",
@@ -1537,6 +1540,8 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
                 "getPaseoClient",
                 "openExternalUrl",
                 "PluginWorkspaceUnavailableError",
+                "PluginFileConflictError",
+                "PluginFileDeletedError",
             ],
             init_client_module,
             context,
@@ -2021,6 +2026,8 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useWorkspaces", client_stub_hooks),
         ("useProjects", client_stub_hooks),
         ("useTerminals", client_stub_hooks),
+        ("useProject", client_stub_hook),
+        ("useTerminal", client_stub_hook),
         ("useWorkspaceLayout", use_workspace_layout),
         ("usePaseo", use_paseo),
         ("useComposer", client_stub_hook),
@@ -2041,18 +2048,24 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
         module.set_export(&JsString::from(name), function.into())?;
     }
-    let workspace_error = context.eval(boa_engine::Source::from_bytes(
-        r#"class PluginWorkspaceUnavailableError extends Error {
-            constructor(message = "The workspace is not available on this client.") {
-                super(message);
-                this.name = "PluginWorkspaceUnavailableError";
-            }
-        }"#,
-    ))?;
-    module.set_export(
-        &js_string!("PluginWorkspaceUnavailableError"),
-        workspace_error,
-    )?;
+    for (name, message) in [
+        (
+            "PluginWorkspaceUnavailableError",
+            "The workspace is not available on this client.",
+        ),
+        ("PluginFileConflictError", "The file changed on disk."),
+        ("PluginFileDeletedError", "The file was deleted."),
+    ] {
+        let class = context.eval(boa_engine::Source::from_bytes(&format!(
+            r#"(class {name} extends Error {{
+                constructor(message = "{message}") {{
+                    super(message);
+                    this.name = "{name}";
+                }}
+            }})"#,
+        )))?;
+        module.set_export(&JsString::from(name), class)?;
+    }
     Ok(())
 }
 
@@ -2137,7 +2150,6 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
         "SettingsSwitch",
         "ProviderIcon",
         "ProjectIcon",
-        "Icon",
         "StreamedText",
         "Shortcut",
         "ScrollView",
@@ -2189,6 +2201,18 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
             Modal.Content = function ModalContent(props) {
                 return props ? props.children : null;
             };
+            // Plugin code passes it anything, so an unusable icon draws nothing.
+            function Icon(props) {
+                const icon = props.icon === undefined ? props.name : props.icon;
+                const size = props.size ?? 24;
+                const color = props.color ?? "currentColor";
+                if (typeof icon === "function" || (icon && typeof icon === "object" && "$$typeof" in icon)) {
+                    return createElement(icon, { size, color });
+                }
+                if (typeof icon === "string") return createElement("Icon", { name: icon, size, color });
+                if (typeof icon?.svg === "string") return createElement("Icon", { icon: { svg: icon.svg }, size, color });
+                return null;
+            }
             function useToast() {
                 const show = (message) => { console.log(message); };
                 return { show, error: (message) => console.error(message) };
@@ -2196,7 +2220,7 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
             function copyText(text) {
                 return copyNative(String(text ?? ""));
             }
-            return { Modal, useToast, copyText, ComposerPill };
+            return { Modal, Icon, useToast, copyText, ComposerPill };
         })"#,
     ))?;
     let create_element =
@@ -2224,7 +2248,7 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
     let helpers = helpers
         .as_object()
         .ok_or_else(|| type_error("client UI helper factory did not return an object"))?;
-    for name in ["Modal", "useToast", "copyText", "ComposerPill"] {
+    for name in ["Modal", "Icon", "useToast", "copyText", "ComposerPill"] {
         let value = helpers.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), value)?;
     }
@@ -2329,7 +2353,13 @@ fn open_external_url(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
 
 fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     let factory = context.eval(boa_engine::Source::from_bytes(
-        r##"((openExternal, requestRender) => {
+        r##"((openExternal, requestRender, createElement) => {
+            // The host draws a titled dialog; `onRequestClose` is its close button.
+            function Modal({ visible = true, onRequestClose, children }) {
+                if (!visible) return null;
+                const onOpenChange = typeof onRequestClose === "function" ? () => onRequestClose() : undefined;
+                return createElement("Modal", { open: true, onOpenChange }, children);
+            }
             const OS = "macos";
             const Platform = {
                 OS,
@@ -2610,7 +2640,7 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
                 ScrollView: "ScrollView",
                 ActivityIndicator: "ActivityIndicator",
                 TextInput: "TextInput",
-                Modal: "Modal",
+                Modal,
                 Switch: "Switch",
                 Image: "Image",
                 SafeAreaView: "SafeAreaView",
@@ -2637,12 +2667,18 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
         NativeFunction::from_copy_closure(open_external_url).to_js_function(context.realm());
     let mark_dirty =
         NativeFunction::from_copy_closure(mark_instances_dirty).to_js_function(context.realm());
+    let create_element =
+        NativeFunction::from_copy_closure(jsx_create_element).to_js_function(context.realm());
     let exports = factory
         .as_callable()
         .ok_or_else(|| type_error("react-native factory is not callable"))?
         .call(
             &JsValue::undefined(),
-            &[JsValue::from(open_external), JsValue::from(mark_dirty)],
+            &[
+                JsValue::from(open_external),
+                JsValue::from(mark_dirty),
+                JsValue::from(create_element),
+            ],
             context,
         )?;
     let exports = exports
@@ -5132,257 +5168,6 @@ fn use_paseo(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVa
         .map_or_else(JsValue::undefined, JsValue::from))
 }
 
-fn define_translations(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let definition = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("defineTranslations expects a definition object"))?;
-    let resources = definition.get(js_string!("resources"), context)?;
-    let message = NativeFunction::from_copy_closure_with_captures(
-        |_, args, resources, context| {
-            let key = args
-                .first()
-                .and_then(JsValue::as_string)
-                .map(|value| value.to_std_string_escaped())
-                .unwrap_or_default();
-            let options = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
-            let result = ObjectInitializer::new(context)
-                .property(
-                    js_string!("__paseoResources"),
-                    resources.clone(),
-                    Attribute::all(),
-                )
-                .property(
-                    js_string!("__paseoKey"),
-                    JsString::from(key),
-                    Attribute::all(),
-                )
-                .property(js_string!("__paseoOptions"), options, Attribute::all())
-                .build();
-            Ok(result.into())
-        },
-        resources.clone(),
-    )
-    .to_js_function(context.realm());
-    let result = ObjectInitializer::new(context)
-        .property(js_string!("resources"), resources, Attribute::all())
-        .property(js_string!("message"), message, Attribute::all())
-        .build();
-    // Kept with the messages so that `t` stays the same function between renders.
-    let t = NativeFunction::from_copy_closure_with_captures(
-        |this, args, messages, context| {
-            let args = [&[messages.clone().into()], args].concat();
-            translation_t(this, &args, context)
-        },
-        result.clone(),
-    )
-    .to_js_function(context.realm());
-    let hidden = PropertyDescriptor::builder().value(t).enumerable(false);
-    result.define_property_or_throw(js_string!("__paseoT"), hidden, context)?;
-    Ok(result.into())
-}
-
-/// The text of `key` as i18next resolves it: in the presenting locale, its base language, then
-/// English, with the plural form of `count` before the bare key.
-fn translate(
-    resources: &JsObject,
-    key: &str,
-    options: Option<&JsObject>,
-    context: &mut Context,
-) -> JsResult<Option<String>> {
-    let locale = presenting_locale(context)?;
-    let base = locale.split('-').next().unwrap_or_default();
-    let count = match options {
-        Some(options) => options.get(js_string!("count"), context)?.as_number(),
-        None => None,
-    };
-    for language in [locale.as_str(), base, "en"] {
-        if let Some(count) = count {
-            let singular = count == 1.0 && !language.starts_with("ja");
-            let form = if singular { "one" } else { "other" };
-            for form in (count == 0.0).then_some("zero").into_iter().chain([form]) {
-                let key = format!("{key}_{form}");
-                if let Some(text) = lookup_translation(resources, language, &key, options, context)?
-                {
-                    return Ok(Some(text));
-                }
-            }
-        }
-        if let Some(text) = lookup_translation(resources, language, key, options, context)? {
-            return Ok(Some(text));
-        }
-    }
-    Ok(None)
-}
-
-/// Replaces `{{name}}`, the unescaped `{{- name}}` and the formatted `{{name, number}}`.
-fn interpolate(text: &str, name: &str, value: &str) -> String {
-    let mut result = String::new();
-    let mut rest = text;
-    while let Some((before, (inner, after))) = rest
-        .split_once("{{")
-        .and_then(|(before, tail)| Some((before, tail.split_once("}}")?)))
-    {
-        result.push_str(before);
-        let (inner_name, format) = inner.split_once(',').unwrap_or((inner, ""));
-        let inner_name = inner_name.trim();
-        if inner_name.strip_prefix('-').unwrap_or(inner_name).trim() == name {
-            match value.parse::<f64>() {
-                Ok(number) if format.trim() == "number" => result.push_str(&grouped(number)),
-                _ => result.push_str(value),
-            }
-        } else {
-            result.push_str("{{");
-            result.push_str(inner);
-            result.push_str("}}");
-        }
-        rest = after;
-    }
-    result + rest
-}
-
-/// `Intl.NumberFormat` as English and Japanese write a number: `1,234.568`.
-fn grouped(number: f64) -> String {
-    let text = format!("{:.3}", number.abs());
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let mut result = String::from(if number < 0.0 { "-" } else { "" });
-    for (index, digit) in whole.chars().enumerate() {
-        if index > 0 && (whole.len() - index) % 3 == 0 {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    let fraction = fraction.trim_end_matches('0');
-    if !fraction.is_empty() {
-        result.push('.');
-        result.push_str(fraction);
-    }
-    result
-}
-
-fn presenting_locale(context: &Context) -> JsResult<String> {
-    Ok(HostStateHandle::get(context)?.0.borrow().locale.clone())
-}
-
-fn lookup_translation(
-    resources: &JsObject,
-    locale: &str,
-    key: &str,
-    options: Option<&JsObject>,
-    context: &mut Context,
-) -> JsResult<Option<String>> {
-    let Some(locale_table) = resources
-        .get(JsString::from(locale), context)
-        .ok()
-        .and_then(|value| value.as_object())
-    else {
-        return Ok(None);
-    };
-    let mut current = locale_table;
-    for segment in key.split('.') {
-        let next = current.get(JsString::from(segment), context)?;
-        if let Some(object) = next.as_object() {
-            current = object;
-        } else if let Some(text) = next.as_string() {
-            let mut text = text.to_std_string_escaped();
-            if let Some(options) = options {
-                for key in options.own_property_keys(context)? {
-                    let PropertyKey::String(name) = &key else {
-                        continue;
-                    };
-                    let value = options
-                        .get(key.clone(), context)?
-                        .to_string(context)?
-                        .to_std_string_escaped();
-                    text = interpolate(&text, &name.to_std_string_escaped(), &value);
-                }
-            }
-            return Ok(Some(text));
-        } else {
-            return Ok(None);
-        }
-    }
-    Ok(None)
-}
-
-fn translation_t(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let messages = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let key = args
-        .get(1)
-        .and_then(JsValue::as_string)
-        .map(|value| value.to_std_string_escaped())
-        .unwrap_or_default();
-    let rest: Vec<JsValue> = args.iter().skip(2).cloned().collect();
-    let message = if let Some(object) = messages.as_object() {
-        if let Some(message_fn) = object
-            .get(js_string!("message"), context)?
-            .as_object()
-            .and_then(JsFunction::from_object)
-        {
-            message_fn.call(
-                &JsValue::undefined(),
-                &[JsString::from(key.as_str()).into()],
-                context,
-            )?
-        } else {
-            messages.clone()
-        }
-    } else {
-        messages.clone()
-    };
-    if let Some(text) = message.as_string() {
-        return Ok(JsString::from(text.to_std_string_escaped()).into());
-    }
-    if let Some(object) = message.as_object() {
-        let resources = object
-            .get(js_string!("__paseoResources"), context)
-            .ok()
-            .and_then(|value| value.as_object())
-            .or_else(|| {
-                object
-                    .get(js_string!("resources"), context)
-                    .ok()
-                    .and_then(|value| value.as_object())
-            });
-        let message_key = object
-            .get(js_string!("__paseoKey"), context)
-            .ok()
-            .and_then(|value| value.as_string().map(|s| s.to_std_string_escaped()))
-            .unwrap_or_else(|| key.clone());
-        let options = object
-            .get(js_string!("__paseoOptions"), context)
-            .ok()
-            .and_then(|value| value.as_object())
-            .or_else(|| rest.first().and_then(JsValue::as_object));
-        if let Some(resources) = resources {
-            if let Some(text) = translate(&resources, &message_key, options.as_ref(), context)? {
-                return Ok(JsString::from(text).into());
-            }
-            return Ok(JsString::from(message_key).into());
-        }
-    }
-    Ok(JsString::from(key).into())
-}
-
-fn use_translation(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let messages = args.first().and_then(JsValue::as_object);
-    let bound = match messages {
-        Some(messages) => messages.get(js_string!("__paseoT"), context)?,
-        None => JsValue::undefined(),
-    };
-    let t = bound.as_callable().unwrap_or_else(|| {
-        NativeFunction::from_copy_closure(translation_t)
-            .to_js_function(context.realm())
-            .into()
-    });
-    let locale = JsString::from(presenting_locale(context)?);
-    let result = ObjectInitializer::new(context)
-        .property(js_string!("locale"), locale, Attribute::all())
-        .property(js_string!("t"), t, Attribute::all())
-        .build();
-    Ok(result.into())
-}
-
 fn client_play_audio(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
 }
@@ -5539,14 +5324,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         let state = HostStateHandle::get(context)?;
         state.0.borrow_mut().client_paseo = Some(paseo.clone());
     }
-    let i18n = {
-        let t = NativeFunction::from_copy_closure(translation_t).to_js_function(context.realm());
-        let locale = JsString::from(presenting_locale(context)?);
-        ObjectInitializer::new(context)
-            .property(js_string!("locale"), locale, Attribute::all())
-            .property(js_string!("t"), t, Attribute::all())
-            .build()
-    };
+    let i18n = client_i18n(context);
     let sidebar_view = {
         let subscribe = NativeFunction::from_copy_closure(|_, _, context| {
             Ok(
@@ -5771,30 +5549,173 @@ pub(crate) fn plugin_text(value: &JsValue, context: &mut Context) -> JsResult<Op
         let text = text.to_std_string_escaped().trim().to_owned();
         return Ok((!text.is_empty()).then_some(text));
     }
-    let Some(object) = value.as_object() else {
-        return Ok(None);
+    Ok(message_text(value, context)?
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty()))
+}
+
+/// Presents every registered label in the current language (upstream resolves them as it
+/// renders). One that no longer resolves keeps its text.
+pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
+    let handle = HostStateHandle::get(context)?;
+    let registrations: Vec<_> = handle
+        .0
+        .borrow()
+        .registrations
+        .iter()
+        .map(|(id, registration)| (*id, registration.kind, registration.source.clone()))
+        .collect();
+    for (id, kind, source) in registrations {
+        if kind == RegistrationKind::ComposerPill {
+            let button = source.get(js_string!("button"), context)?.as_object();
+            let pill = handle
+                .0
+                .borrow()
+                .composer_pills
+                .values()
+                .find(|pill| pill.registration_id == id)
+                .map(|pill| pill.metadata.clone());
+            let (Some(button), Some(mut pill)) = (button, pill) else {
+                continue;
+            };
+            relabel(&button, "title", &mut pill.title, context)?;
+            if let Some(label) = &mut pill.label {
+                relabel(&button, "label", label, context)?;
+            }
+            relabel_menu(&button, &mut pill.behavior, context)?;
+            let mut state = handle.0.borrow_mut();
+            if let Some(current) = state.composer_pills.get_mut(&pill.key) {
+                current.metadata = pill;
+            }
+            continue;
+        }
+        let mut texts = Vec::new();
+        for field in ["title", "pickerTitle", "searchPlaceholder"] {
+            let mut text = String::new();
+            relabel(&source, field, &mut text, context)?;
+            texts.push(text);
+        }
+        let mut texts = texts.into_iter();
+        let mut state = handle.0.borrow_mut();
+        let state = &mut *state;
+        let title = match kind {
+            RegistrationKind::Screen => {
+                let screen = state.screens.get_mut(&id);
+                screen.and_then(|screen| screen.metadata.title.as_mut())
+            }
+            RegistrationKind::SidebarHeaderItem => {
+                let item = state.sidebar_header_items.get_mut(&id);
+                item.map(|item| &mut item.metadata.title)
+            }
+            RegistrationKind::LegacySidebarItem => {
+                let item = state.legacy_sidebar_items.get_mut(&id);
+                item.map(|item| &mut item.title)
+            }
+            RegistrationKind::WorkspaceRowBadgeItem => {
+                let item = state.workspace_row_badge_items.get_mut(&id);
+                item.map(|item| &mut item.metadata.title)
+            }
+            RegistrationKind::ComposerPillItem => {
+                let item = state.composer_pill_items.get_mut(&id);
+                item.map(|item| &mut item.metadata.title)
+            }
+            RegistrationKind::SettingsScreen => {
+                let screen = state.settings_screens.get_mut(&id);
+                screen.map(|screen| &mut screen.metadata.title)
+            }
+            RegistrationKind::WorkspacePanel => {
+                let mut panels = state.workspace_panels.values_mut();
+                let panel = panels.find(|panel| panel.registration_id == id);
+                panel.map(|panel| &mut panel.metadata.title)
+            }
+            RegistrationKind::CommandCenterItem => {
+                let mut items = state.command_center_items.values_mut();
+                let item = items.find(|item| item.registration_id == id);
+                item.map(|item| &mut item.metadata.title)
+            }
+            RegistrationKind::AttachmentSource => {
+                let Some(item) = state.attachment_sources.get_mut(&id) else {
+                    continue;
+                };
+                for (label, text) in [
+                    &mut item.title,
+                    &mut item.picker_title,
+                    &mut item.search_placeholder,
+                ]
+                .into_iter()
+                .zip(texts)
+                {
+                    if !text.is_empty() {
+                        *label = text;
+                    }
+                }
+                continue;
+            }
+            RegistrationKind::TimelineRenderer
+            | RegistrationKind::ComposerPill
+            | RegistrationKind::Generic => None,
+        };
+        if let (Some(title), Some(text)) = (title, texts.next().filter(|text| !text.is_empty())) {
+            *title = text;
+        }
+    }
+    handle.0.borrow().publish_contributions();
+    Ok(())
+}
+
+/// Replaces `label` when the field holds a translation message.
+fn relabel(
+    source: &JsObject,
+    field: &str,
+    label: &mut String,
+    context: &mut Context,
+) -> JsResult<()> {
+    let value = source.get(JsString::from(field), context)?;
+    if value.is_object()
+        && let Ok(Some(text)) = plugin_text(&value, context)
+    {
+        *label = text;
+    }
+    Ok(())
+}
+
+fn relabel_menu(
+    owner: &JsObject,
+    behavior: &mut ComposerPillBehavior,
+    context: &mut Context,
+) -> JsResult<()> {
+    let ComposerPillBehavior::Menu { items } = behavior else {
+        return Ok(());
     };
-    let Some(resources) = object
-        .get(js_string!("__paseoResources"), context)?
-        .as_object()
-    else {
-        return Ok(None);
+    let Some(behavior) = owner.get(js_string!("behavior"), context)?.as_object() else {
+        return Ok(());
     };
-    let Some(key) = object
-        .get(js_string!("__paseoKey"), context)?
-        .as_string()
-        .map(|key| key.to_std_string_escaped())
-    else {
-        return Ok(None);
+    let Some(sources) = behavior.get(js_string!("items"), context)?.as_object() else {
+        return Ok(());
     };
-    let options = object
-        .get(js_string!("__paseoOptions"), context)?
-        .as_object();
-    let text = translate(&resources, &key, options.as_ref(), context)?
-        .unwrap_or(key)
-        .trim()
-        .to_owned();
-    Ok((!text.is_empty()).then_some(text))
+    let length = sources
+        .get(js_string!("length"), context)?
+        .to_length(context)?;
+    for index in 0..length {
+        let Some(source) = sources.get(index, context)?.as_object() else {
+            continue;
+        };
+        let source_id = required_string(&source, "id", context)?;
+        for item in &mut *items {
+            if let ComposerPillMenuEntry::Item {
+                id,
+                title,
+                behavior,
+                ..
+            } = item
+                && id == source_id.trim()
+            {
+                relabel(&source, "title", title, context)?;
+                relabel_menu(&source, behavior, context)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A required `PluginText` field (`string | PluginMessage`), resolved to its display text.

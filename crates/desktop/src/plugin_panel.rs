@@ -573,7 +573,7 @@ impl SupervisorState {
         self.shutdown_all_runtimes();
     }
 
-    /// Plugins resolve their labels while they register, so a new language restarts them.
+    /// Running plugins present their labels and components in the new language.
     fn follow_language(&mut self) {
         let lang = self.lang.get();
         if self.presented_in == Some(lang) {
@@ -582,12 +582,17 @@ impl SupervisorState {
         if self.presented_in.replace(lang).is_none() {
             return;
         }
-        let running = self.entries.iter().filter(|(_, e)| e.runtime.is_some());
-        let running: Vec<_> = running.map(|(id, _)| id.clone()).collect();
-        if !running.is_empty() {
-            self.restart_pending.extend(running);
-            self.request_catalog();
+        let runtimes = self.entries.values().filter_map(|e| e.runtime.as_ref());
+        for runtime in runtimes {
+            let _ = runtime.set_locale(crate::state::registry_locale(lang));
         }
+        for id in self.entries.keys().cloned().collect::<Vec<_>>() {
+            self.render_timeline(&id, true);
+        }
+        self.render_all_panels(RenderScope::All);
+        self.render_all_row_badges(true);
+        self.render_all_composers(true);
+        self.emit_snapshot();
     }
 
     fn process_command(&mut self, command: PluginPanelCommand) {
@@ -595,7 +600,7 @@ impl SupervisorState {
             PluginPanelCommand::TimelineRows(rows) => {
                 self.requested_rows = rows;
                 for id in self.entries.keys().cloned().collect::<Vec<_>>() {
-                    self.render_timeline(&id);
+                    self.render_timeline(&id, false);
                 }
                 self.emit_snapshot();
             }
@@ -1081,13 +1086,14 @@ impl SupervisorState {
         };
         entry.host = Some(host);
         entry.runtime = Some(runtime);
-        self.render_timeline(plugin_id);
+        self.render_timeline(plugin_id, false);
         self.render_entry_panels(plugin_id, RenderScope::All);
         self.render_row_badges(plugin_id, true);
         self.render_composer(plugin_id, true);
     }
 
-    fn render_timeline(&mut self, plugin_id: &str) {
+    /// Rows whose input did not change are drawn again only with `refresh`.
+    fn render_timeline(&mut self, plugin_id: &str, refresh: bool) {
         let Some(entry) = self.entries.get_mut(plugin_id) else {
             return;
         };
@@ -1109,7 +1115,8 @@ impl SupervisorState {
             {
                 continue;
             }
-            if let Some(previous) = old.get(key)
+            if !refresh
+                && let Some(previous) = old.get(key)
                 && previous.input == *input
             {
                 entry.timeline.insert(key.clone(), old.remove(key).unwrap());
@@ -1804,7 +1811,7 @@ impl SupervisorState {
                 );
             }
             if render_contributions {
-                self.render_timeline(&plugin_id);
+                self.render_timeline(&plugin_id, false);
                 self.render_entry_panels(&plugin_id, RenderScope::All);
                 self.render_row_badges(&plugin_id, true);
                 self.render_composer(&plugin_id, true);
@@ -2442,6 +2449,10 @@ mod tests {
             return function cleanup() { throw new Error("cleanup marker"); };
         }"#
         .replace("HASH", hash);
+        catalog_entry_of(hash, &source)
+    }
+
+    fn catalog_entry_of(hash: &str, source: &str) -> PluginCatalogEntry {
         let bundle = serde_json::json!({
             "format": "paseo-rs.module-graph.v1",
             "graph": {
@@ -2498,25 +2509,36 @@ mod tests {
     }
 
     #[test]
-    fn a_new_language_restarts_the_running_plugins() {
+    fn a_new_language_relabels_the_running_plugins_without_a_restart() {
         let (control, mut requests) = tokio_mpsc::channel(8);
-        let (events, _updates) = channel();
+        let (events, updates) = channel();
         let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
         state.approved_plugins.insert(ID.into());
         state.replace_plugins(vec![plugin()]);
-        state.catalog_loaded(vec![catalog_entry("one")]);
+        let source = r#"import { defineTranslations } from "@getpaseo/plugin/client";
+            const messages = defineTranslations({ resources: {
+                en: { title: "Notes" }, ja: { title: "メモ" },
+            } });
+            export default client => {
+                client.addWorkspacePanel({ id: "one", title: messages.message("title"),
+                    Component: () => null });
+                return () => {};
+            }"#;
+        state.catalog_loaded(vec![catalog_entry_of("one", source)]);
         state.follow_language();
         while requests.try_recv().is_ok() {}
-        state.follow_language();
-        assert!(requests.try_recv().is_err());
+        let title = |updates: &Receiver<BridgeEvent>| {
+            updates.try_iter().fold(None, |shown, event| match event {
+                BridgeEvent::PluginPanelsUpdated { plugins } => Some(plugins),
+                _ => shown,
+            })
+        };
+        assert_eq!(title(&updates).unwrap()[0].panels[0].title, "メモ");
         state.lang.set(Lang::En);
         state.follow_language();
-        assert!(matches!(
-            requests.try_recv(),
-            Ok(ControlCommand::FetchPluginCatalog { .. })
-        ));
-        state.catalog_loaded(vec![catalog_entry("one")]);
-        assert!(state.pending_shutdowns.contains_key(ID));
+        assert_eq!(title(&updates).unwrap()[0].panels[0].title, "Notes");
+        assert!(requests.try_recv().is_err());
+        assert!(!state.pending_shutdowns.contains_key(ID));
         state.shutdown_all_runtimes();
     }
 

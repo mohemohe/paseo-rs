@@ -3,8 +3,8 @@ use crate::host::{
     push_context_value, type_error,
 };
 use crate::types::{
-    ConsoleStream, HostComponentKind, NeutralNode, PluginUiEvent, SETTINGS_SECTION_TRAILING_KEY,
-    emit_event,
+    ConsoleStream, HostComponentKind, NeutralNode, PluginIcon, PluginUiEvent,
+    SETTINGS_SECTION_TRAILING_KEY, emit_event,
 };
 use boa_engine::object::JsObject;
 use boa_engine::object::ObjectInitializer;
@@ -670,7 +670,13 @@ fn neutralize_element(
         }
         let value = props_object.get(key_name, context)?;
         match name.as_str() {
-            "children" => children_values.push(value),
+            "children" => match value.as_callable() {
+                Some(render) if component == HostComponentKind::Pressable => {
+                    let state = resting_press_state(&props_object, context)?;
+                    children_values.push(render.call(&JsValue::undefined(), &[state], context)?);
+                }
+                _ => children_values.push(value),
+            },
             "style" => merge_style(&value, &props_object, context, &mut style, 0)?,
             "accessibilityRole" => {
                 accessibility_role = value.as_string().map(|value| value.to_std_string_escaped());
@@ -736,6 +742,15 @@ fn neutralize_element(
         }
     }
 
+    if component == HostComponentKind::Icon
+        && let Some(svg) = props.get("icon").and_then(|icon| icon["svg"].as_str())
+    {
+        if crate::host::validate_inline_svg(svg).is_err() {
+            return Ok(NeutralNode::Empty);
+        }
+        let icon = PluginIcon::InlineSvg(svg.to_owned());
+        props.insert("icon".into(), serde_json::json!(icon));
+    }
     if type_name == "ScrollView" {
         props
             .entry("scrollEnabled".to_owned())
@@ -843,6 +858,20 @@ fn register_event_handler(
     Ok(id)
 }
 
+/// What a `Pressable` passes to a function `style` or `children`. The tree is drawn once, so only
+/// the resting state is ever given.
+fn resting_press_state(props: &JsObject, context: &mut Context) -> Result<JsValue, JsError> {
+    let disabled = props.get(js_string!("disabled"), context)?.to_boolean();
+    let attribute = boa_engine::property::Attribute::all();
+    Ok(ObjectInitializer::new(context)
+        .property(js_string!("pressed"), false, attribute)
+        .property(js_string!("focused"), false, attribute)
+        .property(js_string!("hovered"), false, attribute)
+        .property(js_string!("disabled"), disabled, attribute)
+        .build()
+        .into())
+}
+
 fn merge_style(
     value: &JsValue,
     props: &JsObject,
@@ -856,30 +885,8 @@ fn merge_style(
         ));
     }
     if let Some(callable) = value.as_callable() {
-        let disabled = props.get(js_string!("disabled"), context)?.to_boolean();
-        let state = ObjectInitializer::new(context)
-            .property(
-                js_string!("pressed"),
-                false,
-                boa_engine::property::Attribute::all(),
-            )
-            .property(
-                js_string!("focused"),
-                false,
-                boa_engine::property::Attribute::all(),
-            )
-            .property(
-                js_string!("hovered"),
-                false,
-                boa_engine::property::Attribute::all(),
-            )
-            .property(
-                js_string!("disabled"),
-                disabled,
-                boa_engine::property::Attribute::all(),
-            )
-            .build();
-        let resolved = callable.call(&JsValue::undefined(), &[state.into()], context)?;
+        let state = resting_press_state(props, context)?;
+        let resolved = callable.call(&JsValue::undefined(), &[state], context)?;
         return merge_style(&resolved, props, context, result, depth + 1);
     }
     let Some(object) = value.as_object() else {

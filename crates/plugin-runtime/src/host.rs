@@ -1675,8 +1675,8 @@ fn settings_changed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     let sink = {
         let mut state = state.0.borrow_mut();
         let sink = state.daemon_sink.clone();
-        if sink.is_none() && state.cleanup.is_none() {
-            // Contributions may read (and migrate) before the owner connects.
+        if sink.is_none() {
+            // Contributions and their timers may write before the owner connects.
             state.startup_notifications.push(event.clone());
         }
         sink

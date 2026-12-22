@@ -675,29 +675,36 @@ pub static CIRCLE_CHECK_BIG: Icon = lucide(
 /// (`Settings`, `SettingsIcon`, `LucideSettings`), under its kebab-case name, or spelled without
 /// regard to case or dashes; Paseo's own glyphs; or the generic Plug for anything else.
 pub(crate) fn named(name: &str) -> &'static Icon {
-    match name.trim().replace('-', "").to_ascii_lowercase().as_str() {
-        // Paseo's own glyphs, which Lucide does not draw.
-        "claude" => &CLAUDE,
-        "runningarc" => &RUNNING_ARC,
-        "selectioncheck" | "sidebarselectioncheck" => &SELECTION_CHECK,
-        "discord" => &DISCORD,
-        "github" => &GITHUB,
-        // Bodies these statics drew before the catalog, kept so those icons stay as they were.
-        "circle" => &CIRCLE,
-        "externallink" => &EXTERNAL_LINK,
-        "keyboard" => &KEYBOARD,
-        "gift" => &GIFT,
-        "activity" => &ACTIVITY,
-        "harddrivedownload" => &HARD_DRIVE_DOWNLOAD,
-        "route" => &ROUTE,
-        // Names lucide-static now lists as aliases; the statics keep their own `name`.
-        "circlehelp" => &CIRCLE_HELP,
-        "circlealert" => &CIRCLE_ALERT,
-        "shieldalert" => &SHIELD_ALERT,
-        "trianglealert" => &TRIANGLE_ALERT,
-        "trash2" => &TRASH_2,
-        _ => lucide_named(name).unwrap_or(&PLUG),
-    }
+    find(name).unwrap_or(&PLUG)
+}
+
+/// Like `named`, without the fallback.
+pub(crate) fn find(name: &str) -> Option<&'static Icon> {
+    Some(
+        match name.trim().replace('-', "").to_ascii_lowercase().as_str() {
+            // Paseo's own glyphs, which Lucide does not draw.
+            "claude" => &CLAUDE,
+            "runningarc" => &RUNNING_ARC,
+            "selectioncheck" | "sidebarselectioncheck" => &SELECTION_CHECK,
+            "discord" => &DISCORD,
+            "github" => &GITHUB,
+            // Bodies these statics drew before the catalog, kept so those icons stay as they were.
+            "circle" => &CIRCLE,
+            "externallink" => &EXTERNAL_LINK,
+            "keyboard" => &KEYBOARD,
+            "gift" => &GIFT,
+            "activity" => &ACTIVITY,
+            "harddrivedownload" => &HARD_DRIVE_DOWNLOAD,
+            "route" => &ROUTE,
+            // Names lucide-static now lists as aliases; the statics keep their own `name`.
+            "circlehelp" => &CIRCLE_HELP,
+            "circlealert" => &CIRCLE_ALERT,
+            "shieldalert" => &SHIELD_ALERT,
+            "trianglealert" => &TRIANGLE_ALERT,
+            "trash2" => &TRASH_2,
+            _ => return lucide_named(name),
+        },
+    )
 }
 
 fn lucide_named(name: &str) -> Option<&'static Icon> {

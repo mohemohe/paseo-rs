@@ -102,6 +102,10 @@ pub(crate) enum WorkerCommand {
     },
     UnmountPanel(u64),
     SettingsChanged(String),
+    SetLocale {
+        locale: String,
+        respond: Sender<()>,
+    },
     SubscriptionEvent {
         operation_id: u64,
         sink: RpcEventSink,
@@ -402,6 +406,19 @@ impl PluginUiRuntime {
         self.send_control(WorkerCommand::SettingsChanged(settings_id.to_owned()))
     }
 
+    /// The app's language changed: labels, dates and `useTranslation` follow it. Mounted
+    /// components show it when they render again.
+    pub fn set_locale(&self, locale: &str) -> Result<(), PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::SetLocale {
+            locale: locale.to_owned(),
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped during a language change")
+        })
+    }
+
     pub fn select_command_center_item(&self, item_id: &str) -> Result<(), PluginError> {
         let (respond, response) = channel();
         self.send_control(WorkerCommand::SelectCommandCenterItem {
@@ -633,6 +650,21 @@ fn worker_main(
                 worker.state.0.borrow_mut().settings_changed(&id);
                 worker.render_dirty_instances(false);
             }
+            WorkerCommand::SetLocale { locale, respond } => {
+                worker.state.0.borrow_mut().locale.clone_from(&locale);
+                let shown = install_locale(&mut worker.context, &locale)
+                    .and_then(|()| crate::host::relabel_contributions(&mut worker.context));
+                if let Err(error) = shown {
+                    let error = PluginError::invalid_bundle(error.to_string());
+                    record_error(
+                        &worker.state,
+                        PluginUiDiagnosticKind::Job,
+                        "language change",
+                        &error,
+                    );
+                }
+                let _ = respond.send(());
+            }
             WorkerCommand::SubscriptionEvent { operation_id, sink } => {
                 if let Some(event) = sink.dequeue() {
                     worker.subscription_event(operation_id, event);
@@ -665,6 +697,15 @@ struct ClientWorker {
     executor: Rc<PluginJobExecutor>,
     state: HostStateHandle,
     timers: crate::timers::Timers,
+}
+
+/// Makes dates read as `locale` writes them.
+fn install_locale(context: &mut Context, locale: &str) -> boa_engine::JsResult<()> {
+    let install = context.eval(boa_engine::Source::from_bytes(include_str!("locale.js")))?;
+    let install = install.as_callable().expect("locale.js is a function");
+    let locale = boa_engine::JsString::from(locale);
+    install.call(&JsValue::undefined(), &[locale.into()], context)?;
+    Ok(())
 }
 
 enum DispatchError {
@@ -717,16 +758,9 @@ impl ClientWorker {
             PluginError::invalid_bundle(format!("failed to install window.open: {error}"))
         })?;
         let locale = state.0.borrow().locale.clone();
-        context
-            .eval(boa_engine::Source::from_bytes(include_str!("locale.js")))
-            .and_then(|install| {
-                let install = install.as_callable().expect("locale.js is a function");
-                let locale = boa_engine::JsString::from(locale);
-                install.call(&JsValue::undefined(), &[locale.into()], &mut context)
-            })
-            .map_err(|error| {
-                PluginError::invalid_bundle(format!("failed to install date formatting: {error}"))
-            })?;
+        install_locale(&mut context, &locale).map_err(|error| {
+            PluginError::invalid_bundle(format!("failed to install date formatting: {error}"))
+        })?;
         install_console(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install plugin console: {error}"))
         })?;

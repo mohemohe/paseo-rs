@@ -329,6 +329,7 @@ static EN: &[(&str, &str)] = &[
     ("「{0}」をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。", "Remove \"{0}\" from the sidebar?\n\nFiles on disk will not be changed."),
     ("「{0}」を削除しますか？この操作は取り消せません。", "Delete \"{0}\"? This cannot be undone."),
     ("あなた", "You"),
+    ("おすすめ", "Featured"),
     ("お知らせ", "Notification"),
     ("ここから新しいブランチを作成します", "Start a new branch from it"),
     ("ここではリモートホストの個別のプラグインを管理できません。", "You can’t manage individual plugins on a remote host here."),

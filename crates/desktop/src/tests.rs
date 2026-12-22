@@ -8198,3 +8198,67 @@ fn failed_queued_remote_send_after_leaving_the_view_restores_its_draft_and_attac
     assert_eq!(attachments[0].name, "queued.txt");
     assert!(state.queued_items_for(&key).is_empty());
 }
+
+#[test]
+fn discover_opens_an_uninstalled_listing_and_follows_its_installation() {
+    use crate::state::{ConnectionStatus, PluginPageTab, PluginRegistryEntry, PluginTab};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    let entry = |id: &str, featured_rank| PluginRegistryEntry {
+        id: id.into(),
+        title: id.into(),
+        description: format!("{id} description"),
+        source: id.into(),
+        featured_rank,
+        ..Default::default()
+    };
+    state.plugin_registry = Some(vec![
+        entry("acme/one", Some(1)),
+        entry("acme/two", None),
+        entry("acme/three", Some(0)),
+    ]);
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.set_plugin_tab(PluginTab::Discover);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let x = |rt: &rune::Runtime<State>, key: &str| rt.find(key).unwrap().0;
+    assert!(x(&rt, "plugin-featured-acme/three") < x(&rt, "plugin-featured-acme/one"));
+    assert!(rt.find("plugin-featured-acme/two").is_none());
+
+    rt.click("plugin-listing-acme/two");
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_listing(), Some("acme/two"));
+    assert!(rt.find("plugin-detail-title-acme/two").is_some());
+    assert!(rt.find("plugin-page-tab-settings").is_none());
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::FetchPluginRegistryDetail { id }) if id == "acme/two"
+    ));
+    rt.click("plugin-install-acme/two");
+    assert!(received.try_iter().any(|command| matches!(command,
+        BridgeCommand::InstallPlugin { source: crate::bridge::PluginInstallSource::Registry(id), .. } if id == "acme/two"
+    )));
+
+    // An unrelated list change keeps the page; the installed plugin then takes it over.
+    let plugins = rt.state.plugins.clone();
+    rt.update(|state, _| state.replace_live_plugins(plugins.clone()));
+    assert_eq!(rt.state.open_listing(), Some("acme/two"));
+    let mut installed = plugins[0].clone();
+    installed.id = "two".into();
+    installed.registry_id = Some("acme/two".into());
+    rt.update(|state, _| state.replace_live_plugins([plugins, vec![installed]].concat()));
+    assert_eq!(rt.state.open_listing(), None);
+    assert_eq!(rt.state.selected_plugin, "two");
+    assert_eq!(rt.state.plugin_page_tab, PluginPageTab::Overview);
+    rt.frame(0.0);
+    assert!(rt.find("plugin-detail-title-two").is_some());
+    rt.update(|state, _| crate::state::close_plugin_page(state));
+    rt.frame(0.0);
+    assert!(rt.find("plugin-discover").is_some());
+}

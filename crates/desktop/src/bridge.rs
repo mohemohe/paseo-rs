@@ -7722,8 +7722,8 @@ async fn run_connected(
                                     break 'connected LoopExit::Shutdown;
                                 }
                                 // The plugin control connection is the manager's while routed, so its
-                                // catalog or settings change refetches the manager's plugin list.
-                                plugin_list_pending = true;
+                                // catalog or config change refetches the manager's plugin list.
+                                plugin_list_pending |= payload.status != "plugin_settings_changed";
                                 if let Some(enabled) = payload
                                     .fields
                                     .get("config")
@@ -7893,7 +7893,8 @@ async fn run_connected(
                                             });
                                         }
                                         // Replacing the list also makes the panel worker re-read the catalog.
-                                        plugin_list_pending = true;
+                                        plugin_list_pending |=
+                                            payload.status != "plugin_settings_changed";
                                         if let Some(enabled) = payload.fields.get("config")
                                             .and_then(|config| config.get("pluginsEnabled"))
                                             .and_then(Value::as_bool)
@@ -12160,12 +12161,21 @@ async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> V
                 .map(|category| (category.slug.clone(), category.label.clone()))
                 .collect();
             let review_policy_url = index.registry.review_policy_url.clone();
+            let featured = index.featured;
             Registry(Some(
                 index
                     .plugins
                     .into_iter()
                     .map(|listing| {
-                        plugin_registry_entry(listing, &categories, review_policy_url.as_deref())
+                        let featured_rank = featured.iter().position(|id| *id == listing.id);
+                        crate::state::PluginRegistryEntry {
+                            featured_rank,
+                            ..plugin_registry_entry(
+                                listing,
+                                &categories,
+                                review_policy_url.as_deref(),
+                            )
+                        }
                     })
                     .collect(),
             ))
@@ -12475,6 +12485,7 @@ fn plugin_registry_entry(
     crate::state::PluginRegistryEntry {
         // As in the gallery install sheet, the daemon resolves the listing ID.
         source: listing.id.clone(),
+        featured_rank: None,
         id: listing.id.clone(),
         title: listing.name,
         description: listing.description,

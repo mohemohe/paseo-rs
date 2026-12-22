@@ -22,6 +22,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 mod timers;
+mod translations;
 mod types;
 
 pub use bundle::ClientPluginBundle;

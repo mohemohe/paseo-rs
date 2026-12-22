@@ -1387,18 +1387,28 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             settings_row_shell(path.clone(), label, hint, error, Some(control), false, t)
         }
         HostComponentKind::Icon => {
-            let name = style_string(props, "name")
-                .or_else(|| style_string(props, "icon"))
-                .unwrap_or_default();
             let size = style_number(props, "size")
                 .or_else(|| style_number(style, "fontSize"))
                 .unwrap_or(theme::metrics::ICON_MD);
             let color = style_color(props, "color")
                 .or_else(|| style_color(style, "color"))
                 .unwrap_or(context.ink);
-            icon(crate::icons::named(name), size)
-                .key(path.clone())
-                .color(color)
+            let inline = props
+                .get("icon")
+                .and_then(|icon| serde_json::from_value(icon.clone()).ok())
+                .zip(context.state)
+                .map(|(source, state): (paseo_plugin_ui::PluginIcon, _)| {
+                    crate::plugin_icons::glyph(state, Some(&source), size, color)
+                });
+            let named = || {
+                let name = style_string(props, "name").or_else(|| style_string(props, "icon"))?;
+                Some(icon(crate::icons::find(name)?, size).color(color))
+            };
+            // An unusable icon draws nothing.
+            let Some(glyph) = inline.or_else(named) else {
+                return el().size(0., 0.);
+            };
+            glyph.key(path.clone())
         }
         HostComponentKind::WorkspaceRowBadge => {
             let t = &palette.theme;
