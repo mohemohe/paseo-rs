@@ -3,7 +3,7 @@ use crate::i18n::{Lang, tr, trf};
 use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
     ActiveTab, AgentSession, ComposerDraftKey, State, WorkspaceTab, WorkspaceTabSlot as Slot,
-    finish_workspace_tab_close, select_agent, select_workspace_tab,
+    remove_workspace_tab, select_agent, select_workspace_tab,
 };
 use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
@@ -348,7 +348,9 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
     finish_close(s, tabs, false);
 }
 
-fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
+/// Closes the tabs. An active one gives way to the tab it was opened from, then to the tab on its
+/// right, then on its left. A pane that loses its last tab returns to that opener anywhere.
+pub(crate) fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
     let ws = s.selected_workspace.clone();
     let order = s.selected_workspace_tabs().to_vec();
     let active = match &s.active_tab {
@@ -359,20 +361,29 @@ fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
         ),
     };
     let survivor = |tab: &&Slot| !tabs.contains(tab) && !matches!(tab, Slot::PendingAgent(_));
+    let parent = s
+        .tab_parents
+        .iter()
+        .find(|(workspace, tab, _)| *workspace == ws && *tab == active && tabs.contains(tab))
+        .map(|(_, _, parent)| parent.clone());
+    s.tab_parents.retain(|(workspace, tab, parent)| {
+        *workspace != ws || !(tabs.contains(tab) || tabs.contains(parent))
+    });
     let fallback = order
         .iter()
         .position(|slot| slot == &active)
         .filter(|_| tabs.contains(&active))
         .and_then(|i| {
-            // Unparented tabs follow upstream's close policy: right, then left.
-            order[i + 1..]
+            order
                 .iter()
+                .filter(|tab| parent.as_ref() == Some(*tab))
+                .chain(&order[i + 1..])
                 .chain(order[..i].iter().rev())
                 .find(survivor)
         });
     for tab in &tabs {
         if let Slot::Other(other) = tab {
-            finish_workspace_tab_close(s, other);
+            remove_workspace_tab(s, other);
         }
     }
     for (index, slot) in order.iter().enumerate() {
@@ -406,6 +417,18 @@ fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
                 _ => None,
             })
             .unwrap_or_default();
+    }
+    if fallback.is_none()
+        && let Some(parent) = parent.filter(|tab| !tabs.contains(tab))
+        && let Some(pane) = s.selected_workspace_layout().and_then(|layout| {
+            let mut panes = layout.panes();
+            panes.find(|(pane, _)| pane.slots.contains(&parent))
+        })
+    {
+        let pane = pane.0.id;
+        s.focus_pane(pane);
+        s.select_slot(Some(parent));
+        return;
     }
     match fallback {
         Some(Slot::Agent(id)) => select_agent(s, &ws, id),
@@ -916,6 +939,55 @@ mod tests {
         assert!(matches!(request_quit(&mut s), rune::QuitResponse::Defer));
         confirm_quit(&mut s, &mut Tx::default());
         assert!(s.quit_confirmation.is_none());
+    }
+
+    #[test]
+    fn closing_a_tab_returns_to_its_opener_then_the_right_then_the_left() {
+        let close = |s: &mut State| assert!(s.close_active_tab());
+        let mut s = State::default();
+        let (first, second) = ("agent-claude", "agent-review");
+        crate::state::open_new_agent_tab(&mut s);
+        let draft = s.active_slot().unwrap();
+        // Nothing to its right: the left neighbor, although another agent was used last.
+        close(&mut s);
+        assert_eq!(s.active_slot(), Some(Slot::Agent(second.into())));
+
+        s.open_file_tab("right.txt");
+        let right = s.active_slot().unwrap();
+        s.select_slot(Some(Slot::Agent(first.into())));
+        s.open_file_tab_from_link("linked.txt", None);
+        s.rename_file_tabs(&s.selected_workspace.clone(), "linked.txt", "renamed.txt");
+        close(&mut s);
+        assert_eq!(s.active_slot(), Some(Slot::Agent(first.into())));
+
+        // A tab closed other than from its menu, as an exited terminal is, follows the policy too.
+        s.open_file_tab("left.txt");
+        s.move_workspace_tab(&s.selected_workspace.clone(), 3, 0);
+        let left = WorkspaceTab::File {
+            path: "left.txt".into(),
+        };
+        crate::state::close_workspace_tab(&mut s, &left);
+        assert_eq!(s.active_slot(), Some(Slot::Agent(first.into())));
+        assert!(s.selected_workspace_tabs().contains(&right));
+        assert!(!s.selected_workspace_tabs().contains(&draft));
+        assert!(s.tab_parents.is_empty());
+    }
+
+    #[test]
+    fn closing_a_panes_last_tab_returns_to_its_opener_in_another_pane() {
+        use crate::state::PaneDirection;
+        let mut s = State::default();
+        let opener = Slot::Agent("agent-claude".into());
+        s.select_slot(Some(opener.clone()));
+        s.open_file_tab_from_link("linked.txt", None);
+        assert!(s.split_pane(PaneDirection::Right));
+        assert!(s.focus_adjacent_pane(PaneDirection::Left));
+        assert!(s.move_active_tab_to_adjacent_pane(PaneDirection::Right));
+        assert!(s.focus_adjacent_pane(PaneDirection::Left));
+        s.select_slot(Some(Slot::Agent("agent-review".into())));
+        assert!(s.focus_adjacent_pane(PaneDirection::Right));
+        assert!(s.close_active_tab());
+        assert_eq!(s.active_slot(), Some(opener));
     }
 
     #[test]

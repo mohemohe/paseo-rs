@@ -2159,6 +2159,8 @@ pub struct State {
     pub(crate) tracks: crate::tracks::Tracks,
     /// Keep closed child tabs out of directory reconciliation until explicitly reopened.
     pub(crate) closed_child_tabs: BTreeSet<String>,
+    /// The workspace, a tab and the tab it was opened from (upstream `parentTabIdByTabId`).
+    pub(crate) tab_parents: Vec<(String, WorkspaceTabSlot, WorkspaceTabSlot)>,
     /// Agent ID to workspace, pane and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, u64, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
@@ -2814,6 +2816,7 @@ impl Default for State {
             expanded_groups: BTreeSet::new(),
             row_menu: None,
             closed_child_tabs: BTreeSet::new(),
+            tab_parents: Vec::new(),
             pending_archives: BTreeMap::new(),
             archived_until_removed: BTreeSet::new(),
             tab_actions: Default::default(),
@@ -8030,6 +8033,7 @@ fn reset_displayed_host(state: &mut State) {
     state.creating_workspace = None;
     state.pending_archives.clear();
     state.closed_child_tabs.clear();
+    state.tab_parents.clear();
     state.expanded_groups.clear();
     state.sidebar_archived.clear();
     state.sidebar_archive_request = None;
@@ -8670,8 +8674,8 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     }
 }
 
-/// Closes one of the selected workspace's non-agent tabs; closing the active one returns to the
-/// tab before it, or to the agent tab.
+/// Closes one of the selected workspace's non-agent tabs; closing the active one moves to the
+/// tab it was opened from, or to its neighbor.
 pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     if let WorkspaceTab::File { path } = tab
         && state.file_tab(path).is_some_and(file_tab::Model::dirty)
@@ -8683,6 +8687,11 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 }
 
 pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) {
+    crate::tab_menu::finish_close(state, vec![WorkspaceTabSlot::Other(tab.clone())], false);
+}
+
+/// Drops the tab. `tab_menu::finish_close` selects its successor.
+pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     let Some(layout) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
         return;
     };

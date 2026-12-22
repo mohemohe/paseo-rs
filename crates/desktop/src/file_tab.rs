@@ -516,7 +516,9 @@ impl State {
     /// Opens a file referenced by a timeline reply link, handing what the tab cannot show to
     /// the preferred external editor.
     pub(crate) fn open_file_tab_from_link(&mut self, path: &str, line: Option<(u64, u64)>) {
+        let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
         self.open_file_tab_inner(path, line, true);
+        self.remember_parent_tab(&workspace, parent);
     }
 
     fn open_file_tab_inner(&mut self, path: &str, line: Option<(u64, u64)>, timeline_link: bool) {
@@ -588,6 +590,17 @@ impl State {
             }
         });
         self.layout.dirty = true;
+        for (_, tab, parent) in self
+            .tab_parents
+            .iter_mut()
+            .filter(|(ws, ..)| ws == workspace)
+        {
+            for slot in [tab, parent] {
+                if let WorkspaceTabSlot::Other(tab) = slot {
+                    retarget(tab);
+                }
+            }
+        }
         if workspace == self.selected_workspace
             && let ActiveTab::Other(tab) = &mut self.active_tab
         {

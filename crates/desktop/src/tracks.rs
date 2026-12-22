@@ -483,7 +483,9 @@ impl State {
     pub(crate) fn open_child(&mut self, row: &ChildRow) {
         self.open_menu = None;
         if !row.provider {
+            let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
             self.open_listed_agent(&row.id);
+            self.remember_parent_tab(&workspace, parent);
         } else if self.tracks.features.timeline {
             self.tracks.child = Some(ChildTimeline {
                 parent: self.selected_agent.clone(),

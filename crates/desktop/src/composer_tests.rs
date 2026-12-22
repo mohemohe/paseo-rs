@@ -1453,7 +1453,6 @@ fn a_draft_closed_while_creating_reopens_when_the_connection_drops() {
 #[test]
 fn an_agent_created_from_a_closed_or_left_draft_is_not_selected() {
     let (mut state, received) = live_state();
-    let selected = state.selected_agent.clone();
     open_new_agent_tab(&mut state);
     let closed = state.selected_composer_key().expect("draft key");
     let closed_id = closed.draft_tab_id().expect("draft tab");
@@ -1462,6 +1461,7 @@ fn an_agent_created_from_a_closed_or_left_draft_is_not_selected() {
         .creating
         .insert(closed.clone(), Creation::default());
     close_workspace_tab(&mut state, &WorkspaceTab::NewAgent { id: closed_id });
+    let selected = state.selected_agent.clone();
     drain(&received);
     agent_created(
         &mut state,

@@ -531,7 +531,23 @@ impl State {
         }
     }
 
-    pub(super) fn active_slot(&self) -> Option<WorkspaceTabSlot> {
+    /// Notes that the active tab was opened from `parent`, a tab of the same workspace.
+    pub(crate) fn remember_parent_tab(
+        &mut self,
+        workspace: &str,
+        parent: Option<WorkspaceTabSlot>,
+    ) {
+        let (Some(parent), Some(child)) = (parent, self.active_slot()) else {
+            return;
+        };
+        if workspace == self.selected_workspace && parent != child {
+            self.tab_parents
+                .retain(|(ws, tab, _)| ws != workspace || *tab != child);
+            self.tab_parents.push((workspace.to_owned(), child, parent));
+        }
+    }
+
+    pub(crate) fn active_slot(&self) -> Option<WorkspaceTabSlot> {
         match &self.active_tab {
             ActiveTab::Agent => {
                 if let Some((ws, id)) = &self.compose.pending_selection
@@ -632,7 +648,7 @@ impl State {
         self.select_slot(self.selected_workspace_tabs().get(index).cloned())
     }
 
-    fn select_slot(&mut self, slot: Option<WorkspaceTabSlot>) -> bool {
+    pub(crate) fn select_slot(&mut self, slot: Option<WorkspaceTabSlot>) -> bool {
         match slot {
             Some(WorkspaceTabSlot::Agent(id)) => {
                 select_agent(self, &self.selected_workspace.clone(), &id)
