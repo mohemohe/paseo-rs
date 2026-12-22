@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentRewindMode, AgentSlashCommand, AgentStreamEvent,
+    AgentRewindMode, AgentSlashCommand, AgentStreamEvent, UsageBalance,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -53,6 +53,24 @@ pub struct ProviderCatalogData {
     pub modes: Vec<AgentMode>,
     pub default_mode_id: Option<String>,
     pub error: Option<String>,
+}
+
+/// Account usage a provider reported while working (upstream `usage_observed`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObservedAccountUsage {
+    /// The usage source whose reports it updates.
+    pub source_id: &'static str,
+    pub windows: Vec<ObservedAccountWindow>,
+    pub balances: Vec<UsageBalance>,
+    pub plan_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObservedAccountWindow {
+    pub id: String,
+    pub used_pct: f64,
+    pub remaining_pct: f64,
+    pub resets_at_ms: Option<i64>,
 }
 
 /// Live session for any supported provider. One lives per agent actor and is moved only
@@ -417,6 +435,15 @@ impl ProviderSession {
     ) -> Option<UnboundedReceiver<Vec<ObservedUsageWindow>>> {
         match self {
             Self::Claude { inner, .. } => inner.take_usage_observations(),
+            _ => None,
+        }
+    }
+
+    /// Account limits for a plugin's usage source. Codex is the only such provider whose
+    /// protocol reports them, as upstream.
+    pub fn take_account_usage(&mut self) -> Option<UnboundedReceiver<ObservedAccountUsage>> {
+        match self {
+            Self::Codex(s) => s.take_account_usage(),
             _ => None,
         }
     }

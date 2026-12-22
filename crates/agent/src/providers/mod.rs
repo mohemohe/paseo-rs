@@ -28,7 +28,10 @@ pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog};
 pub use pi::{PiAgentSession, discover_pi_catalog};
-pub use session::{ProviderCatalogData, ProviderLaunchSpec, ProviderSession};
+pub use session::{
+    ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,
+    ProviderSession,
+};
 
 /// Discover models and modes for any non-Claude provider.
 pub async fn discover_provider_catalog(

@@ -17,7 +17,6 @@ use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
 use crate::session::ClaudeProcessState;
-use crate::translator::ObservedUsageWindow;
 
 use super::common::{
     assistant_message, compaction_item, default_provider_capabilities, drain_into_buffer,
@@ -26,8 +25,10 @@ use super::common::{
     turn_canceled, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::CODEX_MODES;
-use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::session::{ObservedAccountUsage, ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+
+mod rate_limit_usage;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,6 +62,7 @@ pub struct CodexAgentSession {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     events_tx: mpsc::UnboundedSender<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
+    account_usage: Option<mpsc::UnboundedReceiver<ObservedAccountUsage>>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
     capabilities: AgentCapabilityFlags,
 }
@@ -170,9 +172,17 @@ impl CodexAgentSession {
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
+        let (usage_tx, usage_rx) = mpsc::unbounded_channel();
         let bg_task = tokio::spawn(async move {
             while let Some(msg) = incoming_rx.recv().await {
                 match msg {
+                    JsonRpcIncoming::Notification { method, params }
+                        if method == "account/rateLimits/updated" =>
+                    {
+                        if let Some(usage) = rate_limit_usage::read(&params["rateLimits"]) {
+                            let _ = usage_tx.send(usage);
+                        }
+                    }
                     JsonRpcIncoming::Notification { method, params } => {
                         handle_codex_notification(
                             &provider_bg,
@@ -206,6 +216,7 @@ impl CodexAgentSession {
             events_rx,
             events_tx,
             event_buf: VecDeque::new(),
+            account_usage: Some(usage_rx),
             bg_task: Some(bg_task),
             capabilities: default_provider_capabilities(),
         })
@@ -441,10 +452,9 @@ impl CodexAgentSession {
         Ok(())
     }
 
-    pub fn take_usage_observations(
-        &mut self,
-    ) -> Option<mpsc::UnboundedReceiver<ObservedUsageWindow>> {
-        None
+    /// The account limits Codex reports while it works.
+    pub fn take_account_usage(&mut self) -> Option<mpsc::UnboundedReceiver<ObservedAccountUsage>> {
+        self.account_usage.take()
     }
 }
 
