@@ -4,7 +4,7 @@ use crate::services::paseo_tools::{
     mcp::{McpServerInfo, handle_mcp_message},
 };
 use paseo_agent::{ClaudeCommandSpec, ClaudeError, SdkMcpHandler};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{pin::Pin, sync::Arc};
 
 impl AgentService {
@@ -24,33 +24,64 @@ pub(super) async fn start(
     reason: &'static str,
     version: Option<&str>,
 ) -> Result<ClaudeAgentSession, ClaudeError> {
-    let Some(mcp) = inner.paseo_mcp.get() else {
-        return ClaudeAgentSession::start(spec).await;
-    };
-    mcp.plugin_tools.open(record, reason).await;
-    if mcp.config().should_start_claude_paseo_mcp().await {
-        let password = &mcp.config().password;
-        if password.configured()
-            // Like upstream, allow wrappers that report no version.
-            && version
-                .and_then(paseo_agent::parse_claude_code_version)
-                .is_none_or(|v| v >= [2, 1, 326])
-            && let Some(servers) = password.runtime_mcp_servers(&record.id)
-        {
-            return ClaudeAgentSession::start_with_http_mcp(spec, servers).await;
-        }
-        let handler = Paseo {
-            ctx: mcp.clone(),
-            scope: ToolScope::Agent(ToolCaller {
-                agent_id: record.id.clone(),
-                cwd: record.cwd.clone(),
-                provider_id: "claude",
-                workspace_id: record.workspace_id.clone(),
-            }),
-        };
-        return ClaudeAgentSession::start_with_sdk_mcp(spec, Some(Arc::new(handler))).await;
+    // Like upstream, allow wrappers that report no version.
+    let takes_servers = version
+        .and_then(paseo_agent::parse_claude_code_version)
+        .is_none_or(|v| v >= [2, 1, 326]);
+    let mut servers = configured_servers(record);
+    // The user's own server of this name replaces the built-in one, even where it is skipped.
+    let own_paseo = servers.contains_key(SDK_SERVER_INFO.name);
+    if !takes_servers && !servers.is_empty() {
+        tracing::warn!(
+            agent_id = %record.id,
+            servers = ?servers.keys().collect::<Vec<_>>(),
+            version,
+            "skipping configured MCP servers: Claude Code 2.1.326 or later is required"
+        );
+        servers.clear();
     }
-    ClaudeAgentSession::start(spec).await
+    let mut handler: Option<Arc<dyn SdkMcpHandler>> = None;
+    if let Some(mcp) = inner.paseo_mcp.get() {
+        mcp.plugin_tools.open(record, reason).await;
+        if !own_paseo
+            && mcp
+                .config()
+                .offers_paseo_mcp(&record.id, &record.provider)
+                .await
+        {
+            let password = &mcp.config().password;
+            if password.configured()
+                && takes_servers
+                && let Some(Value::Object(paseo)) = password.runtime_mcp_servers(&record.id)
+            {
+                servers.extend(paseo);
+            } else {
+                handler = Some(Arc::new(Paseo {
+                    ctx: mcp.clone(),
+                    scope: ToolScope::Agent(ToolCaller {
+                        agent_id: record.id.clone(),
+                        cwd: record.cwd.clone(),
+                        provider_id: record.provider.clone(),
+                        workspace_id: record.workspace_id.clone(),
+                    }),
+                }));
+            }
+        }
+    }
+    let servers = (!servers.is_empty()).then_some(Value::Object(servers));
+    ClaudeAgentSession::start_with_mcp(spec, handler, servers).await
+}
+
+/// The `mcpServers` the agent was created with.
+pub(super) fn configured_servers(record: &StoredAgentRecord) -> Map<String, Value> {
+    record
+        .config
+        .as_option()
+        .and_then(|config| config.mcp_servers.as_option())
+        .into_iter()
+        .flatten()
+        .map(|(name, config)| (name.clone(), config.clone()))
+        .collect()
 }
 
 struct Paseo {

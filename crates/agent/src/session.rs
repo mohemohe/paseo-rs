@@ -471,17 +471,14 @@ impl ClaudeAgentSession {
         Self::start_inner(spec, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, handler, None).await
     }
 
-    pub async fn start_with_http_mcp(
+    /// `servers` are the MCP servers Claude connects to itself; `handler` answers for one that
+    /// lives in this process.
+    pub async fn start_with_mcp(
         spec: ClaudeCommandSpec,
-        servers: Value,
+        handler: Option<Arc<dyn SdkMcpHandler>>,
+        servers: Option<Value>,
     ) -> Result<Self, ClaudeError> {
-        Self::start_inner(
-            spec,
-            DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT,
-            None,
-            Some(servers),
-        )
-        .await
+        Self::start_inner(spec, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, handler, servers).await
     }
 
     async fn start_inner(
@@ -2727,7 +2724,7 @@ mod tests {
         let servers = serde_json::json!({
             "paseo": {"type":"http", "headers":{"Authorization":"Bearer test-only"}}
         });
-        let mut session = ClaudeAgentSession::start_with_http_mcp(spec, servers)
+        let mut session = ClaudeAgentSession::start_with_mcp(spec, None, Some(servers))
             .await
             .unwrap();
         session.force_close().await;

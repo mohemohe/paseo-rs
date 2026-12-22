@@ -15,8 +15,15 @@ impl super::DaemonConfigStore {
     }
 
     /// Use the same resolved settings (including legacy aliases) as config.get.
-    pub(crate) async fn should_start_claude_paseo_mcp(&self) -> bool {
-        self.catalog(false).await.1.is_some()
+    pub(crate) async fn offers_paseo_mcp(&self, agent_id: &str, provider: &str) -> bool {
+        let offered = self.catalog(Some(provider)).await.1.is_some();
+        if offered {
+            let mut state = self.state.lock().await;
+            state
+                .launched_agents
+                .insert(agent_id.to_owned(), provider.to_owned());
+        }
+        offered
     }
 
     #[cfg(test)]
@@ -28,21 +35,28 @@ impl super::DaemonConfigStore {
         &self,
         scope: &ToolScope,
     ) -> (Vec<ToolDefinition>, Option<Vec<String>>) {
-        self.catalog(matches!(scope, ToolScope::TopLevel)).await
+        let launched;
+        let provider = match scope {
+            ToolScope::TopLevel => None,
+            ToolScope::Agent(caller) => Some(caller.provider_id.as_str()),
+            ToolScope::UnknownAgent(id) => {
+                launched = self.state.lock().await.launched_agents.get(id).cloned();
+                Some(launched.as_deref().unwrap_or("claude"))
+            }
+        };
+        self.catalog(provider).await
     }
 
     // None denies all plugin tools. Otherwise only the named tools are disabled.
-    async fn catalog(&self, top_level: bool) -> (Vec<ToolDefinition>, Option<Vec<String>>) {
+    // `provider` is the calling agent's, whose policy applies.
+    async fn catalog(&self, provider: Option<&str>) -> (Vec<ToolDefinition>, Option<Vec<String>>) {
         let state = self.state.lock().await;
         let tools = &state.view["tools"];
         let groups = tools["groups"].clone();
-        let policy = if top_level {
-            Value::Null
-        } else {
-            if tools["enabled"] != true {
-                return (Vec::new(), None);
-            }
-            state.view["providers"]["claude"]["paseoTools"].clone()
+        let policy = match provider {
+            None => Value::Null,
+            Some(_) if tools["enabled"] != true => return (Vec::new(), None),
+            Some(provider) => state.view["providers"][provider]["paseoTools"].clone(),
         };
         drop(state);
         let Ok(policy) = serde_json::from_value::<Option<ProviderPaseoToolsPolicy>>(policy) else {
@@ -53,7 +67,7 @@ impl super::DaemonConfigStore {
             return (Vec::new(), None);
         }
         let disabled = policy.disabled_tools.unwrap_or_default();
-        let builtins = paseo_tools::definitions(top_level)
+        let builtins = paseo_tools::definitions(provider.is_none())
             .into_iter()
             .filter(|tool| {
                 let group = match tool.group {
@@ -178,13 +192,19 @@ mod paseo_tools_tests {
         let ctx = paseo_tools::mcp::test_context();
         let config = ctx.config();
         config.state.lock().await.view["tools"]["groups"] = json!({});
-        assert!(config.should_start_claude_paseo_mcp().await);
+        assert!(config.offers_paseo_mcp("agent", "claude").await);
         config.state.lock().await.view["providers"]["claude"]["paseoTools"] =
             json!({"enabled":false});
-        assert!(!config.should_start_claude_paseo_mcp().await);
+        assert!(!config.offers_paseo_mcp("agent", "claude").await);
+        assert!(config.offers_paseo_mcp("new", "codex").await);
+        // The new agent lists its tools before its record is saved.
+        config.state.lock().await.view["tools"]["groups"] = json!({"orchestration":true});
+        let tools = |id: &str| ToolScope::UnknownAgent(id.into());
+        assert!(!config.paseo_tools(&tools("new")).await.is_empty());
+        assert!(config.paseo_tools(&tools("other")).await.is_empty());
         config.state.lock().await.view["providers"]["claude"]["paseoTools"] = Value::Null;
         config.state.lock().await.view["tools"]["enabled"] = json!(false);
-        assert!(!config.should_start_claude_paseo_mcp().await);
+        assert!(!config.offers_paseo_mcp("agent", "claude").await);
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -48,6 +49,19 @@ fn spec(
     }
 }
 
+fn mcp_servers() -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        (
+            "files".to_owned(),
+            json!({"type": "stdio", "command": "mcp-files", "args": ["--ro"], "env": {"ROOT": "/tmp"}}),
+        ),
+        (
+            "remote".to_owned(),
+            json!({"type": "http", "url": "https://example.org/mcp", "headers": {"X-Key": "k"}, "alwaysLoad": true}),
+        ),
+    ])
+}
+
 #[tokio::test]
 async fn codex_session_initializes_and_streams_turn() {
     let dir = tempfile::tempdir().unwrap();
@@ -73,6 +87,7 @@ for line in sys.stdin:
     elif method == "model/list":
         send({"jsonrpc": "2.0", "id": mid, "result": {"data": [{"id": "gpt-5-codex", "displayName": "GPT-5 Codex", "isDefault": True}], "nextCursor": None}})
     elif method == "thread/start":
+        json.dump(msg["params"], open("start.json", "w"))
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "thr-1"}}})
     elif method == "turn/start":
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "turn-1"}}})
@@ -81,9 +96,19 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}}})
 "#,
     );
-    let s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    let mut s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    s.mcp_servers = mcp_servers();
     let mut session = CodexAgentSession::start(s).await.unwrap();
     assert_eq!(session.session_id().as_deref(), Some("thr-1"));
+    let params: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("start.json")).unwrap()).unwrap();
+    assert_eq!(
+        params["config"],
+        json!({
+            "mcp_servers.files": {"command": "mcp-files", "args": ["--ro"], "env": {"ROOT": "/tmp"}},
+            "mcp_servers.remote": {"url": "https://example.org/mcp", "http_headers": {"X-Key": "k"}},
+        })
+    );
     session
         .send_prompt(ClaudePromptInput::Text("hi".into()))
         .await
@@ -189,6 +214,7 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new":
+        json.dump(msg["params"], open("new.json", "w"))
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "sessionId": "acp-1",
             "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "https://agentclientprotocol.com/protocol/session-modes#allow-all", "name": "Allow All"}]},
@@ -199,9 +225,30 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 "#,
     );
-    let s = spec("copilot", ProviderKind::Copilot, script, &[], dir.path());
+    let mut s = spec("copilot", ProviderKind::Copilot, script, &[], dir.path());
+    s.mcp_servers = mcp_servers();
+    let mut unsupported = s.clone();
+    unsupported
+        .provider_options
+        .insert("supportsMcpServers".into(), json!(false));
+    let mut session = AcpAgentSession::start(unsupported, AcpFlavor::Generic)
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    let params: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("new.json")).unwrap()).unwrap();
+    assert_eq!(params["mcpServers"], json!([]));
     let mut session = AcpAgentSession::start(s, AcpFlavor::Copilot).await.unwrap();
     assert_eq!(session.session_id().as_deref(), Some("acp-1"));
+    let params: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("new.json")).unwrap()).unwrap();
+    assert_eq!(
+        params["mcpServers"],
+        json!([
+            {"name": "files", "command": "mcp-files", "args": ["--ro"], "env": [{"name": "ROOT", "value": "/tmp"}]},
+            {"type": "http", "name": "remote", "url": "https://example.org/mcp", "headers": [{"name": "X-Key", "value": "k"}]},
+        ])
+    );
     session
         .send_prompt(ClaudePromptInput::Text("hi".into()))
         .await

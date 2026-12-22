@@ -54,8 +54,7 @@ pub(crate) struct ToolCaller {
     pub agent_id: String,
     pub cwd: String,
     pub workspace_id: Option<String>,
-    #[allow(dead_code)]
-    pub provider_id: &'static str,
+    pub provider_id: String,
 }
 
 #[derive(Clone, Debug)]

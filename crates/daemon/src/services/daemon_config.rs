@@ -4,7 +4,7 @@ mod profiles;
 mod speech;
 mod view;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,6 +50,9 @@ struct Snapshots {
     plugins_enabled: bool,
     /// Whether the agent hooks are installed, as far as this daemon knows.
     agent_hooks: bool,
+    /// The provider of each agent that was handed the Paseo MCP server, for calls it makes
+    /// before its record is saved.
+    launched_agents: HashMap<String, String>,
     startup: PersistedConfig,
     last: Value,
     view: Value,
@@ -167,6 +170,7 @@ impl DaemonConfigStore {
             idle_runtime_cleanup,
             home,
             state: Arc::new(Mutex::new(Snapshots {
+                launched_agents: HashMap::new(),
                 policy: sender,
                 archive_after_merge: merge,
                 idle_runtime_cleanup: cleanup,

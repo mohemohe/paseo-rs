@@ -1021,7 +1021,8 @@ impl ClaudeControlClient {
         ]);
         if let Some(name) = server {
             extra.insert("sdkMcpServers".into(), serde_json::json!([name]));
-        } else if let Some(servers) = http_servers {
+        }
+        if let Some(servers) = http_servers {
             extra.insert("mcpServers".into(), servers.clone());
         }
         let success = self

@@ -10,7 +10,7 @@ use paseo_protocol::{
     AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, OptionalNullable,
     PermissionRequestKind, SearchToolCallDetail, ToolCallDetail, ToolCallStatus,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::control::ClaudeInterruptReceipt;
@@ -114,6 +114,7 @@ impl CodexAgentSession {
             if let Some(tier) = &service_tier {
                 params["serviceTier"] = Value::String(tier.clone());
             }
+            apply_mcp_servers(&mut params, &spec.mcp_servers);
             match rpc.request("thread/resume", params, INIT_TIMEOUT).await {
                 Ok(res) => res,
                 Err(e) => {
@@ -136,6 +137,7 @@ impl CodexAgentSession {
             if let Some(tier) = &service_tier {
                 params["serviceTier"] = Value::String(tier.clone());
             }
+            apply_mcp_servers(&mut params, &spec.mcp_servers);
             match rpc.request("thread/start", params, INIT_TIMEOUT).await {
                 Ok(res) => res,
                 Err(e) => {
@@ -603,6 +605,37 @@ fn to_sandbox_policy(sandbox: &str) -> Value {
             "excludeTmpdirEnvVar": false,
         }),
     }
+}
+
+/// Upstream `buildCodexInnerConfig`: one dotted override per server keeps `-c mcp_servers.*`
+/// arguments of the command. Codex splits the path at dots, so a dotted name needs the table.
+fn apply_mcp_servers(params: &mut Value, servers: &BTreeMap<String, Value>) {
+    if servers.is_empty() {
+        return;
+    }
+    let converted = servers.iter().map(|(name, config)| {
+        let fields: &[(&str, &str)] = if config["type"] == "stdio" {
+            &[("command", "command"), ("args", "args"), ("env", "env")]
+        } else {
+            &[("url", "url"), ("headers", "http_headers")]
+        };
+        let converted: Map<String, Value> = fields
+            .iter()
+            .filter_map(|(from, to)| Some(((*to).to_owned(), config.get(*from)?.clone())))
+            .collect();
+        (name, Value::Object(converted))
+    });
+    let config: Map<String, Value> = if servers.keys().any(|name| name.contains('.')) {
+        let table: Map<String, Value> = converted
+            .map(|(name, config)| (name.clone(), config))
+            .collect();
+        Map::from_iter([("mcp_servers".to_owned(), Value::Object(table))])
+    } else {
+        converted
+            .map(|(name, config)| (format!("mcp_servers.{name}"), config))
+            .collect()
+    };
+    params["config"] = Value::Object(config);
 }
 
 fn apply_mode(params: &mut Value, mode_id: Option<&str>) {

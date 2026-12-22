@@ -459,7 +459,7 @@ async fn scope(services: &DaemonServices, query: &str) -> Result<ToolScope, Stri
         agent_id: record.id,
         cwd: record.cwd,
         workspace_id: record.workspace_id,
-        provider_id: "claude",
+        provider_id: record.provider,
     }))
 }
 

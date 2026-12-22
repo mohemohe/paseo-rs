@@ -5637,15 +5637,6 @@ fn validate_public_create(request: &AgentCreateRequest) -> Result<(), String> {
     ) {
         config::validate_claude_options(&options, false)?;
     }
-    if request
-        .fields
-        .config
-        .mcp_servers
-        .as_ref()
-        .is_some_and(|servers| !servers.is_empty())
-    {
-        return Err("Claude MCP server configuration is not supported by paseo-rs MVP".into());
-    }
     if request.fields.internal == Some(true) {
         return Err(
             "Public internal agents were removed; create a background workspace instead.".into(),
@@ -6651,13 +6642,28 @@ async fn start_non_claude_for_record(
     if let Some(cfg_opts) = config.and_then(|c| c.provider_options.as_option()) {
         options.extend(cfg_opts.clone());
     }
-    let mut mcp_servers = BTreeMap::new();
-    if let Some(mcp) = inner.paseo_mcp.get()
-        && let Some(servers) = mcp.config().password.runtime_mcp_servers(&record.id)
-        && let Some(obj) = servers.as_object()
+    let mut mcp_servers: BTreeMap<String, Value> =
+        paseo_mcp::configured_servers(record).into_iter().collect();
+    if !mcp_servers.is_empty()
+        && matches!(
+            provider.kind,
+            ProviderKind::OpenCode | ProviderKind::Pi | ProviderKind::Omp | ProviderKind::Muse
+        )
     {
-        for (k, v) in obj {
-            mcp_servers.insert(k.clone(), v.clone());
+        return Err(format!(
+            "MCP servers are not supported for {} yet",
+            provider.label
+        ));
+    }
+    if let Some(mcp) = inner.paseo_mcp.get()
+        && mcp
+            .config()
+            .offers_paseo_mcp(&record.id, &record.provider)
+            .await
+        && let Some(Value::Object(paseo)) = mcp.config().password.runtime_mcp_servers(&record.id)
+    {
+        for (name, server) in paseo {
+            mcp_servers.entry(name).or_insert(server);
         }
     }
     let spec = ProviderLaunchSpec {

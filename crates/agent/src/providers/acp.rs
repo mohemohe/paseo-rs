@@ -121,7 +121,13 @@ impl AcpAgentSession {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let mcp_servers = build_acp_mcp_servers(&spec);
+        let mut mcp_servers = build_acp_mcp_servers(&spec);
+        if spec.provider_options.get("supportsMcpServers") == Some(&Value::Bool(false)) {
+            mcp_servers.clear();
+        }
+        if agent_caps.pointer("/mcpCapabilities/http") == Some(&Value::Bool(false)) {
+            mcp_servers.retain(|server| server["type"] != "http");
+        }
         let mut session_params = json!({
             "cwd": spec.cwd.to_string_lossy(),
             "mcpServers": mcp_servers,
@@ -1013,17 +1019,33 @@ fn parse_select_options(value: Option<&Value>) -> Vec<AgentSelectOption> {
     out
 }
 
+/// Upstream `normalizeMcpServers`: ACP lists maps as `{name, value}` pairs, and a stdio server
+/// has no `type`.
 fn build_acp_mcp_servers(spec: &ProviderLaunchSpec) -> Vec<Value> {
+    let pairs = |map: &Value| -> Vec<Value> {
+        map.as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect()
+    };
     spec.mcp_servers
         .iter()
-        .filter_map(|(name, cfg)| {
-            let url = cfg.get("url").and_then(Value::as_str)?;
-            Some(json!({
-                "type": "http",
+        .map(|(name, config)| {
+            if config["type"] == "stdio" {
+                return json!({
+                    "name": name,
+                    "command": config["command"],
+                    "args": config.get("args").cloned().unwrap_or_else(|| json!([])),
+                    "env": pairs(&config["env"]),
+                });
+            }
+            json!({
+                "type": config["type"],
                 "name": name,
-                "url": url,
-                "headers": [],
-            }))
+                "url": config["url"],
+                "headers": pairs(&config["headers"]),
+            })
         })
         .collect()
 }

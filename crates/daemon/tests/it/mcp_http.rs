@@ -620,10 +620,13 @@ mod capability {
         let (socket, _) = connect_async(request).await.unwrap();
         let (mut client, _) =
             Client::hello(socket, uuid::Uuid::new_v4().to_string(), None, None).await;
+        let files = json!({"type":"stdio","command":"mcp-files","args":["--ro"]});
         let created = client
             .request(
                 json!({
-                    "type":"agent.create.request","config":{"provider":"claude","cwd":cwd.path()},
+                    "type":"agent.create.request","config":{
+                        "provider":"claude","cwd":cwd.path(),"mcpServers":{"files":files}
+                    },
                     "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"mcp","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
                 }),
                 "agent.create.response",
@@ -633,6 +636,7 @@ mod capability {
         let id = created["agent"]["id"].as_str().unwrap();
         let input = fs::read_to_string(record.join("stdin.jsonl")).unwrap();
         let init: Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
+        assert_eq!(init["request"]["mcpServers"]["files"], files);
         let server = &init["request"]["mcpServers"]["paseo"];
         let query = format!("?callerAgentId={id}");
         assert_eq!(server["url"], format!("http://{addr}/mcp/agents{query}"));
