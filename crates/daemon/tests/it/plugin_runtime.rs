@@ -561,6 +561,19 @@ async fn rpc_preserves_missing_and_null_input_over_websocket() {
 }
 
 async fn notification_daemon(home: &TempDir, root: &TempDir) -> (DaemonHandle, ClientWebSocket) {
+    let path = notification_plugin(home, root);
+    let handle = crate::workspace_rpc::start(home.path()).await;
+    let admin = install_notifier(&handle, &path).await;
+    (handle, admin)
+}
+
+async fn install_notifier(handle: &DaemonHandle, path: &str) -> ClientWebSocket {
+    let mut admin = connect_client(handle).await;
+    install_local_plugin(&mut admin, path, "install-notify").await;
+    admin
+}
+
+fn notification_plugin(home: &TempDir, root: &TempDir) -> String {
     write_config(home, json!({"version": 1, "pluginsEnabled": true}));
     let directory = root.path().join("local-example");
     let path = copy_local_plugin(&directory);
@@ -580,10 +593,7 @@ async fn notification_daemon(home: &TempDir, root: &TempDir) -> (DaemonHandle, C
         }"#,
     )
     .unwrap();
-    let handle = crate::workspace_rpc::start(home.path()).await;
-    let mut admin = connect_client(&handle).await;
-    install_local_plugin(&mut admin, &path, "install-notify").await;
-    (handle, admin)
+    path
 }
 
 async fn notify(admin: &mut ClientWebSocket, input: Value) -> Value {
@@ -676,6 +686,58 @@ async fn plugin_notification_fans_out_only_to_authorized_subscriptions_with_one_
                 .all(|e| e["type"] != "plugin.notification")
         );
     }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_notification_is_pushed_while_no_client_is_active() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = notification_plugin(&home, &root);
+    let (config, integrations) = crate::workspace_rpc::offline(home.path());
+    let (tx, mut pushes) = tokio::sync::mpsc::unbounded_channel();
+    let sender = std::sync::Arc::new(crate::agent_attention::Recorder(tx));
+    let handle = paseo_daemon::start_daemon_with_push_sender(config, integrations, sender)
+        .await
+        .unwrap();
+    let mut admin = install_notifier(&handle, &path).await;
+    let mut phone = Client::connect(&handle, None).await;
+    for (token, preferences) in [
+        ("open", json!({})),
+        ("private", json!({"hidePreviews":true})),
+        ("muted", json!({"plugins":{"muted":["local-example"]}})),
+    ] {
+        phone
+            .send_session(
+                json!({"type":"register_push_token","token":token,"preferences":preferences}),
+            )
+            .await;
+    }
+    phone.request(json!({"type":"ping"}), "pong").await;
+
+    let input = json!({
+        "title":"Hello", "body":"World", "data":{"count":1},
+        "open":{"type":"workspace", "workspaceId":"w"},
+    });
+    let result = notify(&mut admin, input).await;
+    let (tokens, push) = pushes.recv().await.unwrap();
+    assert_eq!(tokens, ["open"]);
+    assert_eq!(
+        (push.title.as_str(), push.body.as_str()),
+        ("Hello", "World")
+    );
+    let mut data = json!({
+        "kind":"plugin", "serverId":push.data["serverId"], "pluginId":"local-example",
+        "notificationId":result["notificationId"],
+        "open":{"type":"workspace", "workspaceId":"w"}, "data":{"count":1},
+    });
+    assert!(push.data["serverId"].is_string());
+    assert_eq!(push.data, data);
+    let (tokens, push) = pushes.recv().await.unwrap();
+    assert_eq!(tokens, ["private"]);
+    assert_eq!(push.title, "Plugin notification");
+    data.as_object_mut().unwrap().remove("data");
+    assert_eq!(push.data, data);
     shutdown_cleanly(handle).await;
 }
 

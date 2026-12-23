@@ -3,7 +3,7 @@ use super::*;
 use crate::integrations::PushNotification;
 use crate::router::{WORKSPACE_READ_OR_HUB_EXECUTE, unix_time_ms};
 use crate::services::{
-    push::{PushKind, PushService},
+    push::{PushKind, PushService, redact},
     workspace::iso8601_to_unix_ms,
 };
 use paseo_protocol::{
@@ -171,10 +171,7 @@ impl AgentService {
                 .iter()
                 .filter_map(|(&id, r)| Some((id, r.heartbeat.as_ref()?))),
         );
-        let title = match reason {
-            TerminalAttentionReason::NeedsInput => "Terminal needs input",
-            TerminalAttentionReason::Finished => "Terminal finished",
-        };
+        let title = redact::terminal_title(reason);
         if plan == Plan::Push {
             delivery.push.send(
                 PushKind::Terminal(reason),
@@ -237,6 +234,28 @@ impl AgentService {
                 .iter()
                 .filter_map(|(&id, r)| Some((id, r.heartbeat.as_ref()?))),
         );
+        if plan == Plan::Push {
+            let mut data = json!({
+                "kind": "plugin",
+                "serverId": delivery.server_id,
+                "pluginId": payload.plugin_id,
+                "notificationId": payload.notification_id,
+            });
+            if let Some(open) = &payload.open {
+                data["open"] = json!(open);
+            }
+            if let Some(extra) = &payload.data {
+                data["data"] = json!(extra);
+            }
+            delivery.push.send(
+                PushKind::Plugin(&payload.plugin_id),
+                &PushNotification {
+                    title: payload.title.clone(),
+                    body: payload.body.clone(),
+                    data,
+                },
+            );
+        }
         for (id, recipient) in recipients {
             let mut selected = plan == Plan::Client(id);
             for (sender, subscription_id, opted_in) in recipient.frames {
@@ -405,10 +424,11 @@ async fn notification(
     event: Option<&AgentStreamEvent>,
     server_id: &str,
 ) -> AttentionNotification {
-    let (title, fallback) = match reason {
-        AttentionReason::Finished => ("Agent finished", "Finished working."),
-        AttentionReason::Permission => ("Agent needs permission", "Permission requested."),
-        AttentionReason::Error => ("Agent needs attention", "Encountered an error."),
+    let title = redact::agent_title(reason);
+    let fallback = match reason {
+        AttentionReason::Finished => "Finished working.",
+        AttentionReason::Permission => "Permission requested.",
+        AttentionReason::Error => "Encountered an error.",
     };
     let text = match event {
         Some(

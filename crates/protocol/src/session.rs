@@ -336,6 +336,12 @@ pub struct NotificationPreferences {
         deserialize_with = "crate::json::deserialize_optional_nonnull",
         skip_serializing_if = "Option::is_none"
     )]
+    pub hide_previews: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub events: Option<NotificationEventsPreferences>,
     #[serde(
         default,

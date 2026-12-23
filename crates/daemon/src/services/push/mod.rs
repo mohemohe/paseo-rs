@@ -1,4 +1,5 @@
 //! Leased push subscriptions shared by all connections to one daemon.
+pub(crate) mod redact;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,9 +18,19 @@ const LEASE_MS: i64 = 48 * 60 * 60 * 1_000;
 
 /// What a push is about, which each device's preferences select by.
 #[derive(Clone, Copy)]
-pub(crate) enum PushKind {
+pub(crate) enum PushKind<'a> {
     Agent(AttentionReason),
     Terminal(TerminalAttentionReason),
+    /// A notification from the plugin with this id.
+    Plugin(&'a str),
+}
+
+/// The tokens a push goes to.
+#[derive(Debug, Default, PartialEq)]
+struct Recipients {
+    full: Vec<String>,
+    /// Devices that hide previews.
+    redacted: Vec<String>,
 }
 
 pub(crate) struct PushService {
@@ -70,12 +81,19 @@ impl PushService {
         );
     }
 
-    pub(crate) fn send(self: &Arc<Self>, kind: PushKind, notification: &PushNotification) {
-        let tokens = self.store().recipients(kind, unix_time_ms());
+    pub(crate) fn send(self: &Arc<Self>, kind: PushKind<'_>, notification: &PushNotification) {
+        let Recipients { full, redacted } = self.store().recipients(kind, unix_time_ms());
+        self.deliver(&full, notification);
+        if !redacted.is_empty() {
+            self.deliver(&redacted, &redact::redact(kind, &notification.data));
+        }
+    }
+
+    fn deliver(self: &Arc<Self>, tokens: &[String], notification: &PushNotification) {
         if !tokens.is_empty() {
             let service = Arc::downgrade(self);
             self.sender.send_with_revocation(
-                &tokens,
+                tokens,
                 notification,
                 Arc::new(move |token| {
                     if let Some(service) = service.upgrade() {
@@ -89,6 +107,7 @@ impl PushService {
 
 fn normalize(mut prefs: NotificationPreferences) -> NotificationPreferences {
     prefs.enabled.get_or_insert(true);
+    prefs.hide_previews.get_or_insert(false);
     let events = prefs.events.get_or_insert_default();
     events.agent_permission.get_or_insert(true);
     events.agent_error.get_or_insert(true);
@@ -134,25 +153,32 @@ impl Subscription {
         })
     }
 
-    fn accepts(&self, kind: PushKind) -> bool {
+    fn accepts(&self, kind: PushKind<'_>) -> bool {
         let Some(prefs) = &self.preferences else {
             // Clients predating pushNotificationPreferences opt into finishes.
             return !matches!(kind, PushKind::Agent(AttentionReason::Error));
         };
-        prefs.enabled == Some(true)
-            && prefs.events.as_ref().is_some_and(|events| match kind {
-                PushKind::Agent(AttentionReason::Permission) => {
-                    events.agent_permission == Some(true)
-                }
-                PushKind::Agent(AttentionReason::Error) => events.agent_error == Some(true),
-                PushKind::Agent(AttentionReason::Finished) => events.agent_finished == Some(true),
-                PushKind::Terminal(TerminalAttentionReason::NeedsInput) => {
-                    events.terminal_needs_input == Some(true)
-                }
-                PushKind::Terminal(TerminalAttentionReason::Finished) => {
-                    events.terminal_finished == Some(true)
-                }
-            })
+        if prefs.enabled != Some(true) {
+            return false;
+        }
+        if let PushKind::Plugin(id) = kind {
+            return prefs.plugins.as_ref().is_some_and(|plugins| {
+                let muted = plugins.muted.iter().flatten().any(|muted| muted == id);
+                plugins.enabled == Some(true) && !muted
+            });
+        }
+        prefs.events.as_ref().is_some_and(|events| match kind {
+            PushKind::Agent(AttentionReason::Permission) => events.agent_permission == Some(true),
+            PushKind::Agent(AttentionReason::Error) => events.agent_error == Some(true),
+            PushKind::Agent(AttentionReason::Finished) => events.agent_finished == Some(true),
+            PushKind::Terminal(TerminalAttentionReason::NeedsInput) => {
+                events.terminal_needs_input == Some(true)
+            }
+            PushKind::Terminal(TerminalAttentionReason::Finished) => {
+                events.terminal_finished == Some(true)
+            }
+            PushKind::Plugin(_) => false,
+        })
     }
 }
 
@@ -225,7 +251,14 @@ impl TokenStore {
             return;
         }
         let current = self.entries.iter().find(|entry| entry.token == token);
-        let preferences = preferences.map(normalize);
+        let hidden = current
+            .and_then(|entry| entry.preferences.as_ref())
+            .and_then(|prefs| prefs.hide_previews);
+        let preferences = preferences.map(|mut prefs| {
+            // An app predating `hidePreviews` leaves the choice as it was.
+            prefs.hide_previews = prefs.hide_previews.or(hidden);
+            normalize(prefs)
+        });
         if let Some(entry) = current
             && entry.expires_at - now > LEASE_MS / 2
             && (preferences.is_none() || preferences == entry.preferences)
@@ -245,17 +278,27 @@ impl TokenStore {
         self.persist(next);
     }
 
-    fn recipients(&mut self, kind: PushKind, now: i64) -> Vec<String> {
+    fn recipients(&mut self, kind: PushKind<'_>, now: i64) -> Recipients {
         if self.entries.iter().any(|entry| entry.expires_at <= now) {
             let mut active = self.entries.clone();
             active.retain(|entry| entry.expires_at > now);
             self.persist(active);
         }
-        self.entries
-            .iter()
-            .filter(|entry| entry.expires_at > now && entry.accepts(kind))
-            .map(|entry| entry.token.clone())
-            .collect()
+        let mut recipients = Recipients::default();
+        for entry in &self.entries {
+            if entry.expires_at <= now || !entry.accepts(kind) {
+                continue;
+            }
+            let prefs = entry.preferences.as_ref();
+            let hides = prefs.is_some_and(|prefs| prefs.hide_previews == Some(true));
+            let tokens = if hides {
+                &mut recipients.redacted
+            } else {
+                &mut recipients.full
+            };
+            tokens.push(entry.token.clone());
+        }
+        recipients
     }
 
     fn persist(&mut self, next: Vec<Subscription>) {
@@ -298,17 +341,21 @@ mod tests {
         assert_eq!(restored.entries.len(), 1);
         assert_eq!(restored.entries[0].expires_at, expires);
         assert_eq!(
-            restored.recipients(PushKind::Agent(AttentionReason::Error), expires - 1),
+            restored
+                .recipients(PushKind::Agent(AttentionReason::Error), expires - 1)
+                .full,
             ["phone"]
         );
         assert!(
             restored
                 .recipients(PushKind::Agent(AttentionReason::Finished), expires - 1)
+                .full
                 .is_empty()
         );
         assert!(
             restored
                 .recipients(PushKind::Agent(AttentionReason::Permission), expires)
+                .full
                 .is_empty()
         );
         assert!(TokenStore::load(path, expires).entries.is_empty());
@@ -322,15 +369,21 @@ mod tests {
         let mut store = TokenStore::load(path.clone(), 0);
         store.renew("modern", Some(NotificationPreferences::default()), 1);
         assert_eq!(
-            store.recipients(PushKind::Agent(AttentionReason::Permission), 1),
+            store
+                .recipients(PushKind::Agent(AttentionReason::Permission), 1)
+                .full,
             ["old", "modern"]
         );
         assert_eq!(
-            store.recipients(PushKind::Agent(AttentionReason::Error), 1),
+            store
+                .recipients(PushKind::Agent(AttentionReason::Error), 1)
+                .full,
             ["modern"]
         );
         assert_eq!(
-            store.recipients(PushKind::Agent(AttentionReason::Finished), 1),
+            store
+                .recipients(PushKind::Agent(AttentionReason::Finished), 1)
+                .full,
             ["old"]
         );
         store.renew(
@@ -343,18 +396,57 @@ mod tests {
         );
         let mut restored = TokenStore::load(path, 3);
         assert_eq!(
-            restored.recipients(PushKind::Agent(AttentionReason::Permission), 3),
+            restored
+                .recipients(PushKind::Agent(AttentionReason::Permission), 3)
+                .full,
             ["modern"]
         );
         assert!(
             restored
                 .recipients(PushKind::Agent(AttentionReason::Finished), 3)
+                .full
                 .is_empty()
         );
         restored.renew("older", None, 3);
         let needs_input = PushKind::Terminal(TerminalAttentionReason::NeedsInput);
         let finished = PushKind::Terminal(TerminalAttentionReason::Finished);
-        assert_eq!(restored.recipients(needs_input, 3), ["modern", "older"]);
-        assert_eq!(restored.recipients(finished, 3), ["older"]);
+        assert_eq!(
+            restored.recipients(needs_input, 3).full,
+            ["modern", "older"]
+        );
+        assert_eq!(restored.recipients(finished, 3).full, ["older"]);
+    }
+
+    #[test]
+    fn plugin_pushes_honor_muting_and_hidden_previews() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("push-tokens.json");
+        let mut store = TokenStore::load(path.clone(), 0);
+        let prefs = |value| Some(serde_json::from_value(value).unwrap());
+        store.renew("legacy", None, 0);
+        store.renew("muted", prefs(json!({"plugins":{"muted":[" p "]}})), 0);
+        store.renew("off", prefs(json!({"plugins":{"enabled":false}})), 0);
+        store.renew("hidden", prefs(json!({"hidePreviews":true})), 0);
+        // An older app renewing the same token does not turn previews back on.
+        store.renew("hidden", prefs(json!({})), 1);
+        let mut store = TokenStore::load(path, 2);
+        assert_eq!(
+            store.recipients(PushKind::Plugin("p"), 2),
+            Recipients {
+                full: vec!["legacy".into()],
+                redacted: vec!["hidden".into()],
+            }
+        );
+        assert_eq!(
+            store.recipients(PushKind::Plugin("q"), 2).full,
+            ["legacy", "muted"]
+        );
+        store.renew("hidden", prefs(json!({"hidePreviews":false})), 3);
+        assert!(
+            store
+                .recipients(PushKind::Plugin("p"), 3)
+                .redacted
+                .is_empty()
+        );
     }
 }
