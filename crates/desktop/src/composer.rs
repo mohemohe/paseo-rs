@@ -379,7 +379,10 @@ pub enum ConfigChange {
 pub enum ImageSource {
     /// Pasted image bytes.
     Bytes(Arc<[u8]>),
-    /// A picked or dropped image file, read when it is sent.
+    /// A picked or dropped image file as it was when it was attached: the file can move or
+    /// change before the message is sent.
+    File { name: String, bytes: Arc<[u8]> },
+    /// An image file, read when it is needed.
     Path(PathBuf),
 }
 
@@ -2362,12 +2365,9 @@ fn agent_controls_view(
         .and_then(|overlay| overlay.mode.as_ref())
         .map(|(_, mode)| mode.clone())
         .or_else(|| config.mode_id.clone());
-    // The toggles belong to the agent's current model: while a model change is pending they
-    // are hidden, as a draft's are until the new model's controls arrive.
     let toggles = config
         .toggles
         .iter()
-        .filter(|_| overlay_model.is_none())
         .map(|toggle| ToggleControl {
             value: overlay
                 .and_then(|overlay| overlay.toggles.get(&toggle.key))
@@ -3723,12 +3723,27 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
         }
         let mime_type = mime_for_path(path);
         if is_image_mime(mime_type) {
+            let bytes: Arc<[u8]> = match std::fs::read(path) {
+                Ok(bytes) => bytes.into(),
+                Err(error) => {
+                    state.visible_error = Some(VisibleError {
+                        title: tr(state.settings.lang(), "ファイルを添付できませんでした")
+                            .to_owned(),
+                        message: trf(
+                            state.settings.lang(),
+                            "{0}：{1}",
+                            &[&path.to_string_lossy(), &error.to_string()],
+                        ),
+                    });
+                    continue;
+                }
+            };
             let id = state.compose.next_attachment_id();
-            let image =
-                state
-                    .compose
-                    .image_cache
-                    .file_scaled(path, THUMBNAIL_POINTS, THUMBNAIL_SCALE);
+            let image = state.compose.image_cache.load_scaled(
+                bytes.clone(),
+                THUMBNAIL_POINTS,
+                THUMBNAIL_SCALE,
+            );
             state.compose.thumbnails.insert(
                 id,
                 Thumbnail {
@@ -3749,7 +3764,10 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
                     mime_type: mime_type.to_owned(),
                     kind: AttachmentKind::Image(ComposerImage {
                         mime_type: mime_type.to_owned(),
-                        source: ImageSource::Path(path.clone()),
+                        source: ImageSource::File {
+                            name: file_name(path),
+                            bytes,
+                        },
                     }),
                 },
             );
@@ -5308,7 +5326,7 @@ pub(crate) fn open_image(state: &mut State, source: &ImageSource) {
     let cache = &state.compose.image_cache;
     let image = match source {
         ImageSource::Path(path) => cache.file(path, 960.0, 2.0),
-        ImageSource::Bytes(bytes) => cache.load(bytes.clone()),
+        ImageSource::Bytes(bytes) | ImageSource::File { bytes, .. } => cache.load(bytes.clone()),
     };
     state.compose.lightbox = Some(Lightbox::Decoding(image));
     poll_lightbox(&mut state.compose);

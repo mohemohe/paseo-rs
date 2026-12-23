@@ -21,9 +21,6 @@ use paseo_protocol::{
 
 /// Upstream `MAX_UPLOADED_IMAGE_BYTES`: the largest uploaded image a prompt reads back.
 pub(crate) const MAX_UPLOADED_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
-/// The largest file a client may upload, as the desktop's own limit. Upstream takes uploads
-/// of any size (its 50 MiB cap applies only to reading an uploaded image back).
-pub(crate) const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 /// Upstream `FileUploadStore.defaultStaleUploadTimeoutMs`.
 const STALE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Most file systems cap a single file name at 255 bytes.
@@ -168,12 +165,6 @@ impl ConnectionUploads {
 fn apply_frame(upload: &mut PendingUpload, frame: FileTransferFrame) -> Result<(), String> {
     match frame {
         FileTransferFrame::Begin { .. } => {
-            if upload.size > MAX_UPLOAD_BYTES {
-                return Err(format!(
-                    "Upload is too large: {} bytes, at most {MAX_UPLOAD_BYTES} are accepted.",
-                    upload.size
-                ));
-            }
             let directory = upload
                 .path
                 .parent()
@@ -655,14 +646,6 @@ mod tests {
             response.error.into_option().as_deref(),
             Some("Upload chunks arrived before file begin.")
         );
-
-        uploads.begin(&request("huge", MAX_UPLOAD_BYTES + 1)).await;
-        let response = uploads.receive_frame(begin("huge")).await.unwrap();
-        assert_eq!(
-            response.error.into_option().as_deref(),
-            Some("Upload is too large: 52428801 bytes, at most 52428800 are accepted.")
-        );
-        assert_eq!(uploads.receive_frame(end("huge")).await, None);
 
         // Only the completed upload's directory is left.
         let left: Vec<_> = fs::read_dir(uploads_root(home.path()))

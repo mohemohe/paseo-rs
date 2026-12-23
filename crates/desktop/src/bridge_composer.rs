@@ -136,6 +136,7 @@ async fn prepare_images(
         }
         let (file_name, bytes) = match image.source {
             ImageSource::Bytes(bytes) => (image_file_name(&image.mime_type), bytes.to_vec()),
+            ImageSource::File { name, bytes } => (name, bytes.to_vec()),
             ImageSource::Path(path) => {
                 let name = path
                     .file_name()

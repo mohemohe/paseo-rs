@@ -1244,6 +1244,12 @@ fn attachment_lifecycle_upload_send_and_clear() {
     assert!(attachments[0].is_uploading());
     assert!(matches!(attachments[1].kind, AttachmentKind::Image(_)));
     assert_eq!(attachments[1].mime_type, "image/png");
+    // The image is sent as it was attached, wherever its file went.
+    std::fs::remove_file(&png).expect("remove png");
+    let attached = ImageSource::File {
+        name: "shot.png".to_owned(),
+        bytes: b"\x89PNG\r\n\x1a\n".to_vec().into(),
+    };
     let upload_id = match drain(&received).as_slice() {
         [
             BridgeCommand::UploadFile {
@@ -1285,7 +1291,7 @@ fn attachment_lifecycle_upload_send_and_clear() {
             );
             assert_eq!(message.images.len(), 1);
             assert_eq!(message.images[0].mime_type, "image/png");
-            assert!(matches!(&message.images[0].source, ImageSource::Path(path) if path == &png));
+            assert_eq!(message.images[0].source, attached);
             (
                 message.send_id.expect("a composer send"),
                 message.message_id.clone(),

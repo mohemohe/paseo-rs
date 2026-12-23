@@ -59,6 +59,7 @@ impl Queue {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
+                    ImageSource::File { name, .. } => name.clone(),
                     ImageSource::Bytes(_) => "image".into(),
                 },
                 mime_type: image.mime_type.clone(),
