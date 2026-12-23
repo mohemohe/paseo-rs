@@ -912,8 +912,9 @@ impl WorkspaceService {
     ) -> Result<(), String> {
         self.inner.archives.drain_prior_creations(id).await;
         self.inner.scripts.stop_all(Some(id)).await;
-        self.inner.terminals.kill_workspace(id).await;
+        // Setup can open terminals, so it stops first.
         self.inner.setups.stop(id).await;
+        self.inner.terminals.kill_workspace(id).await;
         agents.archive_workspace_agents(id, at).await
     }
 

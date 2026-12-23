@@ -1,5 +1,6 @@
 use super::{SessionContext, WorkspaceService, WorkspaceUpdatePublisher};
 use crate::services::plugin::lifecycle;
+use crate::services::terminal::CreateTerminal;
 use paseo_core::{
     atomic_file::write_json_file_atomic,
     paseo_config::load_paseo_config,
@@ -21,7 +22,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::AsyncReadExt,
@@ -511,8 +512,17 @@ impl WorkspaceService {
             } else {
                 Status::Failed
             };
-            snapshot.error = result.err().into();
+            let env = match result {
+                Ok(env) => Some(env),
+                Err(error) => {
+                    snapshot.error = Some(error).into();
+                    None
+                }
+            };
             run.publish(&snapshot).await;
+            if let Some(env) = env {
+                open_terminals(&publisher, &workspace, &env, &stop).await;
+            }
             publisher.inner.setups.state().runs.remove(id);
         });
         Ok(())
@@ -691,12 +701,13 @@ impl SetupRun<'_> {
     }
 }
 
+/// Returns the environment of the worktree.
 async fn execute(
     run: &SetupRun<'_>,
     workspace: &WorkspaceRecord,
     snapshot: &mut WorkspaceSetupSnapshot,
     stop: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<BTreeMap<String, String>, String> {
     let root = snapshot.detail.worktree_path.clone();
     let cwd = workspace.cwd.clone();
     let guard = run
@@ -719,28 +730,33 @@ async fn execute(
         .main_repo_root
         .as_deref()
         .ok_or("Missing worktree source")?;
+    let env = BTreeMap::from([
+        ("PASEO_SOURCE_CHECKOUT_PATH".to_owned(), source.to_owned()),
+        ("PASEO_ROOT_PATH".to_owned(), source.to_owned()),
+        (
+            "PASEO_WORKTREE_PATH".to_owned(),
+            snapshot.detail.worktree_path.clone(),
+        ),
+        (
+            "PASEO_BRANCH_NAME".to_owned(),
+            snapshot.detail.branch_name.clone(),
+        ),
+        ("PASEO_WORKTREE_PORT".to_owned(), port.to_string()),
+    ]);
+    run.publisher
+        .inner
+        .terminals
+        .register_directory_env(&workspace.cwd, env.clone());
     for (index, command) in commands.into_iter().enumerate() {
         if *stop.borrow() {
             return Err("Setup cancelled".into());
         }
-        let env = BTreeMap::from([
-            ("PASEO_SOURCE_CHECKOUT_PATH".to_owned(), source.to_owned()),
-            ("PASEO_ROOT_PATH".to_owned(), source.to_owned()),
-            (
-                "PASEO_WORKTREE_PATH".to_owned(),
-                snapshot.detail.worktree_path.clone(),
-            ),
-            (
-                "PASEO_BRANCH_NAME".to_owned(),
-                snapshot.detail.branch_name.clone(),
-            ),
-            ("PASEO_WORKTREE_PORT".to_owned(), port.to_string()),
-        ]);
         let home = run.publisher.inner.paseo_home.clone();
-        let (id, cwd, line) = (
+        let (id, cwd, line, env) = (
             workspace.workspace_id.clone(),
             workspace.cwd.clone(),
             command.clone(),
+            env.clone(),
         );
         let hook = tokio::task::spawn_blocking(move || {
             let launch = lifecycle::CommandLaunch {
@@ -801,7 +817,67 @@ async fn execute(
         entry.status = SetupCommandStatus::Completed;
         run.publish(snapshot).await;
     }
-    Ok(())
+    Ok(env)
+}
+
+/// Opens the terminals of the worktree's `paseo.json` and types their commands (upstream
+/// `runWorktreeAutoTerminals`).
+async fn open_terminals(
+    publisher: &WorkspaceUpdatePublisher,
+    workspace: &WorkspaceRecord,
+    env: &BTreeMap<String, String>,
+    stop: &watch::Receiver<bool>,
+) {
+    // Read now: setup may have written the file.
+    let cwd = workspace.cwd.clone();
+    let config = tokio::task::spawn_blocking(move || load_paseo_config(Path::new(&cwd))).await;
+    let terminals = match config {
+        Ok(Ok(config)) => config.unwrap_or_default().worktree.terminals,
+        error => {
+            tracing::warn!(workspace_id = %workspace.workspace_id, ?error, "Failed to read the worktree terminals");
+            return;
+        }
+    };
+    let service = &publisher.inner.terminals;
+    let open = terminals.into_iter().map(|terminal| async move {
+        let session = service
+            .create(CreateTerminal {
+                cwd: workspace.cwd.clone(),
+                workspace_id: workspace.workspace_id.clone(),
+                source: "worktree",
+                input: Some(terminal.command.clone()),
+                name: terminal.name,
+                command: None,
+                args: Vec::new(),
+                size: None,
+                default_colors: None,
+                initial_palette_owner: None,
+                is_script: false,
+                extra_env: env.clone().into_iter().collect(),
+                remove_env: Vec::new(),
+            })
+            .await;
+        match session {
+            Ok(session) => {
+                let mut stop = stop.clone();
+                tokio::select! {
+                    _ = stop.wait_for(|stopped| *stopped) => {}
+                    () = session.wait_output(Duration::from_millis(1_500)) => {
+                        session.write_input(format!("{}\r", terminal.command).as_bytes());
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(
+                workspace_id = %workspace.workspace_id,
+                command = %terminal.command,
+                %error,
+                "Failed to open a worktree terminal"
+            ),
+        }
+    });
+    if !*stop.borrow() {
+        futures_util::future::join_all(open).await;
+    }
 }
 
 async fn run_command(

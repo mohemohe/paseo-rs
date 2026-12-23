@@ -268,7 +268,7 @@ impl Launch {
 pub(crate) struct TerminalLaunch<'a> {
     pub(crate) workspace_id: &'a str,
     pub(crate) cwd: &'a str,
-    /// `client`, `agent` or `script`.
+    /// `client`, `agent`, `script` or `worktree`.
     pub(crate) source: &'static str,
     pub(crate) name: Option<&'a str>,
     pub(crate) command: Option<&'a str>,

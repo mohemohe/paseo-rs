@@ -774,6 +774,7 @@ impl WorkspaceService {
                 cwd: w.cwd.clone(),
                 workspace_id: id.to_owned(),
                 source: "script",
+                input: Some(c.command.clone()),
                 name: Some(name.to_owned()),
                 command: Some("bash".to_owned()),
                 args: vec!["-c".to_owned(), c.command.clone()],

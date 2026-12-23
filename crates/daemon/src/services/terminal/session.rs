@@ -780,6 +780,17 @@ impl TerminalSession {
         screen::capture_lines(self.state().parser.screen_mut())
     }
 
+    /// Waits until the program printed something, which means a shell takes input.
+    pub(crate) async fn wait_output(&self, timeout: Duration) {
+        let Some(mut attached) = self.attach(None) else {
+            return;
+        };
+        if self.capture().iter().all(|line| line.trim().is_empty()) {
+            let _ = tokio::time::timeout(timeout, attached.events.recv()).await;
+        }
+        self.detach(attached.subscriber);
+    }
+
     pub(crate) fn has_exited(&self) -> bool {
         *self.exited.borrow()
     }

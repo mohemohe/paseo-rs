@@ -8,7 +8,7 @@ mod screen;
 mod session;
 pub(crate) mod shell;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -67,6 +67,8 @@ struct Inner {
     host: OnceLock<Arc<shell::Host>>,
     /// The daemon's home, by which its plugins are found.
     home: OnceLock<PathBuf>,
+    /// What terminals below a directory start with, such as a worktree's `PASEO_*` variables.
+    directory_env: Mutex<HashMap<PathBuf, BTreeMap<String, String>>>,
     /// The terminal lists that connections without owned subscriptions follow.
     legacy_directories: Mutex<Vec<Arc<LegacyDirectory>>>,
 }
@@ -102,6 +104,7 @@ impl Default for TerminalService {
                 activity: broadcast::channel(256).0,
                 host: OnceLock::new(),
                 home: OnceLock::new(),
+                directory_env: Mutex::default(),
                 legacy_directories: Mutex::default(),
             }),
         }
@@ -111,8 +114,10 @@ impl Default for TerminalService {
 pub(crate) struct CreateTerminal {
     pub(crate) cwd: String,
     pub(crate) workspace_id: String,
-    /// Who asks, for the plugins: `client`, `agent` or `script`.
+    /// Who asks, for the plugins: `client`, `agent`, `script` or `worktree`.
     pub(crate) source: &'static str,
+    /// The command line it is opened for, also for the plugins.
+    pub(crate) input: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) command: Option<String>,
     pub(crate) args: Vec<String>,
@@ -229,6 +234,7 @@ impl TerminalService {
             return Err("cwd must be absolute path".to_owned());
         }
         self.apply_plugins(&mut request).await?;
+        request.extra_env = self.directory_env(&request.cwd, request.extra_env);
         let name = request.name.unwrap_or_else(|| {
             let siblings = self
                 .sessions()
@@ -293,7 +299,6 @@ impl TerminalService {
         let Some(home) = self.inner.home.get() else {
             return Ok(());
         };
-        let script = request.source == "script";
         let launch = lifecycle::before_terminal_create(
             home,
             lifecycle::TerminalLaunch {
@@ -303,7 +308,7 @@ impl TerminalService {
                 name: request.name.as_deref(),
                 command: request.command.as_deref(),
                 args: &request.args,
-                input: request.args.last().filter(|_| script).map(String::as_str),
+                input: request.input.as_deref(),
                 env: std::mem::take(&mut request.extra_env).into_iter().collect(),
             },
         )
@@ -320,6 +325,32 @@ impl TerminalService {
         }
         request.extra_env = launch.env.into_iter().collect();
         Ok(())
+    }
+
+    /// Upstream `registerCwdEnv`.
+    pub(crate) fn register_directory_env(&self, dir: &str, env: BTreeMap<String, String>) {
+        self.inner
+            .directory_env
+            .lock()
+            .expect("terminal environments poisoned")
+            .insert(PathBuf::from(dir), env);
+    }
+
+    /// The environment of the closest registered directory, with `own` over it.
+    fn directory_env(&self, cwd: &str, own: Vec<(String, String)>) -> Vec<(String, String)> {
+        let registered = self
+            .inner
+            .directory_env
+            .lock()
+            .expect("terminal environments poisoned");
+        let mut env = registered
+            .iter()
+            .filter(|(dir, _)| Path::new(cwd).starts_with(dir))
+            .max_by_key(|(dir, _)| dir.components().count())
+            .map(|(_, env)| env.clone())
+            .unwrap_or_default();
+        env.extend(own);
+        env.into_iter().collect()
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<Arc<TerminalSession>> {
@@ -824,6 +855,7 @@ pub(crate) async fn create_terminal(
             cwd: request.cwd.clone(),
             workspace_id,
             source: "client",
+            input: None,
             name: request.name,
             command: request.command,
             args: request.args.unwrap_or_default(),

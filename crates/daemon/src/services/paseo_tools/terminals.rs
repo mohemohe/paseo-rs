@@ -227,6 +227,7 @@ async fn execute(
                     cwd,
                     workspace_id,
                     source: "agent",
+                    input: None,
                     name,
                     command,
                     args: command_args,

@@ -42,7 +42,10 @@ export default function contribute(server) {
     });
     const launch = name => server.addHook(name, ({ request }) => {
         note(name, { request });
-        if (request.command.includes("refused")) throw new Error("not here");
+        if (request.command?.includes("refused")) throw new Error("not here");
+        // A plain shell instead of the user's own.
+        if (request.source === "worktree")
+            return { ...request, wrap: ["/bin/sh", "-c", "exec /bin/sh"] };
         return {
             ...request,
             env: { ...request.env, HOOKED: "yes" },
@@ -428,5 +431,62 @@ async fn plugins_wrap_setup_and_teardown_commands() {
     assert!(Path::new(path).is_dir());
     assert!(!Path::new(path).join("ran-refused").exists());
     assert!(!Path::new(path).join("torn-refused").exists());
+    f.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktrees_open_their_terminals_after_setup() {
+    let mut f = Fixture::new(SOURCE).await;
+    let repo = tempfile::tempdir().unwrap();
+    // Setup itself names the terminal.
+    let config = json!({"worktree":{
+        "setup":["echo ready > prepared; sed -i.bak s/placeholder/dev/g paseo.json"],
+        "terminals":[{"name":"placeholder","command":"cat prepared > $PASEO_ROOT_PATH/typed"}]
+    }});
+    fs::write(repo.path().join("paseo.json"), config.to_string()).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let created = f
+        .workspace(
+            json!({"kind":"worktree","cwd":repo.path(),"worktreeSlug":"topic"}),
+            "worktree",
+        )
+        .await;
+    let workspace = &created["workspace"];
+    assert_eq!(written(&repo.path().join("typed")).await, "ready\n");
+    let seen = f.event("terminal.create.before").await["request"].clone();
+    assert_eq!(seen["source"], "worktree", "{seen}");
+    assert_eq!(seen["name"], "dev", "{seen}");
+    assert_eq!(
+        seen["input"], "cat prepared > $PASEO_ROOT_PATH/typed",
+        "{seen}"
+    );
+    assert_eq!(seen["env"]["PASEO_BRANCH_NAME"], "topic", "{seen}");
+
+    // Later terminals in the worktree know it too.
+    let opened = f
+        .client
+        .request(
+            json!({"type":"create_terminal_request","cwd":workspace["workspaceDirectory"],
+                   "workspaceId":workspace["id"],"command":"/bin/sh",
+                   "args":["-c","echo $PASEO_BRANCH_NAME > $PASEO_ROOT_PATH/later"]}),
+            "create_terminal_response",
+        )
+        .await;
+    assert_eq!(opened["error"], Value::Null, "{opened}");
+    assert_eq!(written(&repo.path().join("later")).await, "topic\n");
     f.shutdown().await;
 }
