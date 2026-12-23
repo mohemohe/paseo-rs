@@ -1,23 +1,63 @@
-//! Saved profiles belong to the connected manager. Applying one copies its values.
+//! Saved profiles belong to the host an agent runs on. Applying one copies its values.
 use paseo_core::config::AgentProfile;
 use serde_json::Value;
 
 use super::{
-    AgentConfigApply, ComposerDraftKey, ComposerStore, ControlTarget, DraftConfig, HashSet, Lang,
-    OptionalNullable, ProviderCatalog, ProviderOptions, State, ToggleControl, controls_view,
-    ensure_draft_controls, localized_thinking_label, mode_label, provider_label, provider_switch,
+    AgentConfigApply, BridgeCommand, ComposerDraftKey, ComposerStore, ControlTarget, DraftConfig,
+    HashSet, Lang, OptionalNullable, ProviderCatalog, ProviderOptions, State, ToggleControl,
+    controls_view, ensure_draft_controls, localized_thinking_label, mode_label, provider_label,
+    provider_switch,
 };
 
 pub(crate) fn update_profiles(state: &mut State, server_id: &str, config: &Value) {
-    if crate::state::host_id(state) != Some(server_id) {
-        return;
-    }
-    state.compose.profiles = config["agentProfiles"]
+    let profiles = config["agentProfiles"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
         .collect();
+    state
+        .compose
+        .host_profiles
+        .insert(server_id.to_owned(), profiles);
+    show_profiles(state);
+}
+
+/// The host of the agent on screen.
+fn shown_host(state: &State) -> Option<String> {
+    let remote = state.remote_agent.as_ref().map(|view| &*view.server_id);
+    remote
+        .or_else(|| crate::state::displayed_host(state))
+        .map(str::to_owned)
+}
+
+pub(super) fn show_profiles(state: &mut State) {
+    let host = shown_host(state);
+    state.compose.profiles = host
+        .and_then(|host| state.compose.host_profiles.get(&host).cloned())
+        .unwrap_or_default();
+}
+
+/// The connection reads the manager's config by itself; another host's is asked for.
+pub(super) fn request_profiles(state: &mut State) {
+    let Some(server_id) =
+        shown_host(state).filter(|host| Some(&**host) != crate::state::host_id(state))
+    else {
+        return;
+    };
+    if !state.compose.host_profiles.contains_key(&server_id)
+        && let Some(commands) = &state.bridge_commands
+    {
+        let _ = commands.send(BridgeCommand::FetchRemoteSettings { server_id });
+    }
+}
+
+/// Opens the profile settings of the host whose profiles are offered.
+pub(crate) fn edit_profiles(state: &mut State) {
+    let host = shown_host(state).filter(|host| Some(&**host) != crate::state::host_id(state));
+    crate::state::open_settings(state);
+    state.select_settings_host(host);
+    crate::state::select_settings_section(state, crate::state::SettingsSection::AgentProfiles);
 }
 
 impl ComposerStore {

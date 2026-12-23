@@ -253,6 +253,33 @@ pub(crate) fn delivered(state: &mut State, key: &ComposerDraftKey, queued: bool)
     if config == AgentConfigApply::default() {
         return;
     }
+    send_edits(
+        state,
+        SwitchEdits {
+            key: key.clone(),
+            provider,
+            config,
+        },
+    );
+}
+
+/// What was edited while a switch was on its way, for the provider the agent moved to.
+#[derive(Clone, Debug)]
+pub(crate) struct SwitchEdits {
+    key: ComposerDraftKey,
+    provider: String,
+    config: AgentConfigApply,
+}
+
+fn send_edits(state: &mut State, edits: SwitchEdits) {
+    let SwitchEdits {
+        key,
+        provider,
+        config,
+    } = edits.clone();
+    // The next control change, which may be answered before the call returns.
+    let seq = state.compose.next_seq;
+    state.compose.switch_edits.insert(seq, edits);
     let change = ConfigChange::Apply(Box::new(config));
     match &key.server_id {
         Some(server_id) => {
@@ -260,6 +287,41 @@ pub(crate) fn delivered(state: &mut State, key: &ComposerDraftKey, queued: bool)
         }
         None => change_agent_config(state, &key.agent_id, &provider, change),
     }
+    if state.compose.next_seq == seq {
+        // Nothing was sent, so nothing answers.
+        state.compose.switch_edits.remove(&seq);
+    }
+}
+
+/// Takes the answer to control change `seq`. The composer keeps edits the host refused, to
+/// try them again: then the error is shown there.
+pub(super) fn edits_answered(state: &mut State, seq: u64, error: Option<&str>) -> bool {
+    let Some((edits, message)) = state.compose.switch_edits.remove(&seq).zip(error) else {
+        return false;
+    };
+    let key = edits.key.clone();
+    state
+        .compose
+        .failed_edits
+        .insert(key, (edits, message.to_owned()));
+    true
+}
+
+pub(crate) fn failed_edits<'a>(state: &'a State, key: &ComposerDraftKey) -> Option<&'a str> {
+    let (_, message) = state.compose.failed_edits.get(key)?;
+    Some(message)
+}
+
+pub(crate) fn retry_failed_edits(state: &mut State, key: &ComposerDraftKey) {
+    if state.is_connected()
+        && let Some((edits, _)) = state.compose.failed_edits.remove(key)
+    {
+        send_edits(state, edits);
+    }
+}
+
+pub(crate) fn dismiss_failed_edits(state: &mut State, key: &ComposerDraftKey) {
+    state.compose.failed_edits.remove(key);
 }
 
 /// What the user changed between two drafts of one provider.

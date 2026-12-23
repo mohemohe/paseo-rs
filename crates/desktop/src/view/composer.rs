@@ -145,6 +145,9 @@ pub(crate) fn composer(
                 .px(4.0),
         );
     }
+    if let Some(error) = failed_edits(state, &key, &keys, t) {
+        column.push_child(error);
+    }
     if let Some(banner) = switch_banner(state, &key, &keys, t) {
         column.push_child(banner);
     }
@@ -205,6 +208,65 @@ pub(crate) fn composer(
         true,
     ));
     column.child(boxed)
+}
+
+/// Settings the agent did not take after a provider switch, to try again or drop.
+fn failed_edits(state: &State, key: &ComposerDraftKey, keys: &Keys, t: &Theme) -> Option<El> {
+    let message = composer::provider_switch::failed_edits(state, key)?;
+    let lang = state.settings.lang();
+    let button = |name: &str, label: &'static str, action: fn(&mut State, &ComposerDraftKey)| {
+        let owner = key.clone();
+        row()
+            .key(keys.get(name))
+            .role("button")
+            .label(tr(lang, label))
+            .focusable(true)
+            .h(28.0)
+            .px(8.0)
+            .radius(6.0)
+            .center_y()
+            .hover_fill(t.surface2)
+            .on_press(move |state: &mut State| action(state, &owner))
+            .child(
+                text(tr(lang, label))
+                    .font(type_scale::sm())
+                    .color(t.foreground),
+            )
+    };
+    Some(
+        row()
+            .key(keys.get("composer-error"))
+            .role("alert")
+            .label(message)
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .pl(12.0)
+            .pr(6.0)
+            .py(4.0)
+            .fill(t.surface1)
+            .radius(6.0)
+            .border(1.0, t.border)
+            .child(
+                text(message)
+                    .font(type_scale::sm())
+                    .color(t.destructive)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(button(
+                "composer-error-retry",
+                "再試行",
+                composer::provider_switch::retry_failed_edits,
+            ))
+            .child(button(
+                "composer-error-dismiss",
+                "閉じる",
+                composer::provider_switch::dismiss_failed_edits,
+            )),
+    )
 }
 
 /// The provider the next message moves the agent to, with a way back.

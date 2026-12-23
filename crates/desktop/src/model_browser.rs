@@ -153,14 +153,9 @@ pub(crate) fn has_profiles(state: &State, view: &ControlsView) -> bool {
     takes_profiles(state, view) && offered_profiles(state, view).next().is_some()
 }
 
-/// The profiles are the connected host's, so an agent of another host cannot take them.
+/// A fork keeps the settings of its source.
 fn takes_profiles(state: &State, view: &ControlsView) -> bool {
-    match &view.target {
-        ControlTarget::Draft(_) => can_switch(state, view),
-        ControlTarget::Agent { .. } => true,
-        ControlTarget::Switch(key) => !key.is_remote(),
-        ControlTarget::Remote { .. } => false,
-    }
+    !matches!(view.target, ControlTarget::Draft(_)) || can_switch(state, view)
 }
 
 /// An agent that cannot change its provider takes the profiles of its own only.

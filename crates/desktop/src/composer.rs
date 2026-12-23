@@ -14,7 +14,7 @@ mod resources;
 pub mod search;
 
 pub(crate) use profiles::{
-    apply_profile, merge_creation_options, profile_summary, update_profiles,
+    apply_profile, edit_profiles, merge_creation_options, profile_summary, update_profiles,
 };
 pub use resources::PluginAttachmentItem;
 pub(crate) use resources::{attach_forge, attach_plugin};
@@ -35,6 +35,7 @@ use paseo_protocol::{
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
 use crate::bridge::{BranchQuery, BranchReply, BridgeCommand};
+use crate::composer::provider_switch::SwitchEdits;
 use crate::i18n::{Lang, tr, trf};
 use crate::provider_catalog_cache::Key as CatalogKey;
 use crate::state::{
@@ -1530,6 +1531,12 @@ pub struct ComposerStore {
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
     /// The provider switches on their way to the host, as their composers held them.
     pub(crate) sent_switches: BTreeMap<ComposerDraftKey, DraftConfig>,
+    /// The control changes that carry what was edited during a switch, by their `seq`.
+    pub(crate) switch_edits: BTreeMap<u64, SwitchEdits>,
+    /// Those the host refused, until they are retried or dismissed.
+    pub(crate) failed_edits: BTreeMap<ComposerDraftKey, (SwitchEdits, String)>,
+    /// The profiles of every host whose config was read.
+    pub(crate) host_profiles: BTreeMap<String, Vec<paseo_core::config::AgentProfile>>,
     pub(crate) branches: BTreeMap<ComposerDraftKey, BranchInputs>,
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
@@ -1596,6 +1603,9 @@ impl Default for ComposerStore {
         Self {
             profiles: Vec::new(),
             sent_switches: BTreeMap::new(),
+            switch_edits: BTreeMap::new(),
+            failed_edits: BTreeMap::new(),
+            host_profiles: BTreeMap::new(),
             toolbar_density: None,
             menu_owner: None,
             pane_toolbar_press: None,
@@ -1721,6 +1731,9 @@ impl ComposerStore {
         self.attachments.clear();
         self.drafts.clear();
         self.sent_switches.clear();
+        self.switch_edits.clear();
+        self.failed_edits.clear();
+        self.host_profiles.clear();
         self.overlays.clear();
         self.catalog_disabled = false;
         self.catalogs.clear();
@@ -2878,7 +2891,9 @@ pub(crate) fn finish_remote_config_change(
         state.compose.overlays.remove(&key);
     }
     let accepted = error.is_none();
+    let kept = provider_switch::edits_answered(state, seq, error.as_deref());
     match error {
+        Some(_) if kept => {}
         Some(message) => {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
@@ -2929,7 +2944,9 @@ pub(crate) fn finish_config_change(
     {
         state.compose.overlays.remove(agent_id);
     }
+    let kept = provider_switch::edits_answered(state, seq, error.as_deref());
     match error {
+        Some(_) if kept => {}
         Some(message) => {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
@@ -3087,6 +3104,7 @@ pub(crate) fn ensure_catalog(state: &mut State) {
         state.compose.catalog_pending = None;
         state.compose.catalog_failed = false;
         state.compose.catalog_retry.reset();
+        profiles::show_profiles(state);
     } else if (!state.compose.catalog_revalidate
         && (!state.compose.catalogs.is_empty() || state.compose.catalog_disabled))
         || state.compose.catalog_pending.is_some()
@@ -3126,6 +3144,7 @@ pub(crate) fn request_catalog(state: &mut State) {
         .is_some_and(|commands| commands.send(command).is_ok());
     state.compose.catalog_pending = sent.then_some(generation);
     state.compose.catalog_failed = !sent;
+    profiles::request_profiles(state);
 }
 
 /// Makes sure the selected draft knows the toggle controls of its model (upstream
@@ -3648,6 +3667,8 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 /// The connection dropped: nothing in flight will be answered.
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.profiles.clear();
+    state.compose.host_profiles.clear();
+    state.compose.switch_edits.clear();
     state.compose.cancelling.clear();
     state.compose.cancelling_remote.clear();
     state.compose.completion = Default::default();

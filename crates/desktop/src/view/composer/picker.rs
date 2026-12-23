@@ -472,11 +472,6 @@ fn open_provider_settings(state: &mut State, provider: &str) {
     state.provider_settings.select(Some(provider.to_owned()));
 }
 
-fn open_profile_settings(state: &mut State) {
-    crate::state::open_settings(state);
-    crate::state::select_settings_section(state, SettingsSection::AgentProfiles);
-}
-
 /// A ghost pencil beside a pane or section title (upstream `CustomizeProviderButton` and
 /// `EditProfilesButton`).
 fn pencil(key: String, label: String, t: &Theme, action: impl Fn(&mut State) + 'static) -> El {
@@ -755,7 +750,7 @@ fn push_item(list: &mut List, item: &Item, searching: bool, view: &ControlsView,
                 description: None,
                 check: None,
             },
-            Rc::new(open_profile_settings),
+            Rc::new(composer::edit_profiles),
         ),
     };
     let press = action.clone();
@@ -906,7 +901,7 @@ pub(super) fn models(
             keys.get("composer-model-edit-profiles"),
             tr(lang, "エージェントプロファイルを編集").to_owned(),
             t,
-            open_profile_settings,
+            composer::edit_profiles,
         )
     };
     let customize = |provider: &str, label: &str| {

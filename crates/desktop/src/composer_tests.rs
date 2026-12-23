@@ -6604,6 +6604,89 @@ fn changes_made_while_a_switch_is_sent_reach_the_agent_after_it() {
 }
 
 #[test]
+fn changes_the_new_provider_refuses_can_be_tried_again() {
+    let (mut state, received, key) = switching_state();
+    state.set_agent_status(&key.workspace_id, &key.agent_id, AgentStatus::Idle);
+    let target = view_of(&state).target;
+    provider_switch::select_model(&mut state, &target, "codex", "gpt-b");
+    state.set_composer_text(&key, "go".into());
+    let mut rt = runtime(state);
+    rt.update(submit);
+    let send_id = sent_switch(&received).send_id.unwrap();
+    rt.update(move |state, _| {
+        apply_change(state, ConfigChange::Thinking(Some("low".into())));
+        message_send_finished(state, send_id, true);
+    });
+    let first = sent_config(&received).expect("the edit");
+    let refuse = |rt: &mut Runtime<State>| {
+        let (agent, seq) = (key.agent_id.clone(), rt.state.compose.next_seq - 1);
+        let error = Some("Not now".to_owned());
+        rt.update(move |state, _| finish_config_change(state, &agent, seq, error, None));
+        rt.frame(0.);
+    };
+    refuse(&mut rt);
+    assert!(rt.state.visible_error.is_none());
+    assert!(rt.find("composer-error").is_some());
+    let config = &rt.state.selected_agent().unwrap().config;
+    assert_ne!(config.thinking_option_id.as_deref(), Some("low"));
+    rt.click("composer-error-retry");
+    rt.frame(0.);
+    assert_eq!(sent_config(&received), Some(first));
+    assert!(rt.find("composer-error").is_none());
+    refuse(&mut rt);
+    rt.click("composer-error-dismiss");
+    rt.frame(0.);
+    assert!(rt.find("composer-error").is_none());
+    assert_eq!(sent_config(&received), None);
+}
+
+#[test]
+fn a_remote_agent_takes_the_profiles_of_its_host() {
+    let (mut state, received, _) = switching_state();
+    state.server_info.as_mut().unwrap().server_id = "manager".into();
+    let config = |name: &str| {
+        serde_json::json!({"agentProfiles":[
+            {"id":"p","name":name,"provider":"claude","model":"claude-opus-5-5"}]})
+    };
+    update_profiles(&mut state, "manager", &config("Here"));
+    drain(&received);
+    let mut view = remote_view("agent-review", AgentStatus::Idle);
+    view.session.config.provider = "claude".into();
+    state.remote_agent = Some(view);
+    state.sync_composer_owner();
+    ensure_catalog(&mut state);
+    assert!(drain(&received).iter().any(|command| matches!(
+        command,
+        BridgeCommand::FetchRemoteSettings { server_id } if server_id == "remote"
+    )));
+    assert!(state.compose.profiles.is_empty());
+    update_profiles(&mut state, "remote", &config("There"));
+    update_profiles(&mut state, "manager", &config("Here again"));
+    assert_eq!(state.compose.profiles[0].name, "There");
+
+    state.compose.catalogs = vec![ProviderCatalog::mock_claude()];
+    apply_profile(&mut state, "p");
+    let sent = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SetRemoteAgentConfig {
+                server_id,
+                change: ConfigChange::Apply(config),
+                ..
+            } => Some((server_id, config)),
+            _ => None,
+        });
+    let (server_id, bundle) = sent.expect("a bundle for the host");
+    assert_eq!(server_id, "remote");
+    assert_eq!(
+        serde_json::to_value(bundle).unwrap(),
+        serde_json::json!({"modelId":"claude-opus-5-5"})
+    );
+    edit_profiles(&mut state);
+    assert_eq!(state.managed_host.as_deref(), Some("remote"));
+}
+
+#[test]
 fn another_provider_chosen_while_a_switch_is_sent_stays_staged() {
     let (mut state, received, key) = switching_state();
     state.set_agent_status(&key.workspace_id, &key.agent_id, AgentStatus::Idle);

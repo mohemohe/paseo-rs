@@ -416,6 +416,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 state.compose.profiles.clear();
+                state.compose.host_profiles.clear();
                 state.support.connected(&info);
                 crate::state::apply_server_info(state, info, role);
                 state.reconcile_schedules(false);
