@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, TodoItem,
-    ToolCallDetail, ToolCallStatus,
+    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, CompactionTrigger,
+    TodoItem, ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -26,21 +26,28 @@ use crate::translator::ObservedUsageWindow;
 use crate::{ChildHistoryEntry, ProviderImageStore};
 
 use super::common::{
-    STOP_PROBE_TIMEOUT, base64_encode, default_provider_capabilities, drain_into_buffer,
-    extract_prompt_parts, is_paseo_mcp, mode_changed, new_id, reasoning_item, timeline_event,
-    todo_item, tool_call_item, turn_completed, turn_failed, turn_started,
+    STOP_PROBE_TIMEOUT, base64_encode, compaction_item, default_provider_capabilities,
+    drain_into_buffer, extract_prompt_parts, is_paseo_mcp, mode_changed, new_id, reasoning_item,
+    timeline_event, todo_item, tool_call_item, turn_completed, turn_failed, turn_started,
 };
-use super::manifest::{OPENCODE_MODES, apply_merged_env};
+use super::manifest::{OPENCODE_MODES, ResolvedProviderConfig, apply_merged_env};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
 use super::stream::{StreamedText, assistant_chunk};
 
+mod commands;
+mod follow;
 pub(super) mod import;
+mod options;
 mod requests;
 mod subagents;
 pub(super) mod v2;
 
+use follow::Follower;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// A command runs a whole turn.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenCodeApiVersion {
@@ -606,6 +613,10 @@ struct OpenCodeSharedState {
     thinking_option_id: Option<String>,
     system_prompt: Option<String>,
     active_turn_id: Option<String>,
+    /// The message that started the turn.
+    prompt_id: Option<String>,
+    auto_accept: bool,
+    commands: Vec<AgentSlashCommand>,
     parts: Parts,
     subagents: subagents::Subagents,
     requests: requests::Requests,
@@ -621,6 +632,10 @@ struct Parts {
     closed: HashSet<String>,
     reasoning: HashSet<String>,
     user_messages: HashSet<String>,
+    /// The summaries of compactions, which are no part of the conversation.
+    summaries: HashSet<String>,
+    /// The user asked for a compaction, so the next answer is its summary.
+    compacting: bool,
 }
 
 /// Live OpenCode HTTP + SSE agent session.
@@ -628,7 +643,7 @@ pub struct OpenCodeAgentSession {
     provider_id: String,
     cwd: String,
     target: HttpTarget,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     shared: Arc<Mutex<OpenCodeSharedState>>,
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     events_tx: mpsc::UnboundedSender<AgentStreamEvent>,
@@ -654,8 +669,17 @@ impl OpenCodeAgentSession {
                 "/session?directory={}",
                 url_encode(&spec.cwd.to_string_lossy())
             );
+            let rules = options::permission_rules(&spec, |server, tool| format!("{server}_{tool}"));
+            let mut body = json!({});
+            if !rules.is_empty() {
+                let rules = rules.into_iter().map(|rule| {
+                    json!({"permission": rule.permission, "pattern": rule.pattern,
+                        "action": rule.action})
+                });
+                body["permission"] = rules.collect();
+            }
             let created = target
-                .request_json("POST", &path, Some(&json!({})), HTTP_TIMEOUT)
+                .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
                 .await
                 .map_err(|e| format!("OpenCode session create failed: {e}"))?;
             created["id"]
@@ -663,6 +687,13 @@ impl OpenCodeAgentSession {
                 .map(str::to_owned)
                 .ok_or_else(|| "OpenCode session create response missing id".to_owned())?
         };
+
+        let cwd = spec.cwd.to_string_lossy().into_owned();
+        let listed = commands::list(&target, &cwd).await;
+        let commands = listed.unwrap_or_else(|error| {
+            eprintln!("{error}");
+            commands::builtin()
+        });
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Mutex::new(OpenCodeSharedState {
@@ -675,33 +706,28 @@ impl OpenCodeAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             system_prompt: spec.system_prompt.clone(),
             active_turn_id: None,
+            prompt_id: None,
+            auto_accept: options::auto_accept(&spec.provider_options),
+            commands,
             parts: Parts::default(),
             subagents: subagents::Subagents::default(),
-            requests: requests::Requests::default(),
+            requests: requests::Requests::new(spec.mcp_servers.keys().cloned().collect()),
             images: None,
         }));
 
         // The first prompt has to find the stream open, or its events are lost.
-        let sse_path = format!(
-            "/event?directory={}",
-            url_encode(&spec.cwd.to_string_lossy())
-        );
-        let mut events = tokio::time::timeout(HTTP_TIMEOUT, target.connect_sse(&sse_path))
-            .await
-            .map_err(|_| "OpenCode event stream timed out".to_owned())??;
-        let shared_sse = shared.clone();
-        let tx_sse = events_tx.clone();
-        let provider_sse = spec.provider_id.clone();
-        let sid_sse = session_id.clone();
-        let sse_task = tokio::spawn(async move {
-            while let Some(event) = events.next(Duration::MAX).await {
-                handle_opencode_event(&provider_sse, &sid_sse, &event, &shared_sse, &tx_sse);
-            }
-            let mut st = shared_sse.lock().unwrap_or_else(|e| e.into_inner());
-            for event in st.subagents.cancel(&provider_sse) {
-                let _ = tx_sse.send(event);
-            }
-        });
+        let stream = Follower::connect(&target, &cwd).await?;
+        let child = Arc::new(Mutex::new(child));
+        let follower = Follower {
+            target: target.clone(),
+            provider: spec.provider_id.clone(),
+            session: session_id.clone(),
+            cwd,
+            child: child.clone(),
+            shared: shared.clone(),
+            events: events_tx.clone(),
+        };
+        let sse_task = tokio::spawn(follower.run(stream));
         let child_history = spec.resume_session_id.is_some().then(|| {
             let (tx, rx) = mpsc::unbounded_channel();
             let (target, shared) = (target.clone(), shared.clone());
@@ -723,7 +749,7 @@ impl OpenCodeAgentSession {
             provider_id: spec.provider_id,
             cwd: spec.cwd.to_string_lossy().into_owned(),
             target,
-            child: Mutex::new(child),
+            child,
             shared,
             events_rx,
             events_tx,
@@ -779,11 +805,15 @@ impl OpenCodeAgentSession {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
-        let (session_id, body) = self.prompt_body(&input)?;
+        let (session_id, mut body) = self.prompt_body(&input)?;
         let turn_id = new_id();
+        let message_id = new_message_id();
+        body["messageID"] = json!(message_id);
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id = Some(turn_id.clone());
+            st.prompt_id = Some(message_id.clone());
+            st.parts.compacting = false;
             st.process_state = ClaudeProcessState::InTurn {
                 session_id: st.session_id.clone(),
             };
@@ -792,6 +822,10 @@ impl OpenCodeAgentSession {
             .events_tx
             .send(turn_started(&self.provider_id, Some(turn_id.clone())));
 
+        if let Some((name, args)) = self.command(&input).await {
+            self.run_command(&session_id, name, args, &body, &turn_id);
+            return Ok(turn_id);
+        }
         let path = format!("/session/{session_id}/prompt_async");
         if let Err(err) = self
             .target
@@ -799,6 +833,7 @@ impl OpenCodeAgentSession {
             .await
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_turn_id = None;
             st.process_state = ClaudeProcessState::Ready {
                 session_id: st.session_id.clone(),
             };
@@ -808,6 +843,69 @@ impl OpenCodeAgentSession {
             });
         }
         Ok(turn_id)
+    }
+
+    /// The command that the prompt runs, if OpenCode has it.
+    async fn command<'a>(&self, input: &'a ClaudePromptInput) -> Option<(&'a str, &'a str)> {
+        let (name, args) = commands::parse(input)?;
+        let listed = commands::list(&self.target, &self.cwd).await;
+        let commands = listed.unwrap_or_else(|error| {
+            eprintln!("{error}");
+            commands::builtin()
+        });
+        let found = commands.iter().any(|command| command.name == name);
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commands = commands;
+        found.then_some((name, args))
+    }
+
+    /// OpenCode answers when the command is done. Its events tell of the turn until then.
+    fn run_command(&self, session: &str, name: &str, args: &str, prompt: &Value, turn: &str) {
+        let query = format!("?directory={}", url_encode(&self.cwd));
+        let session = url_encode(session);
+        let state = || self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, body) = if matches!(name, "compact" | "summarize") {
+            {
+                let mut st = state();
+                st.prompt_id = None;
+                st.parts.compacting = true;
+            }
+            let model = prompt.get("model").cloned();
+            let body = model.unwrap_or_else(|| json!({}));
+            (format!("/session/{session}/summarize{query}"), body)
+        } else {
+            let mut body = json!({"command": name, "arguments": args});
+            for key in ["messageID", "agent", "variant"] {
+                if let Some(value) = prompt.get(key) {
+                    body[key] = value.clone();
+                }
+            }
+            if let Some(model) = &state().model {
+                body["model"] = json!(model);
+            }
+            (format!("/session/{session}/command{query}"), body)
+        };
+        let (target, shared) = (self.target.clone(), self.shared.clone());
+        let (events, provider) = (self.events_tx.clone(), self.provider_id.clone());
+        let turn = turn.to_owned();
+        tokio::spawn(async move {
+            let sent = target.request_raw("POST", &path, Some(&body), COMMAND_TIMEOUT);
+            let error = match sent.await {
+                Ok((status, _)) if status < 400 => return,
+                Ok((status, text)) => format!("OpenCode returned HTTP {status}: {text}"),
+                Err(error) => error,
+            };
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_turn_id.as_ref() == Some(&turn) {
+                st.active_turn_id = None;
+                st.process_state = ClaudeProcessState::Ready {
+                    session_id: st.session_id.clone(),
+                };
+                let _ = events.send(turn_failed(&provider, Some(turn), error, None));
+            }
+        });
     }
 
     /// The session, and what it takes for a prompt.
@@ -864,7 +962,14 @@ impl OpenCodeAgentSession {
     }
 
     /// Adds the prompt to the running turn, which goes on with it after its current step.
+    /// Commands are turns of their own.
     pub async fn steer(&mut self, input: &ClaudePromptInput) -> Result<String, ClaudeError> {
+        if self.command(input).await.is_some() {
+            return Err(ClaudeError::CannotSteer {
+                reason: "OpenCode runs this in a turn of its own".to_owned(),
+            });
+        }
+        // The turn can end while the commands are read.
         if self.can_stop_runtime() {
             return Err(ClaudeError::CannotSteer {
                 reason: "OpenCode has no running turn".to_owned(),
@@ -912,9 +1017,11 @@ impl OpenCodeAgentSession {
     ) -> Result<(), ClaudeError> {
         let root = self.session_id();
         let state = || self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let reply = state()
-            .requests
-            .reply(request_id, root, &self.cwd, &response);
+        let reply = {
+            let st = state();
+            let cwd = |session: &str| st.subagents.cwd(session).unwrap_or(&self.cwd);
+            st.requests.reply(request_id, root, cwd, &response)
+        };
         let (path, body) = reply.ok_or_else(|| ClaudeError::InvalidState {
             expected: "active OpenCode session",
             actual: "missing session_id".to_owned(),
@@ -922,7 +1029,9 @@ impl OpenCodeAgentSession {
         self.target
             .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
             .await
-            .map(|_| state().requests.settle(request_id))
+            .map(|_| {
+                state().requests.settle(request_id);
+            })
             .map_err(|e| ClaudeError::Unsupported {
                 feature: "respond_permission",
                 reason: e,
@@ -955,8 +1064,16 @@ impl OpenCodeAgentSession {
         Ok(())
     }
 
+    pub fn apply_options(&mut self, patch: &BTreeMap<String, Value>) {
+        if patch.contains_key(options::AUTO_ACCEPT) {
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.auto_accept = options::auto_accept(patch);
+        }
+    }
+
     pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
-        Vec::new()
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.commands.clone()
     }
 
     pub fn take_child_history(
@@ -1106,6 +1223,25 @@ pub async fn discover_opencode_catalog(
         default_mode_id: None,
         error: None,
     })
+}
+
+/// The commands for an agent that does not run yet.
+pub async fn list_opencode_commands(
+    provider: &ResolvedProviderConfig,
+    cwd: &std::path::Path,
+) -> Result<Vec<AgentSlashCommand>, String> {
+    let (id, env) = (&provider.id, &provider.env);
+    let server = Server::open(id, &provider.command, env, cwd, &[]).await?;
+    let listed = if server.is_v2() {
+        v2::commands(&server, cwd).await
+    } else {
+        commands::list(&server.target, &cwd.to_string_lossy()).await
+    };
+    server.close().await;
+    Ok(listed.unwrap_or_else(|error| {
+        eprintln!("{error}");
+        commands::builtin()
+    }))
 }
 
 async fn v1_catalog(
@@ -1376,13 +1512,15 @@ impl Parts {
             "message.part.delta" => self.delta(props).into_iter().collect(),
             "message.updated" => {
                 let info = &props["info"];
-                if info["role"] == "user"
-                    && let Some(id) = info["id"].as_str()
-                {
-                    self.user_messages.insert(id.to_owned());
+                let id = info["id"].as_str().unwrap_or_default().to_owned();
+                if info["role"] == "user" {
+                    self.user_messages.insert(id);
+                } else if import::is_summary(info) {
+                    self.summaries.insert(id);
                 }
                 Vec::new()
             }
+            "session.compacted" => vec![compaction_item(false, None)],
             "todo.updated" => {
                 let todos = todo_list(&props["todos"]);
                 let list = todos.map(|items| AgentTimelineItem::Todo { items });
@@ -1398,9 +1536,25 @@ impl Parts {
         part: &Value,
         images: Option<&ProviderImageStore>,
     ) -> Vec<AgentTimelineItem> {
+        let message_id = part["messageID"].as_str().unwrap_or_default();
+        if self.compacting && part["type"] == "text" && !self.user_messages.contains(message_id) {
+            self.summaries.insert(message_id.to_owned());
+        }
         // `todo.updated` reports the list.
-        if is_todo_write(part) {
+        if is_todo_write(part) || self.summaries.contains(message_id) {
             return Vec::new();
+        }
+        if part["type"] == "compaction" {
+            let id = part["id"].as_str().unwrap_or_default().to_owned();
+            let mut item = compaction_item(true, None);
+            if let AgentTimelineItem::Compaction { trigger, .. } = &mut item {
+                *trigger = Some(if part["auto"] == true {
+                    CompactionTrigger::Auto
+                } else {
+                    CompactionTrigger::Manual
+                });
+            }
+            return self.closed.insert(id).then_some(item).into_iter().collect();
         }
         let mut part = part.clone();
         if matches!(part["type"].as_str(), Some("text" | "reasoning")) {
@@ -1442,10 +1596,18 @@ impl Parts {
         let field = props["field"].as_str().unwrap_or("text");
         let message_id = props["messageID"].as_str();
         let reasoning = field == "reasoning" || self.reasoning.contains(part_id);
+        if self.compacting
+            && !reasoning
+            && let Some(id) = message_id
+            && !self.user_messages.contains(id)
+        {
+            self.summaries.insert(id.to_owned());
+        }
         if delta.is_empty()
             || !(reasoning || field == "text")
             || self.closed.contains(part_id)
-            || message_id.is_some_and(|id| self.user_messages.contains(id))
+            || message_id
+                .is_some_and(|id| self.user_messages.contains(id) || self.summaries.contains(id))
         {
             return None;
         }
@@ -1459,13 +1621,22 @@ impl Parts {
     }
 }
 
+impl Drop for OpenCodeAgentSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.sse_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Returns the permission request that is to be allowed without the user.
 fn handle_opencode_event(
     provider: &str,
     session_id: &str,
     ev: &Value,
     shared: &Arc<Mutex<OpenCodeSharedState>>,
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) {
+) -> Option<Value> {
     let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
     let props = ev.get("properties").unwrap_or(&Value::Null);
     let ev_sid = props
@@ -1479,6 +1650,13 @@ fn handle_opencode_event(
         let images = st.images.as_ref();
         let mut events = Vec::new();
         let other = ev_sid.filter(|session| *session != session_id);
+        if st.auto_accept
+            && matches!(kind, "permission.updated" | "permission.asked")
+            && other.is_none_or(|session| st.subagents.knows(session))
+        {
+            return Some(props.clone());
+        }
+        events.extend(st.requests.answered(provider, kind, props));
         if matches!(kind, "session.created" | "session.updated") {
             let info = &props["info"];
             st.subagents
@@ -1500,7 +1678,10 @@ fn handle_opencode_event(
             let _ = tx.send(event);
         }
         if other.is_some() {
-            return;
+            return None;
+        }
+        if matches!(kind, "session.idle" | "session.error") {
+            st.parts.compacting = false;
         }
     }
 
@@ -1535,6 +1716,25 @@ fn handle_opencode_event(
         }
         _ => {}
     }
+    None
+}
+
+/// An id of a message, which OpenCode sorts by the time in it (upstream
+/// `createOpenCodeMessageId`).
+fn new_message_id() -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_millis() as u64) * 0x1000;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = (now + 1).max(*last + 1);
+    let time = *last & 0xffff_ffff_ffff;
+    let random = uuid::Uuid::new_v4().into_bytes();
+    let random = random
+        .iter()
+        .take(14)
+        .map(|byte| char::from(ALPHABET[usize::from(*byte) % 62]));
+    format!("msg_{time:012x}{}", random.collect::<String>())
 }
 
 /// Reads what the subagents of a resumed session did before.
@@ -1593,6 +1793,9 @@ mod tests {
             thinking_option_id: None,
             system_prompt: None,
             active_turn_id: None,
+            prompt_id: None,
+            auto_accept: false,
+            commands: Vec::new(),
             parts: Parts::default(),
             subagents: subagents::Subagents::default(),
             requests: requests::Requests::default(),

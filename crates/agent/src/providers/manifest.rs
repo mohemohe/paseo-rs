@@ -933,6 +933,19 @@ pub fn codex_option_controls() -> Vec<AgentOptionControl> {
     serde_json::from_value(json_val).unwrap_or_default()
 }
 
+/// Upstream `OPENCODE_AUTO_ACCEPT_CONTROL`.
+pub fn opencode_option_controls() -> Vec<AgentOptionControl> {
+    let controls = json!([{
+        "type": "toggle",
+        "key": "auto_accept",
+        "label": "Auto Accept",
+        "description": "Automatically approves OpenCode tool permission prompts.",
+        "tooltip": "Auto accept permission prompts",
+        "icon": "shield-check",
+    }]);
+    serde_json::from_value(controls).unwrap_or_default()
+}
+
 /// Locate any CLI executable using `env`, the login shell overlay, `PATH`,
 /// and standard macOS/Linux fallback install directories.
 pub fn locate_executable(

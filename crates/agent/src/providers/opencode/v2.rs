@@ -1,13 +1,14 @@
 //! Sessions of OpenCode 2, whose API differs from the one of OpenCode 1 (upstream `opencode/v2`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use paseo_protocol::{
-    AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentSlashCommand, AgentStreamEvent, ProviderSessionConfig, SlashCommandKind,
+    AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionRequest,
+    AgentPermissionResponse, AgentSlashCommand, AgentStreamEvent, ProviderSessionConfig,
+    SlashCommandKind,
 };
 use serde_json::{Value, json};
 use tokio::process::Child;
@@ -18,7 +19,9 @@ use super::super::common::{
     STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, is_paseo_mcp,
     mode_changed, new_id, turn_started,
 };
+use super::super::manifest::opencode_option_controls;
 use super::super::session::{ProviderLaunchSpec, StoredPrompt};
+use super::options::{AUTO_ACCEPT, auto_accept, permission_rules};
 use super::{
     HTTP_TIMEOUT, HttpTarget, Server, opencode_mcp_config, parse_agents_as_modes, parse_v2_models,
     refuse_mcp_servers, stop, url_encode,
@@ -34,7 +37,7 @@ mod children;
 pub(super) mod history;
 mod prompt;
 mod requests;
-mod timeline;
+pub(super) mod timeline;
 mod worker;
 
 use prompt::Prepared;
@@ -221,6 +224,15 @@ pub(super) async fn catalog(
     Ok((models, parse_agents_as_modes(&json!(agents))))
 }
 
+pub(super) async fn commands(
+    server: &Server,
+    cwd: &Path,
+) -> Result<Vec<AgentSlashCommand>, String> {
+    let api = Api::new(server.target.clone(), cwd);
+    api.ready().await?;
+    api.commands().await
+}
+
 /// How an execution ended.
 #[derive(Clone, Debug, PartialEq)]
 enum End {
@@ -271,6 +283,7 @@ struct State {
     /// The session and its subagents.
     family: HashSet<String>,
     requests: Requests,
+    auto_accept: bool,
     commands: Vec<AgentSlashCommand>,
     images: Option<ProviderImageStore>,
 }
@@ -320,6 +333,37 @@ impl Shared {
             request_id,
             resolution,
         });
+    }
+
+    /// Answers a request, and returns the session that asked.
+    async fn answer(&self, id: &str, response: AgentPermissionResponse) -> Result<String, String> {
+        let reply = self.state().requests.reply(id, &response)?;
+        let path = session_path(&reply.session, &reply.path);
+        let body = reply.body.as_ref();
+        let sent = self.api.call(reply.method, &path, body, HTTP_TIMEOUT).await;
+        let resolution = match sent {
+            Ok(_) => response,
+            Err(refusal) if refusal.status == Some(404) => requests::dropped(),
+            Err(refusal) => {
+                self.state().requests.retry(id);
+                return Err(refusal.message);
+            }
+        };
+        if self.state().requests.settle(id) {
+            self.resolved(id.to_owned(), resolution);
+        }
+        Ok(reply.session)
+    }
+
+    /// Allows what a tool asks for. The user is asked when that fails.
+    async fn accept(&self, request: AgentPermissionRequest) {
+        if let Err(error) = self.answer(&request.id, requests::allowed()).await {
+            eprintln!("OpenCode did not take an automatic approval: {error}");
+            self.emit(AgentStreamEvent::PermissionRequested {
+                provider: self.provider.clone(),
+                request: Box::new(request),
+            });
+        }
     }
 
     /// The exit code of the server, when it exited.
@@ -441,6 +485,18 @@ async fn open_session(api: &Api, spec: &ProviderLaunchSpec) -> Result<Value, Str
         if let Some(model) = model {
             body["model"] = to_ref(model);
         }
+        let rules = permission_rules(spec, timeline::tool_name);
+        if !rules.is_empty() {
+            let rules = rules.into_iter().map(|rule| {
+                let action = match rule.permission.as_str() {
+                    "bash" => "shell",
+                    "task" => "subagent",
+                    own => own,
+                };
+                json!({"action": action, "resource": rule.pattern, "effect": rule.action})
+            });
+            body["permissions"] = rules.collect();
+        }
         let created = api.post("/session", body).await;
         return created
             .map(|mut created| created["data"].take())
@@ -544,6 +600,7 @@ impl OpenCodeV2Session {
                 revision: 0,
                 family: HashSet::from([session]),
                 requests: Requests::default(),
+                auto_accept: auto_accept(&spec.provider_options),
                 commands,
                 images: None,
             }),
@@ -729,33 +786,40 @@ impl OpenCodeV2Session {
         response: AgentPermissionResponse,
     ) -> Result<(), ClaudeError> {
         let shared = &self.shared;
-        let refused = unsupported("respond_permission");
-        let reply = shared.state().requests.reply(request_id, &response);
-        let reply = reply.map_err(&refused)?;
-        let path = session_path(&reply.session, &reply.path);
-        let body = reply.body.as_ref();
-        let sent = shared
-            .api
-            .call(reply.method, &path, body, HTTP_TIMEOUT)
-            .await;
         let denied = matches!(response, AgentPermissionResponse::Deny { .. });
-        let resolution = match sent {
-            Ok(_) => response,
-            Err(refusal) if refusal.status == Some(404) => requests::dropped(),
-            Err(refusal) => {
-                shared.state().requests.retry(request_id);
-                return Err(refused(refusal.message));
-            }
-        };
-        if shared.state().requests.settle(request_id) {
-            shared.resolved(request_id.to_owned(), resolution);
-        }
+        let answered = shared.answer(request_id, response).await;
+        let session = answered.map_err(unsupported("respond_permission"))?;
         let turn = shared.state().turn.as_ref().map(|turn| turn.id.clone());
         if denied
-            && reply.session == shared.session
+            && session == shared.session
             && let Some(turn) = turn
         {
             self.refuse_turn(&turn);
+        }
+        Ok(())
+    }
+
+    pub async fn apply_options(
+        &mut self,
+        patch: &BTreeMap<String, Value>,
+    ) -> Result<(), ClaudeError> {
+        if !patch.contains_key(AUTO_ACCEPT) {
+            return Ok(());
+        }
+        let shared = &self.shared;
+        let waiting = {
+            let mut state = shared.state();
+            state.auto_accept = auto_accept(patch);
+            if !state.auto_accept {
+                return Ok(());
+            }
+            state.requests.permissions()
+        };
+        for id in waiting {
+            if let Err(error) = shared.answer(&id, requests::allowed()).await {
+                shared.state().auto_accept = false;
+                return Err(unsupported("apply_options")(error));
+            }
         }
         Ok(())
     }
@@ -832,6 +896,7 @@ impl OpenCodeV2Session {
             provider: shared.provider.clone(),
             config: Box::new(ProviderSessionConfig {
                 thinking_option_id: variant,
+                controls: opencode_option_controls(),
                 ..ProviderSessionConfig::default()
             }),
         });

@@ -922,7 +922,7 @@ impl AgentService {
                     draft_options(&provider, draft),
                 ))
             }
-            ProviderKind::Codex => {
+            kind => {
                 let mut opts: ProviderOptions = resolved.options.clone().into_iter().collect();
                 for (k, v) in fold_feature_values(
                     draft.feature_values.as_ref(),
@@ -933,20 +933,12 @@ impl AgentService {
                 {
                     opts.insert(k, v);
                 }
-                Ok((paseo_agent::providers::codex_option_controls(), opts))
-            }
-            _ => {
-                let mut opts: ProviderOptions = resolved.options.clone().into_iter().collect();
-                for (k, v) in fold_feature_values(
-                    draft.feature_values.as_ref(),
-                    draft.provider_options.as_ref(),
-                )
-                .into_iter()
-                .flatten()
-                {
-                    opts.insert(k, v);
-                }
-                Ok((Vec::new(), opts))
+                let controls = match kind {
+                    ProviderKind::Codex => paseo_agent::providers::codex_option_controls(),
+                    ProviderKind::OpenCode => paseo_agent::providers::opencode_option_controls(),
+                    _ => Vec::new(),
+                };
+                Ok((controls, opts))
             }
         }
     }

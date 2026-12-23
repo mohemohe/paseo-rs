@@ -255,19 +255,21 @@ fn tool_item(part: &Value, servers: &[String]) -> Option<AgentTimelineItem> {
     Some(item)
 }
 
+/// The name of an MCP tool in OpenCode, which is also its permission.
+pub(super) fn tool_name(server: &str, tool: &str) -> String {
+    format!("{}_{}", normalized(server), normalized(tool))
+}
+
+fn normalized(name: &str) -> String {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let chars = name.chars();
+    chars.map(|c| if allowed(c) { c } else { '_' }).collect()
+}
+
 /// Reads the `<server>_<tool>` name of OpenCode. A name that two servers claim stays unread.
-pub(super) fn mcp_tool(name: &str, servers: &[String]) -> Option<McpToolIdentity> {
+pub(in super::super) fn mcp_tool(name: &str, servers: &[String]) -> Option<McpToolIdentity> {
     let mut matches = servers.iter().filter_map(|server| {
-        let prefix: String = server
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let prefix = normalized(server);
         let tool = name.strip_prefix(prefix.as_str())?.strip_prefix('_')?;
         (!tool.is_empty()).then(|| McpToolIdentity {
             server: server.clone(),

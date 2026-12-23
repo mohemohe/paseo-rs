@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use paseo_protocol::{
-    AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentRewindMode, AgentSlashCommand, AgentStreamEvent, UsageBalance,
+    AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentOptionControl,
+    AgentPermissionResponse, AgentRewindMode, AgentSlashCommand, AgentStreamEvent, UsageBalance,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -23,7 +23,7 @@ use crate::translator::ObservedUsageWindow;
 use super::acp::{AcpAgentSession, AcpFlavor};
 use super::codex::CodexAgentSession;
 use super::common::rewrite_event_provider;
-use super::manifest::ProviderKind;
+use super::manifest::{ProviderKind, codex_option_controls, opencode_option_controls};
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
 use super::opencode::v2::OpenCodeV2Session;
@@ -49,7 +49,7 @@ pub struct ProviderLaunchSpec {
     pub resume_session_id: Option<String>,
     pub native_handle: Option<Value>,
     pub disallowed_tools: Vec<String>,
-    /// The MCP tools approved in advance, for a plugin provider that can take them.
+    /// The MCP tools approved in advance, and whether everything else is denied.
     pub tool_policy: Option<Value>,
     /// An absolute executable and its arguments that start the provider, or nothing.
     pub launch_wrap: Vec<String>,
@@ -259,6 +259,15 @@ impl ProviderSession {
         match self {
             Self::Codex(s) => s.instruction_receipt(),
             _ => None,
+        }
+    }
+
+    /// The options that the composer can change.
+    pub fn option_controls(&self) -> Vec<AgentOptionControl> {
+        match self {
+            Self::Codex(_) => codex_option_controls(),
+            Self::OpenCode(_) | Self::OpenCode2(_) => opencode_option_controls(),
+            _ => Vec::new(),
         }
     }
 
@@ -513,6 +522,11 @@ impl ProviderSession {
             Self::Codex(s) => s.apply_options(patch).await,
             Self::Omp(s) => s.apply_options(patch).await,
             Self::Plugin(s) => s.apply_options(patch).await,
+            Self::OpenCode(s) => {
+                s.apply_options(patch);
+                Ok(())
+            }
+            Self::OpenCode2(s) => s.apply_options(patch).await,
             _ => Ok(()),
         }
     }

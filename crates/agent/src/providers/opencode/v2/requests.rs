@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use super::super::super::extension_ui::questions_request;
 use super::super::super::omp::questions::split_answer;
 
+use super::timeline::mcp_tool;
+
 struct Pending {
     session: String,
     form: Option<Value>,
@@ -60,6 +62,13 @@ impl Requests {
         self.pending.is_empty()
     }
 
+    /// The permissions that nobody answered yet.
+    pub(super) fn permissions(&self) -> Vec<String> {
+        let waiting = self.pending.iter();
+        let waiting = waiting.filter(|(_, own)| own.form.is_none() && !own.replying);
+        waiting.map(|(id, _)| id.clone()).collect()
+    }
+
     pub(super) fn has(&self, session: &str) -> bool {
         self.pending.values().any(|own| own.session == session)
     }
@@ -71,6 +80,7 @@ impl Requests {
         session: &str,
         permissions: &[Value],
         forms: &[Value],
+        servers: &[String],
     ) -> (Vec<AgentPermissionRequest>, Vec<String>) {
         let ids: HashSet<&str> = permissions
             .iter()
@@ -109,7 +119,7 @@ impl Requests {
             added.push(if is_form {
                 question(provider, id, request)
             } else {
-                permission(provider, id, request)
+                permission(provider, id, request, servers)
             });
         }
         (added, gone)
@@ -190,7 +200,12 @@ fn decision(response: &AgentPermissionResponse) -> &'static str {
     }
 }
 
-fn permission(provider: &str, id: &str, request: &Value) -> AgentPermissionRequest {
+fn permission(
+    provider: &str,
+    id: &str,
+    request: &Value,
+    servers: &[String],
+) -> AgentPermissionRequest {
     let resources: Vec<&str> = request["resources"]
         .as_array()
         .into_iter()
@@ -206,7 +221,7 @@ fn permission(provider: &str, id: &str, request: &Value) -> AgentPermissionReque
         intent: None,
     };
     AgentPermissionRequest {
-        mcp: None,
+        mcp: mcp_tool(request["action"].as_str().unwrap_or_default(), servers),
         id: id.to_owned(),
         provider: provider.to_owned(),
         name: request["action"]
@@ -331,10 +346,15 @@ mod tests {
     fn a_request_shows_once_and_ends_when_opencode_drops_it() {
         let mut requests = Requests::default();
         let asked = [json!({"id": "per_1", "action": "bash", "resources": ["ls", "rm"]})];
-        let (added, _) = requests.update("opencode", "ses", &asked, &[]);
+        let (added, _) = requests.update("opencode", "ses", &asked, &[], &[]);
         assert_eq!(added[0].description.as_deref(), Some("ls\nrm"));
-        assert!(requests.update("opencode", "ses", &asked, &[]).0.is_empty());
-        let other = requests.update("opencode", "child", &[], &[]);
+        assert!(
+            requests
+                .update("opencode", "ses", &asked, &[], &[])
+                .0
+                .is_empty()
+        );
+        let other = requests.update("opencode", "child", &[], &[], &[]);
         assert!(other.1.is_empty(), "another session waits for nothing");
         let reply = requests.reply("per_1", &denied(Some("no".into()))).unwrap();
         assert_eq!(reply.path, "/permission/per_1/reply");
@@ -342,11 +362,16 @@ mod tests {
             reply.body,
             Some(json!({"decision": "reject", "message": "no"}))
         );
-        assert!(requests.update("opencode", "ses", &[], &[]).1.is_empty());
+        assert!(
+            requests
+                .update("opencode", "ses", &[], &[], &[])
+                .1
+                .is_empty()
+        );
         requests.retry("per_1");
-        let (_, gone) = requests.update("opencode", "ses", &[], &[]);
+        let (_, gone) = requests.update("opencode", "ses", &[], &[], &[]);
         assert_eq!(gone, ["per_1"]);
-        let (added, _) = requests.update("opencode", "ses", &asked, &[]);
+        let (added, _) = requests.update("opencode", "ses", &asked, &[], &[]);
         assert!(added.is_empty(), "a list read before the answer");
     }
 
@@ -360,7 +385,7 @@ mod tests {
             {"key": "sure", "type": "boolean"},
         ]});
         let mut requests = Requests::default();
-        let (added, _) = requests.update("opencode", "ses", &[], std::slice::from_ref(&form));
+        let (added, _) = requests.update("opencode", "ses", &[], std::slice::from_ref(&form), &[]);
         let shown = &added[0].input.as_ref().unwrap()["questions"];
         assert_eq!(shown[0]["header"], "Which?");
         assert_eq!(

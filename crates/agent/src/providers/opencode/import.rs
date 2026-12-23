@@ -222,10 +222,7 @@ pub(super) fn history(
             }
             continue;
         }
-        let summary = info["summary"] == true
-            || info["agent"] == "compaction"
-            || info["mode"] == "compaction";
-        if std::mem::take(&mut hide_reply) || summary {
+        if std::mem::take(&mut hide_reply) || is_summary(info) {
             continue;
         }
         for part in parts {
@@ -245,6 +242,11 @@ pub(super) fn history(
         }
     }
     rows
+}
+
+/// Whether an answer is the summary of a compaction.
+pub(super) fn is_summary(info: &Value) -> bool {
+    info["summary"] == true || info["agent"] == "compaction" || info["mode"] == "compaction"
 }
 
 pub(super) fn attached_images<'a>(

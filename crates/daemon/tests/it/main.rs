@@ -67,6 +67,7 @@ mod hosts_interop;
 mod interop;
 mod mcp_http;
 mod network_tunnel;
+mod opencode_agent;
 mod owned_delivery;
 mod palette;
 mod paseo_tools_agents;

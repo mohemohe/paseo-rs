@@ -109,6 +109,9 @@ async fn a_message_that_cannot_join_the_turn_replaces_it() {
         .await;
     let id = created["agent"]["id"].clone();
     assert!(id.is_string(), "{created}");
+    let controls = &created["agent"]["controls"];
+    assert_eq!(controls[0]["key"], "service_tier", "{created}");
+    assert_eq!(controls[1]["key"], "plan_mode");
     client
         .request(
             json!({"type": "agent.timeline.set_subscription.request", "agentIds": [id]}),

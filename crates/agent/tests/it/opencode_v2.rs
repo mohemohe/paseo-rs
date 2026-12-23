@@ -562,6 +562,18 @@ async fn permissions_and_questions_wait_for_the_user() {
     session.respond_permission(&request.id, deny).await.unwrap();
     let (_, end) = turn(&mut session).await;
     assert!(matches!(end, AgentStreamEvent::TurnCanceled { .. }));
+
+    // Switched on, it answers what waits already and what comes later.
+    send(&mut session, "ask").await;
+    asked(&mut session).await;
+    let on = BTreeMap::from([("auto_accept".to_owned(), json!(true))]);
+    session.apply_options(&on).await.unwrap();
+    for _ in 0..2 {
+        let (rows, _) = turn(&mut session).await;
+        assert_eq!(rows.last().unwrap(), "text \n\n{\"decision\": \"once\"}");
+        send(&mut session, "ask").await;
+    }
+    turn(&mut session).await;
     session.close().await.unwrap();
 }
 

@@ -1,0 +1,128 @@
+//! Agents of OpenCode 1 against a scripted server.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::workspace_rpc::{Client, start};
+
+/// Asks before it runs a tool, and says how it was answered.
+const SERVER: &str = r#"#!/usr/bin/env python3
+import json, queue, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+if "--version" in sys.argv:
+    print("1.4.0")
+    sys.exit()
+streams = []
+def emit(kind, **props):
+    for events in streams:
+        events.put({"type": kind, "properties": {"sessionID": "ses_1", **props}})
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def answer(self, value):
+        reply = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/event":
+            events = queue.Queue()
+            streams.append(events)
+            self.send_response(200)
+            self.end_headers()
+            while True:
+                self.wfile.write(("data: " + json.dumps(events.get()) + "\n\n").encode())
+                self.wfile.flush()
+        self.answer([{"name": "review"}] if path == "/command" else {})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"null")
+        path = self.path.split("?")[0]
+        self.answer({"id": "ses_1"})
+        if path.endswith("/prompt_async"):
+            emit("permission.asked", id="per_1", permission="bash", metadata={"command": "ls"})
+        elif "/permissions/" in path:
+            part = {"id": "p", "sessionID": "ses_1", "messageID": "m", "type": "text",
+                    "text": "Answered " + body["response"], "time": {"start": 1, "end": 2}}
+            emit("message.part.updated", part=part)
+            emit("session.idle")
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).serve_forever()
+"#;
+
+fn keys(controls: &Value) -> Vec<&str> {
+    let controls = controls.as_array().into_iter().flatten();
+    controls.filter_map(|row| row["key"].as_str()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_accept_is_offered_and_switches_while_the_agent_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let opencode = home.path().join("fake-opencode");
+    fs::write(&opencode, SERVER).unwrap();
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+    let config =
+        json!({"version": 1, "agents": {"providers": {"opencode": {"command": [opencode]}}}});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+
+    let draft = json!({"provider": "opencode", "cwd": cwd.path(), "model": "acme/large"});
+    let request = json!({"type": "provider.controls.list.request", "draftConfig": draft});
+    let offered = client
+        .request(request, "provider.controls.list.response")
+        .await;
+    assert_eq!(keys(&offered["controls"]), ["auto_accept"], "{offered}");
+    let request =
+        json!({"type": "list_commands_request", "agentId": "draft", "draftConfig": draft});
+    let listed = client.request(request, "list_commands_response").await;
+    assert_eq!(listed["commands"][2]["name"], "review", "{listed}");
+
+    let created = client
+        .request(
+            json!({"type": "agent.create.request", "config": draft}),
+            "agent.create.response",
+        )
+        .await;
+    let agent = &created["agent"];
+    let id = &agent["id"];
+    assert_eq!(keys(&agent["controls"]), ["auto_accept"], "{created}");
+    let applied = client
+        .request(
+            json!({"type": "agent.config.apply.request", "agentId": id,
+                "config": {"options": {"auto_accept": true}}}),
+            "agent.config.apply.response",
+        )
+        .await;
+    assert_eq!(applied["accepted"], true, "{applied}");
+    let sent = client
+        .request(
+            json!({"type": "send_agent_message_request", "agentId": id, "text": "go"}),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    let fetch = json!({"type": "fetch_agent_timeline_request", "agentId": id,
+        "direction": "tail", "projection": "canonical"});
+    let answered = async {
+        loop {
+            let timeline = client
+                .request(fetch.clone(), "fetch_agent_timeline_response")
+                .await;
+            if timeline.to_string().contains("Answered once") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), answered)
+        .await
+        .expect("the permission waits for the user");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

@@ -36,13 +36,13 @@ pub use manifest::{
     OPT_IN_BUNDLED_PROVIDER_DEFS, ProviderKind, ProviderModelOverride, ProviderOverrideInput,
     ResolvedProviderConfig, apply_merged_env, codex_option_controls, find_builtin_def,
     find_default_provider_def, find_opt_in_provider_def, locate_executable,
-    locate_executable_with_overlay, merge_provider_models, probe_cli_version,
-    resolve_provider_registry,
+    locate_executable_with_overlay, merge_provider_models, opencode_option_controls,
+    probe_cli_version, resolve_provider_registry,
 };
 pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::v2::OpenCodeV2Session;
-pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog};
+pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands};
 pub use pi::{PiAgentSession, discover_pi_catalog, pi_agent_dir};
 pub use plugin::{
     PLUGIN_CAPABILITIES, PLUGIN_PROTOCOL_VERSION, PluginAgentSession, PluginConnection,

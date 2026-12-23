@@ -645,6 +645,7 @@ async fn open_target(
             let handle = session_handle(&provider.id, &session, session_id);
             record.persistence = StoredOptionalNullable::Value(handle);
         }
+        config::store_session_controls(&mut record, &session);
         let mut options: paseo_protocol::ProviderOptions =
             provider.options.clone().into_iter().collect();
         options.extend(stored_provider_options_map(&record));

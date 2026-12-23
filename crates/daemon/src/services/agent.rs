@@ -1201,7 +1201,7 @@ impl AgentService {
             .map_err(|e| e.to_string())
     }
 
-    /// The commands Codex or a plugin provider offers for the agent being composed. Without a
+    /// The commands Codex, OpenCode or a plugin provider offers for the agent being composed. Without a
     /// model there is nothing to open a session with, as upstream.
     async fn list_draft_commands(
         &self,
@@ -1210,8 +1210,10 @@ impl AgentService {
         let Some(provider) = resolve_provider(&self.inner, &draft.provider).await? else {
             return Ok(vec![]);
         };
-        if !matches!(provider.kind, ProviderKind::Plugin | ProviderKind::Codex)
-            || draft.model.is_none()
+        if !matches!(
+            provider.kind,
+            ProviderKind::Plugin | ProviderKind::Codex | ProviderKind::OpenCode
+        ) || draft.model.is_none()
         {
             return Ok(vec![]);
         }
@@ -1221,6 +1223,9 @@ impl AgentService {
         let cwd = PathBuf::from(expand_tilde(&draft.cwd));
         if provider.kind == ProviderKind::Codex {
             return paseo_agent::providers::list_codex_commands(&provider, &cwd).await;
+        }
+        if provider.kind == ProviderKind::OpenCode {
+            return paseo_agent::providers::list_opencode_commands(&provider, &cwd).await;
         }
         let connection = connect_plugin_provider(&self.inner, &provider).await?;
         let spec = ProviderLaunchSpec {
@@ -2479,6 +2484,7 @@ impl AgentService {
             let handle = session_handle(&resolved_provider.id, &session, session_id);
             record.persistence = StoredOptionalNullable::Value(handle);
         }
+        config::store_session_controls(&mut record, &session);
         record.last_status = if initial_prompt.is_empty() {
             paseo_core::agent_storage::AgentStatus::Idle
         } else {
@@ -5231,8 +5237,12 @@ async fn resume_non_claude(
             handle.metadata = Some(metadata);
         }
         let (storage, id) = (inner.storage.clone(), record.id.clone());
+        let controls = config::stored_controls(&session.option_controls());
         tokio::task::spawn_blocking(move || {
             storage.update_with(&id, |record| {
+                if let Some(controls) = controls.filter(|controls| !controls.is_empty()) {
+                    record.controls = Some(controls);
+                }
                 let same = record.persistence.as_option().is_some_and(|stored| {
                     stored.session_id == handle.session_id
                         && stored_receipt(stored) == stored_receipt(&handle)
@@ -7054,7 +7064,7 @@ async fn launch_non_claude(
         disallowed_tools: provider.disallowed_tools.clone(),
         tool_policy: config
             .and_then(|config| config.tool_policy.as_option())
-            .and_then(preapproved_mcp_tools),
+            .and_then(provider_tool_policy),
         plugin_instructions: opened.system_prompt().is_some(),
         launch_wrap: opened.launch.wrap,
         instruction_receipt,
@@ -8019,8 +8029,8 @@ enum SessionIo {
     ),
 }
 
-/// Upstream `providerToolPolicy`: the provider contract carries approved MCP tools only.
-fn preapproved_mcp_tools(
+/// Upstream `providerToolPolicy`: providers learn of approved MCP tools only.
+fn provider_tool_policy(
     policy: &paseo_core::agent_storage::SerializableToolPolicy,
 ) -> Option<Value> {
     let tools: Vec<_> = policy
@@ -8028,7 +8038,13 @@ fn preapproved_mcp_tools(
         .iter()
         .filter(|tool| matches!(tool, paseo_core::agent_storage::PreapprovedTool::Mcp { .. }))
         .collect();
-    (!tools.is_empty()).then(|| json!({ "preapproved": tools }))
+    let mut told = json!({ "preapproved": tools });
+    if policy.unmatched == Some(paseo_core::agent_storage::UnmatchedToolPolicy::Deny) {
+        told["unmatched"] = json!("deny");
+    } else if tools.is_empty() {
+        return None;
+    }
+    Some(told)
 }
 
 fn tool_policy_response(
@@ -12006,8 +12022,11 @@ mod tests {
             matches!(tool_policy_response(&policy,"mcp__other__search", None), Some(AgentPermissionResponsePayload::Deny {message:Some(m), ..}) if m.starts_with("This request was refused automatically"))
         );
         assert_eq!(
-            preapproved_mcp_tools(&policy),
-            Some(json!({"preapproved": [{"kind": "mcp", "server": "docs", "tool": "search"}]}))
+            provider_tool_policy(&policy),
+            Some(json!({
+                "preapproved": [{"kind": "mcp", "server": "docs", "tool": "search"}],
+                "unmatched": "deny",
+            }))
         );
         // A provider that names the MCP tool itself is not matched by name.
         let mcp = |server: &str| paseo_protocol::McpToolIdentity {

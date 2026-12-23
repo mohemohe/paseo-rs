@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use paseo_protocol::{AgentMetric, AgentStreamEvent, AgentUsage};
+use paseo_protocol::{AgentMetric, AgentStreamEvent, AgentUsage, PermissionRequestKind};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -437,11 +437,18 @@ impl Worker {
     fn show_requests(&self, session: &str, permissions: &[Value], forms: &[Value]) {
         let provider = &self.shared.provider;
         let mut state = self.shared.state();
-        let (added, gone) = state.requests.update(provider, session, permissions, forms);
+        let servers = self.children.servers();
+        let waiting = &mut state.requests;
+        let (added, gone) = waiting.update(provider, session, permissions, forms, servers);
         for id in gone {
             self.shared.resolved(id, dropped());
         }
         for request in added {
+            if state.auto_accept && request.kind == PermissionRequestKind::Tool {
+                let shared = self.shared.clone();
+                tokio::spawn(async move { shared.accept(request).await });
+                continue;
+            }
             self.shared.emit(AgentStreamEvent::PermissionRequested {
                 provider: provider.clone(),
                 request: Box::new(request),

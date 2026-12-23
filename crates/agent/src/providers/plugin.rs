@@ -631,13 +631,16 @@ impl PluginAgentSession {
             config["wrap"] = json!(spec.launch_wrap);
         }
         // Only a hint: the daemon enforces the policy itself.
-        if let Some(policy) = spec.tool_policy
+        let approved = spec.tool_policy.as_ref();
+        let approved = approved.map(|policy| &policy["preapproved"]);
+        if let Some(approved @ Value::Array(tools)) = approved
+            && !tools.is_empty()
             && connection
                 .capabilities
                 .iter()
                 .any(|capability| capability == "permission.tool_policy")
         {
-            config["toolPolicy"] = policy;
+            config["toolPolicy"] = json!({"preapproved": approved});
         }
         let mut session = Self::attach(&spec.provider_id, connection, spec.provider_options);
         session.config = config;

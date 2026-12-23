@@ -11,6 +11,7 @@
 //! its conversation, before the next prompt. Stopped, unarchived agents load their session first.
 
 use super::*;
+use paseo_agent::providers::{codex_option_controls, opencode_option_controls};
 use paseo_agent::{
     CLAUDE_ULTRACODE_THINKING_OPTION_ID, ClaudeCommandSpec, ClaudeFlagSettings,
     ClaudeModelSettings, claude_model_supports_fast_mode, claude_option_controls,
@@ -579,7 +580,15 @@ pub(super) fn stored_controls(
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
-/// A record's controls: the stored ones, or Claude's for its model.
+/// Keeps the controls of the session that an agent runs on now.
+pub(super) fn store_session_controls(record: &mut StoredAgentRecord, session: &ProviderSession) {
+    let controls = session.option_controls();
+    if !controls.is_empty() {
+        record.controls = stored_controls(&controls);
+    }
+}
+
+/// A record's controls: the stored ones, or those of its provider and model.
 pub(super) fn record_controls(
     record: &StoredAgentRecord,
     claude: bool,
@@ -590,7 +599,12 @@ pub(super) fn record_controls(
             .and_then(|value| serde_json::from_value(value).ok());
     }
     if !claude {
-        return None;
+        // Agents from before the controls were stored.
+        return match record.provider.as_str() {
+            "codex" => Some(codex_option_controls()),
+            "opencode" => Some(opencode_option_controls()),
+            _ => None,
+        };
     }
     let model = record
         .config

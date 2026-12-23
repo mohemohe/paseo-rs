@@ -141,6 +141,11 @@ impl Subagents {
         self.kids.contains_key(session)
     }
 
+    /// Where a subagent works.
+    pub(super) fn cwd(&self, session: &str) -> Option<&str> {
+        self.states.get(session)?.cwd.as_deref()
+    }
+
     /// Changes what is known about a subagent, and reports it when that made a difference.
     fn change(
         &mut self,
