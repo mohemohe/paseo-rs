@@ -23,9 +23,9 @@ mod turn_metrics;
 pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};
 pub use codex::{CodexAgentSession, discover_codex_catalog};
 pub use import::{
-    ImportListOptions, ImportableSession, ImportedSession, list_importable_sessions,
-    read_importable_session, session_import_needs_cli, shared_session_store,
-    supports_session_import,
+    ImportListOptions, ImportableSession, ImportedSession, archive_native_session,
+    list_importable_sessions, read_importable_session, session_import_needs_cli,
+    shared_session_store, supports_session_import,
 };
 pub use manifest::{
     ANTIGRAVITY_MODES, BuiltinModeDef, BuiltinProviderDef, CLAUDE_MODES, CODEX_MODES,
@@ -48,7 +48,7 @@ pub use plugin::{
 };
 pub use session::{
     ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,
-    ProviderSession, launch_wrap_unsupported,
+    ProviderSession, StoredPrompt, launch_wrap_unsupported,
 };
 
 /// Discover models and modes for any non-Claude provider.

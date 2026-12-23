@@ -113,14 +113,7 @@ pub(crate) async fn read(
     server.close().await;
     let (session, messages) =
         result.map_err(|error| format!("Failed to load OpenCode session {handle}: {error}"))?;
-    let mut messages: Vec<&Value> = messages.as_array().into_iter().flatten().collect();
-    // A reverted turn stays stored until the next prompt drops it.
-    if session["revert"]["partID"].is_null()
-        && let Some(id) = session["revert"]["messageID"].as_str()
-        && let Some(index) = messages.iter().position(|row| row["info"]["id"] == id)
-    {
-        messages.truncate(index);
-    }
+    let messages = active_messages(&session, &messages);
     let join =
         |provider: &Value, model: &Value| Some(format!("{}/{}", text(provider)?, text(model)?));
     let model = join(&session["model"]["providerID"], &session["model"]["id"]).or_else(|| {
@@ -149,6 +142,54 @@ pub(crate) async fn read(
     })
 }
 
+pub(super) fn active_messages<'a>(session: &Value, messages: &'a Value) -> Vec<&'a Value> {
+    let mut messages: Vec<&Value> = messages.as_array().into_iter().flatten().collect();
+    // A reverted turn stays stored until the next prompt drops it.
+    if session["revert"]["partID"].is_null()
+        && let Some(id) = session["revert"]["messageID"].as_str()
+        && let Some(index) = messages.iter().position(|row| row["info"]["id"] == id)
+    {
+        messages.truncate(index);
+    }
+    messages
+}
+
+/// What the user wrote in a message.
+pub(super) fn prompt_text(message: &Value) -> String {
+    let parts = message["parts"].as_array().into_iter().flatten();
+    parts
+        .filter(|part| part["type"] == "text" && part["synthetic"] != true)
+        .filter_map(|part| part["text"].as_str())
+        .collect()
+}
+
+/// Moves the session in or out of OpenCode's own archive (upstream `setNativeSessionArchived`).
+pub(crate) async fn archive(
+    provider: &ResolvedProviderConfig,
+    handle: &str,
+    cwd: &Path,
+    archived: bool,
+) -> Result<(), String> {
+    let Some(server) = Server::open(provider, cwd).await? else {
+        return Ok(());
+    };
+    // Zero marks a session that is not archived.
+    let at = if archived {
+        super::super::live_turn::now_ms() as u64
+    } else {
+        0
+    };
+    let directory = url_encode(&cwd.to_string_lossy());
+    let path = format!("/session/{}?directory={directory}", url_encode(handle));
+    let body = json!({ "time": { "archived": at } });
+    let result = server
+        .target
+        .request_json("PATCH", &path, Some(&body), HTTP_TIMEOUT)
+        .await;
+    server.close().await;
+    result.map(|_| ())
+}
+
 fn history(
     provider: &str,
     messages: &[&Value],
@@ -161,11 +202,7 @@ fn history(
         let parts = message["parts"].as_array().map_or(&[][..], Vec::as_slice);
         let sent = timestamp(&info["time"]["created"]);
         if info["role"] == "user" {
-            let prompt: String = parts
-                .iter()
-                .filter(|part| part["type"] == "text" && part["synthetic"] != true)
-                .filter_map(|part| part["text"].as_str())
-                .collect();
+            let prompt = prompt_text(message);
             if !prompt.is_empty() {
                 let item = user_message(prompt, text(&info["id"]));
                 rows.push(SessionHistoryEntry::new(sent.clone(), item));

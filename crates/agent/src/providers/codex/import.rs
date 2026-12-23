@@ -32,7 +32,7 @@ impl Client {
             .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
         let executable =
             super::super::manifest::locate_executable(Path::new(program), &provider.env)?;
-        let (rpc, mut incoming) = spawn_and_initialize(
+        let (rpc, mut incoming, _) = spawn_and_initialize(
             &provider.id,
             &executable,
             provider.args(),
@@ -94,56 +94,126 @@ impl Client {
         Ok(threads)
     }
 
-    async fn thread(&self, id: &str, turns: bool) -> Result<Value, String> {
-        let params = json!({ "threadId": id, "includeTurns": turns });
-        let mut response = self
-            .rpc
-            .request("thread/read", params, HISTORY_TIMEOUT)
-            .await
-            .map_err(|error| format!("Codex thread/read failed: {error}"))?;
-        Ok(response["thread"].take())
+    async fn thread(&self, id: &str) -> Result<Value, String> {
+        read_thread(&self.rpc, id, false).await
     }
 
-    /// The thread's items in order. Codex pages them only for a paginated thread.
     async fn history(
         &self,
         thread: &Value,
         id: &str,
         images: Option<&ProviderImageStore>,
     ) -> Result<Vec<SessionHistoryEntry>, String> {
-        let mut rows = Vec::new();
-        if thread["historyMode"] != "paginated" {
-            let thread = self.thread(id, true).await?;
-            for turn in thread["turns"].as_array().into_iter().flatten() {
-                for item in turn["items"].as_array().into_iter().flatten() {
-                    rows.extend(self::rows(item, item, turn, images));
-                }
-            }
-            return Ok(rows);
+        let items = read_items(&self.rpc, thread, id).await?;
+        Ok(items.iter().flat_map(|row| rows(row, images)).collect())
+    }
+}
+
+pub(super) async fn read_thread(
+    rpc: &JsonRpcProcess,
+    id: &str,
+    turns: bool,
+) -> Result<Value, String> {
+    let params = json!({ "threadId": id, "includeTurns": turns });
+    let mut response = rpc
+        .request("thread/read", params, HISTORY_TIMEOUT)
+        .await
+        .map_err(|error| format!("Codex thread/read failed: {error}"))?;
+    Ok(response["thread"].take())
+}
+
+pub(super) struct ThreadItem {
+    pub(super) item: Value,
+    /// The item's own times, where Codex keeps them beside it.
+    times: Option<Value>,
+    /// The turn of the item, without its items.
+    pub(super) turn: Value,
+}
+
+/// The thread's items in order. Codex pages them only for a paginated thread.
+pub(super) async fn read_items(
+    rpc: &JsonRpcProcess,
+    thread: &Value,
+    id: &str,
+) -> Result<Vec<ThreadItem>, String> {
+    let mut items = Vec::new();
+    if thread["historyMode"] != "paginated" {
+        let mut thread = read_thread(rpc, id, true).await?;
+        for turn in thread["turns"].as_array_mut().into_iter().flatten() {
+            let Value::Array(own) = turn["items"].take() else {
+                continue;
+            };
+            items.extend(own.into_iter().map(|item| ThreadItem {
+                item,
+                times: None,
+                turn: turn.clone(),
+            }));
         }
-        let (mut cursor, mut seen) = (Value::Null, HashSet::new());
-        loop {
-            let mut params = json!({
-                "threadId": id, "limit": PAGE_SIZE, "sortDirection": "asc",
+        return Ok(items);
+    }
+    let (mut cursor, mut seen) = (Value::Null, HashSet::new());
+    loop {
+        let mut params = json!({
+            "threadId": id, "limit": PAGE_SIZE, "sortDirection": "asc",
+        });
+        if !cursor.is_null() {
+            params["cursor"] = cursor;
+        }
+        let mut page = rpc
+            .request("thread/items/list", params, HISTORY_TIMEOUT)
+            .await
+            .map_err(|error| format!("Codex thread/items/list failed: {error}"))?;
+        cursor = page["nextCursor"].take();
+        for entry in page["data"].as_array_mut().into_iter().flatten() {
+            items.push(ThreadItem {
+                item: entry["item"].take(),
+                turn: json!({ "id": entry["turnId"] }),
+                times: Some(entry.take()),
             });
-            if !cursor.is_null() {
-                params["cursor"] = cursor;
-            }
-            let page = self
-                .rpc
-                .request("thread/items/list", params, HISTORY_TIMEOUT)
-                .await
-                .map_err(|error| format!("Codex thread/items/list failed: {error}"))?;
-            for entry in page["data"].as_array().into_iter().flatten() {
-                rows.extend(self::rows(&entry["item"], entry, &Value::Null, images));
-            }
-            cursor = page["nextCursor"].clone();
-            match cursor.as_str().filter(|cursor| !cursor.is_empty()) {
-                Some(next) if seen.insert(next.to_owned()) => {}
-                _ => return Ok(rows),
-            }
+        }
+        match cursor.as_str().filter(|cursor| !cursor.is_empty()) {
+            Some(next) if seen.insert(next.to_owned()) => {}
+            _ => return Ok(items),
         }
     }
+}
+
+/// Moves the thread in or out of Codex's own archive (upstream `updateNativeThreadArchiveState`).
+pub(crate) async fn archive(
+    provider: &ResolvedProviderConfig,
+    handle: &str,
+    archived: bool,
+) -> Result<(), String> {
+    let client = Client::open(provider, &std::env::temp_dir()).await?;
+    let result = if archived {
+        let params = json!({ "threadId": handle });
+        let request = client
+            .rpc
+            .request("thread/archive", params, CONTROL_TIMEOUT);
+        let result = request.await.map(|_| ());
+        result.map_err(|error| format!("Codex thread/archive failed: {error}"))
+    } else {
+        unarchive(&client.rpc, handle).await
+    };
+    client.close().await;
+    result
+}
+
+/// Also succeeds for a thread that is there without being archived.
+pub(super) async fn unarchive(rpc: &JsonRpcProcess, id: &str) -> Result<(), String> {
+    let params = json!({ "threadId": id });
+    let result = rpc
+        .request("thread/unarchive", params, CONTROL_TIMEOUT)
+        .await;
+    let Err(error) = result else {
+        return Ok(());
+    };
+    if error.message.contains("no archived rollout found")
+        && read_thread(rpc, id, false).await.is_ok()
+    {
+        return Ok(());
+    }
+    Err(format!("Codex thread/unarchive failed: {error}"))
 }
 
 pub(crate) async fn list(
@@ -185,7 +255,7 @@ pub(crate) async fn read(
     let mut client = Client::open(provider, cwd).await?;
     let custom = client.custom.take();
     let result = async {
-        let thread = client.thread(handle, false).await?;
+        let thread = client.thread(handle).await?;
         let history = client.history(&thread, handle, images).await?;
         // Only a resumed thread reports the settings it last ran with.
         let mut params = json!({ "threadId": handle, "excludeTurns": true });
@@ -223,12 +293,9 @@ pub(crate) async fn read(
     })
 }
 
-fn rows(
-    item: &Value,
-    times: &Value,
-    turn: &Value,
-    images: Option<&ProviderImageStore>,
-) -> Vec<SessionHistoryEntry> {
+fn rows(row: &ThreadItem, images: Option<&ProviderImageStore>) -> Vec<SessionHistoryEntry> {
+    let (item, turn) = (&row.item, &row.turn);
+    let times = row.times.as_ref().unwrap_or(item);
     let turn_time = if item["type"] == "userMessage" {
         "startedAt"
     } else {

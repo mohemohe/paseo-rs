@@ -127,7 +127,7 @@ impl SessionStores {
         .map_err(|error| error.to_string())
     }
 
-    fn providers(&self, provider: &str) -> Vec<String> {
+    pub(super) fn providers(&self, provider: &str) -> Vec<String> {
         let shared = self.0.get(provider).cloned();
         shared.unwrap_or_else(|| vec![provider.to_owned()])
     }
@@ -209,10 +209,10 @@ async fn open_source(
         }
         return Ok(Source::Claude(root));
     }
+    if let Some(record) = archived {
+        provider_archive::sync(inner, record, false).await?;
+    }
     if provider.kind == ProviderKind::Plugin {
-        if let Some(record) = archived {
-            provider_archive::sync(inner, record, false).await?;
-        }
         let connection = connect_plugin_provider(inner, &provider).await?;
         let spec = ProviderLaunchSpec {
             provider_id: provider.id,

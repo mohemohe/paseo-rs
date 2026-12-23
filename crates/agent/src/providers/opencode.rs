@@ -21,6 +21,7 @@ use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
+use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
@@ -31,7 +32,7 @@ use super::common::{
     turn_failed, turn_started,
 };
 use super::manifest::{OPENCODE_MODES, apply_merged_env};
-use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
+use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
 use super::stream::{StreamedText, assistant_chunk};
 
 pub(super) mod import;
@@ -597,7 +598,10 @@ impl OpenCodeAgentSession {
             events_tx,
             event_buf: VecDeque::new(),
             sse_task: Some(sse_task),
-            capabilities: default_provider_capabilities(),
+            capabilities: AgentCapabilityFlags {
+                supports_rewind_both: api_version == OpenCodeApiVersion::V1,
+                ..default_provider_capabilities()
+            },
         })
     }
 
@@ -857,6 +861,57 @@ impl OpenCodeAgentSession {
             }
         }
         Some(true)
+    }
+
+    /// The prompts of the session in order.
+    pub async fn stored_prompts(&self) -> Result<Vec<StoredPrompt>, String> {
+        let id = self.session_id().ok_or("OpenCode session is not ready")?;
+        let path = format!("/session/{}", url_encode(&id));
+        let query = format!("?directory={}", url_encode(&self.cwd));
+        let get = async |path: String| {
+            self.target
+                .request_json("GET", &path, None, HTTP_TIMEOUT)
+                .await
+        };
+        let session = get(format!("{path}{query}")).await?;
+        let messages = get(format!("{path}/message{query}")).await?;
+        let messages = import::active_messages(&session, &messages);
+        let prompts = messages.into_iter().filter_map(|message| {
+            let info = &message["info"];
+            let text = import::prompt_text(message);
+            let parts = message["parts"].as_array().into_iter().flatten();
+            // A prompt can be an image alone. OpenCode also adds messages of its own.
+            let written = !text.is_empty() || parts.into_iter().any(|part| part["type"] == "file");
+            (info["role"] == "user" && written).then_some(())?;
+            Some(StoredPrompt {
+                id: info["id"].as_str()?.to_owned(),
+                turn_id: None,
+                text,
+            })
+        });
+        Ok(prompts.collect())
+    }
+
+    /// Takes the conversation and the files back to before the prompt.
+    pub async fn rewind(&mut self, message_id: &str) -> ClaudeRewindOutcome {
+        let Some(id) = self.session_id() else {
+            return ClaudeRewindOutcome::NotApplied("OpenCode session is not ready".to_owned());
+        };
+        let query = url_encode(&self.cwd);
+        let path = format!("/session/{}/revert?directory={query}", url_encode(&id));
+        let body = json!({ "messageID": message_id });
+        let answer = self
+            .target
+            .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
+            .await;
+        match answer {
+            Ok(_) => ClaudeRewindOutcome::Applied {
+                cut: ClaudeRewindCut::AtTarget,
+                new_session_id: id,
+            },
+            // A rejected revert may still have moved the session.
+            Err(error) => ClaudeRewindOutcome::Unknown(error),
+        }
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {

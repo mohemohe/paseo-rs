@@ -36,6 +36,7 @@ use super::stream::{ReplyStream, content_text};
 use super::turn_metrics::TurnMeter;
 
 mod mcp;
+mod rewind;
 
 const MAX_ADAPTER_HINTS: usize = 64;
 
@@ -51,6 +52,8 @@ struct PiSharedState {
     commands: Vec<AgentSlashCommand>,
     /// The id and the question of each dialog that waits for the user.
     pending_ui: HashMap<String, (String, Dialog)>,
+    /// Who waits for the result of a command of Paseo's extension.
+    commands_run: rewind::Pending,
     prompt: Prompt,
     replies: ReplyStream,
     meter: TurnMeter,
@@ -124,16 +127,11 @@ impl PiProcess {
         let prompt = spec.system_prompt.as_deref().map(str::trim);
         let prompt = prompt.filter(|prompt| !prompt.is_empty());
         if spec.mcp_servers.is_empty() {
-            let extension = prompt
-                .map(|prompt| mcp::extension(&json!({}), Some(prompt)))
-                .transpose()?;
-            let mut args = args.to_vec();
-            if let Some(file) = &extension {
-                args.extend(["--extension".to_owned(), file.path()]);
-            }
+            let extension = mcp::extension(&json!({}), prompt)?;
+            let args = [args, &["--extension".to_owned(), extension.path()]].concat();
             return Ok(Started {
                 process: Self::start(spec, &args).await?,
-                files: extension.into_iter().collect(),
+                files: vec![extension],
                 supports_mcp: false,
             });
         }
@@ -200,16 +198,14 @@ impl PiProcess {
                 .or_else(|| crate::login_shell::var(key)?.into_string().ok())
         };
         let config = mcp::adapter_config(&spec.mcp_servers, pi_agent_dir(&env).as_deref())?;
-        let mut args = [args, &["--mcp-config".to_owned(), config.path()]].concat();
-        let mut files = vec![config];
-        if let Some(prompt) = prompt {
-            let extension = mcp::extension(&json!({}), Some(prompt))?;
-            args.extend(["--extension".to_owned(), extension.path()]);
-            files.push(extension);
-        }
+        let extension = mcp::extension(&json!({}), prompt)?;
+        let own = ["--mcp-config", "--extension"];
+        let own = own.into_iter().zip([config.path(), extension.path()]);
+        let mut args = args.to_vec();
+        args.extend(own.flat_map(|(flag, path)| [flag.to_owned(), path]));
         Ok(Started {
             process: Self::start(spec, &args).await?,
-            files,
+            files: vec![config, extension],
             supports_mcp: true,
         })
     }
@@ -327,6 +323,7 @@ impl PiAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             commands,
             pending_ui: HashMap::new(),
+            commands_run: HashMap::new(),
             prompt: Prompt::default(),
             replies: ReplyStream::default(),
             meter: TurnMeter::new(false),
@@ -438,6 +435,7 @@ impl PiAgentSession {
             ends,
             capabilities: AgentCapabilityFlags {
                 supports_mcp_servers: supports_mcp,
+                supports_rewind_conversation: true,
                 ..default_provider_capabilities()
             },
             _files: files,
@@ -837,6 +835,9 @@ fn parse_pi_commands(data: &Value) -> Vec<AgentSlashCommand> {
         .iter()
         .filter_map(|c| {
             let name = c.get("name").and_then(Value::as_str)?;
+            if rewind::COMMANDS.contains(&name) {
+                return None;
+            }
             let source = c.get("source").and_then(Value::as_str).unwrap_or("command");
             let kind = if source == "skill" {
                 SlashCommandKind::Skill
@@ -983,6 +984,9 @@ fn handle_pi_event(
                 .unwrap_or("")
                 .to_owned();
             if ui_id.is_empty() {
+                return None;
+            }
+            if rewind::take_result(ev, &mut lock(shared).commands_run) {
                 return None;
             }
             if let Some(item) = extension_ui::notification(ev) {

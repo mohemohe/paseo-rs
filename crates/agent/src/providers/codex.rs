@@ -34,6 +34,7 @@ use super::stream::{StreamedText, assistant_chunk};
 
 pub(super) mod import;
 mod rate_limit_usage;
+mod rewind;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -74,13 +75,16 @@ pub struct CodexAgentSession {
     account_usage: Option<mpsc::UnboundedReceiver<ObservedAccountUsage>>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
     capabilities: AgentCapabilityFlags,
+    /// What a fork of the thread is opened with.
+    fork: Value,
+    has_rollback: bool,
 }
 
 impl CodexAgentSession {
     pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
         let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
         let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &spec.args);
-        let (rpc, mut incoming_rx) =
+        let (rpc, mut incoming_rx, user_agent) =
             spawn_and_initialize(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)
                 .await?;
         let rpc = Arc::new(rpc);
@@ -105,6 +109,7 @@ impl CodexAgentSession {
 
         let instructions = developer_instructions(&rpc, &spec).await;
 
+        let fork;
         let response = if let Some(thread_id) = spec.resume_session_id.as_deref() {
             let mut params = json!({
                 "threadId": thread_id,
@@ -128,7 +133,20 @@ impl CodexAgentSession {
                 params["modelProvider"] = json!(custom.selected);
                 custom.apply(&mut params);
             }
-            match rpc.request("thread/resume", params, INIT_TIMEOUT).await {
+            fork = rewind::fork_params(&params);
+            let mut resumed = rpc
+                .request("thread/resume", params.clone(), INIT_TIMEOUT)
+                .await;
+            // The agent is in use, whatever Codex was told before.
+            let archived = format!("session {thread_id} is archived.");
+            if resumed
+                .as_ref()
+                .is_err_and(|error| error.message.contains(&archived))
+                && import::unarchive(&rpc, thread_id).await.is_ok()
+            {
+                resumed = rpc.request("thread/resume", params, INIT_TIMEOUT).await;
+            }
+            match resumed {
                 Ok(res) => res,
                 Err(e) => {
                     rpc.close().await;
@@ -154,6 +172,7 @@ impl CodexAgentSession {
             if let Some(custom) = custom {
                 custom.apply(&mut params);
             }
+            fork = rewind::fork_params(&params);
             match rpc.request("thread/start", params, INIT_TIMEOUT).await {
                 Ok(res) => res,
                 Err(e) => {
@@ -237,7 +256,12 @@ impl CodexAgentSession {
             event_buf: VecDeque::new(),
             account_usage: Some(usage_rx),
             bg_task: Some(bg_task),
-            capabilities: default_provider_capabilities(),
+            capabilities: AgentCapabilityFlags {
+                supports_rewind_conversation: true,
+                ..default_provider_capabilities()
+            },
+            fork,
+            has_rollback: rewind::has_rollback(&user_agent),
         })
     }
 
@@ -315,8 +339,9 @@ impl CodexAgentSession {
         }
         let mut params = json!({ "threadId": thread_id, "input": items });
         if let Some(mode_id) = &mode_id {
-            let (approval_policy, sandbox_type, _) = map_codex_mode(mode_id);
+            let (approval_policy, sandbox_type, approvals_reviewer) = map_codex_mode(mode_id);
             params["approvalPolicy"] = json!(approval_policy);
+            params["approvalsReviewer"] = json!(approvals_reviewer);
             params["sandboxPolicy"] = to_sandbox_policy(sandbox_type);
         }
         let effort = effort.filter(|e| !e.is_empty() && e != "auto");
@@ -540,7 +565,7 @@ pub async fn discover_codex_catalog(
     let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
     let cwd = std::env::temp_dir();
 
-    let (rpc, mut incoming_rx) =
+    let (rpc, mut incoming_rx, _) =
         spawn_and_initialize(provider_id, &executable, args, &cwd, env).await?;
     let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
 
@@ -592,13 +617,21 @@ pub async fn discover_codex_catalog(
     })
 }
 
+/// Starts an app-server. Its user agent names its version.
 async fn spawn_and_initialize(
     provider_id: &str,
     executable: &std::path::Path,
     args: &[String],
     cwd: &std::path::Path,
     env: &BTreeMap<String, String>,
-) -> Result<(JsonRpcProcess, mpsc::UnboundedReceiver<JsonRpcIncoming>), String> {
+) -> Result<
+    (
+        JsonRpcProcess,
+        mpsc::UnboundedReceiver<JsonRpcIncoming>,
+        String,
+    ),
+    String,
+> {
     // A configured command names the CLI, with or without the subcommand.
     let mut args = args.to_vec();
     if args.last().is_none_or(|arg| arg != "app-server") {
@@ -624,9 +657,10 @@ async fn spawn_and_initialize(
             )
             .await;
         match res {
-            Ok(_) => {
+            Ok(server) => {
                 let _ = rpc.notify("initialized", json!({})).await;
-                return Ok((rpc, incoming_rx));
+                let user_agent = server["userAgent"].as_str().unwrap_or_default();
+                return Ok((rpc, incoming_rx, user_agent.to_owned()));
             }
             Err(err) => {
                 let stderr = rpc.stderr_tail();

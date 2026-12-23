@@ -123,6 +123,22 @@ pub async fn read_importable_session(
     }
 }
 
+/// Tells the provider that the session was archived or restored, when it keeps track of that.
+pub async fn archive_native_session(
+    provider: &ResolvedProviderConfig,
+    handle: &str,
+    cwd: &Path,
+    archived: bool,
+) -> Result<(), String> {
+    match provider.kind {
+        ProviderKind::Codex => super::codex::import::archive(provider, handle, archived).await,
+        ProviderKind::OpenCode => {
+            super::opencode::import::archive(provider, handle, cwd, archived).await
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {

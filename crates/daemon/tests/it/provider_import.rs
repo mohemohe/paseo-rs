@@ -21,6 +21,15 @@ def send(value):
     print(json.dumps(value), flush=True)
 saved = {"id": "019-thread", "cwd": root + "/project", "preview": "Fix the parser", "updatedAt": 1735689600,
     "name": "Parser", "model": "gpt-x"}
+old = {"id": "t", "startedAt": 1735689600, "completedAt": 1735689660, "items": [
+    {"type": "userMessage", "id": "u1", "content": [{"type": "text", "text": "Fix the parser"}]},
+    {"type": "agentMessage", "id": "a1", "text": "Done"}]}
+def turns(thread, new=None):
+    path = root + "/" + thread + ".json"
+    if new is not None:
+        with open(path, "w") as file:
+            json.dump(new, file)
+    return json.load(open(path)) if os.path.exists(path) else [old]
 for line in sys.stdin:
     message = json.loads(line)
     method, params = message.get("method"), message.get("params", {})
@@ -32,14 +41,33 @@ for line in sys.stdin:
     elif method == "thread/read" and params["threadId"] == "019-empty":
         result = {"thread": {**saved, "id": "019-empty", "turns": []}}
     elif method == "thread/read":
-        result = {"thread": {**saved, "turns": [{"id": "t", "startedAt": 1735689600, "completedAt": 1735689660, "items": [
-            {"type": "userMessage", "id": "u1", "content": [{"type": "text", "text": "Fix the parser"}]},
-            {"type": "agentMessage", "id": "a1", "text": "Done"}]}]}}
+        result = {"thread": {**saved, "id": params["threadId"], "turns": turns(params["threadId"])}}
+    elif method == "initialize":
+        result = {"userAgent": os.environ.get("CODEX_FAKE_AGENT", "")}
+    elif method == "thread/fork":
+        kept = turns(params["threadId"])
+        if "beforeTurnId" in params:
+            kept = kept[:[turn["id"] for turn in kept].index(params["beforeTurnId"])]
+        turns("fork", kept)
+        result = {"thread": {"id": "fork"}}
+    elif method == "thread/rollback":
+        turns(params["threadId"], turns(params["threadId"])[:-params["numTurns"]])
+        result = {"thread": {"id": params["threadId"]}}
     elif method == "thread/start":
         result = {"thread": {"id": "fresh-%d" % os.getpid()}}
+    elif method == "thread/archive":
+        open(root + "/archived", "w").close()
+    elif method == "thread/unarchive":
+        if os.path.exists(root + "/archived"):
+            os.remove(root + "/archived")
+        else:
+            error = {"code": -32600, "message": "no archived rollout found for thread id " + params["threadId"]}
+    elif method == "thread/resume" and os.path.exists(root + "/archived"):
+        id = params["threadId"]
+        error = {"code": -32600, "message": "session %s is archived. Run `codex unarchive %s` to unarchive it first." % (id, id)}
     elif method == "thread/resume":
-        if params["threadId"] == saved["id"]:
-            result = {"thread": {"id": saved["id"]}, "model": "gpt-x", "reasoningEffort": "low",
+        if params["threadId"] in (saved["id"], "fork"):
+            result = {"thread": {"id": params["threadId"]}, "model": "gpt-x", "reasoningEffort": "low",
                 "collaborationMode": {"mode": "plan", "settings": {"model": "gpt-x"}}}
         elif params["threadId"] == "019-empty" and "excludeTurns" in params:
             result = {"thread": {"id": "019-empty"}}
@@ -47,6 +75,10 @@ for line in sys.stdin:
             error = {"code": -32600, "message": "no rollout found for thread id " + params["threadId"]}
     elif method == "turn/start":
         result = {"turn": {"id": "turn"}}
+        if params["threadId"] in (saved["id"], "fork"):
+            before = turns(params["threadId"])
+            turns(params["threadId"], before + [{"id": "turn", "items": [
+                {"type": "userMessage", "id": "s%d" % len(before), "content": params["input"]}]}])
     if "id" in message:
         send({"jsonrpc": "2.0", "id": message["id"], **({"error": error} if error else {"result": result})})
     if method == "turn/start":
@@ -205,6 +237,77 @@ async fn codex_session_imports_with_its_history_and_resumes_after_a_restart() {
     }
     assert!(requests(home.path(), "thread/start").is_empty());
     daemon.shutdown().await.unwrap();
+}
+
+/// Codex 0.156 forks up to a turn. One before it forks the whole thread and drops turns.
+#[tokio::test]
+async fn a_codex_agent_goes_back_in_a_fork_and_archives_its_thread() {
+    for (version, rolls_back) in [("paseo/0.155.0", true), ("paseo/0.156.0", false)] {
+        let (home, cwd) = setup();
+        let config = home.path().join("config.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["agents"]["providers"]["codex"]["env"]["CODEX_FAKE_AGENT"] = json!(version);
+        fs::write(&config, settings.to_string()).unwrap();
+        let daemon = start(home.path()).await;
+        let mut client = Client::connect(&daemon, None).await;
+        let import = json!({"type":"import_agent_request","providerId":"codex",
+            "providerHandleId":THREAD,"cwd":cwd});
+        let id = client.request(import, "status").await["agentId"].clone();
+        prompt(&mut client, &id).await;
+        let timeline = json!({"type":"fetch_agent_timeline_request","agentId":id,"limit":0});
+        let shown = async |client: &mut Client| {
+            let page = client
+                .request(timeline.clone(), "fetch_agent_timeline_response")
+                .await;
+            page["entries"].as_array().unwrap().clone()
+        };
+        let rows = shown(&mut client).await;
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[2]["item"]["text"], "Continue");
+        let reply = client
+            .request(
+                json!({"type":"agent.rewind.request","agentId":id,"mode":"conversation",
+                    "messageId":rows[2]["item"]["messageId"]}),
+                "agent.rewind.response",
+            )
+            .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(shown(&mut client).await.len(), 2);
+        let fork = requests(home.path(), "thread/fork").pop().unwrap();
+        assert_eq!(fork["threadId"], THREAD);
+        assert_eq!(fork["cwd"], json!(cwd));
+        let rollbacks = requests(home.path(), "thread/rollback");
+        if rolls_back {
+            assert!(fork.get("beforeTurnId").is_none(), "{fork}");
+            assert_eq!(rollbacks, [json!({"threadId":"fork","numTurns":1})]);
+        } else {
+            assert_eq!(fork["beforeTurnId"], "turn");
+            assert!(rollbacks.is_empty());
+        }
+        prompt(&mut client, &id).await;
+        let turn = requests(home.path(), "turn/start").pop().unwrap();
+        assert_eq!(turn["threadId"], "fork");
+        assert_eq!(shown(&mut client).await.len(), 4);
+
+        let archive = json!({"type":"archive_agent_request","agentId":id});
+        client.request(archive, "agent_archived").await;
+        let archived = requests(home.path(), "thread/archive");
+        assert_eq!(archived, [json!({"threadId":"fork"})]);
+        let refresh = json!({"type":"refresh_agent_request","agentId":id});
+        client.request(refresh, "status").await;
+        let restored = requests(home.path(), "thread/unarchive");
+        assert_eq!(restored, [json!({"threadId":"fork"})]);
+        prompt(&mut client, &id).await;
+        daemon.shutdown().await.unwrap();
+
+        // Someone archived it in Codex.
+        fs::write(home.path().join("archived"), "").unwrap();
+        let daemon = start(home.path()).await;
+        let mut client = Client::connect(&daemon, None).await;
+        prompt(&mut client, &id).await;
+        assert!(!home.path().join("archived").exists());
+        daemon.shutdown().await.unwrap();
+    }
 }
 
 /// Both providers use the same Codex directory, so they keep the same threads.

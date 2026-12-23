@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use paseo_agent::providers::{
     AcpAgentSession, AcpFlavor, CodexAgentSession, MuseAgentSession, OmpAgentSession,
-    OpenCodeAgentSession, PiAgentSession, ProviderKind, ProviderLaunchSpec,
+    OpenCodeAgentSession, PiAgentSession, ProviderKind, ProviderLaunchSpec, ProviderOverrideInput,
+    StoredPrompt, archive_native_session, resolve_provider_registry,
 };
-use paseo_agent::{ClaudePromptInput, ProviderImageStore};
+use paseo_agent::{ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome, ProviderImageStore};
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
 use serde_json::{Value, json};
 
@@ -171,13 +172,15 @@ for line in sys.stdin:
         result = {"thread": {"id": "thr-1"}, "model": "gpt-default"}
     elif method == "turn/start":
         with open("turns.jsonl", "a") as log:
-            log.write(json.dumps(message["params"].get("collaborationMode")) + "\n")
+            params = message["params"]
+            log.write(json.dumps([params.get("collaborationMode"), params.get("approvalsReviewer")]) + "\n")
         result = {"turn": {"id": "turn-1"}}
     if "id" in message:
         print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
 "#,
     );
-    let s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    let mut s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    s.mode_id = Some("auto-review".to_owned());
     let mut session = CodexAgentSession::start(s).await.unwrap();
     for plan in [None, Some(true), Some(false)] {
         if let Some(plan) = plan {
@@ -201,9 +204,9 @@ for line in sys.stdin:
     assert_eq!(
         turns,
         [
-            Value::Null,
-            json!({"mode":"plan","settings":settings}),
-            json!({"mode":"default","settings":settings}),
+            json!([null, "auto_review"]),
+            json!([{"mode":"plan","settings":settings}, "auto_review"]),
+            json!([{"mode":"default","settings":settings}, "auto_review"]),
         ]
     );
 }
@@ -992,6 +995,217 @@ async fn a_pi_command_can_ask_the_user_and_end_without_an_agent() {
         ["confirmed: True", "No key", "all good", "still good"]
     );
     session.close().await.unwrap();
+}
+
+fn stored(prompts: &[(&str, &str)]) -> Vec<StoredPrompt> {
+    let prompts = prompts.iter().map(|(id, text)| StoredPrompt {
+        id: (*id).to_owned(),
+        turn_id: None,
+        text: (*text).to_owned(),
+    });
+    prompts.collect()
+}
+
+fn at_target(session: &str) -> ClaudeRewindOutcome {
+    ClaudeRewindOutcome::Applied {
+        cut: ClaudeRewindCut::AtTarget,
+        new_session_id: session.to_owned(),
+    }
+}
+
+/// Pi goes back with a command of the extension that Paseo loads.
+#[tokio::test]
+async fn pi_goes_back_to_an_earlier_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-pi",
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(value):
+    print(json.dumps(value), flush=True)
+if "--version" in sys.argv:
+    print("1.11.0")
+    sys.exit()
+entries = [{"id": "e1", "text": "one"}, {"id": "e2", "text": "two"}]
+loaded = "paseo_tree" in open(sys.argv[sys.argv.index("--extension") + 1]).read()
+for line in sys.stdin:
+    message = json.loads(line)
+    kind, data = message["type"], {}
+    if kind == "get_state":
+        data = {"sessionId": "pi-1"}
+    send({"id": message.get("id"), "type": "response", "command": kind, "success": True, "data": data})
+    if kind == "prompt" and loaded:
+        name, args = message["message"].split(" ", 1)
+        args = json.loads(args)
+        result = {"result": entries}
+        if name == "/paseo_tree":
+            ids = [entry["id"] for entry in entries]
+            if args["targetId"] in ids:
+                entries = entries[:ids.index(args["targetId"])]
+                result = {"result": None}
+            else:
+                result = {"error": "Entry not found"}
+        send({"type": "extension_ui_request", "id": "n", "method": "notify", "notifyType": "info",
+            "message": "PASEO_COMMAND_RESULT " + json.dumps({"requestId": args["requestId"], **result})})
+"#,
+    );
+    let pi = spec("pi", ProviderKind::Pi, script, &[], dir.path());
+    let mut session = PiAgentSession::start(pi).await.unwrap();
+    assert!(session.capabilities().supports_rewind_conversation);
+    let prompts = session.stored_prompts().await.unwrap();
+    assert_eq!(prompts, stored(&[("e1", "one"), ("e2", "two")]));
+    assert_eq!(session.rewind("e2").await, at_target("pi-1"));
+    let prompts = session.stored_prompts().await.unwrap();
+    assert_eq!(prompts, stored(&[("e1", "one")]));
+    assert_eq!(
+        session.rewind("gone").await,
+        ClaudeRewindOutcome::Unknown("Entry not found".to_owned())
+    );
+    // The commands are not turns, and nobody sees their results.
+    assert!(session.try_next_event().is_none());
+    session.close().await.unwrap();
+}
+
+/// OMP continues in a new session.
+#[tokio::test]
+async fn omp_goes_back_in_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-omp",
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(value):
+    print(json.dumps(value), flush=True)
+if "--version" in sys.argv:
+    print("18.3.0")
+    sys.exit()
+session = "omp-1"
+send({"type": "ready"})
+for line in sys.stdin:
+    message = json.loads(line)
+    kind, data = message["type"], {}
+    if kind == "get_state":
+        data = {"sessionId": session, "sessionFile": "/sessions/" + session + ".jsonl"}
+    elif kind == "get_branch_messages":
+        data = {"messages": [{"entryId": "e1", "text": "one"}]}
+    elif kind == "branch":
+        data = {"text": "one", "cancelled": message["entryId"] == "kept"}
+        if not data["cancelled"]:
+            session = "omp-2"
+    send({"id": message.get("id"), "type": "response", "command": kind, "success": True, "data": data})
+"#,
+    );
+    let omp = spec("omp", ProviderKind::Omp, script, &[], dir.path());
+    let mut session = OmpAgentSession::start(omp).await.unwrap();
+    let prompts = session.stored_prompts().await.unwrap();
+    assert_eq!(prompts, stored(&[("e1", "one")]));
+    assert_eq!(
+        session.rewind("kept").await,
+        ClaudeRewindOutcome::NotApplied("OMP branch was cancelled".to_owned())
+    );
+    assert_eq!(session.session_id().as_deref(), Some("omp-1"));
+    assert_eq!(session.rewind("e1").await, at_target("omp-2"));
+    assert_eq!(session.session_id().as_deref(), Some("omp-2"));
+    assert_eq!(
+        session.native_handle(),
+        Some(json!("/sessions/omp-2.jsonl"))
+    );
+    session.close().await.unwrap();
+}
+
+/// OpenCode takes the files back too, and archives a session without an agent.
+#[tokio::test]
+async fn opencode_reverts_and_archives_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-opencode",
+        r#"#!/usr/bin/env python3
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+if "--version" in sys.argv:
+    print("1.2.3")
+    sys.exit()
+
+session = {"id": "ses_1"}
+def said(id, role, text):
+    return {"info": {"id": id, "role": role}, "parts": [
+        {"type": "text", "text": "context", "synthetic": True}, {"type": "text", "text": text}]}
+messages = [said("m1", "user", "one"), said("m2", "assistant", "Hi"), said("m3", "user", "two"),
+    {"info": {"id": "m4", "role": "user"}, "parts": [{"type": "file", "mime": "image/png"}]},
+    {"info": {"id": "m5", "role": "user"}, "parts": [{"type": "compaction"}]}]
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def answer(self, value):
+        reply = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/session/ses_1/message":
+            self.answer(messages)
+        elif path == "/session/ses_1":
+            self.answer(session)
+        else:
+            self.send_response(200)
+            self.end_headers()
+    def change(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if self.path.startswith("/session/ses_1/revert?directory="):
+            session["revert"] = body
+        elif self.command == "PATCH":
+            with open("patches.jsonl", "a") as log:
+                log.write(json.dumps([self.path.split("?")[0], body]) + "\n")
+        self.answer(session)
+    do_POST = do_PATCH = change
+
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).serve_forever()
+"#,
+    );
+    let s = spec(
+        "opencode",
+        ProviderKind::OpenCode,
+        script.clone(),
+        &[],
+        dir.path(),
+    );
+    let mut session = OpenCodeAgentSession::start(s).await.unwrap();
+    assert!(session.capabilities().supports_rewind_both);
+    let prompts = session.stored_prompts().await.unwrap();
+    assert_eq!(prompts, stored(&[("m1", "one"), ("m3", "two"), ("m4", "")]));
+    assert_eq!(session.rewind("m3").await, at_target("ses_1"));
+    let prompts = session.stored_prompts().await.unwrap();
+    assert_eq!(prompts, stored(&[("m1", "one")]));
+    session.close().await.unwrap();
+
+    let overrides = ProviderOverrideInput {
+        command: Some(vec![script.to_string_lossy().into_owned()]),
+        ..Default::default()
+    };
+    let overrides = BTreeMap::from([("opencode".to_owned(), overrides)]);
+    let registry = resolve_provider_registry(&overrides);
+    let provider = registry.iter().find(|p| p.id == "opencode").unwrap();
+    for archived in [true, false] {
+        archive_native_session(provider, "ses_1", dir.path(), archived)
+            .await
+            .unwrap();
+    }
+    let patches: Vec<Value> = fs::read_to_string(dir.path().join("patches.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(patches[0][0], "/session/ses_1");
+    assert!(patches[0][1]["time"]["archived"].as_u64().unwrap() > 0);
+    assert_eq!(patches[1][1], json!({"time": {"archived": 0}}));
 }
 
 #[tokio::test]

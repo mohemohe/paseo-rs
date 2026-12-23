@@ -1,5 +1,6 @@
 //! Rewind runs in the session actor, exclusively with prompts and queue flushes.
 use super::*;
+use paseo_agent::providers::StoredPrompt;
 use paseo_agent::{ClaudeRewindCut, ClaudeRewindOutcome};
 use paseo_core::timeline::{ProjectedTimelineRow, TimelineChild};
 use paseo_protocol::{AgentRewindMode, AgentRewindResponsePayload};
@@ -140,6 +141,16 @@ fn reconcile(
         _ => None,
     });
     let matches = match_prompts(prompts, users)?;
+    attach(database, scope, prompts, matches)
+}
+
+/// Records the provider's own ids of the prompts at these indexes.
+fn attach(
+    database: &DaemonDatabase,
+    scope: &TimelineScope,
+    prompts: &mut [ProjectedTimelineRow],
+    matches: Vec<(usize, String)>,
+) -> Result<(), String> {
     const ATTACH: &str = "UPDATE timeline_rows SET row = json_set(row, '$.providerMessageId', ?)
         WHERE scope_id = (SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL)
         AND seq_start = ? AND retired_by IS NULL";
@@ -153,6 +164,81 @@ fn reconcile(
             Ok(())
         })
         .map_err(|e| e.to_string())
+}
+
+/// Finds the ids of prompts that were recorded before their provider named them. Both lists are
+/// in order. A prompt matches the next one with its text, and what is left between two matches
+/// goes together when there is as much of it on both sides: a provider can store the text of a
+/// skill or a template in place of its name.
+fn match_stored(prompts: &[ProjectedTimelineRow], stored: &[StoredPrompt]) -> Vec<(usize, String)> {
+    // The prompts of one submission are one message for the provider.
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    for (index, prompt) in prompts.iter().enumerate() {
+        let id = &prompt.row.provider_message_id;
+        match groups.last_mut() {
+            Some(group) if id.is_some() && prompts[group.start].row.provider_message_id == *id => {
+                group.end = index + 1;
+            }
+            _ => groups.push(index..index + 1),
+        }
+    }
+    let text = |group: &std::ops::Range<usize>| {
+        let texts = prompts[group.clone()].iter().map(|prompt| {
+            let row = &prompt.row;
+            let shown = || row.item["text"].as_str();
+            row.provider_prompt_text.as_deref().or_else(shown)
+        });
+        texts
+            .map(Option::unwrap_or_default)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let mut found: Vec<Option<usize>> = groups
+        .iter()
+        .map(|group| {
+            let id = prompts[group.start].row.provider_message_id.as_deref()?;
+            stored.iter().position(|prompt| prompt.is(id))
+        })
+        .collect();
+    let named = found.clone();
+    for by_text in [true, false] {
+        let mut start = 0;
+        while start < groups.len() {
+            if found[start].is_some() {
+                start += 1;
+                continue;
+            }
+            let length = found[start..].iter().take_while(|at| at.is_none()).count();
+            let end = start + length;
+            let from = start.checked_sub(1).and_then(|at| found[at]);
+            let mut from = from.map_or(0, |at| at + 1);
+            let to = found.get(end).copied().flatten().unwrap_or(stored.len());
+            let as_many = to.checked_sub(from) == Some(length);
+            for index in start..end {
+                if by_text {
+                    let text = text(&groups[index]);
+                    // Images alone all look the same.
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let mut left = stored.iter().enumerate().take(to).skip(from);
+                    found[index] = left
+                        .find(|(_, prompt)| prompt.text.trim() == text.trim())
+                        .map(|(at, _)| at);
+                    from = found[index].map_or(from, |at| at + 1);
+                } else if as_many {
+                    found[index] = Some(from);
+                    from += 1;
+                }
+            }
+            start = end;
+        }
+    }
+    let new = groups.into_iter().zip(found).zip(named);
+    new.filter(|(_, named)| named.is_none())
+        .filter_map(|((group, at), _)| Some((group, &stored[at?].id)))
+        .flat_map(|(group, id)| group.map(move |index| (index, id.clone())))
+        .collect()
 }
 
 fn match_prompts(
@@ -225,12 +311,25 @@ pub(super) async fn apply(
     mode: AgentRewindMode,
 ) -> Result<(), String> {
     let claude = session.is_claude();
-    if !claude && !matches!(session, ProviderSession::Plugin(_)) {
+    let capabilities = session.capabilities();
+    let supported = match mode {
+        AgentRewindMode::Conversation => capabilities.supports_rewind_conversation,
+        AgentRewindMode::Files => capabilities.supports_rewind_files,
+        AgentRewindMode::Both => capabilities.supports_rewind_both,
+    };
+    if !supported {
         return Err(format!(
-            "Provider '{}' does not support rewind",
+            "Provider '{}' does not support this rewind",
             session.provider_id()
         ));
     }
+    let stored = if claude || matches!(session, ProviderSession::Plugin(_)) {
+        None
+    } else {
+        // What a running turn adds would be missing.
+        stop_turn(&inner, agent_id, session).await?;
+        session.stored_prompts().await.transpose()?
+    };
     record_message_ids(&inner, agent_id, session).await;
     let conversation = mode != AgentRewindMode::Files;
     let scope = TimelineScope::root(agent_id);
@@ -263,6 +362,10 @@ pub(super) async fn apply(
                 }
             }
         }
+        if let Some(stored) = stored {
+            let matches = match_stored(&prompts, &stored);
+            attach(database, &scope, &mut prompts, matches)?;
+        }
         let target = Target::resolve(prompts, &message_id)?;
         if conversation {
             let intent = serde_json::json!({
@@ -290,16 +393,14 @@ pub(super) async fn apply(
     result
 }
 
-async fn execute(
-    inner: Arc<AgentServiceInner>,
+async fn stop_turn(
+    inner: &Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ProviderSession,
-    target: Target,
-    mode: AgentRewindMode,
 ) -> Result<(), String> {
     if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         hold_agent_queue(inner.clone(), agent_id).await;
-        let _ = interrupt_active_turn(&inner, agent_id, session).await?;
+        let _ = interrupt_active_turn(inner, agent_id, session).await?;
         let deadline = tokio::time::Instant::now() + INTERRUPT_SETTLEMENT_TIMEOUT;
         while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
             let event = tokio::time::timeout_at(deadline, session.next_event())
@@ -312,6 +413,17 @@ async fn execute(
     while let Some(event) = session.try_next_event() {
         handle_session_event(inner.clone(), agent_id, event, false).await;
     }
+    Ok(())
+}
+
+async fn execute(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ProviderSession,
+    target: Target,
+    mode: AgentRewindMode,
+) -> Result<(), String> {
+    stop_turn(&inner, agent_id, session).await?;
     let (cut, session_id) = match session.rewind(&target.provider_id, mode).await {
         ClaudeRewindOutcome::Applied {
             cut,
@@ -328,14 +440,19 @@ async fn execute(
     };
     let saved = !session_id.is_empty();
     let mut handle = StoredHandle::new(handle_provider, session_id);
+    if let Some(native) = session.native_handle() {
+        handle.native_handle = StoredOptionalNullable::Value(native);
+    }
     // No transcript exists until the first turn. ThreadStarted replaces this
     // handle with a normal resumable handle once Claude launches.
-    if matches!(
-        cut,
-        ClaudeRewindCut::After {
-            retained_message_id: None
-        }
-    ) {
+    if session.is_claude()
+        && matches!(
+            cut,
+            ClaudeRewindCut::After {
+                retained_message_id: None
+            }
+        )
+    {
         handle
             .metadata
             .get_or_insert_with(Default::default)
@@ -427,6 +544,71 @@ mod tests {
         );
         prompts[0].row.provider_message_id = Some("second".into());
         assert!(match_prompts(&prompts, users).is_err());
+    }
+
+    #[test]
+    fn prompts_take_the_ids_of_the_messages_a_provider_stored() {
+        let prompt = |(seq, (id, text)): (usize, (&str, &str))| -> ProjectedTimelineRow {
+            serde_json::from_value(serde_json::json!({
+                "seq": seq, "seqStart": seq, "seqEnd": seq, "timestamp": "",
+                "providerMessageId": id, "item": {"type":"user_message","text":text}
+            }))
+            .unwrap()
+        };
+        let prompts = [
+            ("a", "one"),
+            ("turn-1", "/skill"),
+            ("turn-2", "two"),
+            ("turn-2", "three"),
+            ("turn-3", "/local"),
+            ("turn-4", "one"),
+        ];
+        let prompts: Vec<_> = prompts.into_iter().enumerate().map(prompt).collect();
+        let stored = [
+            ("a", "one"),
+            ("b", "The skill's text"),
+            ("c", "two\n\nthree"),
+            ("d", "from another agent"),
+            ("e", "a second one"),
+            ("f", "one"),
+        ]
+        .map(|(id, text)| StoredPrompt {
+            id: id.to_owned(),
+            turn_id: None,
+            text: text.to_owned(),
+        });
+        let expected = [(1, "b"), (2, "c"), (3, "c"), (5, "f")];
+        assert_eq!(
+            match_stored(&prompts, &stored),
+            expected.map(|(index, id)| (index, id.to_owned()))
+        );
+    }
+
+    #[test]
+    fn images_alone_are_told_apart_by_their_position() {
+        let prompts = |ids: &[&str]| -> Vec<ProjectedTimelineRow> {
+            let rows = ids.iter().enumerate().map(|(seq, id)| {
+                serde_json::from_value(serde_json::json!({
+                    "seq": seq, "seqStart": seq, "seqEnd": seq, "timestamp": "",
+                    "providerMessageId": id, "item": {"type":"user_message","text":""}
+                }))
+                .unwrap()
+            });
+            rows.collect()
+        };
+        let stored = ["a", "b"].map(|id| StoredPrompt {
+            id: id.to_owned(),
+            turn_id: None,
+            text: String::new(),
+        });
+        // An imported history can lack the first one.
+        assert!(match_stored(&prompts(&["sent"]), &stored).is_empty());
+        // The provider can have dropped the last one.
+        assert!(match_stored(&prompts(&["sent", "gone"]), &stored[..1]).is_empty());
+        assert_eq!(
+            match_stored(&prompts(&["a", "sent"]), &stored),
+            [(1, "b".to_owned())]
+        );
     }
 
     #[test]

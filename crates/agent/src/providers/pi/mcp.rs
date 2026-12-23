@@ -40,8 +40,8 @@ pub(super) fn builtin_servers(servers: &BTreeMap<String, Value>) -> Result<Value
     Ok(Value::Object(output))
 }
 
-/// The extension that hands `servers` to Pi's built-in MCP and `prompt` to each run (upstream
-/// `createPiPaseoExtensionFile`).
+/// The extension that hands `servers` to Pi's built-in MCP and `prompt` to each run, and has the
+/// commands to rewind (upstream `createPiPaseoExtensionFile`).
 pub(super) fn extension(servers: &Value, prompt: Option<&str>) -> Result<ExtensionFile, String> {
     let instructions = prompt.map(|prompt| {
         format!(
@@ -69,9 +69,10 @@ pub(super) fn extension(servers: &Value, prompt: Option<&str>) -> Result<Extensi
       pi.registerMcpServer(name, config);
     }}
   }}
-{}}}
+{}{}}}
 "#,
-            instructions.unwrap_or_default()
+            instructions.unwrap_or_default(),
+            super::rewind::EXTENSION,
         ),
     )
 }

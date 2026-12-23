@@ -16,6 +16,7 @@ use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
+use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
@@ -30,7 +31,7 @@ use super::live_turn::{
     now_ms,
 };
 use super::manifest::OMP_MODES;
-use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
+use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
 use super::turn_metrics::TurnMeter;
@@ -402,7 +403,10 @@ impl OmpAgentSession {
             stops,
             watcher,
             spec,
-            capabilities: default_provider_capabilities(),
+            capabilities: AgentCapabilityFlags {
+                supports_rewind_conversation: true,
+                ..default_provider_capabilities()
+            },
             host_tools,
             _extension: extension,
         })
@@ -720,6 +724,51 @@ impl OmpAgentSession {
             .request(json!({ "type": "get_state" }), STOP_PROBE_TIMEOUT)
             .await;
         state.is_ok_and(|state| is_settled(&state))
+    }
+
+    /// The prompts of the session in order.
+    pub async fn stored_prompts(&self) -> Result<Vec<StoredPrompt>, String> {
+        let command = json!({ "type": "get_branch_messages" });
+        let answer = self.rpc.request(command, RPC_TIMEOUT).await;
+        let answer = answer.map_err(|error| error.message)?;
+        let messages = answer["messages"].as_array().into_iter().flatten();
+        let prompts = messages.filter_map(|message| {
+            Some(StoredPrompt {
+                id: message["entryId"].as_str()?.to_owned(),
+                turn_id: None,
+                text: message["text"].as_str().unwrap_or_default().to_owned(),
+            })
+        });
+        Ok(prompts.collect())
+    }
+
+    /// Continues in a branch that ends before the prompt.
+    pub async fn rewind(&mut self, message_id: &str) -> ClaudeRewindOutcome {
+        let command = json!({ "type": "branch", "entryId": message_id });
+        match self.rpc.request(command, RPC_TIMEOUT).await {
+            // A failed branch may still have moved the session.
+            Err(error) => return ClaudeRewindOutcome::Unknown(error.message),
+            Ok(answer) if answer["cancelled"] == true => {
+                return ClaudeRewindOutcome::NotApplied("OMP branch was cancelled".to_owned());
+            }
+            Ok(_) => {}
+        }
+        let command = json!({ "type": "get_state" });
+        let state = self.rpc.request(command, RPC_TIMEOUT).await;
+        let state = state.unwrap_or_default();
+        let mut st = lock(&self.shared);
+        let text = |key: &str| state[key].as_str().map(str::to_owned);
+        if let Some(id) = text("sessionId") {
+            st.session_id = Some(id);
+            st.session_file = text("sessionFile");
+        }
+        st.process_state = ClaudeProcessState::Ready {
+            session_id: st.session_id.clone(),
+        };
+        ClaudeRewindOutcome::Applied {
+            cut: ClaudeRewindCut::AtTarget,
+            new_session_id: st.session_id.clone().unwrap_or_default(),
+        }
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {

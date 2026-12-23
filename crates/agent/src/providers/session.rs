@@ -100,6 +100,21 @@ pub struct ObservedAccountWindow {
     pub resets_at_ms: Option<i64>,
 }
 
+/// A prompt as the provider keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPrompt {
+    pub id: String,
+    pub turn_id: Option<String>,
+    pub text: String,
+}
+
+impl StoredPrompt {
+    /// Whether `id` names the prompt or the turn it started.
+    pub fn is(&self, id: &str) -> bool {
+        self.id == id || self.turn_id.as_deref() == Some(id)
+    }
+}
+
 /// Resolves once a background task is gone.
 pub type StoppingTask = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
@@ -563,11 +578,26 @@ impl ProviderSession {
         match self {
             Self::Claude { inner, .. } => inner.rewind(message_id, mode).await,
             Self::Plugin(s) => s.rewind(message_id, mode).await,
+            Self::Codex(s) if mode == AgentRewindMode::Conversation => s.rewind(message_id).await,
+            Self::Pi(s) if mode == AgentRewindMode::Conversation => s.rewind(message_id).await,
+            Self::Omp(s) if mode == AgentRewindMode::Conversation => s.rewind(message_id).await,
+            Self::OpenCode(s) if mode == AgentRewindMode::Both => s.rewind(message_id).await,
             _ => crate::rewind::ClaudeRewindOutcome::NotApplied(format!(
                 "Provider '{}' does not support rewind",
                 self.provider_id()
             )),
         }
+    }
+
+    /// The prompts of the conversation in order, from a provider that has its own ids for them.
+    pub async fn stored_prompts(&self) -> Option<Result<Vec<StoredPrompt>, String>> {
+        Some(match self {
+            Self::Codex(s) => s.stored_prompts().await,
+            Self::OpenCode(s) => s.stored_prompts().await,
+            Self::Pi(s) => s.stored_prompts().await,
+            Self::Omp(s) => s.stored_prompts().await,
+            _ => return None,
+        })
     }
 
     /// What [`PluginAgentSession::take_message_ids`] returns; nothing for other providers.
