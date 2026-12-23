@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+/// The fake Claude binary. Panics when it is not built: a test that returned early would pass
+/// without having run. The `Result` stays for callers written when a missing binary was skipped.
 pub fn find() -> Result<PathBuf, &'static str> {
     let name = format!("paseo-agent-fake-claude{}", std::env::consts::EXE_SUFFIX);
     // Cargo uses <profile>/deps, while mbx may nest tests below <profile>/build.
@@ -14,10 +16,11 @@ pub fn find() -> Result<PathBuf, &'static str> {
             .expect("CARGO_MANIFEST_DIR is missing. Run this test through Cargo"),
     )
     .join("../../target");
-    profile
+    let found = profile
         .into_iter()
         .map(|dir| dir.join(&name))
         .chain([target.join("debug").join(&name)])
         .find(|path| path.is_file())
-        .ok_or("missing paseo-agent-fake-claude; build it with: mbx build -p paseo-agent --bin paseo-agent-fake-claude --locked")
+        .expect("missing paseo-agent-fake-claude; build it with: mbx build -p paseo-agent --bin paseo-agent-fake-claude --locked");
+    Ok(found)
 }

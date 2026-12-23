@@ -11034,10 +11034,15 @@ mod tests {
         });
         let target = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(|dir| PathBuf::from(dir).join("../../target/debug").join(&name));
-        profile
+        let found = profile
             .into_iter()
             .chain(target)
-            .find(|path| path.is_file())
+            .find(|path| path.is_file());
+        assert!(
+            found.is_some(),
+            "missing {name}; build it with: mbx build -p paseo-agent --bins"
+        );
+        found
     }
 
     fn recorded_stdin_frames(record_dir: &std::path::Path) -> Vec<Value> {

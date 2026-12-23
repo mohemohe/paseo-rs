@@ -59,7 +59,7 @@ cargo build -p paseo-agent --bin paseo-agent-fake-claude --locked
 How tests find and use it:
 
 - `crates/agent` integration tests use Cargo's `CARGO_BIN_EXE_paseo-agent-fake-claude` path.
-- For daemon, CLI, and desktop integration tests, use `fake_claude::find()` from `crates/desktop/tests/support/fake_claude.rs` to look for the binary in the enclosing `debug` or `release` directory (including nested mbx builds), then in the workspace’s `target/debug/`. Some older tests look only two directories above the test executable and can miss a nested build. If the binary is missing (for example when running only daemon tests on a clean tree), those tests print a `skipping ...` message and return without failing.
+- For daemon, CLI, and desktop integration tests, use `fake_claude::find()` from `crates/desktop/tests/support/fake_claude.rs` to look for the binary in the enclosing `debug` or `release` directory (including nested mbx builds), then in the workspace’s `target/debug/`. If the binary is missing (for example when running only daemon tests on a clean tree), those tests fail with the command that builds it.
 - Tests point the daemon at the fake through the temporary home's `config.json`. The `command` array may contain only the executable path:
 
 ```json
@@ -169,7 +169,7 @@ Rune renders headless frames on a virtual clock. The scenes use the app's own fo
 PASEO_UPDATE_GOLDEN=1 MBX_DISPLAY=plain mbx test -j 3 --workspace --locked --test it -- headless_snapshots:: --test-threads=4
 ```
 
-These tests need a GPU adapter for Rune's offscreen renderer (Metal on macOS). When Rune's `try_run` fails because the host has no wgpu adapter at all (its error starts with `no GPU adapter:`), the scripted-input and PNG snapshot tests print a `skipping ...: Rune found no GPU adapter ...` line and pass, like the daemon tests that skip without the fake Claude binary. Any other Rune error, including a `WGPU_ADAPTER_NAME` that matches no adapter, still fails. On a machine or CI runner that has a GPU, set `PASEO_REQUIRE_GPU_TESTS=1` to turn that skip into a failure. Both test suites support `cargo test` and `cargo test --release`.
+These tests need a GPU adapter for Rune's offscreen renderer (Metal on macOS). When Rune's `try_run` fails because the host has no wgpu adapter at all (its error starts with `no GPU adapter:`), the scripted-input and PNG snapshot tests print a `skipping ...: Rune found no GPU adapter ...` line and pass. Any other Rune error, including a `WGPU_ADAPTER_NAME` that matches no adapter, still fails. On a machine or CI runner that has a GPU, set `PASEO_REQUIRE_GPU_TESTS=1` to turn that skip into a failure. Both test suites support `cargo test` and `cargo test --release`.
 
 ### Manual macOS desktop checks
 
