@@ -3,10 +3,12 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::paseo_tools::Fixture;
 use crate::workspace_rpc::{Client, start};
 
 /// Asks before it runs a tool, and says how it was answered.
@@ -31,7 +33,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(reply)
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path == "/event":
+        if path == "/global/event":
             events = queue.Queue()
             streams.append(events)
             self.send_response(200)
@@ -54,6 +56,13 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).serve_forever()
 "#;
 
+fn install(dir: &Path) -> PathBuf {
+    let opencode = dir.join("fake-opencode");
+    fs::write(&opencode, SERVER).unwrap();
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+    opencode
+}
+
 fn keys(controls: &Value) -> Vec<&str> {
     let controls = controls.as_array().into_iter().flatten();
     controls.filter_map(|row| row["key"].as_str()).collect()
@@ -63,9 +72,7 @@ fn keys(controls: &Value) -> Vec<&str> {
 async fn auto_accept_is_offered_and_switches_while_the_agent_runs() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    let opencode = home.path().join("fake-opencode");
-    fs::write(&opencode, SERVER).unwrap();
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+    let opencode = install(home.path());
     let config =
         json!({"version": 1, "agents": {"providers": {"opencode": {"command": [opencode]}}}});
     fs::write(home.path().join("config.json"), config.to_string()).unwrap();
@@ -125,4 +132,31 @@ async fn auto_accept_is_offered_and_switches_while_the_agent_runs() {
         .expect("the permission waits for the user");
     drop(client);
     daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_never_asks_passes_that_on_to_its_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = json!({"command": [install(dir.path())]});
+    let config = json!({"agents": {"providers": {"opencode": opencode}}});
+    let mut f = Fixture::new(Some(config)).await;
+    let parent = f.id.clone();
+    let child = json!({"title": "Child", "provider": "opencode/acme/large", "initialPrompt": "go"});
+    let refused = f.call_tool(&parent, "create_agent", child.clone()).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    let error = refused.to_string();
+    assert!(error.contains("cannot inherit mode"), "{error}");
+    assert!(error.contains("build, plan"), "{error}");
+
+    let mode = json!({"type": "set_agent_mode_request", "agentId": parent,
+        "modeId": "bypassPermissions"});
+    let set = f.client.request(mode, "set_agent_mode_response").await;
+    assert_eq!(set["accepted"], true, "{set}");
+    let created = f.call_tool(&parent, "create_agent", child).await;
+    assert_eq!(created["isError"], false, "{created}");
+    let id = &created["structuredContent"]["agentId"];
+    let fetch = json!({"type": "fetch_agent_request", "agentId": id});
+    let agent = f.client.request(fetch, "fetch_agent_response").await;
+    assert_eq!(agent["agent"]["options"]["auto_accept"], true, "{agent}");
+    f.shutdown().await;
 }

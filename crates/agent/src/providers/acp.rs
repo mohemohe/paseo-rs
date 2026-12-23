@@ -1,7 +1,7 @@
 //! Agent Client Protocol (ACP) backend for Copilot, Antigravity, Generic ACP,
 //! and opt-in bundled ACP providers (fx, goose, hermes, hoplite).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,8 +27,8 @@ use super::common::{
     turn_started,
 };
 use super::manifest::{
-    ANTIGRAVITY_MODES, COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID, COPILOT_AUTOPILOT_MODE_ID,
-    COPILOT_MODES,
+    ANTIGRAVITY_MODES, AUTO_ACCEPT, COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID,
+    COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES, auto_accept,
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
@@ -71,6 +71,7 @@ struct AcpSharedState {
     /// Names the current message of an agent that does not.
     message_id: Option<String>,
     tool_calls: HashMap<String, Value>,
+    auto_accept: bool,
 }
 
 /// Live ACP agent session.
@@ -227,6 +228,7 @@ impl AcpAgentSession {
             assistant_text: String::new(),
             message_id: None,
             tool_calls: HashMap::new(),
+            auto_accept: auto_accept(&spec.provider_options),
         }));
 
         let rpc_bg = rpc.clone();
@@ -594,6 +596,13 @@ impl AcpAgentSession {
             Vec::new(),
         ));
         Ok(())
+    }
+
+    pub fn apply_options(&mut self, patch: &BTreeMap<String, Value>) {
+        if patch.contains_key(AUTO_ACCEPT) {
+            let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.auto_accept = auto_accept(patch);
+        }
     }
 
     pub async fn set_model(&mut self, model: Option<&str>) -> Result<(), ClaudeError> {
@@ -1274,12 +1283,13 @@ async fn handle_permission_request(
         .cloned()
         .unwrap_or_default();
 
-    let current_mode = shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .current_mode_id
-        .clone();
-    if flavor == AcpFlavor::Antigravity && current_mode.as_deref() == Some("full-access") {
+    let accept = {
+        let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let full = flavor == AcpFlavor::Antigravity
+            && state.current_mode_id.as_deref() == Some("full-access");
+        full || (state.auto_accept && !is_choice(&options))
+    };
+    if accept {
         let outcome = match select_permission_option(&options, true) {
             Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
             None => json!({ "outcome": "cancelled" }),
@@ -1316,6 +1326,15 @@ async fn handle_permission_request(
         description,
         input,
     ));
+}
+
+/// Whether the user picks one of several things to allow, which nothing can do for them.
+fn is_choice(options: &[Value]) -> bool {
+    let mut kinds = HashSet::new();
+    options
+        .iter()
+        .filter_map(|option| option["kind"].as_str())
+        .any(|kind| kind.starts_with("allow") && !kinds.insert(kind))
 }
 
 fn select_permission_option(options: &[Value], allow: bool) -> Option<String> {

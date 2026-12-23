@@ -19,9 +19,9 @@ use super::super::common::{
     STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, is_paseo_mcp,
     mode_changed, new_id, turn_started,
 };
-use super::super::manifest::opencode_option_controls;
+use super::super::manifest::{AUTO_ACCEPT, auto_accept, opencode_option_controls};
 use super::super::session::{ProviderLaunchSpec, StoredPrompt};
-use super::options::{AUTO_ACCEPT, auto_accept, permission_rules};
+use super::options::permission_rules;
 use super::{
     HTTP_TIMEOUT, HttpTarget, Server, opencode_mcp_config, parse_agents_as_modes, parse_v2_models,
     refuse_mcp_servers, stop, url_encode,
@@ -37,6 +37,7 @@ mod children;
 pub(super) mod history;
 mod prompt;
 mod requests;
+mod shells;
 pub(super) mod timeline;
 mod worker;
 
@@ -906,6 +907,16 @@ impl OpenCodeV2Session {
     pub fn can_stop_runtime(&self) -> bool {
         let state = self.shared.state();
         state.turn.is_none() && state.requests.is_empty()
+    }
+
+    /// Stops a shell that runs in the background.
+    pub fn stop_task(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        let (shared, id) = (self.shared.clone(), id.to_owned());
+        async move {
+            let stopped = shells::stop(shared.api.clone(), id).await;
+            shared.wake.notify_one();
+            stopped
+        }
     }
 
     /// Whether neither the session nor a subagent of it still works or keeps a shell open.

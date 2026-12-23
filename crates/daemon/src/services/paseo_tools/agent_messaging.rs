@@ -245,10 +245,12 @@ async fn create(ctx: &ToolContext, scope: &ToolScope, mut args: Value) -> ToolRe
         .agent()?
         .create_for_tool(request, notify, runtime_cwd)
         .await?;
-    let guidance = if notify {
-        "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives."
-    } else {
-        "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs."
+    let guidance = match caller.filter(|_| notify) {
+        Some(caller) => format!(
+            "You will get notified when the created agent finishes, errors, or needs permission. {}",
+            ctx.agent()?.update_guidance(&caller.agent_id).await
+        ),
+        None => "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.".to_owned(),
     };
     let mut result = json!({"agentId":agent.id,"type":agent.provider,"status":agent.status,"cwd":agent.cwd,
         "currentModeId":agent.current_mode_id,"availableModes":agent.available_modes,"guidance":guidance});
@@ -304,8 +306,9 @@ async fn send(ctx: &ToolContext, scope: &ToolScope, args: Value) -> ToolResult {
         })));
     }
     let mut guidance = receipt.guidance;
-    if notify {
-        guidance.push_str(" You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.");
+    if let Some(caller) = caller.filter(|_| notify) {
+        guidance.push_str(" You will get notified when the prompted agent finishes, errors, or needs permission. ");
+        guidance.push_str(service.update_guidance(&caller.agent_id).await);
     }
     let result = json!({"success":true,"deliveryStatus":"queued","messageId":receipt.message_id,"activeTurnBehavior":receipt.behavior,
         "status":status,"guidance":guidance});

@@ -30,14 +30,14 @@ pub use import::{
     shared_session_store, supports_session_import,
 };
 pub use manifest::{
-    ANTIGRAVITY_MODES, BuiltinModeDef, BuiltinProviderDef, CLAUDE_MODES, CODEX_MODES,
+    ANTIGRAVITY_MODES, AUTO_ACCEPT, BuiltinModeDef, BuiltinProviderDef, CLAUDE_MODES, CODEX_MODES,
     COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID, COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES,
     COPILOT_PLAN_MODE_ID, DEFAULT_PROVIDER_DEFS, MUSE_MODES, OMP_MODES, OPENCODE_MODES,
     OPT_IN_BUNDLED_PROVIDER_DEFS, ProviderKind, ProviderModelOverride, ProviderOverrideInput,
-    ResolvedProviderConfig, apply_merged_env, codex_option_controls, find_builtin_def,
-    find_default_provider_def, find_opt_in_provider_def, locate_executable,
-    locate_executable_with_overlay, merge_provider_models, opencode_option_controls,
-    probe_cli_version, resolve_provider_registry,
+    ResolvedProviderConfig, acp_option_controls, apply_merged_env, auto_accept,
+    codex_option_controls, find_builtin_def, find_default_provider_def, find_opt_in_provider_def,
+    locate_executable, locate_executable_with_overlay, merge_provider_models,
+    opencode_option_controls, probe_cli_version, resolve_provider_registry,
 };
 pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};

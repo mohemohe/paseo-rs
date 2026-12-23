@@ -1,13 +1,9 @@
 //! What the options and the tool policy of an agent mean for OpenCode (upstream
 //! `opencode/options.ts`).
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
 
 use super::super::session::ProviderLaunchSpec;
-
-pub(super) const AUTO_ACCEPT: &str = "auto_accept";
 
 /// What OpenCode does without asking. It takes the last rule that matches.
 #[derive(Debug, PartialEq)]
@@ -15,10 +11,6 @@ pub(super) struct Rule {
     pub(super) permission: String,
     pub(super) pattern: String,
     pub(super) action: String,
-}
-
-pub(super) fn auto_accept(options: &BTreeMap<String, Value>) -> bool {
-    options.get(AUTO_ACCEPT) == Some(&Value::Bool(true))
 }
 
 /// The rules for a new session. `tool_name` names a tool of an MCP server.

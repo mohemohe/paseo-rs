@@ -527,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         parts = path.split("/")[1:]
-        if path == "/event":
+        if path == "/global/event":
             events = queue.Queue()
             streams.append(events)
             self.send_response(200)

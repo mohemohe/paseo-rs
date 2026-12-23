@@ -11,7 +11,7 @@
 //! its conversation, before the next prompt. Stopped, unarchived agents load their session first.
 
 use super::*;
-use paseo_agent::providers::{codex_option_controls, opencode_option_controls};
+use paseo_agent::providers::{CLAUDE_MODES, codex_option_controls, opencode_option_controls};
 use paseo_agent::{
     CLAUDE_ULTRACODE_THINKING_OPTION_ID, ClaudeCommandSpec, ClaudeFlagSettings,
     ClaudeModelSettings, claude_model_supports_fast_mode, claude_option_controls,
@@ -25,54 +25,12 @@ use paseo_protocol::{
 /// Upstream `THINKING_APPLIES_NEXT_TURN_NOTICE` (warning).
 pub(super) const THINKING_APPLIES_NEXT_TURN: &str = "Thinking level applies next turn";
 
-/// The Claude modes paseo-rs offers: upstream's `CLAUDE_MODES` manifest (with its icons and
-/// color tiers).
+/// The Claude modes paseo-rs offers: upstream's `CLAUDE_MODES` manifest.
 pub(super) fn claude_modes() -> Vec<AgentMode> {
-    let mode = |id: &str, label: &str, description: &str, icon: &str, tier: &str| AgentMode {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        description: Some(description.to_owned()),
-        icon: Some(icon.to_owned()),
-        color_tier: Some(tier.to_owned()),
-        is_unattended: None,
-    };
-    vec![
-        mode(
-            "plan",
-            "Plan Mode",
-            "Analyze the codebase without executing tools or edits",
-            "ShieldEllipsis",
-            "planning",
-        ),
-        mode(
-            "default",
-            "Always Ask",
-            "Prompts for permission the first time a tool is used",
-            "Shield",
-            "safe",
-        ),
-        mode(
-            "acceptEdits",
-            "Accept File Edits",
-            "Automatically approves edit-focused tools without prompting",
-            "ShieldPlus",
-            "moderate",
-        ),
-        mode(
-            "auto",
-            "Auto mode",
-            "Uses a model classifier to review permission prompts automatically",
-            "ShieldCheck",
-            "moderate",
-        ),
-        mode(
-            "bypassPermissions",
-            "Bypass",
-            "Skip all permission prompts (use with caution)",
-            "ShieldOff",
-            "dangerous",
-        ),
-    ]
+    CLAUDE_MODES
+        .iter()
+        .map(|mode| mode.to_agent_mode())
+        .collect()
 }
 
 /// Upstream `isTruthyEnvValue`.

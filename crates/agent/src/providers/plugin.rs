@@ -896,8 +896,12 @@ impl PluginAgentSession {
         Ok(turn_id)
     }
 
+    pub fn can_steer(&self) -> bool {
+        self.shared().supports("prompt.steer")
+    }
+
     pub async fn steer(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
-        if !self.shared().supports("prompt.steer") {
+        if !self.can_steer() {
             return Err(ClaudeError::CannotSteer {
                 reason: format!("Provider '{}' does not support steering", self.provider_id),
             });

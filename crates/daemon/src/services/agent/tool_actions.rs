@@ -11,6 +11,11 @@ impl AgentService {
         snapshot_from_record_live(self.inner.clone(), record).await
     }
 
+    /// How an agent waits for the updates it is subscribed to.
+    pub(crate) async fn update_guidance(&self, caller: &str) -> &'static str {
+        guidance::updates(can_steer(&self.inner, caller).await)
+    }
+
     pub(crate) async fn tool_directory(
         &self,
         request: FetchAgentsRequestPayload,

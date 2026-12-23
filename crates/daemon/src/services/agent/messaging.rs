@@ -653,17 +653,9 @@ impl AgentService {
             Some(id) => Some(load_agent_record(&self.inner, id).await?),
             None => None,
         };
-        if config.mode_id.is_none()
-            && let Some(parent) = &parent
-        {
-            config.mode_id = self
-                .tool_snapshot(parent)
-                .await
-                .current_mode_id
-                .into_option();
-        }
         self.check_tool_features(config).await?;
-        if let Some(parent) = parent {
+        self.complete_config(config, parent.as_ref(), false).await?;
+        if let Some(parent) = parent.filter(|parent| parent.provider == config.provider) {
             let mut options = config::stored_provider_options(&parent);
             if let Some(features) = config.provider_options.take() {
                 options.extend(features);
@@ -777,7 +769,8 @@ impl AgentService {
                 SendAgentError::Rejected(message) => message,
                 SendAgentError::Resume(error) => error.client_message(),
             })?;
-        let receipt = queued_send_receipt(self.inner.clone(), target, id.clone(), behavior).await;
+        let receipt =
+            queued_send_receipt(self.inner.clone(), target, id.clone(), behavior, true).await;
         let status = if matches!(live_session(&self.inner, target).await, LiveSession::Absent) {
             AgentStatus::Idle
         } else {

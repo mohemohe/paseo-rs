@@ -135,6 +135,13 @@ async fn run_on_create_records_ids_and_archives_by_default() {
     assert!(run["workspaceId"].is_string());
     assert!(f.archived(&run["workspaceId"]).await);
     assert_eq!(f.prompts(&run["agentId"]).await, ["Write a report"]);
+    // Nobody is there to answer a scheduled agent.
+    let fetch = json!({"type":"fetch_agent_request","agentId":run["agentId"]});
+    let agent = f.client.request(fetch, "fetch_agent_response").await;
+    assert_eq!(
+        agent["agent"]["currentModeId"], "bypassPermissions",
+        "{agent}"
+    );
     let once = f.schedule("run-once", key).await;
     assert_eq!(once["runs"].as_array().unwrap().len(), 2);
     let second = succeeded(&once);

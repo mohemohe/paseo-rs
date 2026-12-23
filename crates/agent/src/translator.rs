@@ -174,46 +174,9 @@ pub struct ClaudeEventTranslator {
     completed_result_turns: u64,
 }
 
-// Keep the advertised modes in sync with daemon/services/agent/config.rs.
 fn claude_modes() -> Vec<AgentMode> {
-    let mode = |id: &str, label: &str, description: &str, icon: &str, tier: &str| AgentMode {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        description: Some(description.to_owned()),
-        icon: Some(icon.to_owned()),
-        color_tier: Some(tier.to_owned()),
-        is_unattended: None,
-    };
-    vec![
-        mode(
-            "plan",
-            "Plan Mode",
-            "Analyze the codebase without executing tools or edits",
-            "ShieldEllipsis",
-            "planning",
-        ),
-        mode(
-            "default",
-            "Always Ask",
-            "Prompts for permission the first time a tool is used",
-            "Shield",
-            "safe",
-        ),
-        mode(
-            "acceptEdits",
-            "Accept File Edits",
-            "Automatically approves edit-focused tools without prompting",
-            "ShieldPlus",
-            "moderate",
-        ),
-        mode(
-            "auto",
-            "Auto mode",
-            "Uses a model classifier to review permission prompts automatically",
-            "ShieldCheck",
-            "moderate",
-        ),
-    ]
+    let modes = crate::providers::CLAUDE_MODES.iter();
+    modes.map(|mode| mode.to_agent_mode()).collect()
 }
 
 #[derive(Default)]

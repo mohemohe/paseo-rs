@@ -27,7 +27,7 @@ waiting = []
 
 def emit(kind, session="ses_1", **props):
     for events in list(streams):
-        events.put({"type": kind, "properties": {"sessionID": session, **props}})
+        events.put({"directory": "/w", "payload": {"type": kind, "properties": {"sessionID": session, **props}}})
 def message(id, role, *parts, **info):
     own = {"id": id, "role": role, "sessionID": "ses_1", **info}
     return {"info": own, "parts": [{"sessionID": "ses_1", "messageID": id, **part} for part in parts]}
@@ -42,7 +42,16 @@ def prompt(id, words):
     if "ask" in words:
         emit("permission.asked", id="per_1", permission="docs_read page", patterns=["a", "b"], metadata={"reason": "Look"})
         emit("permission.asked", id="per_2", permission="bash", metadata={"input": {"command": "ls", "cwd": "/w"}})
+    elif "later" in words:
+        emit("session.idle")
+        # A background task is done.
+        emit("session.status", status={"type": "busy"})
+        show(message("m9", "assistant", text("l", "Done later")))
+        emit("session.error", error={"name": "MessageAbortedError"})
+        emit("session.idle")
     elif "gap" in words:
+        kid = {"id": "ses_2", "parentID": "ses_1", "directory": "/elsewhere"}
+        emit("session.created", "ses_2", info=kid)
         emit("permission.asked", id="lost", permission="edit")
         time.sleep(0.2)
         waiting.append({"id": "new", "sessionID": "ses_1", "permission": "read"})
@@ -63,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(reply)
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path == "/event":
+        if path == "/global/event":
             events = queue.Queue()
             streams.append(events)
             self.send_response(200)
@@ -82,7 +91,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/session/ses_2/children":
             self.answer([])
         elif path == "/session/status":
-            self.answer({"ses_2": {"type": "busy"}})
+            self.answer({})
+        elif path == "/session/ses_2/message":
+            self.answer([message("k1", "assistant", {**text("k", "Found it"), "sessionID": "ses_2"}, sessionID="ses_2", error={"name": "ProviderError"})])
         elif path == "/question":
             self.answer([])
         elif path == "/session/ses_1/message":
@@ -181,6 +192,13 @@ async fn turn(session: &mut ProviderSession, prompt: &str) -> Vec<String> {
             AgentStreamEvent::PermissionResolved { request_id, .. } => {
                 shown.push(format!("! {request_id}"));
             }
+            AgentStreamEvent::ProviderSubagentUpserted { subagent, .. } => {
+                shown.push(format!("{} {:?}", subagent.id, subagent.status));
+            }
+            AgentStreamEvent::ProviderSubagentTimeline {
+                item: AgentTimelineItem::AssistantMessage { text, .. },
+                ..
+            } => shown.push(format!("> {text}")),
             AgentStreamEvent::TurnCompleted { .. } => return shown,
             AgentStreamEvent::TurnFailed { error, .. } => {
                 shown.push(error);
@@ -253,7 +271,16 @@ async fn a_lost_stream_opens_again_and_the_gap_is_filled() {
     let mut session = ProviderSession::start_non_claude(spec(&dir)).await.unwrap();
     assert_eq!(
         turn(&mut session, "gap").await,
-        ["? lost", "! lost", "? kid", "? new", "Made it"]
+        [
+            "ses_2 Running",
+            "? lost",
+            "> Found it",
+            "ses_2 Failed",
+            "! lost",
+            "? kid",
+            "? new",
+            "Made it"
+        ]
     );
     // The subagent works in another directory, and takes the answer there.
     let allow = AgentPermissionResponse::Allow {
@@ -265,6 +292,29 @@ async fn a_lost_stream_opens_again_and_the_gap_is_filled() {
     let log = fs::read_to_string(dir.path().join("requests.jsonl")).unwrap();
     assert!(log.contains("/session/ses_2/permissions/kid?directory=%2Felsewhere"));
     // The new stream goes on.
+    assert_eq!(turn(&mut session, "/review x").await, ["Reviewed x"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_that_opencode_starts_itself_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = ProviderSession::start_non_claude(spec(&dir)).await.unwrap();
+    assert!(turn(&mut session, "later").await.is_empty());
+    let AgentStreamEvent::TurnStarted { turn_id, .. } = next(&mut session).await else {
+        panic!("the turn starts first");
+    };
+    assert!(turn_id.is_some());
+    let AgentStreamEvent::Timeline { item, .. } = next(&mut session).await else {
+        panic!("the turn shows its reply");
+    };
+    assert!(json!(item).to_string().contains("Done later"));
+    let ended = next(&mut session).await;
+    assert!(
+        matches!(&ended, AgentStreamEvent::TurnCanceled { turn_id: ended, .. } if *ended == turn_id),
+        "{ended:?}"
+    );
+    // The end of the run says nothing more.
     assert_eq!(turn(&mut session, "/review x").await, ["Reviewed x"]);
     session.close().await.unwrap();
 }

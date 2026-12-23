@@ -247,6 +247,15 @@ for line in sys.stdin:
     elif method == "session/prompt":
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello "}}}})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "from acp"}}}})
+        text = msg["params"]["prompt"][0]["text"]
+        if text in ("edit", "choose"):
+            options = [{"optionId": "no", "kind": "reject_once"}, {"optionId": "yes", "kind": "allow_once"}]
+            if text == "choose":
+                options.append({"optionId": "other", "kind": "allow_once"})
+            send({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {
+                "sessionId": "acp-1", "toolCall": {"toolCallId": "c", "title": "Edit"}, "options": options}})
+            answer = json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"]
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " " + answer}}}})
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 "#,
     );
@@ -280,6 +289,24 @@ for line in sys.stdin:
         .unwrap();
 
     assert_eq!(reply!(session), "hello from acp");
+    session.apply_options(&BTreeMap::from([("auto_accept".to_owned(), json!(true))]));
+    let edit = ClaudePromptInput::Text("edit".into());
+    session.send_prompt(edit).await.unwrap();
+    assert_eq!(reply!(session), "hello from acp yes");
+    // What the user chooses from is still asked.
+    let choose = ClaudePromptInput::Text("choose".into());
+    session.send_prompt(choose).await.unwrap();
+    let asked = async {
+        loop {
+            if let AgentStreamEvent::PermissionRequested { .. } =
+                session.next_event().await.unwrap()
+            {
+                return;
+            }
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+    asked.expect("the user chooses");
     session.close().await.unwrap();
 }
 

@@ -933,13 +933,29 @@ pub fn codex_option_controls() -> Vec<AgentOptionControl> {
     serde_json::from_value(json_val).unwrap_or_default()
 }
 
+/// The option that approves what a tool asks for.
+pub const AUTO_ACCEPT: &str = "auto_accept";
+
+pub fn auto_accept(options: &BTreeMap<String, Value>) -> bool {
+    options.get(AUTO_ACCEPT) == Some(&Value::Bool(true))
+}
+
 /// Upstream `OPENCODE_AUTO_ACCEPT_CONTROL`.
 pub fn opencode_option_controls() -> Vec<AgentOptionControl> {
+    auto_accept_controls("Automatically approves OpenCode tool permission prompts.")
+}
+
+/// Upstream `ACP_AUTO_ACCEPT_CONTROL`.
+pub fn acp_option_controls() -> Vec<AgentOptionControl> {
+    auto_accept_controls("Automatically approves ACP permission prompts.")
+}
+
+fn auto_accept_controls(description: &str) -> Vec<AgentOptionControl> {
     let controls = json!([{
         "type": "toggle",
-        "key": "auto_accept",
+        "key": AUTO_ACCEPT,
         "label": "Auto Accept",
-        "description": "Automatically approves OpenCode tool permission prompts.",
+        "description": description,
         "tooltip": "Auto accept permission prompts",
         "icon": "shield-check",
     }]);

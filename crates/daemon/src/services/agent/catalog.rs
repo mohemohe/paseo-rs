@@ -968,6 +968,9 @@ impl AgentService {
                 let controls = match kind {
                     ProviderKind::Codex => paseo_agent::providers::codex_option_controls(),
                     ProviderKind::OpenCode => paseo_agent::providers::opencode_option_controls(),
+                    ProviderKind::Copilot
+                    | ProviderKind::Antigravity
+                    | ProviderKind::GenericAcp => paseo_agent::providers::acp_option_controls(),
                     _ => Vec::new(),
                 };
                 Ok((controls, opts))

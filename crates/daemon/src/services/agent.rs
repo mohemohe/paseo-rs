@@ -6,9 +6,11 @@ pub(crate) mod change_request_delivery;
 mod children;
 mod clear_attention;
 mod config;
+mod create_config;
 mod directory;
 mod finish_store;
 mod fork_context;
+pub(crate) mod guidance;
 mod history;
 mod idle_runtime_cleanup;
 mod import;
@@ -658,6 +660,8 @@ struct LiveAgentState {
     queue_publication: Arc<Mutex<()>>,
     slash_commands: Vec<paseo_protocol::AgentSlashCommand>,
     capabilities: Option<AgentCapabilityFlags>,
+    /// The provider takes no message into a running turn.
+    cannot_steer: bool,
     active_turn: Option<AgentActiveTurn>,
     // New-agent schedules dispatch the first turn. Preserve its outcome even
     // if a queued successor finishes before the schedule waiter resumes.
@@ -733,6 +737,7 @@ impl Clone for LiveAgentState {
             queue_publication: self.queue_publication.clone(),
             slash_commands: self.slash_commands.clone(),
             capabilities: self.capabilities.clone(),
+            cannot_steer: self.cannot_steer,
             active_turn: self.active_turn.clone(),
             first_turn_canceled: self.first_turn_canceled,
             pending_turn_ids: self.pending_turn_ids.clone(),
@@ -1645,8 +1650,10 @@ impl AgentService {
 
     pub(super) async fn create_scheduled_agent(
         &self,
-        request: AgentCreateRequest,
+        mut request: AgentCreateRequest,
     ) -> Result<paseo_protocol::CreationSnapshot, String> {
+        self.complete_config(&mut request.fields.config, None, true)
+            .await?;
         self.create_standalone(request, None).await
     }
 
@@ -3361,6 +3368,7 @@ async fn admit_queued_message(
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let behavior = delivery.behavior;
+    let immediate = delivery.immediate_when_idle || request.source_agent_id.is_none();
     let admission = accept_queued_message_with_receipt(
         inner.clone(),
         agent_id,
@@ -3371,8 +3379,14 @@ async fn admit_queued_message(
     .await?;
     match admission {
         QueuedMessageAdmission::Inserted { outcome, claim } => {
-            let mut receipt =
-                queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
+            let mut receipt = queued_send_receipt(
+                inner.clone(),
+                agent_id,
+                message_id.clone(),
+                behavior,
+                immediate,
+            )
+            .await;
             let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
             // Avoid rewriting the record on every send. Recheck under the storage lock.
             if result.is_ok()
@@ -3397,8 +3411,14 @@ async fn admit_queued_message(
             result.map(|()| Some(receipt))
         }
         QueuedMessageAdmission::HandingOff(mut outcome) => {
-            let receipt =
-                queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
+            let receipt = queued_send_receipt(
+                inner.clone(),
+                agent_id,
+                message_id.clone(),
+                behavior,
+                immediate,
+            )
+            .await;
             let settled = outcome
                 .wait_for(Option::is_some)
                 .await
@@ -3412,7 +3432,8 @@ async fn admit_queued_message(
         // (delivery.ts:1259-1264). Resume if its original session has since stopped.
         QueuedMessageAdmission::AlreadyQueued { held } => {
             resume_on_retry(&inner, agent_id, &message_id, held).await;
-            let receipt = queued_send_receipt(inner.clone(), agent_id, message_id, behavior).await;
+            let receipt =
+                queued_send_receipt(inner.clone(), agent_id, message_id, behavior, immediate).await;
             Ok(Some(receipt))
         }
         QueuedMessageAdmission::AlreadyDelivered => Ok(None),
@@ -3807,19 +3828,34 @@ pub(crate) struct QueuedSendReceipt {
     pub(crate) disposition: Option<PromptDisposition>,
 }
 
+/// `immediate`: an idle agent gets the message without waiting for more.
 async fn queued_send_receipt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     message_id: String,
     behavior: AgentActiveTurnBehavior,
+    immediate: bool,
 ) -> QueuedSendReceipt {
+    let can_steer = can_steer(&inner, agent_id).await;
     let running = agent_has_in_flight_run(inner, agent_id).await;
+    let behavior = if behavior == AgentActiveTurnBehavior::Steer && running && !can_steer {
+        AgentActiveTurnBehavior::Queue
+    } else {
+        behavior
+    };
     QueuedSendReceipt {
         message_id,
         behavior,
-        guidance: queued_guidance(behavior, running),
+        guidance: guidance::message(behavior, running, can_steer, immediate),
         disposition: None,
     }
+}
+
+/// Whether a message can join a running turn of the agent.
+async fn can_steer(inner: &AgentServiceInner, agent_id: &str) -> bool {
+    let state = inner.state.lock().await;
+    let live = state.live.get(agent_id);
+    live.is_none_or(|live| !live.cannot_steer)
 }
 
 async fn agent_has_in_flight_run(inner: Arc<AgentServiceInner>, agent_id: &str) -> bool {
@@ -3904,32 +3940,6 @@ async fn send_agent_message_response(
         }),
     })
     .await;
-}
-
-fn queued_guidance(behavior: AgentActiveTurnBehavior, running: bool) -> String {
-    const DO_NOT_REPEAT: &str =
-        "The follow-up carries this message ahead of it, so do not send this message again.";
-    if behavior == AgentActiveTurnBehavior::Queue {
-        if !running {
-            return "The agent is idle, so your message starts a turn now.".to_owned();
-        }
-        return format!(
-            "Queued, not delivered yet. The agent is working and reads your message when its current turn ends. If the message cannot wait, send a short follow-up with activeTurnBehavior \"steer\" (it joins the running turn) or \"interrupt\" (it stops the turn and starts a new one). {DO_NOT_REPEAT}"
-        );
-    }
-    if !running {
-        return "The agent is idle, so your message starts a turn now.".to_owned();
-    }
-    match behavior {
-        AgentActiveTurnBehavior::Interrupt => {
-            "Interrupting the running turn. A new turn starts with your message.".to_owned()
-        }
-        AgentActiveTurnBehavior::Steer => {
-            "Steering the running turn. The agent reads your message at its next step and keeps working."
-                .to_owned()
-        }
-        AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned above"),
-    }
 }
 
 fn agent_permission_event_access(ctx: &SessionContext) -> AgentPermissionEventAccess {
@@ -4219,7 +4229,9 @@ async fn send_direct_with_receipt(
             // A matching direct retry can also find a durable queued receipt.
             inner.state.lock().await.watch_dispatch(&key, Some(ctx));
             resume_on_retry(&inner, agent_id, message_id, row.held).await;
-            let receipt = queued_send_receipt(inner, agent_id, row.message_id, row.behavior).await;
+            let immediate = request.source_agent_id.is_none();
+            let receipt =
+                queued_send_receipt(inner, agent_id, row.message_id, row.behavior, immediate).await;
             return Ok(DirectSendAdmission::Queued(receipt));
         }
         DirectMessageClaimAdmission::Claimed => {}
@@ -5929,10 +5941,13 @@ fn validate_public_create(request: &AgentCreateRequest) -> Result<(), String> {
         return Err("Legacy git/worktreeName agent placement was removed. Use createWorkspace({ source, agent, idempotencyKey }) to create a workspace with an agent, or create the workspace first and pass workspaceId.".into());
     }
     // The v0.20.3 Claude adapter accepts outputSchema without applying it.
-    if let Some(options) = config::fold_feature_values(
-        request.fields.config.feature_values.as_ref(),
-        request.fields.config.provider_options.as_ref(),
-    ) {
+    // The launch checks the options of a provider that is based on Claude.
+    if request.fields.config.provider == "claude"
+        && let Some(options) = config::fold_feature_values(
+            request.fields.config.feature_values.as_ref(),
+            request.fields.config.provider_options.as_ref(),
+        )
+    {
         config::validate_claude_options(&options, false)?;
     }
     if request.fields.internal == Some(true) {
@@ -7988,6 +8003,7 @@ async fn spawn_held_session_monitor(
             effective_options,
             slash_commands: session.list_commands(),
             capabilities: Some(session.capabilities()),
+            cannot_steer: !session.can_steer(),
             internal: record.internal == Some(true),
             pending_turn_ids: initial_turn.iter().cloned().collect(),
             session_generation: generation,

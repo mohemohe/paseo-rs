@@ -123,6 +123,8 @@ struct Kid {
     facts: Facts,
     /// The session itself was reported, not only the call that started it.
     detected: bool,
+    /// When the session last changed.
+    updated: Option<f64>,
 }
 
 /// The child sessions of a live OpenCode 1 session.
@@ -139,6 +141,16 @@ pub(super) struct Subagents {
 impl Subagents {
     pub(super) fn knows(&self, session: &str) -> bool {
         self.kids.contains_key(session)
+    }
+
+    /// Whether a subagent ended and did nothing since, as its record tells.
+    pub(super) fn is_done(&self, session: &str, info: &Value) -> bool {
+        let state = self.states.get(session);
+        state.is_some_and(|state| state.status != Status::Running)
+            && self.kids.get(session).is_some_and(|kid| {
+                let updated = info["time"]["updated"].as_f64();
+                updated.is_some() && kid.updated == updated
+            })
     }
 
     /// Where a subagent works.
@@ -180,6 +192,7 @@ impl Subagents {
             return;
         }
         let kid = self.kids.entry(id.to_owned()).or_default();
+        kid.updated = info["time"]["updated"].as_f64().or(kid.updated);
         if !std::mem::replace(&mut kid.detected, true) {
             let facts = &mut kid.facts;
             facts.agent = facts.agent.take().or_else(|| text(&info["agent"]));
@@ -350,6 +363,7 @@ impl Subagents {
                 parts: Parts::shown(child.parts.iter().cloned()),
                 facts: child.facts.clone(),
                 detected: true,
+                updated: child.updated,
             };
             self.kids.insert(id.clone(), kid);
         }
@@ -369,6 +383,7 @@ pub(super) struct Child {
     facts: Facts,
     /// The parts that the rows already show.
     parts: Vec<String>,
+    updated: Option<f64>,
 }
 
 /// Reads the child sessions below a session, whose own messages tell what they were for.
@@ -472,6 +487,7 @@ pub(super) async fn read(
                     rows: import::history(provider, &stored, images),
                 },
                 facts,
+                updated: info["time"]["updated"].as_f64(),
             });
         }
     }

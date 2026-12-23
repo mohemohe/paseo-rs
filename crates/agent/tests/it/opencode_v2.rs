@@ -31,7 +31,7 @@ if "--version" in sys.argv:
 lock = threading.RLock()
 store = json.load(open("store.json")) if os.path.exists("store.json") else {}
 active, streams, asked, answers, mcp = {}, [], {}, {}, {}
-stops, serial, plugins = {}, [len(store) * 1000], [0]
+stops, serial, plugins, shells = {}, [len(store) * 1000], [0], {}
 usage = {"input": 10, "output": 5, "reasoning": 1, "cache": {"read": 30, "write": 0}}
 
 def save():
@@ -102,6 +102,13 @@ def work(session, text):
         finish_tool(session, tool, status="error", error={"type": "aborted", "message": "Stopped"})
         message["time"]["completed"] = now()
         return end(session, "interrupted", reason="user")
+    if text == "serve":
+        # The second shell ends with its call, and the third belongs to another session.
+        for id, owner in (("sh_1", session), ("sh_2", session), ("sh_3", "other")):
+            shells[id] = {"id": id, "status": "running", "command": "npm start", "metadata": {"sessionID": owner}}
+        tool = run_tool(session, message, "shell")
+        finish_tool(session, tool, status="completed", input={"command": "npm start", "description": " Serve "},
+                    content=[], metadata={"status": "running", "shellID": "sh_1"})
     if text == "team":
         owner = new("ses")
         info = {"id": owner, "parentID": session, "title": "Look around", "agent": "look", "time": {"created": now()},
@@ -220,7 +227,13 @@ class Handler(BaseHTTPRequestHandler):
             place = query.get("location[directory]", "")
             if place == "/gone":
                 return self.answer({"_tag": "LocationNotFoundError"}, 404)
-            return self.answer({"data": [{"status": "running"}] if os.path.exists(place + "/shell") else []})
+            if self.command == "DELETE":
+                shells.pop(parts[2])
+                for stream in list(streams):
+                    stream.put({"id": "e", "type": "shell.deleted", "data": {"id": parts[2]}})
+                return self.answer(None)
+            rows = [{"status": "running"}] if os.path.exists(place + "/shell") else []
+            return self.answer({"data": rows + list(shells.values())})
         if kind == "mcp":
             return self.answer({"data": [{"name": name, "status": status} for name, status in mcp.items()]})
         if kind == "experimental":
@@ -813,4 +826,30 @@ async fn the_catalog_needs_a_connected_provider_and_a_recent_opencode() {
     assert!(error.contains("no connected providers"), "{error}");
     let error = catalog(&[("FAKE_VERSION", "2.0.9")]).await.unwrap_err();
     assert!(error.contains("2.0.10 or later"), "{error}");
+}
+
+/// The shells in the background, once they changed.
+async fn background(session: &mut ProviderSession) -> Value {
+    loop {
+        if let AgentStreamEvent::BackgroundWorkChanged { items, .. } = next(session).await {
+            return json!(items);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_shell_left_running_shows_until_it_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = ProviderSession::start_non_claude(spec(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(background(&mut session).await, json!([]));
+    send(&mut session, "serve").await;
+    let shell = json!([{"taskId": "sh_1", "kind": "shell", "description": "Serve",
+        "command": "npm start", "canStop": true}]);
+    assert_eq!(background(&mut session).await, shell);
+    turn(&mut session).await;
+    session.stop_task("sh_1").unwrap().await.unwrap();
+    assert_eq!(background(&mut session).await, json!([]));
+    session.close().await.unwrap();
 }

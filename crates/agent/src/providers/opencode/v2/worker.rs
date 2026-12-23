@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use paseo_protocol::{AgentMetric, AgentStreamEvent, AgentUsage, PermissionRequestKind};
+use paseo_protocol::{
+    AgentMetric, AgentStreamEvent, AgentUsage, PermissionRequestKind, ProviderBackgroundTask,
+};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -19,6 +21,7 @@ use super::super::subagents::{child_history, child_row};
 use super::children::{self, Children, Found};
 use super::history;
 use super::requests::{allowed, denied, dropped};
+use super::shells::Shells;
 use super::timeline::Timeline;
 use super::{End, Shared, Turn, chosen_variant, model_id, session_path};
 use crate::ChildHistoryEntry;
@@ -53,6 +56,7 @@ pub(super) async fn spawn(
         timeline: Timeline::new(servers.clone()),
         children: Children::new(servers),
         children_at: None,
+        shells: Shells::new(),
         restored: Some(restored),
         history,
         info,
@@ -69,6 +73,7 @@ pub(super) async fn spawn(
     // Paseo has the earlier rows already. A rewind can bring any of them back to the end.
     for message in history::messages(&shared.api, &shared.session).await? {
         worker.timeline.message(&message, None);
+        worker.shells.read(&message);
         worker.last_reply = opencode_tokens(&message["tokens"]).or(worker.last_reply);
     }
     let (inputs, received) = mpsc::unbounded_channel();
@@ -110,6 +115,7 @@ struct Worker {
     timeline: Timeline,
     children: Children,
     children_at: Option<Instant>,
+    shells: Shells,
     /// Takes the subagents of an earlier run, which are read once.
     restored: Option<oneshot::Sender<Vec<Found>>>,
     history: mpsc::UnboundedSender<Vec<ChildHistoryEntry>>,
@@ -148,6 +154,7 @@ impl Worker {
                     None => return,
                 },
                 () = shared.wake.notified() => {
+                    self.shells.touch();
                     self.check = true;
                     self.sync_at = Some(Instant::now());
                 }
@@ -169,7 +176,9 @@ impl Worker {
                     if recovering {
                         self.children.recover();
                         self.sync_children_soon();
+                        self.shells.touch();
                         if shared.state().turn.is_none() {
+                            self.sync_shells().await;
                             continue;
                         }
                         self.check = true;
@@ -185,6 +194,8 @@ impl Worker {
         for event in self.children.cancel(&self.shared.provider) {
             self.shared.emit(event);
         }
+        let shells = self.shells.end();
+        self.show_shells(shells);
         let turn = {
             let mut state = self.shared.state();
             state
@@ -220,6 +231,12 @@ impl Worker {
                     self.shared.state().family.insert(session.to_owned());
                     self.children.add(session, parent);
                     self.sync_children_soon();
+                }
+                return;
+            }
+            "shell.created" | "shell.exited" | "shell.deleted" => {
+                if self.shells.touch() {
+                    self.sync_soon();
                 }
                 return;
             }
@@ -473,10 +490,34 @@ impl Worker {
         })
     }
 
+    async fn sync_shells(&mut self) {
+        if !self.shells.take_changed() {
+            return;
+        }
+        match self.shared.api.listed("/shell").await {
+            Ok(shells) => {
+                let shown = self.shells.update(&self.shared.session, &shells);
+                self.show_shells(shown);
+            }
+            // The next recovery asks again.
+            Err(error) => eprintln!("OpenCode did not list the shells: {error}"),
+        }
+    }
+
+    fn show_shells(&self, items: Option<Vec<ProviderBackgroundTask>>) {
+        if let Some(items) = items {
+            self.shared.emit(AgentStreamEvent::BackgroundWorkChanged {
+                provider: self.shared.provider.clone(),
+                items,
+            });
+        }
+    }
+
     async fn sync(&mut self) -> bool {
         match self.fetch().await {
             Ok(snapshot) => {
                 self.show(snapshot);
+                self.sync_shells().await;
                 true
             }
             Err(error) => {
@@ -525,6 +566,7 @@ impl Worker {
             self.timeline.forget(&id);
         }
         for message in snapshot.messages {
+            self.shells.read(&message);
             let id = message["id"].as_str().unwrap_or_default();
             let known = self.timeline.settled.contains(id);
             for item in self.timeline.message(&message, images.as_ref()) {

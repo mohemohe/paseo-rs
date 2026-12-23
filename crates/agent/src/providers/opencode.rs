@@ -28,9 +28,12 @@ use crate::{ChildHistoryEntry, ProviderImageStore};
 use super::common::{
     STOP_PROBE_TIMEOUT, base64_encode, compaction_item, default_provider_capabilities,
     drain_into_buffer, extract_prompt_parts, is_paseo_mcp, mode_changed, new_id, reasoning_item,
-    timeline_event, todo_item, tool_call_item, turn_completed, turn_failed, turn_started,
+    timeline_event, todo_item, tool_call_item, turn_canceled, turn_completed, turn_failed,
+    turn_started,
 };
-use super::manifest::{OPENCODE_MODES, ResolvedProviderConfig, apply_merged_env};
+use super::manifest::{
+    AUTO_ACCEPT, OPENCODE_MODES, ResolvedProviderConfig, apply_merged_env, auto_accept,
+};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
 use super::stream::{StreamedText, assistant_chunk};
 
@@ -615,6 +618,8 @@ struct OpenCodeSharedState {
     active_turn_id: Option<String>,
     /// The message that started the turn.
     prompt_id: Option<String>,
+    /// An error ended the turn before its run ended, so an idle session is no news yet.
+    run_ends: bool,
     auto_accept: bool,
     commands: Vec<AgentSlashCommand>,
     parts: Parts,
@@ -707,7 +712,8 @@ impl OpenCodeAgentSession {
             system_prompt: spec.system_prompt.clone(),
             active_turn_id: None,
             prompt_id: None,
-            auto_accept: options::auto_accept(&spec.provider_options),
+            run_ends: false,
+            auto_accept: auto_accept(&spec.provider_options),
             commands,
             parts: Parts::default(),
             subagents: subagents::Subagents::default(),
@@ -716,7 +722,7 @@ impl OpenCodeAgentSession {
         }));
 
         // The first prompt has to find the stream open, or its events are lost.
-        let stream = Follower::connect(&target, &cwd).await?;
+        let stream = Follower::connect(&target).await?;
         let child = Arc::new(Mutex::new(child));
         let follower = Follower {
             target: target.clone(),
@@ -1065,9 +1071,9 @@ impl OpenCodeAgentSession {
     }
 
     pub fn apply_options(&mut self, patch: &BTreeMap<String, Value>) {
-        if patch.contains_key(options::AUTO_ACCEPT) {
+        if patch.contains_key(AUTO_ACCEPT) {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.auto_accept = options::auto_accept(patch);
+            st.auto_accept = auto_accept(patch);
         }
     }
 
@@ -1644,11 +1650,31 @@ fn handle_opencode_event(
         .or_else(|| props.pointer("/part/sessionID"))
         .or_else(|| props.pointer("/info/sessionID"))
         .and_then(Value::as_str);
-    {
+    let own = ev_sid == Some(session_id);
+    let turn = {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *st;
         let images = st.images.as_ref();
         let mut events = Vec::new();
+        let runs = own
+            && kind == "session.status"
+            && matches!(props["status"]["type"].as_str(), Some("busy" | "retry"));
+        if runs {
+            st.run_ends = false;
+        }
+        // OpenCode goes on by itself, for one when a background task is done.
+        if runs
+            && st.active_turn_id.is_none()
+            && matches!(st.process_state, ClaudeProcessState::Ready { .. })
+        {
+            let turn = new_id();
+            st.active_turn_id = Some(turn.clone());
+            st.prompt_id = None;
+            st.process_state = ClaudeProcessState::InTurn {
+                session_id: st.session_id.clone(),
+            };
+            events.push(turn_started(provider, Some(turn)));
+        }
         let other = ev_sid.filter(|session| *session != session_id);
         if st.auto_accept
             && matches!(kind, "permission.updated" | "permission.asked")
@@ -1677,45 +1703,31 @@ fn handle_opencode_event(
         for event in events {
             let _ = tx.send(event);
         }
-        if other.is_some() {
+        if !(own && matches!(kind, "session.idle" | "session.error")) {
             return None;
         }
-        if matches!(kind, "session.idle" | "session.error") {
-            st.parts.compacting = false;
+        // The next turn can have started already.
+        if std::mem::replace(&mut st.run_ends, kind == "session.error") && kind == "session.idle" {
+            return None;
         }
-    }
-
-    match kind {
-        "session.idle" => {
-            let turn_id = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let tid = st.active_turn_id.take();
-                st.process_state = ClaudeProcessState::Ready {
-                    session_id: st.session_id.clone(),
-                };
-                tid
-            };
-            let _ = tx.send(turn_completed(provider, turn_id));
-        }
-        "session.error" => {
-            let turn_id = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let tid = st.active_turn_id.take();
-                st.process_state = ClaudeProcessState::Ready {
-                    session_id: st.session_id.clone(),
-                };
-                tid
-            };
-            let error = props
-                .pointer("/error/message")
-                .or_else(|| props.pointer("/error/data/message"))
-                .and_then(Value::as_str)
-                .unwrap_or("OpenCode session error")
-                .to_owned();
-            let _ = tx.send(turn_failed(provider, turn_id, error, None));
-        }
-        _ => {}
-    }
+        st.parts.compacting = false;
+        st.process_state = ClaudeProcessState::Ready {
+            session_id: st.session_id.clone(),
+        };
+        Some(st.active_turn_id.take()?)
+    };
+    let error = &props["error"];
+    let _ = tx.send(if kind == "session.idle" {
+        turn_completed(provider, turn)
+    } else if error["name"] == "MessageAbortedError" {
+        turn_canceled(provider, turn, "interrupted")
+    } else {
+        let message = error["message"]
+            .as_str()
+            .or_else(|| error["data"]["message"].as_str());
+        let message = message.unwrap_or("OpenCode session error").to_owned();
+        turn_failed(provider, turn, message, None)
+    });
     None
 }
 
@@ -1794,6 +1806,7 @@ mod tests {
             system_prompt: None,
             active_turn_id: None,
             prompt_id: None,
+            run_ends: false,
             auto_accept: false,
             commands: Vec::new(),
             parts: Parts::default(),

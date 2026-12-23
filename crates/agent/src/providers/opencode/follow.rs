@@ -13,7 +13,8 @@ use tokio::sync::mpsc;
 use super::super::common::turn_failed;
 use super::requests::permission_path;
 use super::{
-    EventStream, HTTP_TIMEOUT, HttpTarget, OpenCodeSharedState, handle_opencode_event, url_encode,
+    EventStream, HTTP_TIMEOUT, HttpTarget, OpenCodeSharedState, handle_opencode_event, import,
+    url_encode,
 };
 use crate::session::ClaudeProcessState;
 
@@ -37,9 +38,9 @@ pub(super) struct Follower {
 }
 
 impl Follower {
-    pub(super) async fn connect(target: &HttpTarget, cwd: &str) -> Result<EventStream, String> {
-        let path = format!("/event?directory={}", url_encode(cwd));
-        tokio::time::timeout(HTTP_TIMEOUT, target.connect_sse(&path))
+    /// The events of the whole server: a subagent can work in another directory.
+    pub(super) async fn connect(target: &HttpTarget) -> Result<EventStream, String> {
+        tokio::time::timeout(HTTP_TIMEOUT, target.connect_sse("/global/event"))
             .await
             .map_err(|_| "OpenCode event stream timed out".to_owned())?
     }
@@ -49,7 +50,8 @@ impl Follower {
         loop {
             while let Some(event) = stream.next(STREAM_IDLE).await {
                 delay = FIRST_DELAY;
-                self.handle(&event);
+                let inner = Some(&event["payload"]).filter(|payload| payload["type"].is_string());
+                self.handle(inner.unwrap_or(&event));
             }
             stream = loop {
                 tokio::time::sleep(delay).await;
@@ -57,7 +59,7 @@ impl Follower {
                     return self.end(code);
                 }
                 delay = (delay * 2).min(MAX_DELAY);
-                if let Ok(stream) = Self::connect(&self.target, &self.cwd).await {
+                if let Ok(stream) = Self::connect(&self.target).await {
                     break stream;
                 }
             };
@@ -158,17 +160,50 @@ impl Follower {
                     continue;
                 }
                 let own = info["directory"].as_str().unwrap_or(&directory).to_owned();
+                let done = self.state().subagents.is_done(&id, &info);
                 self.handle(&json!({"type": "session.updated", "properties": {"info": info}}));
                 let statuses = self.get_in("/session/status", &own).await;
-                if statuses.is_ok_and(|statuses| is_idle(&statuses, &id)) {
-                    let props = json!({"sessionID": id});
-                    self.handle(&json!({"type": "session.idle", "properties": props}));
+                let idle = statuses.ok().map(|statuses| is_idle(&statuses, &id));
+                if idle != Some(true) || !done {
+                    self.repair_subagent(&info, &id, &own, idle).await;
                 }
                 directories.insert(own.clone());
                 queue.push_back((id, own));
             }
         }
         directories
+    }
+
+    /// Shows what a subagent did during the gap, and ends it when it is over. Without an answer
+    /// whether it is `idle`, its last reply tells.
+    async fn repair_subagent(&self, info: &Value, id: &str, directory: &str, idle: Option<bool>) {
+        let path = format!("/session/{}/message", url_encode(id));
+        let stored = self.get_in(&path, directory).await.unwrap_or_default();
+        let messages = import::active_messages(info, &stored);
+        for message in &messages {
+            self.show(message);
+        }
+        let mut messages = messages.iter();
+        let reply = messages.rfind(|row| row["info"]["role"] == "assistant");
+        let reply = reply.map_or(&Value::Null, |reply| &reply["info"]);
+        let error = &reply["error"];
+        if idle.unwrap_or(!error.is_null() || !reply["time"]["completed"].is_null()) {
+            // An earlier end can be another one.
+            let busy = json!({"sessionID": id, "status": {"type": "busy"}});
+            self.handle(&json!({"type": "session.status", "properties": busy}));
+            self.end_session(id, error);
+        }
+    }
+
+    fn end_session(&self, id: &str, error: &Value) {
+        let mut props = json!({"sessionID": id});
+        let kind = if error.is_null() {
+            "session.idle"
+        } else {
+            props["error"] = error.clone();
+            "session.error"
+        };
+        self.handle(&json!({"type": kind, "properties": props}));
     }
 
     /// Shows the requests that came during the gap, and takes back the answered ones.
@@ -213,6 +248,14 @@ impl Follower {
                 (state.active_turn_id.clone(), state.prompt_id.clone())
             };
             let Some(turn) = turn else {
+                // OpenCode can have gone on by itself.
+                if let Ok(statuses) = self.get("/session/status").await
+                    && !is_idle(&statuses, &self.session)
+                {
+                    let props =
+                        json!({"sessionID": self.session, "status": statuses[&self.session]});
+                    self.handle(&json!({"type": "session.status", "properties": props}));
+                }
                 return;
             };
             let Some(prompt) = prompt else {
@@ -267,18 +310,13 @@ impl Follower {
         if self.state().active_turn_id.as_deref() != Some(turn) {
             return;
         }
-        let mut props = json!({"sessionID": self.session});
-        let error = reply.map_or(&Value::Null, |reply| &reply["info"]["error"]);
-        let kind = if !sent {
-            props["error"] = json!({"message": "OpenCode did not get the prompt"});
-            "session.error"
-        } else if error.is_null() {
-            "session.idle"
+        if sent {
+            let error = reply.map_or(&Value::Null, |reply| &reply["info"]["error"]);
+            self.end_session(&self.session, error);
         } else {
-            props["error"] = error.clone();
-            "session.error"
-        };
-        self.handle(&json!({"type": kind, "properties": props}));
+            let error = json!({"message": "OpenCode did not get the prompt"});
+            self.end_session(&self.session, &error);
+        }
     }
 }
 

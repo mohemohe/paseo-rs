@@ -1000,6 +1000,7 @@ async fn adopt(
                 session_generation: old.session_generation,
                 slash_commands: session.list_commands(),
                 capabilities: Some(session.capabilities()),
+                cannot_steer: !session.can_steer(),
                 runtime_opened_at: crate::router::unix_time_ms(),
                 ..LiveAgentState::default()
             };

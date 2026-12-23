@@ -23,7 +23,9 @@ use crate::translator::ObservedUsageWindow;
 use super::acp::{AcpAgentSession, AcpFlavor};
 use super::codex::CodexAgentSession;
 use super::common::rewrite_event_provider;
-use super::manifest::{ProviderKind, codex_option_controls, opencode_option_controls};
+use super::manifest::{
+    ProviderKind, acp_option_controls, codex_option_controls, opencode_option_controls,
+};
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
 use super::opencode::v2::OpenCodeV2Session;
@@ -274,6 +276,7 @@ impl ProviderSession {
         match self {
             Self::Codex(_) => codex_option_controls(),
             Self::OpenCode(_) | Self::OpenCode2(_) => opencode_option_controls(),
+            Self::Acp(_) => acp_option_controls(),
             _ => Vec::new(),
         }
     }
@@ -400,6 +403,15 @@ impl ProviderSession {
         match self {
             Self::Codex(session) => session.runs_beside_turn(input),
             _ => false,
+        }
+    }
+
+    /// Whether the provider can take a prompt into a running turn. It can still refuse one.
+    pub fn can_steer(&self) -> bool {
+        match self {
+            Self::Acp(_) => false,
+            Self::Plugin(s) => s.can_steer(),
+            _ => true,
         }
     }
 
@@ -534,6 +546,10 @@ impl ProviderSession {
                 Ok(())
             }
             Self::OpenCode2(s) => s.apply_options(patch).await,
+            Self::Acp(s) => {
+                s.apply_options(patch);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -656,6 +672,7 @@ impl ProviderSession {
         match self {
             Self::Claude { inner, .. } => Some(Box::pin(inner.control().stop_task(task_id))),
             Self::Omp(s) => Some(Box::pin(s.stop_task(task_id))),
+            Self::OpenCode2(s) => Some(Box::pin(s.stop_task(task_id))),
             _ => None,
         }
     }
