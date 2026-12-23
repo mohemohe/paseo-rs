@@ -322,6 +322,7 @@ impl Notification {
         }
         SessionHistoryEntry {
             timestamp: timestamp(row),
+            turn_metrics: Vec::new(),
             item: AgentTimelineItem::ToolCall {
                 agent_message: None,
                 call_id: format!("task_notification_{id}"),

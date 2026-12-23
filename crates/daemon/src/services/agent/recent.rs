@@ -96,7 +96,7 @@ impl AgentService {
         providers.extend(plugins.into_iter().map(|plugin| plugin.config));
         providers.retain(|provider| {
             provider.enabled
-                && (provider.id == "claude" || supports_session_import(provider.kind))
+                && (provider.kind == ProviderKind::Claude || supports_session_import(provider.kind))
                 && options
                     .providers
                     .as_ref()
@@ -243,7 +243,7 @@ async fn list_provider(
         }
         return list_importable_sessions(provider, options).await;
     }
-    let config = claude_provider(inner).await?;
+    let config = claude_provider_for(inner, &provider.id).await?;
     let (inner, options) = (inner.clone(), options.clone());
     tokio::task::spawn_blocking(move || {
         let cwd = options.cwd.as_deref().map(Path::new);
@@ -284,9 +284,9 @@ struct Imported {
 }
 
 impl Imported {
-    fn add(&mut self, handle: &StoredHandle) {
+    fn add(&mut self, provider: &str, handle: &StoredHandle) {
         // An agent from before its provider became a plugin has the bare id.
-        let key = |id: &str| (handle.provider.clone(), bare_session_id(id.to_owned()));
+        let key = |id: &str| (provider.to_owned(), bare_session_id(id.to_owned()));
         self.sessions.insert(key(&handle.session_id));
         if let Some(native) = handle.native_id() {
             self.native.insert(key(native));
@@ -310,11 +310,11 @@ async fn imported_handles(inner: &AgentServiceInner, records: &[StoredAgentRecor
         if (!archived_foreground || state.live.get(&record.id).is_some_and(|live| live.internal))
             && let Some(handle) = record.persistence.as_option()
         {
-            imported.add(handle);
+            imported.add(&record.provider, handle);
         }
         if !archived_foreground && let Some(previous) = &record.previous_sessions {
             for handle in previous {
-                imported.add(handle);
+                imported.add(&handle.provider, handle);
             }
         }
     }

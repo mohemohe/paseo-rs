@@ -19,9 +19,10 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    assistant_message, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    map_tool_detail, new_id, permission_event, permission_is_allow, permission_updated_input,
-    reasoning_item, timeline_event, tool_call_item, turn_completed, turn_started,
+    STOP_PROBE_TIMEOUT, assistant_message, default_provider_capabilities, drain_into_buffer,
+    extract_prompt_parts, map_tool_detail, new_id, permission_event, permission_is_allow,
+    permission_updated_input, reasoning_item, timeline_event, tool_call_item, turn_completed,
+    turn_started,
 };
 use super::manifest::OMP_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
@@ -385,7 +386,29 @@ impl OmpAgentSession {
     }
 
     pub fn can_stop_runtime(&self) -> bool {
-        !matches!(self.process_state(), ClaudeProcessState::InTurn { .. })
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(st.process_state, ClaudeProcessState::InTurn { .. }) && st.pending_ui.is_empty()
+    }
+
+    pub async fn confirm_can_stop_runtime(&self) -> bool {
+        if !self.can_stop_runtime() {
+            return false;
+        }
+        // A process that already ended cannot answer.
+        if matches!(self.process_state(), ClaudeProcessState::Exited { .. }) {
+            return true;
+        }
+        let state = self
+            .rpc
+            .request(json!({ "type": "get_state" }), STOP_PROBE_TIMEOUT)
+            .await;
+        state.is_ok_and(|state| {
+            state["isSettled"] == true
+                && state["hasPendingAsyncWork"] == false
+                && state["isStreaming"] != true
+                && state["isCompacting"] != true
+                && state["queuedMessageCount"] == 0
+        })
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {

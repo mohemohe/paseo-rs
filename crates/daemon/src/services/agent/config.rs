@@ -835,7 +835,7 @@ pub(super) async fn claude_launch_for_record(
         .map(parse_claude_permission_mode)
         .transpose()
         .map_err(|error| (Reason::InvalidConfiguration, error))?;
-    let provider = claude_provider(&inner)
+    let provider = claude_provider_for(&inner, &record.provider)
         .await
         .map_err(|error| (Reason::InvalidConfiguration, error))?;
     let launch = resolve_claude_launch(&inner, &provider, record.launch_env.as_ref())

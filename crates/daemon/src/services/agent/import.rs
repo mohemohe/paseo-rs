@@ -114,6 +114,11 @@ async fn matches_for(
         if bare != handle {
             matches.extend(storage.list_by_provider_session_with_options(&provider, &bare, true)?);
         }
+        // Agents of derived Claude providers were once stored with the built-in one's handle.
+        if provider != "claude" {
+            let stored = storage.list_by_provider_session_with_options("claude", &handle, false)?;
+            matches.extend(stored.into_iter().filter(|r| r.provider == provider));
+        }
         Ok(matches)
     })
     .await
@@ -123,7 +128,7 @@ async fn matches_for(
 
 fn current(record: &StoredAgentRecord, input: &Import) -> bool {
     record.persistence.as_option().is_some_and(|p| {
-        p.provider == input.provider
+        (p.provider == input.provider || record.provider == input.provider)
             && (p.session_id == input.handle
                 || p.native_id() == Some(&input.handle)
                 || p.session_id == bare_session_id(input.handle.clone()))
@@ -137,11 +142,17 @@ async fn open_source(
     archived: Option<&StoredAgentRecord>,
 ) -> Result<Source, String> {
     let launch_env = archived.and_then(|record| record.launch_env.as_ref());
-    if input.provider == "claude" {
-        let provider = claude_provider(inner).await?;
-        if provider.enabled == Some(false) {
-            return Err("Claude provider is disabled".into());
-        }
+    let mut provider = resolve_provider(inner, &input.provider)
+        .await?
+        .filter(|provider| {
+            provider.kind == ProviderKind::Claude || supports_session_import(provider.kind)
+        })
+        .ok_or("Unsupported provider")?;
+    if !provider.enabled {
+        return Err(format!("{} provider is disabled", provider.label));
+    }
+    if provider.kind == ProviderKind::Claude {
+        let provider = claude_provider_for(inner, &provider.id).await?;
         let launch = resolve_claude_launch(inner, &provider, launch_env)?;
         let root = claude_root(&launch.env)?;
         if archived.is_none() {
@@ -155,17 +166,11 @@ async fn open_source(
         }
         return Ok(Source::Claude(root));
     }
-    let mut provider = resolve_provider(inner, &input.provider)
-        .await?
-        .filter(|provider| supports_session_import(provider.kind))
-        .ok_or("Unsupported provider")?;
-    if !provider.enabled {
-        return Err(format!("{} provider is disabled", provider.label));
-    }
     if provider.kind == ProviderKind::Plugin {
         let connection = connect_plugin_provider(inner, &provider).await?;
         let spec = ProviderLaunchSpec {
             provider_id: provider.id,
+            label: provider.label,
             kind: provider.kind,
             executable: PathBuf::new(),
             args: Vec::new(),
@@ -195,9 +200,15 @@ async fn open_source(
         .program()
         .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
     locate_executable(Path::new(program), &provider.env)?;
-    read_importable_session(&provider, &input.handle, Path::new(&input.cwd))
-        .await
-        .map(|session| Source::Other(Box::new(session)))
+    let images = config::provider_image_store(&inner.paseo_home);
+    read_importable_session(
+        &provider,
+        &input.handle,
+        Path::new(&input.cwd),
+        Some(&images),
+    )
+    .await
+    .map(|session| Source::Other(Box::new(session)))
 }
 
 async fn import(
@@ -313,10 +324,11 @@ async fn register(
             ));
         }
         record.labels.remove("paseo.parent-agent-id");
-        if input.handle.starts_with("plugin:")
-            && let StoredOptionalNullable::Value(persistence) = &mut record.persistence
-        {
-            persistence.session_id = input.handle.clone();
+        if let StoredOptionalNullable::Value(persistence) = &mut record.persistence {
+            persistence.provider.clone_from(&input.provider);
+            if input.handle.starts_with("plugin:") {
+                persistence.session_id = input.handle.clone();
+            }
         }
         record
     } else {

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::acp::AcpFlavor;
 use super::manifest::{ProviderKind, ResolvedProviderConfig};
-use crate::SessionHistoryEntry;
+use crate::{ProviderImageStore, SessionHistoryEntry};
 
 mod session_files;
 
@@ -78,21 +78,26 @@ pub async fn list_importable_sessions(
     }
 }
 
+/// `images` keeps the images that tools returned. Without it the history names them only.
 pub async fn read_importable_session(
     provider: &ResolvedProviderConfig,
     handle: &str,
     cwd: &Path,
+    images: Option<&ProviderImageStore>,
 ) -> Result<ImportedSession, String> {
     match provider.kind {
-        ProviderKind::Codex => super::codex::import::read(provider, handle, cwd).await,
+        ProviderKind::Codex => super::codex::import::read(provider, handle, cwd, images).await,
         ProviderKind::Copilot | ProviderKind::Antigravity | ProviderKind::GenericAcp => {
             super::acp::import::read(provider, handle, cwd).await
         }
-        ProviderKind::OpenCode => super::opencode::import::read(provider, handle, cwd).await,
+        ProviderKind::OpenCode => {
+            super::opencode::import::read(provider, handle, cwd, images).await
+        }
         ProviderKind::Pi | ProviderKind::Omp => {
             let (provider, handle) = (provider.clone(), handle.to_owned());
             let cwd = cwd.to_string_lossy().into_owned();
-            blocking(move || session_files::read(&provider, &handle, &cwd)).await
+            let images = images.cloned();
+            blocking(move || session_files::read(&provider, &handle, &cwd, images.as_ref())).await
         }
         ProviderKind::Claude | ProviderKind::Muse | ProviderKind::Plugin => Err(format!(
             "Provider '{}' does not support importing sessions",

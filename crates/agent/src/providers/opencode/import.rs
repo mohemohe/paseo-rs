@@ -2,14 +2,15 @@
 
 use std::path::Path;
 
-use super::super::common::compaction_item;
+use super::super::common::{assistant_message, compaction_item};
 use super::super::import::{
     ImportListOptions, ImportableSession, ImportedSession, in_directory, scan_window, text,
     timeline_item, timestamp, user_message,
 };
 use super::super::manifest::ResolvedProviderConfig;
 use super::*;
-use crate::SessionHistoryEntry;
+use crate::provider_image::Image;
+use crate::{ProviderImageStore, SessionHistoryEntry};
 
 const MIN_DIRECTORY_WINDOW: usize = 50;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -96,6 +97,7 @@ pub(crate) async fn read(
     provider: &ResolvedProviderConfig,
     handle: &str,
     cwd: &Path,
+    images: Option<&ProviderImageStore>,
 ) -> Result<ImportedSession, String> {
     let Some(server) = Server::open(provider, cwd).await? else {
         return Err("Importing OpenCode 2 sessions is not supported".to_owned());
@@ -143,11 +145,15 @@ pub(crate) async fn read(
         mode_id,
         thinking_option_id: None,
         provider_options: serde_json::Map::new(),
-        history: history(&provider.id, &messages),
+        history: history(&provider.id, &messages, images),
     })
 }
 
-fn history(provider: &str, messages: &[&Value]) -> Vec<SessionHistoryEntry> {
+fn history(
+    provider: &str,
+    messages: &[&Value],
+    images: Option<&ProviderImageStore>,
+) -> Vec<SessionHistoryEntry> {
     let mut rows = Vec::new();
     let mut hide_reply = false;
     for message in messages {
@@ -161,18 +167,13 @@ fn history(provider: &str, messages: &[&Value]) -> Vec<SessionHistoryEntry> {
                 .filter_map(|part| part["text"].as_str())
                 .collect();
             if !prompt.is_empty() {
-                rows.push(SessionHistoryEntry {
-                    timestamp: sent.clone(),
-                    item: user_message(prompt, text(&info["id"])),
-                });
+                let item = user_message(prompt, text(&info["id"]));
+                rows.push(SessionHistoryEntry::new(sent.clone(), item));
             }
             // The reply to a compaction is its summary, not part of the conversation.
             hide_reply = parts.iter().any(|part| part["type"] == "compaction");
             if hide_reply {
-                rows.push(SessionHistoryEntry {
-                    timestamp: sent,
-                    item: compaction_item(false, None),
-                });
+                rows.push(SessionHistoryEntry::new(sent, compaction_item(false, None)));
             }
             continue;
         }
@@ -190,12 +191,31 @@ fn history(provider: &str, messages: &[&Value]) -> Vec<SessionHistoryEntry> {
             };
             let started = timestamp(&time["start"]).or_else(|| sent.clone());
             if let Some(item) = part_event(provider, part).and_then(timeline_item) {
-                rows.push(SessionHistoryEntry {
-                    timestamp: started,
-                    item,
-                });
+                rows.push(SessionHistoryEntry::new(started.clone(), item));
+                rows.extend(
+                    attached_images(part, images)
+                        .map(|item| SessionHistoryEntry::new(started.clone(), item)),
+                );
             }
         }
     }
     rows
+}
+
+fn attached_images<'a>(
+    part: &'a Value,
+    images: Option<&'a ProviderImageStore>,
+) -> impl Iterator<Item = AgentTimelineItem> + 'a {
+    let state = &part["state"];
+    let files = state["attachments"]
+        .as_array()
+        .filter(|_| state["status"] == "completed");
+    files.into_iter().flatten().filter_map(move |file| {
+        let url = file["url"]
+            .as_str()
+            .filter(|url| url.starts_with("data:image/"))?;
+        Image::new(url, file["mime"].as_str())
+            .markdown(images)
+            .map(assistant_message)
+    })
 }

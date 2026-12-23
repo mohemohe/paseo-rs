@@ -11,7 +11,8 @@ use super::super::import::{
 };
 use super::super::manifest::ResolvedProviderConfig;
 use super::*;
-use crate::SessionHistoryEntry;
+use crate::provider_image::{Image, file_markdown};
+use crate::{ProviderImageStore, SessionHistoryEntry};
 
 /// Most threads belong to other directories, so a filtered listing looks further.
 const MIN_DIRECTORY_WINDOW: usize = 50;
@@ -21,6 +22,7 @@ const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
 struct Client {
     rpc: JsonRpcProcess,
     drain: tokio::task::JoinHandle<()>,
+    custom: Option<CustomModelProvider>,
 }
 
 impl Client {
@@ -39,7 +41,11 @@ impl Client {
         )
         .await?;
         let drain = tokio::spawn(async move { while incoming.recv().await.is_some() {} });
-        Ok(Self { rpc, drain })
+        Ok(Self {
+            rpc,
+            drain,
+            custom: CustomModelProvider::new(&provider.id, &provider.label, &provider.env),
+        })
     }
 
     async fn close(self) {
@@ -58,6 +64,10 @@ impl Client {
             });
             if let Some(cwd) = &options.cwd {
                 params["cwd"] = json!(cwd);
+            }
+            // Codex lists the threads of one model provider unless it is told which ones.
+            if let Some(custom) = &self.custom {
+                params["modelProviders"] = custom.providers.keys().cloned().collect();
             }
             if !cursor.is_null() {
                 params["cursor"] = cursor;
@@ -95,13 +105,18 @@ impl Client {
     }
 
     /// The thread's items in order. Codex pages them only for a paginated thread.
-    async fn history(&self, thread: &Value, id: &str) -> Result<Vec<SessionHistoryEntry>, String> {
+    async fn history(
+        &self,
+        thread: &Value,
+        id: &str,
+        images: Option<&ProviderImageStore>,
+    ) -> Result<Vec<SessionHistoryEntry>, String> {
         let mut rows = Vec::new();
         if thread["historyMode"] != "paginated" {
             let thread = self.thread(id, true).await?;
             for turn in thread["turns"].as_array().into_iter().flatten() {
                 for item in turn["items"].as_array().into_iter().flatten() {
-                    rows.extend(row(item, item, turn));
+                    rows.extend(self::rows(item, item, turn, images));
                 }
             }
             return Ok(rows);
@@ -120,7 +135,7 @@ impl Client {
                 .await
                 .map_err(|error| format!("Codex thread/items/list failed: {error}"))?;
             for entry in page["data"].as_array().into_iter().flatten() {
-                rows.extend(row(&entry["item"], entry, &Value::Null));
+                rows.extend(self::rows(&entry["item"], entry, &Value::Null, images));
             }
             cursor = page["nextCursor"].clone();
             match cursor.as_str().filter(|cursor| !cursor.is_empty()) {
@@ -165,13 +180,20 @@ pub(crate) async fn read(
     provider: &ResolvedProviderConfig,
     handle: &str,
     cwd: &Path,
+    images: Option<&ProviderImageStore>,
 ) -> Result<ImportedSession, String> {
-    let client = Client::open(provider, cwd).await?;
+    let mut client = Client::open(provider, cwd).await?;
+    let custom = client.custom.take();
     let result = async {
         let thread = client.thread(handle, false).await?;
-        let history = client.history(&thread, handle).await?;
+        let history = client.history(&thread, handle, images).await?;
         // Only a resumed thread reports the settings it last ran with.
-        let params = json!({ "threadId": handle, "excludeTurns": true });
+        let mut params = json!({ "threadId": handle, "excludeTurns": true });
+        if let Some(mut custom) = custom {
+            custom.select(text(&thread["modelProvider"]));
+            params["modelProvider"] = json!(custom.selected);
+            custom.apply(&mut params);
+        }
         let settings = client
             .rpc
             .request("thread/resume", params, HISTORY_TIMEOUT)
@@ -201,36 +223,106 @@ pub(crate) async fn read(
     })
 }
 
-fn row(item: &Value, times: &Value, turn: &Value) -> Option<SessionHistoryEntry> {
-    let prompt = item["type"] == "userMessage";
-    let mapped = match item["type"].as_str()? {
-        "userMessage" => {
+fn rows(
+    item: &Value,
+    times: &Value,
+    turn: &Value,
+    images: Option<&ProviderImageStore>,
+) -> Vec<SessionHistoryEntry> {
+    let turn_time = if item["type"] == "userMessage" {
+        "startedAt"
+    } else {
+        "completedAt"
+    };
+    let time = ["startedAtMs", "completedAtMs"]
+        .into_iter()
+        .find_map(|key| timestamp(&times[key]))
+        .or_else(|| timestamp(&turn[turn_time]))
+        .or_else(|| timestamp(&turn["startedAt"]));
+    timeline_items(item, images)
+        .into_iter()
+        .map(|item| SessionHistoryEntry::new(time.clone(), item))
+        .collect()
+}
+
+fn timeline_items(item: &Value, images: Option<&ProviderImageStore>) -> Vec<AgentTimelineItem> {
+    let id = || text(&item["id"]).unwrap_or_else(new_id);
+    let mapped = match item["type"].as_str() {
+        Some("userMessage") => {
             let parts: Vec<&str> = item["content"]
-                .as_array()?
-                .iter()
+                .as_array()
+                .into_iter()
+                .flatten()
                 .filter(|part| part["type"] == "text")
                 .filter_map(|part| part["text"].as_str())
                 .collect();
-            user_message(parts.join("\n"), text(&item["id"]))
+            Some(user_message(parts.join("\n"), text(&item["id"])))
         }
-        "plan" => tool_call_item(
-            text(&item["id"]).unwrap_or_else(new_id),
-            "plan".to_owned(),
-            ToolCallStatus::Completed,
-            ToolCallDetail::Plan {
-                text: text(&item["text"])?,
-            },
-            None,
-        ),
-        _ => map_codex_item(item, true)?,
+        Some("plan") => text(&item["text"]).map(|text| {
+            let detail = ToolCallDetail::Plan { text };
+            tool_call_item(id(), "plan".into(), ToolCallStatus::Completed, detail, None)
+        }),
+        Some("imageView") => text(&item["path"])
+            .and_then(|path| file_image(&path))
+            .map(assistant_message),
+        Some("imageGeneration") if item["status"] == "failed" => {
+            let detail = ToolCallDetail::Unknown {
+                input: json!({ "prompt": item["revisedPrompt"] }),
+                output: Value::Null,
+            };
+            let error = text(&item["failure"]["message"])
+                .unwrap_or_else(|| "Image generation failed".to_owned());
+            let status = ToolCallStatus::Failed;
+            let name = "image_generation".to_owned();
+            Some(tool_call_item(id(), name, status, detail, Some(error)))
+        }
+        Some("imageGeneration") => generated_image(item, images).map(assistant_message),
+        Some("mcpToolCall") => return mcp_call(item, images),
+        _ => map_codex_item(item, true),
     };
-    let turn_time = if prompt { "startedAt" } else { "completedAt" };
-    Some(SessionHistoryEntry {
-        timestamp: ["startedAtMs", "completedAtMs"]
-            .into_iter()
-            .find_map(|key| timestamp(&times[key]))
-            .or_else(|| timestamp(&turn[turn_time]))
-            .or_else(|| timestamp(&turn["startedAt"])),
-        item: mapped,
-    })
+    mapped.into_iter().collect()
+}
+
+fn file_image(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    path.is_absolute().then(|| file_markdown(path)).flatten()
+}
+
+/// The saved file, or the result: image data, a URL or a record of either.
+fn generated_image(item: &Value, images: Option<&ProviderImageStore>) -> Option<String> {
+    let result = &item["result"];
+    let path = [&item["savedPath"], &result["path"], &result["savedPath"]];
+    if let Some(markdown) = path.into_iter().find_map(text).and_then(|p| file_image(&p)) {
+        return Some(markdown);
+    }
+    let from_data = |data: &str| Image::new(data, result["mimeType"].as_str()).markdown(images);
+    if let Some(data) = text(&result["data"]) {
+        return from_data(&data);
+    }
+    let result = text(result).or_else(|| text(&result["url"]))?;
+    if result.starts_with("https://") || result.starts_with("http://") {
+        return Some(format!("\n\n![Image]({result})\n\n"));
+    }
+    from_data(&result)
+}
+
+/// The images of a result follow its call, which only names where they were.
+fn mcp_call(item: &Value, images: Option<&ProviderImageStore>) -> Vec<AgentTimelineItem> {
+    let blocks = item["result"]["content"].as_array();
+    let shown = blocks
+        .into_iter()
+        .flatten()
+        .filter_map(|block| Image::from_block(block)?.markdown(images))
+        .map(assistant_message);
+    let mut call = item.clone();
+    let blocks = call.pointer_mut("/result/content");
+    for block in blocks.and_then(Value::as_array_mut).into_iter().flatten() {
+        if block["type"] == "image" {
+            *block = json!({ "type": "text", "text": "[image]" });
+        }
+    }
+    map_codex_item(&call, true)
+        .into_iter()
+        .chain(shown)
+        .collect()
 }

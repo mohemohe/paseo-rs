@@ -125,7 +125,7 @@ fn reconcile(
         .ok_or("Missing agent record for rewind")?;
     let session_id =
         stored_resume_session_id(&record).ok_or("Missing Claude session for rewind")?;
-    let provider = read_claude_provider(&inner.paseo_home)?;
+    let provider = read_claude_provider_for(&inner.paseo_home, &record.provider)?;
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
     let history = paseo_agent::read_session_history(
         &claude_root(&launch.env)?,

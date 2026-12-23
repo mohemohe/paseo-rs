@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
+use paseo_protocol::{AgentMetric, AgentStreamEvent, AgentTimelineItem};
 use serde_json::{Value, json};
 
 use crate::{
@@ -32,6 +32,18 @@ pub struct PersistedSession {
 pub struct SessionHistoryEntry {
     pub timestamp: Option<String>,
     pub item: AgentTimelineItem,
+    /// What the turn that ended with this item measured.
+    pub turn_metrics: Vec<AgentMetric>,
+}
+
+impl SessionHistoryEntry {
+    pub fn new(timestamp: Option<String>, item: AgentTimelineItem) -> Self {
+        Self {
+            timestamp,
+            item,
+            turn_metrics: Vec::new(),
+        }
+    }
 }
 
 pub fn claude_config_dir() -> io::Result<PathBuf> {

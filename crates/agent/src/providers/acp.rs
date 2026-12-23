@@ -83,6 +83,8 @@ pub struct AcpAgentSession {
     bg_task: Option<tokio::task::JoinHandle<()>>,
     turn_task: Option<tokio::task::JoinHandle<()>>,
     capabilities: AgentCapabilityFlags,
+    /// Whether the agent can open its sessions again.
+    resumable: bool,
 }
 
 impl AcpAgentSession {
@@ -121,6 +123,8 @@ impl AcpAgentSession {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let supports_resume = agent_caps["sessionCapabilities"]["resume"].is_object();
+
         let mut mcp_servers = build_acp_mcp_servers(&spec);
         if spec.provider_options.get("supportsMcpServers") == Some(&Value::Bool(false)) {
             mcp_servers.clear();
@@ -147,7 +151,6 @@ impl AcpAgentSession {
         }
 
         let open_result = if let Some(resume_id) = spec.resume_session_id.as_deref() {
-            let supports_resume = agent_caps["sessionCapabilities"]["resume"].is_object();
             if !supports_load && !supports_resume {
                 rpc.close().await;
                 return Err(format!(
@@ -318,6 +321,7 @@ impl AcpAgentSession {
             bg_task: Some(bg_task),
             turn_task: None,
             capabilities: default_provider_capabilities(),
+            resumable: supports_load || supports_resume,
         };
 
         // Apply initial model / mode / thinking selection when specified.
@@ -699,7 +703,10 @@ impl AcpAgentSession {
     }
 
     pub fn can_stop_runtime(&self) -> bool {
-        !matches!(self.process_state(), ClaudeProcessState::InTurn { .. })
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        self.resumable
+            && !matches!(st.process_state, ClaudeProcessState::InTurn { .. })
+            && st.pending_permissions.is_empty()
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {

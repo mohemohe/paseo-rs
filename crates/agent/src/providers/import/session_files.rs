@@ -7,14 +7,19 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use paseo_protocol::{AgentTimelineItem, OptionalNullable, ToolCallDetail, ToolCallStatus};
+use paseo_protocol::{
+    AgentMetric, AgentTimelineItem, OptionalNullable, TodoItem, ToolCallDetail, ToolCallStatus,
+};
 use serde_json::{Value, json};
 
 use super::super::common::{
-    assistant_message, compaction_item, map_tool_detail, reasoning_item, tool_call_item,
+    assistant_message, base64_encode, compaction_item, map_tool_detail, reasoning_item, todo_item,
+    tool_call_item,
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
+use super::super::turn_metrics::ReplayedTurns;
 use super::*;
+use crate::provider_image::{Image, MAX_BYTES};
 
 const HEAD_BYTES: u64 = 64 * 1024;
 const PREVIEW_SCAN_BYTES: u64 = 1024 * 1024;
@@ -88,6 +93,7 @@ pub(super) fn read(
     provider: &ResolvedProviderConfig,
     handle: &str,
     cwd: &str,
+    images: Option<&ProviderImageStore>,
 ) -> Result<ImportedSession, String> {
     let omp = provider.kind == ProviderKind::Omp;
     let file = resolve(provider, handle, cwd)?;
@@ -109,6 +115,14 @@ pub(super) fn read(
             .rev()
             .find_map(|entry| explicit_title(entry, omp));
     }
+    let images = Images {
+        store: images,
+        blobs: if omp {
+            Some(storage(provider, Some(cwd))?.data.join("blobs"))
+        } else {
+            None
+        },
+    };
     Ok(ImportedSession {
         session_id: descriptor.session_id,
         native_handle: file.to_string_lossy().into_owned(),
@@ -117,7 +131,7 @@ pub(super) fn read(
         mode_id: None,
         thinking_option_id: descriptor.thinking,
         provider_options: serde_json::Map::new(),
-        history: history(&provider.id, &active_branch(records), omp),
+        history: history(&provider.id, &active_branch(records), omp, &images),
     })
 }
 
@@ -144,6 +158,16 @@ fn resolve(provider: &ResolvedProviderConfig, handle: &str, cwd: &str) -> Result
 }
 
 fn sessions_dir(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<PathBuf, String> {
+    storage(provider, cwd).map(|storage| storage.sessions)
+}
+
+struct Storage {
+    sessions: PathBuf,
+    /// Holds what the CLI keeps besides its settings.
+    data: PathBuf,
+}
+
+fn storage(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<Storage, String> {
     let omp = provider.kind == ProviderKind::Omp;
     let env = |key: &str| provider_env(&provider.env, key).filter(|value| !value.trim().is_empty());
     let home = env("HOME")
@@ -160,10 +184,11 @@ fn sessions_dir(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<
         // A stored handle must not depend on the directory it is resumed from.
         None => base.join(value),
     };
-    if let Some(dir) = provider.options.get("sessionDir").and_then(text) {
-        return Ok(expand(&dir));
-    }
-    let profile = if omp { omp_profile(&env)? } else { None };
+    let profile = if omp {
+        omp_profile(provider.args(), &env)?
+    } else {
+        None
+    };
     let configured = env("PI_CODING_AGENT_DIR").filter(|_| profile.is_none());
     let config_dir = if omp { ".omp" } else { ".pi" };
     let agent_dir = match &configured {
@@ -180,37 +205,58 @@ fn sessions_dir(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<
             }
         }
     };
-    if let Some(dir) = env("PI_CODING_AGENT_SESSION_DIR") {
-        return Ok(expand(&dir));
+    let mut data = agent_dir.clone();
+    if omp
+        && cfg!(unix)
+        && configured.is_none()
+        && let Some(shared) = env("XDG_DATA_HOME")
+    {
+        let mut root = PathBuf::from(shared).join("omp");
+        if let Some(profile) = &profile {
+            root = root.join("profiles").join(profile);
+        }
+        if root.exists() {
+            data = root;
+        }
     }
     let setting = |file: PathBuf| {
         let settings: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
         text(&settings["sessionDir"])
     };
-    if let Some(dir) = cwd
-        .and_then(|cwd| setting(Path::new(cwd).join(config_dir).join("settings.json")))
-        .or_else(|| setting(agent_dir.join("settings.json")))
-    {
-        return Ok(expand(&dir));
-    }
-    if omp
-        && cfg!(unix)
-        && configured.is_none()
-        && let Some(data) = env("XDG_DATA_HOME")
-    {
-        let mut root = PathBuf::from(data).join("omp");
-        if let Some(profile) = &profile {
-            root = root.join("profiles").join(profile);
-        }
-        if root.exists() {
-            return Ok(root.join("sessions"));
-        }
-    }
-    Ok(agent_dir.join("sessions"))
+    let configured_dir = provider
+        .options
+        .get("sessionDir")
+        .and_then(text)
+        .or_else(|| env("PI_CODING_AGENT_SESSION_DIR"))
+        .or_else(|| setting(Path::new(cwd?).join(config_dir).join("settings.json")))
+        .or_else(|| setting(agent_dir.join("settings.json")));
+    let sessions = match configured_dir {
+        Some(dir) => expand(&dir),
+        None => data.join("sessions"),
+    };
+    Ok(Storage { sessions, data })
 }
 
-fn omp_profile(env: &impl Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
-    let Some(profile) = env("OMP_PROFILE").or_else(|| env("PI_PROFILE")) else {
+/// The profile of the command's own arguments, or else of its environment.
+fn omp_profile(
+    args: &[String],
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, String> {
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    let mut chosen = None;
+    while let Some(arg) = args.next() {
+        let value = if arg == "--profile" {
+            args.next().filter(|value| !value.starts_with('-')).cloned()
+        } else if let Some(value) = arg.strip_prefix("--profile=") {
+            Some(value.to_owned())
+        } else {
+            continue;
+        };
+        let value = value.filter(|value| !value.trim().is_empty());
+        chosen = Some(value.ok_or("--profile requires a profile name")?);
+    }
+    let profile = chosen.or_else(|| env("OMP_PROFILE").or_else(|| env("PI_PROFILE")));
+    let Some(profile) = profile else {
         return Ok(None);
     };
     let profile = profile.trim();
@@ -443,8 +489,41 @@ struct OpenCall {
     args: Value,
 }
 
+/// Where the images of tool results go, and where OMP keeps the ones it took out of the file.
+struct Images<'a> {
+    store: Option<&'a ProviderImageStore>,
+    blobs: Option<PathBuf>,
+}
+
+impl Images<'_> {
+    fn markdown(&self, block: &Value) -> Option<String> {
+        let image = Image::from_block(block)?;
+        let Some(hash) = image.data().strip_prefix("blob:sha256:") else {
+            return image.markdown(self.store);
+        };
+        let plain = hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let blob = self.blobs.as_ref().filter(|_| plain)?.join(hash);
+        let bytes = File::open(blob).ok().and_then(|file| {
+            let data = file.metadata().ok()?;
+            let readable = data.is_file() && data.len() <= MAX_BYTES as u64;
+            let mut bytes = Vec::new();
+            readable.then(|| file.take(MAX_BYTES as u64).read_to_end(&mut bytes).ok())??;
+            Some(bytes)
+        });
+        match bytes {
+            Some(bytes) => {
+                let data = base64_encode(&bytes);
+                Image::new(&data, block["mimeType"].as_str()).markdown(self.store)
+            }
+            None => image.markdown(None),
+        }
+    }
+}
+
 struct Replay<'a> {
     provider: &'a str,
+    images: &'a Images<'a>,
+    turns: ReplayedTurns,
     rows: Vec<SessionHistoryEntry>,
     open: Vec<OpenCall>,
     time: Option<String>,
@@ -452,10 +531,14 @@ struct Replay<'a> {
 
 impl Replay<'_> {
     fn push(&mut self, item: AgentTimelineItem) {
-        self.rows.push(SessionHistoryEntry {
-            timestamp: self.time.clone(),
-            item,
-        });
+        self.rows
+            .push(SessionHistoryEntry::new(self.time.clone(), item));
+    }
+
+    fn finish_turn(&mut self, metrics: Vec<AgentMetric>) {
+        if let Some(row) = self.rows.last_mut().filter(|_| !metrics.is_empty()) {
+            row.turn_metrics = metrics;
+        }
     }
 
     fn finish_call(&mut self, id: &str, name: &str, output: String, failed: bool) {
@@ -490,6 +573,8 @@ impl Replay<'_> {
     }
 
     fn message(&mut self, message: &Value, entry_id: Option<&str>) {
+        let closed = self.turns.observe(message);
+        self.finish_turn(closed);
         let content = &message["content"];
         match message["role"].as_str().unwrap_or_default() {
             "user" => {
@@ -529,8 +614,26 @@ impl Replay<'_> {
             "toolResult" => {
                 let id = message["toolCallId"].as_str().unwrap_or("tool");
                 let name = message["toolName"].as_str().unwrap_or("tool");
-                let output = content_text(content, "\n");
+                let blocks: &[Value] = content.as_array().map_or(&[], Vec::as_slice);
+                let output = if blocks.is_empty() {
+                    content_text(content, "\n")
+                } else {
+                    let texts: Vec<&str> = blocks
+                        .iter()
+                        .filter_map(|block| match block["type"].as_str()? {
+                            "text" => block["text"].as_str(),
+                            "image" => Some("[image]"),
+                            _ => None,
+                        })
+                        .collect();
+                    texts.join("\n")
+                };
                 self.finish_call(id, name, output, message["isError"] == true);
+                for block in blocks {
+                    if let Some(image) = self.images.markdown(block) {
+                        self.push(assistant_message(image));
+                    }
+                }
             }
             "bashExecution" => {
                 let status = if message["cancelled"] == true {
@@ -564,9 +667,16 @@ impl Replay<'_> {
     }
 }
 
-fn history(provider: &str, branch: &[Value], omp: bool) -> Vec<SessionHistoryEntry> {
+fn history(
+    provider: &str,
+    branch: &[Value],
+    omp: bool,
+    images: &Images<'_>,
+) -> Vec<SessionHistoryEntry> {
     let mut replay = Replay {
         provider,
+        images,
+        turns: ReplayedTurns::new(omp),
         rows: Vec::new(),
         open: Vec::new(),
         time: None,
@@ -587,5 +697,42 @@ fn history(provider: &str, branch: &[Value], omp: bool) -> Vec<SessionHistoryEnt
         }
     }
     replay.settle_calls();
+    let closed = replay.turns.end();
+    replay.finish_turn(closed);
+    if omp && let Some(items) = omp_todos(branch) {
+        // The list has no record of its own, so it takes the time of the last row.
+        replay.time = replay.rows.last().and_then(|row| row.timestamp.clone());
+        replay.push(AgentTimelineItem::Todo { items });
+    }
     replay.rows
+}
+
+/// The todo list as OMP last left it (upstream `readOmpHistoryTodoState`).
+fn omp_todos(branch: &[Value]) -> Option<Vec<TodoItem>> {
+    let message = branch
+        .iter()
+        .rev()
+        .map(|entry| &entry["message"])
+        .find(|message| message["role"] == "toolResult" && message["toolName"] == "todo")?;
+    let tasks: Vec<&Value> = message["details"]["phases"]
+        .as_array()?
+        .iter()
+        .filter_map(|phase| phase["tasks"].as_array())
+        .flatten()
+        .collect();
+    let items = tasks
+        .iter()
+        .filter(|task| task["status"] != "abandoned")
+        .filter_map(|task| {
+            let status = task["status"].as_str()?;
+            let content = task["content"].as_str()?;
+            let text = match (status, text(&task["blocker"])) {
+                ("blocked", Some(blocker)) => format!("{content} (blocked: {blocker})"),
+                ("blocked", None) => format!("{content} (blocked)"),
+                _ => content.to_owned(),
+            };
+            Some(todo_item(text, status, None))
+        })
+        .collect();
+    (!tasks.is_empty()).then_some(items)
 }

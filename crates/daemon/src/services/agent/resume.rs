@@ -292,7 +292,7 @@ pub(super) async fn hydrate_timeline(
     if !is_claude_record(inner, record).await {
         return timeline_size(inner, &record.id).await;
     }
-    let provider = claude_provider(inner).await?;
+    let provider = claude_provider_for(inner, &record.provider).await?;
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
     hydrate_from_root(inner, record, claude_root(&launch.env)).await
 }
@@ -361,10 +361,7 @@ pub(super) async fn stage_history(
     let cwd = PathBuf::from(&record.cwd);
     let images = super::config::provider_image_store(&inner.paseo_home);
     let session_id = stored_resume_session_id(record);
-    let provider = match &source {
-        HistorySource::Claude(_) => "claude".to_owned(),
-        HistorySource::Read(_) => record.provider.clone(),
-    };
+    let provider = record.provider.clone();
     with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
         let head = backend.head(&scope).map_err(|e| e.to_string())?;
@@ -442,6 +439,10 @@ fn replay_entries(
         );
         entry.provider = Some(provider.to_owned());
         entry.timestamp = event.timestamp;
+        if !event.turn_metrics.is_empty() {
+            let metrics = serde_json::to_value(&event.turn_metrics);
+            entry.turn_metrics = Some(metrics.map_err(|error| error.to_string())?);
+        }
         if let AgentTimelineItem::UserMessage { message_id, .. } = event.item {
             entry.provider_message_id = message_id;
         }
@@ -519,15 +520,19 @@ pub(super) async fn publish_append(
 
 async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Result<bool, String> {
     let record = load_agent_record(inner, agent_id).await?;
+    if !is_claude_record(inner, &record).await {
+        return Ok(false);
+    }
     let Some(session_id) = stored_resume_session_id(&record) else {
         return Ok(false);
     };
-    let provider = claude_provider(inner).await?;
+    let provider = claude_provider_for(inner, &record.provider).await?;
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
     let root = claude_root(&launch.env)?;
     let scope = TimelineScope::root(agent_id);
     let cwd = PathBuf::from(&record.cwd);
     let images = super::config::provider_image_store(&inner.paseo_home);
+    let entry_provider = record.provider.clone();
     let (diverged, commit) = with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
         let head = backend
@@ -538,15 +543,15 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
             return Ok((false, None));
         }
         let (history, children) = read_history(&images, &root, &session_id, &cwd)?;
-        let (diverged, commit) =
-            reconcile_entries(&backend, &scope, &head, replay_entries(history, "claude")?)?;
+        let entries = replay_entries(history, &entry_provider)?;
+        let (diverged, commit) = reconcile_entries(&backend, &scope, &head, entries)?;
         Ok((diverged, commit.map(|commit| (commit, children))))
     })
     .await?;
     let Some((commit, children)) = commit else {
         return Ok(diverged);
     };
-    publish_append(inner, agent_id, "claude", commit).await?;
+    publish_append(inner, agent_id, &record.provider, commit).await?;
     provider_work::apply_history(inner, &record, children).await;
     if let Some((record, ())) = update_activity(inner, agent_id, |record| {
         record.updated_at = workspace_actions::next_updated_at(record);

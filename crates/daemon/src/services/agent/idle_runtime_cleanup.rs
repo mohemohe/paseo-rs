@@ -1,4 +1,4 @@
-//! Release idle Claude processes without closing their durable agents.
+//! Release idle provider processes without closing their durable agents.
 use super::*;
 use crate::router::unix_time_ms;
 use crate::services::workspace::iso8601_to_unix_ms;
@@ -371,11 +371,7 @@ async fn snapshot<T>(
             busy.insert(id.clone());
             continue;
         };
-        let plugin_session = stored_provider_handle(record)
-            .map(|handle| handle.session_id.clone())
-            .filter(|id| id.starts_with("plugin:"));
-        let eligible = (record.provider == "claude" || plugin_session.is_some())
-            && record.last_status == paseo_core::agent_storage::AgentStatus::Idle
+        let eligible = record.last_status == paseo_core::agent_storage::AgentStatus::Idle
             && record.archived_at.as_option().is_none()
             && record.internal != Some(true)
             && !live.internal
@@ -396,7 +392,7 @@ async fn snapshot<T>(
                     generation: handle.generation,
                     opened_at: live.runtime_opened_at,
                 },
-                session_id: stored_resume_session_id(record).or(plugin_session),
+                session_id: stored_resume_session_id(record),
                 updated_at: iso8601_to_unix_ms(&record.updated_at).unwrap_or(i64::MAX),
                 eligible,
             },
@@ -548,18 +544,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_saved_plugin_session_is_collected() {
+    async fn only_a_session_that_can_be_resumed_is_collected() {
         let home = tempfile::tempdir().unwrap();
         let inner = test_inner(home.path(), default_agent_resumer());
         let mut actor = register(&inner, ID, None).await;
         let enabled = watch::Sender::new(true);
-        for (handle, collected) in [("saved-1", false), (r#"plugin:{"version":1}"#, true)] {
+        for (provider, handle, collected) in [
+            ("codex", "saved-1", false),
+            ("example", "saved-1", true),
+            ("example", r#"plugin:{"version":1}"#, true),
+        ] {
             inner
                 .storage
                 .update_with(ID, |record| {
                     record.provider = "example".into();
                     record.persistence =
-                        StoredOptionalNullable::Value(StoredHandle::new("example", handle));
+                        StoredOptionalNullable::Value(StoredHandle::new(provider, handle));
                 })
                 .unwrap();
             let mut protection = Protection::new();

@@ -32,6 +32,7 @@ fn spec(
 ) -> ProviderLaunchSpec {
     ProviderLaunchSpec {
         provider_id: provider_id.to_owned(),
+        label: "Test".to_owned(),
         kind,
         executable,
         args: args.iter().map(|s| (*s).to_owned()).collect(),
@@ -625,4 +626,87 @@ for line in sys.stdin:
     session.close().await.unwrap();
     assert!(saw_text, "expected muse assistant message");
     assert!(saw_done, "expected muse turn completed");
+}
+
+/// Codex keeps the terminals of finished commands, and an idle stop would end them.
+#[tokio::test]
+async fn codex_can_stop_only_without_terminals_in_any_loaded_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params", {})
+    result = {}
+    if method == "thread/start":
+        result = {"thread": {"id": "root"}}
+    elif method == "thread/loaded/list":
+        result = {"data": ["root", "child"]}
+    elif method == "thread/backgroundTerminals/list":
+        busy = params["threadId"] == "child" and os.path.exists("busy")
+        result = {"data": [{}] if busy else [], "nextCursor": None}
+    if "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#,
+    );
+    let start = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    let mut session = CodexAgentSession::start(start).await.unwrap();
+    assert!(session.confirm_can_stop_runtime().await);
+    fs::write(dir.path().join("busy"), "").unwrap();
+    assert!(!session.confirm_can_stop_runtime().await);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn opencode_can_stop_only_when_its_subagents_and_terminals_are_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-opencode",
+        r#"#!/usr/bin/env python3
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+if "--version" in sys.argv:
+    print("1.4.0")
+    sys.exit()
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def answer(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_POST(self):
+        self.answer({"id": "root"})
+    def do_GET(self):
+        url = urlparse(self.path)
+        other = parse_qs(url.query).get("directory") == ["/other"]
+        if url.path == "/session/status":
+            self.answer({"child": {"type": "busy"}} if other and os.path.exists("busy") else {"root": {"type": "idle"}})
+        elif url.path == "/pty":
+            self.answer([{"status": "running"}] if os.path.exists("terminal") else [{"status": "exited"}])
+        elif url.path == "/session/root/children":
+            self.answer([{"id": "child", "directory": "/other"}])
+        else:
+            self.answer([])
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).serve_forever()
+"#,
+    );
+    let start = spec("opencode", ProviderKind::OpenCode, script, &[], dir.path());
+    let mut session = OpenCodeAgentSession::start(start).await.unwrap();
+    assert!(session.confirm_can_stop_runtime().await);
+    for name in ["busy", "terminal"] {
+        let file = dir.path().join(name);
+        fs::write(&file, "").unwrap();
+        assert!(!session.confirm_can_stop_runtime().await, "{name}");
+        fs::remove_file(file).unwrap();
+    }
+    session.close().await.unwrap();
 }

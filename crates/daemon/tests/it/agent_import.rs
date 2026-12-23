@@ -10,6 +10,7 @@ use std::{
 use crate::workspace_rpc::{Client, start};
 use paseo_agent::claude_project_dir;
 use paseo_core::{
+    agent_storage::AgentStorage,
     database::open_paseo_database,
     timeline::{TIMELINE_SCHEMA, TimelineScope, create_sqlite_timeline_backend},
 };
@@ -347,6 +348,69 @@ async fn import_seeds_history_hides_active_handle_and_continues_on_next_prompt()
     );
     assert_eq!(recorded_user_prompts(&f.record), ["Continue"]);
     f.daemon.shutdown().await.unwrap();
+}
+
+/// A provider that extends Claude keeps its sessions under its own settings.
+#[tokio::test]
+async fn a_derived_claude_lists_imports_and_resumes_its_own_sessions() {
+    let mut f = Fixture::new().await;
+    let work = f.home.path().join("work");
+    fs::rename(f.home.path().join("claude"), &work).unwrap();
+    let path = f.home.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["agents"]["providers"]["work"] =
+        json!({"extends":"claude","label":"Work","env":{"CLAUDE_CONFIG_DIR":work}});
+    fs::write(&path, config.to_string()).unwrap();
+
+    let page = f.list(json!({})).await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{page}");
+    assert_eq!(entries[0]["providerId"], "work");
+    assert_eq!(entries[0]["providerHandleId"], SESSION);
+    let request = json!({"type":"import_agent_request","providerId":"work",
+        "providerHandleId":SESSION,"cwd":f.cwd});
+    let reply = f.client.request(request.clone(), "status").await;
+    f.check_history(&reply, 3).await;
+    assert_eq!(reply["agent"]["provider"], "work");
+    assert_eq!(f.list(json!({})).await["entries"], json!([]));
+
+    // An older version stored the agent with the built-in provider's handle.
+    let id = &reply["agentId"];
+    let archive = json!({"type":"archive_agent_request","agentId":id});
+    f.client.request(archive, "agent_archived").await;
+    f.daemon.shutdown().await.unwrap();
+    let storage = AgentStorage::new(f.home.path().join("agents"));
+    let mut record = storage.get(id.as_str().unwrap()).unwrap().unwrap();
+    let paseo_core::storage_json::OptionalNullable::Value(handle) = &mut record.persistence else {
+        panic!("no handle");
+    };
+    assert_eq!(handle.provider, "work");
+    handle.provider = "claude".into();
+    storage.upsert(record).unwrap();
+    f.daemon = start(f.home.path()).await;
+    f.client = Client::connect(&f.daemon, None).await;
+    let again = f.client.request(request, "status").await;
+    f.check_history(&again, 3).await;
+    assert_eq!(again["agentId"], *id);
+    assert_eq!(again["agent"]["persistence"]["provider"], "work");
+
+    let send = json!({"type":"send_agent_message_request","agentId":id,"text":"Continue"});
+    // The second prompt goes to the session as the live agent stored it.
+    for restart in [false, true] {
+        if restart {
+            f.daemon.shutdown().await.unwrap();
+            f.daemon = start(f.home.path()).await;
+            f.client = Client::connect(&f.daemon, None).await;
+            fs::remove_file(f.record.join("argv.json")).unwrap();
+        }
+        let ack = f
+            .client
+            .request(send.clone(), "send_agent_message_response")
+            .await;
+        assert_eq!(ack["accepted"], true, "{ack}");
+        let argv = recorded_argv(&f.record);
+        assert_eq!(flag_value(&argv, "--resume"), Some(SESSION), "{argv:?}");
+    }
 }
 
 async fn check_imported_child(client: &mut Client, id: &Value) {

@@ -972,7 +972,7 @@ impl Replay {
             .into_iter()
             .filter_map(|(item, timestamp)| {
                 let item = timeline_item(&mut texts, &item).ok().flatten()?;
-                Some(SessionHistoryEntry { timestamp, item })
+                Some(SessionHistoryEntry::new(timestamp, item))
             })
             .collect()
     }

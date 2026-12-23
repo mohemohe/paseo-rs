@@ -33,6 +33,7 @@ impl Provider {
 fn spec() -> ProviderLaunchSpec {
     ProviderLaunchSpec {
         provider_id: "example".to_owned(),
+        label: "Test".to_owned(),
         kind: ProviderKind::Plugin,
         executable: PathBuf::new(),
         args: Vec::new(),

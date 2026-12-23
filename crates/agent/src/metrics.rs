@@ -72,7 +72,7 @@ impl ClaudeResultMeter {
     }
 }
 
-fn amount(value: Option<&Value>) -> Option<f64> {
+pub(crate) fn amount(value: Option<&Value>) -> Option<f64> {
     // Normalize negative zero so it formats as "0", as in JavaScript.
     value?
         .as_f64()
@@ -80,7 +80,7 @@ fn amount(value: Option<&Value>) -> Option<f64> {
         .map(f64::abs)
 }
 
-fn metric(label: &str, value: String) -> AgentMetric {
+pub(crate) fn metric(label: &str, value: String) -> AgentMetric {
     AgentMetric {
         label: label.to_owned(),
         value,
@@ -88,7 +88,7 @@ fn metric(label: &str, value: String) -> AgentMetric {
     }
 }
 
-fn format_duration(ms: f64) -> String {
+pub(crate) fn format_duration(ms: f64) -> String {
     if ms > 0.0 && ms < 50.0 {
         return "<0.1s".to_owned();
     }
@@ -100,7 +100,7 @@ fn format_duration(ms: f64) -> String {
     format!("{}m {}s", (seconds / 60.0).floor(), seconds % 60.0)
 }
 
-fn format_tokens(tokens: f64) -> String {
+pub(crate) fn format_tokens(tokens: f64) -> String {
     let count = tokens.round();
     if count < 1000.0 {
         return count.to_string();
@@ -113,7 +113,7 @@ fn format_tokens(tokens: f64) -> String {
     }
 }
 
-fn format_cost(usd: f64) -> String {
+pub(crate) fn format_cost(usd: f64) -> String {
     if usd < 0.0005 {
         return "<$0.001".to_owned();
     }

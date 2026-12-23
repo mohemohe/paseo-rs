@@ -107,7 +107,14 @@ pub(crate) struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    fn from_block(block: &'a Value) -> Option<Self> {
+    pub(crate) fn new(data: &'a str, mime: Option<&'a str>) -> Self {
+        Self {
+            data: data.trim(),
+            mime,
+        }
+    }
+
+    pub(crate) fn from_block(block: &'a Value) -> Option<Self> {
         if block["type"] != "image" {
             return None;
         }
@@ -122,6 +129,10 @@ impl<'a> Image<'a> {
             data: data.as_str()?.trim(),
             mime: mime.as_str(),
         })
+    }
+
+    pub(crate) fn data(&self) -> &'a str {
+        self.data
     }
 
     pub(crate) fn markdown(self, store: Option<&ProviderImageStore>) -> Option<String> {
@@ -242,7 +253,7 @@ impl<I: Iterator<Item = u8>> Read for DecodedImage<I> {
     }
 }
 
-fn file_markdown(path: &Path) -> Option<String> {
+pub(crate) fn file_markdown(path: &Path) -> Option<String> {
     let path = path.to_str()?;
     #[cfg(windows)]
     let normalized = path.replace('\\', "/");

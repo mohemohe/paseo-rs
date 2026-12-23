@@ -65,10 +65,8 @@ impl Translator {
         for event in events {
             if let AgentStreamEvent::Timeline { item, .. } = event {
                 for item in envelope::project(*item) {
-                    self.entries.push(SessionHistoryEntry {
-                        timestamp: timestamp.clone(),
-                        item,
-                    });
+                    self.entries
+                        .push(SessionHistoryEntry::new(timestamp.clone(), item));
                 }
             }
         }

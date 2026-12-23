@@ -4952,7 +4952,8 @@ fn stored_resume_session_id(record: &StoredAgentRecord) -> Option<String> {
     record
         .persistence
         .as_option()
-        .filter(|handle| handle.provider == "claude")
+        // Agents of derived Claude providers were once stored with the built-in one's handle.
+        .filter(|handle| handle.provider == "claude" || handle.provider == record.provider)
         .map(|handle| handle.session_id.trim().to_owned())
         .filter(|session_id| !session_id.is_empty())
 }
@@ -6531,51 +6532,57 @@ async fn claude_provider_for(
 ) -> Result<paseo_core::config::ProviderOverride, String> {
     let home = inner.paseo_home.clone();
     let id = provider_id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let overrides = read_provider_overrides(&home)?;
-        if id == "claude" {
-            return Ok(overrides.get("claude").cloned().unwrap_or_default());
+    tokio::task::spawn_blocking(move || read_claude_provider_for(&home, &id))
+        .await
+        .map_err(|error| format!("config read task failed: {error}"))?
+}
+
+/// The settings of the built-in Claude provider, or of one that extends it.
+fn read_claude_provider_for(
+    home: &Path,
+    id: &str,
+) -> Result<paseo_core::config::ProviderOverride, String> {
+    let overrides = read_provider_overrides(home)?;
+    if id == "claude" {
+        return Ok(overrides.get("claude").cloned().unwrap_or_default());
+    }
+    let mut merged = overrides.get("claude").cloned().unwrap_or_default();
+    if let Some(derived) = overrides.get(id) {
+        if derived.command.is_some() {
+            merged.command = derived.command.clone();
         }
-        let mut merged = overrides.get("claude").cloned().unwrap_or_default();
-        if let Some(derived) = overrides.get(&id) {
-            if derived.command.is_some() {
-                merged.command = derived.command.clone();
-            }
-            if let Some(extra_env) = &derived.env {
-                merged
-                    .env
-                    .get_or_insert_with(BTreeMap::new)
-                    .extend(extra_env.clone());
-            }
-            if derived.options.is_some() {
-                merged.options = derived.options.clone();
-            }
-            if derived.params.is_some() {
-                merged.params = derived.params.clone();
-            }
-            if derived.models.is_some() {
-                merged.models = derived.models.clone();
-            }
-            if derived.additional_models.is_some() {
-                merged.additional_models = derived.additional_models.clone();
-            }
-            if derived.shown_models.is_some() {
-                merged.shown_models = derived.shown_models.clone();
-            }
-            if let Some(extra_tools) = &derived.disallowed_tools {
-                merged
-                    .disallowed_tools
-                    .get_or_insert_with(Vec::new)
-                    .extend(extra_tools.clone());
-            }
-            if derived.enabled.is_some() {
-                merged.enabled = derived.enabled;
-            }
+        if let Some(extra_env) = &derived.env {
+            merged
+                .env
+                .get_or_insert_with(BTreeMap::new)
+                .extend(extra_env.clone());
         }
-        Ok(merged)
-    })
-    .await
-    .map_err(|error| format!("config read task failed: {error}"))?
+        if derived.options.is_some() {
+            merged.options = derived.options.clone();
+        }
+        if derived.params.is_some() {
+            merged.params = derived.params.clone();
+        }
+        if derived.models.is_some() {
+            merged.models = derived.models.clone();
+        }
+        if derived.additional_models.is_some() {
+            merged.additional_models = derived.additional_models.clone();
+        }
+        if derived.shown_models.is_some() {
+            merged.shown_models = derived.shown_models.clone();
+        }
+        if let Some(extra_tools) = &derived.disallowed_tools {
+            merged
+                .disallowed_tools
+                .get_or_insert_with(Vec::new)
+                .extend(extra_tools.clone());
+        }
+        if derived.enabled.is_some() {
+            merged.enabled = derived.enabled;
+        }
+    }
+    Ok(merged)
 }
 
 async fn is_claude_record(inner: &AgentServiceInner, record: &StoredAgentRecord) -> bool {
@@ -6666,6 +6673,7 @@ async fn start_non_claude_for_record(
     }
     let spec = ProviderLaunchSpec {
         provider_id: provider.id.clone(),
+        label: provider.label.clone(),
         kind: provider.kind,
         executable,
         args: provider.args().to_vec(),
@@ -8585,14 +8593,9 @@ async fn publish_session_event(
             agent_id,
             status,
             persistence_session_id.map(|id| {
-                // Only plugin providers report a handle that is not Claude's.
                 let provider = match &event {
-                    AgentStreamEvent::ThreadStarted { provider, .. }
-                        if id.starts_with("plugin:") =>
-                    {
-                        provider.clone()
-                    }
-                    _ => "claude".to_owned(),
+                    AgentStreamEvent::ThreadStarted { provider, .. } => provider.as_str(),
+                    _ => "claude",
                 };
                 StoredHandle::new(provider, id)
             }),

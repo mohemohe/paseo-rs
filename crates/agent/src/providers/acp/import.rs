@@ -389,10 +389,7 @@ impl Conversation {
         }
         self.rows
             .into_iter()
-            .map(|item| SessionHistoryEntry {
-                timestamp: None,
-                item,
-            })
+            .map(|item| SessionHistoryEntry::new(None, item))
             .collect()
     }
 }

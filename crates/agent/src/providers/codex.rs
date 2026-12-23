@@ -1,6 +1,6 @@
 //! Codex app-server JSON-RPC 2.0 backend.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,10 +19,10 @@ use crate::prompt::ClaudePromptInput;
 use crate::session::ClaudeProcessState;
 
 use super::common::{
-    assistant_message, compaction_item, default_provider_capabilities, drain_into_buffer,
-    extract_prompt_parts, mode_changed, new_id, permission_event, permission_is_allow,
-    permission_updated_input, reasoning_item, timeline_event, todo_item, tool_call_item,
-    turn_canceled, turn_completed, turn_failed, turn_started,
+    STOP_PROBE_TIMEOUT, assistant_message, compaction_item, default_provider_capabilities,
+    drain_into_buffer, extract_prompt_parts, mode_changed, new_id, permission_event,
+    permission_is_allow, permission_updated_input, reasoning_item, timeline_event, todo_item,
+    tool_call_item, turn_canceled, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::CODEX_MODES;
 use super::session::{ObservedAccountUsage, ProviderCatalogData, ProviderLaunchSpec};
@@ -101,6 +101,8 @@ impl CodexAgentSession {
             .get("plan_mode")
             .and_then(Value::as_bool);
 
+        let custom = CustomModelProvider::new(&spec.provider_id, &spec.label, &spec.env);
+
         let response = if let Some(thread_id) = spec.resume_session_id.as_deref() {
             let mut params = json!({
                 "threadId": thread_id,
@@ -115,6 +117,12 @@ impl CodexAgentSession {
                 params["serviceTier"] = Value::String(tier.clone());
             }
             apply_mcp_servers(&mut params, &spec.mcp_servers);
+            if let Some(mut custom) = custom {
+                let saved = saved_model_provider(&rpc, thread_id).await;
+                custom.select(saved);
+                params["modelProvider"] = json!(custom.selected);
+                custom.apply(&mut params);
+            }
             match rpc.request("thread/resume", params, INIT_TIMEOUT).await {
                 Ok(res) => res,
                 Err(e) => {
@@ -138,6 +146,9 @@ impl CodexAgentSession {
                 params["serviceTier"] = Value::String(tier.clone());
             }
             apply_mcp_servers(&mut params, &spec.mcp_servers);
+            if let Some(custom) = custom {
+                custom.apply(&mut params);
+            }
             match rpc.request("thread/start", params, INIT_TIMEOUT).await {
                 Ok(res) => res,
                 Err(e) => {
@@ -449,7 +460,43 @@ impl CodexAgentSession {
     }
 
     pub fn can_stop_runtime(&self) -> bool {
-        !matches!(self.process_state(), ClaudeProcessState::InTurn { .. })
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(st.process_state, ClaudeProcessState::InTurn { .. })
+            && st.pending_permissions.is_empty()
+    }
+
+    /// A command can leave a terminal running after its turn, in any thread Codex has loaded.
+    /// An app-server that cannot tell keeps running.
+    pub async fn confirm_can_stop_runtime(&self) -> bool {
+        if !self.can_stop_runtime() {
+            return false;
+        }
+        if matches!(self.process_state(), ClaudeProcessState::Exited { .. }) {
+            return true;
+        }
+        self.has_no_terminals().await.unwrap_or(false)
+    }
+
+    async fn has_no_terminals(&self) -> Option<bool> {
+        let request = async |method: &str, params: Value| {
+            self.rpc
+                .request(method, params, STOP_PROBE_TIMEOUT)
+                .await
+                .ok()
+        };
+        let loaded = request("thread/loaded/list", json!({})).await?;
+        let mut threads = BTreeSet::from([self.session_id()?]);
+        for id in loaded["data"].as_array()? {
+            threads.insert(id.as_str()?.to_owned());
+        }
+        for thread in threads {
+            let params = json!({ "threadId": thread });
+            let page = request("thread/backgroundTerminals/list", params).await?;
+            if !page["data"].as_array()?.is_empty() || !page["nextCursor"].is_null() {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
@@ -636,6 +683,78 @@ fn apply_mcp_servers(params: &mut Value, servers: &BTreeMap<String, Value>) {
             .collect()
     };
     params["config"] = Value::Object(config);
+}
+
+const BUILTIN_MODEL_PROVIDERS: &[&str] = &[
+    "openai",
+    "ollama",
+    "lmstudio",
+    "amazon-bedrock",
+    "amazon-bedrock-runtime",
+    "gcp",
+];
+
+/// The model provider of a derived provider with its own endpoint (upstream
+/// `buildCodexCustomProviderConfig`).
+struct CustomModelProvider {
+    selected: String,
+    /// The id for new threads, and the one that older versions gave theirs.
+    providers: Map<String, Value>,
+}
+
+impl CustomModelProvider {
+    fn new(id: &str, label: &str, env: &BTreeMap<String, String>) -> Option<Self> {
+        if id == "codex" {
+            return None;
+        }
+        let url = env.get("OPENAI_BASE_URL")?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let url = url.trim_end_matches('/');
+        let suffix = if url.ends_with("/v1") { "" } else { "/v1" };
+        let mut config = json!({
+            "name": label,
+            "base_url": format!("{url}{suffix}"),
+            "wire_api": "responses",
+        });
+        if env
+            .get("OPENAI_API_KEY")
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            config["env_key"] = json!("OPENAI_API_KEY");
+            config["requires_openai_auth"] = json!(false);
+        }
+        // Provider ids have no colon, so this one cannot be a built-in or older id.
+        let selected = format!("paseo:{id}");
+        let mut providers = Map::from_iter([(selected.clone(), config.clone())]);
+        if !BUILTIN_MODEL_PROVIDERS.contains(&id) {
+            providers.insert(id.to_owned(), config);
+        }
+        Some(Self {
+            selected,
+            providers,
+        })
+    }
+
+    /// Keeps the provider of a saved thread when it is one of these.
+    fn select(&mut self, saved: Option<String>) {
+        if let Some(saved) = saved.filter(|saved| self.providers.contains_key(saved)) {
+            self.selected = saved;
+        }
+    }
+
+    fn apply(self, params: &mut Value) {
+        params["config"]["model_provider"] = Value::String(self.selected);
+        params["config"]["model_providers"] = Value::Object(self.providers);
+    }
+}
+
+async fn saved_model_provider(rpc: &JsonRpcProcess, thread_id: &str) -> Option<String> {
+    let params = json!({ "threadId": thread_id, "includeTurns": false });
+    let response = rpc.request("thread/read", params, CONTROL_TIMEOUT).await;
+    let provider = response.ok()?["thread"]["modelProvider"].take();
+    provider.as_str().map(str::to_owned)
 }
 
 fn apply_mode(params: &mut Value, mode_id: Option<&str>) {

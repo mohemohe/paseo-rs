@@ -1,6 +1,6 @@
 //! OpenCode HTTP + SSE backend (supporting both v1 and v2 APIs).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, PermissionRequestKind, ToolCallStatus,
+    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem,
+    PermissionRequestKind, TodoItem, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -23,9 +24,10 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    assistant_message, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    is_paseo_mcp, map_tool_detail, mode_changed, new_id, permission_event, permission_is_allow,
-    reasoning_item, timeline_event, tool_call_item, turn_completed, turn_failed, turn_started,
+    STOP_PROBE_TIMEOUT, assistant_message, base64_encode, default_provider_capabilities,
+    drain_into_buffer, extract_prompt_parts, is_paseo_mcp, map_tool_detail, mode_changed, new_id,
+    permission_event, permission_is_allow, reasoning_item, timeline_event, todo_item,
+    tool_call_item, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::{OPENCODE_MODES, apply_merged_env};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
@@ -274,30 +276,6 @@ async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result
     Ok(out)
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 async fn resolve_server(
     provider_id: &str,
     command: &[String],
@@ -481,6 +459,7 @@ struct OpenCodeSharedState {
 /// Live OpenCode HTTP + SSE agent session.
 pub struct OpenCodeAgentSession {
     provider_id: String,
+    cwd: String,
     target: HttpTarget,
     api_version: OpenCodeApiVersion,
     child: Mutex<Option<Child>>,
@@ -584,6 +563,7 @@ impl OpenCodeAgentSession {
 
         Ok(Self {
             provider_id: spec.provider_id,
+            cwd: spec.cwd.to_string_lossy().into_owned(),
             target,
             api_version,
             child: Mutex::new(child),
@@ -801,6 +781,52 @@ impl OpenCodeAgentSession {
 
     pub fn can_stop_runtime(&self) -> bool {
         !matches!(self.process_state(), ClaudeProcessState::InTurn { .. })
+    }
+
+    /// Whether neither the session nor a subagent of it still works or keeps a terminal open.
+    pub async fn confirm_can_stop_runtime(&self) -> bool {
+        // OpenCode 2 reports its work through other endpoints.
+        if !self.can_stop_runtime() || self.api_version == OpenCodeApiVersion::V2 {
+            return false;
+        }
+        self.family_is_idle().await.unwrap_or(false)
+    }
+
+    /// `None` when the server does not answer as expected.
+    async fn family_is_idle(&self) -> Option<bool> {
+        let get = async |path: String| {
+            self.target
+                .request_json("GET", &path, None, STOP_PROBE_TIMEOUT)
+                .await
+                .ok()
+        };
+        let mut pending = vec![(self.session_id()?, self.cwd.clone())];
+        let (mut sessions, mut directories) = (HashSet::new(), HashSet::new());
+        while let Some((session, directory)) = pending.pop() {
+            if !sessions.insert(session.clone()) {
+                continue;
+            }
+            let query = format!("?directory={}", url_encode(&directory));
+            if directories.insert(directory.clone()) {
+                let statuses = get(format!("/session/status{query}")).await?;
+                let mut statuses = statuses.as_object()?.values();
+                if statuses.any(|status| status["type"] != "idle") {
+                    return Some(false);
+                }
+                let terminals = get(format!("/pty{query}")).await?;
+                let mut terminals = terminals.as_array()?.iter();
+                if terminals.any(|terminal| terminal["status"] == "running") {
+                    return Some(false);
+                }
+            }
+            let children =
+                get(format!("/session/{}/children{query}", url_encode(&session))).await?;
+            for child in children.as_array()? {
+                let directory = child["directory"].as_str().unwrap_or(&directory);
+                pending.push((child["id"].as_str()?.to_owned(), directory.to_owned()));
+            }
+        }
+        Some(true)
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
@@ -1046,6 +1072,13 @@ fn part_event(provider: &str, part: &Value) -> Option<AgentStreamEvent> {
     let item = match part["type"].as_str()? {
         "text" => assistant_message(text()?),
         "reasoning" => reasoning_item(text()?),
+        "tool" if is_todo_write(part) => {
+            let state = &part["state"];
+            let todos = ["input", "output", "metadata"]
+                .into_iter()
+                .find_map(|key| todo_list(&state[key]))?;
+            AgentTimelineItem::Todo { items: todos }
+        }
         "tool" => {
             let name = part["tool"].as_str().unwrap_or("tool").to_owned();
             let call_id = part["callID"]
@@ -1067,6 +1100,32 @@ fn part_event(provider: &str, part: &Value) -> Option<AgentStreamEvent> {
         _ => return None,
     };
     Some(timeline_event(provider, item))
+}
+
+fn is_todo_write(part: &Value) -> bool {
+    part["type"] == "tool"
+        && part["tool"]
+            .as_str()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("todowrite"))
+}
+
+/// A todo list, the record holding it, or either one as JSON text.
+fn todo_list(value: &Value) -> Option<Vec<TodoItem>> {
+    match value {
+        Value::String(text) => todo_list(&serde_json::from_str(text).ok()?),
+        Value::Object(record) => todo_list(record.get("todos")?),
+        Value::Array(todos) => Some(
+            todos
+                .iter()
+                .filter_map(|todo| {
+                    let text = todo["content"].as_str()?.trim();
+                    let status = todo["status"].as_str().unwrap_or_default();
+                    (!text.is_empty()).then(|| todo_item(text.to_owned(), status.trim(), None))
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
 }
 
 fn handle_opencode_event(
@@ -1092,6 +1151,10 @@ fn handle_opencode_event(
     match kind {
         "message.part.updated" => {
             let part = props.get("part").unwrap_or(&Value::Null);
+            // `todo.updated` reports the list.
+            if is_todo_write(part) {
+                return;
+            }
             if part["type"] == "text"
                 && let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
             {
@@ -1104,6 +1167,11 @@ fn handle_opencode_event(
             }
             if let Some(event) = part_event(provider, part) {
                 let _ = tx.send(event);
+            }
+        }
+        "todo.updated" => {
+            if let Some(items) = todo_list(&props["todos"]) {
+                let _ = tx.send(timeline_event(provider, AgentTimelineItem::Todo { items }));
             }
         }
         "message.part.delta" => {

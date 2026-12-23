@@ -31,6 +31,7 @@ use super::plugin::PluginAgentSession;
 #[derive(Clone, Debug)]
 pub struct ProviderLaunchSpec {
     pub provider_id: String,
+    pub label: String,
     pub kind: ProviderKind,
     pub executable: PathBuf,
     pub args: Vec<String>,
@@ -456,8 +457,12 @@ impl ProviderSession {
     /// Asks the provider itself, when it can tell more than [`Self::can_stop_runtime`].
     pub async fn confirm_can_stop_runtime(&self) -> bool {
         match self {
+            Self::Codex(s) => s.confirm_can_stop_runtime().await,
+            Self::OpenCode(s) => s.confirm_can_stop_runtime().await,
+            Self::Pi(s) => s.confirm_can_stop_runtime().await,
+            Self::Omp(s) => s.confirm_can_stop_runtime().await,
             Self::Plugin(s) => s.confirm_can_stop_runtime().await,
-            _ => self.can_stop_runtime(),
+            Self::Claude { .. } | Self::Acp(_) | Self::Muse(_) => self.can_stop_runtime(),
         }
     }
 
