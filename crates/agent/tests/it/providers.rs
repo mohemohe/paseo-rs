@@ -913,6 +913,87 @@ macro_rules! timed_turns {
     }};
 }
 
+/// Its command asks before it answers the prompt, the way a Pi extension does.
+const PI_WITH_A_COMMAND: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+prompt = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    if kind == "prompt" and msg["message"] == "refuse":
+        send({"id": msg["id"], "type": "response", "success": False, "error": "No key"})
+    elif kind == "prompt" and msg["message"] == "status":
+        send({"type": "message_end", "message": {"role": "custom", "content": [{"type": "text", "text": "hidden"}], "display": False}})
+        send({"type": "message_end", "message": {"role": "custom", "content": [{"type": "text", "text": "all good"}]}})
+        send({"id": msg["id"], "type": "response", "success": True})
+    elif kind == "prompt" and msg["message"] == "late status":
+        send({"id": msg["id"], "type": "response", "success": True})
+        send({"type": "message_end", "message": {"role": "custom", "content": "still good"}})
+    elif kind == "prompt":
+        prompt = msg["id"]
+        send({"type": "extension_ui_request", "id": "ui", "method": "confirm", "title": "Deploy?"})
+    elif kind == "extension_ui_response":
+        send({"type": "command_output", "text": "confirmed: %s" % msg["confirmed"]})
+        send({"id": prompt, "type": "response", "success": True, "data": {"disposition": "handled"}})
+    else:
+        send({"id": msg["id"], "type": "response", "success": True, "data": {"sessionId": "s", "isStreaming": False}})
+"#;
+
+#[tokio::test]
+async fn a_pi_command_can_ask_the_user_and_end_without_an_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(dir.path(), "pi", PI_WITH_A_COMMAND);
+    let pi = spec("pi", ProviderKind::Pi, script, &[], dir.path());
+    let mut session = PiAgentSession::start(pi).await.unwrap();
+    let mut shown = Vec::new();
+    for prompt in ["/deploy", "refuse", "status", "late status"] {
+        session
+            .send_prompt(ClaudePromptInput::Text(prompt.into()))
+            .await
+            .unwrap();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), session.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                AgentStreamEvent::PermissionRequested { request, .. } => {
+                    assert_eq!(request.title.as_deref(), Some("Deploy?"));
+                    let allow = |input: Value| {
+                        serde_json::from_value(json!({"behavior": "allow", "updatedInput": input}))
+                            .unwrap()
+                    };
+                    // An approval that picks nothing leaves the question open.
+                    let vague = session.respond_permission(&request.id, allow(json!({})));
+                    assert!(vague.await.is_err());
+                    let yes = allow(json!({"answers": {"Response": "Yes"}}));
+                    session.respond_permission(&request.id, yes).await.unwrap();
+                }
+                AgentStreamEvent::Timeline { item, .. } => {
+                    let item = json!(*item);
+                    let text = item["text"].as_str().or(item["detail"]["text"].as_str());
+                    shown.push(text.unwrap().to_owned());
+                }
+                AgentStreamEvent::TurnFailed { error, .. } => {
+                    shown.push(error);
+                    break;
+                }
+                AgentStreamEvent::TurnCompleted { .. } => break,
+                event => panic!("{event:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        shown,
+        ["confirmed: True", "No key", "all good", "still good"]
+    );
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn pi_and_omp_measure_their_turns_and_tell_how_they_ended() {
     let dir = tempfile::tempdir().unwrap();

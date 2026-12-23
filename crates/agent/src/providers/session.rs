@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::pin::Pin;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
@@ -98,6 +99,9 @@ pub struct ObservedAccountWindow {
     pub remaining_pct: f64,
     pub resets_at_ms: Option<i64>,
 }
+
+/// Resolves once a background task is gone.
+pub type StoppingTask = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Live session for any supported provider. One lives per agent actor and is moved only
 /// when the actor starts, so the variants stay unboxed.
@@ -540,6 +544,15 @@ impl ProviderSession {
 
     pub fn control(&self) -> Option<&ClaudeControlClient> {
         self.as_claude().map(|inner| inner.control())
+    }
+
+    /// Stops a background task without holding the session, or `None` when the provider cannot.
+    pub fn stop_task(&self, task_id: &str) -> Option<StoppingTask> {
+        match self {
+            Self::Claude { inner, .. } => Some(Box::pin(inner.control().stop_task(task_id))),
+            Self::Omp(s) => Some(Box::pin(s.stop_task(task_id))),
+            _ => None,
+        }
     }
 
     pub async fn rewind(

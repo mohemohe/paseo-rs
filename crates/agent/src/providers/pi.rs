@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, PermissionRequestKind, SlashCommandKind,
+    AgentSlashCommand, AgentStreamEvent, SlashCommandKind, ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -20,17 +20,19 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
-    turn_canceled, turn_started,
+    STOP_PROBE_TIMEOUT, assistant_message, default_provider_capabilities, drain_into_buffer,
+    extract_prompt_parts, new_id, timeline_event, tool_call_item, turn_canceled, turn_failed,
+    turn_started,
 };
 use super::extension_file::ExtensionFile;
+use super::extension_ui::{self, Dialog};
 use super::live_turn::{
-    STATS_INTERVAL, StatsReporter, StopSender, Stopped, end_stopped, end_turn, now_ms,
+    EndSender, Prompt, STATS_INTERVAL, StatsReporter, StopSender, Stopped, TurnEnd, end_stopped,
+    end_turn, is_slash_command, now_ms,
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
-use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
-use super::stream::ReplyStream;
+use super::stdio_rpc::{JsonRpcError, JsonlRpcIncoming, JsonlRpcProcess};
+use super::stream::{ReplyStream, content_text};
 use super::turn_metrics::TurnMeter;
 
 mod mcp;
@@ -47,7 +49,9 @@ struct PiSharedState {
     model: Option<String>,
     thinking_option_id: Option<String>,
     commands: Vec<AgentSlashCommand>,
-    pending_ui: HashMap<String, String>,
+    /// The id and the question of each dialog that waits for the user.
+    pending_ui: HashMap<String, (String, Dialog)>,
+    prompt: Prompt,
     replies: ReplyStream,
     meter: TurnMeter,
     /// What `agent_end` brought, while Pi may still go on with the turn.
@@ -69,6 +73,7 @@ pub struct PiAgentSession {
     bg_task: Option<tokio::task::JoinHandle<()>>,
     stops: StopSender,
     stats: StatsReporter,
+    ends: EndSender,
     capabilities: AgentCapabilityFlags,
     /// Pi can read them again when it reloads its extensions.
     _files: Vec<ExtensionFile>,
@@ -322,6 +327,7 @@ impl PiAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             commands,
             pending_ui: HashMap::new(),
+            prompt: Prompt::default(),
             replies: ReplyStream::default(),
             meter: TurnMeter::new(false),
             ended: Value::Null,
@@ -336,6 +342,9 @@ impl PiAgentSession {
         let stats = StatsReporter::new(&spec.provider_id, &rpc, &events_tx);
         let stats_bg = stats.clone();
         let (stops, mut stops_rx): (StopSender, _) = mpsc::unbounded_channel();
+        let (ends, mut ends_rx): (EndSender, _) = mpsc::unbounded_channel();
+        let ends_bg = ends.clone();
+        let rpc_bg = Arc::downgrade(&rpc);
         let bg_task = tokio::spawn(async move {
             loop {
                 let msg = tokio::select! {
@@ -345,6 +354,7 @@ impl PiAgentSession {
                         let mut st = lock(&shared_bg);
                         if st.active_turn_id.as_ref() == Some(&turn_id) {
                             st.active_turn_id = None;
+                            st.pending_ui.clear();
                             st.process_state = ClaudeProcessState::Ready {
                                 session_id: st.session_id.clone(),
                             };
@@ -354,10 +364,47 @@ impl PiAgentSession {
                         let _ = done.send(());
                         continue;
                     }
+                    Some((turn_id, end)) = ends_rx.recv() => {
+                        let mut st = lock(&shared_bg);
+                        if st.active_turn_id.as_ref() != Some(&turn_id) {
+                            continue;
+                        }
+                        let st = &mut *st;
+                        let events = match end {
+                            TurnEnd::Answered => {
+                                if st.prompt.answered() {
+                                    let (rpc, ends) = (rpc_bg.clone(), ends_bg.clone());
+                                    tokio::spawn(async move {
+                                        if let Some(end) = end_unless_running(&rpc).await {
+                                            let _ = ends.send((turn_id, end));
+                                        }
+                                    });
+                                }
+                                None
+                            }
+                            TurnEnd::Refused(error) => {
+                                Some(vec![turn_failed(&provider_bg, Some(turn_id), error, None)])
+                            }
+                            _ => st.prompt.end(&provider_bg, &turn_id, &mut st.meter),
+                        };
+                        let Some(events) = events else { continue };
+                        st.active_turn_id = None;
+                        st.process_state = ClaudeProcessState::Ready {
+                            session_id: st.session_id.clone(),
+                        };
+                        for event in events {
+                            let _ = tx_bg.send(event);
+                        }
+                        continue;
+                    }
                     else => break,
                 };
                 match msg {
                     JsonlRpcIncoming::Event(ev) => {
+                        if let Some(turn_id) = observe_prompt(&provider_bg, &ev, &shared_bg, &tx_bg)
+                        {
+                            let _ = ends_bg.send((turn_id, TurnEnd::Local));
+                        }
                         if let Some(ended) = handle_pi_event(&provider_bg, &ev, &shared_bg, &tx_bg)
                         {
                             let last_reply = lock(&shared_bg).meter.last_reply();
@@ -388,6 +435,7 @@ impl PiAgentSession {
             bg_task: Some(bg_task),
             stops,
             stats,
+            ends,
             capabilities: AgentCapabilityFlags {
                 supports_mcp_servers: supports_mcp,
                 ..default_provider_capabilities()
@@ -463,6 +511,7 @@ impl PiAgentSession {
             );
         }
         let turn_id = new_id();
+        let request_id = self.rpc.next_request_id();
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id = Some(turn_id.clone());
@@ -470,18 +519,36 @@ impl PiAgentSession {
             st.meter.begin(now_ms());
             st.ended = Value::Null;
             st.interrupting = false;
+            st.prompt = Prompt::new(request_id.clone());
             st.process_state = ClaudeProcessState::InTurn {
                 session_id: st.session_id.clone(),
             };
         }
         follow_usage(&self.stats, &self.shared);
-        self.rpc
-            .request(cmd, RPC_TIMEOUT)
-            .await
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "prompt",
-                reason: e.message,
-            })?;
+        let answer = match self.rpc.start_request(&request_id, cmd).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                let mut st = lock(&self.shared);
+                st.active_turn_id = None;
+                st.process_state = ClaudeProcessState::Ready {
+                    session_id: st.session_id.clone(),
+                };
+                return Err(ClaudeError::Unsupported {
+                    feature: "prompt",
+                    reason: error.message,
+                });
+            }
+        };
+        let command = is_slash_command(&text);
+        let rpc = Arc::downgrade(&self.rpc);
+        let (ends, turn) = (self.ends.clone(), turn_id.clone());
+        // An extension's command answers once it is done, and can ask the user meanwhile.
+        tokio::spawn(async move {
+            let Ok(answer) = answer.await else { return };
+            if let Some(end) = prompt_end(answer, command, &rpc).await {
+                let _ = ends.send((turn, end));
+            }
+        });
         Ok(turn_id)
     }
 
@@ -530,27 +597,22 @@ impl PiAgentSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<(), ClaudeError> {
-        let ui_id = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_ui
-            .remove(request_id)
-            .ok_or_else(|| ClaudeError::UnknownPermission {
-                id: request_id.to_owned(),
+        let frame = {
+            let mut st = lock(&self.shared);
+            let (ui_id, dialog) =
+                st.pending_ui
+                    .get(request_id)
+                    .ok_or_else(|| ClaudeError::UnknownPermission {
+                        id: request_id.to_owned(),
+                    })?;
+            // An extension would tell the agent that a dialog without an answer was denied.
+            let answer = dialog.answer(&response).ok_or(ClaudeError::Unsupported {
+                feature: "respond_permission",
+                reason: "an allow response must name the option it picks".to_owned(),
             })?;
-        let allow = permission_is_allow(&response);
-        let frame = if allow {
-            if let Some(val) = permission_updated_input(&response)
-                .and_then(|m| m.get("value"))
-                .and_then(Value::as_str)
-            {
-                json!({ "type": "extension_ui_response", "id": ui_id, "value": val })
-            } else {
-                json!({ "type": "extension_ui_response", "id": ui_id, "confirmed": true })
-            }
-        } else {
-            json!({ "type": "extension_ui_response", "id": ui_id, "confirmed": false, "cancelled": true })
+            let frame = extension_ui::response(ui_id, answer);
+            st.pending_ui.remove(request_id);
+            frame
         };
         self.rpc
             .send_raw(&frame)
@@ -803,6 +865,51 @@ fn lock(shared: &Mutex<PiSharedState>) -> std::sync::MutexGuard<'_, PiSharedStat
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Notes what became of the prompt. Returns its turn when no agent takes it.
+fn observe_prompt(
+    provider: &str,
+    ev: &Value,
+    shared: &Mutex<PiSharedState>,
+    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) -> Option<String> {
+    let mut st = lock(shared);
+    let turn_id = st.active_turn_id.clone()?;
+    if let Some(text) = st.prompt.output(ev) {
+        let _ = tx.send(timeline_event(provider, assistant_message(text)));
+    }
+    st.prompt.observe(ev).then_some(turn_id)
+}
+
+/// How the answer to a prompt ends its turn. A run that started ends by its own events.
+async fn prompt_end(
+    answer: Result<Value, JsonRpcError>,
+    command: bool,
+    rpc: &Weak<JsonlRpcProcess>,
+) -> Option<TurnEnd> {
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => return Some(TurnEnd::Refused(error.message)),
+    };
+    if let Some(invoked) = answer["agentInvoked"].as_bool() {
+        return (!invoked).then_some(TurnEnd::Local);
+    }
+    match answer["disposition"].as_str() {
+        Some("started" | "queued") => None,
+        disposition if command || disposition == Some("handled") => end_unless_running(rpc).await,
+        _ => Some(TurnEnd::Answered),
+    }
+}
+
+/// Ends the turn of a prompt that an extension handled, unless the extension started a run.
+async fn end_unless_running(rpc: &Weak<JsonlRpcProcess>) -> Option<TurnEnd> {
+    let rpc = rpc.upgrade()?;
+    let state = rpc.request(json!({ "type": "get_state" }), RPC_TIMEOUT);
+    match state.await {
+        Ok(state) => (state["isStreaming"] != true).then_some(TurnEnd::Local),
+        Err(error) => Some(TurnEnd::Refused(error.message)),
+    }
+}
+
 /// Follows the usage of the running turn, once per turn.
 fn follow_usage(stats: &StatsReporter, shared: &Arc<Mutex<PiSharedState>>) {
     let mut st = lock(shared);
@@ -848,6 +955,27 @@ fn handle_pi_event(
                 let _ = tx.send(turn_started(provider, Some(turn_id)));
             }
         }
+        "message_end" if ev["message"]["role"] == "custom" && ev["message"]["display"] != false => {
+            let message = &ev["message"];
+            let text = content_text(&message["content"], "\n\n");
+            if !text.is_empty() {
+                let name = message["customType"].as_str().map(str::trim);
+                let name = name.filter(|name| !name.is_empty());
+                let detail = ToolCallDetail::PlainText {
+                    label: None,
+                    text: Some(text),
+                    icon: None,
+                };
+                let item = tool_call_item(
+                    format!("pi-custom-{}", new_id()),
+                    name.unwrap_or("custom-message").to_owned(),
+                    ToolCallStatus::Completed,
+                    detail,
+                    None,
+                );
+                let _ = tx.send(timeline_event(provider, item));
+            }
+        }
         "extension_ui_request" => {
             let ui_id = ev
                 .get("id")
@@ -857,34 +985,18 @@ fn handle_pi_event(
             if ui_id.is_empty() {
                 return None;
             }
-            let method = ev
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("confirm");
-            let description = ev
-                .get("message")
-                .or_else(|| ev.get("title"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            if let Some(item) = extension_ui::notification(ev) {
+                let _ = tx.send(timeline_event(provider, item));
+                return None;
+            }
             let request_id = new_id();
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending_ui
-                .insert(request_id.clone(), ui_id);
-            let kind = if matches!(method, "select" | "input") {
-                PermissionRequestKind::Question
-            } else {
-                PermissionRequestKind::Tool
-            };
-            let _ = tx.send(permission_event(
-                provider,
-                request_id,
-                method.to_owned(),
-                kind,
-                description,
-                ev.clone(),
-            ));
+            if let Some((request, dialog)) = extension_ui::read(ev, provider, "Pi", &request_id) {
+                lock(shared).pending_ui.insert(request_id, (ui_id, dialog));
+                let _ = tx.send(AgentStreamEvent::PermissionRequested {
+                    provider: provider.to_owned(),
+                    request: Box::new(request),
+                });
+            }
         }
         "agent_end" | "agent_settled" => {
             let mut st = lock(shared);

@@ -5,6 +5,7 @@ pub mod acp;
 pub mod codex;
 pub mod common;
 mod extension_file;
+mod extension_ui;
 pub mod import;
 mod live_turn;
 pub mod manifest;

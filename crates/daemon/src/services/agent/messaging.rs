@@ -6,8 +6,9 @@ use paseo_protocol::{AgentMessageEvent, ToolCallStatus};
 
 #[derive(Default)]
 pub(super) struct FinishSubscriptions {
-    // Queued sends are ineligible until the actor submits this exact row.
-    pending: HashMap<String, Subscription>,
+    // Queued sends are ineligible until the actor submits this exact row. The target can report
+    // before that is recorded, so they already track its activity.
+    pending: HashMap<String, Watch>,
     // One watch per target and caller, tracking permission IDs already reported.
     active: HashMap<String, HashMap<String, Watch>>,
 }
@@ -56,9 +57,23 @@ impl LiveAgentState {
 }
 
 impl Watch {
+    fn new(record: Subscription) -> Self {
+        Self {
+            record,
+            turn: None,
+            seen: HashSet::new(),
+            reported: false,
+            turn_ended: false,
+            running_tools: HashSet::new(),
+        }
+    }
+
     fn observe(&mut self, event: &AgentStreamEvent) {
         match event {
-            AgentStreamEvent::TurnCompleted { .. } => self.turn_ended = true,
+            // A queued prompt outlives the turn before it, however that ends.
+            AgentStreamEvent::TurnCompleted { .. }
+            | AgentStreamEvent::TurnFailed { .. }
+            | AgentStreamEvent::TurnCanceled { .. } => self.turn_ended = true,
             AgentStreamEvent::TurnStarted { .. } if self.turn_ended => {
                 self.turn_ended = false;
                 self.reported = false;
@@ -192,7 +207,10 @@ async fn recovery_keeps_queued_subscription_pending_until_dispatch_or_withdrawal
     {
         let state = inner.state.lock().await;
         assert!(state.finish_subscriptions.active.is_empty());
-        assert_eq!(state.finish_subscriptions.pending[&key].id, record.id);
+        assert_eq!(
+            state.finish_subscriptions.pending[&key].record.id,
+            record.id
+        );
     }
     assert_eq!(inner.load_subscriptions().await.unwrap().len(), 1);
     let result = withdraw_queued_message(inner.clone(), LIFECYCLE_AGENT, "prompt")
@@ -253,6 +271,31 @@ fn suspend_withdrawn_turns_only_suspends_handed_back_finish_subscriptions() {
 }
 
 #[test]
+fn a_report_that_precedes_the_acceptance_of_its_prompt_counts() {
+    let mut watches = FinishSubscriptions::default();
+    let key = direct_message_receipt_key("worker", "prompt");
+    watches.register(Subscription::new("worker", "caller", Some("prompt")));
+    watches.mark_reported("worker", "caller");
+    watches.accept(&key, "turn");
+    assert!(watches.active["worker"]["caller"].reported);
+
+    // One from the turn before the queued prompt does not.
+    for end in [
+        json!({"type":"turn_completed","provider":"claude"}),
+        json!({"type":"turn_failed","provider":"claude","error":"x"}),
+        json!({"type":"turn_canceled","provider":"claude","reason":"x"}),
+    ] {
+        watches.register(Subscription::new("worker", "caller", Some("prompt")));
+        watches.mark_reported("worker", "caller");
+        for event in [end, json!({"type":"turn_started","provider":"claude"})] {
+            watches.observe("worker", &serde_json::from_value(event).unwrap());
+        }
+        watches.accept(&key, "next");
+        assert!(!watches.active["worker"]["caller"].reported);
+    }
+}
+
+#[test]
 fn take_withdrawn_turns_only_returns_watches_bound_to_withdrawn_turns() {
     let mut watches = FinishSubscriptions::default();
     for (caller, message_id, turn) in [
@@ -265,7 +308,7 @@ fn take_withdrawn_turns_only_returns_watches_bound_to_withdrawn_turns() {
             watches.accept(&direct_message_receipt_key("worker", message_id), turn);
         assert!(accepted && removed.is_empty());
     }
-    let _ = watches.activate(Subscription::new("worker", "creation", None), None);
+    let _ = watches.activate(Watch::new(Subscription::new("worker", "creation", None)));
     let handed_back = HashSet::from(["queued-msg".to_owned()]);
     watches.suspend_withdrawn_turns("worker", &["turn-1".to_owned()], &handed_back);
     let taken = watches.take_withdrawn_turns("worker", &["turn-1".to_owned()]);
@@ -302,15 +345,11 @@ impl FinishSubscriptions {
         let edges: HashSet<(&str, &str)> = self
             .pending
             .values()
-            .chain(
-                self.active
-                    .values()
-                    .flat_map(|callers| callers.values().map(|watch| &watch.record)),
-            )
-            .map(|record| {
+            .chain(self.active.values().flat_map(HashMap::values))
+            .map(|watch| {
                 (
-                    record.caller_agent_id.as_str(),
-                    record.child_agent_id.as_str(),
+                    watch.record.caller_agent_id.as_str(),
+                    watch.record.child_agent_id.as_str(),
                 )
             })
             .collect();
@@ -324,7 +363,7 @@ impl FinishSubscriptions {
     pub(super) fn has_pending_for_caller(&self, caller_agent_id: &str) -> bool {
         self.pending
             .values()
-            .any(|record| record.caller_agent_id == caller_agent_id)
+            .any(|watch| watch.record.caller_agent_id == caller_agent_id)
             || self
                 .active
                 .values()
@@ -332,9 +371,25 @@ impl FinishSubscriptions {
     }
 
     pub(super) fn observe(&mut self, id: &str, event: &AgentStreamEvent) {
-        if let Some(active) = self.active.get_mut(id) {
-            for watch in active.values_mut() {
-                watch.observe(event);
+        for watch in self.watches_of(id) {
+            watch.observe(event);
+        }
+    }
+
+    fn watches_of(&mut self, child_agent_id: &str) -> impl Iterator<Item = &mut Watch> {
+        let pending = self
+            .pending
+            .values_mut()
+            .filter(move |watch| watch.record.child_agent_id == child_agent_id);
+        let active = self.active.get_mut(child_agent_id);
+        pending.chain(active.into_iter().flat_map(HashMap::values_mut))
+    }
+
+    /// The child sent its caller a message of its own.
+    fn mark_reported(&mut self, child_agent_id: &str, caller_agent_id: &str) {
+        for watch in self.watches_of(child_agent_id) {
+            if watch.record.caller_agent_id == caller_agent_id {
+                watch.reported = true;
             }
         }
     }
@@ -359,34 +414,24 @@ impl FinishSubscriptions {
             &record.child_agent_id,
             record.message_id.as_deref().expect("queued subscription"),
         );
-        self.pending.insert(key, record);
+        self.pending.insert(key, Watch::new(record));
     }
 
     // Only a submitted prompt supersedes the preceding watch for this pair.
-    fn activate(&mut self, record: Subscription, turn: Option<&str>) -> Option<String> {
+    fn activate(&mut self, watch: Watch) -> Option<String> {
         let callers = self
             .active
-            .entry(record.child_agent_id.clone())
+            .entry(watch.record.child_agent_id.clone())
             .or_default();
         callers
-            .insert(
-                record.caller_agent_id.clone(),
-                Watch {
-                    record,
-                    turn: turn.map(str::to_owned),
-                    seen: HashSet::new(),
-                    reported: false,
-                    turn_ended: false,
-                    running_tools: HashSet::new(),
-                },
-            )
+            .insert(watch.record.caller_agent_id.clone(), watch)
             .map(|old| old.record.id)
     }
 
     pub(super) fn reject(&mut self, key: &str) -> Vec<String> {
         self.pending
             .remove(key)
-            .map(|record| record.id)
+            .map(|watch| watch.record.id)
             .into_iter()
             .collect()
     }
@@ -504,29 +549,29 @@ impl FinishSubscriptions {
     }
 
     pub(super) fn accept(&mut self, key: &str, turn: &str) -> (bool, Vec<String>) {
-        let Some(record) = self.pending.remove(key) else {
+        let Some(mut watch) = self.pending.remove(key) else {
             return (false, Vec::new());
         };
-        (
-            true,
-            self.activate(record, Some(turn)).into_iter().collect(),
-        )
+        watch.turn = Some(turn.to_owned());
+        (true, self.activate(watch).into_iter().collect())
     }
 
     pub(super) fn retire(&mut self, id: &str, archive: bool) -> Vec<String> {
         let mut removed = Vec::new();
         let pending: Vec<_> = self
             .pending
-            .extract_if(|_, record| record.caller_agent_id == id || record.child_agent_id == id)
-            .map(|(_, record)| record)
+            .extract_if(|_, watch| {
+                watch.record.caller_agent_id == id || watch.record.child_agent_id == id
+            })
+            .map(|(_, watch)| watch)
             .collect();
-        for record in pending {
+        for watch in pending {
             // Queued prompts will never dispatch after archival. Include
             // their callers in the same closed notice as active watches.
-            if archive && record.child_agent_id == id {
-                removed.extend(self.activate(record, None));
+            if archive && watch.record.child_agent_id == id {
+                removed.extend(self.activate(watch));
             } else {
-                removed.push(record.id);
+                removed.push(watch.record.id);
             }
         }
         if !archive {
@@ -638,7 +683,7 @@ impl AgentService {
                 .lock()
                 .await
                 .finish_subscriptions
-                .activate(record, None);
+                .activate(Watch::new(record));
         }
         let created = self.create_standalone(request, runtime_cwd).await;
         let result = created.and_then(|snapshot| {
@@ -766,16 +811,12 @@ impl AgentService {
         let error = match result {
             Ok((EnqueueStoreResult::Inserted { .. }, claim)) => {
                 // This send is an explicit report in the reverse direction.
-                let mut state = self.inner.state.lock().await;
-                if let Some(watch) = state
+                self.inner
+                    .state
+                    .lock()
+                    .await
                     .finish_subscriptions
-                    .active
-                    .get_mut(caller.as_str())
-                    .and_then(|callers| callers.get_mut(target))
-                {
-                    watch.reported = true;
-                }
-                drop(state);
+                    .mark_reported(caller.as_str(), target);
                 resume_owned_queue(claim, Some(id.clone()));
                 return Ok((receipt, status));
             }
@@ -1212,7 +1253,7 @@ pub(super) async fn restore(
                 state.finish_subscriptions.register(record);
                 continue;
             }
-            removed.extend(state.finish_subscriptions.activate(record, None));
+            removed.extend(state.finish_subscriptions.activate(Watch::new(record)));
             if prompts.is_none()
                 && !state.restarting.contains(&child.id)
                 && child.last_status != Status::Running

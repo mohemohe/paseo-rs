@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 
-use super::common::{turn_canceled, turn_completed, turn_failed};
+use super::common::{
+    assistant_message, timeline_event, turn_canceled, turn_completed, turn_failed,
+};
 use super::stdio_rpc::JsonlRpcProcess;
 use super::turn_metrics::{Tokens, TurnMeter, session_metrics};
 
@@ -42,6 +44,137 @@ pub(super) enum Stopped {
     Aborted,
     /// The user stopped the turn and the reply was aborted or failed.
     Requested(bool),
+}
+
+/// What tells the event loop to end a turn, besides an event that says so.
+pub(super) enum TurnEnd {
+    /// OMP said that the turn ended, and it is idle.
+    Idle,
+    /// OMP said nothing for too long.
+    Silent { aborted: bool },
+    /// The provider handled the prompt without a model, as it does its own slash commands.
+    Local,
+    /// The provider refused the prompt.
+    Refused(String),
+    /// Pi took the prompt, without telling whether a run follows.
+    Answered,
+}
+
+pub(super) type EndSender = UnboundedSender<(String, TurnEnd)>;
+
+/// The prompt of a turn, until the provider's agent takes it.
+#[derive(Default)]
+pub(super) struct Prompt {
+    request_id: String,
+    started: bool,
+    answered: bool,
+    /// An extension put a message of its own into the conversation.
+    custom: bool,
+    /// What a local command printed. It follows the end of its turn.
+    outputs: Vec<String>,
+    error: Option<String>,
+}
+
+impl Prompt {
+    pub(super) fn new(request_id: String) -> Self {
+        Self {
+            request_id,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that Pi took the prompt. Returns whether an extension may have handled it by itself.
+    pub(super) fn answered(&mut self) -> bool {
+        self.answered = true;
+        self.custom && !self.started
+    }
+
+    /// Notes an event of the running turn. Returns `true` when it says that no agent runs.
+    pub(super) fn observe(&mut self, event: &Value) -> bool {
+        match event["type"].as_str() {
+            Some("agent_start" | "turn_start") => self.started = true,
+            Some("message_start") if event["message"]["role"] == "user" => self.started = true,
+            Some("message_end") if event["message"]["role"] == "custom" => {
+                self.custom = true;
+                return self.answered && !self.started;
+            }
+            // OMP 18.3 refuses a prompt that it already took with a second response.
+            Some("response")
+                if event["success"] == false && event["id"] == self.request_id.as_str() =>
+            {
+                self.error = event["error"].as_str().map(str::to_owned);
+                return !self.started;
+            }
+            Some("prompt_result") if event["id"] == self.request_id.as_str() => {
+                match event["agentInvoked"].as_bool() {
+                    Some(true) => self.started = true,
+                    Some(false) => {
+                        self.error = (event["status"] == "error").then(|| {
+                            let message = event["error"]["message"].as_str();
+                            let message = message.filter(|message| !message.is_empty());
+                            message
+                                .unwrap_or("The provider rejected the prompt")
+                                .to_owned()
+                        });
+                        return !self.started;
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// What a command printed, unless it waits for the end of a prompt no agent takes.
+    pub(super) fn output(&mut self, event: &Value) -> Option<String> {
+        if event["type"] != "command_output" {
+            return None;
+        }
+        let text = crate::strip_ansi(event["text"].as_str()?).trim().to_owned();
+        if text.is_empty() {
+            return None;
+        }
+        if self.started {
+            return Some(text);
+        }
+        self.outputs.push(text);
+        None
+    }
+
+    /// The events that end a prompt no agent took, or `None` once one did.
+    pub(super) fn end(
+        &mut self,
+        provider: &str,
+        turn_id: &str,
+        meter: &mut TurnMeter,
+    ) -> Option<Vec<AgentStreamEvent>> {
+        if self.started {
+            return None;
+        }
+        let outputs = std::mem::take(&mut self.outputs).into_iter();
+        let mut events: Vec<_> = outputs
+            .map(|text| timeline_event(provider, assistant_message(text)))
+            .collect();
+        let turn_id = Some(turn_id.to_owned());
+        events.push(match self.error.take() {
+            Some(error) => turn_failed(provider, turn_id, error, None),
+            None => end_turn(provider, turn_id, &Value::Null, Stopped::Aborted, meter),
+        });
+        Some(events)
+    }
+}
+
+/// Whether the prompt names a command, which can end without an agent.
+pub(super) fn is_slash_command(text: &str) -> bool {
+    text.trim()
+        .strip_prefix('/')
+        .and_then(|rest| {
+            rest.split_whitespace()
+                .next()
+                .filter(|_| !rest.starts_with(char::is_whitespace))
+        })
+        .is_some_and(|name| !name.contains('/'))
 }
 
 /// The end of a turn whose messages are `messages`.

@@ -200,8 +200,7 @@ pub(super) async fn stop_task(
         .and_then(|live| live.background.authorize_stop(item_id, stop_token));
     match authorized {
         Ok(task_id) => {
-            if let Some(control) = session.control() {
-                let stop = control.stop_task(task_id);
+            if let Some(stop) = session.stop_task(task_id) {
                 tokio::spawn(async move {
                     let _ = respond.send(stop.await);
                 });

@@ -17,7 +17,7 @@ use super::super::common::{
     tool_call_item,
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
-use super::super::stream::tool_result_text;
+use super::super::stream::{content_text, tool_result_text};
 use super::super::turn_metrics::ReplayedTurns;
 use super::*;
 use crate::provider_image::{Image, MAX_BYTES};
@@ -488,19 +488,6 @@ fn prompt(entry: &Value) -> Option<String> {
                 .to_owned()
         })
         .filter(|text| !text.is_empty())
-}
-
-fn content_text(content: &Value, separator: &str) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join(separator),
-        _ => String::new(),
-    }
 }
 
 /// OMP can name a session file after the session; generated names say nothing.

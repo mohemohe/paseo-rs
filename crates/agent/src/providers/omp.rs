@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, PermissionRequestKind, SlashCommandKind,
+    AgentSlashCommand, AgentStreamEvent, ProviderBackgroundTask, SlashCommandKind,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -20,13 +20,14 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
-    turn_canceled, turn_failed, turn_started,
+    STOP_PROBE_TIMEOUT, assistant_message, default_provider_capabilities, drain_into_buffer,
+    extract_prompt_parts, new_id, timeline_event, turn_canceled, turn_failed, turn_started,
 };
 use super::extension_file::ExtensionFile;
+use super::extension_ui::{self, Dialog};
 use super::live_turn::{
-    STATS_INTERVAL, StatsReporter, StopSender, Stopped, end_stopped, end_turn, now_ms,
+    Prompt, STATS_INTERVAL, StatsReporter, StopSender, Stopped, TurnEnd, end_stopped, end_turn,
+    now_ms,
 };
 use super::manifest::OMP_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
@@ -35,13 +36,17 @@ use super::stream::ReplyStream;
 use super::turn_metrics::TurnMeter;
 
 mod approval;
+mod form;
 mod host_tools;
+mod html;
+mod jobs;
+mod questions;
 #[cfg(all(test, unix))]
 mod tests;
 mod watch;
 
 use host_tools::HostTools;
-use watch::{TurnEnd, Watcher};
+use watch::Watcher;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -52,18 +57,27 @@ struct Timing {
     /// How long OMP may say nothing during a turn.
     silence: Duration,
     stats: Duration,
+    /// How long an extension can take to start a turn for a prompt that OMP called local.
+    settle: Duration,
 }
 
 const TIMING: Timing = Timing {
     silence: Duration::from_secs(600),
     stats: STATS_INTERVAL,
+    settle: Duration::from_secs(5),
 };
 
 /// A dialog that waits for the user.
 struct PendingUi {
     id: String,
-    /// The answers of a tool approval.
-    approval: Option<approval::Choices>,
+    reply: Reply,
+}
+
+enum Reply {
+    Approval(approval::Choices),
+    Ask(questions::Asked),
+    Form(form::Form),
+    Dialog(Dialog),
 }
 
 struct OmpSharedState {
@@ -74,6 +88,12 @@ struct OmpSharedState {
     thinking_option_id: Option<String>,
     commands: Vec<AgentSlashCommand>,
     pending_ui: HashMap<String, PendingUi>,
+    ask: questions::Ask,
+    prompt: Prompt,
+    jobs: Option<Vec<ProviderBackgroundTask>>,
+    can_stop_jobs: bool,
+    /// How many `/jobs kill` commands OMP is answering.
+    stopping_jobs: usize,
     replies: ReplyStream,
     meter: TurnMeter,
     /// The last reply, for an end that does not repeat it.
@@ -142,7 +162,7 @@ pub struct OmpAgentSession {
     capabilities: AgentCapabilityFlags,
     host_tools: Option<Arc<HostTools>>,
     /// OMP can read it again when it reloads its extensions.
-    _extension: Option<ExtensionFile>,
+    _extension: ExtensionFile,
 }
 
 impl OmpAgentSession {
@@ -178,13 +198,8 @@ impl OmpAgentSession {
         }
 
         let prompt = spec.system_prompt.as_deref().map(str::trim);
-        let extension = prompt
-            .filter(|prompt| !prompt.is_empty())
-            .map(prompt_extension)
-            .transpose()?;
-        if let Some(file) = &extension {
-            args.extend(["--extension".to_owned(), file.path()]);
-        }
+        let extension = jobs::extension(prompt.filter(|prompt| !prompt.is_empty()))?;
+        args.extend(["--extension".to_owned(), extension.path()]);
 
         let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &args);
         let (rpc, mut incoming_rx) =
@@ -220,6 +235,7 @@ impl OmpAgentSession {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
+        let mut can_stop_jobs = false;
         let commands = match rpc
             .request(
                 json!({ "type": "get_available_commands" }),
@@ -227,7 +243,10 @@ impl OmpAgentSession {
             )
             .await
         {
-            Ok(data) => parse_omp_commands(&data),
+            Ok(data) => {
+                can_stop_jobs = jobs::can_stop(&data);
+                parse_omp_commands(&data)
+            }
             Err(_) => Vec::new(),
         };
 
@@ -242,6 +261,11 @@ impl OmpAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             commands,
             pending_ui: HashMap::new(),
+            ask: questions::Ask::default(),
+            prompt: Prompt::default(),
+            jobs: None,
+            can_stop_jobs,
+            stopping_jobs: 0,
             replies: ReplyStream::new(
                 host_tools
                     .as_ref()
@@ -316,6 +340,21 @@ impl OmpAgentSession {
                                     break;
                                 }
                             }
+                            TurnEnd::Refused(error) => {
+                                let turn_id = st.end_turn();
+                                let _ = tx_bg.send(turn_failed(&provider_bg, turn_id, error, None));
+                            }
+                            TurnEnd::Answered => {}
+                            TurnEnd::Local => {
+                                let st = &mut *st;
+                                let ended = st.prompt.end(&provider_bg, &turn_id, &mut st.meter);
+                                if let Some(events) = ended {
+                                    st.end_turn();
+                                    for event in events {
+                                        let _ = tx_bg.send(event);
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -329,8 +368,13 @@ impl OmpAgentSession {
                         {
                             continue;
                         }
-                        if handle_omp_event(&provider_bg, &ev, &shared_bg, &tx_bg) {
-                            watcher_bg.end_when_idle();
+                        match handle_omp_event(&provider_bg, &ev, &shared_bg, &tx_bg) {
+                            Handled::Ending => watcher_bg.end_when_idle(),
+                            Handled::Local => watcher_bg.end_when_settled(),
+                            Handled::Answer(frame) => {
+                                let _ = rpc_bg.send_raw(&frame).await;
+                            }
+                            Handled::Done => {}
                         }
                         watcher_bg.watch();
                     }
@@ -431,6 +475,7 @@ impl OmpAgentSession {
             );
         }
         let turn_id = new_id();
+        let request_id = self.rpc.next_request_id();
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id = Some(turn_id.clone());
@@ -438,6 +483,7 @@ impl OmpAgentSession {
             st.meter.begin(now_ms());
             st.last_reply = Value::Null;
             st.ending = None;
+            st.prompt = Prompt::new(request_id.clone());
             st.last_activity = Instant::now();
             st.awaiting_tools = false;
             st.suspended = false;
@@ -446,16 +492,26 @@ impl OmpAgentSession {
             };
         }
         self.watcher.watch();
-        if let Err(error) = self.rpc.request(cmd, RPC_TIMEOUT).await {
-            let mut st = lock(&self.shared);
-            if st.is_running(&turn_id) {
-                st.end_turn();
+        let answer = match self.rpc.start_request(&request_id, cmd).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                lock(&self.shared).end_turn();
+                return Err(ClaudeError::Unsupported {
+                    feature: "prompt",
+                    reason: error.message,
+                });
             }
-            return Err(ClaudeError::Unsupported {
-                feature: "prompt",
-                reason: error.message,
-            });
-        }
+        };
+        let (ends, turn) = (self.watcher.ends.clone(), turn_id.clone());
+        // A command answers once it is done, and can ask the user meanwhile.
+        tokio::spawn(async move {
+            let end = match answer.await {
+                Ok(Ok(answer)) if answer["agentInvoked"] == false => TurnEnd::Local,
+                Ok(Err(error)) => TurnEnd::Refused(error.message),
+                _ => return,
+            };
+            let _ = ends.send((turn, end));
+        });
         Ok(turn_id)
     }
 
@@ -494,33 +550,24 @@ impl OmpAgentSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<(), ClaudeError> {
-        let PendingUi {
-            id: ui_id,
-            approval,
-        } = {
+        let frame = {
             let mut st = lock(&self.shared);
             st.last_activity = Instant::now();
-            st.pending_ui
-                .remove(request_id)
-                .ok_or_else(|| ClaudeError::UnknownPermission {
-                    id: request_id.to_owned(),
-                })?
-        };
-        let allow = permission_is_allow(&response);
-        let frame = if let Some(choices) = approval {
-            let answer = choices.answer(&response);
-            json!({ "type": "extension_ui_response", "id": ui_id, "value": answer })
-        } else if allow {
-            if let Some(val) = permission_updated_input(&response)
-                .and_then(|m| m.get("value"))
-                .and_then(Value::as_str)
-            {
-                json!({ "type": "extension_ui_response", "id": ui_id, "value": val })
-            } else {
-                json!({ "type": "extension_ui_response", "id": ui_id, "confirmed": true })
-            }
-        } else {
-            json!({ "type": "extension_ui_response", "id": ui_id, "confirmed": false, "cancelled": true })
+            let PendingUi { id, reply } =
+                st.pending_ui
+                    .remove(request_id)
+                    .ok_or_else(|| ClaudeError::UnknownPermission {
+                        id: request_id.to_owned(),
+                    })?;
+            let answer = match reply {
+                Reply::Approval(choices) => json!({"value": choices.answer(&response)}),
+                Reply::Ask(asked) => st.ask.answer(asked, &response),
+                Reply::Form(form) => form.answer(&response),
+                Reply::Dialog(dialog) => dialog
+                    .answer(&response)
+                    .unwrap_or_else(|| json!({"cancelled": true})),
+            };
+            extension_ui::response(&id, answer)
         };
         self.rpc
             .send_raw(&frame)
@@ -562,7 +609,23 @@ impl OmpAgentSession {
         lock(&self.shared).replies.images = images;
         drain_into_buffer(&mut old.events_rx, &mut old.event_buf);
         self.event_buf = std::mem::take(&mut old.event_buf);
+        if lock(&old.shared).jobs.is_some() {
+            // The jobs of the old process end with it.
+            self.event_buf
+                .push_back(AgentStreamEvent::BackgroundWorkChanged {
+                    provider: self.provider_id.clone(),
+                    items: Vec::new(),
+                });
+        }
         old.close().await
+    }
+
+    /// Stops a background job, without holding the session until OMP has done so.
+    pub fn stop_task(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        self.watcher.clone().stop_job(task_id.to_owned())
     }
 
     pub async fn set_model(&mut self, model: Option<&str>) -> Result<(), ClaudeError> {
@@ -656,13 +719,7 @@ impl OmpAgentSession {
             .rpc
             .request(json!({ "type": "get_state" }), STOP_PROBE_TIMEOUT)
             .await;
-        state.is_ok_and(|state| {
-            state["isSettled"] == true
-                && state["hasPendingAsyncWork"] == false
-                && state["isStreaming"] != true
-                && state["isCompacting"] != true
-                && state["queuedMessageCount"] == 0
-        })
+        state.is_ok_and(|state| is_settled(&state))
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
@@ -733,28 +790,6 @@ pub async fn discover_omp_catalog(
     })
 }
 
-/// Lets OMP find its own `APPEND_SYSTEM.md` before Paseo's instructions follow (upstream
-/// `renderExtension`).
-fn prompt_extension(prompt: &str) -> Result<ExtensionFile, String> {
-    let prompt = Value::from(prompt);
-    ExtensionFile::create(
-        "paseo-integration.mjs",
-        &format!(
-            r#"export default function paseoIntegration(pi) {{
-  pi.on("before_agent_start", (event) => {{
-    const append = {prompt};
-    return {{
-      systemPrompt: Array.isArray(event.systemPrompt)
-        ? [...event.systemPrompt, append]
-        : event.systemPrompt + "\n\n" + append,
-    }};
-  }});
-}}
-"#
-        ),
-    )
-}
-
 async fn wait_ready_and_negotiate(
     rpc: &Arc<JsonlRpcProcess>,
     incoming_rx: &mut mpsc::UnboundedReceiver<JsonlRpcIncoming>,
@@ -796,6 +831,15 @@ async fn wait_ready_and_negotiate(
         }
     }
     Ok(())
+}
+
+/// Whether nothing runs, waits, or can resume the session.
+fn is_settled(state: &Value) -> bool {
+    state["isSettled"] == true
+        && state["hasPendingAsyncWork"] == false
+        && state["isStreaming"] != true
+        && state["isCompacting"] != true
+        && state["queuedMessageCount"] == 0
 }
 
 /// The approval mode, and the models OMP uses for special work (upstream `resolveOmpLaunchMode`).
@@ -934,17 +978,124 @@ fn lock(shared: &Mutex<OmpSharedState>) -> std::sync::MutexGuard<'_, OmpSharedSt
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Returns whether the event ends the turn once OMP is idle.
+/// What the event loop is to do after an event.
+enum Handled {
+    Done,
+    /// The turn ends once OMP is idle.
+    Ending,
+    /// OMP runs no agent for the prompt.
+    Local,
+    /// OMP waits for this frame.
+    Answer(Value),
+}
+
+/// Shows what an extension asks or tells. Returns an answer that needs no user.
+fn handle_ui(
+    provider: &str,
+    ev: &Value,
+    st: &mut OmpSharedState,
+    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) -> Option<Value> {
+    let ui_id = extension_ui::text(ev, "id")?;
+    if let Some(item) = extension_ui::notification(ev) {
+        let _ = tx.send(timeline_event(provider, item));
+        return None;
+    }
+    match ev["method"].as_str() {
+        Some("setStatus") => {
+            if ev["statusKey"] == jobs::STATUS_KEY
+                && let Some(items) = jobs::read(&ev["statusText"], st.can_stop_jobs)
+                && st.jobs.as_ref() != Some(&items)
+            {
+                st.jobs = Some(items.clone());
+                let _ = tx.send(AgentStreamEvent::BackgroundWorkChanged {
+                    provider: provider.to_owned(),
+                    items,
+                });
+            }
+            return None;
+        }
+        // OMP gave up on a dialog.
+        Some("cancel") => {
+            let target = ev["targetId"].as_str()?;
+            let found = st.pending_ui.iter().find(|(_, ui)| ui.id == target);
+            let request_id = found.map(|(request_id, _)| request_id.clone())?;
+            st.pending_ui.remove(&request_id);
+            let _ = tx.send(AgentStreamEvent::PermissionResolved {
+                provider: provider.to_owned(),
+                request_id,
+                resolution: AgentPermissionResponse::Deny {
+                    selected_action_id: None,
+                    message: Some("OMP closed the question.".to_owned()),
+                    interrupt: None,
+                },
+            });
+            return None;
+        }
+        Some("notify") => return None,
+        Some("open_url") => {
+            let url = ev["url"].as_str()?;
+            let mut lines = vec![format!("[Open URL]({url})"), format!("URL: {url}")];
+            if let Some(launch) = ev["launchUrl"].as_str() {
+                lines.push(format!("Launch URL: {launch}"));
+            }
+            if let Some(instructions) = ev["instructions"].as_str() {
+                lines.extend([String::new(), instructions.to_owned()]);
+            }
+            let item = assistant_message(lines.join("\n"));
+            let _ = tx.send(timeline_event(provider, item));
+            return None;
+        }
+        _ => {}
+    }
+    let request_id = new_id();
+    let bridged = |name: &str| st.replies.bridged(name);
+    let (request, reply) = if let Some((request, choices)) =
+        approval::read(ev, provider, &request_id, bridged)
+    {
+        (request, Reply::Approval(choices))
+    } else if let Some(answer) = st.ask.follow_up(ev) {
+        return Some(answer);
+    } else if let Some((request, asked)) = st.ask.read(ev, provider, &request_id) {
+        (request, Reply::Ask(asked))
+    } else if let Some((request, form)) = form::read(ev, provider, &request_id) {
+        (request, Reply::Form(form))
+    } else if let Some((request, dialog)) = extension_ui::read(ev, provider, "OMP", &request_id) {
+        (request, Reply::Dialog(dialog))
+    } else {
+        // OMP would wait for an answer to a dialog nobody sees.
+        return Some(json!({"cancelled": true}));
+    };
+    let id = ui_id.to_owned();
+    st.pending_ui.insert(request_id, PendingUi { id, reply });
+    let _ = tx.send(AgentStreamEvent::PermissionRequested {
+        provider: provider.to_owned(),
+        request: Box::new(request),
+    });
+    None
+}
+
 fn handle_omp_event(
     provider: &str,
     ev: &Value,
     shared: &Arc<Mutex<OmpSharedState>>,
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) -> bool {
+) -> Handled {
     let event_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
     let items = {
         let mut st = lock(shared);
         st.meter.observe(ev, now_ms());
+        st.ask.observe(ev);
+        if st.active_turn_id.is_some() {
+            // What OMP prints for a stopped job answers Paseo, not the user.
+            let answers_paseo = st.stopping_jobs > 0 && jobs::is_kill_output(ev);
+            if !answers_paseo && let Some(text) = st.prompt.output(ev) {
+                let _ = tx.send(timeline_event(provider, assistant_message(text)));
+            }
+            if st.prompt.observe(ev) {
+                return Handled::Local;
+            }
+        }
         st.replies.items(ev)
     };
     for item in items {
@@ -965,55 +1116,11 @@ fn handle_omp_event(
             }
         }
         "extension_ui_request" => {
-            let ui_id = ev
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if ui_id.is_empty() {
-                return false;
+            let mut st = lock(shared);
+            if let Some(answer) = handle_ui(provider, ev, &mut st, tx) {
+                let ui_id = ev["id"].as_str().unwrap_or_default();
+                return Handled::Answer(extension_ui::response(ui_id, answer));
             }
-            let request_id = new_id();
-            {
-                let mut st = lock(shared);
-                let read =
-                    approval::read(ev, provider, &request_id, |name| st.replies.bridged(name));
-                let (request, choices) = read.unzip();
-                let pending = PendingUi {
-                    id: ui_id,
-                    approval: choices,
-                };
-                st.pending_ui.insert(request_id.clone(), pending);
-                if let Some(request) = request {
-                    let _ = tx.send(AgentStreamEvent::PermissionRequested {
-                        provider: provider.to_owned(),
-                        request: Box::new(request),
-                    });
-                    return false;
-                }
-            }
-            let method = ev
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("confirm");
-            let description = ev
-                .get("message")
-                .or_else(|| ev.get("title"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let kind = if matches!(method, "select" | "input") {
-                PermissionRequestKind::Question
-            } else {
-                PermissionRequestKind::Tool
-            };
-            let _ = tx.send(permission_event(
-                provider,
-                request_id,
-                method.to_owned(),
-                kind,
-                description,
-                ev.clone(),
-            ));
         }
         "message_end" if ev["message"]["role"] == "assistant" => {
             lock(shared).last_reply = ev["message"].clone();
@@ -1021,13 +1128,13 @@ fn handle_omp_event(
         "agent_end" | "agent_settled" => {
             // A queued continuation or background work still belongs to the turn.
             if ev["willRetry"] == true || ev["isTerminal"] == false {
-                return false;
+                return Handled::Done;
             }
             let mut st = lock(shared);
             if st.active_turn_id.is_none()
                 && !matches!(st.process_state, ClaudeProcessState::InTurn { .. })
             {
-                return false;
+                return Handled::Done;
             }
             let last_reply = std::mem::take(&mut st.last_reply);
             let mut messages = ev["messages"].clone();
@@ -1039,12 +1146,14 @@ fn handle_omp_event(
             if !replied {
                 // OMP can end a cycle of extension notices before the prompt's own turn.
                 if last_reply.is_null() {
-                    return false;
+                    return Handled::Done;
                 }
                 messages = json!([last_reply]);
             }
             // The end that comes last is the one that counts, and one check waits for it.
-            return st.ending.replace(messages).is_none();
+            if st.ending.replace(messages).is_none() {
+                return Handled::Ending;
+            }
         }
         "thinking_level_changed" => {
             if let Some(level) = ev.get("level").and_then(Value::as_str) {
@@ -1056,5 +1165,5 @@ fn handle_omp_event(
         }
         _ => {}
     }
-    false
+    Handled::Done
 }

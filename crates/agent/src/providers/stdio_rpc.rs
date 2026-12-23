@@ -684,21 +684,32 @@ impl JsonlRpcProcess {
         })
     }
 
-    pub async fn request(
+    pub(crate) fn next_request_id(&self) -> String {
+        format!("req_{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Sends a command under an id from [`Self::next_request_id`] and returns where its answer
+    /// arrives, which can take as long as the command runs.
+    pub(crate) async fn start_request(
         &self,
+        id: &str,
         mut command: Value,
-        timeout: Duration,
-    ) -> Result<Value, JsonRpcError> {
-        let id = format!("req_{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+    ) -> Result<oneshot::Receiver<Result<Value, JsonRpcError>>, JsonRpcError> {
         let (tx, rx) = oneshot::channel();
-        self.pending.insert(id.clone(), tx);
+        self.pending.insert(id.to_owned(), tx);
         if let Some(obj) = command.as_object_mut() {
-            obj.insert("id".to_owned(), Value::String(id.clone()));
+            obj.insert("id".to_owned(), Value::String(id.to_owned()));
         }
         if let Err(err) = self.send_raw(&command).await {
-            self.pending.take(&id);
+            self.pending.take(id);
             return Err(err);
         }
+        Ok(rx)
+    }
+
+    pub async fn request(&self, command: Value, timeout: Duration) -> Result<Value, JsonRpcError> {
+        let id = self.next_request_id();
+        let rx = self.start_request(&id, command).await?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(JsonRpcError {

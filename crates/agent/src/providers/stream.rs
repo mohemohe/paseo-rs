@@ -62,6 +62,20 @@ pub(crate) fn tool_result_text(content: &[Value]) -> String {
     texts.join("\n")
 }
 
+/// The text of a message, without its images.
+pub(crate) fn content_text(content: &Value, separator: &str) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(separator),
+        _ => String::new(),
+    }
+}
+
 #[derive(Default)]
 struct ContentBlock {
     chunks: Vec<(bool, String)>,

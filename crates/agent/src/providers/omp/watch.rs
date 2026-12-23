@@ -6,21 +6,14 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::super::live_turn::StatsReporter;
+use super::super::live_turn::{EndSender, StatsReporter, TurnEnd};
 use super::super::stdio_rpc::JsonlRpcProcess;
 use super::{ABORT_TIMEOUT, OmpSharedState, RPC_TIMEOUT, Timing, lock};
 
 const IDLE_RETRY: Duration = Duration::from_millis(10);
 /// How often to look whether the user answered a dialog.
 const DIALOG_RETRY: Duration = Duration::from_millis(100);
-
-/// How the event loop is to end a turn.
-pub(super) enum TurnEnd {
-    /// OMP said that the turn ended, and it is idle.
-    Idle,
-    /// OMP said nothing for too long.
-    Silent { aborted: bool },
-}
+const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(super) struct Watcher {
@@ -28,7 +21,7 @@ pub(super) struct Watcher {
     pub(super) timing: Timing,
     rpc: Weak<JsonlRpcProcess>,
     shared: Arc<Mutex<OmpSharedState>>,
-    ends: mpsc::UnboundedSender<(String, TurnEnd)>,
+    pub(super) ends: EndSender,
 }
 
 impl Watcher {
@@ -100,6 +93,81 @@ impl Watcher {
         let _ = self.ends.send((turn_id, TurnEnd::Silent { aborted }));
         if !aborted {
             rpc.close().await;
+        }
+    }
+
+    /// Ends a prompt that OMP called local, unless an extension starts a turn for it.
+    pub(super) fn end_when_settled(&self) {
+        let Some(turn_id) = lock(&self.shared).active_turn_id.clone() else {
+            return;
+        };
+        let (ends, settle) = (self.ends.clone(), self.timing.settle);
+        tokio::spawn(async move {
+            tokio::time::sleep(settle).await;
+            let _ = ends.send((turn_id, TurnEnd::Local));
+        });
+    }
+
+    pub(super) async fn stop_job(self, id: String) -> Result<(), String> {
+        const GONE: &str = "Background work is no longer available";
+        {
+            let mut st = lock(&self.shared);
+            let job = st.jobs.iter().flatten().find(|job| job.task_id == id);
+            if !job.ok_or(GONE)?.can_stop {
+                let reason = "Stopping OMP background jobs requires OMP 18.8.8 or newer";
+                return Err(reason.to_owned());
+            }
+            st.stopping_jobs += 1;
+        }
+        let stopped = self.kill_job(&id).await;
+        lock(&self.shared).stopping_jobs -= 1;
+        stopped?;
+        self.end_turn_left_waiting().await;
+        Ok(())
+    }
+
+    async fn kill_job(&self, id: &str) -> Result<(), String> {
+        let deadline = Instant::now() + JOB_STOP_TIMEOUT;
+        let rpc = self.rpc.upgrade().ok_or("OMP is closed")?;
+        let command = json!({"type": "prompt", "message": format!("/jobs kill {id}")});
+        rpc.request(command, JOB_STOP_TIMEOUT)
+            .await
+            .map_err(|error| error.message)?;
+        // The report of the jobs tells when it is gone, whatever OMP answered.
+        while lock(&self.shared)
+            .jobs
+            .iter()
+            .flatten()
+            .any(|job| job.task_id == id)
+        {
+            if Instant::now() >= deadline {
+                return Err("Background work confirmation timed out".to_owned());
+            }
+            tokio::time::sleep(DIALOG_RETRY).await;
+        }
+        Ok(())
+    }
+
+    /// Before 18.21.0 OMP says nothing more when the stopped job was all a turn waited for.
+    async fn end_turn_left_waiting(&self) {
+        let waiting = |st: &OmpSharedState| st.suspended.then(|| st.active_turn_id.clone())?;
+        let Some(turn_id) = waiting(&lock(&self.shared)) else {
+            return;
+        };
+        let Some(rpc) = self.rpc.upgrade() else {
+            return;
+        };
+        let state = rpc
+            .request(json!({ "type": "get_state" }), RPC_TIMEOUT)
+            .await;
+        if !state.is_ok_and(|state| super::is_settled(&state)) {
+            return;
+        }
+        let mut st = lock(&self.shared);
+        if waiting(&st).as_ref() == Some(&turn_id) {
+            let last_reply = std::mem::take(&mut st.last_reply);
+            st.ending = Some(json!([last_reply]));
+            let _ = self.ends.send((turn_id, TurnEnd::Idle));
         }
     }
 
