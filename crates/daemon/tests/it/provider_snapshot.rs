@@ -13,10 +13,16 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 const UPDATE: &str = "providers_snapshot_update";
 
 async fn start(home: &Path, command: Value) -> DaemonHandle {
+    start_with(home, command, json!({"enabled":false})).await
+}
+
+/// Keeps the other CLIs installed on this machine out of the snapshot.
+async fn start_with(home: &Path, command: Value, pi: Value) -> DaemonHandle {
+    let off = json!({"enabled":false});
     let config = json!({"agents":{"providers":{"claude":{
         "command":command,
         "env":{"CLAUDE_CONFIG_DIR":home,"PASEO_FAKE_CLAUDE_RECORD_DIR":home}
-    }}}});
+    },"pi":pi,"codex":off,"copilot":off,"opencode":off,"antigravity":off}}});
     fs::write(home.join("config.json"), config.to_string()).unwrap();
     rpc::start(home).await
 }
@@ -315,6 +321,92 @@ fi
         full["entries"][0]["fetchedAt"]
     );
     assert_eq!(count(home, "versions.log"), 2);
+    daemon.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn each_workspace_lists_the_models_of_its_own_settings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let pi = home.join("pi");
+    fs::write(
+        &pi,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+name = "global"
+if os.path.exists("model"):
+    name = open("model").read()
+for line in sys.stdin:
+    message = json.loads(line)
+    print(json.dumps({"type": "response", "id": message["id"], "command": message["type"], "success": True,
+        "data": {"models": [{"id": name, "name": name}]}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+    let (a, b) = (home.join("a"), home.join("b"));
+    for (cwd, model) in [(&a, "one"), (&b, "two")] {
+        fs::create_dir(cwd).unwrap();
+        fs::write(cwd.join("model"), model).unwrap();
+    }
+    let fake = fake_claude::find().expect("fake Claude");
+    let daemon = start_with(&home, json!([fake]), json!({"command":[pi]})).await;
+    let mut client = rpc::Client::connect(&daemon, Some(json!(["hub.execute"]))).await;
+    client
+        .request(
+            json!({"type":"session.events.set_subscription.request","events":[UPDATE]}),
+            "session.events.set_subscription.response",
+        )
+        .await;
+    let listed = |payload: &Value| {
+        let entries = payload["entries"].as_array().unwrap();
+        let pi = entries.iter().find(|e| e["provider"] == "pi").unwrap();
+        (
+            pi["status"].as_str().unwrap().to_owned(),
+            pi["models"][0]["id"].as_str().map(str::to_owned),
+        )
+    };
+    let ready = |model: &str| ("ready".to_owned(), Some(model.to_owned()));
+    let get = |cwd: Option<&Path>| {
+        let mut request = json!({"type":"get_providers_snapshot_request"});
+        if let Some(cwd) = cwd {
+            request["cwd"] = json!(cwd);
+        }
+        request
+    };
+    let response = "get_providers_snapshot_response";
+    assert_eq!(
+        listed(&client.request(get(None), response).await),
+        ready("global")
+    );
+    // The first request tells that the workspace's models are being read. An update has them.
+    for (cwd, model) in [(&a, "one"), (&b, "two")] {
+        let first = client.request(get(Some(cwd)), response).await;
+        assert_eq!(listed(&first), ("loading".to_owned(), None), "{first}");
+        assert_eq!(first["entries"][0]["status"], "ready", "{first}");
+        let update = client.event(UPDATE).await;
+        assert_eq!(update["cwd"], json!(cwd));
+        assert_eq!(listed(&update), ready(model), "{update}");
+        let again = client.request(get(Some(cwd)), response).await;
+        assert_eq!(listed(&again), ready(model), "{again}");
+    }
+    // A refresh reads the workspace it is for.
+    for cwd in [&a, &b] {
+        fs::write(cwd.join("model"), "new").unwrap();
+    }
+    client
+        .request(
+            json!({"type":"refresh_providers_snapshot_request","cwd":a,"providers":["pi"]}),
+            "refresh_providers_snapshot_response",
+        )
+        .await;
+    for (cwd, model) in [(Some(&a), "new"), (Some(&b), "two"), (None, "global")] {
+        let payload = client.request(get(cwd.map(|p| &**p)), response).await;
+        assert_eq!(listed(&payload), ready(model), "{payload}");
+    }
     daemon.shutdown().await.unwrap();
 }
 

@@ -694,6 +694,7 @@ pub async fn discover_pi_catalog(
     provider_id: &str,
     command: &[String],
     env: &BTreeMap<String, String>,
+    cwd: Option<&std::path::Path>,
 ) -> Result<ProviderCatalogData, String> {
     let program = command
         .first()
@@ -707,7 +708,7 @@ pub async fn discover_pi_catalog(
         args.push("--no-session".to_owned());
     }
     let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
-    let cwd = std::env::temp_dir();
+    let cwd = super::catalog_directory(cwd);
 
     let (rpc, mut incoming_rx) =
         JsonlRpcProcess::spawn(provider_id, &executable, &args, &cwd, env)?;

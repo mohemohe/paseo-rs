@@ -54,6 +54,21 @@ pub use session::{
     ProviderSession, StoredPrompt, is_launch_wrap_unsupported, launch_wrap_unsupported,
 };
 
+/// Whether the models and modes of a provider depend on the directory they are listed in. The
+/// others list what the host has (upstream `getCatalogCacheKey`).
+pub fn lists_models_by_workspace(kind: ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::OpenCode | ProviderKind::Pi | ProviderKind::Omp
+    )
+}
+
+/// Where a catalogue is listed: the workspace, or a directory without settings of its own.
+fn catalog_directory(cwd: Option<&std::path::Path>) -> std::path::PathBuf {
+    cwd.filter(|cwd| cwd.is_dir())
+        .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf)
+}
+
 /// Discover models and modes for any non-Claude provider.
 pub async fn discover_provider_catalog(
     provider: &ResolvedProviderConfig,
@@ -99,10 +114,10 @@ pub async fn discover_provider_catalog(
             discover_opencode_catalog(&provider.id, &provider.command, &provider.env, cwd).await
         }
         ProviderKind::Pi => {
-            discover_pi_catalog(&provider.id, &provider.command, &provider.env).await
+            discover_pi_catalog(&provider.id, &provider.command, &provider.env, cwd).await
         }
         ProviderKind::Omp => {
-            discover_omp_catalog(&provider.id, &provider.command, &provider.env).await
+            discover_omp_catalog(&provider.id, &provider.command, &provider.env, cwd).await
         }
         ProviderKind::Muse => {
             discover_muse_catalog(&provider.id, &provider.command, &provider.env).await

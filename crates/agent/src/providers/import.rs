@@ -56,7 +56,7 @@ pub struct ImportedSession {
 
 /// Whether sessions of this kind of provider can be listed and imported here.
 pub fn supports_session_import(kind: ProviderKind) -> bool {
-    !matches!(kind, ProviderKind::Claude | ProviderKind::Muse)
+    kind != ProviderKind::Claude
 }
 
 /// Pi and OMP keep their sessions in files, which are readable without the CLI.
@@ -100,7 +100,8 @@ pub async fn list_importable_sessions(
             let (provider, options) = (provider.clone(), options.clone());
             blocking(move || session_files::list(&provider, &options)).await
         }
-        ProviderKind::Claude | ProviderKind::Muse | ProviderKind::Plugin => Ok(Vec::new()),
+        ProviderKind::Muse => super::muse::import::list(provider, options).await,
+        ProviderKind::Claude | ProviderKind::Plugin => Ok(Vec::new()),
     }
 }
 
@@ -125,7 +126,8 @@ pub async fn read_importable_session(
             let images = images.cloned();
             blocking(move || session_files::read(&provider, &handle, &cwd, images.as_ref())).await
         }
-        ProviderKind::Claude | ProviderKind::Muse | ProviderKind::Plugin => Err(format!(
+        ProviderKind::Muse => super::muse::import::read(provider, handle, cwd).await,
+        ProviderKind::Claude | ProviderKind::Plugin => Err(format!(
             "Provider '{}' does not support importing sessions",
             provider.id
         )),

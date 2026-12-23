@@ -1,7 +1,7 @@
 //! Muse Code (`muse serve`) Muse Session Protocol (MSP) JSON-RPC 2.0 backend.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +28,9 @@ use super::manifest::MUSE_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{StreamedText, assistant_chunk};
+
+pub(crate) mod import;
+mod timeline;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -506,27 +509,53 @@ impl MuseAgentSession {
     }
 }
 
+/// A `muse serve` that answers requests and runs no session's turns.
+struct Host {
+    rpc: JsonRpcProcess,
+    drain: tokio::task::JoinHandle<()>,
+}
+
+impl Host {
+    async fn open(
+        provider_id: &str,
+        command: &[String],
+        env: &BTreeMap<String, String>,
+        cwd: &Path,
+    ) -> Result<Self, String> {
+        let program = command
+            .first()
+            .ok_or_else(|| format!("Provider '{provider_id}' has empty command"))?;
+        let mut args = command.get(1..).unwrap_or(&[]).to_vec();
+        if !args.iter().any(|a| a == "serve") {
+            args.push("serve".to_owned());
+        }
+        let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
+        let (rpc, mut incoming_rx) =
+            JsonRpcProcess::spawn(provider_id, &executable, &args, cwd, env)?;
+        let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
+        let host = Self { rpc, drain };
+        if let Err(error) = initialize_muse(&host.rpc).await {
+            host.close().await;
+            return Err(error);
+        }
+        Ok(host)
+    }
+
+    async fn close(self) {
+        self.rpc.close().await;
+        self.drain.abort();
+    }
+}
+
 /// Discover models and modes from `muse serve`.
 pub async fn discover_muse_catalog(
     provider_id: &str,
     command: &[String],
     env: &BTreeMap<String, String>,
 ) -> Result<ProviderCatalogData, String> {
-    let program = command
-        .first()
-        .ok_or_else(|| format!("Provider '{provider_id}' has empty command"))?;
-    let mut args = command.get(1..).unwrap_or(&[]).to_vec();
-    if !args.iter().any(|a| a == "serve") {
-        args.push("serve".to_owned());
-    }
-    let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
-    let cwd = std::env::temp_dir();
-
-    let (rpc, mut incoming_rx) = JsonRpcProcess::spawn(provider_id, &executable, &args, &cwd, env)?;
-    let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
-
+    let host = Host::open(provider_id, command, env, &std::env::temp_dir()).await?;
     let result = async {
-        initialize_muse(&rpc).await?;
+        let rpc = &host.rpc;
         let account = rpc
             .request("account/read", json!({}), Duration::from_secs(5))
             .await
@@ -543,9 +572,7 @@ pub async fn discover_muse_catalog(
             .map_err(|e| e.message)
     }
     .await;
-
-    rpc.close().await;
-    drain.abort();
+    host.close().await;
 
     let response = result?;
     let models = parse_muse_models(provider_id, &response);
@@ -788,7 +815,7 @@ fn send_muse_item(
     shared: &Mutex<MuseSharedState>,
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
 ) {
-    let Some(mut mapped) = map_muse_item(item) else {
+    let Some(mut mapped) = timeline::map_item(item, None) else {
         return;
     };
     if let AgentTimelineItem::AssistantMessage { text, .. }
@@ -802,73 +829,6 @@ fn send_muse_item(
         }
     }
     let _ = tx.send(timeline_event(provider, mapped));
-}
-
-fn map_muse_item(item: &Value) -> Option<AgentTimelineItem> {
-    let id = item
-        .get("itemId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let kind = item.get("kind").and_then(Value::as_str)?;
-    match kind {
-        "agentMessage" => {
-            let text = item["text"].as_str().unwrap_or_default();
-            Some(assistant_chunk(text.to_owned(), id))
-        }
-        "reasoning" => {
-            let text = item
-                .get("summary")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            Some(reasoning_item(text))
-        }
-        "compaction" => Some(compaction_item(
-            item.get("status").and_then(Value::as_str) == Some("inProgress"),
-            item.get("tokensBefore").and_then(Value::as_f64),
-        )),
-        "toolCall" | "workflow" | "subagent" => {
-            let name = item
-                .get("tool")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(kind)
-                .to_owned();
-            let call_id = item
-                .get("callId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or(id)
-                .unwrap_or_else(new_id);
-            let status = match item.get("status").and_then(Value::as_str) {
-                Some("inProgress") => ToolCallStatus::Running,
-                Some("cancelled") => ToolCallStatus::Canceled,
-                Some("completed") => ToolCallStatus::Completed,
-                _ => ToolCallStatus::Failed,
-            };
-            let args: Value = item
-                .get("args")
-                .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| json!({}));
-            let output = item
-                .get("visibleOutput")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let detail = map_tool_detail(&name, &args, output);
-            let error = item
-                .get("failureReason")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            Some(tool_call_item(call_id, name, status, detail, error))
-        }
-        _ => None,
-    }
 }
 
 fn handle_muse_request(

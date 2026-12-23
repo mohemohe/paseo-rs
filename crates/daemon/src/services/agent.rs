@@ -6520,19 +6520,6 @@ async fn plugin_provider_entries(
     fetched_at: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Vec<paseo_protocol::ProviderSnapshotEntry> {
-    let probes = probe_plugin_providers(inner, cwd, None, fetched_at, wanted).await;
-    probes.into_iter().map(|(entry, _)| entry).collect()
-}
-
-/// Some agents list models and modes only in a workspace: without a `cwd`, they are asked again
-/// in `workspace`. The flag tells that such an agent had no workspace to be asked in.
-async fn probe_plugin_providers(
-    inner: &AgentServiceInner,
-    cwd: Option<&str>,
-    workspace: Option<&str>,
-    fetched_at: &str,
-    wanted: impl Fn(&str) -> bool,
-) -> Vec<(paseo_protocol::ProviderSnapshotEntry, bool)> {
     let Some(plugin) = inner.plugin.get().and_then(std::sync::Weak::upgrade) else {
         return Vec::new();
     };
@@ -6546,33 +6533,26 @@ async fn probe_plugin_providers(
             let (mut entry, launch) =
                 plugin_provider_availability(plugin, &provider, fetched_at).await;
             if entry.status != paseo_protocol::ProviderStatus::Ready {
-                return (entry, false);
+                return entry;
             }
-            let catalog = async |cwd: Option<&str>| {
-                let mut options = match cwd {
-                    Some(cwd) => json!({"scope": "workspace", "cwd": cwd}),
-                    None => json!({"scope": "global"}),
-                };
-                if let Some(launch) = &launch {
-                    options["launch"] = launch.clone();
-                }
-                plugin
-                    .provider_catalog(&provider.plugin_id, &provider.config.id, options)
-                    .await
+            let mut options = match cwd {
+                Some(cwd) => json!({"scope": "workspace", "cwd": cwd}),
+                None => json!({"scope": "global"}),
             };
-            let mut result = catalog(cwd).await;
-            let unlisted = cwd.is_none() && result.as_ref().is_ok_and(lists_nothing);
-            if unlisted && workspace.is_some() {
-                result = catalog(workspace).await;
+            if let Some(launch) = launch {
+                options["launch"] = launch;
             }
-            match result {
+            match plugin
+                .provider_catalog(&provider.plugin_id, &provider.config.id, options)
+                .await
+            {
                 Ok(catalog) => add_plugin_catalog(&mut entry, &provider.config, &catalog),
                 Err(error) => {
                     entry.status = paseo_protocol::ProviderStatus::Error;
                     entry.error = Some(error);
                 }
             }
-            (entry, unlisted && workspace.is_none())
+            entry
         })
         .collect::<Vec<_>>();
     futures_util::future::join_all(probes).await
@@ -6592,15 +6572,6 @@ async fn plugin_provider_availabilities(
         entries.push(entry);
     }
     entries
-}
-
-fn lists_nothing(catalog: &Value) -> bool {
-    ["models", "modes"].iter().all(|key| {
-        catalog
-            .get(key)
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-    })
 }
 
 fn add_plugin_catalog(

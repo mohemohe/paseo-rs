@@ -265,6 +265,99 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn muse_sessions_are_listed_by_page_and_read_through_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let command = script(
+        &cwd,
+        "muse",
+        &format!(
+            r#"{RPC}
+assert sys.argv[1:] == ["serve"], sys.argv
+project = os.environ["PROJECT"]
+def session(id, root):
+    return {{"sessionId": id, "workspaceRoot": root, "title": "Title " + id, "updatedAt": "2026-09-29T17:50:22.071649Z", "modelId": None}}
+def item(id, kind, **fields):
+    return {{"itemId": id, "revision": 1, "kind": kind, "status": "completed", "recordedAt": "2026-09-29T17:50:22Z", **fields}}
+items = [
+    item("u", "userMessage", text="<system>Fix it", displayText="Fix it"),
+    item("r", "reasoning", summary=["Hm", "m"]),
+    item("t", "toolCall", tool="shell", args='{{"command": "ls"}}', callId="c", visibleOutput="a", status="inProgress"),
+    item("n", "reminderChild"),
+    item("s", "userShell", fallbackText="! pwd"),
+    item("k", "subagent", status="inProgress", controlStatus="resultReady", role="scout", objective="Look", message="Found"),
+    item("e", "toolCall", tool="edit_file", args='{{"path": "f", "find": "b", "replace": "c"}}', patchRef={{"id": "p"}}),
+    item("a", "agentMessage", text="Done"),
+]
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get("method"), message.get("params", {{}})
+    if method == "initialize":
+        answer(message, {{}})
+    elif method == "session/list":
+        assert params["workspaceRoot"] == project, params
+        if params["cursor"] is None:
+            answer(message, {{"sessions": [session("one", project), session("loose", None)], "nextCursor": "next"}})
+        else:
+            answer(message, {{"sessions": [session("two", project), session("three", project)], "nextCursor": None}})
+    elif method == "item/readOutput":
+        assert params == {{"sessionId": "one", "itemId": "e", "outputRef": "p"}}, params
+        patch = {{"files": [{{"path": "f", "hunks": [{{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-b", "+c"]}}]}}]}}
+        answer(message, {{"content": json.dumps(patch), "encoding": "utf8", "eof": True}})
+    elif method == "session/resume":
+        if params["sessionId"] == "one":
+            answer(message, {{"session": {{"sessionId": "one", "modelId": "meta/muse", "providerId": "meta", "approvalMode": {{"mode": "allowAll"}}}},
+                "viewCursor": "v", "history": {{"mode": "inline", "items": items}}}})
+        else:
+            send({{"jsonrpc": "2.0", "id": message["id"], "error": {{"code": -32020, "message": "gone"}}}})
+"#
+        ),
+    );
+    let provider = provider("muse", Some(command), &[("PROJECT", &cwd)]);
+    let listed = list_importable_sessions(&provider, &options(2, Some(&cwd)))
+        .await
+        .unwrap();
+    let handles: Vec<_> = listed.iter().map(|s| s.handle.as_str()).collect();
+    assert_eq!(handles, ["one", "two"]);
+    assert_eq!(listed[0].title.as_deref(), Some("Title one"));
+    assert_eq!(
+        listed[0].last_activity_at.as_deref(),
+        Some("2026-09-29T17:50:22.071649Z")
+    );
+
+    let read = read_importable_session(&provider, "one", &cwd, None)
+        .await
+        .unwrap();
+    assert_eq!(read.model.as_deref(), Some("meta/muse"));
+    assert_eq!(read.mode_id.as_deref(), Some("allowAll"));
+    let at = Some("2026-09-29T17:50:22Z");
+    assert_eq!(
+        rows(&read.history),
+        [
+            row("user_message", "Fix it", at),
+            row("reasoning", "Hm\nm", at),
+            row("tool_call", "canceled", at),
+            row("tool_call", "completed", at),
+            row("tool_call", "completed", at),
+            row("tool_call", "completed", at),
+            row("assistant_message", "Done", at),
+        ]
+    );
+    let detail = |index: usize| json!(read.history[index].item)["detail"].clone();
+    assert_eq!(detail(3)["text"], "! pwd");
+    assert_eq!(detail(4)["type"], "sub_agent");
+    assert_eq!(detail(4)["description"], "Look");
+    assert_eq!(
+        detail(5)["unifiedDiff"],
+        "--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-b\n+c\n"
+    );
+    let error = read_importable_session(&provider, "lost", &cwd, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("gone"), "{error}");
+}
+
+#[tokio::test]
 async fn acp_session_without_replay_is_read_with_an_empty_history() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();

@@ -1211,9 +1211,7 @@ pub async fn discover_opencode_catalog(
     cwd: Option<&std::path::Path>,
 ) -> Result<ProviderCatalogData, String> {
     // A workspace can have models and agents of its own.
-    let cwd = cwd
-        .filter(|cwd| cwd.is_dir())
-        .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+    let cwd = super::catalog_directory(cwd);
     let server = Server::open(provider_id, command, env, &cwd, &[]).await?;
     let result = if server.is_v2() {
         v2::catalog(provider_id, &server, &cwd).await

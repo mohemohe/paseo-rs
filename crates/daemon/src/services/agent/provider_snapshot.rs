@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+mod workspaces;
+
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
@@ -21,6 +23,7 @@ pub(super) struct SnapshotManager {
     state: Mutex<State>,
     events: OnceLock<Arc<EventSources>>,
     refresh: Mutex<()>,
+    probes: workspaces::WorkspaceProbes,
     wake: Arc<Notify>,
     worker: OnceLock<tokio::task::AbortHandle>,
 }
@@ -31,8 +34,11 @@ struct State {
     order: Vec<String>,
     records: BTreeMap<String, Record>,
     targets: BTreeSet<Option<String>>,
-    /// Plugin providers that listed nothing while no workspace was known to ask them in.
-    awaiting_workspace: BTreeSet<String>,
+    /// Providers that list other models or modes in each workspace, and whether they list them
+    /// only on demand.
+    by_workspace: BTreeMap<String, bool>,
+    /// What those listed, by workspace and provider.
+    workspaces: BTreeMap<String, BTreeMap<String, Record>>,
     started: Option<Instant>,
 }
 
@@ -85,19 +91,20 @@ impl SnapshotSet {
         let mut records = Vec::with_capacity(state.records.len());
         let mut seen = BTreeSet::new();
         for id in &state.order {
-            if let Some(record) = state.records.get(id)
-                && seen.insert(id.as_str())
+            if seen.insert(id.as_str())
+                && let Some(record) = state.record(id, cwd.as_deref())
             {
-                records.push(record.clone());
+                records.push(record);
             }
         }
-        for (id, record) in &state.records {
+        for id in state.records.keys() {
             if seen.insert(id.as_str()) {
-                records.push(record.clone());
+                records.extend(state.record(id, cwd.as_deref()));
             }
         }
-        let checked = records
-            .iter()
+        let checked = state
+            .records
+            .values()
             .map(|r| r.checked)
             .min()
             .unwrap_or_else(Instant::now);
@@ -199,20 +206,28 @@ impl SnapshotSet {
             }
         }
     }
+}
 
-    async fn publish(&self, manager: &SnapshotManager, targets: BTreeSet<Option<String>>) {
-        if let Some(events) = manager.events.get() {
-            let mut update = self.clone();
-            for cwd in targets {
-                update.cwd = cwd;
-                update.announce(events).await;
-            }
-        }
+impl State {
+    fn snapshots(&self) -> Vec<SnapshotSet> {
+        self.targets
+            .iter()
+            .filter_map(|cwd| SnapshotSet::from_state(self, cwd.clone()))
+            .collect()
     }
 }
 
 impl SnapshotManager {
+    async fn publish(&self, updates: Vec<SnapshotSet>) {
+        if let Some(events) = self.events.get() {
+            for update in updates {
+                update.announce(events).await;
+            }
+        }
+    }
+
     fn abort_refresh_worker(&self) {
+        self.probes.close();
         if let Some(worker) = self.worker.get() {
             worker.abort();
         }
@@ -241,11 +256,16 @@ enum Refresh {
     Config,
     Background,
     Manual,
-    /// Asks the providers of `State::awaiting_workspace` again, now that a workspace is known.
-    Workspace,
 }
 
 impl Record {
+    /// Whether a background refresh leaves this record: nothing changed, or only `next` failed.
+    fn outlives(&self, next: &Record) -> bool {
+        self.content_hash == next.content_hash
+            || (self.entry.status == ProviderStatus::Ready
+                && next.entry.status != ProviderStatus::Ready)
+    }
+
     fn new(mut entry: ProviderSnapshotEntry) -> Self {
         let fetched = entry.fetched_at.take();
         let content_hash = hash(serde_json::json!(["paseo.provider-result/1", entry]));
@@ -357,16 +377,9 @@ impl AgentService {
             if state.overrides.as_ref() == Some(&overrides)
                 && let Some(set) = SnapshotSet::from_state(&state, target.cwd.clone())
             {
-                if target.cwd.is_none() || state.awaiting_workspace.is_empty() {
-                    return set;
-                }
-                drop(state);
-                let requested = CatalogTarget {
-                    cwd: target.cwd.clone(),
-                };
-                self.refresh(Some(requested), None, Refresh::Workspace, REFRESH_INTERVAL)
-                    .await;
-                continue;
+                let unread = target.cwd.as_deref().map(|cwd| state.unread(cwd));
+                self.probe_workspaces(unread.unwrap_or_default());
+                return set;
             }
             drop(state);
             self.refresh(None, None, Refresh::Warm, REFRESH_INTERVAL)
@@ -382,13 +395,12 @@ impl AgentService {
         interval: Duration,
     ) {
         let manager = &self.inner.snapshots;
-        let _probe = manager.refresh.lock().await;
+        let refreshing = manager.refresh.lock().await;
         let mut state = manager.state.lock().await;
-        let mut workspace = requested.as_ref().and_then(|target| target.cwd.clone());
+        let workspace = requested.as_ref().and_then(|target| target.cwd.clone());
         if let Some(target) = requested {
             state.targets.insert(target.cwd);
         }
-        workspace = workspace.or_else(|| state.targets.iter().flatten().next().cloned());
         if state.targets.is_empty() {
             if reason == Refresh::Manual {
                 drop(state);
@@ -413,7 +425,6 @@ impl AgentService {
             match reason {
                 Refresh::Config => return,
                 Refresh::Warm if all_warm => return,
-                Refresh::Workspace if state.awaiting_workspace.is_empty() => return,
                 Refresh::Background
                     if state.started.is_some_and(|at| {
                         at.elapsed() < interval.saturating_sub(Duration::from_secs(1))
@@ -452,14 +463,12 @@ impl AgentService {
                 });
                 state.order = vec!["claude".to_owned()];
                 state.records.clear();
-                state.awaiting_workspace.clear();
+                state.by_workspace.clear();
+                state.workspaces.clear();
                 state.records.insert("claude".to_owned(), record);
-                let targets = state.targets.clone();
-                let snapshot = SnapshotSet::from_state(&state, None);
+                let updates = state.snapshots();
                 drop(state);
-                if let Some(snapshot) = snapshot {
-                    snapshot.publish(manager, targets).await;
-                }
+                manager.publish(updates).await;
                 return;
             }
         };
@@ -472,16 +481,38 @@ impl AgentService {
 
         // Remove deleted providers from the cached records.
         state.records.retain(|id, _| active_ids.contains(id));
+        state.by_workspace = registry
+            .iter()
+            .filter(|resolved| paseo_agent::providers::lists_models_by_workspace(resolved.kind))
+            .map(|resolved| (resolved.id.clone(), false))
+            .chain(
+                plugins
+                    .iter()
+                    .filter(|plugin| !plugin.metadata.has_catalog_cache_key)
+                    .map(|plugin| {
+                        let refresh = plugin.metadata.catalog_refresh.as_deref();
+                        (plugin.config.id.clone(), refresh == Some("on_demand"))
+                    }),
+            )
+            .collect();
+        let mut changed_ids = BTreeSet::new();
+        if changed {
+            changed_ids.extend(
+                new_order
+                    .iter()
+                    .filter(|id| old_map.get(*id) != new_map.get(*id))
+                    .cloned(),
+            );
+        }
+        for own in state.workspaces.values_mut() {
+            own.retain(|id, _| active_ids.contains(id) && !changed_ids.contains(id));
+        }
         state.order = new_order;
 
         // Determine which providers to probe.
-        let filter_set: Option<BTreeSet<String>> = if reason == Refresh::Workspace && !changed {
-            Some(state.awaiting_workspace.clone())
-        } else {
-            filter
-                .filter(|ids| !ids.is_empty())
-                .map(|ids| ids.into_iter().collect())
-        };
+        let filter_set: Option<BTreeSet<String>> = filter
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.into_iter().collect());
         let to_probe: Vec<ResolvedProviderConfig> = registry
             .iter()
             .filter(|resolved| {
@@ -507,10 +538,11 @@ impl AgentService {
                 }
             }
         }
-        let initial_publish = invalidated
-            .then(|| SnapshotSet::from_state(&state, None))
-            .flatten()
-            .map(|snap| (snap, state.targets.clone()));
+        let initial_publish = if invalidated {
+            state.snapshots()
+        } else {
+            Vec::new()
+        };
         // Upstream keeps an on-demand catalog, which can start an agent process, until someone
         // asks for a refresh.
         let mut kept = BTreeSet::new();
@@ -526,12 +558,14 @@ impl AgentService {
                 }
             }
         }
+        // Reading a missing directory can only run into a timeout.
+        let everywhere = reason == Refresh::Manual && workspace.is_none();
+        let known = (everywhere || reason == Refresh::Background).then(|| state.targets.clone());
         drop(state);
 
-        if let Some((snap, targets)) = initial_publish {
-            snap.publish(manager, targets).await;
-        }
-        if changed || !matches!(reason, Refresh::Warm | Refresh::Workspace) {
+        manager.publish(initial_publish).await;
+        let missing = State::missing_workspaces(&known.unwrap_or_default()).await;
+        if changed || reason != Refresh::Warm {
             self.invalidate_provider_caches().await;
         }
 
@@ -547,16 +581,7 @@ impl AgentService {
         let wanted = |provider: &str| {
             !kept.contains(provider) && filter_set.as_ref().is_none_or(|ids| ids.contains(provider))
         };
-        let mut awaiting = BTreeSet::new();
-        for (entry, unlisted) in
-            super::probe_plugin_providers(inner, None, workspace.as_deref(), &fetched_at, wanted)
-                .await
-        {
-            if unlisted {
-                awaiting.insert(entry.provider.clone());
-            }
-            probed.push(entry);
-        }
+        probed.extend(super::plugin_provider_entries(inner, None, &fetched_at, wanted).await);
 
         let background = !changed && reason != Refresh::Manual;
         let claude_incomplete = background
@@ -575,10 +600,9 @@ impl AgentService {
         }
 
         let mut state = manager.state.lock().await;
-        state
-            .awaiting_workspace
-            .retain(|id| active_ids.contains(id) && !wanted(id));
-        state.awaiting_workspace.extend(awaiting);
+        for cwd in missing {
+            state.forget_workspace(&cwd);
+        }
         let had_records = !state.records.is_empty();
         let mut any_changed = invalidated;
         for entry in probed {
@@ -587,9 +611,8 @@ impl AgentService {
             let incomplete = id == "claude" && claude_incomplete;
             if background
                 && let Some(old) = state.records.get_mut(&id)
-                && (old.content_hash == record.content_hash
-                    || (old.entry.status == ProviderStatus::Ready
-                        && (record.entry.status != ProviderStatus::Ready || incomplete)))
+                && (old.outlives(&record)
+                    || (old.entry.status == ProviderStatus::Ready && incomplete))
             {
                 old.checked = Instant::now();
                 continue;
@@ -598,15 +621,25 @@ impl AgentService {
             state.records.insert(id, record);
         }
 
+        let wanted = |provider: &str| filter_set.as_ref().is_none_or(|ids| ids.contains(provider));
+        let probes = self.probe_workspaces(state.refreshed_workspaces(
+            reason,
+            workspace.as_deref(),
+            &changed_ids,
+            wanted,
+        ));
         let initial = reason == Refresh::Warm && !changed && !had_records;
-        if initial || !any_changed {
-            return;
-        }
-        let targets = state.targets.clone();
-        let snapshot = SnapshotSet::from_state(&state, None);
+        let updates = if any_changed && !initial {
+            state.snapshots()
+        } else {
+            Vec::new()
+        };
         drop(state);
-        if let Some(snapshot) = snapshot {
-            snapshot.publish(manager, targets).await;
+        drop(refreshing);
+        manager.publish(updates).await;
+        // The answer to a manual refresh of a workspace tells that its models are there.
+        if reason == Refresh::Manual && workspace.is_some() {
+            futures_util::future::join_all(probes).await;
         }
     }
 
