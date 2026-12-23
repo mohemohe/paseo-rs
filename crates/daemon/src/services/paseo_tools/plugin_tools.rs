@@ -40,7 +40,13 @@ fn facts(record: &StoredAgentRecord, reason: &'static str) -> AgentOpenRequest {
 }
 
 impl Session {
-    async fn sync(&mut self, service: &PluginService, providers: Vec<(String, u64)>) {
+    /// Fails with the first plugin that fails to open, unless `keep_going`.
+    async fn sync(
+        &mut self,
+        service: &PluginService,
+        providers: Vec<(String, u64)>,
+        keep_going: bool,
+    ) -> Result<(), String> {
         let mut old = std::mem::take(&mut self.attachments);
         let mut replayed = HashSet::new();
         for (plugin_id, instance) in providers {
@@ -54,13 +60,17 @@ impl Session {
             if self.facts.reason == "refresh" {
                 replayed.insert(self.attachments.len());
             }
-            let tools = service
+            let opened = service
                 .open_agent_tools(&plugin_id, instance, &self.facts)
                 .await
-                .unwrap_or_else(|error| {
-                    eprintln!("Plugin {plugin_id} agent.open.before failed: {error}");
+                .map_err(|error| format!("Plugin {plugin_id} agent.open.before failed: {error}"));
+            let tools = match opened {
+                Err(error) if keep_going => {
+                    eprintln!("{error}");
                     Vec::new()
-                });
+                }
+                opened => opened?,
+            };
             // Remember even empty or failed opens until the instance changes.
             self.attachments.push(PluginAgentTools {
                 plugin_id,
@@ -72,6 +82,7 @@ impl Session {
             self.drop_colliding_tools(&replayed);
         }
         self.tools = merge(&self.attachments);
+        Ok(())
     }
 
     fn drop_colliding_tools(&mut self, replayed: &HashSet<usize>) {
@@ -146,7 +157,14 @@ impl Registry {
             attachments: vec![],
             tools: vec![],
         };
-        session.sync(&service, service.agent_tool_providers()).await;
+        let opened = session
+            .sync(&service, service.agent_tool_providers(), false)
+            .await;
+        if let Err(error) = opened {
+            drop(guard);
+            self.detach(&record.id).await;
+            return Err(error);
+        }
         let attached = !session.tools.is_empty();
         *guard = Some(session);
         Ok(attached)
@@ -186,7 +204,8 @@ impl Registry {
             } else {
                 session.facts.reason = "refresh";
             }
-            session.sync(&service, providers).await;
+            // A running agent keeps going without the tools of a plugin that fails.
+            let _ = session.sync(&service, providers, true).await;
         }
         Some(session.tools.clone())
     }

@@ -23,6 +23,7 @@
     "agent.turn.after",
     "agent.permission.before",
     "agent.permission.after",
+    "agent.message.before",
     "terminal.create.before",
     "command.run.before",
   ]);
@@ -35,6 +36,19 @@
     "command.run.before",
   ]);
   const resultHooks = new Set([...beforeHooks, "workspace.archive.before"]);
+  // Hooks whose handlers decide instead of replacing the input.
+  const decisionHooks = {
+    "agent.permission.before": ["passthrough", "allow", "deny"],
+    "agent.message.before": ["allow", "deny"],
+  };
+  function parseDecision(name, raw) {
+    const { type, message, ...rest } = Object(raw);
+    if (!decisionHooks[name].includes(type) || Object.keys(rest).length ||
+        (message !== undefined &&
+          (type !== "deny" || typeof message !== "string" || message.length > 400)))
+      throw new Error("Invalid " + name + " decision");
+    return { type, message };
+  }
   const legacyEvents = {
     "workspace.created": "workspace.create.after",
     "workspace.archived": "workspace.archive.after",
@@ -182,6 +196,15 @@
       case "worktree.restore": return manager?.restore?.(input, context);
     }
     if (!hookNames.has(name)) return unsupported();
+    if (Object.hasOwn(decisionHooks, name)) {
+      const decisions = [];
+      for (const handler of hooks.get(name) ?? []) {
+        signal.throwIfAborted();
+        const raw = await handler(clone(input), context);
+        if (raw !== undefined && raw !== null) decisions.push(parseDecision(name, raw));
+      }
+      return decisions;
+    }
     let replacement;
     for (const handler of hooks.get(name) ?? []) {
       signal.throwIfAborted();

@@ -14,7 +14,7 @@ use super::{PluginRuntimeController, PluginRuntimeState, Worker};
 
 const BEFORE: &str = "worktree.create.before";
 const AFTER: &str = "worktree.create.after";
-const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 const MANAGER_TIMEOUT: Duration = Duration::from_secs(120);
 
 // The agent and workspace creation paths share the home, but neither owns
@@ -105,6 +105,17 @@ impl Worker {
         payload: Value,
         timeout: Duration,
     ) -> Result<Option<Value>, String> {
+        self.invoke(id, call, payload, timeout)
+            .map_err(|message| call.failure(id, &message))
+    }
+
+    pub(super) fn invoke(
+        &self,
+        id: &str,
+        call: WorktreeCall,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
         match self {
             Self::Process(process) => process.invoke_worktree(id, call, payload, timeout),
             Self::Thread(runtime, _) => match call {
@@ -136,7 +147,6 @@ impl Worker {
                 _ => error.to_string(),
             }),
         }
-        .map_err(|message| call.failure(id, &message))
     }
 }
 
@@ -147,7 +157,7 @@ impl PluginRuntimeController {
         })
     }
 
-    fn workers_for(&self, call: WorktreeCall) -> BTreeMap<String, Worker> {
+    pub(super) fn workers_for(&self, call: WorktreeCall) -> BTreeMap<String, Worker> {
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())

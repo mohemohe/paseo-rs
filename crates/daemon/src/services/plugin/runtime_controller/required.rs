@@ -55,6 +55,12 @@ impl RequiredPlugins {
             .expect("wait_for matched a failure")
     }
 
+    /// Whether [`Self::ready`] has something to wait for or to report.
+    pub(in crate::services::plugin) fn pending(&self) -> bool {
+        let state = self.0.borrow();
+        state.restarting > 0 || state.failure.is_some()
+    }
+
     pub(in crate::services::plugin) async fn ready(&self) -> Result<(), String> {
         let mut state = self.0.subscribe();
         let state = state

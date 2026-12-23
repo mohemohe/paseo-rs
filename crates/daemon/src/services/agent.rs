@@ -14,6 +14,7 @@ mod import;
 mod messaging;
 mod paseo_mcp;
 mod peer_window;
+mod plugin_policy;
 mod prompt;
 mod provider_archive;
 mod provider_snapshot;
@@ -664,6 +665,8 @@ struct LiveAgentState {
     // Distinct assistant turn IDs in order of their latest timeline event.
     reply_turns: Vec<String>,
     pending_permissions: BTreeMap<String, paseo_protocol::AgentPermissionRequest>,
+    /// The request plugins are deciding on. It is not pending for a person yet.
+    held_permission: Option<String>,
     internal: bool,
     reopen_queue_on_turn_started: bool,
     queued_successor_turns: BTreeSet<String>,
@@ -731,6 +734,7 @@ impl Clone for LiveAgentState {
             steer_origins: self.steer_origins.clone(),
             reply_turns: self.reply_turns.clone(),
             pending_permissions: self.pending_permissions.clone(),
+            held_permission: self.held_permission.clone(),
             internal: self.internal,
             reopen_queue_on_turn_started: self.reopen_queue_on_turn_started,
             queued_successor_turns: self.queued_successor_turns.clone(),
@@ -1767,12 +1771,38 @@ impl AgentService {
 
     async fn launch_agent(
         &self,
-        request: AgentCreateRequest,
+        mut request: AgentCreateRequest,
         prepared: Option<workspace_create::WorkspacePrompt>,
         runtime_cwd: Option<String>,
         parent_workspace: Option<String>,
         connection: Option<SessionContext>,
     ) -> Result<AgentLaunch, AgentLaunchError> {
+        let fields = &request.fields;
+        let prompted = match &prepared {
+            Some(prepared) => !prepared.prompt.is_empty(),
+            None => {
+                fields
+                    .initial_prompt
+                    .as_deref()
+                    .is_some_and(|prompt| !prompt.trim().is_empty())
+                    || fields
+                        .images
+                        .as_ref()
+                        .is_some_and(|images| !images.is_empty())
+                    || request
+                        .attachments
+                        .as_ref()
+                        .is_some_and(|attachments| !attachments.is_empty())
+            }
+        };
+        if connection.is_some() && prompted {
+            if request.agent_id.is_none() {
+                request.agent_id = Some(paseo_protocol::UuidString::new(
+                    uuid::Uuid::new_v4().to_string(),
+                )?);
+            }
+            plugin_policy::check_initial_prompt(&self.inner, &request).await?;
+        }
         if let Some(target) = request.worktree.clone() {
             return self
                 .create_agent_in_new_worktree(
@@ -3340,6 +3370,7 @@ async fn send_direct_message(
             DirectSendAdmission::Queued(receipt) => Ok(Some(receipt)),
         };
     }
+    plugin_policy::check_message(&inner, agent_id, request, None, behavior, false).await?;
     let prompt = send_request_prompt(&inner, request, true).await?;
     let commands = ensure_agent_session(inner.clone(), agent_id)
         .await
@@ -4115,7 +4146,19 @@ async fn send_direct_with_receipt(
     let dispatch = tokio::spawn(async move {
         // The claimed message still has to be dispatched: only now are its images read back
         // and the agent loaded. A failure leaves no receipt, so a retry tries again.
-        let dispatch_result = match send_request_prompt(&dispatch_inner, &request, true).await {
+        let admitted = async {
+            plugin_policy::check_message(
+                &dispatch_inner,
+                &dispatch_agent_id,
+                &request,
+                request.message_id.as_deref(),
+                behavior,
+                false,
+            )
+            .await?;
+            send_request_prompt(&dispatch_inner, &request, true).await
+        };
+        let dispatch_result = match admitted.await {
             Err(error) => Err(error),
             Ok(prompt) => {
                 match ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await {
@@ -5497,6 +5540,22 @@ async fn accept_queued_message_step_locked(
             )),
             DirectMessageReceiptState::Pending => Err("agent_request_outcome_unknown".to_owned()),
         };
+    }
+
+    // A retry of a message that is already queued was admitted before.
+    if queued_direct_message(inner.clone(), agent_id, message_id)
+        .await?
+        .is_none()
+    {
+        plugin_policy::check_message(
+            &inner,
+            agent_id,
+            request,
+            Some(message_id),
+            delivery.behavior,
+            true,
+        )
+        .await?;
     }
 
     // The receipt lock keeps admissions of this message apart, and a hand-off publishes its
@@ -7604,6 +7663,10 @@ fn is_terminal_turn_event(event: &AgentStreamEvent) -> bool {
 enum SessionIo {
     Command(Option<SessionCommand>),
     Event(Option<AgentStreamEvent>),
+    Decided(
+        AgentStreamEvent,
+        crate::services::plugin::PermissionDecision,
+    ),
 }
 
 /// Upstream `providerToolPolicy`: the provider contract carries approved MCP tools only.
@@ -7675,7 +7738,7 @@ async fn process_session_event(
     agent_id: &str,
     session: &mut ProviderSession,
     event: AgentStreamEvent,
-    policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
+    gate: &mut plugin_policy::PermissionGate,
     commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> SessionEventOutcome {
     let terminal = is_terminal_turn_event(&event);
@@ -7692,8 +7755,9 @@ async fn process_session_event(
         return SessionEventOutcome::Exit;
     }
     if let AgentStreamEvent::PermissionRequested { request, .. } = &event
-        && let Some(response) =
-            policy.and_then(|p| tool_policy_response(p, &request.name, request.mcp.as_ref()))
+        && let Some(response) = gate
+            .policy()
+            .and_then(|p| tool_policy_response(p, &request.name, request.mcp.as_ref()))
     {
         if let Err(error) = session.respond_permission(&request.id, response).await {
             eprintln!("Claude automatic permission response failed: {error}");
@@ -7701,6 +7765,9 @@ async fn process_session_event(
             return SessionEventOutcome::Continue;
         }
     }
+    let Some(event) = gate.hold(&inner, agent_id, event).await else {
+        return SessionEventOutcome::Continue;
+    };
     if terminal || matches!(event, AgentStreamEvent::ThreadStarted { .. }) {
         note_capabilities(&inner, agent_id, session).await;
     }
@@ -7736,7 +7803,7 @@ async fn apply_received_events(
     inner: &Weak<AgentServiceInner>,
     agent_id: &str,
     session: &mut ProviderSession,
-    policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
+    gate: &mut plugin_policy::PermissionGate,
     commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> SessionEventOutcome {
     let received = session.received_event_count();
@@ -7744,7 +7811,26 @@ async fn apply_received_events(
         let Some(event) = session.try_next_event() else {
             break;
         };
-        if process_session_event(inner, agent_id, session, event, policy, commands).await
+        gate.receive(event);
+        if apply_gated_events(inner, agent_id, session, gate, commands).await
+            == SessionEventOutcome::Exit
+        {
+            return SessionEventOutcome::Exit;
+        }
+    }
+    SessionEventOutcome::Continue
+}
+
+/// Applies the received events that no permission request holds back.
+async fn apply_gated_events(
+    inner: &Weak<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ProviderSession,
+    gate: &mut plugin_policy::PermissionGate,
+    commands: &mut mpsc::Receiver<SessionCommand>,
+) -> SessionEventOutcome {
+    while let Some(event) = gate.next(inner, agent_id).await {
+        if process_session_event(inner, agent_id, session, event, gate, commands).await
             == SessionEventOutcome::Exit
         {
             return SessionEventOutcome::Exit;
@@ -7761,6 +7847,7 @@ async fn monitor_session(
     policy: Option<paseo_core::agent_storage::SerializableToolPolicy>,
     idle: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let mut gate = plugin_policy::PermissionGate::new(policy);
     let mut observations = None;
     let mut account_usage = session.take_account_usage();
     let mut slash_commands = None;
@@ -7777,12 +7864,16 @@ async fn monitor_session(
         if let Some(receiver) = session.take_usage_observations() {
             observations = session.uses_daemon_login().then_some(receiver);
         }
-        idle.store(session.can_stop_runtime(), Ordering::Release);
+        idle.store(
+            session.can_stop_runtime() && !gate.holding(),
+            Ordering::Release,
+        );
         let io = {
             let next_event = session.next_event();
             tokio::select! {
                 command = commands.recv(), if accepting_commands => SessionIo::Command(command),
                 event = next_event => SessionIo::Event(event),
+                Some((event, decision)) = gate.decided() => SessionIo::Decided(event, decision),
                 Some(windows) = async { observations.as_mut()?.recv().await } => {
                     provider_work::forward_usage(&inner, &windows).await;
                     continue;
@@ -7807,6 +7898,19 @@ async fn monitor_session(
         idle.store(false, Ordering::Release);
         let flush_queue = match io {
             SessionIo::Command(Some(command)) => {
+                if matches!(
+                    command,
+                    SessionCommand::Retire(None) | SessionCommand::Refresh { .. }
+                ) {
+                    // The process that asked goes away, but what it did before still counts.
+                    gate.release();
+                    if apply_gated_events(&inner, &agent_id, &mut session, &mut gate, &mut commands)
+                        .await
+                        == SessionEventOutcome::Exit
+                    {
+                        return;
+                    }
+                }
                 if matches!(command, SessionCommand::SendPrompt { .. }) {
                     // Events already received (like a run start) decide the command, so apply
                     // them before handling it.
@@ -7814,7 +7918,7 @@ async fn monitor_session(
                         &inner,
                         &agent_id,
                         &mut session,
-                        policy.as_ref(),
+                        &mut gate,
                         &mut commands,
                     )
                     .await
@@ -7841,23 +7945,37 @@ async fn monitor_session(
             }
             SessionIo::Command(None) => break,
             SessionIo::Event(Some(event)) => {
-                if process_session_event(
-                    &inner,
-                    &agent_id,
-                    &mut session,
-                    event,
-                    policy.as_ref(),
-                    &mut commands,
-                )
-                .await
-                    == SessionEventOutcome::Exit
-                {
-                    return;
-                }
+                gate.receive(event);
                 None
             }
-            SessionIo::Event(None) => break,
+            SessionIo::Event(None) => {
+                gate.release();
+                let _ =
+                    apply_gated_events(&inner, &agent_id, &mut session, &mut gate, &mut commands)
+                        .await;
+                break;
+            }
+            SessionIo::Decided(event, decision) => {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                plugin_policy::settle_permission(
+                    inner,
+                    &agent_id,
+                    &mut session,
+                    &mut gate,
+                    event,
+                    decision,
+                )
+                .await;
+                None
+            }
         };
+        if apply_gated_events(&inner, &agent_id, &mut session, &mut gate, &mut commands).await
+            == SessionEventOutcome::Exit
+        {
+            return;
+        }
         if let Some(done) = flush_queue {
             let Some(inner) = inner.upgrade() else {
                 return;
@@ -8936,6 +9054,7 @@ async fn update_live_agent_state(
         }
         AgentStreamEvent::PermissionResolved { request_id, .. } => {
             live.pending_permissions.remove(request_id);
+            live.held_permission.take_if(|id| id == request_id);
         }
         _ => {}
     }
@@ -10898,7 +11017,7 @@ mod tests {
                 LIFECYCLE_AGENT,
                 &mut session,
                 event,
-                None,
+                &mut plugin_policy::PermissionGate::default(),
                 &mut commands,
             )
             .await;

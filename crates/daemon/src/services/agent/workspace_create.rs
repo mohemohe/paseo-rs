@@ -98,6 +98,9 @@ impl AgentService {
                 .or(caller.background.filter(|value| *value));
             prepared.prompt.set_caller(NonEmptyString::new(id)?);
         }
+        if !prepared.prompt.is_empty() {
+            plugin_policy::check_initial_prompt(&self.inner, &request).await?;
+        }
         self.start_creation(request, Some(prepared), None).await
     }
 }

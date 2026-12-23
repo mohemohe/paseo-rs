@@ -1178,9 +1178,28 @@ const HOOK_NAMES = new Set([
   "agent.turn.after",
   "agent.permission.before",
   "agent.permission.after",
+  "agent.message.before",
   "terminal.create.before",
   "command.run.before",
 ]);
+// Hooks whose handlers decide instead of replacing the input.
+const DECISION_HOOKS = {
+  "agent.permission.before": ["passthrough", "allow", "deny"],
+  "agent.message.before": ["allow", "deny"],
+};
+
+function parseDecision(name, raw) {
+  const { type, message, ...rest } = Object(raw);
+  if (
+    !DECISION_HOOKS[name].includes(type) ||
+    Object.keys(rest).length ||
+    (message !== undefined &&
+      (type !== "deny" || typeof message !== "string" || message.length > 400))
+  )
+    throw new Error(`Invalid ${name} decision`);
+  return { type, message };
+}
+
 const LEGACY_EVENTS = {
   "workspace.created": "workspace.create.after",
   "workspace.archived": "workspace.archive.after",
@@ -1352,6 +1371,13 @@ async function invokeLifecycle(requestId, name, payload) {
         }
       }
       result = replacement;
+    } else if (Object.hasOwn(DECISION_HOOKS, name)) {
+      result = [];
+      for (const handler of [...(hookHandlers.get(name) ?? [])]) {
+        controller.signal.throwIfAborted();
+        const raw = await handler(structuredCloneSafe(payload), context);
+        if (raw !== undefined && raw !== null) result.push(parseDecision(name, raw));
+      }
     } else if (HOOK_NAMES.has(name)) {
       const handlersForName = [...(hookHandlers.get(name) ?? [])];
       if (name.endsWith(".before")) {

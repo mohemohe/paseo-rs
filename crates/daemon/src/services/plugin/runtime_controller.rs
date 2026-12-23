@@ -27,6 +27,7 @@ use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 use crate::services::usage::plugin_sources::PluginUsageSource;
 
 mod agent_tools;
+pub(super) mod decisions;
 mod required;
 pub(super) mod worktree;
 pub(super) use worktree::WorktreeCall;
