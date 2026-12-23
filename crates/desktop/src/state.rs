@@ -2458,13 +2458,7 @@ pub struct State {
     pub(crate) editor_icons: BTreeMap<String, rune::Image>,
     pub(crate) editor_detection: Option<Receiver<Vec<EditorTarget>>>,
     pub(crate) loaded_editor_icons: usize,
-    /// The in-flight GitHub Pages update check.
-    pub(crate) update_check:
-        Option<Receiver<Result<Option<crate::updates::AvailableUpdate>, String>>>,
-    /// A newer published release, shown above the sidebar footer.
-    pub(crate) available_update: Option<crate::updates::AvailableUpdate>,
-    /// When the next periodic update check is due.
-    pub(crate) next_update_check: Option<std::time::Instant>,
+    pub(crate) update: crate::updates::flow::AppUpdate,
     pub(crate) xcode_root: Option<String>,
     pub(crate) xcode_probe: Option<Receiver<bool>>,
     pub(crate) xcode_available: bool,
@@ -2961,9 +2955,7 @@ impl Default for State {
             editor_icons: BTreeMap::new(),
             editor_detection: None,
             loaded_editor_icons: 0,
-            update_check: None,
-            available_update: None,
-            next_update_check: None,
+            update: Default::default(),
             xcode_root: None,
             xcode_probe: None,
             xcode_available: false,

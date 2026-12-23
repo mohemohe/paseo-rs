@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate the GitHub Pages site that publishes Paseo.rs release information.
 
-The desktop app reads `update.json` from the site and shows an update indicator in the
-sidebar when the published version is newer than the running build. The page itself is a
+The desktop app reads `update.json` from the site and offers the published version in the
+sidebar when it is newer than the running build. A signed macOS app installs it itself. The page itself is a
 small human-readable release index backed by the GitHub releases API.
 
 Usage: python3 scripts/generate-pages.py releases.json _site --repository owner/repo
@@ -79,6 +79,19 @@ def published_releases(releases: list[dict]) -> list[dict]:
         selected.append({**release, "_version": version})
     selected.sort(key=lambda release: sort_key(release["_version"]), reverse=True)
     return selected
+
+
+def installable_assets(release: dict) -> list[dict]:
+    """The files the desktop app can verify after downloading them."""
+    assets = []
+    for asset in release.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        algorithm, _, digest = (asset.get("digest") or "").partition(":")
+        name, url, size = (asset.get(key) for key in ("name", "browser_download_url", "size"))
+        if algorithm == "sha256" and digest and name and url and isinstance(size, int):
+            assets.append({"name": name, "url": url, "size": size, "sha256": digest})
+    return assets
 
 
 def render_index(repository: str, releases: list[dict]) -> str:
@@ -267,6 +280,7 @@ def main() -> None:
                 "name": update.get("name"),
                 "url": update.get("html_url"),
                 "publishedAt": update.get("published_at"),
+                "assets": installable_assets(update),
             },
         )
     (args.output / "index.html").write_text(

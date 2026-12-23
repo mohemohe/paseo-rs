@@ -3,9 +3,9 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: VERSION=0.1.0 [APP_VERSION=0.1.0] [BUILD_NUMBER=1] bash scripts/build-macos-release.sh [--signed]
+Usage: VERSION=0.1.0 [ARCH=arm64] [APP_VERSION=0.1.0] [BUILD_NUMBER=1] bash scripts/build-macos-release.sh [--signed]
 
-Build the macOS Apple Silicon (arm64) Paseo.rs.app bundle and package it as a DMG
+Build the macOS Paseo.rs.app bundle for one architecture and package it as a DMG
 together with SHA256SUMS.txt.
 
 By default, the app uses an ad-hoc hardened-runtime signature for local verification.
@@ -13,6 +13,8 @@ By default, the app uses an ad-hoc hardened-runtime signature for local verifica
 notarizes, and staples both Paseo.rs.app and the DMG for distribution.
 
 Optional environment variables:
+  ARCH          arm64 (Apple Silicon, default) or x86_64 (Intel). Its Rust target
+                must be installed.
   APP_VERSION   Dotted numeric version for CFBundleShortVersionString (defaults to
                 the SemVer core of VERSION, or the workspace version from Cargo.toml)
   BUILD_NUMBER  Positive integer for CFBundleVersion (default: 1)
@@ -44,6 +46,13 @@ VERSION="${VERSION:-}"
 [[ -n "$VERSION" ]] || fail 'VERSION is required (for example, 0.1.0, 0.1.0-rc.1, or 20261218163000).'
 [[ "$VERSION" =~ ^[0-9A-Za-z._-]+$ ]] || fail "VERSION contains unsupported characters: $VERSION"
 
+ARCH="${ARCH:-arm64}"
+case "$ARCH" in
+  arm64) TARGET_TRIPLE='aarch64-apple-darwin' ;;
+  x86_64) TARGET_TRIPLE='x86_64-apple-darwin' ;;
+  *) fail "ARCH must be arm64 or x86_64: $ARCH" ;;
+esac
+
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || fail 'BUILD_NUMBER must be a positive integer without leading zeros.'
 
@@ -59,7 +68,6 @@ fi
 
 PROJECT_ROOT="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_ROOT}/dist/release/macos}"
-TARGET_TRIPLE='aarch64-apple-darwin'
 APP_NAME='Paseo.rs'
 BUNDLE_NAME="${APP_NAME}.app"
 BUNDLE_ID='dev.paseo-rs.desktop'
@@ -215,7 +223,7 @@ codesign "${SIGN_ARGS[@]}" "$APP_PATH"
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 for BIN in paseo-desktop paseo-rs paseo-plugin-host; do
-  xcrun lipo "${APP_PATH}/Contents/MacOS/${BIN}" -verify_arch arm64
+  xcrun lipo "${APP_PATH}/Contents/MacOS/${BIN}" -verify_arch "$ARCH"
   BIN_SIG="$(codesign --display --verbose=4 "${APP_PATH}/Contents/MacOS/${BIN}" 2>&1)"
   [[ "$BIN_SIG" =~ flags=[^[:space:]]*runtime ]] || fail "${BIN} does not enable the hardened runtime."
   if [[ "$SIGNED" == true ]]; then
@@ -265,7 +273,7 @@ if [[ "$SIGNED" == true ]]; then
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 fi
 
-DMG_NAME="${APP_NAME}-${VERSION}-macos-arm64.dmg"
+DMG_NAME="${APP_NAME}-${VERSION}-macos-${ARCH}.dmg"
 DMG_PATH="${STAGING_DIR}/${DMG_NAME}"
 
 log "Creating ${DMG_NAME}"

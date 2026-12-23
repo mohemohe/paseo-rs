@@ -1331,6 +1331,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-attachments",
             "composer-workspace-file",
             "quit-unsaved",
+            "update-ready",
             "composer-forge-picker",
             "composer-autocomplete",
             "composer-tracks",

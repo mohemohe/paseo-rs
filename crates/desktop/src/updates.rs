@@ -1,17 +1,24 @@
 //! The release update feed published on GitHub Pages.
 //!
 //! `scripts/generate-pages.py` writes `update.json` from the latest published GitHub
-//! release; the desktop reads it over HTTPS and shows the sidebar's update indicator when
-//! that release is newer than this build. Selecting the indicator opens the release page
-//! through the system browser. Network work runs on the live bridge's background threads,
-//! never on the Rune UI thread.
+//! release; the desktop reads it over HTTPS and tells the user in the sidebar when that
+//! release is newer than this build. A signed macOS app downloads and installs the release
+//! itself (`install`); other builds open the release page in the system browser. Network
+//! work runs on background threads (`flow`), never on the Rune UI thread.
+
+pub(crate) mod flow;
+mod install;
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use install::Installation;
+
 /// The releases page the indicator falls back to when the feed has no release URL.
 pub(crate) const RELEASES_URL: &str = "https://github.com/mohemohe/paseo-rs/releases";
+/// Where the files of a release are downloaded from.
+const DOWNLOADS_URL: &str = "https://github.com/mohemohe/paseo-rs/releases/download/";
 const FEED_HOST: &str = "mohemohe.github.io";
 const FEED_PATH: &str = "/paseo-rs/update.json";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,10 +34,29 @@ pub(crate) struct AvailableUpdate {
     pub version: String,
     /// The release page to open.
     pub url: String,
+    /// The app to replace and what replaces it, if this build can update itself.
+    pub install: Option<(Installation, Download)>,
+}
+
+/// A file of a release.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct Download {
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Asset {
+    name: String,
+    #[serde(flatten)]
+    download: Download,
 }
 
 #[derive(serde::Deserialize)]
 struct Feed {
+    #[serde(default)]
+    assets: Vec<Asset>,
     #[serde(default)]
     version: Option<String>,
     #[serde(default)]
@@ -43,10 +69,32 @@ struct Feed {
 /// Errors are reported only to the caller: a failed check must not disturb the UI.
 pub(crate) fn check() -> Result<Option<AvailableUpdate>, String> {
     let response = request_feed()?;
-    parse_feed(&response, env!("CARGO_PKG_VERSION"))
+    parse_feed(&response, env!("CARGO_PKG_VERSION"), Installation::detect)
 }
 
-fn parse_feed(bytes: &[u8], current: &str) -> Result<Option<AvailableUpdate>, String> {
+/// The disk image for this Mac. Running the Intel app on Apple silicon keeps it Intel.
+fn disk_image(assets: Vec<Asset>) -> Option<Download> {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    let suffix = format!("-macos-{arch}.dmg");
+    assets
+        .into_iter()
+        .find(|asset| asset.name.ends_with(&suffix))
+        .map(|asset| asset.download)
+        .filter(|download| {
+            download.url.starts_with(DOWNLOADS_URL)
+                && download.sha256.len() == 64
+                && download.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn parse_feed(
+    bytes: &[u8],
+    current: &str,
+    installation: impl FnOnce() -> Option<Installation>,
+) -> Result<Option<AvailableUpdate>, String> {
     let feed: Feed =
         serde_json::from_slice(bytes).map_err(|error| format!("invalid update feed: {error}"))?;
     let raw_version = feed
@@ -81,6 +129,7 @@ fn parse_feed(bytes: &[u8], current: &str) -> Result<Option<AvailableUpdate>, St
     Ok(Some(AvailableUpdate {
         version: latest.to_string(),
         url,
+        install: disk_image(feed.assets).and_then(|download| Some((installation()?, download))),
     }))
 }
 
@@ -296,6 +345,10 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
 
+    fn parse(bytes: &[u8], current: &str) -> Result<Option<AvailableUpdate>, String> {
+        parse_feed(bytes, current, || Some(Installation::example()))
+    }
+
     fn feed(version: &str, url: Option<&str>, tag: Option<&str>) -> Vec<u8> {
         serde_json::json!({
             "version": version,
@@ -308,19 +361,13 @@ mod tests {
 
     #[test]
     fn only_a_newer_published_version_is_an_update() {
+        assert_eq!(parse(&feed("0.1.0", None, None), "0.1.0").unwrap(), None);
+        assert_eq!(parse(&feed("0.0.9", None, None), "0.1.0").unwrap(), None);
         assert_eq!(
-            parse_feed(&feed("0.1.0", None, None), "0.1.0").unwrap(),
+            parse(&feed("0.2.0-rc.1", None, None), "0.2.0").unwrap(),
             None
         );
-        assert_eq!(
-            parse_feed(&feed("0.0.9", None, None), "0.1.0").unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_feed(&feed("0.2.0-rc.1", None, None), "0.2.0").unwrap(),
-            None
-        );
-        let update = parse_feed(&feed("v0.2.0", None, None), "0.1.0")
+        let update = parse(&feed("v0.2.0", None, None), "0.1.0")
             .unwrap()
             .expect("a newer release");
         assert_eq!(update.version, "0.2.0");
@@ -329,7 +376,7 @@ mod tests {
 
     #[test]
     fn the_release_url_falls_back_to_the_tag() {
-        let update = parse_feed(
+        let update = parse(
             &feed(
                 "0.2.0",
                 Some("http://insecure.example/release"),
@@ -341,7 +388,7 @@ mod tests {
         .expect("a newer release");
         assert_eq!(update.url, format!("{RELEASES_URL}/tag/v0.2.0"));
 
-        let update = parse_feed(
+        let update = parse(
             &feed("0.2.0", Some("https://example.com/release"), None),
             "0.1.0",
         )
@@ -351,10 +398,51 @@ mod tests {
     }
 
     #[test]
+    fn only_a_released_image_for_this_mac_is_installed() {
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            arch => arch,
+        };
+        let install = |name: &str, url: &str, sha256: &str| {
+            let feed = serde_json::json!({
+                "version": "0.2.0",
+                "assets": [
+                    {"name": "SHA256SUMS.txt", "url": url, "size": 1, "sha256": sha256},
+                    {"name": name, "url": url, "size": 7, "sha256": sha256},
+                ],
+            });
+            parse(feed.to_string().as_bytes(), "0.1.0")
+                .unwrap()
+                .expect("a newer release")
+                .install
+        };
+        let name = format!("Paseo.rs-0.2.0-macos-{arch}.dmg");
+        let url = format!("{DOWNLOADS_URL}v0.2.0/{name}");
+        let sha256 = "ab".repeat(32);
+        assert_eq!(
+            install(&name, &url, &sha256),
+            Some((
+                Installation::example(),
+                Download {
+                    url: url.clone(),
+                    size: 7,
+                    sha256: sha256.clone(),
+                }
+            ))
+        );
+        assert_eq!(
+            install("Paseo.rs-0.2.0-macos-other.dmg", &url, &sha256),
+            None
+        );
+        assert_eq!(install(&name, "https://example.com/a.dmg", &sha256), None);
+        assert_eq!(install(&name, &url, "ab"), None);
+    }
+
+    #[test]
     fn a_feed_without_a_usable_version_is_an_error() {
-        assert!(parse_feed(b"{}", "0.1.0").is_err());
-        assert!(parse_feed(b"not json", "0.1.0").is_err());
-        assert!(parse_feed(&feed("latest", None, None), "0.1.0").is_err());
+        assert!(parse(b"{}", "0.1.0").is_err());
+        assert!(parse(b"not json", "0.1.0").is_err());
+        assert!(parse(&feed("latest", None, None), "0.1.0").is_err());
     }
 
     #[test]

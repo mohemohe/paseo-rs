@@ -2066,9 +2066,10 @@ fn footer_buttons_open_usage_hosts_and_the_new_workspace_flow() {
 #[test]
 fn the_update_indicator_shows_the_new_release_and_opens_its_page() {
     let mut state = State::default();
-    state.available_update = Some(crate::updates::AvailableUpdate {
+    state.update.available = Some(crate::updates::AvailableUpdate {
         version: "0.2.0".to_owned(),
         url: "https://github.com/mohemohe/paseo-rs/releases/tag/v0.2.0".to_owned(),
+        install: None,
     });
     let mut rt = runtime(state);
     assert!(rt.find("sidebar-update").is_some());

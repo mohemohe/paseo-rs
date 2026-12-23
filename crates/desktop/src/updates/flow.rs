@@ -1,0 +1,532 @@
+//! When to check for, download and install releases, following upstream's updater.
+
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use rune::Tx;
+
+use super::install::{Installation, Staged};
+use super::{AvailableUpdate, CHECK_INTERVAL, Download};
+use crate::live::WindowRole;
+use crate::preferences::UpdateMode;
+use crate::state::State;
+
+/// What happens to the release in `AppUpdate::available`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Not downloaded.
+    #[default]
+    Available,
+    Downloading(u8),
+    Ready(Staged),
+    Installing,
+    /// The app is replaced, but this process still runs the old one.
+    Installed,
+    Failed(String),
+}
+
+/// What the settings page says about checking for a release.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CheckStatus {
+    #[default]
+    NotChecked,
+    /// The user asked for this check. Automatic ones are silent.
+    Checking,
+    UpToDate,
+    Failed(String),
+}
+
+type CheckResult = Result<Option<AvailableUpdate>, String>;
+
+enum Work {
+    Progress(u8),
+    Prepared(Result<Staged, String>),
+    Installed(Result<(), String>),
+}
+
+#[derive(Default)]
+pub(crate) struct AppUpdate {
+    /// A newer published release.
+    pub available: Option<AvailableUpdate>,
+    pub stage: Stage,
+    pub status: CheckStatus,
+    /// The callout the user closed.
+    pub dismissed: Option<String>,
+    /// When the next automatic check is due. Set only in the live app.
+    pub next_check: Option<Instant>,
+    check: Option<Receiver<CheckResult>>,
+    work: Option<Receiver<Work>>,
+    /// The download was not started by the user.
+    quiet: bool,
+    /// The user chose to download and install, so do both without asking again.
+    install_when_ready: bool,
+    /// The user is being asked about unsaved files before the installation or restart.
+    confirming: bool,
+    /// How many unsaved files the user chose to discard for the installation.
+    discarded: usize,
+}
+
+impl AppUpdate {
+    /// Identifies what the callout says, so that closing it hides nothing else.
+    pub(crate) fn callout_key(&self) -> Option<String> {
+        let version = &self.available.as_ref()?.version;
+        let stage = match self.stage {
+            Stage::Available | Stage::Ready(_) | Stage::Installed => "available",
+            Stage::Downloading(_) | Stage::Installing => "installing",
+            Stage::Failed(_) => "error",
+        };
+        Some(format!("{stage}:{version}"))
+    }
+
+    /// Whether the sidebar tells the user about the update. A download the user did not ask
+    /// for stays quiet until it is ready.
+    pub(crate) fn shows_callout(&self) -> bool {
+        let quiet = matches!(self.stage, Stage::Downloading(_)) && self.quiet;
+        !quiet && self.available.is_some() && self.callout_key() != self.dismissed
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        matches!(self.stage, Stage::Downloading(_) | Stage::Installing)
+    }
+}
+
+fn spawn<T: Send + 'static>(
+    work: impl FnOnce(std::sync::mpsc::Sender<T>) + Send + 'static,
+) -> Receiver<T> {
+    let (send, receive) = channel();
+    std::thread::spawn(move || work(send));
+    receive
+}
+
+/// Runs on every poll of the live app. The work happens on background threads and the
+/// channels are only polled here, so rendering never waits on the network.
+pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    match state.update.check.as_ref().map(Receiver::try_recv) {
+        None | Some(Err(TryRecvError::Empty)) => {}
+        Some(result) => {
+            state.update.check = None;
+            let result = result.unwrap_or_else(|_| Err("the update check stopped".to_owned()));
+            changed |= checked(state, result);
+        }
+    }
+    changed |= poll_work(state, tx);
+
+    let now = Instant::now();
+    if state.update.check.is_none() && state.update.next_check.is_some_and(|next| now >= next) {
+        state.update.next_check = Some(now + CHECK_INTERVAL);
+        if state.settings.update_mode != UpdateMode::Off {
+            start_check(state);
+        }
+    }
+    if state.update.work.is_some() {
+        tx.wake_after(Duration::from_millis(250));
+    } else if state.update.check.is_some() {
+        // Poll less often than the local editor checks: the request waits on the network,
+        // and this wake redraws an idle window.
+        tx.wake_after(Duration::from_millis(500));
+    } else if let Some(next) = state.update.next_check {
+        let remaining = next.saturating_duration_since(now);
+        if !remaining.is_zero() {
+            tx.wake_after(remaining);
+        }
+    }
+    changed
+}
+
+fn start_check(state: &mut State) {
+    state.update.check = Some(spawn(|send| {
+        let _ = send.send(super::check());
+    }));
+}
+
+/// Settings → アプリ情報 → 確認.
+pub(crate) fn check_now(state: &mut State) {
+    state.update.status = CheckStatus::Checking;
+    if state.update.check.is_none() && state.live_mode {
+        start_check(state);
+    }
+}
+
+pub(crate) fn checked(state: &mut State, result: CheckResult) -> bool {
+    let status = match &result {
+        Ok(Some(_)) => CheckStatus::NotChecked,
+        Ok(None) => CheckStatus::UpToDate,
+        Err(error) if state.update.status == CheckStatus::Checking => {
+            CheckStatus::Failed(error.clone())
+        }
+        Err(_) => state.update.status.clone(),
+    };
+    let mut changed = state.update.status != status;
+    state.update.status = status;
+    // An installation in progress is past the point where the feed matters.
+    let (Ok(mut available), false) = (result, state.update.stage == Stage::Installing) else {
+        return changed;
+    };
+    if state.quit_guard.role != WindowRole::Primary
+        && let Some(update) = &mut available
+    {
+        // One window per app installs the update.
+        update.install = None;
+    }
+    if state.update.available != available {
+        let same_release = matches!(
+            (&state.update.available, &available),
+            (Some(old), Some(new)) if old.version == new.version
+        );
+        state.update.available = available;
+        changed = true;
+        if !same_release {
+            // Dropping the receiver also stops a download of the older release.
+            state.update.work = None;
+            state.update.install_when_ready = false;
+            state.update.stage = Stage::Available;
+        }
+    }
+    let waiting = matches!(state.update.stage, Stage::Available | Stage::Failed(_));
+    if waiting && state.settings.update_mode == UpdateMode::Automatic {
+        changed |= download_quietly(state);
+    }
+    changed
+}
+
+/// Settings → アプリ情報 → 自動更新.
+pub(crate) fn set_mode(state: &mut State, mode: UpdateMode) {
+    crate::state::update_settings(state, |settings| settings.update_mode = mode);
+    if mode == UpdateMode::Automatic && state.update.stage == Stage::Available {
+        download_quietly(state);
+    }
+    if mode != UpdateMode::Off && state.update.next_check.is_some() {
+        state.update.next_check = Some(Instant::now());
+    }
+}
+
+fn download_quietly(state: &mut State) -> bool {
+    state.update.install_when_ready = false;
+    let started = start_download(state);
+    state.update.quiet = started;
+    started
+}
+
+/// Downloads the release if this app can install it.
+fn start_download(state: &mut State) -> bool {
+    let Some(update) = &state.update.available else {
+        return false;
+    };
+    let Some((installation, download)) = update.install.clone() else {
+        return false;
+    };
+    let version = update.version.clone();
+    state.update.quiet = false;
+    state.update.stage = Stage::Downloading(0);
+    if state.live_mode {
+        state.update.work = Some(spawn(move |send| {
+            let progress = |percent| send.send(Work::Progress(percent)).is_ok();
+            let prepared = super::install::prepare(&installation, &version, &download, &progress);
+            let _ = send.send(Work::Prepared(prepared));
+        }));
+    }
+    true
+}
+
+fn poll_work(state: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    while let Some(result) = state.update.work.as_ref().map(Receiver::try_recv) {
+        match result {
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => state.update.work = None,
+            Ok(work) => changed |= worked(state, work, tx),
+        }
+    }
+    changed
+}
+
+fn worked(state: &mut State, work: Work, tx: &mut Tx) -> bool {
+    let stage = match work {
+        Work::Progress(percent) => Stage::Downloading(percent),
+        Work::Prepared(Ok(staged)) => {
+            state.update.stage = Stage::Ready(staged);
+            if state.update.install_when_ready {
+                request_restart(state, tx);
+            }
+            return true;
+        }
+        Work::Installed(Ok(())) => {
+            state.update.stage = Stage::Installed;
+            // More files may have been edited while the app was being replaced.
+            if crate::tab_menu::unsaved_files(state) > state.update.discarded {
+                request_restart(state, tx);
+            } else {
+                restart(state, tx);
+            }
+            return true;
+        }
+        Work::Prepared(Err(error)) | Work::Installed(Err(error)) => Stage::Failed(error),
+    };
+    let changed = state.update.stage != stage;
+    state.update.stage = stage;
+    changed
+}
+
+/// The main button of the callout and of the settings row.
+pub(crate) fn act(state: &mut State, tx: &mut Tx) {
+    match state.update.stage {
+        Stage::Available => {
+            state.update.install_when_ready = true;
+            if !start_download(state)
+                && let Some(update) = &state.update.available
+            {
+                let url = update.url.clone();
+                crate::sidebar_actions::open_help_link(state, &url);
+            }
+        }
+        // Retrying a quiet download is no request to restart.
+        Stage::Failed(_) => {
+            start_download(state);
+        }
+        Stage::Ready(_) | Stage::Installed => request_restart(state, tx),
+        Stage::Downloading(_) | Stage::Installing => {}
+    }
+}
+
+/// Updating ends in a restart, so it asks about unsaved files as quitting does.
+fn request_restart(state: &mut State, tx: &mut Tx) {
+    state.update.discarded = 0;
+    match crate::tab_menu::request_quit(state) {
+        rune::QuitResponse::Quit => restart(state, tx),
+        rune::QuitResponse::Defer => state.update.confirming = true,
+    }
+}
+
+/// Continues after the question about unsaved files. Returns whether it was about an update.
+pub(crate) fn confirmed(state: &mut State, tx: &mut Tx) -> bool {
+    let confirming = std::mem::take(&mut state.update.confirming);
+    if confirming {
+        state.update.discarded = crate::tab_menu::unsaved_files(state);
+        restart(state, tx);
+    }
+    confirming
+}
+
+pub(crate) fn cancelled(state: &mut State) {
+    state.update.confirming = false;
+    state.update.install_when_ready = false;
+}
+
+/// Installs the downloaded release, or starts the installed one.
+fn restart(state: &mut State, tx: &mut Tx) {
+    match std::mem::take(&mut state.update.stage) {
+        Stage::Ready(staged) => {
+            state.update.stage = Stage::Installing;
+            if state.live_mode {
+                state.update.work = Some(spawn(move |send| {
+                    let _ = send.send(Work::Installed(staged.install()));
+                }));
+            }
+        }
+        Stage::Installed => {
+            state.update.stage = Stage::Installed;
+            tx.relaunch();
+        }
+        stage => state.update.stage = stage,
+    }
+}
+
+fn example(version: &str) -> AvailableUpdate {
+    AvailableUpdate {
+        version: version.to_owned(),
+        url: super::RELEASES_URL.to_owned(),
+        install: Some((
+            Installation::example(),
+            Download {
+                url: String::new(),
+                size: 1,
+                sha256: String::new(),
+            },
+        )),
+    }
+}
+
+pub(crate) fn ready_scene(state: &mut State) {
+    state.update.available = Some(example("9.9.9"));
+    state.update.stage = Stage::Ready(Staged::example("9.9.9"));
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+
+    fn release(version: &str) -> CheckResult {
+        Ok(Some(example(version)))
+    }
+
+    fn runtime(state: State) -> Runtime<State> {
+        let spec = crate::spec();
+        let mut runtime = Runtime::new(state, spec.view, spec.size, Env::new(true, 1.0));
+        runtime.frame(0.016);
+        runtime
+    }
+
+    fn work(rt: &mut Runtime<State>, work: Work) {
+        rt.update(|state, tx| {
+            worked(state, work, tx);
+        });
+        rt.frame(0.016);
+    }
+
+    #[test]
+    fn an_automatic_download_stays_quiet_until_it_can_be_installed() {
+        let mut state = State::default();
+        assert!(checked(&mut state, release("0.2.0")));
+        assert_eq!(state.update.stage, Stage::Downloading(0));
+        assert!(!state.update.shows_callout());
+        // The next check finds the same release and leaves the download alone.
+        assert!(!checked(&mut state, release("0.2.0")));
+
+        let mut rt = runtime(state);
+        assert!(rt.find("update-callout").is_none());
+        work(&mut rt, Work::Prepared(Ok(Staged::example("0.2.0"))));
+        assert!(matches!(rt.state.update.stage, Stage::Ready(_)));
+        rt.click("update-callout-action");
+        rt.frame(0.016);
+        assert_eq!(rt.state.update.stage, Stage::Installing);
+        // It is past the point where a check matters.
+        checked(&mut rt.state, Ok(None));
+        assert!(rt.state.update.available.is_some());
+        assert_eq!(rt.state.update.stage, Stage::Installing);
+    }
+
+    #[test]
+    fn a_download_the_user_starts_is_installed_when_it_is_ready() {
+        let mut state = State::default();
+        state.settings.update_mode = UpdateMode::Notify;
+        checked(&mut state, release("0.2.0"));
+        assert_eq!(state.update.stage, Stage::Available);
+        let mut rt = runtime(state);
+        rt.click("update-callout-action");
+        rt.frame(0.016);
+        assert_eq!(rt.state.update.stage, Stage::Downloading(0));
+        assert!(rt.find("update-callout").is_some());
+
+        work(&mut rt, Work::Prepared(Err("offline".into())));
+        assert_eq!(rt.state.update.stage, Stage::Failed("offline".into()));
+        rt.click("update-callout-action");
+        assert_eq!(rt.state.update.stage, Stage::Downloading(0));
+        work(&mut rt, Work::Prepared(Ok(Staged::example("0.2.0"))));
+        assert_eq!(rt.state.update.stage, Stage::Installing);
+    }
+
+    #[test]
+    fn retrying_a_quiet_download_does_not_restart_the_app() {
+        let mut state = State::default();
+        checked(&mut state, release("0.2.0"));
+        let mut rt = runtime(state);
+        work(&mut rt, Work::Prepared(Err("offline".into())));
+        rt.click("update-callout-action");
+        rt.frame(0.016);
+        assert!(rt.find("update-callout").is_some());
+        work(&mut rt, Work::Prepared(Ok(Staged::example("0.2.0"))));
+        assert!(matches!(rt.state.update.stage, Stage::Ready(_)));
+    }
+
+    #[test]
+    fn files_edited_during_the_installation_are_asked_about() {
+        let mut state = State::default();
+        state.update.available = Some(example("0.2.0"));
+        state.update.stage = Stage::Installing;
+        crate::state::file_tab::open_dirty_file(&mut state, "src/main.rs");
+        let mut rt = runtime(state);
+        work(&mut rt, Work::Installed(Ok(())));
+        assert!(rt.state.update.confirming);
+        rt.click("tab-cancel");
+        rt.frame(0.016);
+        assert_eq!(rt.state.update.stage, Stage::Installed);
+        assert!(rt.find("update-callout-action").is_some());
+    }
+
+    #[test]
+    fn unsaved_files_are_asked_about_before_the_restart() {
+        let mut state = State::default();
+        crate::state::file_tab::open_dirty_file(&mut state, "src/main.rs");
+        ready_scene(&mut state);
+        let mut rt = runtime(state);
+        rt.click("update-callout-action");
+        rt.frame(0.016);
+        assert!(matches!(rt.state.update.stage, Stage::Ready(_)));
+        rt.click("tab-cancel");
+        rt.frame(0.016);
+        assert!(!rt.state.update.confirming);
+
+        rt.click("update-callout-action");
+        rt.frame(0.016);
+        rt.click("tab-archive");
+        assert_eq!(rt.state.update.stage, Stage::Installing);
+        // The same file is not asked about twice.
+        work(&mut rt, Work::Installed(Ok(())));
+        assert_eq!(rt.state.update.stage, Stage::Installed);
+        assert!(!rt.state.update.confirming);
+    }
+
+    #[test]
+    fn closing_the_callout_hides_it_until_something_changes() {
+        let mut state = State::default();
+        state.settings.update_mode = UpdateMode::Notify;
+        checked(&mut state, release("0.2.0"));
+        let mut rt = runtime(state);
+        rt.click("update-callout-dismiss");
+        rt.frame(0.016);
+        assert!(rt.find("update-callout").is_none());
+        checked(&mut rt.state, release("0.2.0"));
+        assert!(!rt.state.update.shows_callout());
+        checked(&mut rt.state, release("0.3.0"));
+        assert!(rt.state.update.shows_callout());
+    }
+
+    #[test]
+    fn a_project_window_leaves_the_installation_to_the_primary_one() {
+        let mut state = State::default();
+        state.quit_guard.role = WindowRole::Project;
+        checked(&mut state, release("0.2.0"));
+        assert_eq!(state.update.stage, Stage::Available);
+        assert!(state.update.available.unwrap().install.is_none());
+    }
+
+    #[test]
+    fn the_settings_page_chooses_how_to_update() {
+        let mut state = State::default();
+        state.settings.update_mode = UpdateMode::Off;
+        crate::state::open_settings(&mut state);
+        crate::state::select_settings_section(&mut state, crate::state::SettingsSection::About);
+        let mut rt = runtime(state);
+        assert!(rt.find("settings-update-install").is_none());
+        rt.click("settings-update-check");
+        assert_eq!(rt.state.update.status, CheckStatus::Checking);
+        // Only the automatic mode downloads by itself.
+        checked(&mut rt.state, release("0.2.0"));
+        assert_eq!(rt.state.update.stage, Stage::Available);
+        rt.frame(0.016);
+        rt.click("settings-update-mode-automatic");
+        assert_eq!(rt.state.settings.update_mode, UpdateMode::Automatic);
+        assert_eq!(rt.state.update.stage, Stage::Downloading(0));
+        work(&mut rt, Work::Prepared(Ok(Staged::example("0.2.0"))));
+        rt.click("settings-update-install");
+        assert_eq!(rt.state.update.stage, Stage::Installing);
+    }
+
+    #[test]
+    fn a_failed_check_is_reported_only_to_the_user_who_asked() {
+        let mut state = State::default();
+        checked(&mut state, release("0.2.0"));
+        assert!(!checked(&mut state, Err("offline".into())));
+        assert!(state.update.available.is_some());
+        check_now(&mut state);
+        assert!(checked(&mut state, Err("offline".into())));
+        assert_eq!(state.update.status, CheckStatus::Failed("offline".into()));
+        // A feed that catches up with this build hides the release again.
+        assert!(checked(&mut state, Ok(None)));
+        assert_eq!(state.update.available, None);
+        assert_eq!(state.update.status, CheckStatus::UpToDate);
+    }
+}

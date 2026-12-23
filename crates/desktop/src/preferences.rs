@@ -744,6 +744,8 @@ setting_enum!(PullRequestLocation, Explorer,
 setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
 setting_enum!(pub(crate) TurnDisplayMode, CollapseTurns,
     CollapseTurns => "collapseTurns", All => "full", CollapseToolCalls => "collapseToolCalls");
+setting_enum!(pub(crate) UpdateMode, Automatic,
+    Automatic => "automatic", Notify => "notify", Off => "off");
 setting_enum!(UsageDisplay, Used, Used => "used", Remaining => "remaining");
 setting_enum!(SyntaxThemeId, One,
     Github => "github", Catppuccin => "catppuccin",
@@ -1051,6 +1053,7 @@ pub struct AppSettings {
     pub(crate) turn_display_mode: TurnDisplayMode,
     pub chat_outline_enabled: bool,
     pub auto_expand_reasoning: bool,
+    pub(crate) update_mode: UpdateMode,
     pub notifications: NotificationPrefs,
     pub usage: UsagePrefs,
     pub workspace_title_source: WorkspaceTitleSource,
@@ -1103,6 +1106,7 @@ impl AppSettings {
             turn_display_mode: TurnDisplayMode::parse(&v["chatDisplay"]),
             chat_outline_enabled: v["chatOutlineEnabled"].as_bool().unwrap_or(true),
             auto_expand_reasoning: v["autoExpandReasoning"].as_bool().unwrap_or(false),
+            update_mode: UpdateMode::parse(&v["updateMode"]),
             notifications: NotificationPrefs::parse(&v["notifications"]),
             usage: UsagePrefs::parse(&v["usage"]),
             workspace_title_source: WorkspaceTitleSource::parse(&v["workspaceTitleSource"]),
@@ -1145,6 +1149,7 @@ impl AppSettings {
             "chatDisplay": self.turn_display_mode.as_str(),
             "chatOutlineEnabled": self.chat_outline_enabled,
             "autoExpandReasoning": self.auto_expand_reasoning,
+            "updateMode": self.update_mode.as_str(),
             "notifications": self.notifications.to_json(),
             "usage": self.usage.to_json(),
             "workspaceTitleSource": self.workspace_title_source.as_str(),

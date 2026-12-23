@@ -2095,6 +2095,10 @@ pub(crate) static SCENES: SceneTable = &[
         crate::state::file_tab::open_dirty_file(state, "src/main.rs");
         crate::tab_menu::request_quit(state);
     }),
+    ("update-ready", |state| {
+        default_scene(state);
+        crate::updates::flow::ready_scene(state);
+    }),
     ("composer-forge-picker", composer_forge_picker_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),

@@ -486,7 +486,7 @@ fn save(s: &mut State, tx: &mut Tx) {
 pub(crate) struct QuitGuard {
     total: Arc<AtomicUsize>,
     local: usize,
-    role: crate::live::WindowRole,
+    pub(crate) role: crate::live::WindowRole,
 }
 
 impl QuitGuard {
@@ -530,9 +530,14 @@ pub(crate) fn request_window_close(s: &mut State) -> rune::QuitResponse {
     request_discard(s, QuitConfirmation::Window(count))
 }
 
-pub(crate) fn request_quit(s: &mut State) -> rune::QuitResponse {
+/// The files with unsaved edits in every window.
+pub(crate) fn unsaved_files(s: &mut State) -> usize {
     s.quit_guard.publish(&s.files);
-    let count = s.quit_guard.total.load(Ordering::Relaxed);
+    s.quit_guard.total.load(Ordering::Relaxed)
+}
+
+pub(crate) fn request_quit(s: &mut State) -> rune::QuitResponse {
+    let count = unsaved_files(s);
     request_discard(s, QuitConfirmation::App(count))
 }
 
@@ -550,6 +555,7 @@ fn request_discard(s: &mut State, request: QuitConfirmation) -> rune::QuitRespon
 fn cancel_confirmation(s: &mut State, quit: bool) {
     if quit {
         s.quit_confirmation = None;
+        crate::updates::flow::cancelled(s);
     } else {
         s.tab_actions.confirm = None;
     }
@@ -557,7 +563,12 @@ fn cancel_confirmation(s: &mut State, quit: bool) {
 
 fn confirm_quit(s: &mut State, tx: &mut Tx) {
     match s.quit_confirmation.take() {
-        Some(QuitConfirmation::App(_)) => tx.quit(),
+        Some(QuitConfirmation::App(_)) => {
+            // An update restarts the app itself.
+            if !crate::updates::flow::confirmed(s, tx) {
+                tx.quit();
+            }
+        }
         Some(QuitConfirmation::Window(_)) => tx.close_window(),
         None => {}
     }

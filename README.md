@@ -189,6 +189,10 @@ The daemon, including the in-process daemon the desktop starts, uses tools and l
 
 See [`docs/compatibility.md`](docs/compatibility.md) for the details.
 
+### App updates
+
+The desktop asks `https://mohemohe.github.io/paseo-rs/update.json` for a newer release when it starts and every 30 minutes. The released macOS app downloads that release with `curl` to `~/Library/Caches/dev.paseo-rs.desktop/updates`, checks its SHA-256 digest and that the same Developer ID team signed it, and replaces itself when you choose 更新して再起動 in the sidebar. Restarting stops running agents and closes terminals. An app it cannot replace, such as a local build, the Linux and Windows archives, or an app opened from its disk image, links to the release page instead. In Settings → アプリ情報, choose whether to download automatically, only be notified, or turn the checks off.
+
 ### 6. Optional: build a macOS app bundle
 
 ```sh

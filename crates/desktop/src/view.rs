@@ -26,6 +26,7 @@ mod setup;
 mod sidebar;
 pub(crate) mod terminal;
 mod tracks;
+mod update;
 mod workspace;
 pub(crate) mod zoom_geometry;
 pub(crate) use sidebar::nav_row_with_icon;
