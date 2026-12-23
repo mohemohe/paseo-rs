@@ -198,6 +198,11 @@ pub(crate) fn is_inline_code_path_target(target: &str) -> bool {
     target.starts_with(INLINE_CODE_PATH_SCHEME)
 }
 
+/// Whether a link target is a path found in the reply's text, rather than an authored link.
+pub(crate) fn is_found_path_target(target: &str) -> bool {
+    target.starts_with(INLINE_CODE_PATH_SCHEME) || target.starts_with(PROSE_PATH_SCHEME)
+}
+
 /// The file paths in a run of prose, as links whose target is the path as written.
 pub(crate) fn prose_links(run: &str) -> Vec<TextLink> {
     prose_path_ranges(run)

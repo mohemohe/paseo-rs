@@ -2505,6 +2505,8 @@ pub struct State {
     pub(crate) next_timeline_link_generation: u64,
     /// The menu open on a reply link.
     pub(crate) link_menu: Option<crate::link_menu::LinkMenu>,
+    /// The link asking whether another application may open it.
+    pub(crate) external_link: Option<crate::external_links::ExternalLink>,
     /// What a link's menu puts on the clipboard, once its path is known.
     pub(crate) link_copy: Option<String>,
     pub(crate) supports_rewind: bool,
@@ -2985,6 +2987,7 @@ impl Default for State {
             pending_timeline_link: None,
             next_timeline_link_generation: 1 << 40,
             link_menu: None,
+            external_link: None,
             link_copy: None,
             supports_rewind: false,
             pending_rewinds: BTreeMap::new(),

@@ -326,6 +326,11 @@ pub(crate) fn open_browser_url(lang: Lang, url: &str) -> Result<(), String> {
     spawn_url(lang, &url)
 }
 
+/// Opens a link in the application registered for its scheme.
+pub(crate) fn open_external_app_url(lang: Lang, url: &str) -> Result<(), String> {
+    spawn_url(lang, url)
+}
+
 /// The program and arguments that hand `url` to the default browser on `os` (a
 /// `std::env::consts::OS` value). None of them runs through a shell, so characters such as
 /// `&` in an already validated URL stay one argument.

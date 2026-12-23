@@ -2028,7 +2028,7 @@ pub(crate) fn open_timeline_link_at(
         open_web_link(state, target);
         return;
     }
-    if open_agent_link(state, target) {
+    if open_agent_link(state, target) || crate::external_links::open(state, target) {
         return;
     }
     let inline_code = file_links::is_inline_code_path_target(target);

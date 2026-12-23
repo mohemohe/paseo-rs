@@ -69,6 +69,7 @@ pub(super) fn general_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
                         )),
                         t,
                     ),
+                    external_app_links_row(state, t),
                 ],
                 t,
             )),
@@ -93,6 +94,41 @@ pub(super) fn general_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
                 t,
             )),
         )
+}
+
+/// The schemes whose links open in another application without asking (upstream
+/// `ExternalAppLinksRow`).
+fn external_app_links_row(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let allowed = state.prefs.external_protocols();
+    let hint = if allowed.is_empty() {
+        tr(lang, "カスタムアプリリンクを開く前に確認する").to_owned()
+    } else {
+        trf(lang, "常に許可: {0}", &[&allowed.join(", ")])
+    };
+    let reset = tr(lang, "リセット");
+    setting_row(
+        tr(lang, "外部アプリリンク"),
+        Some(hint),
+        Some(action_button(
+            "settings-external-app-links-reset",
+            reset,
+            reset,
+            !allowed.is_empty(),
+            t.surface2,
+            t.foreground,
+            |state, _| {
+                let message = if state.prefs.reset_external_protocols() {
+                    "外部アプリリンクの許可をリセットしました"
+                } else {
+                    "許可された外部アプリリンクをリセットできませんでした"
+                };
+                let message = tr(state.settings.lang(), message);
+                crate::sidebar_archive::toast(state, message);
+            },
+        )),
+        t,
+    )
 }
 
 fn plugin_bypass_dialog(lang: Lang, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {

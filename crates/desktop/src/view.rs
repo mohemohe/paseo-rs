@@ -329,6 +329,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let link_menu = crate::link_menu::menu(state, &kit, &mut layer);
     command_center::command_center(state, t, &kit, &mut layer);
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
+    crate::external_links::dialog(state, t, &kit, &mut layer);
     layer.extend(crate::workspace_switcher::hud(state, t));
     onboarding::overlay(state, t, &kit, &mut layer);
     if let Some(lightbox) = &state.compose.lightbox {

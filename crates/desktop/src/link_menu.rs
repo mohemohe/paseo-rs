@@ -10,7 +10,7 @@ use crate::sidebar_actions::{
     LinkAction, LinkPath, describe_timeline_link, drain_link_copy, open_agent_link,
     open_link_in_workspace, open_web_link, run_timeline_link,
 };
-use crate::state::{Page, State, VisibleError};
+use crate::state::{Page, State};
 use crate::{file_links, icons};
 
 /// A link whose menu is open.
@@ -29,7 +29,8 @@ enum Destination {
     Web,
     /// An agent of this app.
     Agent,
-    Mail,
+    /// Another application, by the link's scheme.
+    App,
     Path(LinkPath),
 }
 
@@ -45,8 +46,8 @@ pub(crate) fn open(
         Some(Destination::Web)
     } else if crate::internal_link::parse_agent_link(target).is_some() {
         Some(Destination::Agent)
-    } else if target.starts_with("mailto:") {
-        Some(Destination::Mail)
+    } else if crate::external_links::classify(target).is_some() {
+        Some(Destination::App)
     } else {
         describe_timeline_link(state, host.as_deref(), target, cwd.as_deref())
             .map(Destination::Path)
@@ -142,20 +143,14 @@ pub(crate) fn menu(state: &State, kit: &Kit, layer: &mut Vec<El>) -> Option<El> 
                 )
                 .item(copy(&link.target));
         }
-        Destination::Mail => {
+        Destination::App => {
             let url = link.target.clone();
             let label = tr(lang, "外部アプリで開く").to_owned();
             menu = menu
-                .item(item("open", label, &icons::EXTERNAL_LINK).on_select_tx(
-                    move |state: &mut State, tx| {
+                .item(item("open", label, &icons::EXTERNAL_LINK).on_select(
+                    move |state: &mut State| {
                         state.link_menu = None;
-                        if let Err(error) = tx.open_url(&url) {
-                            let lang = state.settings.lang();
-                            state.visible_error = Some(VisibleError {
-                                title: tr(lang, "リンクを開けませんでした").to_owned(),
-                                message: error.to_string(),
-                            });
-                        }
+                        crate::external_links::open(state, &url);
                     },
                 ))
                 .item(copy(&link.target));

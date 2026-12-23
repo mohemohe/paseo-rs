@@ -41,6 +41,7 @@ pub const HOST_APPEARANCE_KEY: &str = "@paseo:host-appearance";
 pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
 const PLUGIN_APPROVALS_KEY: &str = "@paseo:plugin-execution-approvals";
 const PLUGIN_APPROVAL_BYPASS_KEY: &str = "@paseo:plugin-execution-approval-bypass";
+const EXTERNAL_PROTOCOLS_KEY: &str = "@paseo:external-protocols";
 const PANEL_STATE_KEY: &str = "panel-state";
 const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
 const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
@@ -61,6 +62,8 @@ pub fn preferred_editor_key(server_id: &str, project_id: &str) -> String {
 
 #[derive(Debug, Default)]
 pub struct PreferenceStore {
+    /// Shared by every window, unlike the other preferences.
+    external_protocols_path: Option<PathBuf>,
     path: Option<PathBuf>,
     values: Map<String, Value>,
     corrupt: bool,
@@ -127,6 +130,7 @@ impl PreferenceStore {
                 store.corrupt = true;
             }
         }
+        store.external_protocols_path = Some(path.with_file_name("external-protocols.json"));
         store.path = Some(path);
         store
     }
@@ -342,6 +346,59 @@ impl PreferenceStore {
         if !self.persist_edit() {
             self.values.remove(PLUGIN_APPROVAL_BYPASS_KEY);
         }
+    }
+
+    /// The schemes whose links open in another application without asking, sorted. They are read
+    /// from their own file each time, so that every window follows an approval and a reset.
+    pub fn external_protocols(&self) -> Vec<String> {
+        let saved;
+        let allowed = match &self.external_protocols_path {
+            Some(path) => {
+                saved = fs::read(path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                saved
+                    .as_ref()
+                    .filter(|saved| saved["version"] == 1)
+                    .map(|saved| &saved["allowedProtocols"])
+            }
+            None => self.get(EXTERNAL_PROTOCOLS_KEY),
+        };
+        let mut protocols: Vec<String> = allowed
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|protocol| crate::external_links::is_external_protocol(protocol))
+            .map(str::to_owned)
+            .collect();
+        protocols.sort();
+        protocols.dedup();
+        protocols
+    }
+
+    pub fn allow_external_protocol(&mut self, protocol: &str) {
+        let mut protocols = self.external_protocols();
+        protocols.push(protocol.to_owned());
+        protocols.sort();
+        protocols.dedup();
+        self.save_external_protocols(protocols);
+    }
+
+    pub fn reset_external_protocols(&mut self) -> bool {
+        self.save_external_protocols(Vec::new())
+    }
+
+    fn save_external_protocols(&mut self, protocols: Vec<String>) -> bool {
+        let Some(path) = &self.external_protocols_path else {
+            self.set(EXTERNAL_PROTOCOLS_KEY, protocols.into());
+            return true;
+        };
+        // Upstream's `external-protocols.json`.
+        let saved = json!({"version": 1, "allowedProtocols": protocols});
+        paseo_core::write_json_file_atomic(path, &saved)
+            .inspect_err(|e| eprintln!("paseo-desktop: cannot write {}: {e}", path.display()))
+            .is_ok()
     }
 
     pub fn approved_plugin_ids(&self, server_id: &str) -> BTreeSet<String> {

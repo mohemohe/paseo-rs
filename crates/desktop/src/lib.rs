@@ -30,6 +30,7 @@ mod diagnostics;
 mod diff_highlight;
 mod editors;
 mod explorer;
+mod external_links;
 mod file_links;
 mod find;
 mod host_appearance;

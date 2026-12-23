@@ -1944,6 +1944,9 @@ fn pull_request_scene(s: &mut State) {
 
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
+    ("external-link-prompt", |state| {
+        crate::external_links::open(state, "vscode://file/Users/me/project/src/main.rs:12");
+    }),
     ("split-panes", split_panes_scene),
     ("explorer-files", explorer_files),
     ("explorer-pull-request", pull_request_scene),
