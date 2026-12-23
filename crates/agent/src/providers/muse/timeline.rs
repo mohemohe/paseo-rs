@@ -2,10 +2,102 @@
 
 use std::fmt::Write;
 
-use paseo_protocol::{OptionalNullable, ToolCallDetail};
+use paseo_protocol::{OptionalNullable, ProviderSubagentStatus, ToolCallDetail};
 
 use super::super::import::text;
 use super::*;
+
+/// The items of one session as they arrive.
+#[derive(Default)]
+pub(super) struct Items {
+    items: HashMap<String, Value>,
+    texts: StreamedText,
+}
+
+impl Items {
+    /// Whether the item is new or has changed, and the row it adds.
+    pub(super) async fn fold(
+        &mut self,
+        rpc: &JsonRpcProcess,
+        session_id: &str,
+        item: &Value,
+    ) -> (bool, Option<AgentTimelineItem>) {
+        let Some(id) = item["itemId"].as_str() else {
+            return (false, None);
+        };
+        // Reminders are housekeeping of Muse.
+        if item["kind"] == "reminderChild" {
+            return (false, None);
+        }
+        let known = self.items.get(id);
+        if known.is_some_and(|known| known["revision"].as_i64() >= item["revision"].as_i64()) {
+            return (false, None);
+        }
+        let patch = read_patch(rpc, session_id, item).await;
+        self.items.insert(id.to_owned(), item.clone());
+        (true, self.row(item, patch))
+    }
+
+    /// The row that adds a part to an item that still grows.
+    pub(super) fn delta(&mut self, params: &Value) -> Option<AgentTimelineItem> {
+        let item = self.items.get_mut(params["itemId"].as_str()?)?;
+        let added = params["delta"].as_str().filter(|delta| !delta.is_empty())?;
+        if item["status"] != "inProgress" {
+            return None;
+        }
+        let field = params["field"].as_str().unwrap_or("text");
+        let grown = match field {
+            "text" => &mut item["text"],
+            "output" => &mut item["visibleOutput"],
+            _ => {
+                let index: usize = field.strip_prefix("summary.")?.parse().ok()?;
+                if !item["summary"].is_array() {
+                    item["summary"] = json!([]);
+                }
+                let parts = item["summary"].as_array_mut()?;
+                // A summary has a few parts.
+                if index > parts.len() + 64 {
+                    return None;
+                }
+                while parts.len() <= index {
+                    parts.push(json!(""));
+                }
+                &mut parts[index]
+            }
+        };
+        *grown = json!(format!("{}{added}", grown.as_str().unwrap_or_default()));
+        let item = item.clone();
+        self.row(&item, None)
+    }
+
+    /// Muse reports whole items, and the timeline takes only the text that is new.
+    fn row(&mut self, item: &Value, patch: Option<String>) -> Option<AgentTimelineItem> {
+        let mut row = map_item(item, patch)?;
+        if let AgentTimelineItem::AssistantMessage { text, .. }
+        | AgentTimelineItem::Reasoning { text } = &mut row
+        {
+            let id = item["itemId"].as_str().unwrap_or_default();
+            *text = self.texts.advance(id, text).unwrap_or_default();
+            if text.is_empty() {
+                return None;
+            }
+        }
+        Some(row)
+    }
+}
+
+/// How a child ended. Muse 1.4.7 leaves the item of a finished child in progress.
+pub(super) fn child_outcome(item: &Value) -> Option<ProviderSubagentStatus> {
+    let status = item["status"].as_str();
+    let control = item["controlStatus"].as_str();
+    let failed = text(&item["result"]["errorKind"]).is_some();
+    Some(match status {
+        Some("cancelled") => ProviderSubagentStatus::Canceled,
+        Some("inProgress") if !matches!(control, Some("resultReady" | "closed")) => return None,
+        Some("inProgress" | "completed") if !failed => ProviderSubagentStatus::Completed,
+        _ => ProviderSubagentStatus::Failed,
+    })
+}
 
 /// The row of an item. `None` is housekeeping, or a prompt, which its sender records.
 pub(super) fn map_item(item: &Value, patch: Option<String>) -> Option<AgentTimelineItem> {
@@ -90,24 +182,20 @@ fn tool_call(
         }
         detail
     };
-    let status = match item["status"].as_str() {
-        Some("cancelled") => ToolCallStatus::Canceled,
-        // Muse 1.4.7 leaves the item of a finished child in progress.
-        Some("inProgress")
-            if !child
-                || !matches!(
-                    item["controlStatus"].as_str(),
-                    Some("resultReady" | "closed")
-                ) =>
-        {
-            ToolCallStatus::Running
+    let status = if child {
+        match child_outcome(item) {
+            None => ToolCallStatus::Running,
+            Some(ProviderSubagentStatus::Completed) => ToolCallStatus::Completed,
+            Some(ProviderSubagentStatus::Canceled) => ToolCallStatus::Canceled,
+            Some(_) => ToolCallStatus::Failed,
         }
-        Some("inProgress" | "completed")
-            if !child || text(&item["result"]["errorKind"]).is_none() =>
-        {
-            ToolCallStatus::Completed
+    } else {
+        match item["status"].as_str() {
+            Some("inProgress") => ToolCallStatus::Running,
+            Some("completed") => ToolCallStatus::Completed,
+            Some("cancelled") => ToolCallStatus::Canceled,
+            _ => ToolCallStatus::Failed,
         }
-        _ => ToolCallStatus::Failed,
     };
     let error = (status == ToolCallStatus::Failed).then(|| {
         text(&item["result"]["errorKind"])

@@ -8,6 +8,8 @@ mod fake_mcp;
 mod fake_upstream_shapes;
 mod login_shell;
 #[cfg(unix)]
+mod muse;
+#[cfg(unix)]
 mod opencode_v1;
 #[cfg(unix)]
 mod opencode_v2;

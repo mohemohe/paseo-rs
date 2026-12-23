@@ -7,8 +7,9 @@ use super::super::import::{
     user_message,
 };
 use super::super::manifest::ResolvedProviderConfig;
+use super::children::Children;
 use super::*;
-use crate::SessionHistoryEntry;
+use crate::{ChildHistoryEntry, SessionHistoryEntry};
 
 const PAGE_LIMIT: usize = 200;
 
@@ -87,8 +88,12 @@ pub(crate) async fn read(
         .rpc
         .request("session/resume", params, INIT_TIMEOUT)
         .await;
+    let mut children = Children::new(provider.id.clone());
     let history = match &resumed {
-        Ok(response) => history(&host.rpc, handle, &response["history"]["items"]).await,
+        Ok(response) => {
+            let items = &response["history"]["items"];
+            history(&host.rpc, handle, items, &mut children).await
+        }
         Err(_) => Vec::new(),
     };
     host.close().await;
@@ -101,6 +106,11 @@ pub(crate) async fn read(
         model: text(&session["modelId"]),
         mode_id: text(&session["approvalMode"]["mode"]),
         history,
+        children: children
+            .take_events()
+            .into_iter()
+            .map(|(timestamp, event)| ChildHistoryEntry { timestamp, event })
+            .collect(),
         ..ImportedSession::default()
     })
 }
@@ -109,6 +119,7 @@ async fn history(
     rpc: &JsonRpcProcess,
     session_id: &str,
     items: &Value,
+    children: &mut Children,
 ) -> Vec<SessionHistoryEntry> {
     let mut history = Vec::new();
     for item in items.as_array().into_iter().flatten() {
@@ -122,8 +133,8 @@ async fn history(
             };
             row
         };
+        children.update(rpc, item).await;
         match &mut row {
-            // Nothing runs in a session that was only read.
             AgentTimelineItem::ToolCall { status, .. } if *status == ToolCallStatus::Running => {
                 *status = ToolCallStatus::Canceled;
             }
@@ -141,5 +152,7 @@ async fn history(
             row,
         ));
     }
+    // Nothing runs in a session that was only read.
+    children.cancel();
     history
 }

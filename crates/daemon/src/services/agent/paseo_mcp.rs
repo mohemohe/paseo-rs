@@ -36,13 +36,10 @@ pub(super) async fn open(
     // Without MCP an ACP agent gets no tools either.
     let refuses_mcp = options.get("supportsMcpServers") == Some(&Value::Bool(false));
     let capabilities = SessionCapabilities {
-        tools: disabled.is_some()
-            && record.internal != Some(true)
-            && kind != ProviderKind::Muse
-            && !refuses_mcp,
+        tools: disabled.is_some() && record.internal != Some(true) && !refuses_mcp,
         disabled_tools: disabled.unwrap_or_default(),
         append_system_prompt: !matches!(kind, ProviderKind::Copilot | ProviderKind::GenericAcp),
-        mcp_servers: !matches!(kind, ProviderKind::Pi | ProviderKind::Muse) && !refuses_mcp,
+        mcp_servers: kind != ProviderKind::Pi && !refuses_mcp,
     };
     mcp.plugin_tools.open(record, reason, capabilities).await
 }

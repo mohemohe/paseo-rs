@@ -427,12 +427,7 @@ impl ProviderSession {
             Self::Codex(s) => s.steer(input).await,
             Self::Pi(s) => s.steer(&input).await,
             Self::Omp(s) => s.steer(&input).await,
-            Self::Muse(s) => {
-                let (text, _) = super::common::extract_prompt_parts(&input);
-                s.steer(text)
-                    .await
-                    .map(|_| uuid::Uuid::new_v4().to_string())
-            }
+            Self::Muse(s) => s.steer(input).await,
             Self::Plugin(s) => s.steer(input).await,
             Self::OpenCode2(s) => s.steer(input).await,
             Self::OpenCode(s) => s.steer(&input).await,
@@ -572,6 +567,7 @@ impl ProviderSession {
     pub fn take_command_updates(&mut self) -> Option<UnboundedReceiver<Vec<AgentSlashCommand>>> {
         match self {
             Self::Codex(s) => s.take_command_updates(),
+            Self::Muse(s) => s.take_command_updates(),
             Self::Plugin(s) => s.take_command_updates(),
             _ => None,
         }

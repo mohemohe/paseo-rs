@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use paseo_agent::providers::{
-    AcpAgentSession, AcpFlavor, CodexAgentSession, MuseAgentSession, OmpAgentSession,
-    PiAgentSession, ProviderKind, ProviderLaunchSpec, ProviderOverrideInput, ProviderSession,
-    StoredPrompt, archive_native_session, resolve_provider_registry,
+    AcpAgentSession, AcpFlavor, CodexAgentSession, OmpAgentSession, PiAgentSession, ProviderKind,
+    ProviderLaunchSpec, ProviderOverrideInput, ProviderSession, StoredPrompt,
+    archive_native_session, resolve_provider_registry,
 };
 use paseo_agent::{
     ClaudeError, ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome, ProviderImageStore,
@@ -571,52 +571,6 @@ for line in sys.stdin:
         .unwrap();
     assert_eq!(reply!(omp), "hello from jsonl.");
     omp.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn muse_session_starts_and_streams_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = write_exec(
-        dir.path(),
-        "fake-muse",
-        r#"#!/usr/bin/env python3
-import json, sys
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    mid = msg.get("id")
-    method = msg.get("method")
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
-    elif method == "session/start":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"session": {"sessionId": "muse-1"}}})
-    elif method == "turn/start":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "mt-1"}}})
-        send({"jsonrpc": "2.0", "method": "turn/started", "params": {"sessionId": "muse-1", "turn": {"id": "mt-1"}}})
-        send({"jsonrpc": "2.0", "method": "item/updated", "params": {"item": {"itemId": "mi-1", "kind": "agentMessage", "text": ""}}})
-        send({"jsonrpc": "2.0", "method": "item/delta", "params": {"itemId": "mi-1", "field": "text", "delta": "hello "}})
-        send({"jsonrpc": "2.0", "method": "item/delta", "params": {"itemId": "mi-1", "field": "text", "delta": "from muse"}})
-        send({"jsonrpc": "2.0", "method": "item/updated", "params": {"item": {"itemId": "mi-1", "kind": "agentMessage", "text": "hello from muse."}}})
-        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"sessionId": "muse-1", "turn": {"id": "mt-1", "status": "completed"}}})
-"#,
-    );
-    let s = spec("muse", ProviderKind::Muse, script, &[], dir.path());
-    let mut session = MuseAgentSession::start(s).await.unwrap();
-    assert_eq!(session.session_id().as_deref(), Some("muse-1"));
-    session
-        .send_prompt(ClaudePromptInput::Text("hi".into()))
-        .await
-        .unwrap();
-
-    assert_eq!(reply!(session), "hello from muse.");
-    session.close().await.unwrap();
 }
 
 /// Skills, custom prompts, `/compact`, `/goal` and messages sent into a running turn.

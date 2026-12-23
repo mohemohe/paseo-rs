@@ -7030,12 +7030,6 @@ async fn launch_non_claude(
         .mcp_servers(|name| mcp_servers.contains_key(name))?
         .collect();
     mcp_servers.extend(plugin_servers);
-    if !mcp_servers.is_empty() && provider.kind == ProviderKind::Muse {
-        return Err(format!(
-            "MCP servers are not supported for {} yet",
-            provider.label
-        ));
-    }
     if let Some(mcp) = inner.paseo_mcp.get()
         && mcp
             .config()

@@ -1,72 +1,255 @@
-//! Muse Code (`muse serve`) Muse Session Protocol (MSP) JSON-RPC 2.0 backend.
+//! Muse Code (`muse serve`) Muse Session Protocol (MSP) JSON-RPC 2.0 backend (upstream
+//! `plugins/muse-provider`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, PermissionRequestKind, ToolCallStatus,
+    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, ToolCallStatus,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
 use crate::session::ClaudeProcessState;
-use crate::translator::ObservedUsageWindow;
 
 use super::common::{
     compaction_item, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    map_tool_detail, mode_changed, new_id, permission_event, permission_is_allow,
-    permission_updated_input, reasoning_item, timeline_event, todo_item, tool_call_item,
-    turn_canceled, turn_completed, turn_failed, turn_started,
+    map_tool_detail, mode_changed, new_id, reasoning_item, timeline_event, todo_item,
+    tool_call_item, turn_canceled, turn_completed, turn_failed, turn_started,
 };
+use super::import::text;
 use super::manifest::MUSE_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
-use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{StreamedText, assistant_chunk};
 
+mod children;
 pub(crate) mod import;
+mod requests;
 mod timeline;
+mod worker;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MODE: &str = "onRequest";
 const MUSE_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
-#[derive(Clone, Debug)]
-struct PendingMuseRequest {
-    rpc_id: Value,
-    method: String,
-    choices: Vec<Value>,
+/// What the session and the task that reads its notifications share.
+struct Link {
+    provider: String,
+    session_id: String,
+    rpc: JsonRpcProcess,
+    events: mpsc::UnboundedSender<AgentStreamEvent>,
+    command_updates: mpsc::UnboundedSender<Vec<AgentSlashCommand>>,
+    state: Mutex<State>,
+    /// A turn began, so silence counts from now on.
+    started: Notify,
 }
 
-struct MuseSharedState {
-    process_state: ClaudeProcessState,
-    session_id: Option<String>,
-    active_turn_id: Option<String>,
-    model: Option<String>,
-    thinking_option_id: Option<String>,
-    mode_id: String,
-    items: HashMap<String, Value>,
-    texts: StreamedText,
-    pending_requests: HashMap<String, PendingMuseRequest>,
-    system_prompt_pending: bool,
+#[derive(Default)]
+struct State {
+    /// Set when the process left or the session is closing.
+    ended: Option<ClaudeProcessState>,
+    /// Who offers the model. Muse asks for it along with the model.
+    model_provider: Option<String>,
+    thinking: Option<String>,
+    mode: String,
+    /// The instructions that the next prompt takes along.
     system_prompt: Option<String>,
+    /// The commands that sent a prompt. Muse can run other turns by itself.
+    sent: HashSet<String>,
+    /// The turns of those prompts, and whether each one still runs.
+    turns: HashMap<String, bool>,
+    active: Vec<String>,
+    pending: HashMap<String, requests::Pending>,
+    commands: Vec<AgentSlashCommand>,
 }
 
-/// Live Muse Code MSP agent session.
+impl State {
+    fn start_turn(&mut self, id: &str) -> bool {
+        if self.turns.contains_key(id) {
+            return false;
+        }
+        self.turns.insert(id.to_owned(), true);
+        self.active.push(id.to_owned());
+        true
+    }
+
+    /// Whether the turn was running.
+    fn end_turn(&mut self, id: &str) -> bool {
+        self.active.retain(|active| active != id);
+        self.turns.insert(id.to_owned(), false) == Some(true)
+    }
+}
+
+impl Link {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn emit(&self, event: AgentStreamEvent) {
+        let _ = self.events.send(event);
+    }
+
+    async fn command(&self, method: &str, mut params: Value) -> Result<Value, String> {
+        params["sessionId"] = json!(self.session_id);
+        command(&self.rpc, method, params, CONTROL_TIMEOUT).await
+    }
+
+    async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
+        params["sessionId"] = json!(self.session_id);
+        let result = self.rpc.request(method, params, CONTROL_TIMEOUT).await;
+        result.map_err(|error| describe(&error))
+    }
+
+    async fn set_model(&self, model: &str) -> Result<(), String> {
+        let provider = self.state().model_provider.clone();
+        let mut selected = json!({ "modelId": model });
+        if let Some(provider) = provider {
+            selected["providerId"] = json!(provider);
+        }
+        let params = json!({ "model": selected });
+        self.command("session/setModel", params).await.map(drop)
+    }
+
+    async fn set_mode(&self, mode: &str) -> Result<(), String> {
+        let params = json!({ "mode": mode });
+        self.command("session/setApprovalMode", params).await?;
+        self.state().mode = mode.to_owned();
+        Ok(())
+    }
+
+    async fn refresh_commands(&self) {
+        let listed = match self.request("skill/list", json!({})).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                eprintln!("Muse skill/list failed: {error}");
+                return;
+            }
+        };
+        let command = |name: String, skill: &Value| AgentSlashCommand {
+            name,
+            description: text(&skill["description"]).unwrap_or_default(),
+            argument_hint: text(&skill["argumentHint"]).unwrap_or_default(),
+            kind: None,
+        };
+        let compact = json!({ "description": "Compact conversation context" });
+        let mut commands = vec![command("compact".to_owned(), &compact)];
+        commands.extend(
+            listed["skills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|skill| Some(command(text(&skill["selector"])?, skill)))
+                .filter(|skill| skill.name != "compact"),
+        );
+        self.state().commands.clone_from(&commands);
+        let _ = self.command_updates.send(commands);
+    }
+}
+
+/// Sends a request that changes something. Muse asks to repeat it while it is too busy.
+async fn command(
+    rpc: &JsonRpcProcess,
+    method: &str,
+    mut params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    if params["commandId"].is_null() {
+        params["commandId"] = json!(command_id());
+    }
+    let mut attempt = 0;
+    loop {
+        let error = match rpc.request(method, params.clone(), timeout).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let busy = matches!(error_kind(&error), Some("overloaded" | "backpressured"));
+        if !busy || attempt == 2 {
+            return Err(describe(&error));
+        }
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
+    }
+}
+
+fn error_kind(error: &JsonRpcError) -> Option<&str> {
+    error.data.as_ref()?["kind"].as_str()
+}
+
+/// Upstream `actionableError`.
+fn describe(error: &JsonRpcError) -> String {
+    let reason = error.data.as_ref().and_then(|data| data["reason"].as_str());
+    if reason == Some("compaction_unavailable") {
+        return "Muse cannot compact this session with its current model configuration. Ensure \
+                Muse has a context limit for the selected model \
+                (context_compaction.provider_context_limit_tokens)."
+            .to_owned();
+    }
+    if error.code == Some(-32020) || error_kind(error) == Some("sessionNotFound") {
+        return "This Muse session no longer exists. Create a new agent.".to_owned();
+    }
+    if error_kind(error) == Some("authRequired") {
+        return "Run `muse login` or set META_API_KEY.".to_owned();
+    }
+    error.message.clone()
+}
+
+/// Upstream `serveArgs`.
+fn serve_args(options: &BTreeMap<String, Value>) -> Vec<String> {
+    let sandbox = options.get("sandbox").unwrap_or(&Value::Null);
+    let network = sandbox["network"].as_str().unwrap_or("proxy-only");
+    let mut args = vec!["--sandbox-network".to_owned(), network.to_owned()];
+    if sandbox["enabled"] != true {
+        args.push("--disable-sandbox".to_owned());
+    }
+    if options.get("trustWorkspace") != Some(&Value::Bool(false)) {
+        args.push("--trust-workspace".to_owned());
+    }
+    args
+}
+
+fn mcp_servers(servers: &BTreeMap<String, Value>) -> Value {
+    let field = |server: &Value, key: &str, default: Value| match &server[key] {
+        Value::Null => default,
+        value => value.clone(),
+    };
+    servers
+        .iter()
+        .map(|(name, server)| {
+            let config = if server["type"] == "stdio" {
+                json!({
+                    "transport": "stdio",
+                    "command": server["command"],
+                    "args": field(server, "args", json!([])),
+                    "env": field(server, "env", json!({})),
+                    "framing": "lineDelimitedJson",
+                })
+            } else {
+                json!({
+                    "transport": "streamableHttp",
+                    "url": server["url"],
+                    "headers": field(server, "headers", json!({})),
+                })
+            };
+            (name.clone(), config)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 pub struct MuseAgentSession {
-    provider_id: String,
-    rpc: Arc<JsonRpcProcess>,
-    shared: Arc<Mutex<MuseSharedState>>,
+    link: Arc<Link>,
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
-    events_tx: mpsc::UnboundedSender<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
-    bg_task: Option<tokio::task::JoinHandle<()>>,
-    capabilities: AgentCapabilityFlags,
+    command_updates: Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MuseAgentSession {
@@ -76,11 +259,10 @@ impl MuseAgentSession {
         if !args.iter().any(|a| a == "serve") {
             args.push("serve".to_owned());
         }
+        args.extend(serve_args(&spec.provider_options));
         let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &args);
-        let (rpc, mut incoming_rx) =
+        let (rpc, incoming) =
             JsonRpcProcess::spawn(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)?;
-        let rpc = Arc::new(rpc);
-
         initialize_muse(&rpc).await.map_err(|e| {
             let stderr = rpc.stderr_tail();
             if stderr.is_empty() {
@@ -90,142 +272,104 @@ impl MuseAgentSession {
             }
         })?;
 
-        let mode_id = spec
-            .mode_id
-            .clone()
-            .unwrap_or_else(|| "onRequest".to_owned());
-        let response = if let Some(resume_id) = spec.resume_session_id.as_deref() {
-            rpc.request(
+        let resumed = spec.resume_session_id.as_deref();
+        let config = json!({ "mcpServers": mcp_servers(&spec.mcp_servers) });
+        let (method, params) = if let Some(id) = resumed {
+            (
                 "session/resume",
-                json!({
-                    "commandId": command_id(),
-                    "sessionId": resume_id,
-                    "config": { "mcpServers": {} },
-                }),
-                INIT_TIMEOUT,
+                json!({ "sessionId": id, "config": config }),
             )
-            .await
-            .map_err(|e| format!("Muse session/resume failed: {e}"))?
         } else {
             let mut params = json!({
-                "commandId": command_id(),
                 "workspaceRoot": spec.cwd.to_string_lossy(),
-                "approvalMode": mode_id,
-                "config": { "mcpServers": {} },
+                "approvalMode": spec.mode_id.as_deref().unwrap_or(DEFAULT_MODE),
+                "config": config,
             });
             if let Some(model) = &spec.model {
-                params["modelId"] = Value::String(model.clone());
+                params["modelId"] = json!(model);
             }
-            rpc.request("session/start", params, INIT_TIMEOUT)
-                .await
-                .map_err(|e| format!("Muse session/start failed: {e}"))?
+            ("session/start", params)
         };
-
-        let session_id = response
-            .pointer("/session/sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+        let response = command(&rpc, method, params, INIT_TIMEOUT)
+            .await
+            .map_err(|e| format!("Muse {method} failed: {e}"))?;
+        let session = &response["session"];
+        let session_id = text(&session["sessionId"])
             .or_else(|| spec.resume_session_id.clone())
-            .ok_or_else(|| "Muse session response missing session.sessionId".to_owned())?;
+            .ok_or("Muse session response missing session.sessionId")?;
+        let mode = text(&session["approvalMode"]["mode"]);
 
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Mutex::new(MuseSharedState {
-            process_state: ClaudeProcessState::Ready {
-                session_id: Some(session_id.clone()),
-            },
-            session_id: Some(session_id),
-            active_turn_id: None,
-            model: spec.model.clone(),
-            thinking_option_id: spec.thinking_option_id.clone(),
-            mode_id,
-            items: HashMap::new(),
-            texts: StreamedText::default(),
-            pending_requests: HashMap::new(),
-            system_prompt_pending: spec.resume_session_id.is_none()
-                && spec.system_prompt.as_deref().is_some_and(|s| !s.is_empty()),
-            system_prompt: spec.system_prompt.clone(),
-        }));
-
-        let rpc_bg = rpc.clone();
-        let shared_bg = shared.clone();
-        let tx_bg = events_tx.clone();
-        let provider_bg = spec.provider_id.clone();
-        let bg_task = tokio::spawn(async move {
-            while let Some(msg) = incoming_rx.recv().await {
-                match msg {
-                    JsonRpcIncoming::Notification { method, params } => {
-                        handle_muse_notification(
-                            &provider_bg,
-                            &method,
-                            &params,
-                            &shared_bg,
-                            &tx_bg,
-                        );
-                    }
-                    JsonRpcIncoming::ServerRequest { id, method, params } => {
-                        if method == "approval/request" || method == "userInput/request" {
-                            handle_muse_request(
-                                &provider_bg,
-                                id,
-                                method,
-                                params,
-                                &shared_bg,
-                                &tx_bg,
-                            );
-                        } else {
-                            let _ = rpc_bg
-                                .respond_error(id, -32601, "Unsupported server request")
-                                .await;
-                        }
-                    }
-                    JsonRpcIncoming::Exited { exit_code, .. } => {
-                        let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        if !matches!(st.process_state, ClaudeProcessState::Closing) {
-                            st.process_state = ClaudeProcessState::Exited {
-                                code: exit_code,
-                                signal: None,
-                            };
-                        }
-                        break;
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            provider_id: spec.provider_id,
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let (command_updates, updates_rx) = mpsc::unbounded_channel();
+        let link = Arc::new(Link {
+            provider: spec.provider_id,
+            session_id,
             rpc,
-            shared,
+            events,
+            command_updates,
+            started: Notify::new(),
+            state: Mutex::new(State {
+                model_provider: text(&session["providerId"]),
+                thinking: spec.thinking_option_id,
+                mode: mode
+                    .clone()
+                    .or_else(|| spec.mode_id.clone())
+                    .unwrap_or_else(|| DEFAULT_MODE.to_owned()),
+                system_prompt: spec.system_prompt.filter(|prompt| !prompt.is_empty()),
+                ..State::default()
+            }),
+        });
+        if resumed.is_some() {
+            // Muse can reload a session on its defaults.
+            if let Some(model) = spec.model.filter(|model| session["modelId"] != **model) {
+                link.set_model(&model)
+                    .await
+                    .map_err(|e| format!("Muse session/setModel failed: {e}"))?;
+            }
+            if let Some(wanted) = spec.mode_id.filter(|wanted| mode.as_ref() != Some(wanted)) {
+                link.set_mode(&wanted)
+                    .await
+                    .map_err(|e| format!("Muse session/setApprovalMode failed: {e}"))?;
+            }
+        }
+        let waiting = response["pendingRequests"].as_array().into_iter().flatten();
+        if waiting
+            .filter_map(|pending| pending["kind"].as_str())
+            .any(|kind| matches!(kind, "approval" | "userInput"))
+        {
+            link.restore_requests().await;
+        }
+        link.refresh_commands().await;
+        let worker = worker::Worker::new(link.clone(), text(&response["viewCursor"]));
+        Ok(Self {
+            link,
             events_rx,
-            events_tx,
             event_buf: VecDeque::new(),
-            bg_task: Some(bg_task),
-            capabilities: default_provider_capabilities(),
+            command_updates: Some(updates_rx),
+            worker: Some(tokio::spawn(worker.run(incoming))),
         })
     }
 
     pub fn provider_id(&self) -> &str {
-        &self.provider_id
+        &self.link.provider
     }
 
     pub fn process_state(&self) -> ClaudeProcessState {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .process_state
-            .clone()
+        let state = self.link.state();
+        let session_id = Some(self.link.session_id.clone());
+        match &state.ended {
+            Some(ended) => ended.clone(),
+            None if state.active.is_empty() => ClaudeProcessState::Ready { session_id },
+            None => ClaudeProcessState::InTurn { session_id },
+        }
     }
 
     pub fn session_id(&self) -> Option<String> {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .session_id
-            .clone()
+        Some(self.link.session_id.clone())
     }
 
     pub fn capabilities(&self) -> AgentCapabilityFlags {
-        self.capabilities.clone()
+        default_provider_capabilities()
     }
 
     pub fn received_event_count(&mut self) -> usize {
@@ -245,120 +389,124 @@ impl MuseAgentSession {
         self.events_rx.recv().await
     }
 
-    pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
-        let (session_id, thinking, sys_prompt) = {
-            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let sid = st
-                .session_id
-                .clone()
-                .ok_or_else(|| ClaudeError::InvalidState {
-                    expected: "active Muse session",
-                    actual: "missing session_id".to_owned(),
-                })?;
-            let sys = if st.system_prompt_pending {
-                st.system_prompt_pending = false;
-                st.system_prompt.clone()
-            } else {
-                None
-            };
-            (sid, st.thinking_option_id.clone(), sys)
-        };
-        let (text, images) = extract_prompt_parts(&input);
-        let mut turn_input = Vec::new();
-        if let Some(sys) = sys_prompt.filter(|s| !s.is_empty()) {
-            turn_input.push(json!({
-                "type": "text",
-                "text": format!("<system_instructions>\n{sys}\n</system_instructions>"),
-            }));
-        }
-        if !text.is_empty() {
-            turn_input.push(json!({ "type": "text", "text": text }));
-        }
-        for (media_type, data) in images {
-            turn_input.push(json!({
-                "type": "image",
-                "base64Data": data,
-                "mediaType": media_type,
-            }));
-        }
-        let mut params = json!({
-            "commandId": command_id(),
-            "sessionId": session_id,
-            "input": turn_input,
-            "displayText": text,
-            "ifBusy": "queue",
-        });
-        if let Some(effort) = thinking.filter(|e| !e.is_empty()) {
-            params["reasoningEffort"] = Value::String(effort);
-        }
-        let res = self
-            .rpc
-            .request("turn/start", params, CONTROL_TIMEOUT)
-            .await
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "turn/start",
-                reason: e.message,
-            })?;
-        let turn_id = res
-            .get("turnId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(new_id);
-        {
-            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_turn_id = Some(turn_id.clone());
-            st.process_state = ClaudeProcessState::InTurn {
-                session_id: st.session_id.clone(),
-            };
-        }
-        Ok(turn_id)
+    /// The command that a prompt names, with its arguments.
+    fn named_command(&self, prompt: &str) -> Option<(String, String)> {
+        let line = prompt.trim().strip_prefix('/')?;
+        let (name, arguments) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let state = self.link.state();
+        let known = name == "compact" || state.commands.iter().any(|command| command.name == name);
+        known.then(|| (name.to_owned(), arguments.trim().to_owned()))
     }
 
-    pub async fn steer(&mut self, text: String) -> Result<(), ClaudeError> {
-        let session_id = self.session_id().ok_or_else(|| ClaudeError::InvalidState {
-            expected: "active Muse session",
-            actual: "missing session_id".to_owned(),
+    pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        let (text, images) = extract_prompt_parts(&input);
+        let mut parts = Vec::new();
+        let command = self.named_command(&text).filter(|_| images.is_empty());
+        match command {
+            Some((name, _)) if name == "compact" => {
+                let sent = self.link.command("session/compact", json!({})).await;
+                sent.map_err(|reason| ClaudeError::Unsupported {
+                    feature: "session/compact",
+                    reason,
+                })?;
+                // Muse compacts outside of a turn. The timeline shows when it is done.
+                let turn = new_id();
+                let provider = &self.link.provider;
+                self.link.emit(turn_started(provider, Some(turn.clone())));
+                self.link.emit(turn_completed(provider, Some(turn.clone())));
+                return Ok(turn);
+            }
+            Some((name, arguments)) => {
+                let mut skill = json!({ "type": "skill", "selector": name });
+                if !arguments.is_empty() {
+                    skill["arguments"] = json!(arguments);
+                }
+                parts.push(skill);
+            }
+            None if !text.is_empty() => parts.push(json!({ "type": "text", "text": text })),
+            None => {}
+        }
+        self.start_turn("queue", parts, &text, images).await
+    }
+
+    pub async fn steer(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        if self.link.state().active.is_empty() {
+            return Err(ClaudeError::CannotSteer {
+                reason: "Muse has no active turn".to_owned(),
+            });
+        }
+        let (text, images) = extract_prompt_parts(&input);
+        let mut parts = Vec::new();
+        if !text.is_empty() {
+            parts.push(json!({ "type": "text", "text": text }));
+        }
+        self.start_turn("steer", parts, &text, images).await?;
+        Ok(new_id())
+    }
+
+    async fn start_turn(
+        &self,
+        if_busy: &str,
+        parts: Vec<Value>,
+        shown: &str,
+        images: Vec<(String, String)>,
+    ) -> Result<String, ClaudeError> {
+        let id = command_id();
+        let mut params = json!({
+            "commandId": id,
+            "displayText": shown,
+            "ifBusy": if_busy,
+        });
+        let mut input = Vec::new();
+        let instructions = {
+            let mut state = self.link.state();
+            state.sent.insert(id.clone());
+            if let Some(effort) = state.thinking.as_ref().filter(|effort| !effort.is_empty()) {
+                params["reasoningEffort"] = json!(effort);
+            }
+            state.system_prompt.clone()
+        };
+        if let Some(prompt) = &instructions {
+            input.push(json!({
+                "type": "text",
+                "text": format!("<system_instructions>\n{prompt}\n</system_instructions>"),
+            }));
+        }
+        input.extend(parts);
+        input.extend(images.into_iter().map(
+            |(media_type, data)| json!({ "type": "image", "base64Data": data, "mediaType": media_type }),
+        ));
+        params["input"] = json!(input);
+        let result = self.link.command("turn/start", params).await;
+        let mut state = self.link.state();
+        let response = result.map_err(|reason| {
+            state.sent.remove(&id);
+            ClaudeError::Unsupported {
+                feature: "turn/start",
+                reason,
+            }
         })?;
-        self.rpc
-            .request(
-                "turn/start",
-                json!({
-                    "commandId": command_id(),
-                    "sessionId": session_id,
-                    "input": [{ "type": "text", "text": text }],
-                    "displayText": text,
-                    "ifBusy": "steer",
-                }),
-                CONTROL_TIMEOUT,
-            )
-            .await
-            .map(|_| ())
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "steer",
-                reason: e.message,
-            })
+        state.system_prompt = None;
+        let turn = text(&response["turnId"]).unwrap_or_else(new_id);
+        // A short turn can be over by now.
+        if response["disposition"] == "started" && state.start_turn(&turn) {
+            self.link
+                .emit(turn_started(&self.link.provider, Some(turn.clone())));
+            self.link.started.notify_one();
+        }
+        Ok(turn)
     }
 
     pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
-        let (session_id, turn_id) = {
-            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (st.session_id.clone(), st.active_turn_id.clone())
-        };
-        let (Some(session_id), Some(turn_id)) = (session_id, turn_id) else {
-            return Ok(ClaudeInterruptReceipt::default());
-        };
-        let _ = self
-            .rpc
-            .request(
-                "turn/interrupt",
-                json!({
-                    "commandId": command_id(),
-                    "sessionId": session_id,
-                    "turnId": turn_id,
-                }),
-                CONTROL_TIMEOUT,
-            )
-            .await;
+        let turn = self.link.state().active.last().cloned();
+        if let Some(turn) = turn {
+            let params = json!({ "turnId": turn });
+            let sent = self.link.command("turn/interrupt", params).await;
+            sent.map_err(|reason| ClaudeError::Unsupported {
+                feature: "turn/interrupt",
+                reason,
+            })?;
+        }
         Ok(ClaudeInterruptReceipt::default())
     }
 
@@ -367,80 +515,17 @@ impl MuseAgentSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<(), ClaudeError> {
-        let pending = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_requests
-            .remove(request_id)
-            .ok_or_else(|| ClaudeError::UnknownPermission {
-                id: request_id.to_owned(),
-            })?;
-        let reply = if pending.method == "userInput/request" {
-            let answers = permission_updated_input(&response)
-                .and_then(|m| m.get("answers"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            json!({ "answers": answers })
-        } else {
-            let allow = permission_is_allow(&response);
-            let choice_id = pending
-                .choices
-                .iter()
-                .find(|c| {
-                    let decision = c
-                        .get("decision")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if allow {
-                        decision.contains("allow") || decision.contains("accept")
-                    } else {
-                        decision.contains("deny") || decision.contains("reject")
-                    }
-                })
-                .and_then(|c| c.get("choiceId").and_then(Value::as_str))
-                .map(str::to_owned);
-            match choice_id {
-                Some(id) => json!({ "choiceId": id }),
-                None => json!({}),
-            }
-        };
-        self.rpc
-            .respond(pending.rpc_id, reply)
-            .await
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "respond_permission",
-                reason: e.message,
-            })
+        self.link.answer(request_id, &response).await
     }
 
     pub async fn set_mode(&mut self, mode_id: &str) -> Result<(), ClaudeError> {
-        let session_id = self.session_id().ok_or_else(|| ClaudeError::InvalidState {
-            expected: "active Muse session",
-            actual: "missing session_id".to_owned(),
+        let set = self.link.set_mode(mode_id).await;
+        set.map_err(|reason| ClaudeError::Unsupported {
+            feature: "set_mode",
+            reason,
         })?;
-        self.rpc
-            .request(
-                "session/setApprovalMode",
-                json!({
-                    "commandId": command_id(),
-                    "sessionId": session_id,
-                    "approvalMode": mode_id,
-                }),
-                CONTROL_TIMEOUT,
-            )
-            .await
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "set_mode",
-                reason: e.message,
-            })?;
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mode_id = mode_id.to_owned();
-        let _ = self.events_tx.send(mode_changed(
-            &self.provider_id,
+        self.link.emit(mode_changed(
+            &self.link.provider,
             Some(mode_id.to_owned()),
             Vec::new(),
         ));
@@ -451,39 +536,27 @@ impl MuseAgentSession {
         let Some(model) = model.filter(|m| !m.is_empty()) else {
             return Ok(());
         };
-        let session_id = self.session_id().ok_or_else(|| ClaudeError::InvalidState {
-            expected: "active Muse session",
-            actual: "missing session_id".to_owned(),
-        })?;
-        self.rpc
-            .request(
-                "session/setModel",
-                json!({
-                    "commandId": command_id(),
-                    "sessionId": session_id,
-                    "modelId": model,
-                }),
-                CONTROL_TIMEOUT,
-            )
-            .await
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "set_model",
-                reason: e.message,
-            })?;
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).model = Some(model.to_owned());
-        Ok(())
+        let set = self.link.set_model(model).await;
+        set.map_err(|reason| ClaudeError::Unsupported {
+            feature: "set_model",
+            reason,
+        })
     }
 
+    /// Muse takes the effort with each prompt.
     pub async fn set_thinking(&mut self, thinking: Option<&str>) -> Result<(), ClaudeError> {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .thinking_option_id = thinking.map(str::to_owned);
+        self.link.state().thinking = thinking.map(str::to_owned);
         Ok(())
     }
 
     pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
-        Vec::new()
+        self.link.state().commands.clone()
+    }
+
+    pub fn take_command_updates(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>> {
+        self.command_updates.take()
     }
 
     pub fn can_stop_runtime(&self) -> bool {
@@ -491,21 +564,12 @@ impl MuseAgentSession {
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .process_state = ClaudeProcessState::Closing;
-        self.rpc.close().await;
-        if let Some(task) = self.bg_task.take() {
-            task.abort();
+        self.link.state().ended = Some(ClaudeProcessState::Closing);
+        self.link.rpc.close().await;
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
         }
         Ok(())
-    }
-
-    pub fn take_usage_observations(
-        &mut self,
-    ) -> Option<mpsc::UnboundedReceiver<ObservedUsageWindow>> {
-        None
     }
 }
 
@@ -661,226 +725,4 @@ fn parse_muse_models(provider_id: &str, response: &Value) -> Vec<AgentModelDefin
             })
         })
         .collect()
-}
-
-fn handle_muse_notification(
-    provider: &str,
-    method: &str,
-    params: &Value,
-    shared: &Arc<Mutex<MuseSharedState>>,
-    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) {
-    match method {
-        "turn/started" => {
-            let turn_id = params
-                .get("turnId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_turn_id.clone_from(&turn_id);
-                st.process_state = ClaudeProcessState::InTurn {
-                    session_id: st.session_id.clone(),
-                };
-            }
-            let _ = tx.send(turn_started(provider, turn_id));
-        }
-        "turn/completed" | "turn/failed" | "turn/cancelled" => {
-            let turn_id = params
-                .get("turnId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_turn_id = None;
-                st.process_state = ClaudeProcessState::Ready {
-                    session_id: st.session_id.clone(),
-                };
-            }
-            match method {
-                "turn/failed" => {
-                    let error = params
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Muse turn failed")
-                        .to_owned();
-                    let _ = tx.send(turn_failed(provider, turn_id, error, None));
-                }
-                "turn/cancelled" => {
-                    let _ = tx.send(turn_canceled(provider, turn_id, "interrupted"));
-                }
-                _ => {
-                    let _ = tx.send(turn_completed(provider, turn_id));
-                }
-            }
-        }
-        "item/updated" => {
-            let item = params.get("item").unwrap_or(params);
-            let Some(item_id) = item.get("itemId").and_then(Value::as_str) else {
-                return;
-            };
-            if item.get("kind").and_then(Value::as_str) == Some("reminderChild") {
-                return;
-            }
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .items
-                .insert(item_id.to_owned(), item.clone());
-            send_muse_item(provider, item, shared, tx);
-        }
-        "item/delta" => {
-            let Some(item_id) = params.get("itemId").and_then(Value::as_str) else {
-                return;
-            };
-            let field = params
-                .get("field")
-                .and_then(Value::as_str)
-                .unwrap_or("text");
-            let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
-            if delta.is_empty() {
-                return;
-            }
-            let updated = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(item) = st.items.get_mut(item_id) else {
-                    return;
-                };
-                if field == "text" {
-                    let next = format!(
-                        "{}{delta}",
-                        item.get("text").and_then(Value::as_str).unwrap_or("")
-                    );
-                    item["text"] = Value::String(next);
-                } else if field == "output" {
-                    let next = format!(
-                        "{}{delta}",
-                        item.get("visibleOutput")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                    );
-                    item["visibleOutput"] = Value::String(next);
-                } else if let Some(idx_str) = field.strip_prefix("summary.")
-                    && let Ok(idx) = idx_str.parse::<usize>()
-                {
-                    let arr = item
-                        .as_object_mut()
-                        .unwrap()
-                        .entry("summary")
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    if let Some(vec) = arr.as_array_mut() {
-                        while vec.len() <= idx {
-                            vec.push(Value::String(String::new()));
-                        }
-                        let next = format!("{}{delta}", vec[idx].as_str().unwrap_or(""));
-                        vec[idx] = Value::String(next);
-                    }
-                }
-                item.clone()
-            };
-            send_muse_item(provider, &updated, shared, tx);
-        }
-        "todo/updated" => {
-            if let Some(items) = params.get("items").and_then(Value::as_array) {
-                let mapped = items
-                    .iter()
-                    .map(|i| {
-                        let status = i.get("status").and_then(Value::as_str).unwrap_or("pending");
-                        let text = i
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let active_form = i
-                            .get("activeForm")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        todo_item(text, status, active_form)
-                    })
-                    .collect();
-                let _ = tx.send(timeline_event(
-                    provider,
-                    AgentTimelineItem::Todo { items: mapped },
-                ));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Muse reports whole items, and the timeline takes only the text that is new.
-fn send_muse_item(
-    provider: &str,
-    item: &Value,
-    shared: &Mutex<MuseSharedState>,
-    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) {
-    let Some(mut mapped) = timeline::map_item(item, None) else {
-        return;
-    };
-    if let AgentTimelineItem::AssistantMessage { text, .. }
-    | AgentTimelineItem::Reasoning { text } = &mut mapped
-    {
-        let id = item["itemId"].as_str().unwrap_or_default();
-        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        *text = st.texts.advance(id, text).unwrap_or_default();
-        if text.is_empty() {
-            return;
-        }
-    }
-    let _ = tx.send(timeline_event(provider, mapped));
-}
-
-fn handle_muse_request(
-    provider: &str,
-    rpc_id: Value,
-    method: String,
-    params: Value,
-    shared: &Arc<Mutex<MuseSharedState>>,
-    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) {
-    let request_id = new_id();
-    let choices = params
-        .get("availableChoices")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let name = params
-        .get("toolName")
-        .and_then(Value::as_str)
-        .unwrap_or("Tool")
-        .to_owned();
-    let description = params
-        .pointer("/subject/command")
-        .or_else(|| params.pointer("/subject/path"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let kind = if method == "userInput/request" {
-        PermissionRequestKind::Question
-    } else {
-        PermissionRequestKind::Tool
-    };
-
-    shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_requests
-        .insert(
-            request_id.clone(),
-            PendingMuseRequest {
-                rpc_id,
-                method,
-                choices,
-            },
-        );
-
-    let _ = tx.send(permission_event(
-        provider,
-        request_id,
-        name,
-        kind,
-        description,
-        params,
-    ));
 }
