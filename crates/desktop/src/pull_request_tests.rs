@@ -186,6 +186,38 @@ fn activity_unfolds_and_goes_to_the_chat() {
 }
 
 #[test]
+fn activity_shows_avatars_and_pictures() {
+    let (mut state, received) = fixture();
+    let (_, request) = reads(&received).remove(0);
+    let ExplorerReply::Timeline(Some(mut timeline)) = timeline() else {
+        unreachable!()
+    };
+    let avatar = "https://example.org/bo.png";
+    timeline.items[2].avatar_url = paseo_protocol::OptionalNullable::Value(avatar.into());
+    timeline.items[2].body = "![shot](https://example.org/shot.png) ![](http://example.org/plain.png)\n\n<img width=\"9\" src=\"https://example.org/tag.png?a=1&amp;b=2\">".into();
+    answer(
+        &mut state,
+        request,
+        Ok(ExplorerReply::Timeline(Some(timeline))),
+    );
+    let downloads = state.compose.frame_images.capture_downloads();
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 1600.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    rt.frame(0.1);
+    assert!(rt.find("pr-activity-avatar-R1").is_some());
+    let mut urls: Vec<_> = downloads.try_iter().map(|(url, _)| url).collect();
+    urls.sort();
+    assert_eq!(
+        urls,
+        [
+            avatar,
+            "https://example.org/shot.png",
+            "https://example.org/tag.png?a=1&b=2"
+        ]
+    );
+}
+
+#[test]
 fn a_failed_check_is_attached_with_its_log_when_there_is_one() {
     let (state, received) = fixture();
     let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
@@ -236,4 +268,103 @@ fn a_failed_check_is_attached_with_its_log_when_there_is_one() {
     rt.click("pr-pane-check-group-Failure");
     rt.frame(0.2);
     assert!(rt.find("pr-pane-check-Failure-0").is_none());
+}
+
+#[test]
+fn a_gitlab_pipeline_replaces_the_checks_and_reloads_while_it_runs() {
+    let (mut state, received) = fixture();
+    reads(&received);
+    let id = state.selected_workspace.clone();
+    let show = |state: &mut State, pipeline: &str| {
+        let status = serde_json::from_value(json!({
+            "url":"https://gitlab.com/org/repo/-/merge_requests/12","title":"Add the tab",
+            "state":"open","headRefName":"feature","baseRefName":"main","isDraft":false,
+            "isMerged":false,"mergeable":"MERGEABLE","checks":[{"name":"build","status":"pending","url":null}],
+            "forgeSpecific":{"forge":"gitlab","approvalsRequired":2,"approvalsGiven":1,
+                "pipelineStatus":pipeline,"pipelineId":9,"pipelineUrl":"https://gitlab.com/p/9"}
+        }))
+        .unwrap();
+        let workspace = state.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+        workspace.pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
+        state.sync_changes();
+    };
+    let jobs = |status: &str| {
+        let details = serde_json::from_value(json!({
+            "checkRunId":9,"name":"Pipeline #9","annotations":[],"failedJobs":[],
+            "pipeline":{"id":9,"status":status,"url":null,"ref":null,"sha":null,"stages":[
+                {"name":"test","status":status,"jobs":[
+                    {"id":1,"name":"unit","stage":"test","status":status,"url":"https://gitlab.com/j/1","allowFailure":false,"durationSeconds":72.5},
+                    {"id":2,"name":"lint","stage":"test","status":"failed","url":null,"allowFailure":true,"durationSeconds":null}
+                ]}
+            ]}
+        }))
+        .unwrap();
+        Ok(ExplorerReply::Check(details))
+    };
+    let pipeline = |received: &Receiver<BridgeCommand>| {
+        let mut requests = reads(received);
+        requests.retain(|(read, _)| matches!(read, PullRequestRead::Pipeline { .. }));
+        assert!(requests.len() < 2, "{requests:?}");
+        requests.pop().map(|(read, request)| {
+            let PullRequestRead::Pipeline { number, id, after } = read else {
+                unreachable!()
+            };
+            assert_eq!((number, id), (12, 9));
+            (after, request)
+        })
+    };
+    show(&mut state, "running");
+    let (after, first) = pipeline(&received).unwrap();
+    assert!(after.is_zero());
+    answer(&mut state, first, jobs("running"));
+    let (after, second) = pipeline(&received).unwrap();
+    assert_eq!(after, LIVE_PIPELINE);
+
+    // The end of the pipeline does not wait for the next turn, whose answer no longer counts.
+    show(&mut state, "success");
+    let (after, last) = pipeline(&received).unwrap();
+    assert!(after.is_zero());
+    answer(&mut state, second, jobs("running"));
+    answer(&mut state, last, jobs("success"));
+    assert_eq!(pipeline(&received), None);
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    for key in [
+        "pr-pane-approvals",
+        "pr-pane-pipeline-link",
+        "pr-pane-pipeline-Success",
+        "pr-pane-pipeline-Warning",
+        "pr-pane-pipeline-job-1",
+        "pr-pane-pipeline-job-2",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("pr-pane-checks").is_none());
+    rt.state.refresh_pull_request();
+    assert!(pipeline(&received).is_some());
+}
+
+#[test]
+fn html_pictures_of_a_comment_become_markdown() {
+    for (body, expected) in [
+        ("plain ![a](https://x/a.png)", "plain ![a](https://x/a.png)"),
+        (
+            "<img width=\"800\" alt=\"a [b]\" src=\"https://x/a.png?b=1&amp;c=2\" />",
+            "![a \\[b\\]](<https://x/a.png?b=1&amp;c=2>)",
+        ),
+        (
+            "See <IMG src='https://x/a.png'> here",
+            "See ![](<https://x/a.png>) here",
+        ),
+        (
+            "<details>\n<img src=https://x/a.png>\n</details>",
+            "<details>\n\n\n![](<https://x/a.png>)\n\n\n</details>",
+        ),
+        ("`<img src=\"a\">`", "`<img src=\"a\">`"),
+        ("<!-- <img src=\"a\"> -->", "<!-- <img src=\"a\"> -->"),
+        ("<img alt=\"none\">", "<img alt=\"none\">"),
+    ] {
+        assert_eq!(markdown_pictures(body), expected);
+    }
 }

@@ -1,9 +1,10 @@
 //! What the explorer's pull request tab loads and hands to a chat: the reviews and comments of
 //! the pull request, and the logs of its failed checks (upstream `git/pull-request-panel`).
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use paseo_protocol::{
-    CheckDetails, PullRequestTimelineItem as Item, PullRequestTimelineKind as Kind,
+    CheckDetails, Pipeline, PullRequestTimelineItem as Item, PullRequestTimelineKind as Kind,
     PullRequestTimelineLocation as Location, PullRequestTimelineResponse,
     PullRequestTimelineReviewState as ReviewState,
 };
@@ -13,7 +14,7 @@ use crate::bridge::{BridgeCommand, ExplorerReply, PullRequestRead};
 use crate::composer;
 use crate::explorer::ExplorerTab;
 use crate::i18n::{Lang, tr, trf};
-use crate::sidebar_model::{CheckKind, PrCheck, PullRequestHint};
+use crate::sidebar_model::{CheckKind, PrCheck, PrPipeline, PullRequestHint};
 use crate::state::{ComposerDraftKey, Page};
 
 /// One workspace's pull request tab.
@@ -28,8 +29,24 @@ pub(crate) struct Pane {
     folded: BTreeMap<(Option<u64>, String), bool>,
     /// Check groups the user folded.
     pub(crate) folded_checks: Vec<CheckKind>,
+    /// The jobs of the GitLab pipeline last shown.
+    jobs: Option<Jobs>,
     /// Failed checks on their way to a chat, by request.
     checks: BTreeMap<u64, PendingCheck>,
+}
+
+/// How often the jobs of a running pipeline are read again.
+const LIVE_PIPELINE: Duration = Duration::from_secs(15);
+
+/// The jobs of one GitLab pipeline (upstream `useGitLabPipeline`).
+#[derive(Debug)]
+pub(crate) struct Jobs {
+    of: PrPipeline,
+    request: Option<u64>,
+    /// Asks again once the tab is visible.
+    stale: bool,
+    /// The last answer; `Ok(None)` is a check without a pipeline.
+    pub(crate) result: Option<Result<Option<Pipeline>, String>>,
 }
 
 #[derive(Debug)]
@@ -52,8 +69,20 @@ impl Pane {
     pub(crate) fn fail(&mut self, message: &str) {
         self.checks.clear();
         self.requested = None;
+        self.expire_jobs();
         if self.request.take().is_some() {
             self.timeline = Some(Err(message.to_owned()));
+        }
+    }
+
+    pub(crate) fn jobs_of(&self, pipeline: &PrPipeline) -> Option<&Jobs> {
+        self.jobs.as_ref().filter(|jobs| jobs.of.id == pipeline.id)
+    }
+
+    fn expire_jobs(&mut self) {
+        if let Some(jobs) = &mut self.jobs {
+            jobs.request = None;
+            jobs.stale = true;
         }
     }
 
@@ -217,8 +246,94 @@ pub(crate) fn can_add(item: &Item) -> bool {
         || (item.kind == Kind::Review && review_state(item) == ReviewState::ChangesRequested)
 }
 
+/// `body` with its HTML pictures as Markdown ones, which is how GitHub writes a pasted
+/// screenshot (the `img` part of upstream `normalizeMarkdownHtml`).
+pub(crate) fn markdown_pictures(body: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag};
+    if !body.contains('<') {
+        return body.to_owned();
+    }
+    let mut converted = String::new();
+    let mut copied = 0;
+    for (event, range) in Parser::new(body).into_offset_iter() {
+        let block = match event {
+            Event::Start(Tag::HtmlBlock) => true,
+            Event::InlineHtml(_) => false,
+            _ => continue,
+        };
+        // A picture among other tags needs its own paragraph to be read as Markdown.
+        let apart = if block && !starts_picture(&body[range.clone()]) {
+            "\n\n"
+        } else {
+            ""
+        };
+        let mut at = range.start;
+        while let Some(found) = body[at..range.end].find('<') {
+            at += found;
+            let tag = &body[at..range.end];
+            if tag.starts_with("<!--") {
+                at += tag.find("-->").unwrap_or(tag.len());
+                continue;
+            }
+            let (source, alt, length) = match picture(tag) {
+                Some(picture) if starts_picture(tag) => picture,
+                _ => {
+                    at += 1;
+                    continue;
+                }
+            };
+            converted.push_str(&body[copied..at]);
+            let source = source.replace('<', "%3C").replace('>', "%3E");
+            let alt = alt.replace('[', "\\[").replace(']', "\\]");
+            converted.push_str(&format!("{apart}![{alt}](<{source}>){apart}"));
+            at += length;
+            copied = at;
+        }
+    }
+    converted.push_str(&body[copied..]);
+    converted
+}
+
+fn starts_picture(tag: &str) -> bool {
+    tag.get(..4)
+        .is_some_and(|name| name.eq_ignore_ascii_case("<img"))
+        && tag[4..].starts_with(|next: char| next.is_ascii_whitespace())
+}
+
+/// The source, the alternative text and the length of the `<img …>` that `tag` starts with.
+fn picture(tag: &str) -> Option<(&str, &str, usize)> {
+    let (mut source, mut alt) = (None, "");
+    let mut rest = tag.get(4..)?;
+    loop {
+        rest = rest.trim_start_matches(|next: char| next.is_ascii_whitespace() || next == '/');
+        if let Some(after) = rest.strip_prefix('>') {
+            return Some((source?, alt, tag.len() - after.len()));
+        }
+        let end = rest.find(|next: char| next.is_ascii_whitespace() || "=/>".contains(next))?;
+        let name = &rest[..end];
+        rest = rest[end..].trim_start();
+        let Some(value) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|quote| "\"'".contains(*quote));
+        let value = &value[quote.map_or(0, char::len_utf8)..];
+        let end = value.find(|next: char| match quote {
+            Some(quote) => next == quote,
+            None => next.is_ascii_whitespace() || next == '>',
+        })?;
+        rest = &value[end + quote.map_or(0, char::len_utf8)..];
+        let value = value[..end].trim();
+        if name.eq_ignore_ascii_case("src") && !value.is_empty() && !value.contains('\n') {
+            source = Some(value);
+        } else if name.eq_ignore_ascii_case("alt") {
+            alt = value;
+        }
+    }
+}
+
 /// How a forge names itself, a pull request and its number.
-fn forge_words(url: &str) -> (&'static str, &'static str, &'static str, char) {
+pub(crate) fn forge_words(url: &str) -> (&'static str, &'static str, &'static str, char) {
     if url.contains("/merge_requests/") {
         ("GitLab", "merge request", "Merge request", '!')
     } else if url.contains("/pulls/") {
@@ -394,12 +509,8 @@ impl State {
     /// Loads the timeline once the tab shows a pull request it does not have, or whose status
     /// changed since.
     pub(crate) fn sync_pull_request(&mut self) {
-        let visible = self.live_mode
-            && self.page == Page::Workspace
-            && self.is_connected()
-            && self.explorer_open
-            && self.explorer_tab() == ExplorerTab::PullRequest;
-        let Some(shown) = self.selected_pull_request().filter(|_| visible) else {
+        self.sync_jobs(Duration::ZERO);
+        let Some(shown) = self.visible_pull_request() else {
             return;
         };
         // Checks run on their own schedule and say nothing about reviews.
@@ -407,6 +518,7 @@ impl State {
         shown.checks = None;
         shown.checks_quarters = 0;
         shown.details.checks.clear();
+        shown.details.pipeline = None;
         let (Some(number), Some((owner, name))) = (shown.number, shown.details.repo.clone()) else {
             return;
         };
@@ -430,8 +542,51 @@ impl State {
         self.pull_request_pane_mut().request = request;
     }
 
+    fn visible_pull_request(&self) -> Option<&PullRequestHint> {
+        let visible = self.live_mode
+            && self.page == Page::Workspace
+            && self.is_connected()
+            && self.explorer_open
+            && self.explorer_tab() == ExplorerTab::PullRequest;
+        self.selected_pull_request().filter(|_| visible)
+    }
+
+    /// Loads the jobs of a visible pipeline, `after` a while if they are only out of date.
+    fn sync_jobs(&mut self, after: Duration) {
+        let Some((number, of)) = self
+            .visible_pull_request()
+            .and_then(|shown| shown.number.zip(shown.details.pipeline.clone()))
+            .filter(|_| self.host_supports("forgeCheckDetails"))
+        else {
+            return;
+        };
+        let pane = self.pull_request_pane_mut();
+        let old = pane.jobs.take();
+        let mut jobs = match old {
+            Some(jobs) if jobs.of == of && (jobs.request.is_some() || !jobs.stale) => {
+                pane.jobs = Some(jobs);
+                return;
+            }
+            // Another status of the same pipeline keeps the jobs until the answer.
+            Some(jobs) if jobs.of.id == of.id => jobs,
+            _ => Jobs {
+                of: of.clone(),
+                request: None,
+                stale: true,
+                result: None,
+            },
+        };
+        let after = if jobs.of == of { after } else { Duration::ZERO };
+        let id = of.id;
+        jobs.of = of;
+        jobs.request = self.read_pull_request(PullRequestRead::Pipeline { number, id, after });
+        self.pull_request_pane_mut().jobs = Some(jobs);
+    }
+
     pub(crate) fn refresh_pull_request(&mut self) {
-        self.pull_request_pane_mut().requested = None;
+        let pane = self.pull_request_pane_mut();
+        pane.requested = None;
+        pane.expire_jobs();
         self.sync_pull_request();
     }
 
@@ -469,6 +624,21 @@ impl State {
                 Ok(_) => None,
                 Err(message) => Some(Err(message)),
             };
+            return None;
+        }
+        if let Some(jobs) = &mut pane.jobs
+            && jobs.request == Some(generation)
+        {
+            jobs.request = None;
+            jobs.stale = jobs.of.active();
+            jobs.result = Some(match result {
+                Ok(ExplorerReply::Check(details)) => Ok(details.pipeline.as_value().cloned()),
+                Ok(_) => Ok(None),
+                Err(message) => Err(message),
+            });
+            if id == self.selected_workspace {
+                self.sync_jobs(LIVE_PIPELINE);
+            }
             return None;
         }
         let Some(pending) = pane.checks.remove(&generation) else {

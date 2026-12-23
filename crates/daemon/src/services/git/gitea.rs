@@ -1,4 +1,6 @@
 //! Gitea, Forgejo and Codeberg share tea credentials and REST shapes.
+mod timeline;
+
 use super::{
     checkout_target::{local_branch, repository},
     forge::{ForgeAuthState, ForgeSnapshot, compute_checks_status},

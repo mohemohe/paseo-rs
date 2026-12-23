@@ -166,7 +166,7 @@ fn decode_data(data: &str) -> Option<Vec<u8>> {
         .filter(|v| v.len() as u64 <= MAX_MESSAGE_IMAGE_BYTES)
 }
 
-type ImageJob = (String, ProjectReply<Option<Vec<u8>>>);
+pub(crate) type ImageJob = (String, ProjectReply<Option<Vec<u8>>>);
 
 // Separate queues keep slow downloads from blocking embedded images.
 fn worker(wake: Option<rune::Waker>, load: fn(&str) -> Option<Vec<u8>>) -> Sender<ImageJob> {
@@ -211,6 +211,14 @@ impl Images {
             limit_images,
             ..Default::default()
         })))
+    }
+
+    /// Takes over the downloads, so that a test never reaches the network.
+    #[cfg(test)]
+    pub(crate) fn capture_downloads(&self) -> Receiver<ImageJob> {
+        let (tx, rx) = mpsc::channel();
+        self.0.borrow_mut().downloader = Some(tx);
+        rx
     }
 
     pub(crate) fn clear(&self) {
@@ -650,9 +658,8 @@ fn web_images_use_bounded_downloads_and_cache_failures() {
 fn plugin_images_download_once_while_they_are_shown() {
     use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
     let state = crate::State::default();
-    let images = &state.compose.plugin_images;
-    let (tx, rx) = mpsc::channel();
-    images.0.borrow_mut().downloader = Some(tx);
+    let images = &state.compose.frame_images;
+    let rx = images.capture_downloads();
     let url = "https://host/avatar.png";
     let tree = NeutralUiTree {
         panel_id: "panel".into(),

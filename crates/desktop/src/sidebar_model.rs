@@ -199,6 +199,35 @@ pub struct PullRequestDetails {
     pub repo: Option<(String, String)>,
     pub review: Option<PrReview>,
     pub checks: Vec<PrCheck>,
+    /// The approvals given and required, when a GitLab project asks for any.
+    pub approvals: Option<(u64, u64)>,
+    /// GitLab's pipeline, shown in place of the checks.
+    pub pipeline: Option<PrPipeline>,
+}
+
+/// Upstream `GitlabPipelineSummary`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrPipeline {
+    pub id: u64,
+    /// GitLab's own word for how it goes.
+    pub status: String,
+    pub url: Option<String>,
+}
+
+impl PrPipeline {
+    /// Upstream `GITLAB_ACTIVE_PIPELINE_STATUSES`.
+    pub fn active(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "created"
+                | "waiting_for_resource"
+                | "preparing"
+                | "pending"
+                | "running"
+                | "canceling"
+                | "scheduled"
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +262,19 @@ pub enum CheckKind {
 }
 
 impl CheckKind {
+    /// Upstream `classifyGitlabPipelineJob`.
+    pub fn of_job(status: &str, allow_failure: bool) -> Self {
+        match status {
+            "manual" if allow_failure => Self::Manual,
+            "manual" => Self::ActionRequired,
+            "failed" if allow_failure => Self::Warning,
+            "failed" => Self::Failure,
+            "success" | "passed" => Self::Success,
+            "canceled" | "cancelled" | "skipped" => Self::Ignored,
+            _ => Self::Pending,
+        }
+    }
+
     /// What the user can act on, then what they wait for, then what needs no attention.
     pub const ORDER: [Self; 7] = [
         Self::ActionRequired,

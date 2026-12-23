@@ -1,7 +1,9 @@
 //! `pull_request_timeline_request`: the reviews and comments of a pull request (upstream
-//! `getPullRequestTimeline` of `github-service.ts`; GitLab's is in `gitlab.rs`).
+//! `getPullRequestTimeline` of `github-service.ts`; GitLab's is in `gitlab.rs` and Gitea's in
+//! `gitea/timeline.rs`).
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
@@ -10,10 +12,12 @@ use paseo_protocol::{
     PullRequestTimelineRequest, PullRequestTimelineResponse,
     PullRequestTimelineReviewState as ReviewState, SessionOutboundMessage,
 };
+use regex::Regex;
 use serde_json::Value;
 
 use super::super::GitRuntimeService;
 use super::super::forge::{ForgeAuthState, ForgeTarget, GhCli, GhError, parse_time};
+use super::super::gitea::Tea;
 use super::super::gitlab;
 use super::check_details::origin_target;
 use crate::router::SessionContext;
@@ -147,10 +151,11 @@ impl GitRuntimeService {
                 ForgeTarget::GitLab { web_host } => {
                     gitlab::timeline(&inner.glab_program, &cwd, &web_host, number)
                 }
-                ForgeTarget::Gitea { .. } => Err(Failure::new(
-                    ErrorKind::Unknown,
-                    "Pull request activity is not supported for Gitea yet",
-                )),
+                ForgeTarget::Gitea { web_host, .. } => Tea {
+                    program: &inner.tea_program,
+                    cwd: &cwd,
+                }
+                .timeline(&web_host, &request, number),
                 _ => Err(Failure {
                     auth: Some(ForgeAuthState::NoRemote),
                     ..Failure::new(
@@ -247,11 +252,67 @@ fn github_item(node: &Value, time: &str) -> PullRequestTimelineItem {
         author: author["login"].as_str().unwrap_or("unknown").to_owned(),
         author_url: url("url"),
         avatar_url: url("avatarUrl"),
-        body: string(&node["body"]),
+        body: display_body(string(&node["body"]), &string(&node["bodyHTML"])),
         created_at: parse_time(node[time].as_str()),
         url: string(&node["url"]),
         ..Default::default()
     }
+}
+
+/// The images `source` shows: where each address is, and the address itself.
+fn images(source: &str, markdown: bool) -> Vec<(std::ops::Range<usize>, String)> {
+    static HTML: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>"#).unwrap()
+    });
+    static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"!\[[^\]]*\]\(\s*([^\s)]+)(?:\s+["'][^)]*["'])?\s*\)"#).unwrap()
+    });
+    let html = HTML
+        .captures_iter(source)
+        .filter_map(|found| found.get(1).or_else(|| found.get(2)))
+        .map(|at| {
+            let url = at.as_str().replace("&amp;", "&").replace("&quot;", "\"");
+            let url = url.replace("&#39;", "'").replace("&lt;", "<");
+            (at.range(), url.replace("&gt;", ">"))
+        });
+    let mut images: Vec<_> = html.filter(|(_, url)| !url.is_empty()).collect();
+    if markdown {
+        let found = MARKDOWN.captures_iter(source);
+        images.extend(found.map(|found| (found.get(1).unwrap().range(), found[1].to_owned())));
+        images.sort_by_key(|(range, _)| range.start);
+    }
+    images
+}
+
+/// Upstream `normalizeGitHubTimelineBody`: an uploaded image can only be read at the address
+/// GitHub renders it with, so that one replaces the address its author wrote.
+fn display_body(body: String, html: &str) -> String {
+    let written = images(&body, true);
+    let rendered = images(html, false);
+    let uploaded = |url: &str| url.starts_with("https://github.com/user-attachments/assets/");
+    let readable = |url: &str| {
+        ["camo", "private-user-images"].iter().any(|host| {
+            url.strip_prefix("https://")
+                .and_then(|url| url.strip_prefix(host))
+                .is_some_and(|url| url.starts_with(".githubusercontent.com/"))
+        })
+    };
+    if written.is_empty()
+        || written.len() != rendered.len()
+        || !written.iter().all(|(_, url)| uploaded(url))
+        || !rendered.iter().all(|(_, url)| readable(url))
+    {
+        return body;
+    }
+    let mut result = String::with_capacity(body.len());
+    let mut cursor = 0;
+    for ((range, _), (_, url)) in written.iter().zip(&rendered) {
+        result.push_str(&body[cursor..range.start]);
+        result.push_str(url);
+        cursor = range.end;
+    }
+    result.push_str(&body[cursor..]);
+    result
 }
 
 fn github_review(node: &Value) -> Option<PullRequestTimelineItem> {
@@ -269,4 +330,36 @@ fn github_review(node: &Value) -> Option<PullRequestTimelineItem> {
         review_state: Some(state),
         ..item
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uploaded_images_use_the_address_github_renders() {
+        let asset = "https://github.com/user-attachments/assets/1";
+        let shown = "https://private-user-images.githubusercontent.com/1.png?a=1&b=2";
+        let html = |url: &str| {
+            format!(
+                r#"<p><img alt="x" src="{}"></p>"#,
+                url.replace('&', "&amp;")
+            )
+        };
+        for body in [
+            format!("See ![shot]({asset} \"t\") here"),
+            format!("See <img width='3' src='{asset}'> here"),
+        ] {
+            assert_eq!(
+                display_body(body.clone(), &html(shown)),
+                body.replace(asset, shown)
+            );
+            // Nothing is replaced unless every image is accounted for.
+            for other in [String::new(), html(asset), html(shown).repeat(2)] {
+                assert_eq!(display_body(body.clone(), &other), body);
+            }
+        }
+        let elsewhere = "![x](https://example.com/a.png)".to_owned();
+        assert_eq!(display_body(elsewhere.clone(), &html(shown)), elsewhere);
+    }
 }

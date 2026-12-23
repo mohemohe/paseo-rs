@@ -2,11 +2,11 @@ query PullRequestTimeline($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       reviews(first: 100) {
-        nodes { id state body url submittedAt author { login url avatarUrl } }
+        nodes { id state body bodyHTML url submittedAt author { login url avatarUrl } }
         pageInfo { hasNextPage }
       }
       comments(first: 100) {
-        nodes { id body url createdAt author { login url avatarUrl } }
+        nodes { id body bodyHTML url createdAt author { login url avatarUrl } }
         pageInfo { hasNextPage }
       }
       reviewThreads(first: 100) {
@@ -14,7 +14,7 @@ query PullRequestTimeline($owner: String!, $name: String!, $number: Int!) {
           id path line startLine isResolved isOutdated
           comments(first: 100) {
             nodes {
-              id body url createdAt author { login url avatarUrl }
+              id body bodyHTML url createdAt author { login url avatarUrl }
               pullRequestReview { id }
             }
             pageInfo { hasNextPage }

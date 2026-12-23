@@ -3,16 +3,17 @@ use paseo_protocol::{
     PullRequestTimelineItem as Item, PullRequestTimelineKind as Kind,
     PullRequestTimelineReviewState as ReviewState,
 };
-use rune::{Color, El, Icon, ScrollSpec, Tx, col, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::Markdown;
 
+use super::sidebar::{AVATAR_TEXT, identity_color};
 use super::{ScrollBarExt, icon_button};
 use crate::State;
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::pull_request::{self as timeline, Entry, Thread};
 use crate::sidebar_actions;
-use crate::sidebar_model::{CheckKind, PrCheck, PrReview, PrState, PullRequestHint};
+use crate::sidebar_model::{CheckKind, PrCheck, PrPipeline, PrReview, PrState, PullRequestHint};
 use crate::state::GitAction;
 use crate::theme::{Theme, type_scale};
 
@@ -75,9 +76,30 @@ pub(super) fn panel(state: &State, pull_request: &PullRequestHint, t: &Theme) ->
                 .color(state_color),
         );
     if let Some(number) = pull_request.number {
-        meta.push_child(muted(&format!("#{number}"), t));
+        let (.., prefix) = timeline::forge_words(&pull_request.url);
+        meta.push_child(muted(&format!("{prefix}{number}"), t));
     }
     let details = &pull_request.details;
+    if let Some((given, required)) = details.approvals {
+        let color = if given >= required {
+            t.status_success
+        } else {
+            t.foreground_muted
+        };
+        let label = trf(
+            lang,
+            "{0} / {1} 承認",
+            &[&given.to_string(), &required.to_string()],
+        );
+        meta.push_child(
+            row()
+                .key("pr-pane-approvals")
+                .gap(4.0)
+                .center_y()
+                .child(icon(&icons::CIRCLE_CHECK, 11.0).color(color))
+                .child(muted(&label, t)),
+        );
+    }
     let mut header = col()
         .w_full()
         .px(12.0)
@@ -122,7 +144,10 @@ pub(super) fn panel(state: &State, pull_request: &PullRequestHint, t: &Theme) ->
                 .w_full()
                 .scroll(ScrollSpec::default())
                 .child(header)
-                .child(checks(state, &details.checks, t))
+                .child(match &details.pipeline {
+                    Some(summary) => pipeline(state, summary, t),
+                    None => checks(state, &details.checks, t),
+                })
                 .children(activity(state, pull_request.number, t))
                 .with_scroll_bar(t),
         )
@@ -194,6 +219,144 @@ fn checks(state: &State, checks: &[PrCheck], t: &Theme) -> El {
         }
     }
     section.pb(8.0)
+}
+
+/// Upstream `GitLabPipelineSection`.
+fn pipeline(state: &State, summary: &PrPipeline, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let jobs = state
+        .pull_request_pane()
+        .and_then(|pane| pane.jobs_of(summary));
+    let (stages, message) = match jobs {
+        None => (&[][..], None),
+        Some(jobs) => match &jobs.result {
+            None => (&[][..], Some("パイプラインを読み込み中...")),
+            Some(Err(_)) => (&[][..], Some("パイプラインのジョブを読み込めませんでした")),
+            Some(Ok(None)) => (&[][..], None),
+            Some(Ok(Some(pipeline))) => (
+                pipeline.stages.as_slice(),
+                pipeline.stages.is_empty().then_some("ジョブなし"),
+            ),
+        },
+    };
+    let glyph = |status: &str, allow_failure: bool| {
+        let (glyph, color, _) = check_look(CheckKind::of_job(status, allow_failure), t);
+        icon(glyph, 14.0).color(color)
+    };
+    let mut header = row()
+        .w_full()
+        .px(12.0)
+        .pt(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(tr(lang, "パイプライン"))
+                .font(type_scale::base())
+                .color(t.foreground),
+        )
+        .child(spacer());
+    let mut counted = false;
+    for kind in CheckKind::ORDER {
+        let count = stages
+            .iter()
+            .flat_map(|stage| &stage.jobs)
+            .filter(|job| CheckKind::of_job(&job.status, job.allow_failure) == kind)
+            .count();
+        if count == 0 || kind == CheckKind::Ignored {
+            continue;
+        }
+        counted = true;
+        let (glyph, color, _) = check_look(kind, t);
+        header.push_child(
+            row()
+                .key(format!("pr-pane-pipeline-{kind:?}"))
+                .gap(4.0)
+                .center_y()
+                .child(icon(glyph, 12.0).color(color))
+                .child(muted(&count.to_string(), t)),
+        );
+    }
+    if !counted {
+        header.push_child(glyph(&summary.status, false));
+    }
+    let name = format!("Pipeline #{}", summary.id);
+    let mut line = row()
+        .key("pr-pane-pipeline-link")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .child(glyph(&summary.status, false))
+        .child(job_name(&name, t))
+        .child(muted(&summary.status, t).shrink().truncate());
+    if let Some(url) = summary.url.clone() {
+        line = line
+            .child(spacer())
+            .child(icon(&icons::EXTERNAL_LINK, 12.0).color(t.foreground_muted));
+        line = linked(line, name, url, t);
+    }
+    let mut section = col()
+        .key("pr-pane-pipeline")
+        .w_full()
+        .pb(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(header)
+        .child(line)
+        .children(message.map(|message| muted(tr(lang, message), t).px(12.0).py(6.0)));
+    for stage in stages {
+        section.push_child(
+            row()
+                .w_full()
+                .px(12.0)
+                .pt(8.0)
+                .pb(4.0)
+                .gap(8.0)
+                .center_y()
+                .child(glyph(&stage.status, false))
+                .child(muted(&stage.name.to_uppercase(), t).shrink().truncate()),
+        );
+        for job in &stage.jobs {
+            let mut line = row()
+                .key(format!("pr-pane-pipeline-job-{}", job.id))
+                .w_full()
+                .pl(24.0)
+                .pr(12.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(glyph(&job.status, job.allow_failure))
+                .child(job_name(&job.name, t));
+            if job.allow_failure {
+                line.push_child(muted(tr(lang, "失敗を許可"), t));
+            }
+            if let Some(seconds) = job.duration_seconds.filter(|seconds| *seconds > 0.0) {
+                let duration = crate::timeline::format_duration((seconds * 1000.0) as i64);
+                line = line.child(spacer()).child(muted(&duration, t));
+            }
+            section.push_child(match job.url.clone() {
+                Some(url) => linked(line, job.name.clone(), url, t),
+                None => line,
+            });
+        }
+    }
+    section
+}
+
+fn job_name(name: &str, t: &Theme) -> El {
+    text(name.to_owned())
+        .font(type_scale::sm())
+        .color(t.foreground)
+        .shrink()
+        .truncate()
+}
+
+fn linked(line: El, label: String, url: String, t: &Theme) -> El {
+    line.role("link")
+        .label(label)
+        .focusable(true)
+        .hover_fill(t.surface_hover)
+        .on_press(move |s: &mut State| sidebar_actions::open_pr_link(s, &url))
 }
 
 fn chevron(open: bool, t: &Theme) -> El {
@@ -348,6 +511,7 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
         .child(header)
         .children(message.map(|message| muted(message, t).w_full().wrap()));
     let look = Look {
+        state,
         lang,
         now: timeline::now_millis(),
         attach,
@@ -375,6 +539,7 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
 
 /// What every card of the timeline is drawn with.
 struct Look<'a> {
+    state: &'a State,
     lang: Lang,
     now: i64,
     attach: bool,
@@ -445,6 +610,36 @@ impl Look<'_> {
         .on_press(move |s: &mut State| s.add_activity_to_chat(Some(&id)))
     }
 
+    /// Upstream `ActivityAvatar`: the picture over the author's initial.
+    fn avatar(&self, item: &Item, size: f32) -> El {
+        let name = item.author.to_lowercase();
+        let image = item.avatar_url.as_value().and_then(|url| {
+            let images = &self.state.compose.frame_images;
+            images.resolver(0, None, "", self.state)(url)
+        });
+        let avatar = el()
+            .key(format!("pr-activity-avatar-{}", item.id))
+            .size(size, size)
+            .center()
+            .radius(size / 2.0)
+            .clip_rounded(size / 2.0)
+            .fill(identity_color(&name));
+        match image {
+            Some(image) => avatar.pixels_fit(image.pixels(), rune::SurfaceFit::Fill),
+            None => avatar.child(
+                text(
+                    item.author
+                        .chars()
+                        .take(1)
+                        .collect::<String>()
+                        .to_uppercase(),
+                )
+                .font(AVATAR_TEXT)
+                .color(Color::WHITE),
+            ),
+        }
+    }
+
     fn author(&self, item: &Item) -> El {
         text(item.author.clone())
             .font(type_scale::sm_medium())
@@ -459,7 +654,17 @@ impl Look<'_> {
 
     fn body(&self, item: &Item) -> Option<El> {
         let body = Some(item.body.trim()).filter(|body| !body.is_empty())?;
-        let markdown = Markdown::new(body.to_owned())
+        let images = self
+            .state
+            .compose
+            .frame_images
+            .resolver(0, None, "", self.state);
+        let markdown = Markdown::new(timeline::markdown_pictures(body))
+            // Upstream shows a comment with `destinations="https"`.
+            .images(move |source| {
+                let allowed = source.trim().starts_with("https://");
+                allowed.then(|| images(source)).flatten()
+            })
             .hard_breaks(true)
             .selectable(true)
             .on_link_tx(|s: &mut State, url: &str, _: &mut Tx| {
@@ -495,6 +700,7 @@ impl Look<'_> {
         let header = self
             .header(&item.id, folded)
             .label(format!("{} {label}", item.author))
+            .child(self.avatar(item, 20.0))
             .child(self.author(item))
             .children(glyph.map(|(glyph, color)| icon(glyph, 12.0).color(color)))
             .child(muted(label, t).color(color))
@@ -554,6 +760,7 @@ impl Look<'_> {
                         .w_full()
                         .gap(6.0)
                         .center_y()
+                        .child(self.avatar(comment, 16.0))
                         .child(self.author(comment))
                         .child(self.age(comment))
                         .child(spacer())

@@ -1467,8 +1467,8 @@ pub struct ComposerStore {
     pub(crate) image_cache: Rc<ImageCache>,
     pub(crate) markdown_images: crate::timeline_images::Images,
     pub(crate) plugin_media_images: crate::timeline_images::Images,
-    /// Remote pictures in plugin panels, looked up on every frame.
-    pub(crate) plugin_images: crate::timeline_images::Images,
+    /// Remote pictures in plugin panels and the pull request tab, looked up on every frame.
+    pub(crate) frame_images: crate::timeline_images::Images,
     pub(crate) picker_override: Option<FilePicker>,
     picked_sender: Sender<PickedFiles>,
     picked: Receiver<PickedFiles>,
@@ -1527,7 +1527,7 @@ impl Default for ComposerStore {
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
             markdown_images: Default::default(),
             plugin_media_images: crate::timeline_images::Images::with_limits(512 * 1024 * 1024, 64),
-            plugin_images: crate::timeline_images::Images::with_limits(256 * 1024 * 1024, 256),
+            frame_images: crate::timeline_images::Images::with_limits(256 * 1024 * 1024, 256),
             picker_override: None,
             picked_sender,
             picked,
@@ -1634,7 +1634,7 @@ impl ComposerStore {
         self.message_thumbnails.clear();
         self.markdown_images = Default::default();
         self.plugin_media_images.clear();
-        self.plugin_images.clear();
+        self.frame_images.clear();
         self.lightbox = None;
         self.fetching_images.clear();
         self.retry_images.clear();

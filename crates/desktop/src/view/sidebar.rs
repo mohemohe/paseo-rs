@@ -39,7 +39,7 @@ use crate::theme::{Theme, metrics, type_scale};
 use crate::{icons, sidebar_archive as archive, sidebar_labels, sidebar_rows};
 
 /// Upstream's avatar initial: 9 pt on a 16 pt square.
-const AVATAR_TEXT: TextStyle = TextStyle::new(9.0, 600.0).lh(12.0);
+pub(super) const AVATAR_TEXT: TextStyle = TextStyle::new(9.0, 600.0).lh(12.0);
 
 pub(super) fn sidebar(
     state: &State,
@@ -1159,7 +1159,7 @@ fn row_context_menu(
         .w_full()
 }
 
-fn identity_color(key: &str) -> Color {
+pub(super) fn identity_color(key: &str) -> Color {
     let value = IDENTITY_COLORS[identity_color_index(key)];
     hex(&format!("#{value:06x}")).unwrap_or(Color::BLACK)
 }

@@ -817,7 +817,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             });
                     }
                     state.compose.markdown_images.retry_failed_web_images();
-                    state.compose.plugin_images.retry_failed_web_images();
+                    state.compose.frame_images.retry_failed_web_images();
                 }
                 let disconnected_reason = match &status {
                     ConnectionStatus::Disconnected { reason } => Some(reason.clone()),

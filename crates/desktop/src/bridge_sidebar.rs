@@ -43,10 +43,10 @@ use crate::bridge::{
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::sidebar_model::{
-    CheckKind, CheckStatus, ChecksStatus, DiffStat, PrCheck, PrReview, PrState, ProjectInfo,
-    PullRequestDetails, PullRequestHint, StatusBucket, UsageBalanceView, UsageDetailView,
-    UsageGlyph, UsageReportView, UsageTone, UsageWindowView, check_quarters, check_summary,
-    pr_number_from_url,
+    CheckKind, CheckStatus, ChecksStatus, DiffStat, PrCheck, PrPipeline, PrReview, PrState,
+    ProjectInfo, PullRequestDetails, PullRequestHint, StatusBucket, UsageBalanceView,
+    UsageDetailView, UsageGlyph, UsageReportView, UsageTone, UsageWindowView, check_quarters,
+    check_summary, pr_number_from_url,
 };
 use crate::state::{
     GitAction, GitPr, GitRequest, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry,
@@ -1656,11 +1656,18 @@ impl SidebarPrs {
         {
             git.pr.read_only = GitPr::writes_unsupported(forge, self.pr_writes.as_ref());
         }
+        let read = self
+            .entries
+            .get(&workspace.workspace_directory)
+            .and_then(|entry| entry.hint.as_ref());
         if descriptor_pr(workspace).is_none() {
-            facts.pull_request = self
-                .entries
-                .get(&workspace.workspace_directory)
-                .and_then(|entry| entry.hint.clone());
+            facts.pull_request = read.cloned();
+        } else if let (Some(shown), Some(read)) = (&mut facts.pull_request, read)
+            && shown.url == read.url
+        {
+            // Descriptors say nothing about what only one forge has.
+            shown.details.approvals = read.details.approvals;
+            shown.details.pipeline.clone_from(&read.details.pipeline);
         }
     }
 }
@@ -1697,12 +1704,18 @@ pub(crate) fn pull_request_hint(pull_request: &WorkspacePullRequest) -> Option<P
             head: pull_request.head_ref_name.clone(),
             repo: pr_repo(&pull_request.repo_owner, &pull_request.repo_name),
             review: pr_review(&pull_request.review_decision),
-            checks: Vec::new(),
+            ..Default::default()
         },
     )
 }
 
 pub(crate) fn checkout_pr_hint(status: &CheckoutPrStatus) -> Option<PullRequestHint> {
+    let (approvals, pipeline) = status
+        .forge_specific
+        .as_value()
+        .filter(|facts| facts["forge"] == "gitlab")
+        .map(gitlab_facts)
+        .unwrap_or_default();
     pr_hint(
         &status.url,
         &status.state,
@@ -1716,8 +1729,26 @@ pub(crate) fn checkout_pr_hint(status: &CheckoutPrStatus) -> Option<PullRequestH
             head: status.head_ref_name.clone(),
             repo: pr_repo(&status.repo_owner, &status.repo_name),
             review: pr_review(&status.review_decision),
-            checks: Vec::new(),
+            approvals,
+            pipeline,
+            ..Default::default()
         },
+    )
+}
+
+/// Upstream `deriveGitlabApprovals` and `deriveGitlabPipelineSummary`.
+fn gitlab_facts(facts: &serde_json::Value) -> (Option<(u64, u64)>, Option<PrPipeline>) {
+    let count = |name: &str| facts[name].as_u64().unwrap_or_default();
+    let text = |name: &str| facts[name].as_str().map(str::to_owned);
+    let required = count("approvalsRequired");
+    let pipeline = facts["pipelineId"].as_u64().map(|id| PrPipeline {
+        id,
+        status: text("pipelineStatus").unwrap_or_default(),
+        url: text("pipelineUrl"),
+    });
+    (
+        (required > 0).then(|| (count("approvalsGiven"), required)),
+        pipeline,
     )
 }
 

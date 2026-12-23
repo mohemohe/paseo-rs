@@ -628,6 +628,13 @@ pub enum PullRequestRead {
         check_run_id: Option<u64>,
         workflow_run_id: Option<u64>,
     },
+    /// The jobs of a GitLab pipeline, answered like a check.
+    Pipeline {
+        number: u64,
+        id: u64,
+        /// How long to wait before asking.
+        after: Duration,
+    },
 }
 
 /// Commands sent by the UI thread to the daemon bridge.
@@ -2691,6 +2698,18 @@ pub(crate) async fn execute_explorer(
                     check_run_id: *check_run_id,
                     workflow_run_id: *workflow_run_id,
                     change_request_number: *number,
+                    ..Default::default()
+                };
+                let response = client.check_details(request).await.map_err(failure)?;
+                let error = response.error.0.map(|error| error.message);
+                let details = response.details.ok_or_else(|| error.unwrap_or_default())?;
+                Ok(Check(Box::new(details)))
+            }
+            PullRequestRead::Pipeline { number, id, .. } => {
+                let request = paseo_protocol::CheckoutForgeGetCheckDetailsRequest {
+                    cwd: cwd.clone(),
+                    check_run_id: Some(*id),
+                    change_request_number: Some(*number),
                     ..Default::default()
                 };
                 let response = client.check_details(request).await.map_err(failure)?;
@@ -11411,6 +11430,19 @@ async fn control_loop(
                     let worker = entry_workers
                         .entry((workspace.clone(), forge))
                         .or_insert_with(|| spawn_entry_worker(connector.clone(), events.clone()));
+                    if let BridgeCommand::ExplorerPullRequest {
+                        read: PullRequestRead::Pipeline { after, .. },
+                        ..
+                    } = &*command
+                        && !after.is_zero()
+                    {
+                        let (after, worker) = (*after, worker.clone());
+                        tokio::spawn(async move {
+                            time::sleep(after).await;
+                            let _ = worker.send(command).await;
+                        });
+                        continue;
+                    }
                     if let Err(error) = worker.try_send(command) {
                         let event = explorer_event(
                             *error.into_inner(),
