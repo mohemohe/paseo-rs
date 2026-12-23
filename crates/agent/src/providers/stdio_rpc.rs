@@ -363,6 +363,50 @@ impl JsonRpcProcess {
         })?
     }
 
+    /// Waits for the answer until `stop` resolves with a reason, which an MCP server is told.
+    pub(super) async fn request_until(
+        &self,
+        method: &str,
+        params: Value,
+        stop: impl Future<Output = String>,
+    ) -> Result<Value, JsonRpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let key = id.to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending.insert(key.clone(), tx);
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.write_frame(&frame).await {
+            self.pending.take(&key);
+            return Err(err);
+        }
+        let error = |message| JsonRpcError {
+            code: None,
+            message,
+            data: None,
+        };
+        tokio::select! {
+            answer = rx => answer.unwrap_or_else(|_| {
+                let name = &self.name;
+                Err(error(format!("{name} closed while waiting for {method}")))
+            }),
+            reason = stop => {
+                self.pending.take(&key);
+                let params = json!({"requestId": id, "reason": reason});
+                let _ = self.notify("notifications/cancelled", params).await;
+                Err(error(reason))
+            }
+        }
+    }
+
+    pub(super) async fn send(&self, message: &Value) -> Result<(), JsonRpcError> {
+        self.write_frame(message).await
+    }
+
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), JsonRpcError> {
         let frame = json!({
             "jsonrpc": "2.0",

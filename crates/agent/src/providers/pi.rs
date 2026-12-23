@@ -23,11 +23,14 @@ use super::common::{
     new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
     turn_completed, turn_started,
 };
+use super::extension_file::ExtensionFile;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
 
 mod mcp;
+
+const MAX_ADAPTER_HINTS: usize = 64;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const PI_THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -53,8 +56,8 @@ pub struct PiAgentSession {
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
     capabilities: AgentCapabilityFlags,
-    /// Pi can read it again when it reloads its extensions.
-    _mcp_file: Option<mcp::TempFile>,
+    /// Pi can read them again when it reloads its extensions.
+    _files: Vec<ExtensionFile>,
 }
 
 /// A started Pi process with its answers to `get_state` and `get_commands`.
@@ -93,39 +96,134 @@ impl PiProcess {
         })
     }
 
+    /// Upstream `startSessionWithPreparedTools`.
+    async fn start_with_files(
+        spec: &ProviderLaunchSpec,
+        args: &[String],
+    ) -> Result<Started, String> {
+        let prompt = spec.system_prompt.as_deref().map(str::trim);
+        let prompt = prompt.filter(|prompt| !prompt.is_empty());
+        if spec.mcp_servers.is_empty() {
+            let extension = prompt
+                .map(|prompt| mcp::extension(&json!({}), Some(prompt)))
+                .transpose()?;
+            let mut args = args.to_vec();
+            if let Some(file) = &extension {
+                args.extend(["--extension".to_owned(), file.path()]);
+            }
+            return Ok(Started {
+                process: Self::start(spec, &args).await?,
+                files: extension.into_iter().collect(),
+                supports_mcp: false,
+            });
+        }
+        let hint = adapter_hint(spec);
+        if !adapter_hints().contains(&hint) {
+            return Self::start_with_mcp(spec, args, prompt, Some(hint)).await;
+        }
+        match Self::start_with_adapter(spec, args, prompt).await {
+            // The adapter is gone.
+            Err(error)
+                if error
+                    .to_ascii_lowercase()
+                    .contains("unknown option: --mcp-config") =>
+            {
+                adapter_hints().retain(|known| *known != hint);
+                Self::start_with_mcp(spec, args, prompt, None).await
+            }
+            started => started,
+        }
+    }
+
     /// Upstream `startOptimisticSession`: offer the servers to Pi's built-in MCP, and start again
-    /// with a config file when pi-mcp-adapter turns out to be loaded. The file is `None` for a Pi
-    /// without MCP.
+    /// with a config file when pi-mcp-adapter turns out to be loaded. `hint` remembers that for
+    /// the next session, and is `None` when Pi just refused that file.
     async fn start_with_mcp(
         spec: &ProviderLaunchSpec,
         args: &[String],
-    ) -> Result<(Self, Option<mcp::TempFile>), String> {
+        prompt: Option<&str>,
+        hint: Option<String>,
+    ) -> Result<Started, String> {
         let builtin = mcp::builtin_servers(&spec.mcp_servers);
-        let extension = mcp::extension(builtin.as_ref().unwrap_or(&json!({})))?;
-        let with =
-            |flag: &str, file: &mcp::TempFile| [args, &[flag.to_owned(), file.path()]].concat();
-        let process = Self::start(spec, &with("--extension", &extension)).await?;
+        let extension = mcp::extension(builtin.as_ref().unwrap_or(&json!({})), prompt)?;
+        let args_with_file = [args, &["--extension".to_owned(), extension.path()]].concat();
+        let process = Self::start(spec, &args_with_file).await?;
         if mcp::has_adapter(&process.commands) {
             process.rpc.close().await;
-            let env = |key: &str| {
-                spec.env
-                    .get(key)
-                    .cloned()
-                    .or_else(|| crate::login_shell::var(key)?.into_string().ok())
-            };
-            let config = mcp::adapter_config(&spec.mcp_servers, pi_agent_dir(&env).as_deref())?;
-            let process = Self::start(spec, &with("--mcp-config", &config)).await?;
-            return Ok((process, Some(config)));
+            let hint = hint.ok_or(
+                "Pi reported pi-mcp-adapter after rejecting --mcp-config as an unknown option",
+            )?;
+            remember_adapter(hint);
+            return Self::start_with_adapter(spec, args, prompt).await;
         }
-        if !mcp::has_builtin(&process.commands) {
-            return Ok((process, None));
-        }
-        if let Err(error) = builtin {
+        let supports_mcp = mcp::has_builtin(&process.commands);
+        if supports_mcp && let Err(error) = builtin {
             process.rpc.close().await;
             return Err(error);
         }
-        Ok((process, Some(extension)))
+        Ok(Started {
+            process,
+            files: vec![extension],
+            supports_mcp,
+        })
     }
+
+    async fn start_with_adapter(
+        spec: &ProviderLaunchSpec,
+        args: &[String],
+        prompt: Option<&str>,
+    ) -> Result<Started, String> {
+        let env = |key: &str| {
+            spec.env
+                .get(key)
+                .cloned()
+                .or_else(|| crate::login_shell::var(key)?.into_string().ok())
+        };
+        let config = mcp::adapter_config(&spec.mcp_servers, pi_agent_dir(&env).as_deref())?;
+        let mut args = [args, &["--mcp-config".to_owned(), config.path()]].concat();
+        let mut files = vec![config];
+        if let Some(prompt) = prompt {
+            let extension = mcp::extension(&json!({}), Some(prompt))?;
+            args.extend(["--extension".to_owned(), extension.path()]);
+            files.push(extension);
+        }
+        Ok(Started {
+            process: Self::start(spec, &args).await?,
+            files,
+            supports_mcp: true,
+        })
+    }
+}
+
+struct Started {
+    process: PiProcess,
+    files: Vec<ExtensionFile>,
+    supports_mcp: bool,
+}
+
+/// The launches that loaded pi-mcp-adapter, which then get its config file right away.
+fn adapter_hints() -> std::sync::MutexGuard<'static, VecDeque<String>> {
+    static HINTS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    HINTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remember_adapter(hint: String) {
+    let mut hints = adapter_hints();
+    if hints.len() >= MAX_ADAPTER_HINTS {
+        hints.pop_front();
+    }
+    hints.push_back(hint);
+}
+
+/// Upstream `buildPiMcpAdapterHintKey`: what decides which extensions Pi loads.
+fn adapter_hint(spec: &ProviderLaunchSpec) -> String {
+    let session = ["PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID"];
+    let env: BTreeMap<_, _> = spec
+        .env
+        .iter()
+        .filter(|(key, _)| !session.contains(&key.as_str()))
+        .collect();
+    json!([spec.executable, spec.args, spec.cwd, env]).to_string()
 }
 
 /// Upstream `resolvePiAgentDir`.
@@ -173,11 +271,11 @@ impl PiAgentSession {
             args.push(session.to_owned());
         }
 
-        let (process, mcp_file) = if spec.mcp_servers.is_empty() {
-            (PiProcess::start(&spec, &args).await?, None)
-        } else {
-            PiProcess::start_with_mcp(&spec, &args).await?
-        };
+        let Started {
+            process,
+            files,
+            supports_mcp,
+        } = PiProcess::start_with_files(&spec, &args).await?;
         let PiProcess {
             rpc,
             incoming: mut incoming_rx,
@@ -244,10 +342,10 @@ impl PiAgentSession {
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
             capabilities: AgentCapabilityFlags {
-                supports_mcp_servers: mcp_file.is_some(),
+                supports_mcp_servers: supports_mcp,
                 ..default_provider_capabilities()
             },
-            _mcp_file: mcp_file,
+            _files: files,
         })
     }
 

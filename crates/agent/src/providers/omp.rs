@@ -23,10 +23,15 @@ use super::common::{
     new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
     turn_completed, turn_started,
 };
+use super::extension_file::ExtensionFile;
 use super::manifest::OMP_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
+
+mod host_tools;
+
+use host_tools::HostTools;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -52,6 +57,9 @@ pub struct OmpAgentSession {
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
     capabilities: AgentCapabilityFlags,
+    host_tools: Option<Arc<HostTools>>,
+    /// OMP can read it again when it reloads its extensions.
+    _extension: Option<ExtensionFile>,
 }
 
 impl OmpAgentSession {
@@ -81,11 +89,32 @@ impl OmpAgentSession {
             args.push(session.to_owned());
         }
 
+        let prompt = spec.system_prompt.as_deref().map(str::trim);
+        let extension = prompt
+            .filter(|prompt| !prompt.is_empty())
+            .map(prompt_extension)
+            .transpose()?;
+        if let Some(file) = &extension {
+            args.extend(["--extension".to_owned(), file.path()]);
+        }
+
         let (rpc, mut incoming_rx) =
             JsonlRpcProcess::spawn(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)?;
         let rpc = Arc::new(rpc);
 
         wait_ready_and_negotiate(&rpc, &mut incoming_rx).await?;
+
+        let host_tools = if spec.mcp_servers.is_empty() {
+            None
+        } else {
+            let host = Arc::new(HostTools::connect(&spec).await);
+            let command = json!({"type": "set_host_tools", "tools": host.definitions()});
+            if let Err(error) = rpc.request(command, RPC_TIMEOUT).await {
+                host.close().await;
+                return Err(format!("OMP did not accept Paseo's tools: {error}"));
+            }
+            Some(host)
+        };
 
         let state_res = rpc
             .request(json!({ "type": "get_state" }), RPC_TIMEOUT)
@@ -124,17 +153,28 @@ impl OmpAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             commands,
             pending_ui: HashMap::new(),
-            replies: ReplyStream::default(),
+            replies: ReplyStream::new(
+                host_tools
+                    .as_ref()
+                    .map(|host| host.identities())
+                    .unwrap_or_default(),
+            ),
             active_turn_id: None,
         }));
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
+        let (host_bg, rpc_bg) = (host_tools.clone(), rpc.clone());
         let bg_task = tokio::spawn(async move {
             while let Some(msg) = incoming_rx.recv().await {
                 match msg {
                     JsonlRpcIncoming::Event(ev) => {
+                        if let Some(host) = &host_bg
+                            && host.handle(&ev, &rpc_bg)
+                        {
+                            continue;
+                        }
                         handle_omp_event(&provider_bg, &ev, &shared_bg, &tx_bg);
                     }
                     JsonlRpcIncoming::Exited { exit_code, .. } => {
@@ -159,6 +199,8 @@ impl OmpAgentSession {
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
             capabilities: default_provider_capabilities(),
+            host_tools,
+            _extension: extension,
         })
     }
 
@@ -411,6 +453,9 @@ impl OmpAgentSession {
         if let Some(task) = self.bg_task.take() {
             task.abort();
         }
+        if let Some(host) = self.host_tools.take() {
+            host.close().await;
+        }
         Ok(())
     }
 
@@ -465,6 +510,28 @@ pub async fn discover_omp_catalog(
         default_mode_id: Some("full".to_owned()),
         error: None,
     })
+}
+
+/// Lets OMP find its own `APPEND_SYSTEM.md` before Paseo's instructions follow (upstream
+/// `renderExtension`).
+fn prompt_extension(prompt: &str) -> Result<ExtensionFile, String> {
+    let prompt = Value::from(prompt);
+    ExtensionFile::create(
+        "paseo-integration.mjs",
+        &format!(
+            r#"export default function paseoIntegration(pi) {{
+  pi.on("before_agent_start", (event) => {{
+    const append = {prompt};
+    return {{
+      systemPrompt: Array.isArray(event.systemPrompt)
+        ? [...event.systemPrompt, append]
+        : event.systemPrompt + "\n\n" + append,
+    }};
+  }});
+}}
+"#
+        ),
+    )
 }
 
 async fn wait_ready_and_negotiate(

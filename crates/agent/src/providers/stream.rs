@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use paseo_protocol::{AgentTimelineItem, ToolCallStatus};
+use paseo_protocol::{AgentTimelineItem, McpToolIdentity, ToolCallDetail, ToolCallStatus};
 use serde_json::{Value, json};
 
 use super::common::{map_tool_detail, new_id, reasoning_item, tool_call_item};
@@ -77,11 +77,20 @@ pub(crate) struct ReplyStream {
     completed: HashSet<u64>,
     /// Only the start of a call carries its arguments.
     calls: HashMap<String, Value>,
+    /// The MCP tools behind the names of tools that Paseo runs for the session.
+    bridged: HashMap<String, McpToolIdentity>,
 }
 
 impl ReplyStream {
+    pub(crate) fn new(bridged: HashMap<String, McpToolIdentity>) -> Self {
+        Self {
+            bridged,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::new(std::mem::take(&mut self.bridged));
     }
 
     /// The timeline items `event` adds.
@@ -221,16 +230,26 @@ impl ReplyStream {
                 }),
             })
             .filter(|output| !output.is_empty());
+        let error = output.clone().filter(|_| status == ToolCallStatus::Failed);
+        if let Some(tool) = self.bridged.get(&name) {
+            let detail = ToolCallDetail::Unknown {
+                input: args,
+                output: result.cloned().unwrap_or(Value::Null),
+            };
+            let name = format!("{} / {}", tool.server, tool.tool);
+            let mut item = tool_call_item(call_id, name, status, detail, error);
+            if let AgentTimelineItem::ToolCall { mcp, .. } = &mut item {
+                *mcp = Some(Box::new(tool.clone()));
+            }
+            return item;
+        }
         let detail = map_tool_detail(&name, &args, output.as_deref());
-        let error = output.filter(|_| status == ToolCallStatus::Failed);
         tool_call_item(call_id, name, status, detail, error)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use paseo_protocol::ToolCallDetail;
-
     use super::*;
 
     #[test]

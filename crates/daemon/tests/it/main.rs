@@ -7,6 +7,7 @@ mod fake_claude;
 mod isolated;
 #[path = "../../../desktop/tests/support/offline_integrations.rs"]
 mod offline_daemon;
+mod omp_tools;
 #[path = "../support/paseo_tools.rs"]
 mod paseo_tools;
 #[path = "../support/plugin_activity.rs"]

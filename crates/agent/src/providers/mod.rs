@@ -4,8 +4,10 @@
 pub mod acp;
 pub mod codex;
 pub mod common;
+mod extension_file;
 pub mod import;
 pub mod manifest;
+mod mcp_client;
 pub mod muse;
 pub mod omp;
 pub mod opencode;

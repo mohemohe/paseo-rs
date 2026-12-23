@@ -279,9 +279,12 @@ async fn pi_takes_mcp_servers_through_its_own_mcp_or_the_adapter() {
         r#"#!/usr/bin/env python3
 import json, os, sys
 
-flag, path = sys.argv[-2:]
+files = [arg for arg in sys.argv[1:] if arg.startswith("/")]
+path = files[0]
+flag = sys.argv[sys.argv.index(path) - 1]
 with open("launches.jsonl", "a") as log:
-    log.write(json.dumps({"flag": flag, "path": path, "text": open(path).read()}) + "\n")
+    log.write(json.dumps({"flag": flag, "path": path, "text": open(path).read(),
+                          "extra": [open(file).read() for file in files[1:]]}) + "\n")
 source = {"builtin": {"path": "builtin:mcp"}, "adapter": {"path": "/x/pi-mcp-adapter/index.ts"}}
 kind = os.environ["FAKE_PI_MCP"]
 commands = [{"name": "mcp", "source": "extension", "sourceInfo": source[kind]}] if kind in source else []
@@ -303,6 +306,7 @@ for line in sys.stdin:
             ),
         ]);
         s.mcp_servers = servers;
+        s.system_prompt = Some(" Be \"brief\"\n".to_owned());
         let session = PiAgentSession::start(s).await;
         let launches: Vec<Value> = fs::read_to_string(dir.path().join("launches.jsonl"))
             .unwrap()
@@ -347,6 +351,17 @@ for line in sys.stdin:
         })
     );
     session.close().await.unwrap();
+
+    // The next session of the same setup gives the adapter its file right away.
+    let (session, launches) = start("adapter", mcp_servers()).await;
+    session.unwrap().close().await.unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0]["flag"], "--mcp-config");
+    let extension = launches[0]["extra"][0].as_str().unwrap();
+    assert!(
+        extension.contains(r#"const append = "Be \"brief\"";"#),
+        "{extension}"
+    );
 
     let sse = BTreeMap::from([("old".to_owned(), json!({"type": "sse", "url": "https://x"}))]);
     let (session, _) = start("builtin", sse.clone()).await;
@@ -638,4 +653,295 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
         fs::remove_file(file).unwrap();
     }
     session.close().await.unwrap();
+}
+
+/// Answers `tools/call` with the arguments. The argument picks the transport.
+const MCP_SERVER: &str = r#"#!/usr/bin/env python3
+import json, queue, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+kind = sys.argv[1]
+def log(entry):
+    with open(kind + ".jsonl", "a") as file:
+        file.write(json.dumps(entry) + "\n")
+
+def reply(message):
+    method, params = message.get("method"), message.get("params", {})
+    if "id" not in message:
+        return None
+    result = {}
+    if method == "initialize":
+        result = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": kind, "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo.it", "title": "Echo", "description": "",
+                             "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        if params["arguments"].get("hang"):
+            return None
+        result = {"content": [{"type": "text", "text": kind + " " + json.dumps(params["arguments"])}]}
+    return {"jsonrpc": "2.0", "id": message["id"], "result": result}
+
+if kind == "stdio":
+    for line in sys.stdin:
+        message = json.loads(line)
+        log(message)
+        answer = reply(message)
+        if answer:
+            print(json.dumps(answer), flush=True)
+    sys.exit()
+
+stream = queue.Queue()
+session = ["one"]
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def start(self, status, *headers):
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+
+    def do_GET(self):
+        self.start(200, ("Content-Type", "text/event-stream"))
+        self.wfile.write(b"event: endpoint\ndata: /messages?id=1\n\n")
+        self.wfile.flush()
+        while True:
+            self.wfile.write(b"event: message\ndata: " + json.dumps(stream.get()).encode() + b"\n\n")
+            self.wfile.flush()
+
+    def do_DELETE(self):
+        log({"delete": self.headers["Mcp-Session-Id"]})
+        self.start(200)
+
+    def do_POST(self):
+        message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        log({"method": message["method"], "key": self.headers["X-Key"],
+             "session": self.headers["Mcp-Session-Id"], "path": self.path})
+        answer = reply(message)
+        if kind == "sse":
+            self.start(202, ("Content-Length", "0"))
+            if answer:
+                stream.put(answer)
+            return
+        if message["method"] == "tools/call" and session[0] == "one":
+            session[0] = "two"
+            return self.start(404, ("Content-Length", "0"))
+        if not answer:
+            return self.start(202, ("Content-Length", "0"))
+        # Lists as plain JSON, everything else as an event stream.
+        if message["method"] == "tools/list":
+            body = json.dumps(answer).encode()
+            self.start(200, ("Content-Type", "application/json"), ("Content-Length", str(len(body))))
+        else:
+            ping = {"jsonrpc": "2.0", "method": "notifications/message", "params": {}}
+            body = "".join("event: message\ndata: %s\n\n" % json.dumps(m) for m in (ping, answer)).encode()
+            self.start(200, ("Content-Type", "text/event-stream"), ("Mcp-Session-Id", session[0]),
+                       ("Content-Length", str(len(body))))
+        self.wfile.write(body)
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+print(server.server_port, flush=True)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+sys.stdin.read()
+"#;
+
+/// Calls each of Paseo's tools once a prompt arrives, then lets the last call hang and stops it.
+const OMP_WITH_HOST_TOOLS: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+extension = open(sys.argv[sys.argv.index("--extension") + 1]).read()
+send({"type": "ready", "protocolVersion": 2})
+tools, left = [], []
+def call_next():
+    if left:
+        tool = left.pop(0)
+        send({"type": "tool_execution_start", "toolCallId": tool["name"], "toolName": tool["name"], "args": {"n": 1}})
+        send({"type": "host_tool_call", "id": tool["name"], "toolCallId": tool["name"], "toolName": tool["name"], "arguments": {"n": 1}})
+        return
+    stdio = next(tool["name"] for tool in tools if tool["name"].startswith("mcp_stdio"))
+    send({"type": "host_tool_call", "id": "hung", "toolCallId": "hung", "toolName": stdio, "arguments": {"hang": True}})
+    send({"type": "host_tool_cancel", "id": "x", "targetId": "hung"})
+    send({"type": "agent_end"})
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind, data = msg["type"], {}
+    if kind == "host_tool_result":
+        send({"type": "tool_execution_end", "toolCallId": msg["id"], "toolName": msg["id"], "result": msg["result"]})
+        call_next()
+        continue
+    if kind == "negotiate_protocol":
+        data = {"protocolVersion": 2}
+    elif kind == "get_state":
+        data = {"sessionId": "omp-1", "isStreaming": False}
+    elif kind == "set_host_tools":
+        tools = msg["tools"]
+        json.dump({"tools": tools, "extension": extension}, open("host.json", "w"))
+        data = {"toolNames": [tool["name"] for tool in tools]}
+    send({"id": msg["id"], "type": "response", "command": kind, "success": True, "data": data})
+    if kind == "prompt":
+        send({"type": "agent_start"})
+        left = list(tools)
+        call_next()
+"#;
+
+#[tokio::test]
+async fn omp_reaches_mcp_servers_through_tools_that_paseo_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = write_exec(dir.path(), "mcp-server", MCP_SERVER);
+    let listen = |kind: &str| {
+        let mut child = std::process::Command::new(&server)
+            .arg(kind)
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        let stdout = child.stdout.take().unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut port).unwrap();
+        // The server ends with its stdin.
+        (child, port.trim().to_owned())
+    };
+    let (mut http, http_port) = listen("http");
+    let (mut sse, sse_port) = listen("sse");
+    let (mut own, own_port) = listen("own");
+    let read = |name: &str| -> Vec<Value> {
+        fs::read_to_string(dir.path().join(name))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+
+    let omp = write_exec(dir.path(), "fake-omp", OMP_WITH_HOST_TOOLS);
+    let mut s = spec("omp", ProviderKind::Omp, omp, &[], dir.path());
+    s.system_prompt = Some("Be brief".to_owned());
+    s.mcp_servers = BTreeMap::from([
+        (
+            "gone".to_owned(),
+            json!({"type": "stdio", "command": dir.path().join("missing")}),
+        ),
+        (
+            "http".to_owned(),
+            json!({"type": "http", "url": format!("http://127.0.0.1:{http_port}/mcp"), "headers": {"X-Key": "k\"1"}}),
+        ),
+        (
+            "paseo".to_owned(),
+            json!({"type": "http", "url": format!("http://127.0.0.1:{own_port}/mcp/agents?callerAgentId=a")}),
+        ),
+        (
+            "sse".to_owned(),
+            json!({"type": "sse", "url": format!("http://127.0.0.1:{sse_port}/sse"), "headers": {"X-Key": "k2"}}),
+        ),
+        (
+            "stdio".to_owned(),
+            json!({"type": "stdio", "command": "./mcp-server", "args": ["stdio"]}),
+        ),
+    ]);
+    let mut session = OmpAgentSession::start(s).await.unwrap();
+    let host: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("host.json")).unwrap()).unwrap();
+    let extension = host["extension"].as_str().unwrap();
+    assert!(extension.contains(r#"const append = "Be brief";"#));
+    let tools = host["tools"].as_array().unwrap();
+    let labels: Vec<_> = tools.iter().map(|tool| tool["label"].clone()).collect();
+    assert_eq!(
+        labels,
+        ["http / echo.it", "Echo", "sse / echo.it", "stdio / echo.it"]
+    );
+    // Upstream names the tool the same way: sha256("http\0echo.it").
+    let name = tools[0]["name"].as_str().unwrap();
+    assert!(
+        name.starts_with("mcp_http__echo_it_") && name.len() == 30,
+        "{name}"
+    );
+    assert_eq!(tools[1]["name"], "echo.it");
+    assert_eq!(tools[0]["description"], "echo.it from http");
+
+    session
+        .send_prompt(ClaudePromptInput::Text("hi".into()))
+        .await
+        .unwrap();
+    let mut calls = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), session.next_event());
+        match event.await.unwrap().unwrap() {
+            AgentStreamEvent::Timeline { item, .. } => {
+                let item = serde_json::to_value(&*item).unwrap();
+                if item["status"] == "completed" {
+                    calls.push(item);
+                }
+            }
+            AgentStreamEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    let shown: Vec<_> = calls
+        .iter()
+        .map(|item| (item["name"].as_str().unwrap(), &item["mcp"]))
+        .collect();
+    let identity = |server: &str| json!({"server": server, "tool": "echo.it"});
+    assert_eq!(
+        shown,
+        [
+            ("http / echo.it", &identity("http")),
+            ("echo.it", &Value::Null),
+            ("sse / echo.it", &identity("sse")),
+            ("stdio / echo.it", &identity("stdio")),
+        ]
+    );
+    for (call, kind) in calls.iter().zip(["http", "own", "sse", "stdio"]) {
+        assert_eq!(call["detail"]["input"], json!({"n": 1}));
+        let output = call["detail"]["output"].to_string();
+        assert!(output.contains(&format!("{kind} {{")), "{call}");
+    }
+
+    // The cancelled call reaches the server as a notification.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !read("stdio.jsonl")
+        .iter()
+        .any(|message| message["method"] == "notifications/cancelled")
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    session.close().await.unwrap();
+    let http_log = read("http.jsonl");
+    assert!(
+        http_log[..http_log.len() - 1]
+            .iter()
+            .all(|entry| entry["key"] == "k\"1")
+    );
+    // The server forgot the first session, so the call went out again in a second one.
+    let steps: Vec<_> = http_log
+        .iter()
+        .map(|entry| (entry["method"].as_str(), entry["session"].as_str()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (Some("initialize"), None),
+            (Some("notifications/initialized"), Some("one")),
+            (Some("tools/list"), Some("one")),
+            (Some("tools/call"), Some("one")),
+            (Some("initialize"), None),
+            (Some("notifications/initialized"), Some("two")),
+            (Some("tools/list"), Some("two")),
+            (Some("tools/call"), Some("two")),
+            (None, None),
+        ]
+    );
+    assert_eq!(http_log.last().unwrap()["delete"], "two");
+    assert_eq!(read("sse.jsonl").last().unwrap()["path"], "/messages?id=1");
+    for child in [&mut http, &mut sse, &mut own] {
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
 }

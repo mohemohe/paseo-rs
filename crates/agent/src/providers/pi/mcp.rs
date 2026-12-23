@@ -2,51 +2,11 @@
 //! `pi-mcp-adapter` extension from `--mcp-config`.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-/// A file only the user can read, because server headers and env can carry credentials. It is
-/// deleted with the session.
-pub(super) struct TempFile {
-    dir: PathBuf,
-    path: PathBuf,
-}
-
-impl TempFile {
-    fn create(name: &str, text: &str) -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(format!("paseo-pi-{}", super::new_id()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        let failed = |error: std::io::Error| format!("Failed to write Pi's MCP servers: {error}");
-        builder.create(&dir).map_err(failed)?;
-        let file = Self {
-            path: dir.join(name),
-            dir,
-        };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options
-            .open(&file.path)
-            .and_then(|mut output| output.write_all(text.as_bytes()))
-            .map_err(failed)?;
-        Ok(file)
-    }
-
-    pub(super) fn path(&self) -> String {
-        self.path.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+use super::super::extension_file::ExtensionFile;
 
 /// Upstream `toPiMcpConfig`.
 fn pi_config(config: &Value) -> Map<String, Value> {
@@ -80,18 +40,38 @@ pub(super) fn builtin_servers(servers: &BTreeMap<String, Value>) -> Result<Value
     Ok(Value::Object(output))
 }
 
-/// The extension that hands `servers` to Pi's built-in MCP.
-pub(super) fn extension(servers: &Value) -> Result<TempFile, String> {
-    TempFile::create(
+/// The extension that hands `servers` to Pi's built-in MCP and `prompt` to each run (upstream
+/// `createPiPaseoExtensionFile`).
+pub(super) fn extension(servers: &Value, prompt: Option<&str>) -> Result<ExtensionFile, String> {
+    let instructions = prompt.map(|prompt| {
+        format!(
+            r#"  // Returning `systemPrompt` makes Pi replace the whole prompt for the run and drop the
+  // sections that later extensions write. Older releases only accept the whole prompt back.
+  pi.on("before_agent_start", async (event) => {{
+    const append = {};
+    const sections = event.systemPromptOptions?.sections;
+    if (sections) {{
+      sections.paseo_system_prompt = append;
+      return undefined;
+    }}
+    return {{ systemPrompt: event.systemPrompt + "\n\n" + append }};
+  }});
+"#,
+            Value::from(prompt)
+        )
+    });
+    ExtensionFile::create(
         "paseo-integration.mjs",
         &format!(
             r#"export default function paseoIntegration(pi) {{
-  if (typeof pi.registerMcpServer !== "function") return;
-  for (const [name, config] of Object.entries({servers})) {{
-    pi.registerMcpServer(name, config);
+  if (typeof pi.registerMcpServer === "function") {{
+    for (const [name, config] of Object.entries({servers})) {{
+      pi.registerMcpServer(name, config);
+    }}
   }}
-}}
-"#
+{}}}
+"#,
+            instructions.unwrap_or_default()
         ),
     )
 }
@@ -101,7 +81,7 @@ pub(super) fn extension(servers: &Value) -> Result<TempFile, String> {
 pub(super) fn adapter_config(
     servers: &BTreeMap<String, Value>,
     agent_dir: Option<&Path>,
-) -> Result<TempFile, String> {
+) -> Result<ExtensionFile, String> {
     let mut merged = agent_dir
         .map(|dir| dir.join("mcp.json"))
         .filter(|path| path.exists())
@@ -135,7 +115,7 @@ pub(super) fn adapter_config(
         all.insert(name.clone(), Value::Object(server));
     }
     merged.insert("mcpServers".to_owned(), Value::Object(all));
-    TempFile::create("mcp.json", &Value::Object(merged).to_string())
+    ExtensionFile::create("mcp.json", &Value::Object(merged).to_string())
 }
 
 fn any_command(commands: &Value, matches: impl Fn(&str, &Value) -> bool) -> bool {
