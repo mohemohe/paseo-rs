@@ -40,6 +40,20 @@
     "agent.permission.before": ["passthrough", "allow", "deny"],
     "agent.message.before": ["allow", "deny"],
   };
+  // What a handler leaves out stays as it was. The first handler that selects a wrap owns it, so
+  // a later one cannot silently drop a sandbox.
+  function keepOmitted(name, previous, next) {
+    if (name === "workspace.create.before" || name === "agent.create.before") {
+      if (next.metadata === undefined && previous.metadata !== undefined)
+        next.metadata = previous.metadata;
+    } else if (previous.wrap !== undefined &&
+               (name === "terminal.create.before" || name === "command.run.before")) {
+      if (next.wrap === undefined) next.wrap = previous.wrap;
+      else if (stringify(next.wrap) !== stringify(previous.wrap))
+        throw new Error(name + " hooks cannot change a wrap an earlier hook selected");
+    }
+    return next;
+  }
   function parseDecision(name, raw) {
     const { type, message, ...rest } = Object(raw);
     if (!decisionHooks[name].includes(type) || Object.keys(rest).length ||
@@ -260,7 +274,7 @@
         if (result === undefined) continue;
         if (result === null || typeof result !== "object" || Array.isArray(result))
           throw new Error("Invalid " + name + " request");
-        const next = clone(result);
+        const next = keepOmitted(name, input, clone(result));
         if (name === before) {
           // Keep read-only fields intact between handlers of this same plugin.
           // The daemon also validates the complete replacement on receipt.

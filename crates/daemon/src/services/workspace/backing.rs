@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::archive::{Teardown, run_teardown};
+use super::archive::{Teardown, TeardownTarget, run_teardown};
 use super::worktree::{RefSnapshot, repository_default_base_ref};
 use crate::services::git::{
     CheckoutObservation,
@@ -483,7 +483,7 @@ pub(super) struct ArchiveCheckout {
     pub(super) head: String,
     commit: String,
     ahead: u64,
-    pub(super) teardown_cwds: Vec<String>,
+    pub(super) teardown: Vec<TeardownTarget>,
 }
 
 impl ArchiveCheckout {
@@ -506,7 +506,7 @@ fn inspect(root: &Path, workspace: &WorkspaceRecord) -> io::Result<ArchiveChecko
         head,
         commit,
         ahead,
-        teardown_cwds: Vec::new(),
+        teardown: Vec::new(),
     })
 }
 
@@ -727,7 +727,7 @@ fn remove(
     let teardown = if blocked {
         Teardown::Skipped
     } else {
-        run_teardown(&root, repo, workspace, &expected.teardown_cwds)?
+        run_teardown(paseo_home, &root, repo, workspace, &expected.teardown)?
     };
     match teardown {
         Teardown::Failed => return Ok(Some(false)),

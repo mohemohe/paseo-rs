@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
-use crate::services::plugin;
+use crate::services::plugin::{self, lifecycle};
 use paseo_core::get_pid_lock_info;
 use paseo_core::paths::{are_equivalent_paths, last_path_segment, normalize_path_for_identity};
 use paseo_core::registry::UntrustedWorkspaceSource;
@@ -302,6 +302,7 @@ impl PreparedWorktree<'_> {
             &self.repo_root,
             &self.created,
         )?;
+        lifecycle::emit_workspace(home, "workspace.create.after", &workspace);
         Ok(ProvisionedWorktree {
             workspace,
             project,

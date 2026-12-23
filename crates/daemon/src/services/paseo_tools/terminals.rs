@@ -128,10 +128,7 @@ pub(super) async fn call(
     args: Value,
 ) -> Option<ToolResult> {
     match name {
-        "list_terminals"
-        | "create_terminal"
-        | "kill_terminal"
-        | "capture_terminal"
+        "list_terminals" | "create_terminal" | "kill_terminal" | "capture_terminal"
         | "send_terminal_keys" => Some(
             execute(ctx, scope, name, args)
                 .await
@@ -174,7 +171,8 @@ async fn execute(
         "create_terminal" => {
             let refs = workspace.active_workspace_refs().await;
             let req_workspace_id = nonempty(&args, "workspaceId")?.map(str::to_owned);
-            let req_cwd = nonempty(&args, "cwd")?.map(paseo_core::workspace_provisioning::expand_tilde);
+            let req_cwd =
+                nonempty(&args, "cwd")?.map(paseo_core::workspace_provisioning::expand_tilde);
             let caller = scope.resolved_caller()?;
             let (workspace_id, cwd) = match (req_workspace_id, req_cwd) {
                 (Some(id), Some(cwd)) => {
@@ -197,8 +195,8 @@ async fn execute(
                     (id, cwd)
                 }
                 (None, None) => {
-                    let caller = caller
-                        .ok_or_else(|| "workspaceId or cwd is required".to_owned())?;
+                    let caller =
+                        caller.ok_or_else(|| "workspaceId or cwd is required".to_owned())?;
                     let id = caller
                         .workspace_id
                         .clone()
@@ -228,6 +226,7 @@ async fn execute(
                 .create(CreateTerminal {
                     cwd,
                     workspace_id,
+                    source: "agent",
                     name,
                     command,
                     args: command_args,

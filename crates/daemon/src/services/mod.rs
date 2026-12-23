@@ -189,12 +189,15 @@ impl DaemonServices {
         let mut workspace =
             WorkspaceService::new_with_listener(paseo_home.clone(), &registries, git, bound_host);
         workspace.configure_tunnels(integrations.tunnels);
-        workspace.terminals().configure(terminal::shell::Host::new(
-            launch
-                .password
-                .loopback_addr()
-                .map(|addr| format!("http://{addr}{}", mcp_http::TERMINAL_ACTIVITY_PATH)),
-        ));
+        workspace.terminals().configure(
+            paseo_home.clone(),
+            terminal::shell::Host::new(
+                launch
+                    .password
+                    .loopback_addr()
+                    .map(|addr| format!("http://{addr}{}", mcp_http::TERMINAL_ACTIVITY_PATH)),
+            ),
+        );
         let config_gate = Arc::new(tokio::sync::RwLock::new(()));
         let daemon_config = daemon_config::DaemonConfigStore::new(
             paseo_home.clone(),

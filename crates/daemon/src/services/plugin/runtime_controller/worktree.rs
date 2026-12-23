@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use paseo_core::paths::resolve_path_string;
 use paseo_core::workspace_provisioning::validate_branch_slug;
 use paseo_plugin_runtime::{LifecycleCapabilities, PluginError, WorktreeManagerMethod};
 use serde_json::{Value, json};
 
-use super::{PluginRuntimeController, PluginRuntimeState, Worker};
+use super::{PluginLogStream, PluginRuntimeController, PluginRuntimeState, Worker};
 
 const BEFORE: &str = "worktree.create.before";
 const AFTER: &str = "worktree.create.after";
@@ -28,7 +29,7 @@ pub(in crate::services::plugin) fn register(home: &Path, runtime: &Arc<PluginRun
     homes.insert(home.into(), Arc::downgrade(runtime));
 }
 
-fn controller(home: &Path) -> Option<Arc<PluginRuntimeController>> {
+pub(in crate::services::plugin) fn controller(home: &Path) -> Option<Arc<PluginRuntimeController>> {
     HOMES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -85,7 +86,7 @@ impl WorktreeCall {
         }
     }
 
-    fn failure(self, id: &str, message: &str) -> String {
+    pub(in crate::services::plugin) fn failure(self, id: &str, message: &str) -> String {
         format!("Plugin {id} {} failed: {message}", self.name())
     }
 }
@@ -132,21 +133,55 @@ impl Worker {
                     runtime.invoke_worktree_manager(WorktreeManagerMethod::Remove, payload, timeout)
                 }
             }
-            .map_err(|error| match error {
-                PluginError::RpcHandler { message, .. } => message,
-                PluginError::Transport { message }
-                    if message == "plugin lifecycle invocation timed out" =>
-                {
-                    let operation = if matches!(call, WorktreeCall::Hook(_)) {
-                        "hook"
-                    } else {
-                        call.name()
-                    };
-                    format!("Plugin RPC timed out: {id}.{operation}")
-                }
-                _ => error.to_string(),
-            }),
+            .map_err(|error| describe_failure(id, call, error)),
         }
+    }
+
+    /// Sends the hook before returning, so later ones cannot overtake it.
+    fn start_hook(
+        &self,
+        id: &str,
+        name: &'static str,
+        payload: Value,
+    ) -> Result<BoxFuture<'static, Result<Option<Value>, String>>, String> {
+        let failure = move |id: &str, error| describe_failure(id, WorktreeCall::Hook(name), error);
+        match self {
+            Self::Process(process) => Ok(Box::pin(process.start_hook(
+                id,
+                name,
+                payload,
+                HOOK_TIMEOUT,
+            )?)),
+            Self::Thread(runtime, _) => {
+                let wait = runtime
+                    .start_hook(name, payload)
+                    .map_err(|error| failure(id, error))?;
+                let id = id.to_owned();
+                Ok(Box::pin(async move {
+                    tokio::task::spawn_blocking(move || wait(HOOK_TIMEOUT))
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| failure(&id, error))
+                }))
+            }
+        }
+    }
+}
+
+fn describe_failure(id: &str, call: WorktreeCall, error: PluginError) -> String {
+    match error {
+        PluginError::RpcHandler { message, .. } => message,
+        PluginError::Transport { message }
+            if message == "plugin lifecycle invocation timed out" =>
+        {
+            let operation = if matches!(call, WorktreeCall::Hook(_)) {
+                "hook"
+            } else {
+                call.name()
+            };
+            format!("Plugin RPC timed out: {id}.{operation}")
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -174,6 +209,38 @@ impl PluginRuntimeController {
                     .then(|| (id.clone(), worker.clone()))
             })
             .collect()
+    }
+
+    /// Tells every plugin with the hook, without waiting. Needs a Tokio runtime.
+    pub(in crate::services::plugin) fn emit(
+        self: &Arc<Self>,
+        hook: &'static str,
+        payload: impl FnOnce() -> Value,
+    ) {
+        let workers = self.workers_for(WorktreeCall::Hook(hook));
+        if workers.is_empty() {
+            return;
+        }
+        let payload = payload();
+        for (id, worker) in workers {
+            let started = worker.start_hook(&id, hook, payload.clone());
+            let runtime = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let result = match started {
+                    Ok(answer) => answer.await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result
+                    && let Some(runtime) = runtime.upgrade()
+                {
+                    runtime.append_log(
+                        &id,
+                        PluginLogStream::Stderr,
+                        format!("Lifecycle hook {hook} failed: {error}"),
+                    );
+                }
+            });
+        }
     }
 
     pub(crate) fn has_worktree_managers(&self) -> bool {

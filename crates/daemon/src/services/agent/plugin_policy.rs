@@ -108,16 +108,7 @@ impl PermissionGate {
             Ok(record) if record.internal != Some(true) => record,
             _ => return Some(event),
         };
-        let agent = PluginHookAgent {
-            id: record.id,
-            workspace_id: record.workspace_id,
-            parent_agent_id: record.labels.get("paseo.parent-agent-id").cloned(),
-            provider: record.provider,
-            cwd: record.cwd,
-            title: record.title.as_option().cloned(),
-            background: record.background.unwrap_or_default(),
-            metadata: record.metadata,
-        };
+        let agent = PluginHookAgent::of(&record);
         let request_id = request.id.clone();
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.held_permission = Some(request_id.clone());

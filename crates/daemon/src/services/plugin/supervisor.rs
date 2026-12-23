@@ -232,6 +232,19 @@ pub(super) struct Process {
     done: Shared<BoxFuture<'static, Result<(), String>>>,
 }
 
+fn lifecycle_reply(
+    id: &str,
+    reply: Result<Reply, oneshot::error::RecvError>,
+) -> Result<Option<Value>, String> {
+    match reply {
+        Ok(Reply::Rpc(Ok(PluginOutput::Json(value)))) => Ok(value),
+        Ok(Reply::Rpc(Ok(PluginOutput::Binary(_)))) => Err("expected JSON lifecycle result".into()),
+        Ok(Reply::Rpc(Err(error))) => Err(error.to_string()),
+        Ok(Reply::Error(message)) => Err(message),
+        Ok(Reply::Stopped) | Err(_) => Err(format!("Plugin stopped: {id}")),
+    }
+}
+
 impl Process {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
@@ -620,6 +633,31 @@ impl Process {
         payload: Value,
         timeout: Duration,
     ) -> Result<Option<Value>, String> {
+        let response = self.send_worktree(id, call, payload, timeout)?;
+        lifecycle_reply(id, response.blocking_recv())
+    }
+
+    /// Sends a hook behind the earlier ones, then waits for its answer.
+    pub(super) fn start_hook(
+        &self,
+        id: &str,
+        name: &'static str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<impl Future<Output = Result<Option<Value>, String>> + Send + 'static + use<>, String>
+    {
+        let response = self.send_worktree(id, WorktreeCall::Hook(name), payload, timeout)?;
+        let id = id.to_owned();
+        Ok(async move { lifecycle_reply(&id, response.await) })
+    }
+
+    fn send_worktree(
+        &self,
+        id: &str,
+        call: WorktreeCall,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<oneshot::Receiver<Reply>, String> {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = oneshot::channel();
         {
@@ -662,15 +700,7 @@ impl Process {
                 }))
                 .map_err(|_| format!("Plugin is not available: {id}"))?;
         }
-        match response.blocking_recv() {
-            Ok(Reply::Rpc(Ok(PluginOutput::Json(value)))) => Ok(value),
-            Ok(Reply::Rpc(Ok(PluginOutput::Binary(_)))) => {
-                Err("expected JSON lifecycle result".into())
-            }
-            Ok(Reply::Rpc(Err(error))) => Err(error.to_string()),
-            Ok(Reply::Error(message)) => Err(message),
-            Ok(Reply::Stopped) | Err(_) => Err(format!("Plugin stopped: {id}")),
-        }
+        Ok(response)
     }
 
     pub(super) async fn invoke(

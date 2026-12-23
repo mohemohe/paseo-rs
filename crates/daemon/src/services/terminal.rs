@@ -9,7 +9,7 @@ mod session;
 pub(crate) mod shell;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -38,6 +38,7 @@ use self::screen::Replay;
 pub(crate) use self::session::TerminalSession;
 use self::session::{SpawnOptions, StreamEvent};
 use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
+use crate::services::plugin::lifecycle;
 use crate::services::workspace::WorkspaceService;
 
 /// Upstream `MAX_TERMINAL_STREAM_SLOTS`.
@@ -64,6 +65,8 @@ struct Inner {
     changes: broadcast::Sender<String>,
     activity: broadcast::Sender<ActivityChange>,
     host: OnceLock<Arc<shell::Host>>,
+    /// The daemon's home, by which its plugins are found.
+    home: OnceLock<PathBuf>,
     /// The terminal lists that connections without owned subscriptions follow.
     legacy_directories: Mutex<Vec<Arc<LegacyDirectory>>>,
 }
@@ -98,6 +101,7 @@ impl Default for TerminalService {
                 changes: broadcast::channel(256).0,
                 activity: broadcast::channel(256).0,
                 host: OnceLock::new(),
+                home: OnceLock::new(),
                 legacy_directories: Mutex::default(),
             }),
         }
@@ -107,6 +111,8 @@ impl Default for TerminalService {
 pub(crate) struct CreateTerminal {
     pub(crate) cwd: String,
     pub(crate) workspace_id: String,
+    /// Who asks, for the plugins: `client`, `agent` or `script`.
+    pub(crate) source: &'static str,
     pub(crate) name: Option<String>,
     pub(crate) command: Option<String>,
     pub(crate) args: Vec<String>,
@@ -170,7 +176,8 @@ impl TerminalService {
         self.inner.changes.subscribe()
     }
 
-    pub(crate) fn configure(&self, host: shell::Host) {
+    pub(crate) fn configure(&self, home: PathBuf, host: shell::Host) {
+        let _ = self.inner.home.set(home);
         let _ = self.inner.host.set(Arc::new(host));
     }
 
@@ -216,11 +223,12 @@ impl TerminalService {
 
     pub(crate) async fn create(
         &self,
-        request: CreateTerminal,
+        mut request: CreateTerminal,
     ) -> Result<Arc<TerminalSession>, String> {
         if !is_absolute(&request.cwd) {
             return Err("cwd must be absolute path".to_owned());
         }
+        self.apply_plugins(&mut request).await?;
         let name = request.name.unwrap_or_else(|| {
             let siblings = self
                 .sessions()
@@ -278,6 +286,40 @@ impl TerminalService {
         });
         self.notify(&session.cwd);
         Ok(session)
+    }
+
+    /// Lets plugins change the environment or put the program behind a wrap.
+    async fn apply_plugins(&self, request: &mut CreateTerminal) -> Result<(), String> {
+        let Some(home) = self.inner.home.get() else {
+            return Ok(());
+        };
+        let script = request.source == "script";
+        let launch = lifecycle::before_terminal_create(
+            home,
+            lifecycle::TerminalLaunch {
+                workspace_id: &request.workspace_id,
+                cwd: &request.cwd,
+                source: request.source,
+                name: request.name.as_deref(),
+                command: request.command.as_deref(),
+                args: &request.args,
+                input: request.args.last().filter(|_| script).map(String::as_str),
+                env: std::mem::take(&mut request.extra_env).into_iter().collect(),
+            },
+        )
+        .await?;
+        if launch.wraps() {
+            let program = request
+                .command
+                .take()
+                .unwrap_or_else(session::default_shell);
+            let args: Vec<_> = request.args.iter().map(String::as_str).collect();
+            let (program, args) = launch.command(&program, &args);
+            request.command = Some(program);
+            request.args = args;
+        }
+        request.extra_env = launch.env.into_iter().collect();
+        Ok(())
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<Arc<TerminalSession>> {
@@ -781,6 +823,7 @@ pub(crate) async fn create_terminal(
         .create(CreateTerminal {
             cwd: request.cwd.clone(),
             workspace_id,
+            source: "client",
             name: request.name,
             command: request.command,
             args: request.args.unwrap_or_default(),

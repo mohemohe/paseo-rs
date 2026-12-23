@@ -1162,6 +1162,15 @@ function createPaseo() {
 // Lifecycle hooks
 // ---------------------------------------------------------------------------
 
+// Hooks whose handlers get a request and may return its replacement.
+const REQUEST_HOOKS = new Set([
+  "worktree.create.before",
+  "workspace.create.before",
+  "agent.create.before",
+  "terminal.create.before",
+  "command.run.before",
+]);
+
 const HOOK_NAMES = new Set([
   "workspace.create.before",
   "workspace.create.after",
@@ -1187,6 +1196,21 @@ const DECISION_HOOKS = {
   "agent.permission.before": ["passthrough", "allow", "deny"],
   "agent.message.before": ["allow", "deny"],
 };
+
+// What a handler leaves out stays as it was. The first handler that selects a wrap owns it, so
+// a later one cannot silently drop a sandbox.
+function keepOmitted(name, previous, next) {
+  if (name === "workspace.create.before" || name === "agent.create.before") {
+    if (next.metadata === undefined && previous.metadata !== undefined)
+      next.metadata = previous.metadata;
+  } else if (previous.wrap !== undefined &&
+             (name === "terminal.create.before" || name === "command.run.before")) {
+    if (next.wrap === undefined) next.wrap = previous.wrap;
+    else if (JSON.stringify(next.wrap) !== JSON.stringify(previous.wrap))
+      throw new Error(name + " hooks cannot change a wrap an earlier hook selected");
+  }
+  return next;
+}
 
 function parseDecision(name, raw) {
   const { type, message, ...rest } = Object(raw);
@@ -1402,22 +1426,6 @@ async function invokeLifecycle(requestId, name, payload) {
       const manager = worktreeManager;
       const method = name.slice("worktree.".length);
       result = await manager?.[method]?.(payload, context);
-    } else if (name === "worktree.create.before" || name === "worktree.create.after") {
-      let replacement;
-      for (const handler of hookHandlers.get(name) ?? []) {
-        controller.signal.throwIfAborted();
-        if (name === "worktree.create.before") {
-          const next = await handler({ request: structuredCloneSafe(payload) }, context);
-          if (next === undefined) continue;
-          if (next === null || typeof next !== "object" || Array.isArray(next))
-            throw new Error("Invalid worktree.create.before request");
-          replacement = structuredCloneSafe(next);
-          payload = replacement;
-        } else {
-          await handler(structuredCloneSafe(payload), context);
-        }
-      }
-      result = replacement;
     } else if (name === "workspace.archive.before") {
       result = await checkArchive(payload, context);
     } else if (Object.hasOwn(DECISION_HOOKS, name)) {
@@ -1429,16 +1437,17 @@ async function invokeLifecycle(requestId, name, payload) {
       }
     } else if (HOOK_NAMES.has(name)) {
       const handlersForName = [...(hookHandlers.get(name) ?? [])];
-      if (name.endsWith(".before")) {
+      if (REQUEST_HOOKS.has(name)) {
         let current = structuredCloneSafe(payload);
         let replaced = false;
         for (const handler of handlersForName) {
           controller.signal.throwIfAborted();
-          const next = await handler(structuredCloneSafe(current), context);
-          if (next !== undefined) {
-            current = structuredCloneSafe(next);
-            replaced = true;
-          }
+          const next = await handler({ request: structuredCloneSafe(current) }, context);
+          if (next === undefined) continue;
+          if (next === null || typeof next !== "object" || Array.isArray(next))
+            throw new Error(`Invalid ${name} request`);
+          current = keepOmitted(name, current, structuredCloneSafe(next));
+          replaced = true;
         }
         result = replaced ? current : undefined;
       } else {

@@ -79,6 +79,7 @@ mod paseo_tools_terminals;
 mod paseo_tools_workspaces;
 mod paseo_worktree;
 mod plugin_catalog;
+mod plugin_lifecycle_hooks;
 mod plugin_management;
 mod plugin_node_host;
 mod plugin_paseo_api;

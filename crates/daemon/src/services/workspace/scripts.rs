@@ -115,7 +115,11 @@ impl WorkspaceService {
                 request_id: request.request_id,
                 workspace_id: request.workspace_id,
                 script_name: request.script_name,
-                terminal_id: result.as_ref().ok().and_then(|s| s.terminal_id.clone()).into(),
+                terminal_id: result
+                    .as_ref()
+                    .ok()
+                    .and_then(|s| s.terminal_id.clone())
+                    .into(),
                 error: result.err().into(),
             }),
         })
@@ -769,6 +773,7 @@ impl WorkspaceService {
             .create(crate::services::terminal::CreateTerminal {
                 cwd: w.cwd.clone(),
                 workspace_id: id.to_owned(),
+                source: "script",
                 name: Some(name.to_owned()),
                 command: Some("bash".to_owned()),
                 args: vec!["-c".to_owned(), c.command.clone()],

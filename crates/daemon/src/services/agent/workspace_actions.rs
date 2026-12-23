@@ -865,6 +865,7 @@ impl AgentService {
             // Let the actor finish pending writes before stamping the record.
             let _ = commands.send(SessionCommand::Retire(None)).await;
             wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+            plugin_events::closed(inner, agent_id).await;
         }
     }
 
@@ -966,6 +967,7 @@ impl AgentService {
             && !defer_publication
         {
             if archive {
+                plugin_events::archived(inner, &record);
                 // Best effort: it only reports what failed.
                 let _ = provider_archive::sync(inner, &record, true).await;
             }

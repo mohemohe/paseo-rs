@@ -1,7 +1,7 @@
 //! Per-workspace archive/undo ordering, including cancellation before disk removal.
 //! The operation belongs to the daemon, so disconnecting cannot interrupt teardown.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::process::Command;
@@ -29,7 +29,7 @@ use super::archive_checks::{ArchiveChecks, summary};
 use super::{
     SessionContext, WorkspaceService, backing, empty_projects_from_records, iso8601_utc_now,
 };
-use crate::services::{DaemonServices, agent::AgentService};
+use crate::services::{DaemonServices, agent::AgentService, plugin::lifecycle};
 use tokio::sync::{OwnedMutexGuard, watch};
 
 // Pre-stamp archives have only archivedAt, which may differ across agents.
@@ -45,7 +45,7 @@ pub(crate) enum ArchiveAction {
 
 #[derive(Default)]
 struct ArchiveOptions {
-    teardown_cwds: Vec<String>,
+    teardown: Vec<TeardownTarget>,
     merged_url: Option<String>,
     /// What an archive without `force` checks. None when the caller already did.
     checks: Option<ArchiveChecks>,
@@ -339,16 +339,16 @@ impl WorkspaceService {
         };
         let inner = self.inner.clone();
         let result = async {
-            let (records, mut cwds, removed_agents) = tokio::task::spawn_blocking(move || {
+            let (records, mut targets, removed_agents) = tokio::task::spawn_blocking(move || {
                 let active = inner.workspaces.list_active().map_err(archive_error)?;
                 let records = archive_targets(&inner.paseo_home, active, &request)?;
                 let mut ids = Vec::new();
-                let mut cwds = Vec::new();
+                let mut targets: Vec<TeardownTarget> = Vec::new();
                 for record in &records {
                     ids.push(record.workspace_id.clone());
-                    let cwd = normalize_path_for_identity(&record.cwd);
-                    if !cwds.contains(&cwd) {
-                        cwds.push(cwd);
+                    let target = TeardownTarget::of(record);
+                    if !targets.iter().any(|known| known.cwd == target.cwd) {
+                        targets.push(target);
                     }
                 }
                 let removed_agents = inner
@@ -364,7 +364,7 @@ impl WorkspaceService {
                     })
                     .map(|agent| agent.id)
                     .collect();
-                Ok::<_, CheckoutError>((records, cwds, removed_agents))
+                Ok::<_, CheckoutError>((records, targets, removed_agents))
             })
             .await
             .map_err(archive_error)??;
@@ -387,8 +387,8 @@ impl WorkspaceService {
             let mut ids = ids.into_iter().peekable();
             while let Some(id) = ids.next() {
                 // Only the final target can remove the shared checkout.
-                let teardown_cwds = if ids.peek().is_none() {
-                    std::mem::take(&mut cwds)
+                let teardown = if ids.peek().is_none() {
+                    std::mem::take(&mut targets)
                 } else {
                     Vec::new()
                 };
@@ -408,7 +408,7 @@ impl WorkspaceService {
                         id,
                         action,
                         ArchiveOptions {
-                            teardown_cwds,
+                            teardown,
                             ..Default::default()
                         },
                     )
@@ -555,7 +555,7 @@ impl WorkspaceService {
     ) -> Result<Outcome, String> {
         let record = self.record(id, true).await?;
         let ArchiveOptions {
-            teardown_cwds,
+            teardown,
             merged_url,
             checks,
             actor,
@@ -588,7 +588,7 @@ impl WorkspaceService {
                 &inner.paseo_home,
                 &inner.workspaces,
                 &record,
-                !force && teardown_cwds.is_empty(),
+                !force && teardown.is_empty(),
                 observed.as_ref(),
             );
             // Auto-archive consumes a one-shot turn event. A failed safety check
@@ -598,7 +598,7 @@ impl WorkspaceService {
                 _ => expected?,
             };
             if let Some(checkout) = &mut expected {
-                checkout.teardown_cwds = teardown_cwds;
+                checkout.teardown = teardown;
             }
             Ok::<_, std::io::Error>((record, expected))
         })
@@ -705,6 +705,7 @@ impl WorkspaceService {
             .map_err(|e| e.to_string())?;
             return Err(error);
         }
+        lifecycle::emit_workspace(&self.inner.paseo_home, "workspace.archive.after", &archived);
         Ok(archived)
     }
 
@@ -1223,6 +1224,21 @@ fn archive_targets(
     Ok(active)
 }
 
+/// A workspace whose teardown commands run before the checkout goes.
+pub(super) struct TeardownTarget {
+    workspace_id: String,
+    cwd: String,
+}
+
+impl TeardownTarget {
+    fn of(workspace: &WorkspaceRecord) -> Self {
+        Self {
+            workspace_id: workspace.workspace_id.clone(),
+            cwd: normalize_path_for_identity(&workspace.cwd),
+        }
+    }
+}
+
 pub(super) enum Teardown {
     Skipped,
     Completed,
@@ -1230,19 +1246,20 @@ pub(super) enum Teardown {
 }
 
 pub(super) fn run_teardown(
+    home: &Path,
     root: &Path,
     repo: &Path,
     workspace: &WorkspaceRecord,
-    cwds: &[String],
+    targets: &[TeardownTarget],
 ) -> io::Result<Teardown> {
-    let cwds = if cwds.is_empty() {
-        std::slice::from_ref(&workspace.cwd)
-    } else {
-        cwds
-    };
+    let own = [TeardownTarget {
+        workspace_id: workspace.workspace_id.clone(),
+        cwd: workspace.cwd.clone(),
+    }];
+    let targets = if targets.is_empty() { &own } else { targets };
     let mut result = Teardown::Skipped;
-    for cwd in cwds {
-        match teardown_at(root, repo, workspace, Path::new(cwd))? {
+    for target in targets {
+        match teardown_at(home, root, repo, workspace, target)? {
             Teardown::Failed => return Ok(Teardown::Failed),
             Teardown::Completed => result = Teardown::Completed,
             Teardown::Skipped => {}
@@ -1252,12 +1269,13 @@ pub(super) fn run_teardown(
 }
 
 fn teardown_at(
+    home: &Path,
     root: &Path,
     repo: &Path,
     workspace: &WorkspaceRecord,
-    cwd: &Path,
+    target: &TeardownTarget,
 ) -> io::Result<Teardown> {
-    let cwd = cwd.canonicalize()?;
+    let cwd = Path::new(&target.cwd).canonicalize()?;
     if !cwd.starts_with(root) {
         return Err(io::Error::other(
             "Worktree teardown cwd is outside the worktree",
@@ -1287,21 +1305,47 @@ fn teardown_at(
     // One deadline covers all commands, with output sent directly to the null device.
     let deadline =
         Instant::now() + Duration::from_millis(config.teardown_timeout_ms.unwrap_or(60_000));
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let mut env = BTreeMap::from([
+        ("PASEO_SOURCE_CHECKOUT_PATH".to_owned(), text(repo)),
+        ("PASEO_ROOT_PATH".to_owned(), text(repo)),
+        ("PASEO_WORKTREE_PATH".to_owned(), text(root)),
+        ("PASEO_BRANCH_NAME".to_owned(), branch.to_owned()),
+    ]);
+    if let Some(port) = port {
+        env.insert("PASEO_WORKTREE_PORT".to_owned(), port.to_string());
+    }
     for command in config.teardown {
-        let mut shell = Command::new("bash");
+        let launch = lifecycle::before_command_run(
+            home,
+            lifecycle::CommandLaunch {
+                workspace_id: &target.workspace_id,
+                cwd: &text(&cwd),
+                purpose: "teardown",
+                command: &command,
+                env: env.clone(),
+            },
+            Some(deadline),
+        );
+        let launch = match launch {
+            Ok(launch) => launch,
+            Err(error) => {
+                eprintln!(
+                    "Worktree teardown command refused during archive of {}: {error}",
+                    workspace.workspace_id
+                );
+                return Ok(Teardown::Failed);
+            }
+        };
+        let (program, args) = launch.command("bash", &["-c", &command]);
+        let mut shell = Command::new(program);
         shell
-            .args(["-c", &command])
+            .args(args)
             .current_dir(&cwd)
+            .env_remove("PASEO_WORKTREE_PORT")
+            .envs(&launch.env)
             .env_remove("BASH_ENV")
-            .env_remove("PASEO_PASSWORD")
-            .env("PASEO_SOURCE_CHECKOUT_PATH", repo)
-            .env("PASEO_ROOT_PATH", repo)
-            .env("PASEO_WORKTREE_PATH", root)
-            .env("PASEO_BRANCH_NAME", branch)
-            .env_remove("PASEO_WORKTREE_PORT");
-        if let Some(port) = port {
-            shell.env("PASEO_WORKTREE_PORT", port.to_string());
-        }
+            .env_remove("PASEO_PASSWORD");
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero()
             || !run_bounded_discarding_output(&mut shell, remaining)
@@ -1347,7 +1391,7 @@ impl WorkspaceService {
         // As in archive_paseo, defer the cleanliness check until removal so a
         // dirty checkout stays on disk while the workspace itself is archived.
         let options = ArchiveOptions {
-            teardown_cwds: vec![normalize_path_for_identity(&record.cwd)],
+            teardown: vec![TeardownTarget::of(&record)],
             checks: Some(ArchiveChecks::All),
             actor,
             ..Default::default()

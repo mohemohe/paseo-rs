@@ -1,4 +1,5 @@
 use super::{SessionContext, WorkspaceService, WorkspaceUpdatePublisher};
+use crate::services::plugin::lifecycle;
 use paseo_core::{
     atomic_file::write_json_file_atomic,
     paseo_config::load_paseo_config,
@@ -14,7 +15,7 @@ use paseo_protocol::{
     WorktreeSetupCommandSnapshot, WorktreeSetupDetail, WorktreeSetupKind,
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::TcpListener,
     path::Path,
@@ -722,18 +723,50 @@ async fn execute(
         if *stop.borrow() {
             return Err("Setup cancelled".into());
         }
-        let mut shell = Command::new("bash");
+        let env = BTreeMap::from([
+            ("PASEO_SOURCE_CHECKOUT_PATH".to_owned(), source.to_owned()),
+            ("PASEO_ROOT_PATH".to_owned(), source.to_owned()),
+            (
+                "PASEO_WORKTREE_PATH".to_owned(),
+                snapshot.detail.worktree_path.clone(),
+            ),
+            (
+                "PASEO_BRANCH_NAME".to_owned(),
+                snapshot.detail.branch_name.clone(),
+            ),
+            ("PASEO_WORKTREE_PORT".to_owned(), port.to_string()),
+        ]);
+        let home = run.publisher.inner.paseo_home.clone();
+        let (id, cwd, line) = (
+            workspace.workspace_id.clone(),
+            workspace.cwd.clone(),
+            command.clone(),
+        );
+        let hook = tokio::task::spawn_blocking(move || {
+            let launch = lifecycle::CommandLaunch {
+                workspace_id: &id,
+                cwd: &cwd,
+                purpose: "setup",
+                command: &line,
+                env,
+            };
+            lifecycle::before_command_run(&home, launch, None)
+        });
+        let launch = tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => return Err("Setup cancelled".into()),
+            launch = hook => launch
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("Worktree setup command refused: {command}\n{e}"))?,
+        };
+        let (program, args) = launch.command("bash", &["-c", &command]);
+        let mut shell = Command::new(program);
         paseo_core::bounded_command::configure_background_command(shell.as_std_mut());
         shell
-            .args(["-c", &command])
+            .args(args)
             .current_dir(&workspace.cwd)
+            .envs(&launch.env)
             .env_remove("BASH_ENV")
             .env_remove("PASEO_PASSWORD")
-            .env("PASEO_SOURCE_CHECKOUT_PATH", source)
-            .env("PASEO_ROOT_PATH", source)
-            .env("PASEO_WORKTREE_PATH", &snapshot.detail.worktree_path)
-            .env("PASEO_BRANCH_NAME", &snapshot.detail.branch_name)
-            .env("PASEO_WORKTREE_PORT", port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

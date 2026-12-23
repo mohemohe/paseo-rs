@@ -29,15 +29,7 @@ impl PluginService {
         &self,
         workspace: &WorkspaceRecord,
     ) -> Vec<WorkspaceArchiveWarning> {
-        let payload = json!({"workspace": {
-            "id": workspace.workspace_id,
-            "projectId": workspace.project_id,
-            "cwd": workspace.cwd,
-            "name": workspace.title,
-            "archivedAt": workspace.archived_at,
-            "untrusted": workspace.untrusted_source.is_some(),
-            "metadata": workspace.metadata,
-        }});
+        let payload = json!({"workspace": super::lifecycle::hook_workspace(workspace)});
         let call = WorktreeCall::Hook(HOOK);
         let checks = self
             .runtime

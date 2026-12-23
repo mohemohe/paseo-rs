@@ -131,7 +131,7 @@ pub(crate) struct TerminalSession {
 }
 
 /// Upstream `resolveDefaultTerminalShell`.
-fn default_shell() -> String {
+pub(super) fn default_shell() -> String {
     if cfg!(windows) {
         std::env::var("ComSpec")
             .or_else(|_| std::env::var("COMSPEC"))

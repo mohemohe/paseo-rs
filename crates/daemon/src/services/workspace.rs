@@ -40,6 +40,7 @@ pub(crate) mod worktree;
 use super::SharedRegistries;
 use super::agent::{AgentLaunch, AgentLaunchError, AgentService, derive_initial_agent_title};
 use super::directory_sync::DirectorySync;
+use super::plugin::lifecycle;
 use super::text_match::{MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -668,14 +669,16 @@ async fn run_create_request(
     let lifecycle_response = uses_creation_response(&ctx, &payload);
     let provision_inner = Arc::clone(&inner);
     let outcome = tokio::task::spawn_blocking(move || {
+        let mut payload = payload;
         (
             run_create_flow_with_pr(
                 &provision_inner,
-                &payload,
+                &mut payload,
                 &identity,
                 live_caller,
                 lifecycle_response,
                 prepared,
+                true,
             ),
             payload,
         )
@@ -1473,27 +1476,26 @@ fn run_create_flow(
 ) -> Result<CreationOutcome, CreateError> {
     run_create_flow_with_pr(
         inner,
-        payload,
+        &mut payload.clone(),
         identity,
         live_caller,
         lifecycle_response,
         None,
+        false,
     )
 }
 
+/// With `hooks`, plugins may replace `payload` before anything is provisioned. The receipt
+/// still answers for the request as it arrived.
 fn run_create_flow_with_pr(
     inner: &WorkspaceServiceInner,
-    payload: &WorkspaceCreateRequestPayload,
+    payload: &mut WorkspaceCreateRequestPayload,
     identity: &str,
     live_caller: bool,
     lifecycle_response: bool,
-    prepared: Option<worktree::ChangeRequest>,
+    mut prepared: Option<worktree::ChangeRequest>,
+    hooks: bool,
 ) -> Result<CreationOutcome, CreateError> {
-    let directory_cwd = match &payload.source {
-        WorkspaceCreateSource::Directory { path, .. } => Some(resolve_directory_path(path)),
-        WorkspaceCreateSource::Worktree { .. } => None,
-    };
-
     let key = payload
         .idempotency_key
         .clone()
@@ -1565,29 +1567,6 @@ fn run_create_flow_with_pr(
             ));
         }
     }
-
-    let needs_provisioning = record
-        .as_ref()
-        .is_none_or(|existing| existing.snapshot.workspace.is_none());
-    let provision_error = if payload
-        .agent
-        .as_ref()
-        .is_some_and(|agent| agent.fields.background.is_some())
-    {
-        Some(CreateError::coded(
-            "Configure background on the workspace, not its initial agent.",
-            "unknown",
-        ))
-    } else if needs_provisioning
-        && let Some(cwd) = &directory_cwd
-        && !std::fs::metadata(cwd).is_ok_and(|metadata| metadata.is_dir())
-    {
-        let error =
-            CreateError::coded(format!("Directory not found: {cwd}"), "directory_not_found");
-        Some(error)
-    } else {
-        None
-    };
 
     let workspace_id = record
         .as_ref()
@@ -1677,6 +1656,41 @@ fn run_create_flow_with_pr(
         CreateError::internal(format!("failed to write creation receipt: {error}"))
     })?;
 
+    let mut provision_error = payload
+        .agent
+        .as_ref()
+        .is_some_and(|agent| agent.fields.background.is_some())
+        .then(|| {
+            CreateError::coded(
+                "Configure background on the workspace, not its initial agent.",
+                "unknown",
+            )
+        });
+    if hooks && provision_error.is_none() {
+        match lifecycle::before_workspace_create(&inner.paseo_home, payload) {
+            Ok(request) => {
+                if request.source != payload.source {
+                    prepared = None;
+                }
+                *payload = request;
+            }
+            Err(error) => provision_error = Some(CreateError::coded(error, "unknown")),
+        }
+    }
+    let payload = &*payload;
+    let directory_cwd = match &payload.source {
+        WorkspaceCreateSource::Directory { path, .. } => Some(resolve_directory_path(path)),
+        WorkspaceCreateSource::Worktree { .. } => None,
+    };
+    if provision_error.is_none()
+        && let Some(cwd) = &directory_cwd
+        && !std::fs::metadata(cwd).is_ok_and(|metadata| metadata.is_dir())
+    {
+        provision_error = Some(CreateError::coded(
+            format!("Directory not found: {cwd}"),
+            "directory_not_found",
+        ));
+    }
     let inheritance = workspace_inheritance(inner, payload, &workspace_id, live_caller);
     let caller_failed = inheritance.is_err();
     let provisioned = inheritance.and_then(|inheritance| {
@@ -2030,6 +2044,7 @@ fn provision_directory_workspace(
     inner.workspaces.upsert(record.clone()).map_err(|error| {
         CreateError::internal(format!("failed to update workspace registry: {error}"))
     })?;
+    lifecycle::emit_workspace(&inner.paseo_home, "workspace.create.after", &record);
     Ok((record, Some(project)))
 }
 

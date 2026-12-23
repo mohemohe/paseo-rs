@@ -47,6 +47,7 @@ mod archive_checks;
 pub(crate) use agent_tools::{
     AgentOpenRequest, AgentToolDescriptor, AgentToolResult, PluginAgentTools, PluginHookAgent,
 };
+pub(crate) mod lifecycle;
 mod managed_source;
 use managed_source::{
     InstallInput, ManagedPluginSources, ManagedSourceOptions,

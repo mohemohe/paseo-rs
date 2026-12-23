@@ -14,6 +14,7 @@ mod import;
 mod messaging;
 mod paseo_mcp;
 mod peer_window;
+mod plugin_events;
 mod plugin_policy;
 mod prompt;
 mod provider_archive;
@@ -38,6 +39,7 @@ use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 pub(crate) use workspace_actions::{contribute_status, workspace_statuses, workspace_work};
 
 use super::SharedRegistries;
+use super::plugin::lifecycle;
 use super::schedule::service::ScheduleService;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -2005,6 +2007,7 @@ impl AgentService {
         drop(guard);
         release_agent_lifecycle_lock(inner.clone(), &agent_id, &lifecycle).await;
         let (record, snapshot, monitor) = created?;
+        lifecycle::emit_agent(&inner.paseo_home, "agent.create.after", &record);
         // Subscribers place the agent by its workspace, so a workspace this create registered
         // reaches them before any agent upsert, and the created agent before the state its
         // session monitor publishes once released (upstream publishes the workspace during
@@ -2034,7 +2037,7 @@ impl AgentService {
     /// session are registered together.
     async fn create_agent_in_lifecycle(
         &self,
-        request: AgentCreateRequest,
+        mut request: AgentCreateRequest,
         resolved: CreateResolution,
         cwd_path: PathBuf,
         agent_id: String,
@@ -2049,6 +2052,13 @@ impl AgentService {
         if agent_exists(inner.clone(), agent_id.clone()).await? {
             return Err(format!("Agent already exists: {agent_id}"));
         }
+        lifecycle::before_agent_create(
+            &inner.paseo_home,
+            &mut request.fields,
+            &resolved.cwd,
+            &resolved.workspace_id,
+        )
+        .await?;
 
         let requested_provider = request.fields.config.provider.trim().to_owned();
         let requested_provider = if requested_provider.is_empty() {
@@ -6009,6 +6019,7 @@ async fn resolve_workspace_for_create(
             .workspaces
             .upsert(workspace.clone())
             .map_err(io_error_message)?;
+        lifecycle::emit_workspace(&inner.paseo_home, "workspace.create.after", &workspace);
         Ok((
             CreateResolution {
                 workspace_id: workspace.workspace_id,
@@ -8027,7 +8038,10 @@ async fn monitor_session(
         ),
         _ => (paseo_core::agent_storage::AgentStatus::Closed, None),
     };
-    publish_terminal_status(inner, &agent_id, terminal_status, terminal_error).await;
+    publish_terminal_status(inner.clone(), &agent_id, terminal_status, terminal_error).await;
+    if terminal_status == paseo_core::agent_storage::AgentStatus::Closed {
+        plugin_events::closed(&inner, &agent_id).await;
+    }
 }
 
 async fn publish_terminal_status(
@@ -8095,7 +8109,8 @@ async fn handle_session_command(
                         .await
                 {
                     config::retire_provider(inner.clone(), agent_id, session).await;
-                    idle_runtime_cleanup::publish_closed(inner, agent_id).await;
+                    idle_runtime_cleanup::publish_closed(inner.clone(), agent_id).await;
+                    plugin_events::closed(&inner, agent_id).await;
                 }
             } else {
                 config::retire_provider(inner, agent_id, session).await;
@@ -8892,6 +8907,7 @@ async fn publish_session_event(
     if let Some((footer, count)) = footer {
         deliver_agent_stream(inner.clone(), agent_id, footer, count).await;
     }
+    plugin_events::streamed(&inner, agent_id, &event).await;
     let terminal = is_terminal_turn_event(&event);
     if matches!(event, AgentStreamEvent::PermissionRequested { .. }) {
         messaging::notify(&inner, agent_id, messaging::Notice::Permission).await;

@@ -77,6 +77,8 @@ pub enum LifecycleTarget {
     AgentToolDetach,
 }
 
+type StartedLifecycle = (u64, mpsc::Receiver<Result<Option<Value>, PluginError>>);
+
 impl PluginRuntime {
     pub fn lifecycle_capabilities(&self) -> LifecycleCapabilities {
         self.lifecycle
@@ -93,6 +95,20 @@ impl PluginRuntime {
         timeout: Duration,
     ) -> Result<Option<Value>, PluginError> {
         self.wait_lifecycle(LifecycleTarget::Hook(name.into()), payload, timeout)
+    }
+
+    /// Queue a hook behind the earlier ones. Call the result to wait for it.
+    pub fn start_hook(
+        self: &Arc<Self>,
+        name: &str,
+        payload: Value,
+    ) -> Result<
+        impl FnOnce(Duration) -> Result<Option<Value>, PluginError> + Send + 'static + use<>,
+        PluginError,
+    > {
+        let started = self.start_lifecycle(LifecycleTarget::Hook(name.into()), payload)?;
+        let runtime = Arc::clone(self);
+        Ok(move |timeout| runtime.finish_lifecycle(started, timeout))
     }
 
     pub fn invoke_worktree_manager(
@@ -137,6 +153,14 @@ impl PluginRuntime {
         payload: Value,
         timeout: Duration,
     ) -> Result<Option<Value>, PluginError> {
+        self.finish_lifecycle(self.start_lifecycle(target, payload)?, timeout)
+    }
+
+    fn start_lifecycle(
+        &self,
+        target: LifecycleTarget,
+        payload: Value,
+    ) -> Result<StartedLifecycle, PluginError> {
         let (tx, rx) = mpsc::channel();
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -144,6 +168,14 @@ impl PluginRuntime {
         self.enqueue_lifecycle(id, target, payload, move |result| {
             let _ = tx.send(result);
         })?;
+        Ok((id, rx))
+    }
+
+    fn finish_lifecycle(
+        &self,
+        (id, rx): StartedLifecycle,
+        timeout: Duration,
+    ) -> Result<Option<Value>, PluginError> {
         rx.recv_timeout(timeout).map_err(|e| {
             PluginError::transport(match e {
                 mpsc::RecvTimeoutError::Timeout => {
