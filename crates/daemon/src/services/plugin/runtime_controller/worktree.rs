@@ -14,7 +14,7 @@ use super::{PluginRuntimeController, PluginRuntimeState, Worker};
 
 const BEFORE: &str = "worktree.create.before";
 const AFTER: &str = "worktree.create.after";
-pub(super) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(in crate::services::plugin) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 const MANAGER_TIMEOUT: Duration = Duration::from_secs(120);
 
 // The agent and workspace creation paths share the home, but neither owns
@@ -109,7 +109,7 @@ impl Worker {
             .map_err(|message| call.failure(id, &message))
     }
 
-    pub(super) fn invoke(
+    pub(in crate::services::plugin) fn invoke(
         &self,
         id: &str,
         call: WorktreeCall,
@@ -157,7 +157,10 @@ impl PluginRuntimeController {
         })
     }
 
-    pub(super) fn workers_for(&self, call: WorktreeCall) -> BTreeMap<String, Worker> {
+    pub(in crate::services::plugin) fn workers_for(
+        &self,
+        call: WorktreeCall,
+    ) -> BTreeMap<String, Worker> {
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())

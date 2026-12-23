@@ -169,6 +169,7 @@ esac
                     pinning: true,
                     mark_unread: true,
                     undo: true,
+                    archive_warnings: true,
                     local: true
                 }
             );

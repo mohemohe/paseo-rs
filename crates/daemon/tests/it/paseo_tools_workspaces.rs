@@ -157,18 +157,22 @@ async fn worktree_archive() {
             fs::write(path.join("dirty"), "retain").unwrap();
         }
         let id = &created["workspaceId"];
-        let archive = call(
-            &mut f,
-            "archive_workspace",
-            json!({"workspaceId":id,"force":force}),
-        )
-        .await;
-        assert_eq!(archive["workspaceId"], *id);
-        assert_eq!(archive["removedDirectory"], !dirty || force, "{archive}");
-        assert_eq!(path.exists(), dirty && !force);
+        let args = json!({"workspaceId":id,"force":force});
         if dirty && !force {
-            assert!(archive["directoryLeftBehind"]["reason"].is_string());
+            let blocked = f.call_tool(&f.id.clone(), "archive_workspace", args).await;
+            assert_eq!(blocked["isError"], true, "{blocked}");
+            assert_eq!(
+                blocked["content"][0]["text"],
+                "Archive blocked:\n- 1 file has uncommitted changes that will be deleted.\nNothing was changed."
+            );
+            assert!(path.join("dirty").exists());
+            assert!(!fetch(&mut f, id).await.is_null());
+            continue;
         }
+        let archive = call(&mut f, "archive_workspace", args).await;
+        assert_eq!(archive["workspaceId"], *id);
+        assert_eq!(archive["removedDirectory"], true, "{archive}");
+        assert!(!path.exists());
         assert!(fetch(&mut f, id).await.is_null());
     }
     f.shutdown().await;

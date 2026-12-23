@@ -176,6 +176,38 @@ pub type BridgeWaker = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Debug)]
 pub struct ProjectReply<T>(Arc<Sender<T>>);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoveProjectError {
+    /// The host changed nothing, because these workspaces have something to lose.
+    Blocked(Vec<paseo_protocol::ProjectRemoveBlockedWorkspace>),
+    Failed(String),
+}
+
+impl From<String> for RemoveProjectError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl RemoveProjectError {
+    /// Reads the host's answer to a removal.
+    pub(crate) fn response(
+        response: &paseo_protocol::ProjectRemoveResponsePayload,
+        project_id: &str,
+        failed: &str,
+    ) -> Result<(), Self> {
+        if let Some(blocked) = response.blocked.as_ref().filter(|b| !b.is_empty()) {
+            Err(Self::Blocked(blocked.clone()))
+        } else if let Some(error) = response.error.as_option() {
+            Err(Self::Failed(error.clone()))
+        } else if !response.accepted || response.project_id != project_id {
+            Err(Self::Failed(failed.to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl<T> PartialEq for ProjectReply<T> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -809,6 +841,8 @@ pub enum BridgeCommand {
     HostProjectRemove {
         server_id: String,
         project_id: String,
+        /// Remove the project even if the host warns about its workspaces.
+        force: bool,
     },
     HostProjectConfigRead {
         server_id: String,
@@ -1045,7 +1079,9 @@ pub enum BridgeCommand {
     },
     RemoveProject {
         project_id: String,
-        reply: ProjectReply<Result<(), String>>,
+        /// Remove the project even if the host warns about its workspaces.
+        force: bool,
+        reply: ProjectReply<Result<(), RemoveProjectError>>,
     },
     /// Pin or unpin a workspace (`workspace.pin.set.request`).
     SetWorkspacePinned {
@@ -2904,7 +2940,7 @@ pub enum BridgeEvent {
         server_id: String,
         project_id: String,
         removed: bool,
-        result: Result<(), String>,
+        result: Result<(), RemoveProjectError>,
     },
     HostProjectConfig {
         server_id: String,
@@ -6246,11 +6282,12 @@ fn drain_disconnected_commands(
                     | BridgeCommand::HostProjectRemove {
                         server_id,
                         project_id,
+                        ..
                     } => BridgeEvent::HostProjectChanged {
                         server_id,
                         project_id,
                         removed: false,
-                        result: Err(message),
+                        result: Err(message.into()),
                     },
                     BridgeCommand::HostProjectConfigRead {
                         server_id,
@@ -9372,12 +9409,12 @@ async fn run_connected(
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                     }
                                 }
-                                Ok(BridgeCommand::RemoveProject { project_id, reply }) => {
+                                Ok(BridgeCommand::RemoveProject { project_id, force, reply }) => {
                                     if !events_client.supports_project_remove() {
-                                        reply.send(Err(tr(lang.get(), "プロジェクトを削除するにはホストを更新してください。").into()));
+                                        reply.send(Err(tr(lang.get(), "プロジェクトを削除するにはホストを更新してください。").to_owned().into()));
                                         continue;
                                     }
-                                    let message = sidebar.remove_project_request(project_id, reply);
+                                    let message = sidebar.remove_project_request(project_id, force, reply);
                                     if let Err(error) = events_client.send(message).await {
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                     }

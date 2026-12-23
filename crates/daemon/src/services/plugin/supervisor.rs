@@ -836,6 +836,7 @@ async fn plugin_agent_messages(
         timeline_provider_switches: true,
         reasoning_merge_enum: true,
         workspace_waiting_status: true,
+        workspace_archive_warnings: true,
         ..Default::default()
     });
     agent.handle(&ctx, request).await;

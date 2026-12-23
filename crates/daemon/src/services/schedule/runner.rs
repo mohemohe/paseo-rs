@@ -42,7 +42,7 @@ impl ScheduleRunner for AgentRunner {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async move {
             self.workspaces
-                .auto_archive_workspace(self.agents.clone(), id.clone())
+                .auto_archive_workspace(self.agents.clone(), id.clone(), None)
                 .await;
             // Auto-archive logs its own errors. Check the registry stamp separately
             // because a retained worktree can still be a successful archive.
@@ -176,7 +176,7 @@ impl AgentRunner {
         };
         if should_archive_run_workspace(agent.map(|a| a.id.as_str()), config.archive_on_finish) {
             self.workspaces
-                .auto_archive_workspace(self.agents.clone(), workspace.id)
+                .auto_archive_workspace(self.agents.clone(), workspace.id, None)
                 .await;
         }
         result

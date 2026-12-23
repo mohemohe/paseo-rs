@@ -196,5 +196,11 @@ pub struct PaseoWorktreeArchiveResponsePayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub directory_left_behind: Option<ArchiveWorkspaceDirectoryLeftBehind>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub warnings: Option<Vec<crate::WorkspaceArchiveWarning>>,
     pub error: RequiredNullable<CheckoutError>,
 }

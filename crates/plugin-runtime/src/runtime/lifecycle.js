@@ -35,7 +35,6 @@
     "terminal.create.before",
     "command.run.before",
   ]);
-  const resultHooks = new Set([...beforeHooks, "workspace.archive.before"]);
   // Hooks whose handlers decide instead of replacing the input.
   const decisionHooks = {
     "agent.permission.before": ["passthrough", "allow", "deny"],
@@ -48,6 +47,20 @@
           (type !== "deny" || typeof message !== "string" || message.length > 400)))
       throw new Error("Invalid " + name + " decision");
     return { type, message };
+  }
+  function archiveWarnings(result) {
+    if (result === undefined) return [];
+    const invalid = issue =>
+      new Error("workspace.archive.before returned an invalid result (" + issue + ")");
+    if (!Array.isArray(result?.warnings)) throw invalid("warnings: Expected array");
+    return result.warnings.map((warning, index) => {
+      const { message, code } = Object(warning);
+      if (typeof message !== "string" || !message.trim())
+        throw invalid("warnings." + index + ".message: Expected a message");
+      if (code !== undefined && typeof code !== "string")
+        throw invalid("warnings." + index + ".code: Expected string");
+      return { message, code };
+    });
   }
   const legacyEvents = {
     "workspace.created": "workspace.create.after",
@@ -65,6 +78,15 @@
     "agent.create": "agent.create.before",
     "agent.session_open": "agent.open.before",
   };
+  // Who caused a hook. This daemon has no accounts, so it is always the daemon itself.
+  const systemAccount = Object.freeze({
+    id: "system",
+    service: true,
+    label: "System",
+    permissions: Object.freeze([]),
+    metadata: Object.freeze({}),
+  });
+  const noOrigin = Object.freeze({});
   const agentTools = new Map();
   function publish() {
     changed([...hooks.keys()], !!manager,
@@ -129,6 +151,8 @@
     }
     const { signal, abort } = controller();
     context.signal = signal;
+    context.account = systemAccount;
+    context.origin = noOrigin;
     const managerCall = name.startsWith("worktree.") && name !== before && name !== after;
     pending.set(id, {
       agentId: name === "tool.call" ? input.agent.id : undefined,
@@ -187,6 +211,28 @@
     }
   }
 
+  // Upstream `checkArchive`. Checks only add warnings, so they run together. One failure
+  // fails them all and stops the others.
+  async function checkArchive(input, context) {
+    const failed = controller();
+    const { signal } = context;
+    const cancel = () => failed.abort(signal.reason);
+    if (signal.aborted) cancel();
+    signal.addEventListener("abort", cancel);
+    const results = await Promise.allSettled(
+      [...(hooks.get("workspace.archive.before") ?? [])].map(async handler => {
+        try {
+          return archiveWarnings(await handler(clone(input), { ...context, signal: failed.signal }));
+        } catch (error) {
+          failed.abort(error);
+          throw error;
+        }
+      }));
+    signal.removeEventListener("abort", cancel);
+    if (results.some(result => result.status === "rejected")) throw failed.signal.reason;
+    return { warnings: results.flatMap(result => result.value) };
+  }
+
   async function invoke(input, context, name, signal) {
     switch (name) {
       case open: return openAgent(input, context);
@@ -196,6 +242,7 @@
       case "worktree.restore": return manager?.restore?.(input, context);
     }
     if (!hookNames.has(name)) return unsupported();
+    if (name === "workspace.archive.before") return checkArchive(input, context);
     if (Object.hasOwn(decisionHooks, name)) {
       const decisions = [];
       for (const handler of hooks.get(name) ?? []) {
@@ -208,10 +255,8 @@
     let replacement;
     for (const handler of hooks.get(name) ?? []) {
       signal.throwIfAborted();
-      if (resultHooks.has(name)) {
-        const result = beforeHooks.has(name)
-          ? await handler({ request: clone(input) }, context)
-          : await handler(clone(input), context);
+      if (beforeHooks.has(name)) {
+        const result = await handler({ request: clone(input) }, context);
         if (result === undefined) continue;
         if (result === null || typeof result !== "object" || Array.isArray(result))
           throw new Error("Invalid " + name + " request");

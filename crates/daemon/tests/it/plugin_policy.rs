@@ -49,7 +49,10 @@ impl Fixture {
         let config = json!({
             "version": 1,
             "pluginsEnabled": true,
-            "agents": {"providers": {"claude": {"command": [fake_claude::find().unwrap()]}}}
+            "agents": {"providers": {
+                "claude": {"command": [fake_claude::find().unwrap()]},
+                "other": {"extends": "acp", "label": "Other", "command": ["/bin/cat"]},
+            }}
         });
         fs::write(home.path().join("config.json"), config.to_string()).unwrap();
         let plugin = home.path().join("policy-test");
@@ -235,5 +238,16 @@ async fn a_failing_open_hook_fails_the_launch() {
         "{created}"
     );
     agent_id(&f.create("open", "stream", None).await);
+    // The same goes for the other providers.
+    let request = json!({
+        "type":"agent.create.request",
+        "config":{"provider":"other","cwd":f.cwd.path(),"title":"no-open"},
+    });
+    let created = f.client.request(request, "agent.create.response").await;
+    let error = created["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Plugin policy-test agent.open.before failed: not today"),
+        "{created}"
+    );
     f.shutdown().await;
 }

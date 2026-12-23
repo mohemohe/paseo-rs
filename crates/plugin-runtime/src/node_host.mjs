@@ -1200,6 +1200,21 @@ function parseDecision(name, raw) {
   return { type, message };
 }
 
+function archiveWarnings(result) {
+  if (result === undefined) return [];
+  const invalid = (issue) =>
+    new Error(`workspace.archive.before returned an invalid result (${issue})`);
+  if (!Array.isArray(result?.warnings)) throw invalid("warnings: Expected array");
+  return result.warnings.map((warning, index) => {
+    const { message, code } = Object(warning);
+    if (typeof message !== "string" || !message.trim())
+      throw invalid(`warnings.${index}.message: Expected a message`);
+    if (code !== undefined && typeof code !== "string")
+      throw invalid(`warnings.${index}.code: Expected string`);
+    return { message, code };
+  });
+}
+
 const LEGACY_EVENTS = {
   "workspace.created": "workspace.create.after",
   "workspace.archived": "workspace.archive.after",
@@ -1273,8 +1288,40 @@ function registerWorktreeManager(manager) {
   };
 }
 
+// Who caused a hook. This daemon has no accounts, so it is always the daemon itself.
+const SYSTEM_ACCOUNT = Object.freeze({
+  id: "system",
+  service: true,
+  label: "System",
+  permissions: Object.freeze([]),
+  metadata: Object.freeze({}),
+});
+const NO_ORIGIN = Object.freeze({});
+
 function lifecycleContext(signal) {
-  return { paseo: paseoApi, signal };
+  return { paseo: paseoApi, signal, account: SYSTEM_ACCOUNT, origin: NO_ORIGIN };
+}
+
+// Upstream `checkArchive`. Checks only add warnings, so they run together. One failure
+// fails them all and stops the others.
+async function checkArchive(payload, context) {
+  const failed = new AbortController();
+  const signal = AbortSignal.any([context.signal, failed.signal]);
+  const handlers = [...(hookHandlers.get("workspace.archive.before") ?? [])];
+  const results = await Promise.allSettled(
+    handlers.map(async (handler) => {
+      try {
+        return archiveWarnings(
+          await handler(structuredCloneSafe(payload), { ...context, signal }),
+        );
+      } catch (error) {
+        failed.abort(error);
+        throw error;
+      }
+    }),
+  );
+  if (results.some((result) => result.status === "rejected")) throw failed.signal.reason;
+  return { warnings: results.flatMap((result) => result.value) };
 }
 
 async function openAgent(input, context) {
@@ -1371,6 +1418,8 @@ async function invokeLifecycle(requestId, name, payload) {
         }
       }
       result = replacement;
+    } else if (name === "workspace.archive.before") {
+      result = await checkArchive(payload, context);
     } else if (Object.hasOwn(DECISION_HOOKS, name)) {
       result = [];
       for (const handler of [...(hookHandlers.get(name) ?? [])]) {

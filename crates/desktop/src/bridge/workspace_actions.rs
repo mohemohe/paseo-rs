@@ -3,10 +3,10 @@
 
 use paseo_client::{
     DaemonClient, archive_workspace_request, checkout_status_request,
-    workspace_archive_undo_request, workspace_clear_attention_request,
-    workspace_label_assignment_set_request, workspace_label_delete_inspect_request,
-    workspace_label_delete_request, workspace_label_update_request, workspace_mark_unread_request,
-    workspace_title_set_request,
+    workspace_archive_inspect_request, workspace_archive_undo_request,
+    workspace_clear_attention_request, workspace_label_assignment_set_request,
+    workspace_label_delete_inspect_request, workspace_label_delete_request,
+    workspace_label_update_request, workspace_mark_unread_request, workspace_title_set_request,
 };
 use paseo_protocol::{
     SessionInboundMessage, SessionOutboundMessage, WorkspaceIds, WorkspaceLabelColor,
@@ -14,6 +14,7 @@ use paseo_protocol::{
 };
 
 use super::BridgeEvent;
+use crate::archive_warnings::ArchiveWarnings;
 use crate::i18n::{Lang, tr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +51,12 @@ pub enum WorkspaceAction {
         workspace_id: String,
         cwd: String,
     },
+    /// Asks what archiving these workspaces together would lose.
+    Inspect {
+        /// Local correlation key echoed unchanged, never sent to the daemon.
+        key: String,
+        workspace_ids: Vec<String>,
+    },
     Archive {
         workspace_id: String,
         force: bool,
@@ -77,6 +84,7 @@ pub enum WorkspaceActionEvent {
         pinning: bool,
         mark_unread: bool,
         undo: bool,
+        archive_warnings: bool,
         local: bool,
     },
     Catalog(CatalogEvent),
@@ -100,9 +108,18 @@ pub enum WorkspaceActionEvent {
         workspace_id: String,
         result: Result<(bool, u64), String>,
     },
+    Inspected {
+        key: String,
+        result: Result<ArchiveWarnings, String>,
+    },
     Archived {
         workspace_id: String,
         error: Option<String>,
+    },
+    /// The host refused an archive without `force`, and changed nothing.
+    ArchiveBlocked {
+        workspace_id: String,
+        warnings: Vec<paseo_protocol::WorkspaceArchiveWarning>,
     },
     Undone {
         workspace_id: String,
@@ -126,6 +143,7 @@ pub(super) fn features(client: &DaemonClient, local: bool) -> BridgeEvent {
         pinning: supports_pinning(client),
         mark_unread: client.supports_workspace_mark_unread(),
         undo: client.supports_workspace_archive_undo(),
+        archive_warnings: client.supports_workspace_archive_warnings(),
         local,
     })
 }
@@ -168,6 +186,9 @@ impl WorkspaceAction {
             },
             // 0.20.3 has no refresh flag. Issue a direct RPC for every check.
             Self::Preflight { cwd, .. } => checkout_status_request(id, cwd),
+            Self::Inspect { workspace_ids, .. } => {
+                workspace_archive_inspect_request(id, workspace_ids.clone())
+            }
             Self::Archive {
                 workspace_id,
                 force,
@@ -187,6 +208,7 @@ impl WorkspaceAction {
             M::WorkspaceLabelDeleteInspectResponse { payload } => &payload.request_id,
             M::WorkspaceLabelDeleteResponse { payload } => &payload.request_id,
             M::CheckoutStatusResponse { payload } => &payload.request_id,
+            M::WorkspaceArchiveInspectResponse { payload } => &payload.request_id,
             M::ArchiveWorkspaceResponse { payload } => &payload.request_id,
             M::WorkspaceArchiveUndoResponse { payload } => &payload.request_id,
             _ => return None,
@@ -331,7 +353,36 @@ impl WorkspaceAction {
                     result,
                 }
             }
+            Self::Inspect { key, .. } => {
+                let result = response.and_then(|msg| match msg {
+                    M::WorkspaceArchiveInspectResponse { payload } => {
+                        if let Some(error) = payload.error.as_option() {
+                            return Err(error.clone());
+                        }
+                        payload
+                            .results
+                            .iter()
+                            .map(|result| match result.error.as_option() {
+                                Some(error) => Err(error.clone()),
+                                None => Ok((result.workspace_id.clone(), result.warnings.clone())),
+                            })
+                            .collect()
+                    }
+                    _ => Err(mismatch()),
+                });
+                E::Inspected { key, result }
+            }
             Self::Archive { workspace_id, .. } => {
+                if let Ok(M::ArchiveWorkspaceResponse { payload }) = &response
+                    && payload.workspace_id == workspace_id
+                    && let Some(warnings) = &payload.warnings
+                    && !warnings.is_empty()
+                {
+                    return BridgeEvent::WorkspaceAction(E::ArchiveBlocked {
+                        workspace_id,
+                        warnings: warnings.clone(),
+                    });
+                }
                 let error = response
                     .and_then(|msg| match msg {
                         M::ArchiveWorkspaceResponse { payload }

@@ -165,7 +165,23 @@ export default server => {
   server.addHook("agent.create.after", async ({agent}) => {
     if (agent.id !== "a") throw Error("hook");
   });
-  server.addHook("workspace.archive.before", async ({workspace}) => ({warnings: ["w:" + workspace.id]}));
+  server.addHook("workspace.archive.before", async ({workspace}) => ({
+    warnings: [{ message: "w:" + workspace.id, code: "one", extra: 1 }],
+  }));
+  server.addHook("workspace.archive.before", async (_input, { account }) => ({
+    warnings: [{ message: account.id }],
+  }));
+  server.addHook("workspace.archive.before", ({workspace}, { signal }) => {
+    if (workspace.id === "none") return undefined;
+    if (workspace.id === "bad") return { warnings: [{ message: " " }] };
+    if (workspace.id === "slow") {
+      return new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(new Error("stopped"))));
+    }
+  });
+  server.addHook("workspace.archive.before", ({workspace}) => {
+    if (workspace.id === "slow") throw new Error("offline");
+  });
   return () => {};
 };
 "#,
@@ -208,8 +224,25 @@ export default server => {
                 Duration::from_secs(2),
             )
             .unwrap(),
-        Some(json!({"warnings": ["w:w"]}))
+        Some(json!({"warnings": [{"message": "w:w", "code": "one"}, {"message": "system"}]}))
     );
+    for (id, expected) in [
+        (
+            "bad",
+            "invalid result (warnings.0.message: Expected a message)",
+        ),
+        ("slow", "offline"),
+    ] {
+        let error = runtime
+            .invoke_hook(
+                "workspace.archive.before",
+                json!({"workspace": {"id": id}}),
+                Duration::from_secs(2),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
     let read = runtime
         .invoke("settings.prefs.read", None)
         .unwrap()

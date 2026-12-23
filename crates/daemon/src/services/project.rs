@@ -8,6 +8,7 @@ use paseo_protocol::{
 };
 use std::path::Path;
 
+use super::archive::ProjectRemoval;
 use super::{WorkspaceService, WorkspaceServiceInner, project_descriptor, publish_project};
 use crate::router::{SessionContext, iso8601_utc_now};
 use crate::services::DaemonServices;
@@ -204,12 +205,29 @@ impl WorkspaceService {
         request: ProjectRemoveRequest,
     ) {
         let project_id = request.project_id;
-        let result = self.unregister_project(&services.agent, &project_id).await;
-        if result.is_ok() {
+        let removal = if ctx.delivery_capabilities().workspace_archive_warnings {
+            let force = request.force == Some(true);
+            self.remove_project(&services.agent, ctx.connection_id(), &project_id, force)
+                .await
+        } else {
+            // Such a client expects worktrees to stay on disk.
+            match self.unregister_project(&services.agent, &project_id).await {
+                Ok((removed, unregistered)) => ProjectRemoval {
+                    removed,
+                    unregistered,
+                    ..Default::default()
+                },
+                Err(error) => ProjectRemoval {
+                    error: Some(error),
+                    ..Default::default()
+                },
+            }
+        };
+        if removal.error.is_none() {
             let home = services.paseo_home.clone();
             let id = project_id.clone();
             let _ = tokio::task::spawn_blocking(move || icon::delete(&home, &id)).await;
-            if matches!(result, Ok((_, true))) {
+            if removal.unregistered {
                 publish_project(&self.inner, &project_id, None).await;
             }
         }
@@ -217,9 +235,10 @@ impl WorkspaceService {
             payload: Box::new(ProjectRemoveResponsePayload {
                 request_id: request.request_id,
                 project_id,
-                accepted: result.is_ok(),
-                error: result.as_ref().err().cloned().into(),
-                removed_workspace_ids: result.unwrap_or_default().0,
+                accepted: removal.error.is_none(),
+                error: removal.error.into(),
+                removed_workspace_ids: removal.removed,
+                blocked: removal.blocked,
             }),
         })
         .await;

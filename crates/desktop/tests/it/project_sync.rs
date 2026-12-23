@@ -81,7 +81,7 @@ async fn reconnect_applies_project_changes_over_the_committed_snapshot() {
     let id = new_request_id();
     let response = timeout(
         TIMEOUT,
-        writer.request(project_remove_request(&id, &removed), &id),
+        writer.request(project_remove_request(&id, &removed, false), &id),
     )
     .await
     .unwrap()

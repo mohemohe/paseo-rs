@@ -54,6 +54,8 @@ pub(crate) struct ProjectEditor {
     pub name: TextEdit,
     pub pending: bool,
     pub confirm_remove: bool,
+    /// What the host said the removal would lose. Confirming again forces it.
+    pub remove_warnings: String,
     pub error: Option<String>,
     pub config_pending: bool,
     pub config_error: Option<String>,

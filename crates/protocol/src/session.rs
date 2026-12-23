@@ -112,6 +112,9 @@ pub const WORKSPACE_LABELS_FEATURE: &str = "workspaceLabels";
 pub const WORKSPACE_MARK_UNREAD_FEATURE: &str = "workspaceMarkUnread";
 pub const WORKSPACE_ARCHIVE_LIST_FEATURE: &str = "workspaceArchiveList";
 pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
+pub const WORKSPACE_ARCHIVE_WARNINGS_FEATURE: &str = "workspaceArchiveWarnings";
+/// A client with this handles an archive that is refused with warnings.
+pub const WORKSPACE_ARCHIVE_WARNINGS_CAPABILITY: &str = "workspace_archive_warnings";
 pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
 pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
 pub const AGENT_MESSAGE_QUEUE_FEATURE: &str = "agentMessageQueue";
@@ -1715,6 +1718,11 @@ pub enum SessionInboundMessage {
         force: Option<bool>,
         request_id: String,
     },
+    #[serde(rename = "workspace.archive.inspect.request")]
+    WorkspaceArchiveInspect {
+        workspace_ids: Vec<String>,
+        request_id: String,
+    },
     #[serde(rename = "workspace.archive.undo.request")]
     WorkspaceArchiveUndo {
         workspace_id: String,
@@ -2497,6 +2505,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "archive_workspace_response")]
     ArchiveWorkspaceResponse {
         payload: Box<ArchiveWorkspaceResponsePayload>,
+    },
+    #[serde(rename = "workspace.archive.inspect.response")]
+    WorkspaceArchiveInspectResponse {
+        payload: Box<WorkspaceArchiveInspectResponsePayload>,
     },
     #[serde(rename = "workspace.archive.undo.response")]
     WorkspaceArchiveUndoResponse {
@@ -3669,6 +3681,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "workspaceRecovery"
             | WORKSPACE_ARCHIVE_LIST_FEATURE
             | WORKSPACE_ARCHIVE_UNDO_FEATURE
+            | WORKSPACE_ARCHIVE_WARNINGS_FEATURE
             | "workspaceFileEditing"
             | "fileByteWrites"
             | "providerUsageList"
@@ -5415,6 +5428,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "workspace.label.list.request"
                         | "workspace.label.assignment.set.request"
                         | "archive_workspace_request"
+                        | "workspace.archive.inspect.request"
                         | "workspace.archive.undo.request"
                         | "agent.rewind.request"
                         | "fetch_recent_provider_sessions_request"
@@ -5696,6 +5710,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "workspace.label.update"
                     | "workspace.label.assignment.set.response"
                     | "archive_workspace_response"
+                    | "workspace.archive.inspect.response"
                     | "workspace.archive.undo.response"
                     | "agent.rewind.response"
                     | "fetch_recent_provider_sessions_response"
@@ -6032,6 +6047,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::WorkspaceLabelList { request_id, .. }
         | SessionInboundMessage::WorkspaceLabelAssignmentSet { request_id, .. }
         | SessionInboundMessage::ArchiveWorkspace { request_id, .. }
+        | SessionInboundMessage::WorkspaceArchiveInspect { request_id, .. }
         | SessionInboundMessage::WorkspaceArchiveUndo { request_id, .. }
         | SessionInboundMessage::AgentRewind { request_id, .. }
         | SessionInboundMessage::PushUnregister { request_id, .. }

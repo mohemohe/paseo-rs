@@ -10,6 +10,7 @@
 
 mod actions;
 mod archive;
+mod archive_checks;
 mod backing;
 mod base_branch;
 mod branch_queries;
@@ -68,6 +69,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::router::{SessionContext, iso8601_utc_now};
 use crate::services::git::GitRuntimeService;
 pub(crate) use archive::ArchiveAction;
+pub(crate) use archive_checks::ArchiveChecks;
 use creation::{CreationRecord, CreationStore, SnapshotUpdate};
 pub(crate) use describe::status_priority;
 use describe::{apply_git_snapshot, describe_workspace_record};

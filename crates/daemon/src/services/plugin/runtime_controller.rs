@@ -50,13 +50,14 @@ pub(crate) struct PluginRuntimeStatusSnapshot {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PluginCatalogData {
+    name: Option<String>,
     pub(crate) client_bundle: String,
     pub(crate) client_bundle_hash: String,
     pub(crate) requirements: Option<PluginRequirements>,
 }
 
 #[derive(Clone)]
-enum Worker {
+pub(super) enum Worker {
     Process(Process),
     Thread(Arc<PluginRuntime>, u64),
 }
@@ -285,6 +286,7 @@ fn catalog_data(compiled: &CompiledPlugin) -> Result<PluginCatalogData, String> 
         .map_err(|error| format!("failed to emit client bundle: {error}"))?
         .unwrap_or_default();
     Ok(PluginCatalogData {
+        name: compiled.manifest.name.clone(),
         client_bundle_hash: sha256_hex(client_bundle.as_bytes()),
         client_bundle,
         requirements: compiled.manifest.requirements.clone(),
@@ -831,6 +833,19 @@ impl PluginRuntimeController {
         }
     }
 
+    /// The name in a running plugin's manifest.
+    pub(super) fn name(&self, plugin_id: &str) -> Option<String> {
+        match self
+            .states
+            .lock()
+            .expect("plugin runtime state mutex poisoned")
+            .get(plugin_id)?
+        {
+            PluginRuntimeState::Running(running) => running.catalog.name.clone(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn catalog(&self) -> Vec<(String, PluginCatalogData)> {
         let states = self
             .states
@@ -1295,7 +1310,12 @@ impl PluginRuntimeController {
         }
     }
 
-    fn append_log(&self, plugin_id: &str, stream: PluginLogStream, message: impl Into<String>) {
+    pub(super) fn append_log(
+        &self,
+        plugin_id: &str,
+        stream: PluginLogStream,
+        message: impl Into<String>,
+    ) {
         let mut logs = self.logs.lock().expect("plugin log mutex poisoned");
         logs.entry(plugin_id.to_owned())
             .or_default()

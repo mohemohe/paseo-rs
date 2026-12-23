@@ -39,7 +39,7 @@ use paseo_protocol::{
 use crate::agent_usage::AgentRef;
 use crate::bridge::{
     AddProjectAction, AddProjectResult, BridgeEvent, HistoryQuery, LabelSubscription, ProjectReply,
-    WorkspaceAction,
+    RemoveProjectError, WorkspaceAction,
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::sidebar_model::{
@@ -296,7 +296,7 @@ pub(crate) struct SidebarRequests {
 #[derive(Debug)]
 struct ProjectRemoval {
     project_id: String,
-    reply: crate::bridge::ProjectReply<Result<(), String>>,
+    reply: ProjectReply<Result<(), RemoveProjectError>>,
 }
 
 #[derive(Debug)]
@@ -409,10 +409,11 @@ impl SidebarRequests {
     pub(crate) fn remove_project_request(
         &mut self,
         project_id: String,
-        reply: crate::bridge::ProjectReply<Result<(), String>>,
+        force: bool,
+        reply: ProjectReply<Result<(), RemoveProjectError>>,
     ) -> SessionInboundMessage {
         let id = new_request_id();
-        let request = paseo_client::project_remove_request(&id, &project_id);
+        let request = paseo_client::project_remove_request(&id, &project_id, force);
         self.project_removals
             .insert(id, ProjectRemoval { project_id, reply });
         request
@@ -444,7 +445,7 @@ impl SidebarRequests {
         let Some(target) = self.project_removals.remove(request_id) else {
             return false;
         };
-        target.reply.send(Err(message.clone()));
+        target.reply.send(Err(message.clone().into()));
         true
     }
 
@@ -453,13 +454,11 @@ impl SidebarRequests {
         response: &paseo_protocol::ProjectRemoveResponsePayload,
     ) -> Option<String> {
         let target = self.project_removals.remove(&response.request_id)?;
-        let result = if let Some(error) = response.error.as_option() {
-            Err(error.clone())
-        } else if !response.accepted || response.project_id != target.project_id {
-            Err(tr(self.lang.get(), "プロジェクトの削除に失敗しました").into())
-        } else {
-            Ok(())
-        };
+        let result = RemoveProjectError::response(
+            response,
+            &target.project_id,
+            tr(self.lang.get(), "プロジェクトの削除に失敗しました"),
+        );
         let removed = result.is_ok();
         target.reply.send(result);
         removed.then_some(target.project_id)

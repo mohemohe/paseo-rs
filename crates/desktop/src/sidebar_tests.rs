@@ -2203,6 +2203,7 @@ fn row_actions_respect_status_and_host_capabilities() {
                 pinning: false,
                 mark_unread: false,
                 undo: false,
+                archive_warnings: false,
                 local: false,
             },
             tx,

@@ -282,8 +282,8 @@ async fn workspace_archive_preserves_directories_and_only_forces_dirty_worktrees
             assert_eq!(
                 serde_json::from_slice::<Value>(&failed.stderr).unwrap(),
                 json!({"error": {
-                    "code": "WORKSPACE_ARCHIVE_FAILED",
-                    "message": "The worktree has uncommitted changes.",
+                    "code": "WORKSPACE_ARCHIVE_BLOCKED",
+                    "message": "Archive blocked:\n  - 1 file has uncommitted changes that will be deleted.\nNothing was changed. Re-run with --force to archive anyway.",
                 }})
             );
             assert!(cwd.join("dirty").is_file());

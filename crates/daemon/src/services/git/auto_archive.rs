@@ -178,6 +178,7 @@ impl Attempt<'_> {
                     agents.clone(),
                     record.workspace_id,
                     Some(self.url.to_owned()),
+                    None,
                 )
                 .await;
         }

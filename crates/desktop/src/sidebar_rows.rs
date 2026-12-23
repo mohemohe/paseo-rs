@@ -24,6 +24,8 @@ pub(crate) struct RowActions {
     pub(crate) pinning: bool,
     mark_unread: bool,
     pub(crate) undo: bool,
+    /// The host checks what an archive would lose.
+    pub(crate) archive_warnings: bool,
     pub(crate) local: bool,
     pub(crate) project: crate::sidebar_project_menu::ProjectActions,
     renames: BTreeMap<String, Rename>,
@@ -460,6 +462,7 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent, tx: &mut Tx
             pinning,
             mark_unread,
             undo,
+            archive_warnings,
             local,
         } => {
             if !labels {
@@ -470,6 +473,7 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent, tx: &mut Tx
             actions.pinning = pinning;
             actions.mark_unread = mark_unread;
             actions.undo = undo;
+            actions.archive_warnings = archive_warnings;
             actions.local = local && cfg!(target_os = "macos");
             crate::sidebar_project_menu::query_support(state, tx);
         }
@@ -501,7 +505,14 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent, tx: &mut Tx
             name,
             result,
         } => sidebar_labels::finish(state, &workspace_id, &name, result),
-        Preflight { .. } | Archived { .. } | Undone { .. } => archive::handle(state, event),
+        Inspected { key, result } if crate::sidebar_project_menu::is_check(&key) => {
+            crate::sidebar_project_menu::inspected(state, &key, result)
+        }
+        Preflight { .. }
+        | Inspected { .. }
+        | Archived { .. }
+        | ArchiveBlocked { .. }
+        | Undone { .. } => archive::handle(state, event),
     }
 }
 

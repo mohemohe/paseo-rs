@@ -758,6 +758,10 @@ impl AgentService {
         let _ = self.inner.account_usage.set(sender);
     }
 
+    pub(crate) fn plugins(&self) -> Option<Arc<super::PluginService>> {
+        self.inner.plugin.get()?.upgrade()
+    }
+
     pub(crate) fn attach_plugin(&self, plugin: std::sync::Weak<super::PluginService>) {
         let _ = self.inner.plugin.set(plugin);
     }
@@ -6766,6 +6770,14 @@ async fn start_non_claude_for_record(
             provider.label
         ));
     }
+    if let Some(mcp) = inner.paseo_mcp.get() {
+        let reason = if resume_session_id.is_some() {
+            "resume"
+        } else {
+            "create"
+        };
+        mcp.plugin_tools.open(record, reason).await?;
+    }
     if let Some(mcp) = inner.paseo_mcp.get()
         && mcp
             .config()
@@ -8948,7 +8960,7 @@ async fn publish_session_event(
             if let AutoArchiveTarget::Worktree(workspace) = target {
                 inner
                     .workspace_updates
-                    .auto_archive_workspace(service, workspace)
+                    .auto_archive_workspace(service, workspace, Some(id))
                     .await;
                 return;
             }

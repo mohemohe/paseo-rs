@@ -10,6 +10,7 @@ use crate::json::{OptionalNullable, RequiredNullable};
 use crate::validated::{NonEmptyString, PageLimit, UuidString, WorkspaceId};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -1267,6 +1268,61 @@ pub struct ArchiveWorkspaceDirectoryLeftBehind {
     pub reason: String,
 }
 
+/// Something an archive would lose or interrupt.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceArchiveWarning {
+    pub message: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub code: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub params: Option<BTreeMap<String, Value>>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plugin: Option<WorkspaceArchiveWarningPlugin>,
+}
+
+/// The plugin a warning comes from.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceArchiveWarningPlugin {
+    pub id: String,
+    pub name: String,
+}
+
+/// What archiving one of the inspected workspaces would lose.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceArchiveInspection {
+    pub workspace_id: String,
+    pub warnings: Vec<WorkspaceArchiveWarning>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceArchiveInspectResponsePayload {
+    pub request_id: String,
+    pub results: Vec<WorkspaceArchiveInspection>,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoveBlockedWorkspace {
+    pub workspace_id: String,
+    pub warnings: Vec<WorkspaceArchiveWarning>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveWorkspaceResponsePayload {
@@ -1292,6 +1348,13 @@ pub struct ArchiveWorkspaceResponsePayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub canceled: Option<bool>,
+    /// Why the host refused an archive without `force`. Nothing was changed.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub warnings: Option<Vec<WorkspaceArchiveWarning>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1517,6 +1580,12 @@ pub struct ProjectRenameResponsePayload {
 pub struct ProjectRemoveRequest {
     pub request_id: String,
     pub project_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub force: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1528,6 +1597,12 @@ pub struct ProjectRemoveResponsePayload {
     #[serde(default)]
     pub removed_workspace_ids: Vec<String>,
     pub error: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub blocked: Option<Vec<ProjectRemoveBlockedWorkspace>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

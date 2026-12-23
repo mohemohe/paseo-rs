@@ -714,9 +714,10 @@ async fn a_new_worktree_waits_for_a_restarting_required_plugin() {
         .await;
     assert_eq!(reply["plugin"]["required"], true, "{reply}");
     // Starting takes long enough that the worktree request arrives without a running plugin.
+    // The runtime limits the loop turns of each function call, so an inner function does the waiting.
     let slow = SOURCE.replace(
         "    const events = {};",
-        "    const events = {}, start = Date.now();\n    while (Date.now() - start < 1500);",
+        "    const events = {}, start = Date.now();\n    const spin = () => { for (let i = 0; i < 10000; i++); };\n    while (Date.now() - start < 1500) spin();",
     );
     fs::write(home.path().join("source/index.server.ts"), slow).unwrap();
     let mut other = Client::connect(&daemon, None).await;

@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use rune::{Color, El, Tx, WakeKey, col, el, icon, row, text};
 use rune_kit::{Dialog, Kit};
 
+use paseo_protocol::WorkspaceArchiveWarning;
+
+use crate::archive_warnings;
 use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
@@ -38,34 +41,50 @@ struct Target {
     diff: Option<DiffStat>,
     dirty: bool,
     ahead: u64,
+    /// From a host that checks archives. Older hosts leave `dirty` and `ahead` instead.
+    warnings: Vec<WorkspaceArchiveWarning>,
     unsaved: Vec<String>,
 }
 
 impl Target {
+    fn new(state: &State, row: &Workspace) -> Self {
+        // Cached Git data is only a fixture in deterministic scenes; live decisions always
+        // use the host's answer. A diff count alone never authorizes force.
+        let mock_git = row
+            .git
+            .as_ref()
+            .filter(|_| row.kind == WorkspaceKind::Worktree && !state.live_mode);
+        Self {
+            unsaved: state
+                .files
+                .iter()
+                .filter(|((workspace, _), file)| workspace == &row.id && file.dirty())
+                .map(|((_, path), _)| path.clone())
+                .collect(),
+            id: row.id.clone(),
+            name: row.name.clone(),
+            cwd: row.path.clone(),
+            kind: row.kind,
+            diff: row.diff_stat,
+            dirty: mock_git.is_some_and(|git| git.is_dirty),
+            ahead: mock_git.and_then(|git| git.ahead).unwrap_or_default(),
+            warnings: Vec::new(),
+        }
+    }
+
     fn reasons(&self, lang: Lang) -> Vec<String> {
-        let mut reasons = Vec::new();
+        let mut reasons = self
+            .warnings
+            .iter()
+            .map(|warning| archive_warnings::describe(lang, warning))
+            .collect::<Vec<_>>();
         if self.dirty {
-            let mut lines = Vec::new();
-            if let Some(diff) = self.diff {
-                if diff.additions > 0 {
-                    lines.push(if diff.additions == 1 {
-                        tr(lang, "1行追加").to_owned()
-                    } else {
-                        trf(lang, "{0}行追加", &[&diff.additions.to_string()])
-                    });
-                }
-                if diff.deletions > 0 {
-                    lines.push(if diff.deletions == 1 {
-                        tr(lang, "1行削除").to_owned()
-                    } else {
-                        trf(lang, "{0}行削除", &[&diff.deletions.to_string()])
-                    });
-                }
-            }
+            let diff = self.diff.unwrap_or_default();
+            let lines = archive_warnings::line_changes(lang, diff.additions, diff.deletions);
             reasons.push(if lines.is_empty() {
                 tr(lang, "未コミットの変更").to_owned()
             } else {
-                trf(lang, "未コミットの変更（{0}）", &[&lines.join(", ")])
+                trf(lang, "未コミットの変更（{0}）", &[&lines])
             });
         }
         if self.ahead > 0 {
@@ -103,6 +122,19 @@ struct Plan {
 }
 
 impl Plan {
+    fn new(lang: Lang) -> Self {
+        // Disconnect resets ArchiveState, but replies from the old bridge may still arrive.
+        static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
+        Self {
+            lang,
+            prefix: format!("{}:", NEXT_PLAN.fetch_add(1, Ordering::Relaxed)),
+            targets: Vec::new(),
+            checking: BTreeSet::new(),
+            error: None,
+            show_spinner_at: Some(Instant::now() + CHECK_DELAY),
+        }
+    }
+
     fn preflight_key(&self, workspace_id: &str) -> String {
         format!("{}{workspace_id}", self.prefix)
     }
@@ -164,6 +196,7 @@ struct Batch {
     pending: BTreeSet<String>,
     hidden: BTreeMap<String, Snapshot>,
     errors: Vec<String>,
+    blocked: BTreeMap<String, Vec<WorkspaceArchiveWarning>>,
     owns_toast: bool,
     undoable: bool,
 }
@@ -340,16 +373,10 @@ fn begin(state: &mut State, ids: Vec<String>) {
         toast(state, tr(state.settings.lang(), DISCONNECTED));
         return;
     }
-    // Disconnect resets ArchiveState, but replies from the old bridge may still arrive.
-    static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
-    let mut plan = Plan {
-        lang: state.settings.lang(),
-        prefix: format!("{}:", NEXT_PLAN.fetch_add(1, Ordering::Relaxed)),
-        targets: Vec::new(),
-        checking: BTreeSet::new(),
-        error: None,
-        show_spinner_at: Some(Instant::now() + CHECK_DELAY),
-    };
+    let mut plan = Plan::new(state.settings.lang());
+    // The host judges the whole selection at once: it only deletes a shared worktree with
+    // the last of its workspaces.
+    let inspect = state.live_mode && state.row_actions.archive_warnings;
     for id in ids {
         let Some(row) = state.workspaces.iter().find(|row| row.id == id) else {
             continue;
@@ -364,8 +391,7 @@ fn begin(state: &mut State, ids: Vec<String>) {
         {
             continue;
         }
-        let worktree = row.kind == WorkspaceKind::Worktree;
-        if worktree && state.live_mode {
+        if row.kind == WorkspaceKind::Worktree && state.live_mode && !inspect {
             if !send_workspace_action(
                 state,
                 WorkspaceAction::Preflight {
@@ -378,24 +404,24 @@ fn begin(state: &mut State, ids: Vec<String>) {
             }
             plan.checking.insert(id.clone());
         }
-        // Cached Git data is only a fixture in deterministic scenes; live decisions always
-        // use the checkout_status response. A diff count alone never authorizes force.
-        let mock_git = row.git.as_ref().filter(|_| worktree && !state.live_mode);
-        plan.targets.push(Target {
-            unsaved: state
-                .files
-                .iter()
-                .filter(|((workspace, _), file)| workspace == &id && file.dirty())
-                .map(|((_, path), _)| path.clone())
-                .collect(),
-            id,
-            name: row.name.clone(),
-            cwd: row.path.clone(),
-            kind: row.kind,
-            diff: row.diff_stat,
-            dirty: mock_git.is_some_and(|git| git.is_dirty),
-            ahead: mock_git.and_then(|git| git.ahead).unwrap_or_default(),
-        });
+        plan.targets.push(Target::new(state, row));
+    }
+    if inspect && !plan.targets.is_empty() {
+        let workspace_ids = plan
+            .targets
+            .iter()
+            .map(|t| t.id.clone())
+            .collect::<Vec<_>>();
+        plan.checking.extend(workspace_ids.iter().cloned());
+        if !send_workspace_action(
+            state,
+            WorkspaceAction::Inspect {
+                key: plan.prefix.clone(),
+                workspace_ids,
+            },
+        ) {
+            plan.error = Some(tr(state.settings.lang(), DISCONNECTED).to_owned());
+        }
     }
     state.archive.plan = Some(plan);
     checked(state);
@@ -434,6 +460,18 @@ fn redirect(state: &mut State, ids: &BTreeSet<String>) {
         state.compose.pending_selection = None;
         state.sync_composer_owner();
         state.notify_selected_agent();
+    }
+}
+
+fn archived_message(lang: Lang, count: usize) -> String {
+    if count == 1 {
+        tr(lang, "ワークスペースをアーカイブしました").to_owned()
+    } else {
+        trf(
+            lang,
+            "{0}件のワークスペースをアーカイブしました",
+            &[&count.to_string()],
+        )
     }
 }
 
@@ -503,35 +541,26 @@ fn commit(state: &mut State) {
             .extend(batch.pending.iter().cloned());
     }
     dismiss(state);
-    let count = batch.pending.len();
     state.archive.toast = Some(Toast {
-        message: if count == 1 {
-            tr(state.settings.lang(), "ワークスペースをアーカイブしました").to_owned()
-        } else {
-            trf(
-                state.settings.lang(),
-                "{0}件のワークスペースをアーカイブしました",
-                &[&count.to_string()],
-            )
-        },
+        message: archived_message(state.settings.lang(), batch.pending.len()),
         expires: Instant::now() + UNDO_WINDOW,
     });
     state.archive.batches.push(batch);
     // Send all requests before processing replies, including for a mixed-risk batch.
     for target in plan.targets {
         if !state.live_mode {
-            archived(state, &target.id, None);
+            archived(state, &target.id, Answer::Archived);
         } else if !send_workspace_action(
             state,
             WorkspaceAction::Archive {
                 workspace_id: target.id.clone(),
-                force: target.dirty,
+                force: target.dirty || !target.warnings.is_empty(),
             },
         ) {
             archived(
                 state,
                 &target.id,
-                Some(tr(state.settings.lang(), DISCONNECTED).to_owned()),
+                Answer::Failed(tr(state.settings.lang(), DISCONNECTED).to_owned()),
             );
         }
     }
@@ -591,7 +620,14 @@ fn restore(state: &mut State, snapshot: Snapshot) {
     }
 }
 
-fn archived(state: &mut State, id: &str, error: Option<String>) {
+enum Answer {
+    Archived,
+    Failed(String),
+    /// Something changed on the host after its check.
+    Blocked(Vec<WorkspaceArchiveWarning>),
+}
+
+fn archived(state: &mut State, id: &str, answer: Answer) {
     let Some(batch) = state
         .archive
         .batches
@@ -601,14 +637,25 @@ fn archived(state: &mut State, id: &str, error: Option<String>) {
         return;
     };
     batch.pending.remove(id);
-    let rollback = match error {
-        Some(error) if batch.hidden.contains_key(id) => {
+    let rollback = match answer {
+        Answer::Archived => None,
+        _ if !batch.hidden.contains_key(id) => None,
+        Answer::Failed(error) => {
             batch.errors.push(error);
             batch.hidden.remove(id)
         }
-        _ => None,
+        Answer::Blocked(warnings) => {
+            batch.blocked.insert(id.to_owned(), warnings);
+            batch.hidden.remove(id)
+        }
     };
     let done = batch.pending.is_empty();
+    let blocked = if done {
+        std::mem::take(&mut batch.blocked)
+    } else {
+        BTreeMap::new()
+    };
+    let remaining = batch.hidden.len();
     batch.undoable &= !batch.hidden.is_empty();
     let owns_toast = batch.owns_toast;
     let failure = match batch.errors.as_slice() {
@@ -631,11 +678,44 @@ fn archived(state: &mut State, id: &str, error: Option<String>) {
         } else {
             toast(state, message);
         }
+    } else if !blocked.is_empty() && owns_toast {
+        if remaining == 0 {
+            state.archive.toast = None;
+        } else if let Some(current) = &mut state.archive.toast {
+            current.message = archived_message(state.settings.lang(), remaining);
+        }
     }
     state
         .archive
         .batches
         .retain(|b| !b.pending.is_empty() || b.undoable);
+    ask_again(state, blocked);
+}
+
+/// Shows the host's new warnings for the rows it refused to archive. The rows are back.
+fn ask_again(state: &mut State, blocked: BTreeMap<String, Vec<WorkspaceArchiveWarning>>) {
+    let lang = state.settings.lang();
+    let mut plan = Plan::new(lang);
+    plan.show_spinner_at = None;
+    for (id, warnings) in &blocked {
+        if let Some(row) = state.workspaces.iter().find(|row| &row.id == id) {
+            plan.targets.push(Target {
+                warnings: warnings.clone(),
+                ..Target::new(state, row)
+            });
+        }
+    }
+    if plan.targets.is_empty() {
+        return;
+    }
+    if state.archive.plan.is_some() {
+        // Another archive is waiting for its own answer.
+        let message = archive_warnings::summary(lang, &plan.targets[0].warnings);
+        toast(state, message);
+    } else {
+        state.row_menu = None;
+        state.archive.plan = Some(plan);
+    }
 }
 
 pub(crate) fn restore_for_history(state: &mut State, id: &str) -> bool {
@@ -728,11 +808,34 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent) {
             }
             checked(state);
         }
+        WorkspaceActionEvent::Inspected { key, result } => {
+            let Some(plan) = &mut state.archive.plan else {
+                return;
+            };
+            if plan.prefix != key || plan.checking.is_empty() {
+                return;
+            }
+            plan.checking.clear();
+            match result {
+                Ok(mut warnings) => {
+                    for target in &mut plan.targets {
+                        target.warnings = warnings.remove(&target.id).unwrap_or_default();
+                    }
+                }
+                Err(error) => plan.error = Some(error),
+            }
+            checked(state);
+        }
+        WorkspaceActionEvent::ArchiveBlocked {
+            workspace_id,
+            warnings,
+        } => archived(state, &workspace_id, Answer::Blocked(warnings)),
         WorkspaceActionEvent::Archived {
             workspace_id,
             error,
         } => {
-            archived(state, &workspace_id, error);
+            let answer = error.map_or(Answer::Archived, Answer::Failed);
+            archived(state, &workspace_id, answer);
             crate::sidebar_actions::request_sidebar_archives(state);
             crate::sidebar_actions::request_archives(state);
         }
@@ -1223,6 +1326,102 @@ mod tests {
     }
 
     #[test]
+    fn a_checking_host_answers_for_the_whole_selection_and_a_refusal_asks_again() {
+        let warning = |message: &str| WorkspaceArchiveWarning {
+            message: message.into(),
+            ..Default::default()
+        };
+        let (mut state, rx) = live();
+        state.row_actions.archive_warnings = true;
+        state.workspaces[0].kind = WorkspaceKind::Worktree;
+        press(&mut state, "ws-paseo", true);
+        press(&mut state, "ws-plugins", false);
+        shortcut(&mut state);
+        let [WorkspaceAction::Inspect { key, workspace_ids }] = &actions(&rx)[..] else {
+            panic!("one check for both rows");
+        };
+        assert_eq!(workspace_ids, &["ws-paseo", "ws-plugins"]);
+        let answer = |key: &str| WorkspaceActionEvent::Inspected {
+            key: key.to_owned(),
+            result: Ok([("ws-plugins".to_owned(), vec![warning("Paid server")])].into()),
+        };
+        handle(&mut state, answer("0:"));
+        assert!(!confirming(&state));
+        handle(&mut state, answer(key));
+        assert_eq!(
+            state.archive.plan.as_ref().unwrap().warning().unwrap().1,
+            "Counter panel probe：Paid server"
+        );
+        commit(&mut state);
+        let archive = |id: &str, force| WorkspaceAction::Archive {
+            workspace_id: id.into(),
+            force,
+        };
+        assert_eq!(
+            actions(&rx),
+            [archive("ws-paseo", false), archive("ws-plugins", true)]
+        );
+
+        // The row comes back with the host's new reason, and confirming it forces the archive.
+        handle(
+            &mut state,
+            WorkspaceActionEvent::ArchiveBlocked {
+                workspace_id: "ws-paseo".into(),
+                warnings: vec![warning("Agent runs")],
+            },
+        );
+        assert!(!confirming(&state));
+        archived(&mut state, "ws-plugins", Answer::Archived);
+        assert!(confirming(&state));
+        assert!(state.workspaces.iter().any(|w| w.id == "ws-paseo"));
+        assert_eq!(
+            state.archive.toast.as_ref().unwrap().message,
+            "ワークスペースをアーカイブしました"
+        );
+        assert_eq!(
+            state.archive.plan.as_ref().unwrap().warning().unwrap().1,
+            "Agent runs"
+        );
+        commit(&mut state);
+        assert_eq!(actions(&rx), [archive("ws-paseo", true)]);
+    }
+
+    #[test]
+    fn a_checking_host_without_warnings_archives_at_once() {
+        let (mut state, rx) = live();
+        state.row_actions.archive_warnings = true;
+        begin(&mut state, vec!["ws-paseo".into()]);
+        let [WorkspaceAction::Inspect { key, .. }] = &actions(&rx)[..] else {
+            panic!();
+        };
+        handle(
+            &mut state,
+            WorkspaceActionEvent::Inspected {
+                key: key.clone(),
+                result: Ok(Default::default()),
+            },
+        );
+        assert!(matches!(
+            &actions(&rx)[..],
+            [WorkspaceAction::Archive { force: false, .. }]
+        ));
+        begin(&mut state, vec!["ws-plugins".into()]);
+        let [WorkspaceAction::Inspect { key, .. }] = &actions(&rx)[..] else {
+            panic!();
+        };
+        handle(
+            &mut state,
+            WorkspaceActionEvent::Inspected {
+                key: key.clone(),
+                result: Err("failed".into()),
+            },
+        );
+        assert!(state.archive.plan.is_none());
+        assert_eq!(state.archive.notice.as_ref().unwrap().message, "failed");
+        assert!(actions(&rx).is_empty());
+    }
+
+    #[test]
     fn bulk_confirm_once_force_only_dirty_rollback_and_undo_the_rest() {
         let (mut state, rx) = live();
         let mut stale = state.workspaces.clone();
@@ -1278,10 +1477,18 @@ mod tests {
         );
         filter_directory(&mut state, &mut stale);
         assert!(!stale.iter().any(|w| w.id == "ws-paseo"));
-        archived(&mut state, "ws-plugins", Some("failed".to_owned()));
+        archived(
+            &mut state,
+            "ws-plugins",
+            Answer::Failed("failed".to_owned()),
+        );
         assert!(state.workspaces.iter().any(|w| w.id == "ws-plugins"));
-        archived(&mut state, "ws-awayuki-spec", Some("failed".to_owned()));
-        archived(&mut state, "ws-paseo", None);
+        archived(
+            &mut state,
+            "ws-awayuki-spec",
+            Answer::Failed("failed".to_owned()),
+        );
+        archived(&mut state, "ws-paseo", Answer::Archived);
         assert_eq!(
             state.archive.toast.as_ref().unwrap().message,
             "2件のワークスペースのアーカイブに失敗しました"
@@ -1392,7 +1599,7 @@ mod tests {
         ));
         filter_directory(&mut state, &mut missing);
         assert!(missing.iter().any(|w| w.id == "ws-plugins"));
-        archived(&mut state, "ws-plugins", Some("canceled".into()));
+        archived(&mut state, "ws-plugins", Answer::Failed("canceled".into()));
         handle(
             &mut state,
             WorkspaceActionEvent::Undone {
@@ -1411,7 +1618,11 @@ mod tests {
         archive(&mut state, "ws-awayuki-spec");
         let deadline = state.archive.toast.as_ref().unwrap().expires;
         toast(&mut state, "パスをコピーしました");
-        archived(&mut state, "ws-plugins", Some("old failure".into()));
+        archived(
+            &mut state,
+            "ws-plugins",
+            Answer::Failed("old failure".into()),
+        );
         assert_eq!(
             state.archive.notice.as_ref().unwrap().message,
             "old failure"
@@ -1431,7 +1642,7 @@ mod tests {
     fn undo_ack_before_remove_keeps_row_and_blocks_rearchive_until_relisted() {
         let (mut state, rx) = live();
         archive(&mut state, "ws-plugins");
-        archived(&mut state, "ws-plugins", None);
+        archived(&mut state, "ws-plugins", Answer::Archived);
         let mut delayed_remove = state.workspaces.clone();
         assert!(undo(&mut state));
         handle(
@@ -1462,7 +1673,7 @@ mod tests {
         assert!(state.workspaces.iter().any(|w| w.id == "ws-plugins"));
         state.row_actions.undo = true;
         archive(&mut state, "ws-plugins");
-        archived(&mut state, "ws-plugins", None);
+        archived(&mut state, "ws-plugins", Answer::Archived);
         let notice = state.archive.toast.as_mut().unwrap();
         assert_eq!(notice.message, "ワークスペースをアーカイブしました");
         assert_eq!(UNDO_WINDOW, Duration::from_secs(6));

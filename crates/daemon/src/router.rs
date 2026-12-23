@@ -21,7 +21,7 @@ use crate::services::agent::AgentRequest;
 use crate::services::browser::BROWSER_HOST;
 use crate::services::git::requests::CheckoutMutation;
 use crate::services::plugin::PluginRequest;
-use crate::services::workspace::{ArchiveAction, WorkspaceRequest};
+use crate::services::workspace::{ArchiveAction, ArchiveChecks, WorkspaceRequest};
 
 /// Upstream `FrameTransport` byte limit for the logical outbound queue
 /// (`MAX_WEBSOCKET_MESSAGE_BYTES`: `100 * 1024 * 1024`).
@@ -615,6 +615,7 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) timeline_provider_switches: bool,
     pub(crate) terminal_chunked_replay: bool,
     pub(crate) workspace_waiting_status: bool,
+    pub(crate) workspace_archive_warnings: bool,
 }
 
 impl DeliveryCapabilities {
@@ -769,6 +770,14 @@ impl SessionContext {
 
     pub(crate) fn supports_agent_active_turn_behaviors(&self) -> bool {
         self.delivery_capabilities().agent_active_turn_behaviors
+    }
+
+    pub(crate) fn archive_checks(&self) -> ArchiveChecks {
+        if self.delivery_capabilities().workspace_archive_warnings {
+            ArchiveChecks::All
+        } else {
+            ArchiveChecks::Plugins
+        }
     }
 
     pub(crate) fn delivery_capabilities(&self) -> DeliveryCapabilities {
@@ -1397,6 +1406,7 @@ fn required_permission_for_inbound(
         SessionInboundMessage::WorkspaceRecoveryRestore(_)
         | SessionInboundMessage::WorkspaceTitleSet { .. }
         | SessionInboundMessage::ArchiveWorkspace { .. }
+        | SessionInboundMessage::WorkspaceArchiveInspect { .. }
         | SessionInboundMessage::WorkspaceArchiveUndo { .. } => {
             InboundPermissionRequirement::Any(&[
                 DaemonPermission::WorkspaceManage,
@@ -1702,6 +1712,9 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
             "workspace.label.assignment.set.request"
         }
         SessionInboundMessage::ArchiveWorkspace { .. } => "archive_workspace_request",
+        SessionInboundMessage::WorkspaceArchiveInspect { .. } => {
+            "workspace.archive.inspect.request"
+        }
         SessionInboundMessage::WorkspaceArchiveUndo { .. } => "workspace.archive.undo.request",
         SessionInboundMessage::ProjectList { .. } => "project.list.request",
         SessionInboundMessage::RestartServer { .. } => "restart_server_request",
@@ -2735,6 +2748,23 @@ fn request_handler(
                     force: force.unwrap_or(false),
                 },
             );
+        }
+        SessionInboundMessage::WorkspaceArchiveInspect {
+            workspace_ids,
+            request_id,
+        } => {
+            let results = services
+                .workspace
+                .inspect_archive(&services.agent, &workspace_ids)
+                .await;
+            ctx.send_session(SessionOutboundMessage::WorkspaceArchiveInspectResponse {
+                payload: Box::new(paseo_protocol::WorkspaceArchiveInspectResponsePayload {
+                    request_id,
+                    results,
+                    error: paseo_protocol::RequiredNullable::null(),
+                }),
+            })
+            .await;
         }
         SessionInboundMessage::WorkspaceArchiveUndo {
             workspace_id,

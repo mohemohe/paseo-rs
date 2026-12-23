@@ -1,4 +1,6 @@
-use crate::bridge::{BridgeCommand, ProjectAction, ProjectReply};
+use crate::archive_warnings;
+use crate::bridge::{BridgeCommand, ProjectAction, ProjectReply, RemoveProjectError};
+use crate::sidebar_project_menu::{blocked_warnings, removal_impact, warning_lines};
 use crate::state::host_remote_data::STALE_PROJECT_CONFIG;
 use crate::state::{ProjectEditor, ProjectScriptEdit, send_host_command};
 use crate::view::action_button;
@@ -126,18 +128,25 @@ impl State {
         server: &str,
         id: &str,
         removed: bool,
-        result: Result<(), String>,
+        result: Result<(), RemoveProjectError>,
     ) {
         if self.settings_target_server_id() != Some(server) {
             return;
         }
+        let warnings = match &result {
+            Err(RemoveProjectError::Blocked(blocked)) => {
+                warning_lines(self, &blocked_warnings(blocked.clone()))
+            }
+            _ => String::new(),
+        };
         let d = &mut self.remote_settings.project;
         if d.id == id {
             d.pending = false;
             match &result {
                 Ok(()) if removed => *d = ProjectEditor::default(),
                 Ok(()) => d.original_name = d.name.text.trim().to_owned(),
-                Err(error) => d.error = Some(error.clone()),
+                Err(RemoveProjectError::Blocked(_)) => d.remove_warnings = warnings,
+                Err(RemoveProjectError::Failed(error)) => d.error = Some(error.clone()),
             }
         }
         // The manager's sidebar subscription already receives project changes.
@@ -223,6 +232,7 @@ fn change_project(s: &mut State, remove: bool) {
         BridgeCommand::HostProjectRemove {
             server_id,
             project_id,
+            force: !d.remove_warnings.is_empty(),
         }
     } else {
         let name = d.name.text.trim();
@@ -762,11 +772,29 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
         panel.push_child(heading(tr(lang, "危険な操作")).color(t.status_danger));
         if d.confirm_remove {
             panel.push_child(heading(tr(lang, "プロジェクトを削除しますか？")));
-            panel.push_child(heading(&trf(
-                lang,
-                "「{0}」をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。",
-                &[title],
-            )));
+            panel.push_child(heading(&if state.settings_supports("workspaceArchiveWarnings") {
+                let (rows, agents) = match &state.managed_host {
+                    None => {
+                        let (rows, agents) = removal_impact(state, &d.id);
+                        (Some(rows), agents)
+                    }
+                    // The list of another host has no agents.
+                    Some(_) => {
+                        let projects = state.remote_settings.data.projects.as_ref();
+                        let rows = projects
+                            .and_then(|r| r.as_ref().ok()?.iter().find(|p| p.id == d.id))
+                            .and_then(|p| p.workspace_count);
+                        (rows, 0)
+                    }
+                };
+                archive_warnings::project_removal(lang, title, rows, agents, &d.remove_warnings)
+            } else {
+                trf(
+                    lang,
+                    "「{0}」をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。",
+                    &[title],
+                )
+            }));
             panel.push_child(
                 row()
                     .gap(8.)
@@ -777,7 +805,11 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
                         "project-cancel",
                         "キャンセル",
                         !d.pending,
-                        |s| s.remote_settings.project.confirm_remove = false,
+                        |s| {
+                            let d = &mut s.remote_settings.project;
+                            d.confirm_remove = false;
+                            d.remove_warnings.clear();
+                        },
                     )),
             );
         } else {
@@ -1276,9 +1308,39 @@ mod tests {
             rx.try_recv().unwrap(),
             BridgeCommand::HostProjectRemove {
                 server_id: "manager".into(),
-                project_id: "app".into()
+                project_id: "app".into(),
+                force: false,
             }
         );
+        // The host refused it, so confirming again forces it.
+        rt.update(|s, _| {
+            let warnings = vec![paseo_protocol::WorkspaceArchiveWarning {
+                message: "Paid server".into(),
+                ..Default::default()
+            }];
+            let blocked = vec![paseo_protocol::ProjectRemoveBlockedWorkspace {
+                workspace_id: "w".into(),
+                warnings,
+            }];
+            let result = Err(RemoveProjectError::Blocked(blocked));
+            s.apply_project_change("manager", "app", true, result);
+            s.server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("workspaceArchiveWarnings".into());
+        });
+        rt.frame(0.);
+        assert!(rt.elements().iter().any(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("w: Paid server"))
+        }));
+        rt.click("project-confirm");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectRemove { force: true, .. }
+        ));
         rt.update(|s, _| s.apply_project_change("manager", "app", true, Ok(())));
         rt.frame(0.);
         assert!(rt.find("project-name").is_none());

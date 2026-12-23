@@ -113,6 +113,7 @@ mod tunnels;
 mod usage_observations;
 mod workspace;
 mod workspace_actions;
+mod workspace_archive_warnings;
 mod workspace_base_branch;
 mod workspace_creation_progress;
 mod workspace_labels_manage;

@@ -88,7 +88,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         tool(
             "archive_workspace",
             "Archive workspace",
-            "Archive a workspace. Keep worktrees with uncommitted changes unless force is true.",
+            "Archive a workspace. If archiving would delete or interrupt something, the call fails and lists the warnings without changing anything. Report them to the user. Pass force: true only when the user agreed or the work is known to be disposable.",
             json!({
                 "workspaceId":{"type":"string","minLength":1},
                 "force":{"type":"boolean"}
@@ -438,7 +438,15 @@ async fn execute(
         "archive_workspace" => {
             let force = optional(&args, "force")?.unwrap_or(false);
             let (ids, removed, left) = service
-                .tool_archive_workspace(ctx.agent()?, id, force)
+                .tool_archive_workspace(
+                    ctx.agent()?,
+                    id,
+                    force,
+                    match scope {
+                        ToolScope::Agent(caller) => Some(caller.agent_id.clone()),
+                        _ => None,
+                    },
+                )
                 .await?;
             let mut result =
                 json!({"workspaceId":id,"archivedAgentIds":ids,"removedDirectory":removed});

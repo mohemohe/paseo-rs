@@ -1,26 +1,42 @@
 //! Project header actions on the current host.
-use crate::bridge::{BridgeCommand, ProjectAction, ProjectHeaders, ProjectReply};
+use crate::archive_warnings::{self, ArchiveWarnings};
+use crate::bridge::{
+    BridgeCommand, ProjectAction, ProjectHeaders, ProjectReply, RemoveProjectError, WorkspaceAction,
+};
 use crate::i18n::{tr, trf};
 use crate::project_icons::{self, Icons, Picker, Response};
-use crate::sidebar_model::ProjectGroup;
-use crate::state::State;
+use crate::sidebar_model::{ProjectGroup, workspace_host};
+use crate::state::{State, Workspace};
 use crate::theme::{Theme, metrics, type_scale};
 use crate::view::action_button;
 use crate::{icons, sidebar_actions, sidebar_archive, sidebar_rows};
-use paseo_protocol::ProjectIconSource;
+use paseo_protocol::{ProjectIconSource, ProjectRemoveBlockedWorkspace};
 use rune::Tx;
 use rune::{Color, El, PointerPress, col, el, icon, row, text};
 use rune::{Key, TextEdit};
 use rune_kit::TextInput;
 use rune_kit::{Dialog, Kit, Menu, MenuItem, Placement};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
+
+struct Confirmation {
+    project_id: String,
+    name: String,
+    /// What the host warned about, by workspace.
+    warnings: ArchiveWarnings,
+    /// The host refused the removal with these warnings, so confirming them forces it. A check
+    /// is not enough: the sidebar may not list every workspace of the project.
+    refused: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct ProjectActions {
     menu: Option<(String, Option<PointerPress>)>,
-    confirmation: Option<(String, String)>,
+    /// Waits for the host's check, which has this correlation key.
+    checking: Option<(String, Confirmation)>,
+    confirmation: Option<Confirmation>,
     supported: bool,
     support: Option<Receiver<ProjectHeaders>>,
     pub(crate) headers: ProjectHeaders,
@@ -29,7 +45,7 @@ pub(crate) struct ProjectActions {
     input: TextEdit,
     picker: Option<(String, Picker)>,
     saving: Option<Response>,
-    pending: Option<Receiver<Result<(), String>>>,
+    pending: Option<Receiver<Result<(), RemoveProjectError>>>,
 }
 
 impl ProjectActions {
@@ -219,7 +235,7 @@ pub(crate) fn button(
                 .disabled(!enabled)
                 .on_select(move |s: &mut State| {
                     close(s);
-                    s.row_actions.project.confirmation = Some((id.clone(), name.clone()));
+                    ask(s, id.clone(), name.clone());
                 }),
         );
     }
@@ -275,18 +291,115 @@ pub(crate) fn editor(s: &State, id: &str, kit: &Kit) -> Option<El> {
     })
 }
 
+/// The project's workspaces an archive would take, on the displayed host.
+fn workspaces<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = &'a Workspace> {
+    let displayed = crate::state::displayed_host_id(s);
+    s.workspaces.iter().filter(move |w| {
+        w.project_id == id && w.archiving_at.is_none() && workspace_host(w, &displayed) == displayed
+    })
+}
+
+/// How many workspaces and agents a removal archives on the displayed host.
+pub(crate) fn removal_impact(s: &State, id: &str) -> (usize, usize) {
+    workspaces(s, id).fold((0, 0), |(rows, agents), w| {
+        (rows + 1, agents + w.agents.len())
+    })
+}
+
+/// Asks before removing a project. A host that checks archives answers first.
+fn ask(s: &mut State, project_id: String, name: String) {
+    let ids = workspaces(s, &project_id)
+        .map(|w| w.id.clone())
+        .collect::<Vec<_>>();
+    let confirmation = Confirmation {
+        project_id,
+        name,
+        warnings: ArchiveWarnings::new(),
+        refused: false,
+    };
+    if !s.live_mode || !s.row_actions.archive_warnings || ids.is_empty() {
+        s.row_actions.project.confirmation = Some(confirmation);
+        return;
+    }
+    static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
+    let key = format!("{CHECK}{}", NEXT_CHECK.fetch_add(1, Ordering::Relaxed));
+    if sidebar_actions::send_workspace_action(
+        s,
+        WorkspaceAction::Inspect {
+            key: key.clone(),
+            workspace_ids: ids,
+        },
+    ) {
+        s.row_actions.project.checking = Some((key, confirmation));
+    } else {
+        let offline = tr(s.settings.lang(), OFFLINE);
+        sidebar_archive::toast(s, offline);
+    }
+}
+
+pub(crate) fn is_check(key: &str) -> bool {
+    key.starts_with(CHECK)
+}
+
+pub(crate) fn inspected(s: &mut State, key: &str, result: Result<ArchiveWarnings, String>) {
+    let Some((_, mut confirmation)) = s
+        .row_actions
+        .project
+        .checking
+        .take_if(|(current, _)| current == key)
+    else {
+        return;
+    };
+    match result {
+        Ok(warnings) => {
+            confirmation.warnings = warnings;
+            s.row_actions.project.confirmation = Some(confirmation);
+        }
+        Err(error) => sidebar_archive::toast(s, error),
+    }
+}
+
+pub(crate) fn blocked_warnings(blocked: Vec<ProjectRemoveBlockedWorkspace>) -> ArchiveWarnings {
+    blocked
+        .into_iter()
+        .map(|entry| (entry.workspace_id, entry.warnings))
+        .collect()
+}
+
+/// The names come from the sidebar; a workspace it does not list shows its ID.
+pub(crate) fn warning_lines(s: &State, warnings: &ArchiveWarnings) -> String {
+    archive_warnings::list(
+        s.settings.lang(),
+        warnings.iter().map(|(id, warnings)| {
+            let row = s.workspaces.iter().find(|w| &w.id == id);
+            (row.map_or(id, |w| &w.name).as_str(), warnings.as_slice())
+        }),
+    )
+}
+
 pub(crate) fn dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = s.settings.lang();
-    let Some((_, name)) = &s.row_actions.project.confirmation else {
+    let Some(confirmation) = &s.row_actions.project.confirmation else {
         return;
     };
     let pending = s.row_actions.project.pending.is_some();
     let title = tr(lang, "プロジェクトを削除しますか？");
-    let message = trf(
-        lang,
-        "\"{0}\"をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。",
-        &[name],
-    );
+    let message = if s.row_actions.archive_warnings {
+        let (rows, agents) = removal_impact(s, &confirmation.project_id);
+        archive_warnings::project_removal(
+            lang,
+            &confirmation.name,
+            Some(rows),
+            agents,
+            &warning_lines(s, &confirmation.warnings),
+        )
+    } else {
+        trf(
+            lang,
+            "\"{0}\"をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。",
+            &[&confirmation.name],
+        )
+    };
     let label = if pending {
         tr(lang, "削除中...")
     } else {
@@ -344,6 +457,8 @@ pub(crate) fn dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
 }
 
 const WAIT: Duration = Duration::from_millis(50);
+/// Tells a project's checks from the sidebar's own archive checks.
+const CHECK: &str = "project:";
 const OFFLINE: &str = "ホストが接続されていません";
 
 pub(crate) fn query_support(s: &mut State, tx: &mut Tx) {
@@ -366,7 +481,7 @@ pub(crate) fn query_support(s: &mut State, tx: &mut Tx) {
 
 fn confirm(s: &mut State, tx: &mut Tx) {
     let project = &s.row_actions.project;
-    let Some((id, _)) = &project.confirmation else {
+    let Some(confirmation) = &project.confirmation else {
         return;
     };
     if project.pending.is_some() || !project.supported {
@@ -377,7 +492,8 @@ fn confirm(s: &mut State, tx: &mut Tx) {
         && let Some(commands) = &s.bridge_commands
         && commands
             .send(BridgeCommand::RemoveProject {
-                project_id: id.clone(),
+                project_id: confirmation.project_id.clone(),
+                force: confirmation.refused,
                 reply,
             })
             .is_ok()
@@ -446,9 +562,29 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
             Err(TryRecvError::Empty) => tx.wake_after(WAIT),
             result => {
                 project.pending = None;
-                project.confirmation = None;
-                if let Err(error) = result.unwrap_or_else(|_| Err(tr(lang, OFFLINE).into())) {
-                    sidebar_archive::toast(s, error);
+                let offline = || tr(lang, OFFLINE).to_owned().into();
+                match result.unwrap_or_else(|_| Err(offline())) {
+                    Err(RemoveProjectError::Blocked(blocked)) => {
+                        if let Some(confirmation) = &mut project.confirmation {
+                            let warnings = blocked_warnings(blocked);
+                            // Ask again only about what the dialog did not show.
+                            let confirmed = !confirmation.refused
+                                && warnings
+                                    .iter()
+                                    .all(|(id, w)| confirmation.warnings.get(id) == Some(w));
+                            confirmation.warnings = warnings;
+                            confirmation.refused = true;
+                            if confirmed {
+                                confirm(s, tx);
+                            }
+                        }
+                    }
+                    result => {
+                        project.confirmation = None;
+                        if let Err(RemoveProjectError::Failed(error)) = result {
+                            sidebar_archive::toast(s, error);
+                        }
+                    }
                 }
                 changed = true;
             }
@@ -598,12 +734,17 @@ mod tests {
         rt.click("project-remove-confirm");
         assert!(rt.state.row_actions.project.pending.is_some());
         rt.update(confirm);
-        let BridgeCommand::RemoveProject { project_id, reply } = rx.try_recv().unwrap() else {
+        let BridgeCommand::RemoveProject {
+            project_id,
+            force: false,
+            reply,
+        } = rx.try_recv().unwrap()
+        else {
             panic!()
         };
         assert_eq!(project_id, "proj-awayuki");
         assert!(rx.try_recv().is_err());
-        reply.send(Err("failed".into()));
+        reply.send(Err("failed".to_owned().into()));
         rt.update(|s, tx| {
             assert!(poll(s, tx));
         });
@@ -611,6 +752,80 @@ mod tests {
         assert!(rt.find("sidebar-toast-stage").is_some());
         assert!(rt.state.row_actions.project.confirmation.is_none());
         assert!(rt.find("project-proj-awayuki").is_some());
+    }
+
+    #[test]
+    fn a_checking_host_lists_what_a_removal_loses_and_a_refusal_asks_again() {
+        let warning = |message: &str| {
+            vec![paseo_protocol::WorkspaceArchiveWarning {
+                message: message.into(),
+                ..Default::default()
+            }]
+        };
+        let (mut rt, rx) = runtime();
+        rt.state.row_actions.archive_warnings = true;
+        rt.click("project-proj-awayuki-menu-button");
+        rt.click("project-menu-remove-proj-awayuki");
+        assert!(rt.state.row_actions.project.confirmation.is_none());
+        let BridgeCommand::WorkspaceAction(WorkspaceAction::Inspect { key, workspace_ids }) =
+            rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert!(is_check(&key));
+        assert!(workspace_ids.contains(&"ws-plugins".to_owned()));
+        rt.update(|s, _| {
+            let warnings = [("ws-plugins".to_owned(), warning("Paid server"))].into();
+            inspected(s, &key, Ok(warnings));
+        });
+        rt.frame(1.0 / 60.0);
+        let shows = |rt: &Runtime<State>, text: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains(text)))
+        };
+        assert!(shows(&rt, "Paseo の worktree を削除します"));
+        assert!(shows(&rt, "：Paid server"));
+        // The host's own list decides: only shown warnings are already confirmed.
+        for (id, message, confirmed) in [
+            ("unlisted", "Agent runs", false),
+            ("ws-plugins", "Paid server", true),
+        ] {
+            rt.click("project-remove-confirm");
+            let BridgeCommand::RemoveProject {
+                force: false,
+                reply,
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            let blocked = vec![ProjectRemoveBlockedWorkspace {
+                workspace_id: id.into(),
+                warnings: warning(message),
+            }];
+            reply.send(Err(RemoveProjectError::Blocked(blocked)));
+            rt.update(|s, tx| {
+                assert!(poll(s, tx));
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(shows(&rt, "unlisted：Agent runs"), !confirmed);
+            if !confirmed {
+                assert!(rx.try_recv().is_err());
+                rt.click("project-remove-confirm");
+            }
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                BridgeCommand::RemoveProject { force: true, .. }
+            ));
+            rt.update(|s, _| {
+                s.row_actions.project.pending = None;
+                let confirmation = s.row_actions.project.confirmation.as_mut().unwrap();
+                confirmation.warnings = [("ws-plugins".to_owned(), warning("Paid server"))].into();
+                confirmation.refused = false;
+            });
+            rt.frame(1.0 / 60.0);
+        }
     }
 
     #[test]
@@ -720,7 +935,7 @@ mod tests {
         ] {
             let (reply, rx) = ProjectReply::channel();
             let SessionInboundMessage::ProjectRemove(request) =
-                sidebar.remove_project_request("second".into(), reply)
+                sidebar.remove_project_request("second".into(), false, reply)
             else {
                 panic!()
             };

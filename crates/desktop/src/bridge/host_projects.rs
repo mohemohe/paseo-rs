@@ -37,8 +37,9 @@ pub(super) async fn run(connector: &ComposerConnector, command: BridgeCommand) -
         HostProjectRemove {
             server_id,
             project_id,
+            force,
         } => {
-            let request = paseo_client::project_remove_request(&id, &project_id);
+            let request = paseo_client::project_remove_request(&id, &project_id, force);
             (server_id, project_id, request)
         }
         HostProjectConfigRead {
@@ -114,24 +115,22 @@ pub(super) async fn run(connector: &ComposerConnector, command: BridgeCommand) -
             result,
         };
     }
-    let result = response.and_then(|message| {
-        let (accepted, error) = match message {
+    let failed = tr(connector.lang.get(), "プロジェクトの変更に失敗しました");
+    let result = response
+        .map_err(RemoveProjectError::from)
+        .and_then(|message| match message {
             ProjectRenameResponse { payload } if !remove && payload.project_id == target => {
-                (payload.accepted, payload.error.0)
+                match payload.error.0 {
+                    Some(error) => Err(error.into()),
+                    None if payload.accepted => Ok(()),
+                    None => Err(failed.to_owned().into()),
+                }
             }
             ProjectRemoveResponse { payload } if remove && payload.project_id == target => {
-                (payload.accepted, payload.error.0)
+                RemoveProjectError::response(&payload, &target, failed)
             }
-            _ => return Err(tr(connector.lang.get(), UNEXPECTED).into()),
-        };
-        if let Some(error) = error {
-            Err(error)
-        } else if accepted {
-            Ok(())
-        } else {
-            Err(tr(connector.lang.get(), "プロジェクトの変更に失敗しました").into())
-        }
-    });
+            _ => Err(tr(connector.lang.get(), UNEXPECTED).to_owned().into()),
+        });
     BridgeEvent::HostProjectChanged {
         server_id,
         project_id: target,

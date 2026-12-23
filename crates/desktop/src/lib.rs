@@ -13,6 +13,7 @@ mod acp_provider_catalog;
 mod agent_profile_appearance;
 mod agent_usage;
 mod app_icon;
+mod archive_warnings;
 mod autocomplete;
 pub mod bridge;
 mod bridge_composer;

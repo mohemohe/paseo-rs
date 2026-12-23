@@ -129,12 +129,12 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("archive")
-                .about("Archive a workspace and keep any worktree with uncommitted changes")
+                .about("Archive a workspace, unless that would lose or interrupt something")
                 .arg(Arg::new("workspace-id").required(true).help("Workspace id"))
                 .arg(
                     Arg::new("force")
                         .long("force")
-                        .help("Remove the worktree even if it has uncommitted changes")
+                        .help("Archive even if checks warn, for example about uncommitted changes")
                         .action(ArgAction::SetTrue),
                 ),
         )
@@ -165,6 +165,20 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
     }
 }
 
+fn archive_blocked_message(warnings: &[paseo_protocol::WorkspaceArchiveWarning]) -> String {
+    let mut message = "Archive blocked:".to_owned();
+    for warning in warnings {
+        message.push_str("\n  - ");
+        if let Some(plugin) = &warning.plugin {
+            message.push_str(&plugin.name);
+            message.push_str(": ");
+        }
+        message.push_str(&warning.message);
+    }
+    message.push_str("\nNothing was changed. Re-run with --force to archive anyway.");
+    message
+}
+
 async fn archive(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let workspace_id = matches
         .get_one::<String>("workspace-id")
@@ -179,6 +193,12 @@ async fn archive(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
     let SessionOutboundMessage::ArchiveWorkspaceResponse { payload } = response else {
         return Err(unexpected_response("archive_workspace_response"));
     };
+    if let Some(warnings) = payload.warnings.as_ref().filter(|w| !w.is_empty()) {
+        return Err(CliError::new(
+            "WORKSPACE_ARCHIVE_BLOCKED",
+            archive_blocked_message(warnings),
+        ));
+    }
     if let Some(error) = payload.error.as_option().filter(|s| !s.is_empty()) {
         return Err(CliError::new("WORKSPACE_ARCHIVE_FAILED", error.clone()));
     }

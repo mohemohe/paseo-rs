@@ -388,10 +388,16 @@ pub fn project_rename_request(
     }))
 }
 
-pub fn project_remove_request(request_id: &str, project_id: &str) -> SessionInboundMessage {
+/// `force` archives the project's workspaces despite what the host warns about.
+pub fn project_remove_request(
+    request_id: &str,
+    project_id: &str,
+    force: bool,
+) -> SessionInboundMessage {
     SessionInboundMessage::ProjectRemove(Box::new(ProjectRemoveRequest {
         request_id: request_id.to_owned(),
         project_id: project_id.to_owned(),
+        force: force.then_some(true),
     }))
 }
 
@@ -521,6 +527,17 @@ pub fn archive_workspace_request(
     SessionInboundMessage::ArchiveWorkspace {
         workspace_id: workspace_id.to_owned(),
         force: force.then_some(true),
+        request_id: request_id.to_owned(),
+    }
+}
+
+/// What archiving these workspaces together would lose.
+pub fn workspace_archive_inspect_request(
+    request_id: &str,
+    workspace_ids: Vec<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceArchiveInspect {
+        workspace_ids,
         request_id: request_id.to_owned(),
     }
 }

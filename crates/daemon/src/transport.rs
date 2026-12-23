@@ -1224,6 +1224,10 @@ fn set_delivery_capabilities(
         workspace_waiting_status: capabilities
             .and_then(|caps| caps.extra.get("workspace_waiting_status"))
             == Some(&Value::Bool(true)),
+        workspace_archive_warnings: capabilities.and_then(|caps| {
+            caps.extra
+                .get(paseo_protocol::WORKSPACE_ARCHIVE_WARNINGS_CAPABILITY)
+        }) == Some(&Value::Bool(true)),
         agent_active_turn_behaviors: capabilities
             .and_then(|caps| caps.extra.get("agent_active_turn_behaviors"))
             == Some(&Value::Bool(true)),
@@ -1400,6 +1404,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
                 ("workspaceLabels".to_owned(), Value::Bool(true)),
                 ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
+                (
+                    paseo_protocol::WORKSPACE_ARCHIVE_WARNINGS_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
                 (
                     paseo_protocol::WORKSPACE_ARCHIVE_LIST_FEATURE.to_owned(),
                     Value::Bool(true),

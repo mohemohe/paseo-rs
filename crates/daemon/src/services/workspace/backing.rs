@@ -528,15 +528,14 @@ fn assert_clean(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Only a proven, last-reference checkout can be removed. Validate it before
-/// stopping agents, then check again at the point of removal.
-pub(super) fn preflight(
+/// The checkout that archiving this workspace deletes. None when it is not a proven Paseo
+/// worktree, or a workspace outside `removing` still uses it.
+pub(super) fn disposable_root(
     paseo_home: &Path,
     workspaces: &WorkspaceRegistry,
     workspace: &WorkspaceRecord,
-    check_clean_early: bool,
-    observed: Option<&CheckoutObservation>,
-) -> io::Result<Option<ArchiveCheckout>> {
+    removing: &[String],
+) -> io::Result<Option<PathBuf>> {
     if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
         return Ok(None);
     }
@@ -547,11 +546,26 @@ pub(super) fn preflight(
     else {
         return Ok(None);
     };
-    if workspaces.list_active()?.iter().any(|record| {
-        record.workspace_id != workspace.workspace_id && record.references_checkout(&root)
-    }) {
+    let used = workspaces.list_active()?.iter().any(|record| {
+        record.workspace_id != workspace.workspace_id
+            && !removing.contains(&record.workspace_id)
+            && record.references_checkout(&root)
+    });
+    Ok((!used).then_some(root))
+}
+
+/// Only a proven, last-reference checkout can be removed. Validate it before
+/// stopping agents, then check again at the point of removal.
+pub(super) fn preflight(
+    paseo_home: &Path,
+    workspaces: &WorkspaceRegistry,
+    workspace: &WorkspaceRecord,
+    check_clean_early: bool,
+    observed: Option<&CheckoutObservation>,
+) -> io::Result<Option<ArchiveCheckout>> {
+    let Some(root) = disposable_root(paseo_home, workspaces, workspace, &[])? else {
         return Ok(None);
-    }
+    };
     let checkout = inspect(&root, workspace)?;
     // Preserve single-workspace preflight when there is no teardown to run.
     // Defer config errors to removal so the archived checkout is retained.

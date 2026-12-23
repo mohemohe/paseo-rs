@@ -587,15 +587,19 @@ async fn auto_archive_preserves_dirty_worktree_after_first_turn() {
                     "fetch_agent_response",
                 )
                 .await;
-            if fetched["agent"]["archivedAt"].is_string() {
+            if fetched["agent"]["lastUserMessageAt"].is_string()
+                && fetched["agent"]["status"] == "idle"
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("first turn should archive the agent");
+    .expect("first turn should finish");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Shutdown waits for an archive that is running.
     daemon.shutdown().await.unwrap();
-    assert!(workspace().archived_at.as_option().is_some());
+    assert!(workspace().archived_at.as_option().is_none());
     assert_eq!(std::fs::read_to_string(file).unwrap(), "keep me");
 }

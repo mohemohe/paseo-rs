@@ -20,10 +20,12 @@ use paseo_core::workspace_provisioning::{
 use paseo_protocol::{
     ArchiveWorkspaceDirectoryLeftBehind, ArchiveWorkspaceResponsePayload, CheckoutError,
     CheckoutErrorCode, PaseoWorktreeArchiveRequestPayload, PaseoWorktreeArchiveResponsePayload,
-    PaseoWorktreeArchiveScope, RequiredNullable, SessionOutboundMessage,
-    WorkspaceArchiveUndoResponsePayload, WorkspaceUpdateKind,
+    PaseoWorktreeArchiveScope, ProjectRemoveBlockedWorkspace, RequiredNullable,
+    SessionOutboundMessage, WorkspaceArchiveUndoResponsePayload, WorkspaceArchiveWarning,
+    WorkspaceUpdateKind,
 };
 
+use super::archive_checks::{ArchiveChecks, summary};
 use super::{
     SessionContext, WorkspaceService, backing, empty_projects_from_records, iso8601_utc_now,
 };
@@ -45,6 +47,10 @@ pub(crate) enum ArchiveAction {
 struct ArchiveOptions {
     teardown_cwds: Vec<String>,
     merged_url: Option<String>,
+    /// What an archive without `force` checks. None when the caller already did.
+    checks: Option<ArchiveChecks>,
+    /// The agent that asks, which may archive the workspace it runs in.
+    actor: Option<String>,
 }
 
 #[derive(Clone)]
@@ -54,8 +60,20 @@ enum Outcome {
         removed: bool,
         left: Option<ArchiveWorkspaceDirectoryLeftBehind>,
     },
+    /// The checks found something to lose. Nothing was changed.
+    Blocked(Vec<WorkspaceArchiveWarning>),
     Canceled(String),
     Restored,
+}
+
+/// How far removing a project with its workspaces got.
+#[derive(Default)]
+pub(crate) struct ProjectRemoval {
+    pub(crate) removed: Vec<String>,
+    /// The project itself is gone.
+    pub(crate) unregistered: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) blocked: Option<Vec<ProjectRemoveBlockedWorkspace>>,
 }
 
 type Completion = Shared<BoxFuture<'static, Result<Outcome, String>>>;
@@ -81,6 +99,20 @@ impl ArchiveOperations {
             .lock()
             .expect("archive queue poisoned")
             .get(id)
+            .map(|op| op.done.clone());
+        if let Some(done) = pending {
+            let _ = done.await;
+        }
+    }
+
+    /// Waits for an undo or a recovery that is running.
+    pub(super) async fn wait_for_recovery(&self, id: &str) {
+        let pending = self
+            .pending
+            .lock()
+            .expect("archive queue poisoned")
+            .get(id)
+            .filter(|op| matches!(op.action, ArchiveAction::Undo | ArchiveAction::Recover))
             .map(|op| op.done.clone());
         if let Some(done) = pending {
             let _ = done.await;
@@ -226,8 +258,14 @@ impl ArchiveOperations {
 }
 
 impl super::WorkspaceUpdatePublisher {
-    pub(crate) async fn auto_archive_workspace(&self, agents: AgentService, id: String) {
-        self.enqueue_automatic(agents, id, None).await;
+    /// `actor` is the agent whose turn ended the workspace's work.
+    pub(crate) async fn auto_archive_workspace(
+        &self,
+        agents: AgentService,
+        id: String,
+        actor: Option<String>,
+    ) {
+        self.enqueue_automatic(agents, id, None, actor).await;
     }
 
     pub(crate) async fn enqueue_automatic(
@@ -235,6 +273,7 @@ impl super::WorkspaceUpdatePublisher {
         agents: AgentService,
         id: String,
         merged_url: Option<String>,
+        actor: Option<String>,
     ) {
         let action = if merged_url.is_some() {
             ArchiveAction::Archive { force: false }
@@ -256,6 +295,8 @@ impl super::WorkspaceUpdatePublisher {
                 action,
                 ArchiveOptions {
                     merged_url,
+                    checks: Some(ArchiveChecks::All),
+                    actor,
                     ..Default::default()
                 },
             )
@@ -268,6 +309,9 @@ impl super::WorkspaceUpdatePublisher {
                 left: Some(left), ..
             }) => {
                 tracing::warn!(workspace_id = %id, reason = %left.reason, "Auto-archive left worktree on disk")
+            }
+            Ok(Outcome::Blocked(warnings)) => {
+                tracing::warn!(workspace_id = %id, warnings = %summary(&warnings), "Skipped auto-archive because archive checks returned warnings")
             }
             _ => {}
         }
@@ -287,6 +331,7 @@ impl WorkspaceService {
             removed_agents: Some(Vec::new()),
             removed_directory: None,
             directory_left_behind: None,
+            warnings: None,
             error: RequiredNullable::null(),
         };
         let action = ArchiveAction::Archive {
@@ -294,13 +339,13 @@ impl WorkspaceService {
         };
         let inner = self.inner.clone();
         let result = async {
-            let (ids, mut cwds, removed_agents) = tokio::task::spawn_blocking(move || {
+            let (records, mut cwds, removed_agents) = tokio::task::spawn_blocking(move || {
                 let active = inner.workspaces.list_active().map_err(archive_error)?;
                 let records = archive_targets(&inner.paseo_home, active, &request)?;
                 let mut ids = Vec::new();
                 let mut cwds = Vec::new();
-                for record in records {
-                    ids.push(record.workspace_id);
+                for record in &records {
+                    ids.push(record.workspace_id.clone());
                     let cwd = normalize_path_for_identity(&record.cwd);
                     if !cwds.contains(&cwd) {
                         cwds.push(cwd);
@@ -319,10 +364,25 @@ impl WorkspaceService {
                     })
                     .map(|agent| agent.id)
                     .collect();
-                Ok::<_, CheckoutError>((ids, cwds, removed_agents))
+                Ok::<_, CheckoutError>((records, cwds, removed_agents))
             })
             .await
             .map_err(archive_error)??;
+            let ids: Vec<_> = records.iter().map(|r| r.workspace_id.clone()).collect();
+            if action == (ArchiveAction::Archive { force: false }) {
+                // Ask about all of them before the first one goes.
+                let warnings = self
+                    .archive_warnings(&agents, &records, &ids, ctx.archive_checks(), None)
+                    .await;
+                if !warnings.is_empty() {
+                    let message = summary(&warnings);
+                    response.warnings = Some(warnings);
+                    return Err(CheckoutError {
+                        code: CheckoutErrorCode::NotAllowed,
+                        message,
+                    });
+                }
+            }
             let mut removed_directory = false;
             let mut ids = ids.into_iter().peekable();
             while let Some(id) = ids.next() {
@@ -341,7 +401,10 @@ impl WorkspaceService {
                             agents: None,
                         },
                         agents.clone(),
-                        ctx.connection_id(),
+                        match ctx.archive_checks() {
+                            ArchiveChecks::All => 0,
+                            ArchiveChecks::Plugins => ctx.connection_id(),
+                        },
                         id,
                         action,
                         ArchiveOptions {
@@ -359,6 +422,7 @@ impl WorkspaceService {
                     Outcome::Canceled(_) => {
                         return Err(archive_error("Workspace archive was undone"));
                     }
+                    Outcome::Blocked(warnings) => return Err(archive_error(summary(&warnings))),
                     Outcome::Restored => unreachable!("archive joined an undo"),
                 }
             }
@@ -410,7 +474,10 @@ impl WorkspaceService {
             ctx.connection_id(),
             workspace_id.clone(),
             action,
-            ArchiveOptions::default(),
+            ArchiveOptions {
+                checks: Some(ctx.archive_checks()),
+                ..Default::default()
+            },
         );
         tokio::spawn(async move {
             let outcome = done.await;
@@ -433,6 +500,7 @@ impl WorkspaceService {
                         removed_directory: None,
                         directory_left_behind: None,
                         canceled: None,
+                        warnings: None,
                     };
                     match outcome {
                         Ok(Outcome::Archived { at, removed, left }) => {
@@ -444,6 +512,10 @@ impl WorkspaceService {
                             reply.error =
                                 RequiredNullable::value("Workspace archive was undone".to_owned());
                             reply.canceled = Some(true);
+                        }
+                        Ok(Outcome::Blocked(warnings)) => {
+                            reply.error = RequiredNullable::value(summary(&warnings));
+                            reply.warnings = Some(warnings);
                         }
                         Err(error) => reply.error = RequiredNullable::value(error),
                         Ok(Outcome::Restored) => unreachable!("archive joined an undo"),
@@ -485,11 +557,33 @@ impl WorkspaceService {
         let ArchiveOptions {
             teardown_cwds,
             merged_url,
+            checks,
+            actor,
         } = options;
         let force = matches!(action, ArchiveAction::Archive { force: true });
+        if !force && let Some(checks) = checks {
+            let warnings = self
+                .archive_warnings(
+                    agents,
+                    std::slice::from_ref(&record),
+                    &[],
+                    checks,
+                    actor.as_deref(),
+                )
+                .await;
+            if canceled.load(Ordering::Acquire) {
+                return Ok(Outcome::Canceled(iso8601_utc_now()));
+            }
+            if !warnings.is_empty() {
+                return Ok(Outcome::Blocked(warnings));
+            }
+        }
         let inner = Arc::clone(&self.inner);
         let (record, expected) = tokio::task::spawn_blocking(move || {
-            let observed = inner.git.checkout_observation(&record.cwd, connection);
+            // A client that shows warnings does not read the checkout status before it archives.
+            let observed = (checks != Some(ArchiveChecks::All))
+                .then(|| inner.git.checkout_observation(&record.cwd, connection))
+                .flatten();
             let expected = backing::preflight(
                 &inner.paseo_home,
                 &inner.workspaces,
@@ -682,6 +776,131 @@ impl WorkspaceService {
             }
         }
         result.map(|removed| (archived, removed))
+    }
+
+    /// Archives the project's workspaces, deleting their worktrees, and then the project
+    /// (upstream `archiveSet`). Stops at the first one that stays or leaves its directory.
+    pub(crate) async fn remove_project(
+        &self,
+        agents: &AgentService,
+        connection: u64,
+        project_id: &str,
+        force: bool,
+    ) -> ProjectRemoval {
+        let mut removal = ProjectRemoval::default();
+        let registry = self.inner.workspaces.clone();
+        let active = tokio::task::spawn_blocking(move || registry.list_active())
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|active| active.map_err(|e| e.to_string()));
+        let mut records = match active {
+            Ok(active) => active,
+            Err(error) => {
+                removal.error = Some(error);
+                return removal;
+            }
+        };
+        records.retain(|record| record.project_id == project_id);
+        // A nested workspace goes before the one that contains it.
+        records
+            .sort_by_key(|record| std::cmp::Reverse(Path::new(&record.cwd).components().count()));
+        let ids: Vec<_> = records.into_iter().map(|r| r.workspace_id).collect();
+        if !force {
+            let blocked: Vec<_> = self
+                .inspect_archive(agents, &ids)
+                .await
+                .into_iter()
+                .filter(|workspace| !workspace.warnings.is_empty())
+                .map(|workspace| ProjectRemoveBlockedWorkspace {
+                    workspace_id: workspace.workspace_id,
+                    warnings: workspace.warnings,
+                })
+                .collect();
+            if !blocked.is_empty() {
+                removal.block(blocked);
+                return removal;
+            }
+        }
+        let at = iso8601_utc_now();
+        self.inner
+            .archives
+            .started
+            .lock()
+            .expect("archive state poisoned")
+            .extend(ids.iter().map(|id| (id.clone(), at.clone())));
+        let publisher = self.update_publisher();
+        for id in &ids {
+            publisher.publish_agent_status(id).await;
+        }
+        for id in &ids {
+            let service = WorkspaceService {
+                agents: None,
+                inner: self.inner.clone(),
+            };
+            let outcome = self
+                .inner
+                .archives
+                .enqueue(
+                    service,
+                    agents.clone(),
+                    connection,
+                    id.clone(),
+                    ArchiveAction::Archive { force },
+                    ArchiveOptions {
+                        checks: Some(ArchiveChecks::All),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            match outcome {
+                Ok(Outcome::Archived { left, .. }) => {
+                    removal.removed.push(id.clone());
+                    removal.error = left.map(|left| {
+                        format!(
+                            "Couldn't delete {}: {}. The project was kept.",
+                            left.path, left.reason
+                        )
+                    });
+                }
+                Ok(Outcome::Blocked(warnings)) => {
+                    removal.block(vec![ProjectRemoveBlockedWorkspace {
+                        workspace_id: id.clone(),
+                        warnings,
+                    }]);
+                }
+                Ok(Outcome::Canceled(_) | Outcome::Restored) => {
+                    removal.error = Some("Workspace archive was undone".into());
+                }
+                Err(error) => removal.error = Some(error),
+            }
+            if removal.error.is_some() {
+                break;
+            }
+        }
+        {
+            let mut started = self
+                .inner
+                .archives
+                .started
+                .lock()
+                .expect("archive state poisoned");
+            for id in &ids {
+                started.remove(id);
+            }
+        }
+        for id in ids.iter().filter(|id| !removal.removed.contains(id)) {
+            publisher.publish_agent_status(id).await;
+        }
+        if removal.error.is_none() {
+            match self.unregister_project(agents, project_id).await {
+                Ok((archived, unregistered)) => {
+                    removal.removed.extend(archived);
+                    removal.unregistered = unregistered;
+                }
+                Err(error) => removal.error = Some(error),
+            }
+        }
+        removal
     }
 
     async fn finish_agent_archive(
@@ -919,6 +1138,17 @@ impl WorkspaceService {
     }
 }
 
+impl ProjectRemoval {
+    fn block(&mut self, blocked: Vec<ProjectRemoveBlockedWorkspace>) {
+        let warnings: Vec<_> = blocked
+            .iter()
+            .flat_map(|workspace| workspace.warnings.clone())
+            .collect();
+        self.error = Some(summary(&warnings));
+        self.blocked = Some(blocked);
+    }
+}
+
 fn archive_error(message: impl ToString) -> CheckoutError {
     CheckoutError {
         code: CheckoutErrorCode::Unknown,
@@ -1094,6 +1324,7 @@ impl WorkspaceService {
         agents: AgentService,
         id: &str,
         force: bool,
+        actor: Option<String>,
     ) -> Result<
         (
             Vec<String>,
@@ -1117,6 +1348,8 @@ impl WorkspaceService {
         // dirty checkout stays on disk while the workspace itself is archived.
         let options = ArchiveOptions {
             teardown_cwds: vec![normalize_path_for_identity(&record.cwd)],
+            checks: Some(ArchiveChecks::All),
+            actor,
             ..Default::default()
         };
         let service = WorkspaceService {
@@ -1137,6 +1370,11 @@ impl WorkspaceService {
             .await?
         {
             Outcome::Archived { removed, left, .. } => Ok((ids, removed, left)),
+            Outcome::Blocked(warnings) => Err(std::iter::once("Archive blocked:".to_owned())
+                .chain(warnings.iter().map(|w| format!("- {}", w.message)))
+                .chain(std::iter::once("Nothing was changed.".to_owned()))
+                .collect::<Vec<_>>()
+                .join("\n")),
             _ => Err("Workspace archive was undone".into()),
         }
     }

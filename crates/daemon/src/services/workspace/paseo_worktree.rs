@@ -257,6 +257,7 @@ impl WorkspaceService {
                 removed_agents: Some(vec![]),
                 removed_directory: None,
                 directory_left_behind: None,
+                warnings: None,
                 error: Some(unknown("Agent service unavailable")).into(),
             },
         };

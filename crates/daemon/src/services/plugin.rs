@@ -42,6 +42,7 @@ use paseo_protocol::{OtherStatusPayload, SessionEventSubscription};
 
 #[allow(dead_code)]
 mod agent_tools;
+mod archive_checks;
 #[allow(unused_imports)]
 pub(crate) use agent_tools::{
     AgentOpenRequest, AgentToolDescriptor, AgentToolResult, PluginAgentTools, PluginHookAgent,

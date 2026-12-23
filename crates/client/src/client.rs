@@ -43,7 +43,8 @@ use paseo_protocol::{
     SessionEventsSetSubscriptionRequestPayload, SessionInboundMessage, SessionOutboundMessage,
     SetAgentTimelineSubscriptionRequestPayload, SubscribeRequest, SyncCursor,
     UploadedFileAttachment, UsageListReportsRequestPayload, UsageReportEntry,
-    WORKSPACE_ARCHIVE_UNDO_FEATURE, WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE,
+    WORKSPACE_ARCHIVE_UNDO_FEATURE, WORKSPACE_ARCHIVE_WARNINGS_CAPABILITY,
+    WORKSPACE_ARCHIVE_WARNINGS_FEATURE, WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE,
     WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WorkspaceLabelListResponsePayload,
     WorkspaceLabelSyncCursor, decode_ws_outbound, encode_file_begin, encode_file_chunk,
     encode_file_end, encode_ws_inbound, is_response_message_type, read_ws_outbound_lenient,
@@ -1456,6 +1457,10 @@ impl DaemonClient {
 
     pub fn supports_workspace_mark_unread(&self) -> bool {
         server_feature(&self.server_info, WORKSPACE_MARK_UNREAD_FEATURE)
+    }
+
+    pub fn supports_workspace_archive_warnings(&self) -> bool {
+        server_feature(&self.server_info, WORKSPACE_ARCHIVE_WARNINGS_FEATURE)
     }
 
     pub fn supports_workspace_archive_undo(&self) -> bool {
@@ -3752,6 +3757,7 @@ fn default_capabilities(identity: &ClientIdentity, codecs: &[String]) -> HelloCa
         "workspace_setup_blocked",
         "workspace_setup_observation",
         "workspace_waiting_status",
+        WORKSPACE_ARCHIVE_WARNINGS_CAPABILITY,
     ] {
         extra.insert(key.to_owned(), Value::Bool(true));
     }
@@ -4049,7 +4055,7 @@ mod tests {
             Some(Duration::from_secs(300))
         );
         assert_eq!(
-            response_timeout(&crate::project_remove_request("r", "p"), default),
+            response_timeout(&crate::project_remove_request("r", "p", false), default),
             None
         );
     }

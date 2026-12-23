@@ -248,7 +248,11 @@ async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
     assert_eq!(action(ProjectAction::GetIcon), None);
 
     let (reply, result) = ProjectReply::channel();
-    send(BridgeCommand::RemoveProject { project_id, reply });
+    send(BridgeCommand::RemoveProject {
+        project_id,
+        force: false,
+        reply,
+    });
     result.recv_timeout(TIMEOUT).unwrap().unwrap();
     wait_sidebar(None);
     assert!(cwd.is_dir());
