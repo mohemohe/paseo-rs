@@ -672,9 +672,6 @@ impl AgentService {
         let target = &request.agent_id;
         let record = load_agent_record(&self.inner, target).await?;
         check_visible_agent(target, Some(&record), None)?;
-        if record.provider != "claude" {
-            return Err(format!("Unsupported provider '{}'", record.provider));
-        }
         let Some(caller) = request.source_agent_id.as_ref() else {
             // A top-level prompt is a direct client turn, not an agent queue entry.
             let behavior = request

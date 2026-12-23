@@ -273,6 +273,58 @@ async fn detach_discards_creation_notice_waiting_for_queue_space() {
     f.shutdown().await;
 }
 
+/// Answers every request, and every prompt with its own text.
+#[cfg(unix)]
+const FAKE_PI: &str = r#"
+import json, sys
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    kind = message["type"]
+    data = {"sessionId": "pi-1", "isStreaming": False,
+            "commands": [{"name": "fix", "description": "Fix it", "source": "prompt"}]}
+    send({"id": message.get("id"), "type": "response", "command": kind, "success": True, "data": data})
+    if kind == "prompt":
+        send({"type": "agent_start"})
+        send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Pi answers"}})
+        send({"type": "agent_end", "messages": []})
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_prompt_reaches_an_agent_of_another_provider() {
+    let config = json!({"agents":{"providers":{"pi":{"command":["python3","-c",FAKE_PI]}}}});
+    let mut f = Fixture::new(Some(config)).await;
+    let request = json!({"type":"agent.create.request",
+        "config":{"provider":"pi","cwd":f.cwd.path(),"title":"Worker"}});
+    let created = f.client.request(request, "agent.create.response").await;
+    assert!(created["error"].is_null(), "{created}");
+    let id = created["agent"]["id"].as_str().unwrap().to_owned();
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"ask"}),
+    )
+    .await;
+    reports(&mut f, "agent_finished", 1).await;
+    let items = timeline(&mut f, &id).await;
+    assert!(
+        items.iter().any(|item| item["text"] == "Pi answers"),
+        "{items:?}"
+    );
+    // What the agent offers is kept for when it does not run.
+    let record = std::fs::read_dir(f.home.path().join("agents"))
+        .unwrap()
+        .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).into_iter().flatten())
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .find(|text| text.contains(&id) && text.contains("lastCommands"))
+        .unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["lastCommands"][0]["name"], "fix", "{record}");
+    f.shutdown().await;
+}
+
 #[tokio::test]
 async fn full_queue_retries_with_the_same_subscription_id() {
     let mut f = Fixture::new(None).await;

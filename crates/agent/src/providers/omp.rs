@@ -12,6 +12,7 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
@@ -21,13 +22,15 @@ use crate::translator::ObservedUsageWindow;
 use super::common::{
     STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
     new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
-    turn_completed, turn_started,
+    turn_canceled, turn_started,
 };
 use super::extension_file::ExtensionFile;
+use super::live_turn::{StopSender, Stopped, end_stopped, end_turn, now_ms, report_stats};
 use super::manifest::OMP_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
+use super::turn_metrics::TurnMeter;
 
 mod host_tools;
 
@@ -45,6 +48,9 @@ struct OmpSharedState {
     commands: Vec<AgentSlashCommand>,
     pending_ui: HashMap<String, String>,
     replies: ReplyStream,
+    meter: TurnMeter,
+    /// The last reply, for an end that does not repeat it.
+    last_reply: Value,
     active_turn_id: Option<String>,
 }
 
@@ -56,6 +62,7 @@ pub struct OmpAgentSession {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
+    stops: StopSender,
     capabilities: AgentCapabilityFlags,
     host_tools: Option<Arc<HostTools>>,
     /// OMP can read it again when it reloads its extensions.
@@ -160,6 +167,8 @@ impl OmpAgentSession {
                     .map(|host| host.identities())
                     .unwrap_or_default(),
             ),
+            meter: TurnMeter::new(true),
+            last_reply: Value::Null,
             active_turn_id: None,
         }));
 
@@ -167,8 +176,28 @@ impl OmpAgentSession {
         let tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
         let (host_bg, rpc_bg) = (host_tools.clone(), rpc.clone());
+        let rpc_stats = Arc::downgrade(&rpc);
+        let (stops, mut stops_rx): (StopSender, _) = mpsc::unbounded_channel();
         let bg_task = tokio::spawn(async move {
-            while let Some(msg) = incoming_rx.recv().await {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    Some(msg) = incoming_rx.recv() => msg,
+                    Some((turn_id, done)) = stops_rx.recv() => {
+                        let mut st = lock(&shared_bg);
+                        if st.active_turn_id.as_ref() == Some(&turn_id) {
+                            st.active_turn_id = None;
+                            st.process_state = ClaudeProcessState::Ready {
+                                session_id: st.session_id.clone(),
+                            };
+                            let turn_id = Some(turn_id);
+                            let _ = tx_bg.send(turn_canceled(&provider_bg, turn_id, "interrupted"));
+                        }
+                        let _ = done.send(());
+                        continue;
+                    }
+                    else => break,
+                };
                 match msg {
                     JsonlRpcIncoming::Event(ev) => {
                         if let Some(host) = &host_bg
@@ -176,7 +205,11 @@ impl OmpAgentSession {
                         {
                             continue;
                         }
-                        handle_omp_event(&provider_bg, &ev, &shared_bg, &tx_bg);
+                        if let Some(ended) = handle_omp_event(&provider_bg, &ev, &shared_bg, &tx_bg)
+                        {
+                            let last_reply = lock(&shared_bg).meter.last_reply();
+                            report_stats(&provider_bg, ended, last_reply, &rpc_stats, &tx_bg);
+                        }
                     }
                     JsonlRpcIncoming::Exited { exit_code, .. } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -199,6 +232,7 @@ impl OmpAgentSession {
             events_rx,
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
+            stops,
             capabilities: default_provider_capabilities(),
             host_tools,
             _extension: extension,
@@ -276,6 +310,8 @@ impl OmpAgentSession {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id = Some(turn_id.clone());
             st.replies.reset();
+            st.meter.begin(now_ms());
+            st.last_reply = Value::Null;
             st.process_state = ClaudeProcessState::InTurn {
                 session_id: st.session_id.clone(),
             };
@@ -301,11 +337,21 @@ impl OmpAgentSession {
             })
     }
 
+    pub fn set_image_store(&mut self, store: ProviderImageStore) {
+        lock(&self.shared).replies.images = Some(store);
+    }
+
     pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
-        let _ = self
+        let turn_id = lock(&self.shared).active_turn_id.clone();
+        let aborted = self
             .rpc
             .request(json!({ "type": "abort" }), Duration::from_secs(10))
             .await;
+        if aborted.is_ok()
+            && let Some(turn_id) = turn_id
+        {
+            end_stopped(&self.stops, turn_id).await;
+        }
         Ok(ClaudeInterruptReceipt::default())
     }
 
@@ -688,18 +734,23 @@ fn parse_omp_commands(data: &Value) -> Vec<AgentSlashCommand> {
         .collect()
 }
 
+fn lock(shared: &Mutex<OmpSharedState>) -> std::sync::MutexGuard<'_, OmpSharedState> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Returns the id of a turn that the event completed.
 fn handle_omp_event(
     provider: &str,
     ev: &Value,
     shared: &Arc<Mutex<OmpSharedState>>,
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) {
+) -> Option<Option<String>> {
     let event_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-    let items = shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .replies
-        .items(ev);
+    let items = {
+        let mut st = lock(shared);
+        st.meter.observe(ev, now_ms());
+        st.replies.items(ev)
+    };
     for item in items {
         let _ = tx.send(timeline_event(provider, item));
     }
@@ -724,7 +775,7 @@ fn handle_omp_event(
                 .unwrap_or("")
                 .to_owned();
             if ui_id.is_empty() {
-                return;
+                return None;
             }
             let method = ev
                 .get("method")
@@ -755,23 +806,49 @@ fn handle_omp_event(
                 ev.clone(),
             ));
         }
+        "message_end" if ev["message"]["role"] == "assistant" => {
+            lock(shared).last_reply = ev["message"].clone();
+        }
         "agent_end" | "agent_settled" => {
-            let will_retry = ev
-                .get("willRetry")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if will_retry {
-                return;
+            // A queued continuation or background work still belongs to the turn.
+            if ev["willRetry"] == true || ev["isTerminal"] == false {
+                return None;
             }
-            let turn_id = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let tid = st.active_turn_id.take();
-                st.process_state = ClaudeProcessState::Ready {
-                    session_id: st.session_id.clone(),
-                };
-                tid
+            let mut st = lock(shared);
+            if st.active_turn_id.is_none()
+                && !matches!(st.process_state, ClaudeProcessState::InTurn { .. })
+            {
+                return None;
+            }
+            let last_reply = std::mem::take(&mut st.last_reply);
+            let mut messages = ev["messages"].clone();
+            let replied = messages.as_array().is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message["role"] == "assistant")
+            });
+            if !replied {
+                // OMP can end a cycle of extension notices before the prompt's own turn.
+                if last_reply.is_null() {
+                    return None;
+                }
+                messages = json!([last_reply]);
+            }
+            let turn_id = st.active_turn_id.take();
+            st.process_state = ClaudeProcessState::Ready {
+                session_id: st.session_id.clone(),
             };
-            let _ = tx.send(turn_completed(provider, turn_id));
+            let event = end_turn(
+                provider,
+                turn_id.clone(),
+                &messages,
+                Stopped::Aborted,
+                &mut st.meter,
+            );
+            drop(st);
+            let completed = matches!(event, AgentStreamEvent::TurnCompleted { .. });
+            let _ = tx.send(event);
+            return completed.then_some(turn_id);
         }
         "thinking_level_changed" => {
             if let Some(level) = ev.get("level").and_then(Value::as_str) {
@@ -783,4 +860,5 @@ fn handle_omp_event(
         }
         _ => {}
     }
+    None
 }

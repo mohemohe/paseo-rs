@@ -71,6 +71,20 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The capabilities, modes and slash commands of an agent.
+    async fn offers(&mut self, id: &Value) -> (Value, Value, Value) {
+        let fetch = json!({"type":"fetch_agent_request","agentId":id});
+        let agent = self.client.request(fetch, "fetch_agent_response").await["agent"].take();
+        let list = json!({"type":"list_commands_request","agentId":id});
+        let mut listed = self.client.request(list, "list_commands_response").await;
+        assert!(listed["error"].is_null(), "{listed}");
+        (
+            agent["capabilities"].clone(),
+            agent["availableModes"].clone(),
+            listed["commands"].take(),
+        )
+    }
+
     async fn new() -> Self {
         Self::with_command(fake_claude::find().expect("fake Claude")).await
     }
@@ -398,10 +412,16 @@ async fn a_derived_claude_lists_imports_and_resumes_its_own_sessions() {
     // The second prompt goes to the session as the live agent stored it.
     for restart in [false, true] {
         if restart {
+            let running = f.offers(id).await;
+            assert!(!running.1.as_array().unwrap().is_empty(), "{running:?}");
+            assert_eq!(running.0["supportsRewindConversation"], true);
             f.daemon.shutdown().await.unwrap();
             f.daemon = start(f.home.path()).await;
             f.client = Client::connect(&f.daemon, None).await;
             fs::remove_file(f.record.join("argv.json")).unwrap();
+            // The stopped agent offers what its session did, without starting it.
+            assert_eq!(f.offers(id).await, running);
+            assert!(!f.record.join("argv.json").exists());
         }
         let ack = f
             .client

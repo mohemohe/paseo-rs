@@ -1149,7 +1149,17 @@ impl AgentService {
                 return Ok(live.slash_commands.clone());
             }
             if record.provider != "claude" {
-                return Err("Agent does not support listing commands".into());
+                if let Some(commands) = stored_list(record.last_commands.as_ref()) {
+                    return Ok(commands);
+                }
+                ensure_agent_session(self.inner.clone(), id)
+                    .await
+                    .map_err(|error| error.client_message())?;
+                let state = self.inner.state.lock().await;
+                let live = state.live.get(id);
+                return Ok(live
+                    .map(|live| live.slash_commands.clone())
+                    .unwrap_or_default());
             }
             // Inspect the project without resuming an inactive conversation.
             PathBuf::from(record.cwd)
@@ -6883,7 +6893,9 @@ async fn launch_non_claude(
             .await
             .map(ProviderSession::Plugin);
     }
-    ProviderSession::start_non_claude(spec).await
+    let mut session = ProviderSession::start_non_claude(spec).await?;
+    session.set_image_store(config::provider_image_store(&inner.paseo_home));
+    Ok(session)
 }
 
 fn claude_root(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
@@ -7369,30 +7381,76 @@ fn claude_live_capabilities() -> AgentCapabilityFlags {
     }
 }
 
-/// Publishes and stores what the session can do now. A provider can start to save a session
-/// only once it was prompted.
-async fn note_capabilities(inner: &AgentServiceInner, agent_id: &str, session: &ProviderSession) {
-    if session.is_claude() {
+fn stored_list<T: serde::de::DeserializeOwned>(values: Option<&Vec<Value>>) -> Option<Vec<T>> {
+    let values = values?.iter().cloned();
+    values
+        .map(|value| serde_json::from_value(value).ok())
+        .collect()
+}
+
+/// Publishes what the session can do and offers now, and stores it for when the agent does not
+/// run. A provider can start to save a session only once it was prompted.
+async fn note_session(inner: &AgentServiceInner, agent_id: &str, session: &ProviderSession) {
+    if session.provider_id() == "claude" {
         return;
     }
     let capabilities = session.capabilities();
-    let Ok(Value::Object(flags)) = serde_json::to_value(&capabilities) else {
+    let mut commands = session.list_commands();
+    let mut names = HashSet::new();
+    commands.retain(|command| names.insert(command.name.clone()));
+    // The modes of a session that has not named its own.
+    let default_modes = if session.is_claude() {
+        config::claude_modes()
+    } else {
+        let provider = resolve_provider(inner, session.provider_id()).await;
+        let provider = provider.ok().flatten();
+        provider.map_or_else(Vec::new, |provider| provider.default_modes)
+    };
+    let mut modes = Vec::new();
+    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.capabilities = Some(capabilities.clone());
+        live.slash_commands.clone_from(&commands);
+        if live.modes.is_empty() {
+            live.modes = default_modes;
+        }
+        modes.clone_from(&live.modes);
+    }
+    let (Ok(Value::Object(flags)), Ok(Value::Array(modes)), Ok(Value::Array(commands))) = (
+        serde_json::to_value(capabilities),
+        serde_json::to_value(modes),
+        serde_json::to_value(commands),
+    ) else {
         return;
     };
-    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-        live.capabilities = Some(capabilities);
-    }
     let storage = inner.storage.clone();
     let id = agent_id.to_owned();
-    let stored = tokio::task::spawn_blocking(move || match storage.get(&id)? {
-        Some(record) if record.last_capabilities.as_ref() != Some(&flags) => storage
-            .update_with(&id, |record| record.last_capabilities = Some(flags))
-            .map(|_| ()),
-        _ => Ok(()),
+    let stored = tokio::task::spawn_blocking(move || {
+        let Some(record) = storage.get(&id)? else {
+            return Ok(());
+        };
+        // A session that has named no modes leaves those of the last one.
+        let modes = if modes.is_empty() {
+            record.last_available_modes.clone()
+        } else {
+            Some(modes)
+        };
+        let (flags, commands) = (Some(flags), Some(commands));
+        if record.last_capabilities == flags
+            && record.last_available_modes == modes
+            && record.last_commands == commands
+        {
+            return Ok(());
+        }
+        let update = storage.update_with(&id, |record| {
+            record.last_capabilities = flags;
+            record.last_available_modes = modes;
+            record.last_commands = commands;
+        });
+        update.map(|_| ())
     })
     .await;
     if let Ok(Err(error)) = stored {
-        eprintln!("Failed to store the capabilities of agent {agent_id}: {error}");
+        eprintln!("Failed to store what the session of agent {agent_id} offers: {error}");
     }
 }
 
@@ -7490,7 +7548,7 @@ fn snapshot_from_record_with_live(
     let available_modes = if record.provider == "claude" {
         config::claude_modes()
     } else {
-        Vec::new()
+        stored_list(record.last_available_modes.as_ref()).unwrap_or_default()
     };
     AgentSnapshot {
         id: record.id.clone(),
@@ -7830,7 +7888,7 @@ async fn process_session_event(
         return SessionEventOutcome::Continue;
     };
     if terminal || matches!(event, AgentStreamEvent::ThreadStarted { .. }) {
-        note_capabilities(&inner, agent_id, session).await;
+        note_session(&inner, agent_id, session).await;
     }
     let mut settled = messaging::SettledTerminal::default();
     if terminal {
@@ -7914,7 +7972,7 @@ async fn monitor_session(
     let mut slash_commands = None;
     let mut accepting_commands = true;
     if let Some(inner) = inner.upgrade() {
-        note_capabilities(&inner, &agent_id, &session).await;
+        note_session(&inner, &agent_id, &session).await;
     }
     loop {
         // A relaunch replaces the session and its channel.
@@ -7943,11 +8001,9 @@ async fn monitor_session(
                     provider_work::forward_account_usage(&inner, &agent_id, usage);
                     continue;
                 }
-                Some(updated) = async { slash_commands.as_mut()?.recv().await } => {
-                    if let Some(inner) = inner.upgrade()
-                        && let Some(live) = inner.state.lock().await.live.get_mut(&agent_id)
-                    {
-                        live.slash_commands = updated;
+                Some(_) = async { slash_commands.as_mut()?.recv().await } => {
+                    if let Some(inner) = inner.upgrade() {
+                        note_session(&inner, &agent_id, &session).await;
                     }
                     continue;
                 }

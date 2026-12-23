@@ -17,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
@@ -467,6 +468,7 @@ struct OpenCodeSharedState {
     closed_parts: HashSet<String>,
     reasoning_parts: HashSet<String>,
     user_messages: HashSet<String>,
+    images: Option<ProviderImageStore>,
 }
 
 /// Live OpenCode HTTP + SSE agent session.
@@ -543,6 +545,7 @@ impl OpenCodeAgentSession {
             closed_parts: HashSet::new(),
             reasoning_parts: HashSet::new(),
             user_messages: HashSet::new(),
+            images: None,
         }));
 
         let target_sse = target.clone();
@@ -720,6 +723,11 @@ impl OpenCodeAgentSession {
             });
         }
         Ok(turn_id)
+    }
+
+    pub fn set_image_store(&mut self, store: ProviderImageStore) {
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.images = Some(store);
     }
 
     pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
@@ -1201,6 +1209,17 @@ fn handle_opencode_event(
             if let Some(event) = part_event(provider, &part) {
                 let _ = tx.send(event);
             }
+            // OpenCode can report a finished call again, but its images show once.
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if part["type"] == "tool"
+                && part["state"]["status"] == "completed"
+                && let Some(id) = part["id"].as_str()
+                && st.closed_parts.insert(id.to_owned())
+            {
+                for item in import::attached_images(&part, st.images.as_ref()) {
+                    let _ = tx.send(timeline_event(provider, item));
+                }
+            }
         }
         "message.updated" => {
             let info = &props["info"];
@@ -1317,6 +1336,11 @@ mod tests {
 
     #[test]
     fn a_reply_adds_only_new_text_and_never_the_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let uid = std::os::unix::fs::MetadataExt::uid(&home.path().metadata().unwrap());
+        #[cfg(not(unix))]
+        let uid = 0;
         let shared = Arc::new(Mutex::new(OpenCodeSharedState {
             process_state: ClaudeProcessState::Ready { session_id: None },
             session_id: None,
@@ -1329,6 +1353,9 @@ mod tests {
             closed_parts: HashSet::new(),
             reasoning_parts: HashSet::new(),
             user_messages: HashSet::new(),
+            images: Some(ProviderImageStore::new(home.path(), uid, |_| {
+                Ok("shot".to_owned())
+            })),
         }));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let part = |id: &str, message: &str, kind: &str, text: &str, end: Value| {
@@ -1342,6 +1369,11 @@ mod tests {
                 "sessionID": "s", "messageID": "m2", "partID": id, "field": "text", "delta": text,
             }})
         };
+        let shot = json!({"type": "message.part.updated", "properties": {"part": {
+            "id": "p4", "callID": "c", "messageID": "m2", "sessionID": "s", "type": "tool",
+            "tool": "shot", "state": {"status": "completed", "input": {}, "output": "", "attachments": [
+                {"mime": "image/png", "url": "data:image/png;base64,iVBORw0KGgo="}]},
+        }}});
         let message = |id: &str, role: &str| {
             json!({"type": "message.updated", "properties": {
                 "info": {"id": id, "role": role, "sessionID": "s"},
@@ -1359,6 +1391,8 @@ mod tests {
             delta("p3", "lo"),
             part("p3", "m2", "text", "Hello.", json!(2)),
             part("p3", "m2", "text", "Hello.", json!(2)),
+            shot.clone(),
+            shot,
         ] {
             handle_opencode_event("opencode", "s", &event, &shared, &tx);
         }
@@ -1366,6 +1400,11 @@ mod tests {
         while let Ok(AgentStreamEvent::Timeline { item, .. }) = rx.try_recv() {
             items.push(*item);
         }
+        let shown = items.split_off(4);
+        let images = shown.iter().filter(|item| {
+            matches!(item, AgentTimelineItem::AssistantMessage { text, .. } if text.contains("shot.png"))
+        });
+        assert_eq!((shown.len(), images.count()), (3, 1), "{shown:?}");
         let chunk = |text: &str| assistant_chunk(text.into(), Some("m2".into()));
         assert_eq!(
             items,

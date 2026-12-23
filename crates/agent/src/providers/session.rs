@@ -516,8 +516,13 @@ impl ProviderSession {
     }
 
     pub fn set_image_store(&mut self, store: ProviderImageStore) {
-        if let Self::Claude { inner, .. } = self {
-            inner.set_image_store(store);
+        match self {
+            Self::Claude { inner, .. } => inner.set_image_store(store),
+            Self::Codex(s) => s.set_image_store(store),
+            Self::OpenCode(s) => s.set_image_store(store),
+            Self::Pi(s) => s.set_image_store(store),
+            Self::Omp(s) => s.set_image_store(store),
+            _ => {}
         }
     }
 

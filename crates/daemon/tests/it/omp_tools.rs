@@ -22,7 +22,7 @@ for line in sys.stdin:
     kind, data = message["type"], {}
     if kind == "host_tool_result":
         send({"type": "tool_execution_end", "toolCallId": "c", "toolName": "list_agents", "result": message["result"]})
-        send({"type": "agent_end"})
+        send({"type": "agent_end", "messages": [{"role": "assistant", "stopReason": "stop"}]})
         continue
     if kind == "negotiate_protocol":
         data = {"protocolVersion": 2}

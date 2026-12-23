@@ -11,8 +11,8 @@ use super::super::import::{
 };
 use super::super::manifest::ResolvedProviderConfig;
 use super::*;
+use crate::SessionHistoryEntry;
 use crate::provider_image::{Image, file_markdown};
-use crate::{ProviderImageStore, SessionHistoryEntry};
 
 /// Most threads belong to other directories, so a filtered listing looks further.
 const MIN_DIRECTORY_WINDOW: usize = 50;
@@ -245,7 +245,10 @@ fn rows(
         .collect()
 }
 
-fn timeline_items(item: &Value, images: Option<&ProviderImageStore>) -> Vec<AgentTimelineItem> {
+pub(super) fn timeline_items(
+    item: &Value,
+    images: Option<&ProviderImageStore>,
+) -> Vec<AgentTimelineItem> {
     let id = || text(&item["id"]).unwrap_or_else(new_id);
     let mapped = match item["type"].as_str() {
         Some("userMessage") => {

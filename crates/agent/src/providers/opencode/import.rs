@@ -9,8 +9,8 @@ use super::super::import::{
 };
 use super::super::manifest::ResolvedProviderConfig;
 use super::*;
+use crate::SessionHistoryEntry;
 use crate::provider_image::Image;
-use crate::{ProviderImageStore, SessionHistoryEntry};
 
 const MIN_DIRECTORY_WINDOW: usize = 50;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -202,7 +202,7 @@ fn history(
     rows
 }
 
-fn attached_images<'a>(
+pub(super) fn attached_images<'a>(
     part: &'a Value,
     images: Option<&'a ProviderImageStore>,
 ) -> impl Iterator<Item = AgentTimelineItem> + 'a {

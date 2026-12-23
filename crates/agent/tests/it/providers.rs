@@ -2,15 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use paseo_agent::ClaudePromptInput;
 use paseo_agent::providers::{
     AcpAgentSession, AcpFlavor, CodexAgentSession, MuseAgentSession, OmpAgentSession,
     OpenCodeAgentSession, PiAgentSession, ProviderKind, ProviderLaunchSpec,
 };
+use paseo_agent::{ClaudePromptInput, ProviderImageStore};
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
 use serde_json::{Value, json};
 
@@ -117,6 +117,10 @@ for line in sys.stdin:
     elif method == "turn/start":
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "turn-1"}}})
         send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr-1", "turn": {"id": "turn-1"}}})
+        shot = {"type": "mcpToolCall", "id": "call-1", "server": "s", "tool": "shot", "status": "completed", "result": {"content": [
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}]}}
+        send({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {**shot, "status": "inProgress", "result": None}}})
+        send({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": shot}})
         send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "msg-1", "delta": "hello "}})
         send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "msg-1", "delta": "from codex"}})
         send({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "msg-1", "text": "hello from codex."}}})
@@ -126,6 +130,7 @@ for line in sys.stdin:
     let mut s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
     s.mcp_servers = mcp_servers();
     let mut session = CodexAgentSession::start(s).await.unwrap();
+    session.set_image_store(image_store(dir.path()));
     assert_eq!(session.session_id().as_deref(), Some("thr-1"));
     let params: Value =
         serde_json::from_slice(&fs::read(dir.path().join("start.json")).unwrap()).unwrap();
@@ -141,7 +146,13 @@ for line in sys.stdin:
         .await
         .unwrap();
 
-    assert_eq!(reply!(session), "hello from codex.");
+    let reply = reply!(session);
+    let (image, text) = reply.trim_start().split_once("\n\n").unwrap();
+    assert!(
+        image.starts_with("![") && image.contains("image.png"),
+        "{image}"
+    );
+    assert_eq!(text, "hello from codex.");
     session.close().await.unwrap();
 }
 
@@ -507,7 +518,9 @@ for line in sys.stdin:
         send({"type": "agent_start"})
         send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "hello "}})
         send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "from jsonl."}})
-        send({"type": "agent_end"})
+        send({"type": "agent_end", "messages": [{"role": "assistant", "stopReason": "stop"}]})
+    else:
+        send({"id": rid, "type": "response", "command": mtype, "success": True, "data": {}})
 "#,
     );
 
@@ -751,6 +764,166 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 sys.stdin.read()
 "#;
 
+/// Answers each prompt with the turn it names, the way Pi (`--settles`) or OMP ends it.
+const TIMED_TURNS: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+settles = "--settles" in sys.argv
+if not settles:
+    send({"type": "ready", "protocolVersion": 2})
+stopped = {"stopReason": "aborted", "errorMessage": "Request was aborted"}
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind, data = msg["type"], {}
+    if kind == "abort" and settles:
+        stopped = {"role": "assistant", "stopReason": "error", "errorMessage": "This operation was aborted"}
+        send({"type": "agent_end", "willRetry": False, "messages": [stopped]})
+        send({"type": "agent_settled"})
+    if kind == "negotiate_protocol":
+        data = {"protocolVersion": 2}
+    elif kind == "get_state":
+        data = {"sessionId": "s", "isStreaming": False}
+    elif kind == "get_session_stats":
+        data = {"tokens": {"input": 1200, "output": 30, "cacheRead": 800}, "cost": 0.5, "toolCalls": 1,
+                "contextUsage": {"tokens": 2000, "contextWindow": 200000}}
+    send({"id": msg["id"], "type": "response", "command": kind, "success": True, "data": data})
+    if kind != "prompt":
+        continue
+    reply = {"role": "assistant", "model": "m", "stopReason": "stop", "timestamp": 1000,
+             "durationMs": 2000, "duration": 2000, "content": [],
+             "usage": {"input": 100, "output": 20, "cacheRead": 300, "cacheWrite": 0, "cost": {"total": 0.25}}}
+    if msg["message"] == "fail":
+        reply |= {"stopReason": "error", "errorMessage": "Overloaded"}
+    elif msg["message"] == "stop":
+        reply |= stopped
+    send({"type": "agent_start"})
+    if msg["message"] == "silent":
+        continue
+    if not settles:
+        send({"type": "agent_end", "messages": [{"role": "custom", "content": "notice"}]})
+        send({"type": "agent_start"})
+    send({"type": "turn_start"})
+    send({"type": "tool_execution_start", "toolCallId": "t", "toolName": "shot", "args": {}})
+    time.sleep(0.12)
+    send({"type": "tool_execution_end", "toolCallId": "t", "toolName": "shot", "result": {"content": [
+        {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}]}})
+    send({"type": "message_start", "message": {"role": "assistant"}})
+    send({"type": "message_end", "message": reply})
+    if settles and msg["message"] == "stop":
+        continue
+    if settles:
+        send({"type": "agent_end", "willRetry": False, "messages": [reply]})
+        send({"type": "agent_settled"})
+    else:
+        send({"type": "agent_end", "isTerminal": False})
+        send({"type": "agent_end"})
+"#;
+
+fn image_store(home: &Path) -> ProviderImageStore {
+    let uid = fs::metadata(home).unwrap().uid();
+    ProviderImageStore::new(home, uid, |_| Ok("image".to_owned()))
+}
+
+macro_rules! timed_turns {
+    ($session:expr, $dir:expr) => {{
+        let mut session = $session;
+        session.set_image_store(image_store($dir));
+        let mut ends = Vec::new();
+        for prompt in ["silent", "fail", "stop", "work"] {
+            session
+                .send_prompt(ClaudePromptInput::Text(prompt.into()))
+                .await
+                .unwrap();
+            if matches!(prompt, "silent" | "stop") {
+                session.interrupt().await.unwrap();
+            }
+            let mut images = 0;
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), session.next_event())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match event {
+                    AgentStreamEvent::Timeline { item, .. } => {
+                        images += usize::from(matches!(
+                            &*item,
+                            AgentTimelineItem::AssistantMessage { text, .. } if text.contains("![")
+                        ));
+                    }
+                    AgentStreamEvent::TurnFailed { error, .. } => {
+                        ends.push(error);
+                        break;
+                    }
+                    AgentStreamEvent::TurnCanceled { reason, .. } => {
+                        ends.push(reason);
+                        break;
+                    }
+                    AgentStreamEvent::TurnCompleted { metrics, .. } => {
+                        let rows = metrics.unwrap().into_iter();
+                        let rows = rows.filter(|row| row.label != "Elapsed" && row.label != "TTFT");
+                        ends.extend(rows.map(|row| format!("{}={}", row.label, row.value)));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(images, usize::from(prompt != "silent"), "{prompt}");
+        }
+        let mut session_rows = Vec::new();
+        while session_rows.is_empty() {
+            let event = tokio::time::timeout(Duration::from_secs(5), session.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                AgentStreamEvent::UsageUpdated { usage, .. } => {
+                    assert_eq!(usage.context_window_used_tokens, Some(2000.));
+                }
+                AgentStreamEvent::SessionMetricsUpdated { metrics, .. } => {
+                    session_rows = metrics;
+                }
+                event => panic!("{event:?}"),
+            }
+        }
+        let session_rows = session_rows.into_iter();
+        ends.extend(session_rows.map(|row| format!("{}={}", row.label, row.value)));
+        assert!(ends[6].starts_with("Tool time=0."), "{ends:?}");
+        ends.remove(6);
+        assert_eq!(
+            ends,
+            [
+                "interrupted",
+                "Overloaded (stopReason=error)",
+                "interrupted",
+                "Model=m",
+                "Speed=~10 tok/s",
+                "Model time=2.0s",
+                "Tokens=100 ↑ · 20 ↓",
+                "Cache=75%",
+                "Cost=$0.250",
+                "Tokens=1.2K ↑ · 30 ↓",
+                "Cache (last reply)=75%",
+                "Cost=$0.500",
+                "Tool calls=1",
+            ]
+        );
+    }};
+}
+
+#[tokio::test]
+async fn pi_and_omp_measure_their_turns_and_tell_how_they_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(dir.path(), "timed", TIMED_TURNS);
+    let args = &["--settles"];
+    let pi = spec("pi", ProviderKind::Pi, script.clone(), args, dir.path());
+    timed_turns!(PiAgentSession::start(pi).await.unwrap(), dir.path());
+    let omp = spec("omp", ProviderKind::Omp, script, &[], dir.path());
+    timed_turns!(OmpAgentSession::start(omp).await.unwrap(), dir.path());
+}
+
 /// Calls each of Paseo's tools once a prompt arrives, then lets the last call hang and stops it.
 const OMP_WITH_HOST_TOOLS: &str = r#"#!/usr/bin/env python3
 import json, sys
@@ -770,7 +943,7 @@ def call_next():
     stdio = next(tool["name"] for tool in tools if tool["name"].startswith("mcp_stdio"))
     send({"type": "host_tool_call", "id": "hung", "toolCallId": "hung", "toolName": stdio, "arguments": {"hang": True}})
     send({"type": "host_tool_cancel", "id": "x", "targetId": "hung"})
-    send({"type": "agent_end"})
+    send({"type": "agent_end", "messages": [{"role": "assistant", "stopReason": "stop"}]})
 for line in sys.stdin:
     msg = json.loads(line)
     kind, data = msg["type"], {}

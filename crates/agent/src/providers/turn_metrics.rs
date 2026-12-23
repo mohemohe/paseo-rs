@@ -1,5 +1,7 @@
-//! Turn metrics replayed from a transcript whose replies each carry their usage and timing, as
-//! Pi's and Oh My Pi's do (upstream `providers/turn-metrics.ts`, `pi/metrics.ts`, `omp/metrics.ts`).
+//! Turn metrics of providers whose replies each carry their usage and timing, live or replayed from
+//! a transcript, as Pi's and Oh My Pi's do (upstream `providers/turn-metrics.ts`, `pi/metrics.ts`, `omp/metrics.ts`).
+
+use std::collections::HashMap;
 
 use paseo_protocol::{AgentMetric, AgentMetricTone};
 use serde_json::Value;
@@ -10,11 +12,13 @@ const MIN_SPEED_DURATION_MS: f64 = 100.0;
 /// A faster rate comes from a bad timestamp, not a fast model.
 const MAX_TOKENS_PER_SECOND: f64 = 5000.0;
 
+/// Uncached input, output, cache reads and cache writes.
+pub(super) type Tokens = [f64; 4];
+
 /// One model request. A missing field is one the provider did not record.
 struct Step {
     model: Option<String>,
-    /// Uncached input, output, cache reads and cache writes.
-    tokens: Option<[f64; 4]>,
+    tokens: Option<Tokens>,
     cost: Option<f64>,
     duration: Option<f64>,
     ttft: Option<f64>,
@@ -93,9 +97,141 @@ impl ReplayedTurns {
         self.turn
             .take()
             .filter(|turn| turn.finished && !turn.unclear)
-            .map(measure)
+            .map(|turn| {
+                let ended_at = turn.steps.last().and_then(|step| step.ended_at);
+                measure(turn, ended_at)
+            })
             .unwrap_or_default()
     }
+}
+
+/// Measures a live turn (upstream `TurnMeter` and `PiFirstTokenTimer`), on the clock of the events.
+#[derive(Default)]
+pub(super) struct TurnMeter {
+    omp: bool,
+    turn: Turn,
+    running: HashMap<String, f64>,
+    /// When the request of the next reply went out, and when its first content came.
+    request: Option<(f64, Option<f64>)>,
+    last_reply: Option<Tokens>,
+}
+
+impl TurnMeter {
+    pub(super) fn new(omp: bool) -> Self {
+        Self {
+            omp,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn begin(&mut self, now: f64) {
+        self.turn = Turn {
+            started_at: Some(now),
+            ..Turn::default()
+        };
+        self.running.clear();
+        self.request = None;
+    }
+
+    pub(super) fn observe(&mut self, event: &Value, now: f64) {
+        let is_reply = event["message"]["role"] == "assistant";
+        match event["type"].as_str().unwrap_or_default() {
+            "turn_start" => self.request = Some((now, None)),
+            "message_start" if is_reply => {
+                self.request.get_or_insert((now, None));
+            }
+            "message_update" => {
+                let update = &event["assistantMessageEvent"];
+                let content = matches!(
+                    update["type"].as_str(),
+                    Some("text_start" | "thinking_start" | "toolcall_start")
+                ) || update["delta"]
+                    .as_str()
+                    .is_some_and(|delta| !delta.is_empty());
+                if let Some((_, first)) = &mut self.request
+                    && content
+                {
+                    first.get_or_insert(now);
+                }
+            }
+            "message_end" if is_reply => {
+                let mut step = step(&event["message"], self.omp);
+                if let Some((sent, Some(first))) = self.request.take()
+                    && !self.omp
+                {
+                    step.ttft = Some(first - sent);
+                }
+                self.last_reply = step.tokens;
+                self.turn.started_at.get_or_insert(now);
+                self.turn.steps.push(step);
+            }
+            "tool_execution_start" => {
+                self.turn.started_at.get_or_insert(now);
+                if let Some(id) = event["toolCallId"].as_str() {
+                    self.running.insert(id.to_owned(), now);
+                }
+            }
+            "tool_execution_end" => {
+                let started = event["toolCallId"]
+                    .as_str()
+                    .and_then(|id| self.running.remove(id));
+                if let Some(started) = started {
+                    self.turn.tool_runs.push((started, now));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn finish(&mut self, now: f64) -> Vec<AgentMetric> {
+        self.running.clear();
+        self.request = None;
+        measure(std::mem::take(&mut self.turn), Some(now))
+    }
+
+    pub(super) fn last_reply(&self) -> Option<Tokens> {
+        self.last_reply
+    }
+}
+
+/// The totals the provider counts itself, which survive the compactions of a transcript (upstream
+/// `piSessionMetrics` and `ompSessionMetrics`).
+pub(super) fn session_metrics(stats: &Value, last_reply: Option<Tokens>) -> Vec<AgentMetric> {
+    let count = |value: &Value| number(value).unwrap_or_default();
+    let tokens = &stats["tokens"];
+    let mut rows = Vec::new();
+    rows.extend(tokens_metric(
+        count(&tokens["input"]),
+        count(&tokens["output"]),
+    ));
+    rows.extend(last_reply.and_then(|tokens| cache_metric("Cache (last reply)", tokens)));
+    let cost = number(&stats["cost"]).filter(|cost| *cost > 0.0);
+    rows.extend(cost.map(|cost| metric("Cost", format_cost(cost))));
+    for (label, key) in [
+        ("Tool calls", "toolCalls"),
+        ("Premium requests", "premiumRequests"),
+    ] {
+        let value = number(&stats[key]).filter(|value| *value > 0.0);
+        rows.extend(value.map(|value| metric(label, value.to_string())));
+    }
+    rows
+}
+
+fn tokens_metric(input: f64, output: f64) -> Option<AgentMetric> {
+    (input + output > 0.0).then(|| {
+        let value = format!("{} ↑ · {} ↓", format_tokens(input), format_tokens(output));
+        metric("Tokens", value)
+    })
+}
+
+fn cache_metric(label: &str, [input, _, read, write]: Tokens) -> Option<AgentMetric> {
+    let prompt = input + read + write;
+    (prompt > 0.0).then(|| {
+        let percent = (read / prompt * 100.0).round();
+        let mut cache = metric(label, format!("{percent}%"));
+        cache.tone = (percent >= 50.0).then_some(AgentMetricTone::Ok);
+        cache
+    })
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -142,7 +278,7 @@ fn total(steps: &[Step], read: impl Fn(&Step) -> Option<f64>) -> Option<f64> {
     steps.iter().map(read).sum()
 }
 
-fn measure(turn: Turn) -> Vec<AgentMetric> {
+fn measure(turn: Turn, ended_at: Option<f64>) -> Vec<AgentMetric> {
     let steps = &turn.steps;
     let Some(last) = steps.last() else {
         return Vec::new();
@@ -169,7 +305,7 @@ fn measure(turn: Turn) -> Vec<AgentMetric> {
     }
     let elapsed = turn
         .started_at
-        .zip(last.ended_at)
+        .zip(ended_at)
         .map(|(start, end)| end - start)
         .filter(|elapsed| *elapsed >= 0.0);
     let tools = (!turn.unrecorded_tools)
@@ -194,20 +330,9 @@ fn measure(turn: Turn) -> Vec<AgentMetric> {
     if steps.len() > 1 {
         rows.push(metric("Steps", steps.len().to_string()));
     }
-    if let Some([input, output, read, write]) = tokens {
-        if input + output > 0.0 {
-            rows.push(metric(
-                "Tokens",
-                format!("{} ↑ · {} ↓", format_tokens(input), format_tokens(output)),
-            ));
-        }
-        let prompt = input + read + write;
-        if prompt > 0.0 {
-            let percent = (read / prompt * 100.0).round();
-            let mut cache = metric("Cache", format!("{percent}%"));
-            cache.tone = (percent >= 50.0).then_some(AgentMetricTone::Ok);
-            rows.push(cache);
-        }
+    if let Some(tokens) = tokens {
+        rows.extend(tokens_metric(tokens[0], tokens[1]));
+        rows.extend(cache_metric("Cache", tokens));
     }
     if let Some(cost) = total(steps, |step| step.cost).filter(|cost| *cost > 0.0) {
         rows.push(metric("Cost", format_cost(cost)));

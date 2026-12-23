@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use paseo_protocol::{AgentTimelineItem, McpToolIdentity, ToolCallDetail, ToolCallStatus};
 use serde_json::{Value, json};
 
-use super::common::{map_tool_detail, new_id, reasoning_item, tool_call_item};
+use super::common::{assistant_message, map_tool_detail, new_id, reasoning_item, tool_call_item};
+
+use crate::ProviderImageStore;
+use crate::provider_image::Image;
 
 pub(crate) fn assistant_chunk(text: String, message_id: Option<String>) -> AgentTimelineItem {
     AgentTimelineItem::AssistantMessage { text, message_id }
@@ -79,6 +82,8 @@ pub(crate) struct ReplyStream {
     calls: HashMap<String, Value>,
     /// The MCP tools behind the names of tools that Paseo runs for the session.
     bridged: HashMap<String, McpToolIdentity>,
+    /// Where the images that tools return go.
+    pub(crate) images: Option<ProviderImageStore>,
 }
 
 impl ReplyStream {
@@ -90,7 +95,11 @@ impl ReplyStream {
     }
 
     pub(crate) fn reset(&mut self) {
-        *self = Self::new(std::mem::take(&mut self.bridged));
+        *self = Self {
+            bridged: std::mem::take(&mut self.bridged),
+            images: self.images.take(),
+            ..Self::default()
+        };
     }
 
     /// The timeline items `event` adds.
@@ -121,8 +130,18 @@ impl ReplyStream {
                 items
             }
             "agent_end" | "agent_settled" => self.finish_message(None),
-            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
-                vec![self.tool_call(event)]
+            "tool_execution_start" | "tool_execution_update" => vec![self.tool_call(event)],
+            "tool_execution_end" => {
+                let blocks = event["result"]["content"].as_array();
+                let images = blocks
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|block| Image::from_block(block)?.markdown(self.images.as_ref()))
+                    .map(assistant_message)
+                    .collect::<Vec<_>>();
+                let mut items = vec![self.tool_call(event)];
+                items.extend(images);
+                items
             }
             _ => Vec::new(),
         }

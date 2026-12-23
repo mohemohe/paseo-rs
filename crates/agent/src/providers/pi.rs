@@ -12,6 +12,7 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
@@ -21,12 +22,14 @@ use crate::translator::ObservedUsageWindow;
 use super::common::{
     STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
     new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
-    turn_completed, turn_started,
+    turn_canceled, turn_started,
 };
 use super::extension_file::ExtensionFile;
+use super::live_turn::{StopSender, Stopped, end_stopped, end_turn, now_ms, report_stats};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
+use super::turn_metrics::TurnMeter;
 
 mod mcp;
 
@@ -44,6 +47,11 @@ struct PiSharedState {
     commands: Vec<AgentSlashCommand>,
     pending_ui: HashMap<String, String>,
     replies: ReplyStream,
+    meter: TurnMeter,
+    /// What `agent_end` brought, while Pi may still go on with the turn.
+    ended: Value,
+    /// The user stopped the running turn.
+    interrupting: bool,
     active_turn_id: Option<String>,
 }
 
@@ -55,6 +63,7 @@ pub struct PiAgentSession {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
+    stops: StopSender,
     capabilities: AgentCapabilityFlags,
     /// Pi can read them again when it reloads its extensions.
     _files: Vec<ExtensionFile>,
@@ -309,17 +318,44 @@ impl PiAgentSession {
             commands,
             pending_ui: HashMap::new(),
             replies: ReplyStream::default(),
+            meter: TurnMeter::new(false),
+            ended: Value::Null,
+            interrupting: false,
             active_turn_id: None,
         }));
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
+        let rpc_stats = Arc::downgrade(&rpc);
+        let (stops, mut stops_rx): (StopSender, _) = mpsc::unbounded_channel();
         let bg_task = tokio::spawn(async move {
-            while let Some(msg) = incoming_rx.recv().await {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    Some(msg) = incoming_rx.recv() => msg,
+                    Some((turn_id, done)) = stops_rx.recv() => {
+                        let mut st = lock(&shared_bg);
+                        if st.active_turn_id.as_ref() == Some(&turn_id) {
+                            st.active_turn_id = None;
+                            st.process_state = ClaudeProcessState::Ready {
+                                session_id: st.session_id.clone(),
+                            };
+                            let turn_id = Some(turn_id);
+                            let _ = tx_bg.send(turn_canceled(&provider_bg, turn_id, "interrupted"));
+                        }
+                        let _ = done.send(());
+                        continue;
+                    }
+                    else => break,
+                };
                 match msg {
                     JsonlRpcIncoming::Event(ev) => {
-                        handle_pi_event(&provider_bg, &ev, &shared_bg, &tx_bg);
+                        if let Some(ended) = handle_pi_event(&provider_bg, &ev, &shared_bg, &tx_bg)
+                        {
+                            let last_reply = lock(&shared_bg).meter.last_reply();
+                            report_stats(&provider_bg, ended, last_reply, &rpc_stats, &tx_bg);
+                        }
                     }
                     JsonlRpcIncoming::Exited { exit_code, .. } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -342,6 +378,7 @@ impl PiAgentSession {
             events_rx,
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
+            stops,
             capabilities: AgentCapabilityFlags {
                 supports_mcp_servers: supports_mcp,
                 ..default_provider_capabilities()
@@ -421,6 +458,9 @@ impl PiAgentSession {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id = Some(turn_id.clone());
             st.replies.reset();
+            st.meter.begin(now_ms());
+            st.ended = Value::Null;
+            st.interrupting = false;
             st.process_state = ClaudeProcessState::InTurn {
                 session_id: st.session_id.clone(),
             };
@@ -452,11 +492,26 @@ impl PiAgentSession {
             })
     }
 
+    pub fn set_image_store(&mut self, store: ProviderImageStore) {
+        lock(&self.shared).replies.images = Some(store);
+    }
+
     pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
-        let _ = self
+        let turn_id = {
+            let mut st = lock(&self.shared);
+            st.interrupting = matches!(st.process_state, ClaudeProcessState::InTurn { .. });
+            st.active_turn_id.clone()
+        };
+        let aborted = self
             .rpc
             .request(json!({ "type": "abort" }), Duration::from_secs(10))
             .await;
+        if aborted.is_ok()
+            && let Some(turn_id) = turn_id
+        {
+            end_stopped(&self.stops, turn_id).await;
+        }
+        lock(&self.shared).interrupting = false;
         Ok(ClaudeInterruptReceipt::default())
     }
 
@@ -734,18 +789,23 @@ fn parse_pi_commands(data: &Value) -> Vec<AgentSlashCommand> {
         .collect()
 }
 
+fn lock(shared: &Mutex<PiSharedState>) -> std::sync::MutexGuard<'_, PiSharedState> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Returns the id of a turn that the event completed.
 fn handle_pi_event(
     provider: &str,
     ev: &Value,
     shared: &Arc<Mutex<PiSharedState>>,
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) {
+) -> Option<Option<String>> {
     let event_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-    let items = shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .replies
-        .items(ev);
+    let items = {
+        let mut st = lock(shared);
+        st.meter.observe(ev, now_ms());
+        st.replies.items(ev)
+    };
     for item in items {
         let _ = tx.send(timeline_event(provider, item));
     }
@@ -770,7 +830,7 @@ fn handle_pi_event(
                 .unwrap_or("")
                 .to_owned();
             if ui_id.is_empty() {
-                return;
+                return None;
             }
             let method = ev
                 .get("method")
@@ -802,22 +862,30 @@ fn handle_pi_event(
             ));
         }
         "agent_end" | "agent_settled" => {
-            let will_retry = ev
-                .get("willRetry")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if will_retry {
-                return;
+            let mut st = lock(shared);
+            if st.active_turn_id.is_none()
+                && !matches!(st.process_state, ClaudeProcessState::InTurn { .. })
+            {
+                return None;
             }
-            let turn_id = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let tid = st.active_turn_id.take();
-                st.process_state = ClaudeProcessState::Ready {
-                    session_id: st.session_id.clone(),
-                };
-                tid
+            if event_type == "agent_end" {
+                st.ended = ev["messages"].clone();
+                // A Pi that says whether it retries also says when it settled.
+                if ev["willRetry"].is_boolean() {
+                    return None;
+                }
+            }
+            let messages = std::mem::take(&mut st.ended);
+            let turn_id = st.active_turn_id.take();
+            st.process_state = ClaudeProcessState::Ready {
+                session_id: st.session_id.clone(),
             };
-            let _ = tx.send(turn_completed(provider, turn_id));
+            let stopped = Stopped::Requested(std::mem::take(&mut st.interrupting));
+            let event = end_turn(provider, turn_id.clone(), &messages, stopped, &mut st.meter);
+            drop(st);
+            let completed = matches!(event, AgentStreamEvent::TurnCompleted { .. });
+            let _ = tx.send(event);
+            return completed.then_some(turn_id);
         }
         "thinking_level_changed" => {
             if let Some(level) = ev.get("level").and_then(Value::as_str) {
@@ -829,4 +897,5 @@ fn handle_pi_event(
         }
         _ => {}
     }
+    None
 }

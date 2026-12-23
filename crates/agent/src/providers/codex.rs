@@ -13,6 +13,7 @@ use paseo_protocol::{
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
+use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
@@ -59,6 +60,7 @@ struct CodexSharedState {
     plan_mode: Option<bool>,
     pending_permissions: HashMap<String, PendingCodexRequest>,
     texts: StreamedText,
+    images: Option<ProviderImageStore>,
 }
 
 /// Live Codex app-server agent session.
@@ -183,6 +185,7 @@ impl CodexAgentSession {
             plan_mode,
             pending_permissions: HashMap::new(),
             texts: StreamedText::default(),
+            images: None,
         }));
 
         let shared_bg = shared.clone();
@@ -359,6 +362,11 @@ impl CodexAgentSession {
             };
         }
         Ok(turn_id)
+    }
+
+    pub fn set_image_store(&mut self, store: ProviderImageStore) {
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.images = Some(store);
     }
 
     pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
@@ -956,7 +964,23 @@ fn handle_codex_notification(
         }
         "item/started" | "item/completed" => {
             let completed = method == "item/completed";
-            if let Some(item) = params.get("item")
+            // Only a finished item has its images.
+            if completed
+                && let Some(item) = params.get("item")
+                && matches!(
+                    item["type"].as_str(),
+                    Some("imageView" | "imageGeneration" | "mcpToolCall")
+                )
+            {
+                let images = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .images
+                    .clone();
+                for item in import::timeline_items(item, images.as_ref()) {
+                    let _ = tx.send(timeline_event(provider, item));
+                }
+            } else if let Some(item) = params.get("item")
                 && let Some(mapped) = map_codex_item(item, completed)
                 && let Some(mapped) = unsent_part(item, mapped, completed, shared)
             {
