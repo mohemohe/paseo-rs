@@ -53,7 +53,11 @@ for line in sys.stdin:
         continue
     result = {}
     if method == "initialize":
-        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True,
+            "sessionCapabilities": {"list": {}}}}
+    elif method == "session/list":
+        result = {"sessions": [{"sessionId": session, "cwd": root + "/project", "title": "Saved work",
+            "updatedAt": "2026-12-01T00:00:00.000Z"}]}
     elif method == "session/new":
         result = {"sessionId": session, **state}
     elif method == "session/load":
@@ -75,6 +79,9 @@ for line in sys.stdin:
                 "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"},
                     {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}})
             continue
+        if text == "upgrade":
+            state["configOptions"][0]["currentValue"] = "large"
+            update({"sessionUpdate": "config_option_update", "configOptions": state["configOptions"]})
         say("You said ")
         say(text)
         result = {"stopReason": "end_turn"}
@@ -501,6 +508,58 @@ async fn a_workspace_only_catalog_is_listed_in_the_snapshot() {
     assert_eq!(models(&global), ["extra"]);
     let listed = entry(&mut client, &f.cwd).await;
     assert_eq!(models(&listed), ["small", "large", "extra"]);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_sessions_are_listed_imported_and_follow_the_models_the_agent_picks() {
+    let f = Fixture::new(true);
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let list = json!({"type": "fetch_recent_provider_sessions_request", "cwd": f.cwd});
+    let listed = client
+        .request(list.clone(), "fetch_recent_provider_sessions_response")
+        .await;
+    let handle = r#"plugin:{"version":1,"data":{"sessionId":"saved-1"}}"#;
+    let entry = &listed["entries"][0];
+    assert_eq!(entry["providerId"], "example-acp", "{listed}");
+    assert_eq!(entry["providerHandleId"], handle);
+    assert_eq!(entry["title"], "Saved work");
+
+    let imported = client
+        .request(
+            json!({"type": "import_agent_request", "providerId": "example-acp",
+                "providerHandleId": handle, "cwd": f.cwd}),
+            "status",
+        )
+        .await;
+    assert_eq!(imported["status"], "agent_resumed", "{imported}");
+    assert_eq!(imported["agent"]["model"], "small", "{imported}");
+    let id = &imported["agentId"];
+    let saved = [
+        ("user_message", "old prompt"),
+        ("assistant_message", "old answer"),
+    ];
+    assert_eq!(messages(&mut client, id).await, said(&saved));
+    let listed = client
+        .request(list, "fetch_recent_provider_sessions_response")
+        .await;
+    assert_eq!(listed["entries"], json!([]), "{listed}");
+
+    prompt(&mut client, id, "upgrade").await;
+    wait_for_agent(&mut client, id, |agent| {
+        agent["status"] == "idle" && agent["model"] == "large"
+    })
+    .await;
+    assert_eq!(
+        messages(&mut client, id).await[2..],
+        said(&[
+            ("user_message", "upgrade"),
+            ("assistant_message", "You said upgrade")
+        ])
+    );
     drop(client);
     daemon.shutdown().await.unwrap();
 }

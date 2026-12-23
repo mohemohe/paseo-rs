@@ -192,6 +192,8 @@ pub(crate) fn rewrite_event_provider(
         | AgentStreamEvent::AttentionRequired { provider, .. }
         | AgentStreamEvent::UsageUpdated { provider, .. }
         | AgentStreamEvent::ModeChanged { provider, .. }
+        | AgentStreamEvent::SessionConfigChanged { provider, .. }
+        | AgentStreamEvent::SessionMetricsUpdated { provider, .. }
         | AgentStreamEvent::ProviderSubagentUpserted { provider, .. }
         | AgentStreamEvent::ProviderSubagentTimeline { provider, .. }
         | AgentStreamEvent::BackgroundWorkChanged { provider, .. } => {

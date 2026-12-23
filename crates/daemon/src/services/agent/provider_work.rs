@@ -146,6 +146,27 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
             }
             (vec![], true)
         }
+        AgentStreamEvent::SessionConfigChanged { config, .. } => {
+            if let Err(error) = config::sync_session_config(inner, id, *config).await {
+                eprintln!("Failed to persist the session config of {id}: {error}");
+            }
+            return;
+        }
+        AgentStreamEvent::SessionMetricsUpdated { mut metrics, .. } => {
+            turn_metrics::sanitize(&mut metrics, None);
+            let (storage, update_id) = (inner.storage.clone(), id.to_owned());
+            let stored = tokio::task::spawn_blocking(move || {
+                let metrics = serde_json::from_value(serde_json::to_value(metrics)?)?;
+                storage.update_with(&update_id, |record| record.session_metrics = Some(metrics))
+            })
+            .await;
+            match stored {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => eprintln!("Failed to store the metrics of {id}: {error}"),
+                Err(error) => eprintln!("Failed to store the metrics of {id}: {error}"),
+            }
+            (vec![], true)
+        }
         AgentStreamEvent::ProviderSubagentUpserted { provider, subagent } => (
             child_store(&inner).await.upsert(id, provider, subagent),
             false,

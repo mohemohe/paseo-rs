@@ -6390,6 +6390,8 @@ async fn all_providers(
     tokio::task::spawn_blocking(move || {
         let overrides = read_provider_overrides(&home)?;
         let mut registry = read_provider_registry(&home)?;
+        // Every use of a provider goes to the plugin that registered its id first.
+        let mut seen = HashSet::new();
         let plugins: Vec<_> = registered
             .into_iter()
             .filter(|(_, provider)| {
@@ -6400,6 +6402,7 @@ async fn all_providers(
                 !builtin
                     && configured.is_none_or(|configured| configured.extends.is_none())
                     && (configured.is_some() || provider.requires_configuration != Some(true))
+                    && seen.insert(provider.id.clone())
             })
             .map(|(plugin_id, metadata)| PluginProvider {
                 config: plugin_provider_config(&metadata, overrides.get(&metadata.id)),
@@ -6686,7 +6689,13 @@ async fn start_non_claude_for_record(
         system_prompt: (!sys_prompt.is_empty()).then_some(sys_prompt),
         provider_options: options,
         mcp_servers,
-        resume_session_id,
+        resume_session_id: match provider.kind {
+            // A removed plugin leaves its agents to the daemon's own ACP client.
+            ProviderKind::GenericAcp => {
+                resume_session_id.map(paseo_agent::providers::bare_session_id)
+            }
+            _ => resume_session_id,
+        },
         native_handle,
         disallowed_tools: provider.disallowed_tools.clone(),
     };
@@ -7829,9 +7838,10 @@ async fn handle_session_command(
         }
         SessionCommand::Retire(request) => {
             if let Some(request) = request {
-                if request
-                    .try_close(&inner, agent_id, commands, || session.can_stop_runtime())
-                    .await
+                if session.confirm_can_stop_runtime().await
+                    && request
+                        .try_close(&inner, agent_id, commands, || session.can_stop_runtime())
+                        .await
                 {
                     config::retire_provider(inner.clone(), agent_id, session).await;
                     idle_runtime_cleanup::publish_closed(inner, agent_id).await;

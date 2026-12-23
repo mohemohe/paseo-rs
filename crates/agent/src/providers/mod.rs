@@ -35,7 +35,8 @@ pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog};
 pub use pi::{PiAgentSession, discover_pi_catalog, pi_agent_dir};
 pub use plugin::{
-    PLUGIN_CAPABILITIES, PLUGIN_PROTOCOL_VERSION, PluginAgentSession, PluginConnection, PluginInput,
+    PLUGIN_CAPABILITIES, PLUGIN_PROTOCOL_VERSION, PluginAgentSession, PluginConnection,
+    PluginInput, bare_session_id, list_plugin_sessions, read_plugin_session,
 };
 pub use session::{
     ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,

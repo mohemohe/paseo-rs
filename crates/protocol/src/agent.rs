@@ -2058,6 +2058,18 @@ pub struct ProviderBackgroundTask {
     pub can_stop: bool,
 }
 
+/// What a provider reports about its session's settings.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSessionConfig {
+    pub model: Option<String>,
+    pub mode_id: Option<String>,
+    pub thinking_option_id: Option<String>,
+    /// The options that changed. `null` returns an option to the provider's default.
+    pub options: ProviderOptions,
+    pub controls: Vec<AgentOptionControl>,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum AgentStreamEvent {
@@ -2187,6 +2199,18 @@ pub enum AgentStreamEvent {
         current_mode_id: Option<String>,
         available_modes: Vec<AgentMode>,
     },
+    /// The settings a provider session now runs with, which it can change by itself.
+    #[serde(rename = "session_config_changed")]
+    SessionConfigChanged {
+        provider: String,
+        config: Box<ProviderSessionConfig>,
+    },
+    /// Replaces the metrics shown for the session.
+    #[serde(rename = "session_metrics_updated")]
+    SessionMetricsUpdated {
+        provider: String,
+        metrics: Vec<AgentMetric>,
+    },
     #[serde(rename = "provider_subagent_upserted")]
     ProviderSubagentUpserted {
         provider: String,
@@ -2212,6 +2236,8 @@ impl AgentStreamEvent {
             self,
             Self::UsageUpdated { .. }
                 | Self::ModeChanged { .. }
+                | Self::SessionConfigChanged { .. }
+                | Self::SessionMetricsUpdated { .. }
                 | Self::ProviderSubagentUpserted { .. }
                 | Self::ProviderSubagentTimeline { .. }
                 | Self::BackgroundWorkChanged { .. }

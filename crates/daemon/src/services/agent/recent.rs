@@ -3,8 +3,9 @@ use super::*;
 use crate::router::iso8601_utc_from_unix_ms;
 use crate::services::workspace::iso8601_to_unix_ms;
 use paseo_agent::providers::{
-    ImportListOptions, ImportableSession, find_builtin_def, list_importable_sessions,
-    session_import_needs_cli, supports_session_import,
+    ImportListOptions, ImportableSession, bare_session_id, find_builtin_def,
+    list_importable_sessions, list_plugin_sessions, session_import_needs_cli,
+    supports_session_import,
 };
 use paseo_agent::{PersistedSession, list_persisted_sessions};
 use paseo_core::paths::{last_path_segment, normalize_path_for_identity};
@@ -91,7 +92,8 @@ impl AgentService {
             filtered_already_imported_count: None,
             provider_errors: None,
         };
-        let mut providers = provider_registry(&self.inner).await.map_err(failed)?;
+        let (mut providers, plugins) = all_providers(&self.inner).await.map_err(failed)?;
+        providers.extend(plugins.into_iter().map(|plugin| plugin.config));
         providers.retain(|provider| {
             provider.enabled
                 && (provider.id == "claude" || supports_session_import(provider.kind))
@@ -220,6 +222,14 @@ async fn list_provider(
     provider: &ResolvedProviderConfig,
     options: &ImportListOptions,
 ) -> Result<Vec<ImportableSession>, String> {
+    if provider.kind == ProviderKind::Plugin {
+        // Upstream offers no sessions of a provider that is not installed.
+        if plugin_provider_launch(provider).is_err() {
+            return Ok(Vec::new());
+        }
+        let connection = connect_plugin_provider(inner, provider).await?;
+        return list_plugin_sessions(&provider.id, connection, options).await;
+    }
     if provider.kind != ProviderKind::Claude {
         if session_import_needs_cli(provider.kind)
             && let Some(program) = provider.program()
@@ -275,7 +285,8 @@ struct Imported {
 
 impl Imported {
     fn add(&mut self, handle: &StoredHandle) {
-        let key = |id: &str| (handle.provider.clone(), id.to_owned());
+        // An agent from before its provider became a plugin has the bare id.
+        let key = |id: &str| (handle.provider.clone(), bare_session_id(id.to_owned()));
         self.sessions.insert(key(&handle.session_id));
         if let Some(native) = handle.native_id() {
             self.native.insert(key(native));
@@ -283,7 +294,7 @@ impl Imported {
     }
 
     fn contains(&self, provider: &str, id: &str) -> bool {
-        let key = (provider.to_owned(), id.to_owned());
+        let key = (provider.to_owned(), bare_session_id(id.to_owned()));
         self.sessions.contains(&key) || self.native.contains(&key)
     }
 }

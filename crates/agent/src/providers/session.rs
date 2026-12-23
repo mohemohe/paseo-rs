@@ -453,6 +453,14 @@ impl ProviderSession {
         }
     }
 
+    /// Asks the provider itself, when it can tell more than [`Self::can_stop_runtime`].
+    pub async fn confirm_can_stop_runtime(&self) -> bool {
+        match self {
+            Self::Plugin(s) => s.confirm_can_stop_runtime().await,
+            _ => self.can_stop_runtime(),
+        }
+    }
+
     pub fn uses_daemon_login(&self) -> bool {
         match self {
             Self::Claude { inner, .. } => inner.uses_daemon_login(),

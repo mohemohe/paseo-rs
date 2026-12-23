@@ -3,17 +3,19 @@
 //! The daemon connects to the provider inside the plugin's host process and hands the
 //! connection over as a [`PluginConnection`]; this adapter speaks the provider protocol on it.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use paseo_protocol::{
-    AgentCapabilityFlags, AgentMode, AgentPermissionResponse, AgentSlashCommand, AgentStreamEvent,
-    AgentTimelineItem, SlashCommandKind,
+    AgentCapabilityFlags, AgentMode, AgentOptionControl, AgentPermissionResponse,
+    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, ProviderSessionConfig,
+    ProviderSubagentState, ProviderSubagentStatus, SlashCommandKind,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::SessionHistoryEntry;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::{ClaudePromptBlock, ClaudePromptInput};
@@ -23,6 +25,7 @@ use super::common::{
     default_provider_capabilities, drain_into_buffer, mode_changed, new_id, turn_canceled,
     turn_completed, turn_failed, turn_started,
 };
+use super::import::{ImportListOptions, ImportableSession, ImportedSession};
 use super::session::ProviderLaunchSpec;
 
 /// The provider protocol version Paseo speaks.
@@ -34,14 +37,19 @@ pub const PLUGIN_CAPABILITIES: &[&str] = &[
     "prompt.command",
     "prompt.image",
     "prompt.steer",
+    "session.can_stop_runtime",
     "session.configure",
+    "session.list",
+    "session.metrics",
     "session.persistence",
+    "session.subsession",
     "permission",
     "timeline.plugin",
 ];
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+const CAN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// ACP providers whose agents stored a bare session id: those that became plugins upstream, and
 /// the others that paseo-rs also runs itself while their plugin is not there.
@@ -56,11 +64,32 @@ pub struct PluginInput {
 /// A live connection to a plugin provider. Dropping `inputs` closes it; `events` ends when the
 /// provider or its plugin is gone.
 pub struct PluginConnection {
+    /// What the provider chose from [`PLUGIN_CAPABILITIES`].
+    pub capabilities: Vec<String>,
     pub inputs: mpsc::UnboundedSender<PluginInput>,
     pub events: mpsc::UnboundedReceiver<Value>,
 }
 
-type Settled = oneshot::Sender<Result<(), String>>;
+/// Gets the event that answered a request.
+type Settled = oneshot::Sender<Result<Value, String>>;
+
+/// The kind and text each streamed item had, because providers send the whole text every time.
+type Texts = HashMap<String, (String, String)>;
+
+/// A session the provider opened under the agent's own.
+#[derive(Default)]
+struct Child {
+    texts: Texts,
+    /// How its latest turn ended, so that closing it does not report it as completed.
+    outcome: Option<ProviderSubagentStatus>,
+}
+
+/// The conversation a session replays while it opens.
+#[derive(Default)]
+struct Replay {
+    items: Vec<(Value, Option<String>)>,
+    positions: HashMap<String, usize>,
+}
 
 struct Shared {
     provider: String,
@@ -72,8 +101,14 @@ struct Shared {
     capabilities: Vec<String>,
     persistence: Option<String>,
     commands: Vec<AgentSlashCommand>,
-    /// The provider still reads options from the deprecated `settings`.
-    legacy_settings: bool,
+    config: Value,
+    /// The options the daemon knows the session to have.
+    known_options: BTreeMap<String, Value>,
+    /// The options the provider reported last.
+    reported_options: BTreeMap<String, Value>,
+    children: HashMap<String, Child>,
+    /// Set while the conversation of an imported session is read.
+    replay: Option<Replay>,
     active_turns: BTreeSet<String>,
     current_turn: Option<String>,
     requests: HashMap<String, Settled>,
@@ -81,8 +116,7 @@ struct Shared {
     prompts: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     /// Messages Paseo sent and already recorded, which the provider echoes.
     sent_messages: HashSet<String>,
-    /// The text each streamed item had, because providers send the whole text every time.
-    texts: HashMap<String, (String, String)>,
+    texts: Texts,
     permission_responses: HashMap<String, AgentPermissionResponse>,
 }
 
@@ -102,9 +136,9 @@ impl Shared {
         if let Some(id) = event["requestId"].as_str() {
             match kind {
                 "session.opened" => {}
-                "request.completed" | "session.ready" => {
+                "request.completed" | "session.ready" | "session.can_stop_runtime" | "sessions" => {
                     if let Some(request) = self.requests.remove(id) {
-                        let _ = request.send(Ok(()));
+                        let _ = request.send(Ok(event));
                     }
                     return;
                 }
@@ -118,6 +152,7 @@ impl Shared {
             }
         }
         if event["sessionId"].as_str() != Some(self.session_id.as_str()) {
+            self.accept_child(kind, &event);
             return;
         }
         match kind {
@@ -158,11 +193,30 @@ impl Shared {
                 }),
                 Err(error) => self.report_invalid(kind, &error),
             },
-            "timeline.item" => match self.timeline_item(&event["item"]) {
-                Ok(Some(item)) => self.emit_item(item),
-                Ok(None) => {}
+            "session.metrics" => match serde_json::from_value(event["metrics"].clone()) {
+                Ok(metrics) => self.emit(AgentStreamEvent::SessionMetricsUpdated {
+                    provider: self.provider.clone(),
+                    metrics,
+                }),
                 Err(error) => self.report_invalid(kind, &error),
             },
+            "timeline.item" => {
+                let item = &event["item"];
+                if let Some(replay) = &mut self.replay {
+                    replay.add(item, event["timestamp"].as_str());
+                    return;
+                }
+                // Paseo already recorded what it sent.
+                let sent = item["type"] == "user_message"
+                    && item["clientMessageId"]
+                        .as_str()
+                        .is_some_and(|id| self.sent_messages.contains(id));
+                match timeline_item(&mut self.texts, item) {
+                    Ok(Some(item)) if !sent => self.emit_item(item),
+                    Ok(_) => {}
+                    Err(error) => self.report_invalid(kind, &error),
+                }
+            }
             "session.permission" => {
                 let mut request = event["request"].clone();
                 request["provider"] = json!(self.provider);
@@ -193,13 +247,13 @@ impl Shared {
                 });
             }
             "session.config" => {
-                let config = &event["config"];
-                self.legacy_settings = config["settings"].is_array();
+                self.config = event["config"].clone();
                 self.emit(mode_changed(
                     &self.provider,
-                    config["mode"].as_str().map(str::to_owned),
-                    list(&config["modes"]),
+                    text(&self.config["mode"]),
+                    list(&self.config["modes"]),
                 ));
+                self.report_config();
             }
             "session.commands" => {
                 self.commands = event["commands"]
@@ -237,7 +291,7 @@ impl Shared {
                     .take()
                     .and_then(|id| self.requests.remove(&id))
                 {
-                    let _ = request.send(Ok(()));
+                    let _ = request.send(Ok(Value::Null));
                 }
                 self.end(event.get("error").filter(|error| !error.is_null()));
             }
@@ -294,44 +348,109 @@ impl Shared {
         });
     }
 
-    fn timeline_item(&mut self, item: &Value) -> Result<Option<AgentTimelineItem>, String> {
-        let mut fields = item.as_object().cloned().ok_or("not an object")?;
-        let kind = item["type"].as_str().unwrap_or_default();
-        let id = item["id"].as_str().unwrap_or_default().to_owned();
-        fields.remove("revertToken");
-        if kind != "plugin" {
-            fields.remove("id");
-        }
-        if matches!(kind, "assistant_message" | "reasoning" | "user_message") {
-            let text = item["text"].as_str().unwrap_or_default();
-            let previous = self
-                .texts
-                .insert(id.clone(), (kind.to_owned(), text.to_owned()))
-                .filter(|(previous, _)| previous == kind)
-                .map(|(_, text)| text);
-            if kind == "user_message" {
-                let sent = item["clientMessageId"]
-                    .as_str()
-                    .is_some_and(|id| self.sent_messages.contains(id));
-                if sent || previous.as_deref() == Some(text) {
-                    return Ok(None);
-                }
-            } else {
-                let added = text
-                    .strip_prefix(previous.as_deref().unwrap_or_default())
-                    .unwrap_or(text);
-                if added.is_empty() {
-                    return Ok(None);
-                }
-                fields.insert("text".to_owned(), json!(added));
-            }
-            if kind != "reasoning" {
-                fields.entry("messageId").or_insert_with(|| json!(id));
+    /// Reports what the session runs with, and the options that differ from what the daemon
+    /// knows.
+    fn report_config(&mut self) {
+        let (controls, current) = option_state(&self.config);
+        let mut patch = BTreeMap::new();
+        for (key, value) in &current {
+            if self.known_options.get(key) != Some(value) {
+                patch.insert(key.clone(), value.clone());
             }
         }
-        serde_json::from_value(Value::Object(fields))
-            .map(Some)
-            .map_err(|error| error.to_string())
+        // An option the provider no longer reports went back to its default.
+        for key in self.reported_options.keys() {
+            if !current.contains_key(key) && self.known_options.remove(key).is_some() {
+                patch.insert(key.clone(), Value::Null);
+            }
+        }
+        self.known_options.extend(current.clone());
+        self.reported_options = current;
+        self.emit(AgentStreamEvent::SessionConfigChanged {
+            provider: self.provider.clone(),
+            config: Box::new(ProviderSessionConfig {
+                model: text(&self.config["model"]),
+                mode_id: text(&self.config["mode"]),
+                thinking_option_id: text(&self.config["thinkingOption"]),
+                options: patch.into_iter().collect(),
+                controls,
+            }),
+        });
+    }
+
+    /// Upstream `attachChild` and `acceptChildEvent`.
+    fn accept_child(&mut self, kind: &str, event: &Value) {
+        let Some(id) = event["sessionId"].as_str() else {
+            return;
+        };
+        let state = |status| ProviderSubagentState {
+            id: id.to_owned(),
+            parent_subagent_id: None,
+            title: None,
+            description: None,
+            status,
+            tool_call_id: None,
+            subtitle: None,
+            cwd: None,
+        };
+        if kind == "session.opened" {
+            let Some(parent) = event["parentSessionId"].as_str() else {
+                return;
+            };
+            let nested = self.children.contains_key(parent);
+            if self.children.contains_key(id) || !(nested || parent == self.session_id) {
+                return;
+            }
+            self.children.insert(id.to_owned(), Child::default());
+            self.emit_child(ProviderSubagentState {
+                parent_subagent_id: nested.then(|| parent.to_owned()),
+                title: text(&event["title"]),
+                description: text(&event["description"]),
+                tool_call_id: text(&event["toolCallId"]),
+                cwd: text(&event["cwd"]),
+                ..state(ProviderSubagentStatus::Running)
+            });
+            return;
+        }
+        let Some(child) = self.children.get_mut(id) else {
+            return;
+        };
+        let status = match kind {
+            "timeline.item" => {
+                match timeline_item(&mut child.texts, &event["item"]) {
+                    Ok(Some(item)) => self.emit(AgentStreamEvent::ProviderSubagentTimeline {
+                        provider: self.provider.clone(),
+                        subagent_id: id.to_owned(),
+                        item,
+                    }),
+                    Ok(None) => {}
+                    Err(error) => self.report_invalid(kind, &error),
+                }
+                return;
+            }
+            "session.turn" => {
+                child.outcome = match event["state"].as_str() {
+                    Some("started") => None,
+                    Some("completed") => Some(ProviderSubagentStatus::Completed),
+                    Some("canceled") => Some(ProviderSubagentStatus::Canceled),
+                    _ => Some(ProviderSubagentStatus::Failed),
+                };
+                child.outcome.unwrap_or(ProviderSubagentStatus::Running)
+            }
+            "session.closed" if event["error"].is_null() => {
+                child.outcome.unwrap_or(ProviderSubagentStatus::Completed)
+            }
+            "session.runtime_failed" | "session.closed" => ProviderSubagentStatus::Failed,
+            _ => return,
+        };
+        self.emit_child(state(status));
+    }
+
+    fn emit_child(&self, subagent: ProviderSubagentState) {
+        self.emit(AgentStreamEvent::ProviderSubagentUpserted {
+            provider: self.provider.clone(),
+            subagent,
+        });
     }
 
     /// Ends the session: nothing it waits for will come any more.
@@ -395,55 +514,28 @@ impl PluginAgentSession {
         spec: ProviderLaunchSpec,
         connection: PluginConnection,
     ) -> Result<Self, String> {
-        let PluginConnection { inputs, mut events } = connection;
-        let session_id = new_id();
+        Self::open(spec, connection, "skip").await
+    }
+
+    async fn open(
+        spec: ProviderLaunchSpec,
+        connection: PluginConnection,
+        history: &str,
+    ) -> Result<Self, String> {
         let persistence = spec
             .resume_session_id
             .as_deref()
             .map(|id| decode_persistence(&spec.provider_id, id))
             .transpose()?;
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let (commands_tx, command_updates) = mpsc::unbounded_channel();
-        let shared = Arc::new(Mutex::new(Shared {
-            provider: spec.provider_id.clone(),
-            session_id: session_id.clone(),
-            events: Some(events_tx),
-            command_updates: commands_tx,
-            ended: None,
-            capabilities: Vec::new(),
-            persistence: None,
-            commands: Vec::new(),
-            legacy_settings: false,
-            active_turns: BTreeSet::new(),
-            current_turn: None,
-            requests: HashMap::new(),
-            close_request: None,
-            prompts: HashMap::new(),
-            sent_messages: HashSet::new(),
-            texts: HashMap::new(),
-            permission_responses: HashMap::new(),
-        }));
-        let reader = shared.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                lock(&reader).accept(event);
-            }
-            lock(&reader).connection_closed();
-        });
-        let session = Self {
-            provider_id: spec.provider_id.clone(),
-            session_id: session_id.clone(),
-            inputs: Some(inputs),
-            shared,
-            events_rx,
-            event_buf: VecDeque::new(),
-            command_updates: Some(command_updates),
-        };
+        let session = Self::attach(&spec.provider_id, connection, spec.provider_options.clone());
+        if history == "replay" {
+            session.shared().replay = Some(Replay::default());
+        }
         let mut open = json!({
             "type": "session.open",
-            "sessionId": session_id,
+            "sessionId": session.session_id,
             "config": session_config(&spec),
-            "history": "skip",
+            "history": history,
         });
         if let Some(persistence) = persistence {
             open["persistence"] = persistence;
@@ -458,6 +550,59 @@ impl PluginAgentSession {
                 )
             })??;
         Ok(session)
+    }
+
+    /// Reads the events of `connection` for a session that is not open yet.
+    fn attach(
+        provider: &str,
+        connection: PluginConnection,
+        options: BTreeMap<String, Value>,
+    ) -> Self {
+        let PluginConnection {
+            inputs, mut events, ..
+        } = connection;
+        let session_id = new_id();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (commands_tx, command_updates) = mpsc::unbounded_channel();
+        let shared = Arc::new(Mutex::new(Shared {
+            provider: provider.to_owned(),
+            session_id: session_id.clone(),
+            events: Some(events_tx),
+            command_updates: commands_tx,
+            ended: None,
+            capabilities: Vec::new(),
+            persistence: None,
+            commands: Vec::new(),
+            config: Value::Null,
+            known_options: options,
+            reported_options: BTreeMap::new(),
+            children: HashMap::new(),
+            replay: None,
+            active_turns: BTreeSet::new(),
+            current_turn: None,
+            requests: HashMap::new(),
+            close_request: None,
+            prompts: HashMap::new(),
+            sent_messages: HashSet::new(),
+            texts: Texts::new(),
+            permission_responses: HashMap::new(),
+        }));
+        let reader = shared.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                lock(&reader).accept(event);
+            }
+            lock(&reader).connection_closed();
+        });
+        Self {
+            provider_id: provider.to_owned(),
+            session_id,
+            inputs: Some(inputs),
+            shared,
+            events_rx,
+            event_buf: VecDeque::new(),
+            command_updates: Some(command_updates),
+        }
     }
 
     fn shared(&self) -> MutexGuard<'_, Shared> {
@@ -476,7 +621,7 @@ impl PluginAgentSession {
     }
 
     /// Sends an input the provider answers by request id.
-    async fn request(&self, mut input: Value) -> Result<(), String> {
+    async fn request(&self, mut input: Value) -> Result<Value, String> {
         let request_id = new_id();
         input["requestId"] = json!(request_id);
         let (settled, response) = oneshot::channel();
@@ -532,6 +677,7 @@ impl PluginAgentSession {
         AgentCapabilityFlags {
             supports_session_persistence: shared.supports("session.persistence"),
             supports_dynamic_modes: shared.supports("session.configure"),
+            supports_session_listing: Some(shared.supports("session.list")),
             ..default_provider_capabilities()
         }
     }
@@ -666,6 +812,7 @@ impl PluginAgentSession {
             "changes": changes,
         }))
         .await
+        .map(|_| ())
         .map_err(|reason| unsupported(feature, reason))
     }
 
@@ -690,10 +837,29 @@ impl PluginAgentSession {
             return Ok(());
         }
         let mut changes = json!({ "providerOptions": patch });
-        if self.shared().legacy_settings {
-            changes["settings"] = json!(patch);
+        let before = {
+            let mut shared = self.shared();
+            if legacy_settings(&shared.config) {
+                changes["settings"] = json!(patch);
+            }
+            // What the provider then reports is a change only where it differs from the request.
+            let before = shared.known_options.clone();
+            for (key, value) in patch {
+                if value.is_null() {
+                    shared.known_options.remove(key);
+                } else {
+                    shared.known_options.insert(key.clone(), value.clone());
+                }
+            }
+            before
+        };
+        let result = self.configure("apply_options", changes).await;
+        if result.is_err() {
+            let mut shared = self.shared();
+            shared.known_options = before;
+            shared.report_config();
         }
-        self.configure("apply_options", changes).await
+        result
     }
 
     pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
@@ -708,7 +874,30 @@ impl PluginAgentSession {
     }
 
     pub fn can_stop_runtime(&self) -> bool {
-        false
+        let shared = self.shared();
+        // Without persistence the next prompt could not open the session again.
+        shared.supports("session.persistence")
+            && shared.ended.is_none()
+            && shared.active_turns.is_empty()
+            && shared.prompts.is_empty()
+    }
+
+    /// Asks a provider that tracks work outside its turns whether it can stop now.
+    pub async fn confirm_can_stop_runtime(&self) -> bool {
+        if !self.can_stop_runtime() {
+            return false;
+        }
+        if !self.shared().supports("session.can_stop_runtime") {
+            return true;
+        }
+        let request = self.request(json!({
+            "type": "session.can_stop_runtime",
+            "sessionId": self.session_id,
+        }));
+        matches!(
+            tokio::time::timeout(CAN_STOP_TIMEOUT, request).await,
+            Ok(Ok(answer)) if answer["canStop"] == true
+        )
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
@@ -718,7 +907,7 @@ impl PluginAgentSession {
                 "sessionId": self.session_id,
             }));
             match tokio::time::timeout(CLOSE_TIMEOUT, request).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
                     eprintln!("Provider '{}' failed to close: {error}", self.provider_id);
                 }
@@ -762,6 +951,185 @@ fn failed_turn(
         *diagnostic = error["diagnostic"].as_str().map(str::to_owned);
     }
     event
+}
+
+impl Replay {
+    /// Providers send an item again, whole, each time it changes.
+    fn add(&mut self, item: &Value, timestamp: Option<&str>) {
+        let id = item["id"].as_str().unwrap_or_default();
+        if let Some(position) = self.positions.get(id) {
+            self.items[*position].0 = item.clone();
+            return;
+        }
+        self.positions.insert(id.to_owned(), self.items.len());
+        self.items
+            .push((item.clone(), timestamp.map(str::to_owned)));
+    }
+
+    fn history(self) -> Vec<SessionHistoryEntry> {
+        let mut texts = Texts::new();
+        self.items
+            .into_iter()
+            .filter_map(|(item, timestamp)| {
+                let item = timeline_item(&mut texts, &item).ok().flatten()?;
+                Some(SessionHistoryEntry { timestamp, item })
+            })
+            .collect()
+    }
+}
+
+/// The item as the timeline keeps it, or `None` when it adds nothing to what was sent before.
+fn timeline_item(texts: &mut Texts, item: &Value) -> Result<Option<AgentTimelineItem>, String> {
+    let mut fields = item.as_object().cloned().ok_or("not an object")?;
+    let kind = item["type"].as_str().unwrap_or_default();
+    let id = item["id"].as_str().unwrap_or_default().to_owned();
+    fields.remove("revertToken");
+    if kind != "plugin" {
+        fields.remove("id");
+    }
+    if matches!(kind, "assistant_message" | "reasoning" | "user_message") {
+        let text = item["text"].as_str().unwrap_or_default();
+        let previous = texts
+            .insert(id.clone(), (kind.to_owned(), text.to_owned()))
+            .filter(|(previous, _)| previous == kind)
+            .map(|(_, text)| text);
+        if kind == "user_message" {
+            if previous.as_deref() == Some(text) {
+                return Ok(None);
+            }
+        } else {
+            let added = text
+                .strip_prefix(previous.as_deref().unwrap_or_default())
+                .unwrap_or(text);
+            if added.is_empty() {
+                return Ok(None);
+            }
+            fields.insert("text".to_owned(), json!(added));
+        }
+        if kind != "reasoning" {
+            fields.entry("messageId").or_insert_with(|| json!(id));
+        }
+    }
+    serde_json::from_value(Value::Object(fields))
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+/// Upstream `readPluginOptionState`: the composer controls and the values the provider reports.
+/// One that still reports `settings` has each of them read as an option.
+fn option_state(config: &Value) -> (Vec<AgentOptionControl>, BTreeMap<String, Value>) {
+    let items = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    if !legacy_settings(config) {
+        let controls = items(&config["controls"])
+            .into_iter()
+            .filter_map(|control| serde_json::from_value(control).ok())
+            .collect();
+        let options = config["providerOptions"].as_object().cloned();
+        return (controls, options.unwrap_or_default().into_iter().collect());
+    }
+    let settings = items(&config["settings"]);
+    let controls = settings
+        .iter()
+        .filter_map(|setting| {
+            let mut control = json!({
+                "type": setting["type"],
+                "key": setting["id"],
+                "label": setting["label"],
+            });
+            if let Some(description) = setting["description"].as_str() {
+                control["description"] = json!(description);
+            }
+            if setting["type"] == "select" {
+                control["choices"] = json!(
+                    items(&setting["options"])
+                        .iter()
+                        .map(|option| json!({ "value": option["value"], "label": option["label"] }))
+                        .collect::<Vec<_>>()
+                );
+            }
+            serde_json::from_value(control).ok()
+        })
+        .collect();
+    let options = settings
+        .iter()
+        .filter_map(|setting| Some((text(&setting["id"])?, setting["value"].clone())))
+        .collect();
+    (controls, options)
+}
+
+/// The provider still reports options as the deprecated `settings`, and reads them from there.
+fn legacy_settings(config: &Value) -> bool {
+    config["settings"].is_array()
+        && config["controls"].is_null()
+        && config["providerOptions"].is_null()
+}
+
+/// The sessions the provider saved (upstream `listImportableSessions`).
+pub async fn list_plugin_sessions(
+    provider: &str,
+    connection: PluginConnection,
+    options: &ImportListOptions,
+) -> Result<Vec<ImportableSession>, String> {
+    if !connection.capabilities.iter().any(|c| c == "session.list") {
+        return Ok(Vec::new());
+    }
+    let mut request = json!({
+        "type": "sessions",
+        "limit": options.scan_limit.unwrap_or(options.limit),
+    });
+    if let Some(cwd) = &options.cwd {
+        request["cwd"] = json!(cwd);
+    }
+    let mut session = PluginAgentSession::attach(provider, connection, BTreeMap::new());
+    let listed = session.request(request).await;
+    session.inputs = None;
+    Ok(listed?["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|session| {
+            Some(ImportableSession {
+                handle: encode_persistence(&session["persistence"])?,
+                cwd: text(&session["cwd"])?,
+                title: text(&session["title"]),
+                first_prompt_preview: None,
+                last_prompt_preview: text(&session["description"]),
+                last_activity_at: text(&session["updatedAt"]),
+            })
+        })
+        .collect())
+}
+
+/// Opens a saved session to read its conversation and settings, and closes it again.
+pub async fn read_plugin_session(
+    spec: ProviderLaunchSpec,
+    connection: PluginConnection,
+) -> Result<ImportedSession, String> {
+    let provider = spec.provider_id.clone();
+    let handle = spec.resume_session_id.clone().unwrap_or_default();
+    let mut session = PluginAgentSession::open(spec, connection, "replay").await?;
+    let imported = {
+        let mut shared = session.shared();
+        shared
+            .persistence
+            .clone()
+            .map(|session_id| ImportedSession {
+                session_id,
+                native_handle: handle,
+                title: None,
+                model: text(&shared.config["model"]),
+                mode_id: text(&shared.config["mode"]),
+                thinking_option_id: text(&shared.config["thinkingOption"]),
+                provider_options: option_state(&shared.config).1.into_iter().collect(),
+                history: shared.replay.take().unwrap_or_default().history(),
+            })
+    };
+    let _ = session.close().await;
+    imported.ok_or_else(|| format!("Plugin provider '{provider}' did not persist import"))
 }
 
 fn list(value: &Value) -> Vec<AgentMode> {
@@ -808,6 +1176,16 @@ fn session_config(spec: &ProviderLaunchSpec) -> Value {
         }
     }
     Value::Object(config)
+}
+
+/// The session id an ACP provider that is not a plugin resumes with, from the handle its plugin
+/// stored.
+pub fn bare_session_id(id: String) -> String {
+    let data = id
+        .strip_prefix("plugin:")
+        .and_then(|encoded| serde_json::from_str::<Value>(encoded).ok());
+    data.and_then(|persistence| text(&persistence["data"]["sessionId"]))
+        .unwrap_or(id)
 }
 
 /// A typed `/command` the provider lists. Upstream treats only a plain text prompt as one.
@@ -878,5 +1256,10 @@ mod tests {
             Ok(json!({ "version": 1, "data": { "sessionId": "bare" } }))
         );
         assert!(decode_persistence("any", "bare").is_err());
+        assert_eq!(bare_session_id("bare".into()), "bare");
+        assert_eq!(
+            bare_session_id(r#"plugin:{"version":1,"data":{"sessionId":"bare"}}"#.into()),
+            "bare"
+        );
     }
 }

@@ -371,7 +371,10 @@ async fn snapshot<T>(
             busy.insert(id.clone());
             continue;
         };
-        let eligible = record.provider == "claude"
+        let plugin_session = stored_provider_handle(record)
+            .map(|handle| handle.session_id.clone())
+            .filter(|id| id.starts_with("plugin:"));
+        let eligible = (record.provider == "claude" || plugin_session.is_some())
             && record.last_status == paseo_core::agent_storage::AgentStatus::Idle
             && record.archived_at.as_option().is_none()
             && record.internal != Some(true)
@@ -393,7 +396,7 @@ async fn snapshot<T>(
                     generation: handle.generation,
                     opened_at: live.runtime_opened_at,
                 },
-                session_id: stored_resume_session_id(record),
+                session_id: stored_resume_session_id(record).or(plugin_session),
                 updated_at: iso8601_to_unix_ms(&record.updated_at).unwrap_or(i64::MAX),
                 eligible,
             },
@@ -542,6 +545,35 @@ mod tests {
             result.unwrap();
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_saved_plugin_session_is_collected() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let mut actor = register(&inner, ID, None).await;
+        let enabled = watch::Sender::new(true);
+        for (handle, collected) in [("saved-1", false), (r#"plugin:{"version":1}"#, true)] {
+            inner
+                .storage
+                .update_with(ID, |record| {
+                    record.provider = "example".into();
+                    record.persistence =
+                        StoredOptionalNullable::Value(StoredHandle::new("example", handle));
+                })
+                .unwrap();
+            let mut protection = Protection::new();
+            let sweep = sweep(&inner, &enabled);
+            let sweeping = sweep.collect(&inner, DUE, &mut protection);
+            if collected {
+                let decline = async { drop(request(&mut actor).await) };
+                let (result, ()) = bounded(async { tokio::join!(sweeping, decline) }).await;
+                result.unwrap();
+            } else {
+                bounded(sweeping).await.unwrap();
+                assert!(actor.commands.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

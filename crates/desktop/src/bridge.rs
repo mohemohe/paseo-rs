@@ -14066,6 +14066,8 @@ fn process_session_message(
                 }
                 AgentStreamEvent::UsageUpdated { .. }
                 | AgentStreamEvent::ModeChanged { .. }
+                | AgentStreamEvent::SessionConfigChanged { .. }
+                | AgentStreamEvent::SessionMetricsUpdated { .. }
                 | AgentStreamEvent::ProviderSubagentUpserted { .. }
                 | AgentStreamEvent::ProviderSubagentTimeline { .. }
                 | AgentStreamEvent::BackgroundWorkChanged { .. } => {}

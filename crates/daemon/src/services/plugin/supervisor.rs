@@ -189,14 +189,15 @@ struct ProviderConnect {
     provider_id: String,
     request: Value,
     events: mpsc::UnboundedSender<Value>,
-    reply: oneshot::Sender<Result<(), String>>,
+    /// Gets the capabilities the provider chose.
+    reply: oneshot::Sender<Result<Vec<String>, String>>,
 }
 
 /// A provider connection inside the child. It ends with the child, which drops `events`.
 struct ProviderLink {
     events: mpsc::UnboundedSender<Value>,
     /// Taken once the provider answered the connect request.
-    connecting: Option<oneshot::Sender<Result<(), String>>>,
+    connecting: Option<oneshot::Sender<Result<Vec<String>, String>>>,
     acceptances: BTreeMap<String, oneshot::Sender<Result<(), String>>>,
 }
 
@@ -468,7 +469,7 @@ impl Process {
                 let _ = calls.send(Call::ProviderClose(connection_id));
             })
         };
-        tokio::time::timeout(timeout, connected)
+        let capabilities = tokio::time::timeout(timeout, connected)
             .await
             .map_err(|_| format!("Provider '{provider_id}' did not connect in time"))?
             .map_err(|_| unavailable())??;
@@ -483,7 +484,11 @@ impl Process {
                 }
             }
         });
-        Ok(PluginConnection { inputs, events })
+        Ok(PluginConnection {
+            capabilities,
+            inputs,
+            events,
+        })
     }
 
     pub(super) async fn usage_discover(
@@ -1343,12 +1348,12 @@ impl Supervisor {
                             break;
                         }
                         Some(PluginHostEvent::ProviderInstallationReport { .. }) => {}
-                        Some(PluginHostEvent::ProviderConnected { connection_id, version, .. }) => {
+                        Some(PluginHostEvent::ProviderConnected { connection_id, version, capabilities }) => {
                             let connecting = links
                                 .get_mut(&connection_id)
                                 .and_then(|link| link.connecting.take());
                             let result = if version == PLUGIN_PROTOCOL_VERSION {
-                                Ok(())
+                                Ok(capabilities)
                             } else {
                                 Err(format!("Provider selected unsupported version {version}"))
                             };

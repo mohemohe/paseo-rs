@@ -605,6 +605,8 @@ async fn handle_message(
                 AgentStreamEvent::ThreadStarted { .. }
                 | AgentStreamEvent::UsageUpdated { .. }
                 | AgentStreamEvent::ModeChanged { .. }
+                | AgentStreamEvent::SessionConfigChanged { .. }
+                | AgentStreamEvent::SessionMetricsUpdated { .. }
                 | AgentStreamEvent::ProviderSubagentUpserted { .. }
                 | AgentStreamEvent::ProviderSubagentTimeline { .. }
                 | AgentStreamEvent::BackgroundWorkChanged { .. } => {}

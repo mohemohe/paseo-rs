@@ -1,7 +1,10 @@
 //! Import a provider session without starting a turn or keeping a provider process.
 use super::*;
 use crate::services::workspace::import_workspace;
-use paseo_agent::providers::{ImportedSession, read_importable_session, supports_session_import};
+use paseo_agent::providers::{
+    ImportedSession, bare_session_id, read_importable_session, read_plugin_session,
+    supports_session_import,
+};
 use paseo_core::paths::normalize_path_for_identity;
 use paseo_protocol::{
     AgentResumedStatusLiteral, AgentResumedStatusPayload, ImportAgentOptions,
@@ -104,7 +107,14 @@ async fn matches_for(
     let storage = inner.storage.clone();
     let (provider, handle) = (provider.to_owned(), handle.to_owned());
     tokio::task::spawn_blocking(move || {
-        storage.list_by_provider_session_with_options(&provider, &handle, true)
+        let mut matches =
+            storage.list_by_provider_session_with_options(&provider, &handle, true)?;
+        // An agent from before its provider became a plugin has the bare id.
+        let bare = bare_session_id(handle.clone());
+        if bare != handle {
+            matches.extend(storage.list_by_provider_session_with_options(&provider, &bare, true)?);
+        }
+        Ok(matches)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -114,7 +124,9 @@ async fn matches_for(
 fn current(record: &StoredAgentRecord, input: &Import) -> bool {
     record.persistence.as_option().is_some_and(|p| {
         p.provider == input.provider
-            && (p.session_id == input.handle || p.native_id() == Some(&input.handle))
+            && (p.session_id == input.handle
+                || p.native_id() == Some(&input.handle)
+                || p.session_id == bare_session_id(input.handle.clone()))
     })
 }
 
@@ -143,14 +155,35 @@ async fn open_source(
         }
         return Ok(Source::Claude(root));
     }
-    let registry = provider_registry(inner).await?;
-    let mut provider = registry
-        .into_iter()
-        .find(|provider| provider.id == input.provider)
+    let mut provider = resolve_provider(inner, &input.provider)
+        .await?
         .filter(|provider| supports_session_import(provider.kind))
         .ok_or("Unsupported provider")?;
     if !provider.enabled {
         return Err(format!("{} provider is disabled", provider.label));
+    }
+    if provider.kind == ProviderKind::Plugin {
+        let connection = connect_plugin_provider(inner, &provider).await?;
+        let spec = ProviderLaunchSpec {
+            provider_id: provider.id,
+            kind: provider.kind,
+            executable: PathBuf::new(),
+            args: Vec::new(),
+            env: launch_env.cloned().unwrap_or_default(),
+            cwd: PathBuf::from(&input.cwd),
+            model: None,
+            mode_id: None,
+            thinking_option_id: None,
+            system_prompt: None,
+            provider_options: provider.options.into_iter().collect(),
+            mcp_servers: BTreeMap::new(),
+            resume_session_id: Some(input.handle.clone()),
+            native_handle: None,
+            disallowed_tools: Vec::new(),
+        };
+        return read_plugin_session(spec, connection)
+            .await
+            .map(|session| Source::Other(Box::new(session)));
     }
     provider.env.extend(
         launch_env
@@ -280,6 +313,11 @@ async fn register(
             ));
         }
         record.labels.remove("paseo.parent-agent-id");
+        if input.handle.starts_with("plugin:")
+            && let StoredOptionalNullable::Value(persistence) = &mut record.persistence
+        {
+            persistence.session_id = input.handle.clone();
+        }
         record
     } else {
         let fresh_id = if matches.is_empty() {

@@ -78,6 +78,8 @@ fn event_type(event: &AgentStreamEvent) -> &'static str {
         AgentStreamEvent::AttentionRequired { .. } => "attention_required",
         AgentStreamEvent::UsageUpdated { .. } => "usage_updated",
         AgentStreamEvent::ModeChanged { .. } => "mode_changed",
+        AgentStreamEvent::SessionConfigChanged { .. } => "session_config_changed",
+        AgentStreamEvent::SessionMetricsUpdated { .. } => "session_metrics_updated",
         AgentStreamEvent::ProviderSubagentUpserted { .. } => "provider_subagent_upserted",
         AgentStreamEvent::ProviderSubagentTimeline { .. } => "provider_subagent_timeline",
         AgentStreamEvent::BackgroundWorkChanged { .. } => "background_work_changed",

@@ -52,10 +52,7 @@ pub struct ImportedSession {
 
 /// Whether sessions of this kind of provider can be listed and imported here.
 pub fn supports_session_import(kind: ProviderKind) -> bool {
-    !matches!(
-        kind,
-        ProviderKind::Claude | ProviderKind::Muse | ProviderKind::Plugin
-    )
+    !matches!(kind, ProviderKind::Claude | ProviderKind::Muse)
 }
 
 /// Pi and OMP keep their sessions in files, which are readable without the CLI.

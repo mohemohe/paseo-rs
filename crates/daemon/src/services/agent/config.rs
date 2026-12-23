@@ -1294,6 +1294,53 @@ pub(super) async fn sync_observed_mode(
     Ok(true)
 }
 
+/// Keeps what a provider reports about its session's settings on the record (upstream
+/// `model_changed`, `thinking_option_changed` and `options_changed`).
+pub(super) async fn sync_session_config(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    reported: paseo_protocol::ProviderSessionConfig,
+) -> Result<(), String> {
+    let record = load_agent_record(&inner, agent_id).await?;
+    let config = record.config.as_option();
+    let mut change = RecordChange::default();
+    let mut changed = false;
+    if let Some(model) = reported.model
+        && config.and_then(|c| c.model.as_option()) != Some(&model)
+    {
+        change.model = Some(Some(model));
+        changed = true;
+    }
+    if let Some(mode) = reported.mode_id
+        && record.last_mode_id.as_option() != Some(&mode)
+    {
+        change.mode = Some(mode);
+        changed = true;
+    }
+    if config.and_then(|c| c.thinking_option_id.as_option()) != reported.thinking_option_id.as_ref()
+    {
+        change.thinking = Some(reported.thinking_option_id);
+        changed = true;
+    }
+    if !reported.options.is_empty() {
+        let options = apply_options_patch(&stored_provider_options(&record), &reported.options);
+        change.options = Some(options);
+        if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+            live.effective_options =
+                apply_options_patch(&live.effective_options, &reported.options);
+        }
+        changed = true;
+    }
+    if record_controls(&record).unwrap_or_default() != reported.controls {
+        change.controls = Some(reported.controls);
+        changed = true;
+    }
+    if changed {
+        persist_record_change(inner, agent_id, change).await?;
+    }
+    Ok(())
+}
+
 async fn persist_record_change(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,

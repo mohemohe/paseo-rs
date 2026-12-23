@@ -6,7 +6,7 @@ use super::{
 use paseo_protocol::AgentMetric;
 use std::sync::Arc;
 
-fn sanitize(metrics: &mut Vec<AgentMetric>, model: Option<&str>) {
+pub(super) fn sanitize(metrics: &mut Vec<AgentMetric>, model: Option<&str>) {
     metrics.retain(|row| !row.label.is_empty());
     metrics.truncate(32);
     for row in metrics.iter_mut() {

@@ -7,7 +7,7 @@ use paseo_agent::providers::{
     PluginAgentSession, PluginConnection, PluginInput, ProviderKind, ProviderLaunchSpec,
 };
 use paseo_agent::{ClaudeProcessState, ClaudePromptInput};
-use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
+use paseo_protocol::{AgentStreamEvent, AgentTimelineItem, ProviderSubagentStatus};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -55,6 +55,7 @@ async fn open() -> (PluginAgentSession, Provider, Value) {
     let (events, events_rx) = mpsc::unbounded_channel();
     let mut provider = Provider { inputs, events };
     let connection = PluginConnection {
+        capabilities: Vec::new(),
         inputs: inputs_tx,
         events: events_rx,
     };
@@ -68,7 +69,8 @@ async fn open() -> (PluginAgentSession, Provider, Value) {
     provider.emit(
         &session,
         json!({"type": "session.opened", "requestId": opening["requestId"], "cwd": "/tmp",
-            "capabilities": ["prompt.message", "prompt.command", "prompt.steer"],
+            "capabilities": ["prompt.message", "prompt.command", "prompt.steer",
+                "session.can_stop_runtime", "session.persistence"],
             "restoration": "core", "persistence": {"version": 2, "data": "abc"}}),
     );
     provider.emit(
@@ -221,4 +223,100 @@ async fn a_stopped_plugin_fails_only_an_interrupted_turn() {
     ));
     assert!(busy.next_event().await.is_none());
     assert!(busy.send_prompt("again".into()).await.is_err());
+}
+
+#[tokio::test]
+async fn sessions_report_their_settings_metrics_and_subagents() {
+    let (mut agent, mut provider, session) = open().await;
+    let config = |options: Value| {
+        json!({"type": "session.config", "config": {"model": "large", "models": [], "modes": [],
+            "thinkingOptions": [], "providerOptions": options,
+            "controls": [{"type": "toggle", "key": "fast", "label": "Fast"}]}})
+    };
+    for (options, patch) in [
+        (json!({"fast": true}), json!({"fast": true})),
+        (json!({"fast": true}), json!({})),
+        (json!({}), json!({"fast": null})),
+    ] {
+        provider.emit(&session, config(options));
+        assert!(matches!(
+            agent.next_event().await,
+            Some(AgentStreamEvent::ModeChanged { .. })
+        ));
+        let Some(AgentStreamEvent::SessionConfigChanged { config, .. }) = agent.next_event().await
+        else {
+            panic!("expected the session config");
+        };
+        assert_eq!(config.model.as_deref(), Some("large"));
+        assert_eq!(config.controls.len(), 1);
+        assert_eq!(json!(config.options), patch);
+    }
+    provider.emit(
+        &session,
+        json!({"type": "session.metrics", "metrics": [{"label": "Cost", "value": "$1"}]}),
+    );
+    assert!(matches!(
+        agent.next_event().await,
+        Some(AgentStreamEvent::SessionMetricsUpdated { metrics, .. }) if metrics[0].value == "$1"
+    ));
+
+    let (child, nested) = (json!("child"), json!("nested"));
+    let opened = |parent: &Value| {
+        json!({"type": "session.opened", "parentSessionId": parent, "toolCallId": "call",
+            "title": "Explore", "cwd": "/tmp", "capabilities": [], "restoration": "parent"})
+    };
+    provider.emit(&json!("stranger"), json!({"type": "session.closed"}));
+    provider.emit(&child, opened(&session));
+    provider.emit(&nested, opened(&child));
+    provider.emit(
+        &child,
+        json!({"type": "timeline.item", "item": {"type": "assistant_message", "id": "a", "text": "Found"}}),
+    );
+    provider.emit(
+        &child,
+        json!({"type": "session.turn", "turnId": "c", "state": "canceled"}),
+    );
+    provider.emit(&child, json!({"type": "session.closed"}));
+    let mut states = Vec::new();
+    for _ in 0..5 {
+        match agent.next_event().await {
+            Some(AgentStreamEvent::ProviderSubagentUpserted { subagent, .. }) => {
+                states.push((subagent.id, subagent.parent_subagent_id, subagent.status));
+            }
+            Some(AgentStreamEvent::ProviderSubagentTimeline {
+                subagent_id, item, ..
+            }) => {
+                assert_eq!(subagent_id, "child");
+                assert!(
+                    matches!(&item, AgentTimelineItem::AssistantMessage { text, .. } if text == "Found")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let state =
+        |id: &str, parent: Option<&str>, status| (id.to_owned(), parent.map(str::to_owned), status);
+    assert_eq!(
+        states,
+        [
+            state("child", None, ProviderSubagentStatus::Running),
+            state("nested", Some("child"), ProviderSubagentStatus::Running),
+            state("child", None, ProviderSubagentStatus::Canceled),
+            state("child", None, ProviderSubagentStatus::Canceled),
+        ]
+    );
+
+    for can_stop in [false, true] {
+        let answer = async {
+            let input = provider.next().await;
+            assert_eq!(input["type"], "session.can_stop_runtime");
+            provider.emit(
+                &session,
+                json!({"type": "session.can_stop_runtime", "requestId": input["requestId"],
+                    "canStop": can_stop}),
+            );
+        };
+        let (answered, ()) = tokio::join!(agent.confirm_can_stop_runtime(), answer);
+        assert_eq!(answered, can_stop);
+    }
 }
