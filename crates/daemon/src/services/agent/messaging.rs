@@ -654,7 +654,7 @@ impl AgentService {
             None => None,
         };
         self.check_tool_features(config).await?;
-        self.complete_config(config, parent.as_ref(), false).await?;
+        Box::pin(self.complete_config(config, parent.as_ref(), false)).await?;
         if let Some(parent) = parent.filter(|parent| parent.provider == config.provider) {
             let mut options = config::stored_provider_options(&parent);
             if let Some(features) = config.provider_options.take() {
@@ -677,7 +677,7 @@ impl AgentService {
                 .finish_subscriptions
                 .activate(Watch::new(record));
         }
-        let created = self.create_standalone(request, runtime_cwd).await;
+        let created = Box::pin(self.create_standalone(request, runtime_cwd)).await;
         let result = created.and_then(|snapshot| {
             if let Some(error) = snapshot.error.into_option() {
                 return Err(error);

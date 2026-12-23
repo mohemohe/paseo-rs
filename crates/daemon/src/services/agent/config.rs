@@ -11,7 +11,9 @@
 //! its conversation, before the next prompt. Stopped, unarchived agents load their session first.
 
 use super::*;
-use paseo_agent::providers::{CLAUDE_MODES, codex_option_controls, opencode_option_controls};
+use paseo_agent::providers::{
+    CLAUDE_MODES, codex_option_controls, opencode_option_controls, read_legacy_mode,
+};
 use paseo_agent::{
     CLAUDE_ULTRACODE_THINKING_OPTION_ID, ClaudeCommandSpec, ClaudeFlagSettings,
     ClaudeModelSettings, claude_model_supports_fast_mode, claude_option_controls,
@@ -1471,7 +1473,7 @@ async fn apply_agent_config_locked(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     expected_provider: Option<&str>,
-    bundle: ConfigBundle,
+    mut bundle: ConfigBundle,
 ) -> Result<Option<AgentProviderNotice>, String> {
     let storage = inner.storage.clone();
     let lookup_id = agent_id.to_owned();
@@ -1506,6 +1508,9 @@ async fn apply_agent_config_locked(
                     record.provider
                 )
             })?;
+        if resolved.kind == ProviderKind::OpenCode {
+            read_legacy_mode(&mut bundle.mode, &mut bundle.options);
+        }
         if resolved.kind != ProviderKind::Claude {
             return apply_provider_config(inner, agent_id, &record, commands, bundle).await;
         }
@@ -1753,16 +1758,27 @@ pub(super) async fn apply_message_mode(
         return Ok(());
     };
     if !session.is_claude() {
-        session.set_mode(mode).await.map_err(|e| e.to_string())?;
-        return persist_record_change(
-            inner.clone(),
-            agent_id,
-            RecordChange {
-                mode: Some(mode.to_owned()),
-                ..Default::default()
-            },
-        )
-        .await;
+        let mut mode = Some(mode.to_owned());
+        let mut patch = ProviderOptions::new();
+        let opencode = matches!(
+            session,
+            ProviderSession::OpenCode(_) | ProviderSession::OpenCode2(_)
+        );
+        let mut actions = Vec::new();
+        let mut options = None;
+        if opencode && read_legacy_mode(&mut mode, &mut patch) {
+            let record = load_agent_record(inner, agent_id).await?;
+            let own = stored_provider_options(&record);
+            options = Some(apply_options_patch(&own, &patch));
+            actions.push(LiveConfigAction::ApplyOptions(patch));
+        }
+        actions.extend(mode.clone().map(LiveConfigAction::SetProviderMode));
+        let change = RecordChange {
+            mode,
+            options,
+            ..Default::default()
+        };
+        return configure_live_session(inner.clone(), agent_id, session, actions, change).await;
     }
     let (actions, change) = mode_change(mode.to_owned())?;
     configure_live_session(inner.clone(), agent_id, session, actions, change).await

@@ -1189,37 +1189,41 @@ impl AgentService {
             PathBuf::from(record.cwd)
         } else if let Some(draft) = &request.draft_config {
             if draft.provider != "claude" {
-                return self.list_draft_commands(draft).await;
+                return Box::pin(self.list_draft_commands(draft)).await;
             }
             PathBuf::from(expand_tilde(&draft.cwd))
         } else {
             return Err(format!("Agent not found: {id}"));
         };
-        let provider = claude_provider(&self.inner).await?;
-        if provider.enabled == Some(false) {
-            return Err("Provider 'claude' is disabled".into());
+        self.list_claude_commands("claude", &cwd).await
+    }
+
+    async fn list_claude_commands(
+        &self,
+        provider: &str,
+        cwd: &Path,
+    ) -> Result<Vec<paseo_protocol::AgentSlashCommand>, String> {
+        let settings = claude_provider_for(&self.inner, provider).await?;
+        if settings.enabled == Some(false) {
+            return Err(format!("Provider '{provider}' is disabled"));
         }
-        let launch = resolve_claude_launch(&self.inner, &provider, None)?;
+        let launch = resolve_claude_launch(&self.inner, &settings, None)?;
         let launcher = ClaudeCliLauncher::new(launch.executable);
-        paseo_agent::discover_claude_commands(&launcher, &launch.args, &launch.env, &cwd)
+        paseo_agent::discover_claude_commands(&launcher, &launch.args, &launch.env, cwd)
             .await
             .map_err(|e| e.to_string())
     }
 
-    /// The commands Codex, OpenCode or a plugin provider offers for the agent being composed. Without a
-    /// model there is nothing to open a session with, as upstream.
+    /// The commands the provider offers for the agent being composed. Without a model there is
+    /// nothing to open a session with, as upstream.
     async fn list_draft_commands(
         &self,
         draft: &paseo_protocol::ProviderDraftConfig,
     ) -> Result<Vec<paseo_protocol::AgentSlashCommand>, String> {
-        let Some(provider) = resolve_provider(&self.inner, &draft.provider).await? else {
+        let Some(mut provider) = resolve_provider(&self.inner, &draft.provider).await? else {
             return Ok(vec![]);
         };
-        if !matches!(
-            provider.kind,
-            ProviderKind::Plugin | ProviderKind::Codex | ProviderKind::OpenCode
-        ) || draft.model.is_none()
-        {
+        if draft.model.is_none() {
             return Ok(vec![]);
         }
         if !provider.enabled {
@@ -1232,14 +1236,28 @@ impl AgentService {
         if provider.kind == ProviderKind::OpenCode {
             return paseo_agent::providers::list_opencode_commands(&provider, &cwd).await;
         }
-        let connection = connect_plugin_provider(&self.inner, &provider).await?;
+        if provider.kind == ProviderKind::Claude {
+            return self.list_claude_commands(&provider.id, &cwd).await;
+        }
+        let (connection, executable) = if provider.kind == ProviderKind::Plugin {
+            let connection = connect_plugin_provider(&self.inner, &provider).await?;
+            // The connection has the command and its environment.
+            provider.command.clear();
+            provider.env.clear();
+            (Some(connection), PathBuf::new())
+        } else {
+            let program = provider
+                .program()
+                .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
+            (None, locate_executable(Path::new(program), &provider.env)?)
+        };
         let spec = ProviderLaunchSpec {
+            args: provider.args().to_vec(),
             provider_id: provider.id,
             label: provider.label,
             kind: provider.kind,
-            executable: PathBuf::new(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
+            executable,
+            env: provider.env,
             cwd,
             model: draft.model.clone(),
             mode_id: draft.mode_id.clone().or(provider.default_mode_id),
@@ -1255,7 +1273,12 @@ impl AgentService {
             instruction_receipt: None,
             plugin_instructions: false,
         };
-        let mut commands = paseo_agent::providers::list_plugin_commands(spec, connection).await?;
+        let mut commands = match connection {
+            Some(connection) => {
+                paseo_agent::providers::list_plugin_commands(spec, connection).await?
+            }
+            None => Box::pin(paseo_agent::providers::list_session_commands(spec)).await?,
+        };
         let mut names = HashSet::new();
         commands.retain(|command| names.insert(command.name.clone()));
         Ok(commands)
@@ -1652,8 +1675,7 @@ impl AgentService {
         &self,
         mut request: AgentCreateRequest,
     ) -> Result<paseo_protocol::CreationSnapshot, String> {
-        self.complete_config(&mut request.fields.config, None, true)
-            .await?;
+        Box::pin(self.complete_config(&mut request.fields.config, None, true)).await?;
         self.create_standalone(request, None).await
     }
 
@@ -2015,10 +2037,11 @@ impl AgentService {
 
     async fn create_agent_in_workspace(
         &self,
-        request: AgentCreateRequest,
+        mut request: AgentCreateRequest,
         resolved: CreateResolution,
         workspace_prompt: Option<workspace_create::WorkspacePrompt>,
     ) -> Result<AgentLaunch, String> {
+        Box::pin(self.read_legacy_config(&mut request.fields.config)).await?;
         let inner = self.inner.clone();
         let now = iso8601_utc_now();
         let cwd_path = PathBuf::from(resolved.cwd.clone());
@@ -3491,6 +3514,14 @@ async fn send_direct_message(
     Ok(None)
 }
 
+async fn is_claude_agent(inner: &AgentServiceInner, agent_id: &str) -> Result<bool, String> {
+    let Some(record) = lookup_agent_record(inner, agent_id).await? else {
+        return Ok(false);
+    };
+    let provider = resolve_provider(inner, &record.provider).await?;
+    Ok(provider.is_none_or(|provider| provider.kind == ProviderKind::Claude))
+}
+
 /// A direct send's prompt, with its uploaded images read back (upstream `resolveAgentPrompt`
 /// runs before the message is admitted, so a failure rejects the send).
 async fn send_request_prompt(
@@ -3502,6 +3533,9 @@ async fn send_request_prompt(
         .session_mode
         .as_deref()
         .filter(|mode| !mode.is_empty())
+        && is_claude_agent(inner, &request.agent_id)
+            .await
+            .map_err(SendAgentError::Rejected)?
     {
         config::validate_claude_mode(mode).map_err(SendAgentError::Rejected)?;
     }
@@ -5252,8 +5286,15 @@ async fn resume_non_claude(
         }
         let (storage, id) = (inner.storage.clone(), record.id.clone());
         let controls = config::stored_controls(&session.option_controls());
+        let opencode = matches!(
+            session,
+            ProviderSession::OpenCode(_) | ProviderSession::OpenCode2(_)
+        );
         tokio::task::spawn_blocking(move || {
             storage.update_with(&id, |record| {
+                if opencode {
+                    create_config::upgrade_legacy_record(record);
+                }
                 if let Some(controls) = controls.filter(|controls| !controls.is_empty()) {
                     record.controls = Some(controls);
                 }
@@ -5286,7 +5327,7 @@ async fn resume_agent_session(
 
     let storage = inner.storage.clone();
     let lookup_id = agent_id.to_owned();
-    let record = tokio::task::spawn_blocking(move || storage.get(&lookup_id))
+    let mut record = tokio::task::spawn_blocking(move || storage.get(&lookup_id))
         .await
         .map_err(|error| {
             AgentResumeError::new(
@@ -5348,6 +5389,9 @@ async fn resume_agent_session(
 
     if resolved_provider.kind != ProviderKind::Claude {
         let reason = if resuming { "resume" } else { "create" };
+        if resolved_provider.kind == ProviderKind::OpenCode {
+            create_config::upgrade_legacy_record(&mut record);
+        }
         let session = resume_non_claude(&inner, &record, resume_session_id, reason)
             .await
             .map_err(|error| {

@@ -87,6 +87,16 @@ impl Shells {
         self.show(items)
     }
 
+    /// Nobody can tell whether the shells still run, or stop them.
+    pub(super) fn lost(&mut self) -> Option<Vec<ProviderBackgroundTask>> {
+        self.changed = true;
+        let mut items = self.shown.clone()?;
+        for item in &mut items {
+            item.can_stop = false;
+        }
+        self.show(items)
+    }
+
     /// The server is gone, and the shells with it.
     pub(super) fn end(&mut self) -> Option<Vec<ProviderBackgroundTask>> {
         self.show(Vec::new())

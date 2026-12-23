@@ -42,7 +42,9 @@ pub use manifest::{
 pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::v2::OpenCodeV2Session;
-pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands};
+pub use opencode::{
+    OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands, read_legacy_mode,
+};
 pub use pi::{PiAgentSession, discover_pi_catalog, pi_agent_dir};
 pub use plugin::{
     PLUGIN_CAPABILITIES, PLUGIN_PROTOCOL_VERSION, PluginAgentSession, PluginConnection,
@@ -52,6 +54,7 @@ pub use plugin::{
 pub use session::{
     ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,
     ProviderSession, StoredPrompt, is_launch_wrap_unsupported, launch_wrap_unsupported,
+    list_session_commands,
 };
 
 /// Whether the models and modes of a provider depend on the directory they are listed in. The

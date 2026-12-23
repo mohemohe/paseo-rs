@@ -23,6 +23,7 @@ if "--version" in sys.argv:
 
 streams = []
 stored = []
+rules = [{"permission": "edit", "pattern": "*", "action": "allow", "id": "r"}] if "--ruled" in sys.argv else []
 waiting = []
 
 def emit(kind, session="ses_1", **props):
@@ -43,8 +44,10 @@ def prompt(id, words):
         emit("permission.asked", id="per_1", permission="docs_read page", patterns=["a", "b"], metadata={"reason": "Look"})
         emit("permission.asked", id="per_2", permission="bash", metadata={"input": {"command": "ls", "cwd": "/w"}})
     elif "later" in words:
+        show(message(id, "user", text("u", words)))
         emit("session.idle")
-        # A background task is done.
+        # Another client prompts the session.
+        show(message("m8", "user", {**text("n", "Injected"), "synthetic": True}, text("o", "From the terminal")))
         emit("session.status", status={"type": "busy"})
         show(message("m9", "assistant", text("l", "Done later")))
         emit("session.error", error={"name": "MessageAbortedError"})
@@ -83,6 +86,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/command":
             self.answer([{"name": "review", "description": "Review it", "hints": ["$1", "$2"]},
                          {"name": "pdf", "source": "skill"}])
+        elif path == "/session/ses_1":
+            self.answer({"id": "ses_1", "permission": rules})
+        elif path == "/agent":
+            self.answer([{"name": name, "permission": [{"permission": "edit", "pattern": "*", "action": action}]}
+                         for name, action in (("build", "ask"), ("plan", "deny"))])
         elif path == "/permission":
             other = "elsewhere" in self.path
             self.answer([row for row in waiting if (row["id"] == "kid") == other])
@@ -100,11 +108,17 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(stored)
         else:
             self.answer({})
-    def do_POST(self):
+    def do_PATCH(self):
+        rules.extend(self.read()[1]["permission"])
+        self.answer({})
+    def read(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"null")
         path = self.path.split("?")[0]
         with open("requests.jsonl", "a") as log:
             log.write(json.dumps([path, body, self.path]) + "\n")
+        return path, body
+    def do_POST(self):
+        path, body = self.read()
         if path.endswith("/command"):
             if body["arguments"] == "fail":
                 return self.answer({"message": "No such file"}, 500)
@@ -250,6 +264,24 @@ async fn permissions_say_what_they_are_for_and_can_be_allowed_for_good() {
 }
 
 #[tokio::test]
+async fn a_session_keeps_no_rules_that_were_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut start = spec(&dir);
+    start.args.push("--ruled".to_owned());
+    start.resume_session_id = Some("ses_1".to_owned());
+    start.mode_id = Some("full-access".to_owned());
+    let mut session = ProviderSession::start_non_claude(start).await.unwrap();
+    session.set_mode("build").await.unwrap();
+    session.set_mode("plan").await.unwrap();
+    let edit = |action: &str| json!({"permission": [{"permission": "edit", "pattern": "*", "action": action}]});
+    assert_eq!(
+        requests(dir.path(), "/session/ses_1"),
+        [edit("ask"), edit("deny")]
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn auto_accept_allows_tools_without_asking() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = ProviderSession::start_non_claude(spec(&dir)).await.unwrap();
@@ -301,8 +333,12 @@ async fn a_turn_that_opencode_starts_itself_is_followed() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = ProviderSession::start_non_claude(spec(&dir)).await.unwrap();
     assert!(turn(&mut session, "later").await.is_empty());
+    let AgentStreamEvent::Timeline { item, .. } = next(&mut session).await else {
+        panic!("the prompt shows");
+    };
+    assert!(json!(item).to_string().contains("From the terminal"));
     let AgentStreamEvent::TurnStarted { turn_id, .. } = next(&mut session).await else {
-        panic!("the turn starts first");
+        panic!("then the turn starts");
     };
     assert!(turn_id.is_some());
     let AgentStreamEvent::Timeline { item, .. } = next(&mut session).await else {

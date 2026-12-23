@@ -6,8 +6,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use paseo_core::agent_storage::AgentStorage;
+use paseo_core::storage_json::OptionalNullable;
 use serde_json::{Value, json};
 
+use crate::mcp_http::post;
 use crate::paseo_tools::Fixture;
 use crate::workspace_rpc::{Client, start};
 
@@ -159,4 +162,84 @@ async fn an_agent_that_never_asks_passes_that_on_to_its_child() {
     let agent = f.client.request(fetch, "fetch_agent_response").await;
     assert_eq!(agent["agent"]["options"]["auto_accept"], true, "{agent}");
     f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_cannot_stop_asking_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = json!({"command": [install(dir.path())]});
+    let config = json!({"agents": {"providers": {"opencode": opencode}}});
+    let mut f = Fixture::new(Some(config)).await;
+    let user = f.id.clone();
+    let mut agents = Vec::new();
+    for mode in ["build", "nope", "full-access"] {
+        let args = json!({"title": "Child", "provider": "opencode/acme/large",
+            "initialPrompt": "go", "settings": {"modeId": mode}});
+        agents.push(f.call_tool(&user, "create_agent", args).await);
+    }
+    let error = agents[1].to_string();
+    assert!(error.contains("Invalid mode 'nope'"), "{error}");
+    assert!(error.contains("build, plan"), "{error}");
+
+    let asks = agents[0]["structuredContent"]["agentId"].as_str().unwrap();
+    let on = json!({"agentId": asks, "settings": {"features": {"auto_accept": true}}});
+    let addr = f.daemon.local_addr();
+    let own = async |name: &str, args: &Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args}});
+        post(addr, &format!("?callerAgentId={asks}"), call).await["result"].take()
+    };
+    let refused = own("update_agent", &on).await;
+    let error = refused.to_string();
+    assert!(error.contains("cannot enable unattended"), "{error}");
+    let plan = json!({"agentId": asks, "modeId": "plan"});
+    let planned = own("set_agent_mode", &plan).await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    // Its parent can.
+    let changed = f.call_tool(&user, "update_agent", on).await;
+    assert_eq!(changed["isError"], false, "{changed}");
+
+    // What older versions called full access.
+    let id = &agents[2]["structuredContent"]["agentId"];
+    let fetch = json!({"type": "fetch_agent_request", "agentId": id});
+    let agent = f.client.request(fetch, "fetch_agent_response").await;
+    assert_eq!(agent["agent"]["options"]["auto_accept"], true, "{agent}");
+    assert_eq!(agent["agent"]["currentModeId"], "build", "{agent}");
+
+    // An agent saved by such a version keeps what the mode meant.
+    let id = asks.to_owned();
+    drop(f.client);
+    f.daemon.shutdown().await.unwrap();
+    let storage = AgentStorage::new(f.home.path().join("agents"));
+    let saved = storage.update_with(&id, |record| {
+        let mode = || OptionalNullable::Value("full-access".to_owned());
+        record.last_mode_id = mode();
+        if let OptionalNullable::Value(config) = &mut record.config {
+            config.mode_id = mode();
+            config.provider_options = OptionalNullable::Missing;
+        }
+    });
+    saved.unwrap();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let sent = json!({"type": "send_agent_message_request", "agentId": id, "text": "go"});
+    let sent = client.request(sent, "send_agent_message_response").await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    let fetch = json!({"type": "fetch_agent_request", "agentId": id});
+    let agent = client.request(fetch, "fetch_agent_response").await;
+    assert_eq!(agent["agent"]["options"]["auto_accept"], true, "{agent}");
+    assert_eq!(agent["agent"]["currentModeId"], "build", "{agent}");
+    let ready = json!({"type": "agent.config.apply.request", "agentId": id,
+        "config": {"modeId": "plan", "options": {"auto_accept": false}}});
+    let applied = client.request(ready, "agent.config.apply.response").await;
+    assert_eq!(applied["accepted"], true, "{applied}");
+    let sent = json!({"type": "send_agent_message_request", "agentId": id, "text": "go",
+        "sessionMode": "full-access"});
+    let sent = client.request(sent, "send_agent_message_response").await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    let fetch = json!({"type": "fetch_agent_request", "agentId": id});
+    let agent = client.request(fetch, "fetch_agent_response").await;
+    assert_eq!(agent["agent"]["options"]["auto_accept"], true, "{agent}");
+    assert_eq!(agent["agent"]["currentModeId"], "build", "{agent}");
+    daemon.shutdown().await.unwrap();
 }

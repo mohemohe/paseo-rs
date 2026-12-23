@@ -258,6 +258,10 @@ class Handler(BaseHTTPRequestHandler):
         if session not in store:
             return self.answer({"message": "Session not found"}, 404)
         info, messages = store[session]["info"], store[session]["messages"]
+        if not rest and self.command == "PATCH":
+            info.update(body)
+            save()
+            return self.answer(None)
         if not rest:
             return self.answer({"data": info})
         if rest[0] == "message":
@@ -302,12 +306,14 @@ class Handler(BaseHTTPRequestHandler):
             if text == "exit":
                 os._exit(3)
             if rest[0] != "compact":
-                add(session, "user", text=text, files=body["files"])
+                add(session, "user", text=text, files=body["files"], metadata=body.get("metadata"))
+            if text == "lost":
+                add(session, "user", text="From the terminal")
             if body.get("delivery") != "steer":
                 threading.Thread(target=work, args=(session, text), daemon=True).start()
             return self.answer({"data": {}} if rest[0] != "command" else None)
         self.answer({"message": "No route"}, 404)
-    do_GET = do_POST = do_PUT = do_DELETE = handle_any
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = handle_any
 
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).serve_forever()
 "#;
@@ -443,6 +449,11 @@ async fn a_turn_shows_each_row_once_and_measures_itself() {
         rows.dedup();
         // The running tool can end before Paseo reads it.
         rows.retain(|row| row != "bash Running");
+        let other = rows
+            .first()
+            .is_some_and(|row| row.contains("From the terminal"));
+        assert_eq!(other, text == "lost", "another client's prompt: {rows:?}");
+        rows.retain(|row| !row.starts_with("UserMessage"));
         assert_eq!(
             rows,
             ["text Hello", "bash Completed", &format!("text \n\n{text}")],
@@ -711,9 +722,16 @@ async fn a_session_resumes_rewinds_and_imports() {
     // Settings that were cleared go back to the defaults.
     again.model = None;
     again.mode_id = None;
+    // What the agent may do comes from the settings too.
+    let permission = json!({"bash": "allow"});
+    again.provider_options = BTreeMap::from([("permission".to_owned(), permission)]);
     let mut session = ProviderSession::start_non_claude(again).await.unwrap();
     let agent = last_request(dir.path(), "/agent");
     assert_eq!(agent, json!({"agent": "build"}));
+    assert_eq!(
+        last_request(dir.path(), &format!("/session/{id}")),
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]})
+    );
     let model = last_request(dir.path(), "/model");
     assert_eq!(model, json!({"model": {"providerID": "p", "id": "m"}}));
     assert_eq!(session.session_id(), Some(id.clone()));
@@ -847,6 +865,13 @@ async fn a_shell_left_running_shows_until_it_is_stopped() {
     send(&mut session, "serve").await;
     let shell = json!([{"taskId": "sh_1", "kind": "shell", "description": "Serve",
         "command": "npm start", "canStop": true}]);
+    assert_eq!(background(&mut session).await, shell);
+    turn(&mut session).await;
+    // Nobody can stop it while the server is out of reach.
+    send(&mut session, "lost").await;
+    let mut unreachable = shell.clone();
+    unreachable[0]["canStop"] = json!(false);
+    assert_eq!(background(&mut session).await, unreachable);
     assert_eq!(background(&mut session).await, shell);
     turn(&mut session).await;
     session.stop_task("sh_1").unwrap().await.unwrap();

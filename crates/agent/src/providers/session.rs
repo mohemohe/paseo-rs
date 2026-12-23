@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentOptionControl,
@@ -29,7 +30,7 @@ use super::manifest::{
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
 use super::opencode::v2::OpenCodeV2Session;
-use super::opencode::{OpenCodeAgentSession, Server as OpenCodeServer};
+use super::opencode::{OpenCodeAgentSession, Server as OpenCodeServer, read_legacy_mode};
 use super::plugin::PluginAgentSession;
 
 /// Resolved launch specification for any non-Claude provider session.
@@ -130,6 +131,30 @@ impl StoredPrompt {
     }
 }
 
+/// How long an ACP agent gets to name its commands. It does so after the session opened.
+const ACP_COMMANDS_WAIT: Duration = Duration::from_millis(1500);
+
+/// The commands that a new session of these settings offers. Opens one to find out.
+pub async fn list_session_commands(
+    spec: ProviderLaunchSpec,
+) -> Result<Vec<AgentSlashCommand>, String> {
+    let waits = matches!(
+        spec.kind,
+        ProviderKind::GenericAcp | ProviderKind::Copilot | ProviderKind::Antigravity
+    );
+    let mut session = ProviderSession::start_non_claude(spec).await?;
+    let mut commands = session.list_commands();
+    let deadline = Instant::now() + ACP_COMMANDS_WAIT;
+    while waits && commands.is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        commands = session.list_commands();
+    }
+    if let Err(error) = session.close().await {
+        eprintln!("The session that listed commands did not close: {error}");
+    }
+    Ok(commands)
+}
+
 /// Resolves once a background task is gone.
 pub type StoppingTask = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
@@ -161,7 +186,10 @@ impl ProviderSession {
         }
     }
 
-    pub async fn start_non_claude(spec: ProviderLaunchSpec) -> Result<Self, String> {
+    pub async fn start_non_claude(mut spec: ProviderLaunchSpec) -> Result<Self, String> {
+        if spec.kind == ProviderKind::OpenCode {
+            read_legacy_mode(&mut spec.mode_id, &mut spec.provider_options);
+        }
         match spec.kind {
             ProviderKind::Claude => {
                 Err("Claude sessions must be started via ClaudeAgentSession".to_owned())

@@ -31,6 +31,7 @@ use super::common::{
     timeline_event, todo_item, tool_call_item, turn_canceled, turn_completed, turn_failed,
     turn_started,
 };
+use super::import::user_message;
 use super::manifest::{
     AUTO_ACCEPT, OPENCODE_MODES, ResolvedProviderConfig, apply_merged_env, auto_accept,
 };
@@ -41,6 +42,7 @@ mod commands;
 mod follow;
 pub(super) mod import;
 mod options;
+pub use options::read_legacy_mode;
 mod requests;
 mod subagents;
 pub(super) mod v2;
@@ -637,6 +639,8 @@ struct Parts {
     closed: HashSet<String>,
     reasoning: HashSet<String>,
     user_messages: HashSet<String>,
+    /// The prompts that Paseo sent, and shows itself.
+    own_prompts: HashSet<String>,
     /// The summaries of compactions, which are no part of the conversation.
     summaries: HashSet<String>,
     /// The user asked for a compaction, so the next answer is its summary.
@@ -647,6 +651,8 @@ struct Parts {
 pub struct OpenCodeAgentSession {
     provider_id: String,
     cwd: String,
+    /// What the agent may do whatever its mode says.
+    rules: Vec<Value>,
     target: HttpTarget,
     child: Arc<Mutex<Option<Child>>>,
     shared: Arc<Mutex<OpenCodeSharedState>>,
@@ -663,25 +669,21 @@ impl OpenCodeAgentSession {
         register_mcp_servers(&server, &spec).await?;
         let Server { target, child, .. } = server;
 
+        let cwd = spec.cwd.to_string_lossy().into_owned();
+        let rules = options::permission_rules(&spec, |server, tool| format!("{server}_{tool}"));
+        let rules = options::to_v1(rules);
         let session_id = if let Some(resume_id) = spec.resume_session_id.as_deref() {
-            target
+            let session = target
                 .request_json("GET", &format!("/session/{resume_id}"), None, HTTP_TIMEOUT)
                 .await
                 .map_err(|e| format!("OpenCode resume failed: {e}"))?;
+            options::sync_rules(&target, &session, &cwd, spec.mode_id.as_deref(), &rules).await?;
             resume_id.to_owned()
         } else {
-            let path = format!(
-                "/session?directory={}",
-                url_encode(&spec.cwd.to_string_lossy())
-            );
-            let rules = options::permission_rules(&spec, |server, tool| format!("{server}_{tool}"));
+            let path = format!("/session?directory={}", url_encode(&cwd));
             let mut body = json!({});
             if !rules.is_empty() {
-                let rules = rules.into_iter().map(|rule| {
-                    json!({"permission": rule.permission, "pattern": rule.pattern,
-                        "action": rule.action})
-                });
-                body["permission"] = rules.collect();
+                body["permission"] = json!(rules);
             }
             let created = target
                 .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
@@ -693,7 +695,6 @@ impl OpenCodeAgentSession {
                 .ok_or_else(|| "OpenCode session create response missing id".to_owned())?
         };
 
-        let cwd = spec.cwd.to_string_lossy().into_owned();
         let listed = commands::list(&target, &cwd).await;
         let commands = listed.unwrap_or_else(|error| {
             eprintln!("{error}");
@@ -754,6 +755,7 @@ impl OpenCodeAgentSession {
         Ok(Self {
             provider_id: spec.provider_id,
             cwd: spec.cwd.to_string_lossy().into_owned(),
+            rules,
             target,
             child,
             shared,
@@ -819,6 +821,7 @@ impl OpenCodeAgentSession {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id = Some(turn_id.clone());
             st.prompt_id = Some(message_id.clone());
+            st.parts.own_prompts.insert(message_id.clone());
             st.parts.compacting = false;
             st.process_state = ClaudeProcessState::InTurn {
                 session_id: st.session_id.clone(),
@@ -981,7 +984,15 @@ impl OpenCodeAgentSession {
                 reason: "OpenCode has no running turn".to_owned(),
             });
         }
-        let (session_id, body) = self.prompt_body(input)?;
+        let (session_id, mut body) = self.prompt_body(input)?;
+        let message_id = new_message_id();
+        body["messageID"] = json!(message_id);
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .parts
+            .own_prompts
+            .insert(message_id);
         let path = format!("/session/{session_id}/prompt_async");
         let sent = self
             .target
@@ -1045,6 +1056,20 @@ impl OpenCodeAgentSession {
     }
 
     pub async fn set_mode(&mut self, mode_id: &str) -> Result<(), ClaudeError> {
+        let session = self.session_id().unwrap_or_default();
+        let path = format!("/session/{session}");
+        let read = self.target.request_json("GET", &path, None, HTTP_TIMEOUT);
+        let synced = match read.await {
+            Ok(session) => {
+                let (cwd, rules) = (&self.cwd, &self.rules);
+                options::sync_rules(&self.target, &session, cwd, Some(mode_id), rules).await
+            }
+            Err(error) => Err(error),
+        };
+        synced.map_err(|reason| ClaudeError::Unsupported {
+            feature: "set_mode",
+            reason,
+        })?;
         self.shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1567,11 +1592,19 @@ impl Parts {
             if part["type"] == "reasoning" {
                 self.reasoning.insert(part_id.clone());
             }
+            if self.user_messages.contains(message_id) {
+                let text = part["text"].as_str().unwrap_or_default();
+                // OpenCode marks the text that it adds itself.
+                let sent = !text.is_empty()
+                    && part["synthetic"] != true
+                    && !self.own_prompts.contains(message_id)
+                    && !self.closed.contains(&part_id)
+                    && self.closed.insert(message_id.to_owned());
+                let row = sent.then(|| user_message(text.to_owned(), Some(message_id.to_owned())));
+                return row.into_iter().collect();
+            }
             // The deltas already showed the text, except for what they left out.
-            if self.user_messages.contains(message_id)
-                || part["time"]["end"].is_null()
-                || !self.closed.insert(part_id.clone())
-            {
+            if part["time"]["end"].is_null() || !self.closed.insert(part_id.clone()) {
                 return Vec::new();
             }
             let text = part["text"].as_str().unwrap_or_default();
@@ -1807,7 +1840,10 @@ mod tests {
             run_ends: false,
             auto_accept: false,
             commands: Vec::new(),
-            parts: Parts::default(),
+            parts: Parts {
+                own_prompts: HashSet::from(["m1".to_owned()]),
+                ..Parts::default()
+            },
             subagents: subagents::Subagents::default(),
             requests: requests::Requests::default(),
             images: Some(ProviderImageStore::new(home.path(), uid, |_| {

@@ -623,6 +623,7 @@ async fn opencode_shows_and_restores_what_its_subagents_do() {
             "+ses_kid running parent=- call=- title=-",
             "+ses_kid running parent=- call=call title=explore",
             "<explore> call running",
+            "ses_kid: user_message look",
             "ses_kid: assistant_message fou",
             "ses_kid: assistant_message nd",
             "+ses_kid running parent=- call=call title=explore",

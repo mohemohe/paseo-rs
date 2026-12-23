@@ -115,7 +115,7 @@ pub(super) async fn call(
     args: Value,
 ) -> Option<ToolResult> {
     match name {
-        "create_agent" => Some(create(ctx, scope, args).await),
+        "create_agent" => Some(Box::pin(create(ctx, scope, args)).await),
         "send_agent_prompt" => Some(send(ctx, scope, args).await),
         _ => None,
     }

@@ -231,32 +231,6 @@ pub(super) fn check_labels(labels: &BTreeMap<String, String>) -> Result<(), Stri
     Ok(())
 }
 
-fn check_mode(snapshot: &AgentSnapshot, target: &str) -> Result<(), String> {
-    let current = snapshot
-        .current_mode_id
-        .as_option()
-        .map(String::as_str)
-        .unwrap_or("default");
-    let mode = |id: &str| snapshot.available_modes.iter().find(|m| m.id == id);
-    let unattended = |id: &str| mode(id).is_some_and(|m| m.is_unattended == Some(true));
-    let rank = |id: &str| match mode(id)?.color_tier.as_deref()? {
-        "planning" => Some(1),
-        "safe" => Some(2),
-        "moderate" => Some(3),
-        "dangerous" => Some(4),
-        _ => None,
-    };
-    if current == target
-        || unattended(current)
-        || (!unattended(target) && matches!((rank(current),rank(target)),(Some(a),Some(b)) if b<=a))
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "Agent caller in mode '{current}' cannot switch itself to more permissive or unclassified mode '{target}'"
-    ))
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
@@ -405,10 +379,11 @@ async fn run(ctx: &ToolContext, scope: &ToolScope, name: &str, args: Value) -> T
                 check_labels(&update.labels)?;
             }
             if let Some(settings) = update.settings {
-                if caller.is_some_and(|c| id == &c.agent_id)
-                    && let Some(mode) = &settings.mode_id
-                {
-                    check_mode(&service.tool_snapshot(record).await, mode)?;
+                if caller.is_some_and(|c| id == &c.agent_id) {
+                    let (mode, options) = (&settings.mode_id, &settings.features);
+                    let check =
+                        service.check_self_change(record, mode.as_deref(), options.as_ref());
+                    Box::pin(check).await?;
                 }
                 let config = AgentConfigApply {
                     mode_id: settings.mode_id.clone(),

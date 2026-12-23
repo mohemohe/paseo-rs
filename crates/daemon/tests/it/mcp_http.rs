@@ -49,7 +49,7 @@ async fn raw(
     .unwrap()
 }
 
-async fn post(addr: SocketAddr, query: &str, msg: Value) -> Value {
+pub(crate) async fn post(addr: SocketAddr, query: &str, msg: Value) -> Value {
     let (head, body) = raw(addr, "POST", query, JSON, &msg.to_string(), 200).await;
     assert!(head.contains("Content-Type: application/json"));
     serde_json::from_str(&body).unwrap()

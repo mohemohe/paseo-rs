@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::super::super::common::{mode_changed, timeline_event, turn_canceled, turn_failed};
+use super::super::super::import::user_message;
 use super::super::super::turn_metrics::{
     Tokens, opencode_session_metrics, opencode_tokens, opencode_turns,
 };
@@ -23,7 +24,7 @@ use super::history;
 use super::requests::{allowed, denied, dropped};
 use super::shells::Shells;
 use super::timeline::Timeline;
-use super::{End, Shared, Turn, chosen_variant, model_id, session_path};
+use super::{End, PROMPT_MARK, Shared, Turn, chosen_variant, model_id, session_path};
 use crate::ChildHistoryEntry;
 use crate::session::ClaudeProcessState;
 
@@ -39,6 +40,8 @@ const LAST_ROWS: Duration = Duration::from_millis(250);
 
 enum Input {
     Event(Value),
+    /// The stream ended. It opens again.
+    Lost,
     Exited(Option<i32>),
 }
 
@@ -91,6 +94,7 @@ async fn read_events(shared: Arc<Shared>, inputs: mpsc::UnboundedSender<Input>) 
                     return;
                 }
             }
+            let _ = inputs.send(Input::Lost);
         }
         if let Some(code) = shared.exited() {
             let _ = inputs.send(Input::Exited(code));
@@ -150,6 +154,10 @@ impl Worker {
             tokio::select! {
                 input = inputs.recv() => match input {
                     Some(Input::Event(event)) => self.observe(&event).await,
+                    Some(Input::Lost) => {
+                        let shells = self.shells.lost();
+                        self.show_shells(shells);
+                    }
                     Some(Input::Exited(code)) => return self.exited(code),
                     None => return,
                 },
@@ -569,6 +577,11 @@ impl Worker {
             self.shells.read(&message);
             let id = message["id"].as_str().unwrap_or_default();
             let known = self.timeline.settled.contains(id);
+            if message["type"] == "user" && !known && !self.sent_by_paseo(&message) {
+                let text = message["text"].as_str().unwrap_or_default();
+                let row = user_message(text.to_owned(), Some(id.to_owned()));
+                self.shared.emit(timeline_event(provider, row));
+            }
             for item in self.timeline.message(&message, images.as_ref()) {
                 self.shared.emit(timeline_event(provider, item));
             }
@@ -595,6 +608,13 @@ impl Worker {
         }
         let session = &self.shared.session;
         self.show_requests(session, &snapshot.permissions, &snapshot.forms);
+    }
+
+    /// Others can prompt the session too.
+    fn sent_by_paseo(&self, prompt: &Value) -> bool {
+        let mut state = self.shared.state();
+        let command = state.turn.as_mut().map(|turn| &mut turn.command);
+        !prompt["metadata"][PROMPT_MARK].is_null() || command.is_some_and(std::mem::take)
     }
 
     /// Ends the turn when OpenCode has finished it.

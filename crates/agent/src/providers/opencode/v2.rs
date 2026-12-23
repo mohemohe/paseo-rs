@@ -45,6 +45,8 @@ use prompt::Prepared;
 use requests::Requests;
 pub(super) use timeline::detail as tool_detail;
 
+/// What upstream calls it too, so that either daemon knows the prompts of the other.
+const PROMPT_MARK: &str = "paseoClientMessageId";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a stop waits for the turn to end.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -252,6 +254,8 @@ struct Turn {
     executing: bool,
     /// The user stopped the turn or refused what it asked for.
     stopping: bool,
+    /// OpenCode stores the text of a command as a prompt of its own making.
+    command: bool,
     end: Option<End>,
     /// When the session last became idle before the turn.
     idle_before: Option<f64>,
@@ -265,10 +269,17 @@ impl Turn {
             accepted: false,
             executing: false,
             stopping: false,
+            command: false,
             end: None,
             idle_before,
         }
     }
+}
+
+/// Names the prompt as one of Paseo's, which shows it itself.
+fn marked(mut prompt: Value) -> Value {
+    prompt["metadata"] = json!({ PROMPT_MARK: new_id() });
+    prompt
 }
 
 struct State {
@@ -478,6 +489,16 @@ async fn open_session(api: &Api, spec: &ProviderLaunchSpec) -> Result<Value, Str
     let to_ref = |(provider, id): (String, String)| model_ref(&provider, &id, variant.as_deref());
     let agent = spec.mode_id.as_deref().filter(|mode| !mode.is_empty());
     let agent = agent.unwrap_or("build");
+    let rules = permission_rules(spec, timeline::tool_name).into_iter();
+    let rules = rules.map(|rule| {
+        let action = match rule.permission.as_str() {
+            "bash" => "shell",
+            "task" => "subagent",
+            own => own,
+        };
+        json!({"action": action, "resource": rule.pattern, "effect": rule.action})
+    });
+    let rules: Vec<Value> = rules.collect();
     let Some(id) = spec.resume_session_id.as_deref() else {
         let mut body = json!({
             "agent": agent,
@@ -486,17 +507,8 @@ async fn open_session(api: &Api, spec: &ProviderLaunchSpec) -> Result<Value, Str
         if let Some(model) = model {
             body["model"] = to_ref(model);
         }
-        let rules = permission_rules(spec, timeline::tool_name);
         if !rules.is_empty() {
-            let rules = rules.into_iter().map(|rule| {
-                let action = match rule.permission.as_str() {
-                    "bash" => "shell",
-                    "task" => "subagent",
-                    own => own,
-                };
-                json!({"action": action, "resource": rule.pattern, "effect": rule.action})
-            });
-            body["permissions"] = rules.collect();
+            body["permissions"] = json!(rules);
         }
         let created = api.post("/session", body).await;
         return created
@@ -508,6 +520,15 @@ async fn open_session(api: &Api, spec: &ProviderLaunchSpec) -> Result<Value, Str
         .await
         .map_err(|error| format!("OpenCode resume failed: {error}"))?;
     // The settings may have changed since, also back to the defaults.
+    if info["permissions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        != rules
+    {
+        let body = json!({ "permissions": rules });
+        api.call("PATCH", &session_path(id, ""), Some(&body), HTTP_TIMEOUT)
+            .await?;
+    }
     if info["agent"] != agent {
         let body = json!({"agent": agent});
         api.post(&session_path(id, "/agent"), body).await?;
@@ -697,7 +718,8 @@ impl OpenCodeV2Session {
         let refused = unsupported("send_prompt");
         let prepared = self.prepare(&input).await;
         let info = shared.api.data(&shared.path("")).await.map_err(&refused)?;
-        let turn = Turn::new(info["time"]["idle"].as_f64());
+        let mut turn = Turn::new(info["time"]["idle"].as_f64());
+        turn.command = matches!(prepared, Prepared::Command(_));
         let id = turn.id.clone();
         {
             let mut state = shared.state();
@@ -712,7 +734,7 @@ impl OpenCodeV2Session {
         let (path, body) = match prepared {
             Prepared::Compact => ("/compact", json!({})),
             Prepared::Command(body) => ("/command", body),
-            Prepared::Prompt(body) => ("/prompt", body),
+            Prepared::Prompt(body) => ("/prompt", marked(body)),
         };
         let sent = shared.api.post(&shared.path(path), body).await;
         {
@@ -745,6 +767,7 @@ impl OpenCodeV2Session {
             });
         };
         body["delivery"] = json!("steer");
+        let body = marked(body);
         let path = self.shared.path("/prompt");
         let sent = self.shared.api.post(&path, body).await;
         sent.map_err(unsupported("steer"))?;

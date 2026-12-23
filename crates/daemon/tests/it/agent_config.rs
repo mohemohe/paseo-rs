@@ -2511,6 +2511,9 @@ for line in sys.stdin:
             "modes": {{"currentModeId": "ask", "availableModes": [{{"id": "ask", "name": "Ask"}}, {{"id": "code", "name": "Code"}}]}},
             "models": {{"currentModelId": "m1", "availableModels": [{{"modelId": "m1", "name": "Model 1"}}, {{"modelId": "m2", "name": "Model 2"}}]}}
         }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "acp-1", "update": {{
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{{"name": "review", "description": "Review it"}}]}}}}}})
     else:
         send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
 "#,
@@ -2536,6 +2539,15 @@ for line in sys.stdin:
         }))
         .await;
     assert_eq!(agent["provider"], "my-acp", "{agent}");
+    // An agent that is still being composed knows the commands too.
+    fixture
+        .send(
+            json!({"type": "list_commands_request", "requestId": "draft", "agentId": "draft",
+            "draftConfig": {"provider": "my-acp", "cwd": cwd, "model": "m1"}}),
+        )
+        .await;
+    let listed = fixture.response("list_commands_response", "draft").await;
+    assert_eq!(listed["commands"][0]["name"], "review", "{listed}");
     let agent_id = agent["id"].as_str().expect("agent id").to_owned();
 
     fixture
