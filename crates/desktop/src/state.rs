@@ -205,6 +205,12 @@ pub struct GitSummary {
     pub can_merge_locally: bool,
     /// The checkout has an origin remote (`remoteUrl`).
     pub has_remote: bool,
+    pub remote_url: Option<String>,
+    /// The checkout's root on its host, once its status is known.
+    pub repo_root: Option<String>,
+    /// The workspace's directory relative to that root (`worktreeRelativeCwd`): null outside
+    /// it, missing from older daemons.
+    pub worktree_relative_cwd: paseo_protocol::OptionalNullable<String>,
     pub is_paseo_owned_worktree: bool,
     /// `upstreamState` from the checkout status; `None` until a status is known (the policy then
     /// infers it from the descriptor like upstream's compatibility path).

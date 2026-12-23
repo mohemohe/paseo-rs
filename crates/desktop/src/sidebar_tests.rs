@@ -1971,6 +1971,52 @@ fn open_in_editor_uses_the_chosen_editor() {
 }
 
 #[test]
+fn open_in_editor_offers_the_git_host_even_for_a_remote_workspace() {
+    let mut rt = runtime(State::default());
+    rt.update(|state, _| {
+        let id = state.selected_workspace.clone();
+        let workspace = state.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+        workspace.branch = Some("feat/x".into());
+        let git = workspace.git.get_or_insert_default();
+        git.remote_url = Some("git@github.com:org/repo.git".into());
+        // The workspace reaches a directory of the repository through a symlink.
+        git.repo_root = Some("/private/repo".into());
+        git.worktree_relative_cwd = paseo_protocol::OptionalNullable::Value("packages/app".into());
+    });
+    rt.frame(0.016);
+    rt.click("workspace-open-in-editor-caret");
+    rt.click("workspace-open-in-editor-item-github");
+    // Files still open in an editor.
+    assert_eq!(
+        crate::sidebar_actions::preferred_editor(&rt.state)
+            .unwrap()
+            .id,
+        "vscode"
+    );
+    rt.click("workspace-open-in-editor-primary");
+    rt.update(|state, _| state.open_linked_file("src/main.rs", Some((12, 14)), false));
+    rt.frame(0.016);
+    rt.click("workspace-open-in-editor-primary");
+    let base = "https://github.com/org/repo";
+    assert_eq!(
+        rt.state.outgoing_actions,
+        [
+            format!("{base}/tree/feat/x"),
+            format!("{base}/blob/feat/x/packages/app/src/main.rs#L12-L14"),
+        ]
+        .map(|url| MockOutgoingAction::ExternalUrlRequested { url })
+    );
+    rt.state.live_mode = true;
+    rt.state.row_actions.local = false;
+    let targets = crate::sidebar_actions::open_targets(&rt.state);
+    rt.state.live_mode = false;
+    assert_eq!(
+        targets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["github"]
+    );
+}
+
+#[test]
 fn footer_buttons_open_usage_hosts_and_the_new_workspace_flow() {
     let mut rt = runtime(State::default());
     rt.click("sidebar-usage-row");

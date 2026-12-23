@@ -160,6 +160,9 @@ pub(crate) struct CheckoutFacts {
     on_base: bool,
     can_merge_locally: bool,
     has_remote: bool,
+    remote_url: Option<String>,
+    repo_root: Option<String>,
+    worktree_relative_cwd: OptionalNullable<String>,
     is_paseo_owned_worktree: bool,
     upstream: Option<GitUpstreamState>,
     remotes: Option<GitSyncRemotes>,
@@ -236,6 +239,9 @@ impl CheckoutFacts {
             on_base,
             can_merge_locally,
             has_remote: status.has_remote,
+            remote_url: status.remote_url.as_option().cloned(),
+            repo_root: status.repo_root.as_option().cloned(),
+            worktree_relative_cwd: status.worktree_relative_cwd.clone(),
             is_paseo_owned_worktree: status.is_paseo_owned_worktree,
             upstream,
             remotes,
@@ -262,6 +268,10 @@ impl CheckoutFacts {
             git.on_base = self.on_base;
             git.can_merge_locally = self.can_merge_locally;
             git.has_remote = self.has_remote;
+            git.remote_url.clone_from(&self.remote_url);
+            git.repo_root.clone_from(&self.repo_root);
+            git.worktree_relative_cwd
+                .clone_from(&self.worktree_relative_cwd);
             git.is_paseo_owned_worktree = self.is_paseo_owned_worktree;
             git.upstream_state = self.upstream;
             git.sync_remotes = self.remotes;
@@ -1933,6 +1943,7 @@ pub(crate) fn descriptor_facts(workspace: &WorkspaceDescriptor) -> DescriptorFac
                 .remote_url
                 .as_value()
                 .is_some_and(|url| !url.trim().is_empty()),
+            remote_url: runtime.remote_url.as_value().cloned(),
             is_paseo_owned_worktree: runtime.is_paseo_owned_worktree.unwrap_or(false),
             upstream_state: None,
             sync_remotes: None,

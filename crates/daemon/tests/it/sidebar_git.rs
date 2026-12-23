@@ -702,6 +702,22 @@ async fn checkout_status_reports_git_and_non_git_directories() {
     assert_eq!(status["upstreamState"], "none");
     assert_eq!(status["hasRemote"], false);
     assert_eq!(status["error"], Value::Null);
+    assert_eq!(status["worktreeRelativeCwd"], "");
+
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(repo.join("packages/app")).expect("package");
+        // Even one inside the repository.
+        let link = repo.join("link");
+        std::os::unix::fs::symlink(repo.join("packages/app"), &link).expect("link");
+        request(
+            &mut client,
+            json!({"type": "checkout_status_request", "requestId": "link", "cwd": link.to_string_lossy()}),
+        )
+        .await;
+        let linked = wait_for_response(&mut client, "checkout_status_response", "link").await;
+        assert_eq!(linked["worktreeRelativeCwd"], "packages/app");
+    }
 
     let plain = root.path().join("plain");
     fs::create_dir_all(&plain).expect("plain");
@@ -713,6 +729,7 @@ async fn checkout_status_reports_git_and_non_git_directories() {
     let plain_status = wait_for_response(&mut client, "checkout_status_response", "plain").await;
     assert_eq!(plain_status["isGit"], false);
     assert_eq!(plain_status["repoRoot"], Value::Null);
+    assert_eq!(plain_status["worktreeRelativeCwd"], Value::Null);
     assert_eq!(plain_status["error"], Value::Null);
 
     shutdown(handle).await;

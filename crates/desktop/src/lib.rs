@@ -34,6 +34,7 @@ mod explorer;
 mod external_links;
 mod file_links;
 mod find;
+mod forge_url;
 mod host_appearance;
 pub mod i18n;
 pub mod icons;

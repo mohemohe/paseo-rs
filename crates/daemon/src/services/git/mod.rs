@@ -241,6 +241,7 @@ impl WorkspaceGitSnapshot {
             pull_remote: nullable(git.pull_remote.clone()),
             push_remote: nullable(push_remote),
             first_push_remote: nullable(first_push_remote),
+            worktree_relative_cwd: nullable(git.worktree_relative_cwd.clone()),
             forge_web: self.forge_web(),
             is_git: true,
             is_paseo_owned_worktree: git.is_paseo_owned_worktree,
@@ -378,8 +379,8 @@ pub(crate) fn not_git_status(
     request_id: &str,
     error: Option<CheckoutError>,
 ) -> CheckoutStatusPayload {
-    // A non-git snapshot reports `upstreamRef: null`; a failed read omits it.
-    let upstream_ref = if error.is_some() {
+    // A non-git snapshot reports these fields as null; a failed read omits them.
+    let unknown = if error.is_some() {
         OptionalNullable::Missing
     } else {
         OptionalNullable::Null
@@ -392,11 +393,12 @@ pub(crate) fn not_git_status(
         comparison_base_ref: OptionalNullable::Missing,
         default_base_ref: OptionalNullable::Missing,
         base_ref_branch: OptionalNullable::Missing,
-        upstream_ref,
+        upstream_ref: unknown.clone(),
         upstream_state: None,
         pull_remote: OptionalNullable::Missing,
         push_remote: OptionalNullable::Missing,
         first_push_remote: OptionalNullable::Missing,
+        worktree_relative_cwd: unknown,
         forge_web: None,
         is_git: false,
         is_paseo_owned_worktree: false,
@@ -1180,6 +1182,7 @@ mod tests {
     fn facts(branch: &str, head: &str) -> GitFacts {
         GitFacts {
             repo_root: "/repo".to_owned(),
+            worktree_relative_cwd: Some(String::new()),
             main_repo_root: None,
             current_branch: Some(branch.to_owned()),
             remote_url: Some("https://github.com/acme/widgets.git".to_owned()),

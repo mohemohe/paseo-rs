@@ -1747,9 +1747,9 @@ pub(crate) fn expire_git_successes(state: &mut State, now: f64, tx: &mut Tx) -> 
 pub(crate) fn choose_editor(state: &mut State, editor_id: &str) {
     state.open_menu = None;
     let editor_id = editor_id.trim();
-    if !state
-        .available_editors()
-        .any(|editor| editor.id == editor_id)
+    if !open_targets(state)
+        .iter()
+        .any(|target| target.id == editor_id)
     {
         return;
     }
@@ -1758,6 +1758,69 @@ pub(crate) fn choose_editor(state: &mut State, editor_id: &str) {
     } else {
         state.preferred_editor = Some(editor_id.to_owned());
     }
+}
+
+/// A file's path from the repository's root (upstream `resolveWorktreeRepoRelativeFilePath`),
+/// which the workspace may reach through a symlink.
+fn path_in_repository(
+    git: &crate::state::GitSummary,
+    workspace: &str,
+    file: &std::path::Path,
+) -> Option<String> {
+    use paseo_protocol::OptionalNullable;
+    let root = git.repo_root.as_deref()?;
+    let directory = match &git.worktree_relative_cwd {
+        OptionalNullable::Value(directory) => Some(directory.clone()),
+        OptionalNullable::Null => None,
+        OptionalNullable::Missing => Some(
+            file_links::relative_to(root, std::path::Path::new(workspace))
+                .filter(|relative| relative != ".")
+                .unwrap_or_default(),
+        ),
+    };
+    match (directory, file_links::relative_to(workspace, file)) {
+        (Some(directory), Some(relative)) if directory.is_empty() => Some(relative),
+        (Some(directory), Some(relative)) => Some(format!("{directory}/{relative}")),
+        _ => file_links::relative_to(root, file),
+    }
+}
+
+/// The git host's page of the selected workspace's branch, or of the shown file (upstream
+/// `planForgeOpenTarget`): the host's id and name, and the address.
+fn forge_target(state: &State) -> Option<(&'static str, &'static str, String)> {
+    let workspace = state.selected_workspace()?;
+    let git = workspace.git.as_ref()?;
+    let file = state.shown_file().and_then(|(path, lines)| {
+        let resolved = file_links::resolve_path(Some(&workspace.path), path)?;
+        Some((path_in_repository(git, &workspace.path, &resolved)?, lines))
+    });
+    crate::forge_url::target(
+        &crate::forge_url::Checkout {
+            forge: workspace.forge.as_deref(),
+            web_host: workspace.forge_host.as_deref(),
+            remote_url: git.remote_url.as_deref()?,
+            branch: workspace.branch.as_deref()?,
+        },
+        file.as_ref().map(|(path, lines)| (path.as_str(), *lines)),
+    )
+}
+
+/// What the header's button can open the workspace in: this machine's editors for a local
+/// workspace, then its git host (upstream `planWorkspaceOpenTargets`).
+pub(crate) fn open_targets(state: &State) -> Vec<crate::state::EditorTarget> {
+    let mut targets: Vec<_> = if can_open_in_editor(state) {
+        state.available_editors().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    targets.extend(
+        forge_target(state).map(|(id, label, _)| crate::state::EditorTarget {
+            icon_path: None,
+            id: id.to_owned(),
+            label: label.to_owned(),
+        }),
+    );
+    targets
 }
 
 fn editor_scope(state: &State) -> Option<String> {
@@ -1770,12 +1833,21 @@ fn editor_scope(state: &State) -> Option<String> {
         .then(|| crate::preferences::preferred_editor_key(server, project))
 }
 
-/// Resolve against the current selection on read, including after asynchronous detection.
+/// The editor files open in. A git host chosen for the header is not one.
 pub(crate) fn preferred_editor(state: &State) -> Option<&crate::state::EditorTarget> {
+    preferred_target(state, &state.available_editors().collect::<Vec<_>>())
+}
+
+/// Resolve against the current selection on read, including after asynchronous detection.
+pub(crate) fn preferred_target<'a>(
+    state: &State,
+    targets: &[&'a crate::state::EditorTarget],
+) -> Option<&'a crate::state::EditorTarget> {
     let find = |id: &str| {
-        state
-            .available_editors()
-            .find(|editor| editor.id == id.trim())
+        targets
+            .iter()
+            .copied()
+            .find(|target| target.id == id.trim())
     };
     let stored = |key: &str| state.prefs.get(key)?.as_str().and_then(find);
     match editor_scope(state) {
@@ -1783,7 +1855,7 @@ pub(crate) fn preferred_editor(state: &State) -> Option<&crate::state::EditorTar
         None => state.preferred_editor.as_deref().and_then(find),
     }
     .or_else(|| stored(crate::preferences::PREFERRED_EDITOR_LEGACY_KEY))
-    .or_else(|| state.available_editors().next())
+    .or_else(|| targets.first().copied())
 }
 
 /// Whether the workspace's files are on this machine (upstream `isLocalExecution`).
@@ -1791,26 +1863,30 @@ pub(crate) fn can_open_in_editor(state: &State) -> bool {
     !state.live_mode || state.row_actions.local
 }
 
-/// Opens the selected workspace's directory in the preferred editor, at the file whose tab is
+/// Opens the selected workspace's directory in the preferred target, at the file whose tab is
 /// shown (upstream `planWorkspaceOpenTargets`). The desktop and its daemon
 /// share the machine, so it runs locally, as upstream's Electron main process does.
 pub(crate) fn open_in_editor(state: &mut State) {
     state.open_menu = None;
-    if !can_open_in_editor(state) {
-        return;
-    }
     let Some(path) = state
         .selected_workspace()
         .map(|workspace| workspace.path.clone())
     else {
         return;
     };
-    let Some(editor_id) = preferred_editor(state).map(|editor| editor.id.clone()) else {
+    let targets = open_targets(state);
+    let Some(editor_id) = preferred_target(state, &targets.iter().collect::<Vec<_>>())
+        .map(|editor| editor.id.clone())
+    else {
         return;
     };
+    if let Some((_, _, url)) = forge_target(state).filter(|(id, ..)| *id == editor_id) {
+        open_sidebar_link(state, &url, editors::open_browser_url);
+        return;
+    }
     let file = state
         .shown_file()
-        .map(|(file, line)| (file.to_owned(), line));
+        .map(|(file, lines)| (file.to_owned(), lines.map(|(start, _)| start)));
     if !state.live_mode {
         state
             .outgoing_actions

@@ -12,8 +12,8 @@ use rune_kit::{Kit, Menu, MenuItem};
 use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::sidebar_actions::{
-    choose_editor, git_action_unavailable, open_in_editor, preferred_editor, primary_git_action,
-    run_git_action, secondary_git_actions,
+    choose_editor, git_action_unavailable, open_in_editor, open_targets, preferred_target,
+    primary_git_action, run_git_action, secondary_git_actions,
 };
 use crate::state::{
     EditorTarget, GitAction, GitActionStatus, ShellMenu, State, Workspace, set_open_menu,
@@ -73,6 +73,8 @@ fn editor_icon(state: &State, editor: &EditorTarget, t: &Theme) -> El {
     let glyph = match editor.id.as_str() {
         id if id == crate::editors::FILE_MANAGER.0 => &icons::FOLDER,
         "terminal" => &icons::SQUARE_TERMINAL,
+        "github" => &icons::GITHUB,
+        "gitlab" | "gitea" | "forgejo" | "codeberg" => &icons::GIT_BRANCH,
         _ => {
             if let Some(image) = state
                 .editor_icons
@@ -98,8 +100,8 @@ pub(super) fn open_in_editor_button(
     layer: &mut Vec<El>,
 ) -> Option<El> {
     let lang = state.settings.lang();
-    let preferred =
-        preferred_editor(state).filter(|_| crate::sidebar_actions::can_open_in_editor(state))?;
+    let targets = open_targets(state);
+    let preferred = preferred_target(state, &targets.iter().collect::<Vec<_>>())?;
     let file = state.shown_file().map(|(path, _)| {
         path.rsplit(['/', '\\'])
             .find(|part| !part.is_empty())
@@ -122,7 +124,7 @@ pub(super) fn open_in_editor_button(
         .help(label)
         .on_press(open_in_editor);
     let mut frame = split_frame("workspace-open-in-editor", t).child(primary);
-    if state.available_editors().nth(1).is_some() {
+    if targets.len() > 1 {
         let open = state.open_menu == Some(ShellMenu::Editor);
         let caret = split_caret(
             "workspace-open-in-editor-caret",
@@ -136,7 +138,7 @@ pub(super) fn open_in_editor_button(
             .trigger(caret)
             .open(open)
             .min_width(148.0);
-        for editor in state.available_editors() {
+        for editor in &targets {
             let id = editor.id.clone();
             menu = menu.item(
                 MenuItem::new(editor.label.clone())

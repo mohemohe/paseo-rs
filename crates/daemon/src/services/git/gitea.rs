@@ -1839,6 +1839,7 @@ esac
         pause_status_origin(&paused, Some(60));
         let facts = GitFacts {
             repo_root: "/repo".to_owned(),
+            worktree_relative_cwd: Some(String::new()),
             main_repo_root: None,
             current_branch: Some("main".to_owned()),
             remote_url: Some(format!("git@{host}:o/r.git")),

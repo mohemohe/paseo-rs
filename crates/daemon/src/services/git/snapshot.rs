@@ -81,6 +81,8 @@ impl PushTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GitFacts {
     pub(crate) repo_root: String,
+    /// The read directory relative to `repo_root`, `None` outside it.
+    pub(crate) worktree_relative_cwd: Option<String>,
     /// As `getCheckoutStatus` reports it (a linked checkout's main root, or the
     /// worktree root for a Paseo-owned worktree).
     pub(crate) main_repo_root: Option<String>,
@@ -338,6 +340,15 @@ fn stored_paseo_base_ref(git: &GitCli) -> Option<String> {
     })
 }
 
+/// Where git sees `cwd` in the worktree. Resolving both paths first keeps the names on disk when
+/// a link inside the repository, or another spelling of a Windows path, leads there.
+fn worktree_relative_cwd(root: &str, cwd: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    let relative = cwd.strip_prefix(root).ok()?;
+    Some(relative.to_string_lossy().replace('\\', "/"))
+}
+
 /// Collects the facts upstream's checkout status and workspace runtime need.
 /// `None` when `cwd` is not inside a git checkout.
 pub(crate) fn collect_git_facts(cwd: &Path, paseo_home: &Path) -> Option<GitFacts> {
@@ -498,6 +509,7 @@ pub(crate) fn collect_git_facts(cwd: &Path, paseo_home: &Path) -> Option<GitFact
     let base_ref = resolved_base_ref.as_deref().map(branch_name_from_ref);
 
     Some(GitFacts {
+        worktree_relative_cwd: worktree_relative_cwd(&repo_root, cwd),
         repo_root,
         main_repo_root,
         current_branch,

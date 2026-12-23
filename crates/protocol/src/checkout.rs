@@ -78,6 +78,10 @@ pub struct CheckoutStatusPayload {
     pub push_remote: OptionalNullable<String>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub first_push_remote: OptionalNullable<String>,
+    /// `/`-separated path from `repoRoot` to `cwd`, resolving symlinks: empty at the root, null
+    /// outside it. Missing from daemons that predate it.
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub worktree_relative_cwd: OptionalNullable<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forge_web: Option<ForgeWeb>,
     pub is_git: bool,
@@ -120,6 +124,8 @@ struct CheckoutStatusWire {
     push_remote: OptionalNullable<String>,
     #[serde(default)]
     first_push_remote: OptionalNullable<String>,
+    #[serde(default)]
+    worktree_relative_cwd: OptionalNullable<String>,
     #[serde(default, deserialize_with = "opt")]
     forge_web: Option<ForgeWeb>,
     is_git: bool,
@@ -184,6 +190,7 @@ impl CheckoutStatusPayload {
             pull_remote: wire.pull_remote,
             push_remote: wire.push_remote,
             first_push_remote: wire.first_push_remote,
+            worktree_relative_cwd: wire.worktree_relative_cwd,
             forge_web: wire.forge_web,
             is_git: wire.is_git,
             is_paseo_owned_worktree: wire.is_paseo_owned_worktree,
