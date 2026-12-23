@@ -462,62 +462,70 @@ async fn change_stopped_mode(client: &mut ClientWebSocket, agent_id: &str) -> Va
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_resumes_a_stopped_agent_before_applying_mode() {
-    let Some(fake) = require_fake_claude("config_resumes_a_stopped_agent_before_applying_mode")
+async fn config_of_a_stopped_agent_waits_for_its_next_launch() {
+    let Some(fake) = require_fake_claude("config_of_a_stopped_agent_waits_for_its_next_launch")
     else {
         return;
     };
     let stopped = stopped_agent_with_completed_turn(&fake, None).await;
+    let argv = stopped.record_dir.join("argv.json");
+    std::fs::remove_file(&argv).unwrap();
     let handle = start_test_daemon(stopped.home.path()).await;
     let mut client = connect(handle.local_addr()).await;
     let response = change_stopped_mode(&mut client, &stopped.agent_id).await;
     assert_eq!(response["accepted"], true, "{response}");
-    assert_eq!(
-        flag_value(&recorded_argv(&stopped.record_dir), "--resume"),
-        Some(stopped.session_id.as_str())
-    );
-    let controls = std::fs::read_to_string(stopped.record_dir.join("controls.jsonl")).unwrap();
-    assert!(
-        controls.lines().any(|line| {
-            let control: Value = serde_json::from_str(line).unwrap();
-            control["subtype"] == "set_permission_mode"
-                && control["request"]["mode"] == "acceptEdits"
-        }),
-        "{controls}"
-    );
+    assert_eq!(response["notice"], Value::Null, "{response}");
     let agent = fetch_agent(&mut client, "after", &stopped.agent_id).await;
     assert_eq!(agent["currentModeId"], "acceptEdits");
-    assert_eq!(agent["capabilities"]["supportsStreaming"], true);
-    assert_eq!(agent["status"], "idle", "{agent}");
-    drop(client);
-    shutdown_cleanly(handle).await;
-}
+    assert_eq!(agent["runtimeInfo"]["modeId"], "acceptEdits", "{agent}");
+    assert!(!argv.exists(), "the change started Claude");
+    // Going through a model without fast mode keeps the choice.
+    let mut apply = json!({"type":"agent.config.apply.request","requestId":"0","agentId":stopped.agent_id,
+        "config":{"modelId":"claude-opus-5-5","options":{"fast_mode":true}}});
+    for (id, model) in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+        .into_iter()
+        .enumerate()
+    {
+        apply["requestId"] = json!(id.to_string());
+        apply["config"]["modelId"] = json!(model);
+        send_session_message(&mut client, apply.clone()).await;
+        loop {
+            let message = receive_session_message(&mut client).await;
+            if is_response(&message, "agent.config.apply.response", &id.to_string()) {
+                assert_eq!(message["payload"]["accepted"], true, "{message}");
+                break;
+            }
+        }
+        apply["config"].as_object_mut().unwrap().remove("options");
+        let agent = fetch_agent(&mut client, "fast", &stopped.agent_id).await;
+        assert_eq!(agent["model"], model);
+        assert_eq!(agent["options"]["fast_mode"], true, "{agent}");
+    }
+    assert!(!argv.exists(), "the change started Claude");
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_config_load_leaves_stored_mode_unchanged() {
-    let Some(fake) = require_fake_claude("failed_config_load_leaves_stored_mode_unchanged") else {
-        return;
-    };
-    let stopped = stopped_agent_with_completed_turn(&fake, None).await;
-    write_claude_command_config(
-        stopped.home.path(),
-        &stopped.home.path().join("missing-claude"),
+    send_session_message(
+        &mut client,
+        json!({"type":"send_agent_message_request","requestId":"send",
+            "agentId":stopped.agent_id,"text":"Continue"}),
+    )
+    .await;
+    loop {
+        let message = receive_session_message(&mut client).await;
+        if is_response(&message, "send_agent_message_response", "send") {
+            assert_eq!(message["payload"]["accepted"], true, "{message}");
+            break;
+        }
+    }
+    let argv = recorded_argv(&stopped.record_dir);
+    assert_eq!(
+        flag_value(&argv, "--resume"),
+        Some(stopped.session_id.as_str())
     );
-    let handle = start_test_daemon(stopped.home.path()).await;
-    let mut client = connect(handle.local_addr()).await;
-    let before = fetch_agent(&mut client, "before", &stopped.agent_id).await;
-    assert_ne!(before["currentModeId"], "acceptEdits");
-    let response = change_stopped_mode(&mut client, &stopped.agent_id).await;
-    assert_eq!(response["accepted"], false, "{response}");
-    assert!(
-        response["error"]
-            .as_str()
-            .unwrap()
-            .contains("Claude Code CLI is not available"),
-        "{response}"
+    assert_eq!(
+        flag_value(&argv, "--permission-mode"),
+        Some("acceptEdits"),
+        "{argv:?}"
     );
-    let after = fetch_agent(&mut client, "after", &stopped.agent_id).await;
-    assert_eq!(after["currentModeId"], before["currentModeId"]);
     drop(client);
     shutdown_cleanly(handle).await;
 }

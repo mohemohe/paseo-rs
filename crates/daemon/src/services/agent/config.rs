@@ -1353,6 +1353,7 @@ async fn persist_record_change(
     let storage = inner.storage.clone();
     let update_id = agent_id.to_owned();
     let mode_changed = change.mode.is_some();
+    let asleep = matches!(live_session(&inner, agent_id).await, LiveSession::Absent);
     let now = iso8601_utc_now();
     let (updated, model_changed) = tokio::task::spawn_blocking(move || {
         let mut model_changed = false;
@@ -1367,8 +1368,27 @@ async fn persist_record_change(
                     }
                 }
             };
+            // No session reports what it runs with, so the change counts as that.
+            if asleep && let Some(runtime) = &mut record.runtime_info {
+                let nullable = |value: &Option<String>| match value {
+                    Some(value) => StoredOptionalNullable::Value(value.clone()),
+                    None => StoredOptionalNullable::Null,
+                };
+                if let Some(model) = &change.model {
+                    runtime.model = nullable(model);
+                }
+                if change.mode.is_some() {
+                    runtime.mode_id = nullable(&change.mode);
+                }
+                if let Some(thinking) = &change.thinking {
+                    runtime.thinking_option_id = nullable(thinking);
+                }
+            }
             if let Some(model) = change.model {
                 model_changed = config.model.as_option() != model.as_ref();
+                if asleep && model_changed {
+                    record.controls = None;
+                }
                 config.model = match model {
                     Some(model) => StoredOptionalNullable::Value(model),
                     None => StoredOptionalNullable::Missing,
@@ -1415,8 +1435,8 @@ async fn persist_record_change(
     Ok(())
 }
 
-/// Upstream `applyBundle` over the manager's setters. Steps that already applied stay applied
-/// when a later one fails.
+/// Upstream `applyAgentConfig`. Steps that already applied stay applied when a later one fails.
+/// An agent without a session only stores the change, for when it starts.
 async fn apply_agent_config(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
@@ -1434,9 +1454,6 @@ async fn apply_agent_config(
     {
         return Err(format!("Agent is archived: {resolved_id}"));
     }
-    ensure_agent_session(inner.clone(), &resolved_id)
-        .await
-        .map_err(|error| error.message)?;
     let lifecycle = agent_lifecycle_lock(inner.clone(), &resolved_id).await;
     let guard = lifecycle.lock().await;
     let result = apply_agent_config_locked(
@@ -1464,7 +1481,7 @@ async fn apply_agent_config_locked(
         .map_err(|error| format!("agent storage task failed: {error}"))?
         .map_err(io_error_message)?
         .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
-    // Loading releases the lifecycle lock, so an archive may have won the race.
+    // An archive may have held the lifecycle lock first.
     if record.archived_at.as_option().is_some() {
         return Err(format!("Agent is archived: {agent_id}"));
     }
@@ -1476,6 +1493,9 @@ async fn apply_agent_config_locked(
             record.provider
         ));
     }
+    let Some(commands) = config_session(&inner, agent_id).await else {
+        return apply_stored_config(inner, &record, bundle).await;
+    };
     let provider = if record.provider == "claude" {
         claude_provider(&inner).await?
     } else {
@@ -1488,7 +1508,7 @@ async fn apply_agent_config_locked(
                 )
             })?;
         if resolved.kind != ProviderKind::Claude {
-            return apply_provider_config(inner, agent_id, &record, bundle).await;
+            return apply_provider_config(inner, agent_id, &record, commands, bundle).await;
         }
         claude_provider_for(&inner, &resolved.id).await?
     };
@@ -1505,14 +1525,6 @@ async fn apply_agent_config_locked(
         options: stored_provider_options(&record),
         independent_ultracode,
     };
-    let commands = match live_session(&inner, agent_id).await {
-        LiveSession::Open(commands) => Some(commands),
-        _ => {
-            return Err(format!(
-                "Agent session stopped before applying config: {agent_id}"
-            ));
-        }
-    };
     // Upstream checks `activeForegroundTurnId`, which is set when a turn is dispatched; the
     // record turns `running` at that point, before Claude reports the turn started.
     let in_turn = record.last_status == paseo_core::agent_storage::AgentStatus::Running
@@ -1526,7 +1538,7 @@ async fn apply_agent_config_locked(
     let mut target = ConfigTarget {
         inner: inner.clone(),
         agent_id: agent_id.to_owned(),
-        commands,
+        commands: Some(commands),
     };
 
     let mut notice = None;
@@ -1546,32 +1558,68 @@ async fn apply_agent_config_locked(
     Ok(notice)
 }
 
+/// The session that takes a config change. The caller holds the lifecycle lock, so none can
+/// start meanwhile.
+async fn config_session(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> Option<mpsc::Sender<SessionCommand>> {
+    loop {
+        match live_session(inner, agent_id).await {
+            LiveSession::Open(commands) => return Some(commands),
+            LiveSession::Absent => return None,
+            LiveSession::Closing {
+                generation,
+                torn_down,
+            } => super::wait_for_session_teardown(inner, agent_id, generation, torn_down).await,
+        }
+    }
+}
+
+fn normalize_choice(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && value != "default")
+}
+
+/// Upstream `applyAsleepAgentConfigUnlocked`: the patch as it is, which the provider takes when
+/// the agent next starts.
+async fn apply_stored_config(
+    inner: Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+    bundle: ConfigBundle,
+) -> Result<Option<AgentProviderNotice>, String> {
+    let mode = bundle.mode.map(|mode| mode.trim().to_owned());
+    if mode.as_ref().is_some_and(String::is_empty) {
+        return Err("Mode ID cannot be empty".to_owned());
+    }
+    let change = RecordChange {
+        model: bundle.model.map(normalize_choice),
+        mode,
+        thinking: bundle.thinking.map(normalize_choice),
+        options: (!bundle.options.is_empty())
+            .then(|| apply_options_patch(&stored_provider_options(record), &bundle.options)),
+        ..RecordChange::default()
+    };
+    persist_record_change(inner, &record.id, change).await?;
+    Ok(None)
+}
+
 /// Upstream `applyBundle` for a non-Claude provider: each step goes to the provider session
 /// as is, and is stored once the session took it.
 async fn apply_provider_config(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     record: &StoredAgentRecord,
+    commands: mpsc::Sender<SessionCommand>,
     bundle: ConfigBundle,
 ) -> Result<Option<AgentProviderNotice>, String> {
-    let commands = match live_session(&inner, agent_id).await {
-        LiveSession::Open(commands) => Some(commands),
-        _ => {
-            return Err(format!(
-                "Agent session stopped before applying config: {agent_id}"
-            ));
-        }
-    };
     let mut target = ConfigTarget {
         inner: inner.clone(),
         agent_id: agent_id.to_owned(),
-        commands,
+        commands: Some(commands),
     };
-    let normalize = |value: Option<String>| {
-        value
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty() && value != "default")
-    };
+    let normalize = normalize_choice;
     if let Some(model) = bundle.model {
         let model = normalize(model);
         target
