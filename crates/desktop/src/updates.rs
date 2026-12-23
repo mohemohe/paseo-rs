@@ -2,11 +2,13 @@
 //!
 //! `scripts/generate-pages.py` writes `update.json` from the latest published GitHub
 //! release; the desktop reads it over HTTPS and tells the user in the sidebar when that
-//! release is newer than this build. A signed macOS app downloads and installs the release
-//! itself (`install`); other builds open the release page in the system browser. Network
-//! work runs on background threads (`flow`), never on the Rune UI thread.
+//! release is newer than this build. A signed macOS app and an unpacked Linux or Windows
+//! archive download and install the release themselves (`install`); other builds open the
+//! release page in the system browser. Network work runs on background threads (`flow`),
+//! never on the Rune UI thread.
 
 pub(crate) mod flow;
+mod folder;
 mod install;
 
 use std::io::{ErrorKind, Read, Write};
@@ -72,13 +74,20 @@ pub(crate) fn check() -> Result<Option<AvailableUpdate>, String> {
     parse_feed(&response, env!("CARGO_PKG_VERSION"), Installation::detect)
 }
 
-/// The disk image for this Mac. Running the Intel app on Apple silicon keeps it Intel.
-fn disk_image(assets: Vec<Asset>) -> Option<Download> {
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        arch => arch,
-    };
-    let suffix = format!("-macos-{arch}.dmg");
+/// How the name of the release file for this build ends. Running the Intel app on Apple
+/// silicon keeps it Intel.
+fn asset_suffix() -> String {
+    let arch = std::env::consts::ARCH;
+    match std::env::consts::OS {
+        "macos" if arch == "aarch64" => "-macos-arm64.dmg".to_owned(),
+        "macos" => format!("-macos-{arch}.dmg"),
+        "windows" => format!("-windows-{arch}.zip"),
+        os => format!("-{os}-{arch}.tar.gz"),
+    }
+}
+
+fn installable(assets: Vec<Asset>) -> Option<Download> {
+    let suffix = asset_suffix();
     assets
         .into_iter()
         .find(|asset| asset.name.ends_with(&suffix))
@@ -129,7 +138,7 @@ fn parse_feed(
     Ok(Some(AvailableUpdate {
         version: latest.to_string(),
         url,
-        install: disk_image(feed.assets).and_then(|download| Some((installation()?, download))),
+        install: installable(feed.assets).and_then(|download| Some((installation()?, download))),
     }))
 }
 
@@ -398,11 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_released_image_for_this_mac_is_installed() {
-        let arch = match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            arch => arch,
-        };
+    fn only_a_released_file_for_this_platform_is_installed() {
         let install = |name: &str, url: &str, sha256: &str| {
             let feed = serde_json::json!({
                 "version": "0.2.0",
@@ -416,7 +421,7 @@ mod tests {
                 .expect("a newer release")
                 .install
         };
-        let name = format!("Paseo.rs-0.2.0-macos-{arch}.dmg");
+        let name = format!("Paseo.rs-0.2.0{}", asset_suffix());
         let url = format!("{DOWNLOADS_URL}v0.2.0/{name}");
         let sha256 = "ab".repeat(32);
         assert_eq!(

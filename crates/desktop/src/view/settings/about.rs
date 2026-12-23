@@ -1,5 +1,6 @@
 use super::*;
 use crate::preferences::UpdateMode;
+use crate::pull_request::now_millis;
 use crate::sidebar_actions::{DISCORD_URL, GITHUB_ISSUE_URL, open_help_link};
 use crate::updates::flow::{self, CheckStatus, Stage};
 
@@ -115,6 +116,17 @@ fn update_row(state: &State, t: &Theme) -> El {
         ));
     }
     let mut hint = update_status(state);
+    let ended = !checking
+        && !matches!(update.status, CheckStatus::Failed(_))
+        && !matches!(
+            update.stage,
+            Stage::Failed(_) | Stage::Installing | Stage::Installed
+        );
+    if let Some(at) = update.last_checked.filter(|_| ended) {
+        let time = crate::locale_time::format_prompt_timestamp(at, now_millis());
+        let status = hint.trim_end_matches(['。', '.']);
+        hint = trf(lang, "{0}。最終確認: {1}。", &[status, &time]);
+    }
     let restarts = matches!(
         update.stage,
         Stage::Available | Stage::Ready(_) | Stage::Installed

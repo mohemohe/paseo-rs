@@ -17,6 +17,9 @@ use crate::state::{
 use crate::{composer, editors, sidebar_actions};
 
 const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// The outer limit on quitting, long enough to install an update. Everything else in
+/// `quit_cleanup` has its own, shorter limit.
+pub(crate) const QUIT_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[doc(hidden)]
@@ -1821,14 +1824,21 @@ pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx)
     state.flush_composer();
     state.flush_layout();
     disconnect_bridge(state, tx);
-    if let Some(done) = state.bridge_done.take() {
-        std::thread::spawn(move || {
-            let _ = done.recv_timeout(QUIT_WAIT);
-            cleanup.finish();
-        });
-    } else {
+    let bridge = state.bridge_done.take();
+    let update = crate::updates::flow::unfinished(state);
+    if bridge.is_none() && update.is_none() {
         cleanup.finish();
+        return;
     }
+    std::thread::spawn(move || {
+        if let Some(done) = bridge {
+            let _ = done.recv_timeout(QUIT_WAIT);
+        }
+        if let Some(update) = update {
+            update.finish();
+        }
+        cleanup.finish();
+    });
 }
 
 #[cfg(test)]

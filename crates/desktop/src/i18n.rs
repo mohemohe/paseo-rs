@@ -273,6 +273,7 @@ static EN: &[(&str, &str)] = &[
     ("{0}: スケジュールを読み込めませんでした", "{0}: Could not load schedules"),
     ("{0}: 前回の送信でエージェント {1} を作成中ですが、まだ表示されていません。再送信してもう一度確認するか、メッセージを編集して別のエージェントを作成してください。", "{0}: an earlier attempt to send this message is creating agent {1}, which has not appeared yet. Send it again to check once more, or edit it to create another agent."),
     ("{0}: 接続中", "{0}: Still connecting"),
+    ("{0}。最終確認: {1}。", "{0}. Last checked at {1}."),
     ("{0}から更新", "Update from {0}"),
     ("{0}か月前", "{0}mo ago"),
     ("{0}がオンラインに戻りませんでした。再起動されたことを確認してください。", "{0} did not come back online. Please verify it restarted."),

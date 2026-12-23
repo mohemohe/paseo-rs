@@ -36,9 +36,12 @@ pub(crate) enum CheckStatus {
     Failed(String),
 }
 
+/// How long quitting waits for the feed before it leaves the update for the next time.
+const QUIT_CHECK_WAIT: Duration = Duration::from_secs(5);
+
 type CheckResult = Result<Option<AvailableUpdate>, String>;
 
-enum Work {
+pub(crate) enum Work {
     Progress(u8),
     Prepared(Result<Staged, String>),
     Installed(Result<(), String>),
@@ -50,6 +53,8 @@ pub(crate) struct AppUpdate {
     pub available: Option<AvailableUpdate>,
     pub stage: Stage,
     pub status: CheckStatus,
+    /// When the last check the user asked for ended, in Unix milliseconds.
+    pub last_checked: Option<i64>,
     /// The callout the user closed.
     pub dismissed: Option<String>,
     /// When the next automatic check is due. Set only in the live app.
@@ -149,6 +154,9 @@ pub(crate) fn check_now(state: &mut State) {
 }
 
 pub(crate) fn checked(state: &mut State, result: CheckResult) -> bool {
+    if state.update.status == CheckStatus::Checking {
+        state.update.last_checked = Some(crate::pull_request::now_millis());
+    }
     let status = match &result {
         Ok(Some(_)) => CheckStatus::NotChecked,
         Ok(None) => CheckStatus::UpToDate,
@@ -326,10 +334,56 @@ fn restart(state: &mut State, tx: &mut Tx) {
         }
         Stage::Installed => {
             state.update.stage = Stage::Installed;
-            tx.relaunch();
+            let installation = state.update.available.as_ref();
+            match installation.and_then(|update| update.install.as_ref()) {
+                Some((installation, _)) => installation.relaunch(tx),
+                None => tx.relaunch(),
+            }
         }
         stage => state.update.stage = stage,
     }
+}
+
+/// What is left of an update when the app quits.
+pub(crate) enum Unfinished {
+    Install(Staged),
+    Installing(Receiver<Work>),
+}
+
+/// A downloaded release is installed when the app quits, unless the user wants to choose when.
+pub(crate) fn unfinished(state: &mut State) -> Option<Unfinished> {
+    match &state.update.stage {
+        Stage::Ready(staged) if state.settings.update_mode == UpdateMode::Automatic => {
+            Some(Unfinished::Install(staged.clone()))
+        }
+        Stage::Installing => state.update.work.take().map(Unfinished::Installing),
+        _ => None,
+    }
+}
+
+impl Unfinished {
+    /// Runs on a background thread while the app quits.
+    pub(crate) fn finish(self) {
+        match self {
+            Self::Install(staged) => {
+                if still_published(staged.version(), super::check)
+                    && let Err(error) = staged.install()
+                {
+                    eprintln!("could not install the update: {error}");
+                }
+            }
+            Self::Installing(work) => while work.recv().is_ok() {},
+        }
+    }
+}
+
+/// Whether the feed still names the downloaded release: a withdrawn one is not installed.
+fn still_published(version: &str, check: impl FnOnce() -> CheckResult + Send + 'static) -> bool {
+    let checked = spawn(|send| {
+        let _ = send.send(check());
+    })
+    .recv_timeout(QUIT_CHECK_WAIT);
+    matches!(checked, Ok(Ok(Some(update))) if update.version == version)
 }
 
 fn example(version: &str) -> AvailableUpdate {
@@ -503,6 +557,20 @@ mod tests {
         assert!(rt.find("settings-update-install").is_none());
         rt.click("settings-update-check");
         assert_eq!(rt.state.update.status, CheckStatus::Checking);
+        rt.update(|state, _| {
+            checked(state, Ok(None));
+        });
+        rt.frame(0.016);
+        let shown = |rt: &Runtime<State>| {
+            rt.elements().iter().any(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("アプリは最新です。最終確認: "))
+            })
+        };
+        assert!(shown(&rt));
+        rt.click("settings-update-check");
         // Only the automatic mode downloads by itself.
         checked(&mut rt.state, release("0.2.0"));
         assert_eq!(rt.state.update.stage, Stage::Available);
@@ -516,13 +584,46 @@ mod tests {
     }
 
     #[test]
+    fn a_downloaded_release_is_installed_on_quit_only_in_the_automatic_mode() {
+        let mut state = State::default();
+        checked(&mut state, release("0.2.0"));
+        assert!(unfinished(&mut state).is_none());
+        state.update.stage = Stage::Ready(Staged::example("0.2.0"));
+        assert!(matches!(
+            unfinished(&mut state),
+            Some(Unfinished::Install(staged)) if staged.version() == "0.2.0"
+        ));
+        state.settings.update_mode = UpdateMode::Notify;
+        assert!(unfinished(&mut state).is_none());
+
+        // Quitting lets an installation that is under way end.
+        let (send, receive) = channel();
+        state.update.stage = Stage::Installing;
+        state.update.work = Some(receive);
+        let installing = unfinished(&mut state).unwrap();
+        send.send(Work::Installed(Ok(()))).unwrap();
+        drop(send);
+        installing.finish();
+    }
+
+    #[test]
+    fn a_withdrawn_release_is_not_installed_on_quit() {
+        assert!(still_published("0.2.0", || release("0.2.0")));
+        assert!(!still_published("0.2.0", || release("0.2.1")));
+        assert!(!still_published("0.2.0", || Ok(None)));
+        assert!(!still_published("0.2.0", || Err("offline".into())));
+    }
+
+    #[test]
     fn a_failed_check_is_reported_only_to_the_user_who_asked() {
         let mut state = State::default();
         checked(&mut state, release("0.2.0"));
         assert!(!checked(&mut state, Err("offline".into())));
         assert!(state.update.available.is_some());
+        assert_eq!(state.update.last_checked, None);
         check_now(&mut state);
         assert!(checked(&mut state, Err("offline".into())));
+        assert!(state.update.last_checked.is_some());
         assert_eq!(state.update.status, CheckStatus::Failed("offline".into()));
         // A feed that catches up with this build hides the release again.
         assert!(checked(&mut state, Ok(None)));

@@ -93,7 +93,6 @@ mod view;
 mod workspace_switcher;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx};
 
@@ -589,7 +588,7 @@ fn live_app() -> App<State> {
         }
         poll_ui(state, seconds, tx) || changed
     });
-    app(spec).on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)
+    app(spec).on_quit_cleanup(live::QUIT_DEADLINE, live::quit_cleanup)
 }
 
 fn project_window(

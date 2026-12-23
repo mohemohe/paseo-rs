@@ -1,8 +1,9 @@
-//! Replacing the running macOS app with a published release.
+//! Replacing the running app with a published release.
 //!
-//! The disk image is downloaded into the user's cache, and the app in it is only accepted
-//! when it carries the Developer ID signature of the same team as the running app. Builds
-//! without such a signature, and other platforms, open the release page instead.
+//! On macOS the disk image is downloaded into the user's cache, and the app in it is only
+//! accepted when it carries the Developer ID signature of the same team as the running app.
+//! Linux and Windows replace the files of the unpacked archive (`folder`). Builds that are
+//! neither open the release page instead.
 
 use std::fs;
 use std::io::Read as _;
@@ -10,15 +11,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use paseo_core::bounded_command::configure_background_command;
 use sha2::Digest as _;
 
-use super::Download;
+use super::{Download, folder};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
+/// What this process runs from, if it may be replaced with a release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Installation {
+    /// A signed macOS app.
+    App(SignedApp),
+    /// An unpacked Linux or Windows archive.
+    Folder(PathBuf),
+}
+
 /// The signed app bundle this process runs from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Installation {
+pub(crate) struct SignedApp {
     bundle: PathBuf,
     identifier: String,
     team: String,
@@ -28,26 +39,47 @@ pub(crate) struct Installation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Staged {
     installation: Installation,
-    app: PathBuf,
+    /// The app bundle, or the folder with the unpacked files.
+    files: PathBuf,
     version: String,
 }
 
 impl Installation {
     /// An installation that exists only in screenshots and tests.
     pub(crate) fn example() -> Self {
-        Self {
+        Self::App(SignedApp {
             bundle: "/nonexistent/Paseo.rs.app".into(),
             identifier: "dev.paseo-rs.desktop".into(),
             team: "ABCDE12345".into(),
-        }
+        })
     }
 
     /// The installation, if this process may replace it with a verified release.
     pub(crate) fn detect() -> Option<Self> {
-        if !cfg!(target_os = "macos") {
-            return None;
+        let executable = std::env::current_exe().ok()?;
+        if cfg!(target_os = "macos") {
+            SignedApp::detect(&executable).map(Self::App)
+        } else {
+            folder::detect(&executable).map(Self::Folder)
         }
-        let executable = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    }
+
+    /// Starts the installed release and quits this app.
+    pub(crate) fn relaunch(&self, tx: &mut rune::Tx) {
+        #[cfg(target_os = "linux")]
+        if let Self::Folder(folder) = self
+            && folder::start_after(std::process::id(), folder, std::env::args_os().skip(1)).is_ok()
+        {
+            tx.quit();
+            return;
+        }
+        tx.relaunch();
+    }
+}
+
+impl SignedApp {
+    fn detect(executable: &Path) -> Option<Self> {
+        let executable = fs::canonicalize(executable).ok()?;
         let bundle = executable.ancestors().nth(3).filter(|bundle| {
             bundle
                 .extension()
@@ -133,38 +165,64 @@ pub(crate) fn prepare(
     download: &Download,
     progress: &dyn Fn(u8) -> bool,
 ) -> Result<Staged, String> {
+    let files = match installation {
+        Installation::App(app) => prepare_app(app, version, download, progress)?,
+        Installation::Folder(folder) => folder::prepare(folder, version, download, progress)?,
+    };
+    Ok(Staged {
+        installation: installation.clone(),
+        files,
+        version: version.to_owned(),
+    })
+}
+
+fn prepare_app(
+    installation: &SignedApp,
+    version: &str,
+    download: &Download,
+    progress: &dyn Fn(u8) -> bool,
+) -> Result<PathBuf, String> {
     let updates = std::env::home_dir()
         .ok_or("no home directory")?
         .join("Library/Caches")
         .join(&installation.identifier)
         .join("updates");
     let directory = updates.join(version);
-    let staged = Staged {
-        installation: installation.clone(),
-        app: directory.join("Paseo.rs.app"),
-        version: version.to_owned(),
-    };
+    let app = directory.join("Paseo.rs.app");
     // An earlier run may have got this far without installing it.
-    if staged.app.is_dir() && installation.verify(&staged.app, version).is_ok() {
-        return Ok(staged);
+    if app.is_dir() && installation.verify(&app, version).is_ok() {
+        return Ok(app);
     }
     remove(&updates)?;
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let image = directory.join("Paseo.rs.dmg");
     fetch(download, &image, progress)?;
     let result = check_digest(&image, download)
-        .and_then(|()| copy_from_image(&image, &directory.join("mount"), &staged.app))
-        .and_then(|()| installation.verify(&staged.app, version));
+        .and_then(|()| copy_from_image(&image, &directory.join("mount"), &app))
+        .and_then(|()| installation.verify(&app, version));
     let _ = fs::remove_file(&image);
     if let Err(error) = result {
         let _ = fs::remove_dir_all(&directory);
         return Err(error);
     }
-    Ok(staged)
+    Ok(app)
 }
 
-fn fetch(download: &Download, to: &Path, progress: &dyn Fn(u8) -> bool) -> Result<(), String> {
-    let mut child = Command::new("/usr/bin/curl")
+/// macOS programs come from the system, whatever `PATH` says.
+fn curl() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    }
+}
+
+pub(super) fn fetch(
+    download: &Download,
+    to: &Path,
+    progress: &dyn Fn(u8) -> bool,
+) -> Result<(), String> {
+    let mut child = configure_background_command(&mut Command::new(curl()))
         .args(["--fail", "--silent", "--show-error", "--location"])
         .args(["--proto", "=https", "--proto-redir", "=https"])
         // Give up on a connection that stays silent, not on a slow one.
@@ -209,7 +267,7 @@ fn fetch(download: &Download, to: &Path, progress: &dyn Fn(u8) -> bool) -> Resul
     }
 }
 
-fn check_digest(path: &Path, download: &Download) -> Result<(), String> {
+pub(super) fn check_digest(path: &Path, download: &Download) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut hasher = sha2::Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
@@ -263,24 +321,32 @@ impl Staged {
     pub(crate) fn example(version: &str) -> Self {
         Self {
             installation: Installation::example(),
-            app: "/nonexistent/staged/Paseo.rs.app".into(),
+            files: "/nonexistent/staged/Paseo.rs.app".into(),
             version: version.to_owned(),
         }
     }
 
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
+
     /// Puts the new app where the running one is. The running process keeps its open files.
     pub(crate) fn install(&self) -> Result<(), String> {
-        let bundle = &self.installation.bundle;
+        let installation = match &self.installation {
+            Installation::App(app) => app,
+            Installation::Folder(folder) => return folder::install(folder, &self.files),
+        };
+        let bundle = &installation.bundle;
         // Only a rename on the same volume replaces the app in one step. Verify what is
         // renamed: the cache could have changed since the download.
         let next = sibling(bundle, "next")?;
         remove(&next)?;
-        let ready = copy(&self.app, &next)
-            .and_then(|()| self.installation.verify(&next, &self.version))
+        let ready = copy(&self.files, &next)
+            .and_then(|()| installation.verify(&next, &self.version))
             .and_then(|()| replace(bundle, &next));
         if ready.is_err() {
             let _ = remove(&next);
-        } else if let Some(directory) = self.app.parent() {
+        } else if let Some(directory) = self.files.parent() {
             let _ = remove(directory);
         }
         ready
@@ -314,7 +380,7 @@ fn sibling(bundle: &Path, purpose: &str) -> Result<PathBuf, String> {
     Ok(bundle.with_file_name(format!(".{name}.{purpose}")))
 }
 
-fn remove(path: &Path) -> Result<(), String> {
+pub(super) fn remove(path: &Path) -> Result<(), String> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err(format!("could not remove {}: {error}", path.display()))
@@ -323,8 +389,8 @@ fn remove(path: &Path) -> Result<(), String> {
     }
 }
 
-fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<String, String> {
-    let output = Command::new(program)
+pub(super) fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<String, String> {
+    let output = configure_background_command(&mut Command::new(program))
         .args(args)
         .stdin(Stdio::null())
         .output()
