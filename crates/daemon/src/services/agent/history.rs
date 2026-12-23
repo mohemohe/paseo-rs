@@ -253,14 +253,24 @@ async fn read_provider_history(
     inner: &Arc<AgentServiceInner>,
     record: &super::StoredAgentRecord,
 ) -> bool {
-    if super::stored_resume_session_id(record).is_none()
-        || matches!(live_session(inner, &record.id).await, LiveSession::Open(_))
-    {
+    let claude = super::is_claude_record(inner, record).await;
+    let saved = if claude {
+        super::stored_resume_session_id(record).is_some()
+    } else {
+        // Reading starts the provider, so ask only for a session that can have a conversation.
+        super::stored_provider_handle(record).is_some()
+            && (super::is_imported(record) || record.last_user_message_at.as_option().is_some())
+    };
+    if !saved || matches!(live_session(inner, &record.id).await, LiveSession::Open(_)) {
         return false;
     }
     let lock = super::agent_lifecycle_lock(inner.clone(), &record.id).await;
     let guard = lock.lock().await;
-    let read = super::resume::hydrate_timeline(inner, record).await;
+    let read = if claude {
+        super::resume::hydrate_timeline(inner, record).await
+    } else {
+        super::import::read_history(inner, record).await
+    };
     drop(guard);
     super::release_agent_lifecycle_lock(inner.clone(), &record.id, &lock).await;
     match read {

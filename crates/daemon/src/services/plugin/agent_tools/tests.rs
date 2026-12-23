@@ -93,6 +93,7 @@ async fn exercise_service(runtime: PluginRuntimeController) {
         plugin_lifecycles: Default::default(),
         runtime: Arc::new(runtime),
         shutting_down: Default::default(),
+        started: Default::default(),
         exits: tokio::sync::Mutex::new(tokio::sync::mpsc::unbounded_channel().1),
     };
     service

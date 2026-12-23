@@ -185,7 +185,7 @@ async fn open_source(
     archived: Option<&StoredAgentRecord>,
 ) -> Result<Source, String> {
     let launch_env = archived.and_then(|record| record.launch_env.as_ref());
-    let mut provider = resolve_provider(inner, &input.provider)
+    let provider = resolve_provider(inner, &input.provider)
         .await?
         .filter(|provider| {
             provider.kind == ProviderKind::Claude || supports_session_import(provider.kind)
@@ -216,6 +216,61 @@ async fn open_source(
     if let Some(record) = archived {
         provider_archive::sync(inner, record, false).await?;
     }
+    let env = launch_env.cloned().unwrap_or_default();
+    if provider.kind != ProviderKind::Plugin {
+        let program = provider
+            .program()
+            .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
+        let mut search = provider.env.clone();
+        search.extend(env.clone());
+        locate_executable(Path::new(program), &search)?;
+    }
+    read_session(inner, provider, &input.handle, &input.cwd, env)
+        .await
+        .map(|session| Source::Other(Box::new(session)))
+}
+
+/// Fills the empty timeline of a stored agent of a provider other than Claude.
+pub(super) async fn read_history(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+) -> Result<u64, String> {
+    let Some(handle) = stored_provider_handle(record) else {
+        return Ok(0);
+    };
+    let provider = resolve_provider(inner, &record.provider)
+        .await?
+        .filter(|provider| provider.enabled && supports_session_import(provider.kind));
+    let Some(provider) = provider else {
+        return Ok(0);
+    };
+    let handle = match provider.kind {
+        // Their sessions are files, wherever the agent's plugins put them.
+        ProviderKind::Pi | ProviderKind::Omp => {
+            handle.native_id().unwrap_or(&handle.session_id).to_owned()
+        }
+        ProviderKind::GenericAcp | ProviderKind::Antigravity => {
+            bare_session_id(handle.session_id.clone())
+        }
+        _ => handle.session_id.clone(),
+    };
+    let env = paseo_mcp::provider_env(inner, record).await?;
+    let session = read_session(inner, provider, &handle, &record.cwd, env).await?;
+    let source = resume::HistorySource::Read(session.history, session.children);
+    let history = resume::stage_history(inner, record, source, false).await?;
+    provider_work::apply_history(inner, record, history.children).await;
+    Ok(history.size)
+}
+
+/// Reads a session of a provider other than Claude. `env` is what the agent adds to the
+/// provider's environment.
+async fn read_session(
+    inner: &AgentServiceInner,
+    mut provider: ResolvedProviderConfig,
+    handle: &str,
+    cwd: &str,
+    env: BTreeMap<String, String>,
+) -> Result<ImportedSession, String> {
     if provider.kind == ProviderKind::Plugin {
         let connection = connect_plugin_provider(inner, &provider).await?;
         let spec = ProviderLaunchSpec {
@@ -224,15 +279,15 @@ async fn open_source(
             kind: provider.kind,
             executable: PathBuf::new(),
             args: Vec::new(),
-            env: launch_env.cloned().unwrap_or_default(),
-            cwd: PathBuf::from(&input.cwd),
+            env,
+            cwd: PathBuf::from(cwd),
             model: None,
             mode_id: None,
             thinking_option_id: None,
             system_prompt: None,
             provider_options: provider.options.into_iter().collect(),
             mcp_servers: BTreeMap::new(),
-            resume_session_id: Some(input.handle.clone()),
+            resume_session_id: Some(handle.to_owned()),
             native_handle: None,
             disallowed_tools: Vec::new(),
             tool_policy: None,
@@ -240,29 +295,11 @@ async fn open_source(
             instruction_receipt: None,
             plugin_instructions: false,
         };
-        return read_plugin_session(spec, connection)
-            .await
-            .map(|session| Source::Other(Box::new(session)));
+        return read_plugin_session(spec, connection).await;
     }
-    provider.env.extend(
-        launch_env
-            .into_iter()
-            .flatten()
-            .map(|(k, v)| (k.clone(), v.clone())),
-    );
-    let program = provider
-        .program()
-        .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
-    locate_executable(Path::new(program), &provider.env)?;
+    provider.env.extend(env);
     let images = config::provider_image_store(&inner.paseo_home);
-    read_importable_session(
-        &provider,
-        &input.handle,
-        Path::new(&input.cwd),
-        Some(&images),
-    )
-    .await
-    .map(|session| Source::Other(Box::new(session)))
+    read_importable_session(&provider, handle, Path::new(cwd), Some(&images)).await
 }
 
 async fn import(

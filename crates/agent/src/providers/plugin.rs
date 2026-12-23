@@ -59,9 +59,17 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 const CAN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// ACP providers whose agents stored a bare session id: those that became plugins upstream, and
+/// Providers whose agents stored a bare session id: those that became plugins upstream, and
 /// the others that paseo-rs also runs itself while their plugin is not there.
-const FORMER_ACP_PROVIDER_IDS: &[&str] = &["fx", "goose", "hermes", "hoplite", "mistral-vibe"];
+const FORMER_BUILTIN_PROVIDER_IDS: &[&str] = &[
+    "antigravity",
+    "fx",
+    "goose",
+    "hermes",
+    "hoplite",
+    "mistral-vibe",
+    "muse",
+];
 
 /// One provider input, and where its acceptance is reported.
 pub struct PluginInput {
@@ -1494,7 +1502,7 @@ fn session_config(spec: &ProviderLaunchSpec, persist: bool) -> Value {
     Value::Object(config)
 }
 
-/// The session id an ACP provider that is not a plugin resumes with, from the handle its plugin
+/// The session id a provider that is not a plugin resumes with, from the handle its plugin
 /// stored.
 pub fn bare_session_id(id: String) -> String {
     let data = id
@@ -1550,7 +1558,7 @@ fn decode_persistence(provider: &str, id: &str) -> Result<Value, String> {
     match id.strip_prefix("plugin:") {
         Some(encoded) => serde_json::from_str(encoded)
             .map_err(|error| format!("Invalid plugin provider session: {error}")),
-        None if FORMER_ACP_PROVIDER_IDS.contains(&provider) => {
+        None if FORMER_BUILTIN_PROVIDER_IDS.contains(&provider) => {
             Ok(json!({ "version": 1, "data": { "sessionId": id } }))
         }
         None => Err("Invalid plugin provider session".to_owned()),

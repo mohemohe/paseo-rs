@@ -30,13 +30,18 @@ impl DirectoryRow {
     fn into_entry(
         self,
         provider: Option<&paseo_core::config::ProviderOverride>,
+        missing: bool,
     ) -> AgentDirectoryResponseEntry {
+        let missing = missing && self.live.is_none();
         let mut agent = snapshot_from_captured_live(
             &self.record,
             self.live.map(|live| *live),
             self.usage,
             provider,
         );
+        if missing {
+            mark_provider_unavailable(&mut agent, &self.record);
+        }
         work::apply(&mut agent, &self.work);
         AgentDirectoryResponseEntry {
             agent,
@@ -586,13 +591,15 @@ pub(super) async fn list(
     } else {
         page(request, rows)?
     };
-    let ids = rows.iter().map(|row| row.record.provider.clone()).collect();
+    let ids: HashSet<_> = rows.iter().map(|row| row.record.provider.clone()).collect();
+    let missing = missing_providers(&inner, HashSet::clone(&ids)).await;
     let providers = claude_providers(&inner, ids).await;
     let mut entries: Vec<_> = rows
         .into_iter()
         .map(|row| {
             let provider = providers.get(&row.record.provider);
-            row.into_entry(provider)
+            let missing = missing.contains(&row.record.provider);
+            row.into_entry(provider, missing)
         })
         .collect();
     // A resumed subscriber already holds unchanged visible agents. Remember
@@ -1402,7 +1409,7 @@ mod tests {
         let token = info.next_cursor.as_option().unwrap();
         let wire: Value = serde_json::from_slice(&base64url_decode(token).unwrap()).unwrap();
         assert_eq!(wire["values"]["status_priority"], 0);
-        let agent = rows.pop().unwrap().into_entry(None).agent;
+        let agent = rows.pop().unwrap().into_entry(None, false).agent;
         assert_eq!(agent.id, "running");
         assert_eq!(agent.pending_permissions[0].id, "p");
     }

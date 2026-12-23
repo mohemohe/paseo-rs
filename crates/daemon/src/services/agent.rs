@@ -5789,9 +5789,41 @@ async fn snapshot_from_record_live(
     };
     let providers = claude_providers(&inner, [record.provider.clone()].into()).await;
     let provider = providers.get(&record.provider);
+    let missing = live.is_none()
+        && !missing_providers(&inner, [record.provider.clone()].into())
+            .await
+            .is_empty();
     let mut snapshot = snapshot_from_captured_live(record, live, usage, provider);
+    if missing {
+        mark_provider_unavailable(&mut snapshot, record);
+    }
     work::apply(&mut snapshot, &inner.storage.work().get(&record.id));
     snapshot
+}
+
+/// Those of `ids` that neither the daemon nor a plugin has. None are while plugins still start.
+async fn missing_providers(inner: &AgentServiceInner, mut ids: HashSet<String>) -> HashSet<String> {
+    ids.retain(|id| ProviderKind::from_builtin_id(id).is_none());
+    let plugin = inner.plugin.get().and_then(std::sync::Weak::upgrade);
+    if ids.is_empty() || !plugin.is_some_and(|plugin| plugin.started()) {
+        return HashSet::new();
+    }
+    let Ok((registry, plugins)) = all_providers(inner).await else {
+        return HashSet::new();
+    };
+    let plugins = plugins.iter().map(|plugin| &plugin.config);
+    for provider in registry.iter().chain(plugins) {
+        ids.remove(&provider.id);
+    }
+    ids
+}
+
+/// Offers nothing that needs the provider of a stored agent (upstream `projectStored`).
+fn mark_provider_unavailable(snapshot: &mut AgentSnapshot, record: &StoredAgentRecord) {
+    snapshot.capabilities = resting_capabilities(record);
+    snapshot.available_modes = Vec::new();
+    snapshot.persistence = RequiredNullable::null();
+    snapshot.provider_unavailable = Some(true);
 }
 
 /// `provider` holds the settings of a Claude agent's provider. An agent of another provider
@@ -6665,15 +6697,18 @@ async fn all_providers(
     tokio::task::spawn_blocking(move || {
         let overrides = read_provider_overrides(&home)?;
         let mut registry = read_provider_registry(&home)?;
+        // Upstream has these only as plugins, which therefore replace the daemon's own.
+        let replaceable =
+            |kind: ProviderKind| matches!(kind, ProviderKind::Antigravity | ProviderKind::Muse);
         // Every use of a provider goes to the plugin that registered its id first.
         let mut seen = HashSet::new();
         let plugins: Vec<_> = registered
             .into_iter()
             .filter(|(_, provider)| {
                 let configured = overrides.get(&provider.id);
-                let builtin = registry
-                    .iter()
-                    .any(|known| known.id == provider.id && known.source == "builtin");
+                let builtin = registry.iter().any(|known| {
+                    known.id == provider.id && known.source == "builtin" && !replaceable(known.kind)
+                });
                 !builtin
                     && configured.is_none_or(|configured| configured.extends.is_none())
                     && (configured.is_some() || provider.requires_configuration != Some(true))
@@ -6685,7 +6720,7 @@ async fn all_providers(
                 metadata,
             })
             .collect();
-        // A bundled ACP provider makes way for the plugin that upstream ships for it.
+        // A bundled provider makes way for the plugin that upstream ships for it.
         registry.retain(|known| plugins.iter().all(|plugin| plugin.config.id != known.id));
         Ok((registry, plugins))
     })
@@ -7063,8 +7098,8 @@ async fn launch_non_claude(
         provider_options: options,
         mcp_servers,
         resume_session_id: match provider.kind {
-            // A removed plugin leaves its agents to the daemon's own ACP client.
-            ProviderKind::GenericAcp => {
+            // A removed plugin leaves its agents to the daemon's own client.
+            ProviderKind::GenericAcp | ProviderKind::Antigravity | ProviderKind::Muse => {
                 resume_session_id.map(paseo_agent::providers::bare_session_id)
             }
             _ => resume_session_id,
@@ -7714,6 +7749,11 @@ fn default_stored_capabilities(record: &StoredAgentRecord) -> AgentCapabilityFla
     {
         return capabilities;
     }
+    resting_capabilities(record)
+}
+
+/// The capabilities of an agent that does not run and stored none.
+fn resting_capabilities(record: &StoredAgentRecord) -> AgentCapabilityFlags {
     let resumable = record.provider == "claude"
         && record.archived_at.as_option().is_none()
         && stored_resume_session_id(record).is_some();

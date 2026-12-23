@@ -113,6 +113,8 @@ pub(crate) struct PluginService {
     plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     runtime: Arc<PluginRuntimeController>,
     shutting_down: AtomicBool,
+    /// Every configured plugin had its chance to start.
+    started: AtomicBool,
     exits: AsyncMutex<mpsc::UnboundedReceiver<(String, String)>>,
 }
 
@@ -166,6 +168,7 @@ impl PluginService {
             plugin_lifecycles: StdMutex::new(HashMap::new()),
             runtime,
             shutting_down: AtomicBool::new(false),
+            started: AtomicBool::new(false),
             exits: AsyncMutex::new(exits),
         }
     }
@@ -714,7 +717,17 @@ impl PluginService {
         }
     }
 
+    /// Whether a provider that no plugin registered is really missing.
+    pub(crate) fn started(&self) -> bool {
+        self.started.load(AtomicOrdering::SeqCst)
+    }
+
     pub(crate) async fn start_configured_plugins(&self) {
+        self.start_enabled_plugins().await;
+        self.started.store(true, AtomicOrdering::SeqCst);
+    }
+
+    async fn start_enabled_plugins(&self) {
         if self.shutting_down.load(AtomicOrdering::SeqCst) {
             return;
         }

@@ -564,6 +564,103 @@ async fn saved_sessions_are_listed_imported_and_follow_the_models_the_agent_pick
     daemon.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_agent_reads_a_missing_history_and_outlives_its_plugin() {
+    let f = Fixture::new(true);
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let imported = client
+        .request(
+            json!({"type": "import_agent_request", "providerId": "example-acp",
+                "providerHandleId": r#"plugin:{"version":1,"data":{"sessionId":"saved-1"}}"#,
+                "cwd": f.cwd}),
+            "status",
+        )
+        .await;
+    let id = imported["agentId"].clone();
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    for entry in fs::read_dir(f.home.path()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("paseo.db") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let saved = said(&[
+        ("user_message", "old prompt"),
+        ("assistant_message", "old answer"),
+    ]);
+    assert_eq!(messages(&mut client, &id).await, saved);
+    let stored = agent(&mut client, &id).await;
+    assert_eq!(stored["providerUnavailable"], Value::Null, "{stored}");
+    assert!(stored["persistence"].is_object(), "{stored}");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    let path = f.home.path().join("config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["plugins"]["acp-example"]["enabled"] = json!(false);
+    config["agents"]["providers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("example-acp");
+    fs::write(&path, config.to_string()).unwrap();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let stored = wait_for_agent(&mut client, &id, |agent| {
+        agent["providerUnavailable"] == true
+    })
+    .await;
+    assert_eq!(stored["persistence"], Value::Null, "{stored}");
+    assert_eq!(stored["capabilities"]["supportsStreaming"], false);
+    let listed = client
+        .request(
+            json!({"type": "fetch_agents_request"}),
+            "fetch_agents_response",
+        )
+        .await;
+    assert_eq!(
+        listed["entries"][0]["agent"]["providerUnavailable"], true,
+        "{listed}"
+    );
+    assert_eq!(messages(&mut client, &id).await, saved);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_replaces_a_provider_that_upstream_has_only_as_a_plugin() {
+    let f = Fixture::new(true);
+    let plugin = f.home.path().join("acp-example/index.server.ts");
+    fs::write(plugin, PLUGIN.replace("\"example-acp\",\n", "\"muse\",\n")).unwrap();
+    let path = f.home.path().join("config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let providers = &mut config["agents"]["providers"];
+    providers["muse"] = providers["example-acp"].clone();
+    fs::write(&path, config.to_string()).unwrap();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let created = client
+        .request(
+            json!({"type": "create_agent_request", "config": {"provider": "muse", "cwd": f.cwd}}),
+            "status",
+        )
+        .await;
+    assert_eq!(created["status"], "agent_created", "{created}");
+    let agent = agent(&mut client, &created["agentId"]).await;
+    let session = agent["persistence"]["sessionId"].as_str().unwrap();
+    assert!(session.starts_with("plugin:"), "{agent}");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
 /// A provider that speaks the protocol itself, and can go back to an earlier message.
 const REVERTIBLE: &str = r#"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
