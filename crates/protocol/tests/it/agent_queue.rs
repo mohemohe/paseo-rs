@@ -180,3 +180,45 @@ fn queue_schema_rejects_invalid_cursors_nulls_and_queue_as_promotion() {
         serde_json::from_value::<AgentQueueSyncResponsePayload>(json!({"requestId":"r"})).is_err()
     );
 }
+
+#[test]
+fn provider_switches_round_trip_with_their_settings_and_outcomes() {
+    let request = json!({
+        "type":"agent.provider.switch.request","requestId":"r","agentId":"a",
+        "provider":"codex","text":"continue","messageId":"m"
+    });
+    inbound(request.clone());
+    let mut full = request.clone();
+    full.as_object_mut().unwrap().extend(
+        json!({
+            "model":null,"modeId":"plan","thinkingOptionId":"high",
+            "providerOptions":{"custom":{"level":2}},
+            "images":[{"data":"AA==","mimeType":"image/png"}],
+            "attachments":[{"type":"text","mimeType":"text/plain","text":"notes"}],
+            "activeTurnBehavior":"queue"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    inbound(full);
+    for (key, value) in [
+        ("activeTurnBehavior", json!("steer")),
+        ("messageId", json!("")),
+    ] {
+        let mut request = request.clone();
+        request[key] = value;
+        assert!(serde_json::from_value::<AgentProviderSwitchRequestPayload>(request).is_err());
+    }
+    outbound(
+        "agent.provider.switch.response",
+        json!({"requestId":"r","agentId":"a","accepted":false,"error":"no such provider"}),
+    );
+    outbound(
+        "agent.provider.switch.response",
+        json!({
+            "requestId":"r","agentId":"a","accepted":true,"error":null,
+            "deliveryStatus":"queued","messageId":"m"
+        }),
+    );
+}

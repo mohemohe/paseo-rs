@@ -225,7 +225,18 @@ pub(super) async fn load_stored_session(
     agent_id: &str,
     intent: LoadIntent,
 ) -> AgentLoadOutcome {
-    let archived = if matches!(intent, LoadIntent::Incidental) {
+    if let Err(error) = provider_switch::reconcile(&inner, agent_id).await {
+        eprintln!("pending provider switch not settled: agent_id={agent_id} error={error}");
+    }
+    if let LoadIntent::Switch(request) = &intent {
+        let (switch, message_id) = request.as_ref();
+        if let Some(outcome) =
+            provider_switch::open_stored(&inner, agent_id, switch, message_id).await
+        {
+            return outcome;
+        }
+    }
+    let archived = if matches!(intent, LoadIntent::Incidental | LoadIntent::Switch(_)) {
         None
     } else {
         load_agent_record(&inner, agent_id)

@@ -8,6 +8,7 @@
 //! message creates the agent with them.
 
 mod profiles;
+pub(crate) mod provider_switch;
 pub(crate) mod queue;
 mod resources;
 pub mod search;
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant};
 
 pub use paseo_protocol::AgentActiveTurnBehavior as SendBehavior;
 use paseo_protocol::{
-    AgentAttachment, NonEmptyString, ProjectPlacement, ProviderOptions, TextAttachment,
-    WorkspaceCreateSource, WorktreeAction,
+    AgentAttachment, NonEmptyString, ProjectPlacement, ProviderOptions, QueuedProviderSwitch,
+    TextAttachment, WorkspaceCreateSource, WorktreeAction,
 };
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
@@ -568,6 +569,8 @@ pub struct OutgoingMessage {
     pub message_id: String,
     pub agent_id: String,
     pub text: String,
+    /// The provider the agent moves to with this message (`agent.provider.switch.request`).
+    pub switch: Option<Box<QueuedProviderSwitch>>,
     pub behavior: SendBehavior,
     pub images: Vec<ComposerImage>,
     pub attachments: Vec<AgentAttachment>,
@@ -581,6 +584,10 @@ impl std::fmt::Debug for OutgoingMessage {
             .field("message_id", &self.message_id)
             .field("agent_id", &self.agent_id)
             .field("text", &"<redacted>")
+            .field(
+                "switch",
+                &self.switch.as_ref().map(|switch| &switch.provider),
+            )
             .field("behavior", &self.behavior)
             .field("images", &self.images.len())
             .field("attachments", &self.attachments.len())
@@ -1229,6 +1236,7 @@ struct PendingSend {
     sent_id: String,
     text: String,
     attachments: Vec<ComposerAttachment>,
+    switch: Option<Box<QueuedProviderSwitch>>,
     /// A refused retry needs a fresh id so a remembered refusal cannot repeat forever.
     reused_id: bool,
     /// A queue request stays recoverable until admission, but has no optimistic timeline row.
@@ -1294,6 +1302,7 @@ pub(crate) enum PutBack {
 struct Resend {
     text: String,
     attachment_ids: Vec<u64>,
+    switch: Option<Box<QueuedProviderSwitch>>,
     message_id: String,
 }
 
@@ -1464,6 +1473,8 @@ pub struct ComposerStore {
     pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
+    /// The choices of new agents, and under an agent's own key those of the provider its next
+    /// message moves it to (see [`provider_switch`]).
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
     pub(crate) branches: BTreeMap<ComposerDraftKey, BranchInputs>,
     /// Optimistic control changes per agent id.
@@ -1957,6 +1968,8 @@ pub(crate) enum ControlTarget {
         provider: String,
     },
     Draft(ComposerDraftKey),
+    /// The provider a running agent's next message moves it to.
+    Switch(ComposerDraftKey),
 }
 
 /// What the composer toolbar shows: the selected values resolved against the catalogue.
@@ -2159,7 +2172,15 @@ pub(crate) fn controls_view_for_owner(
     state: &State,
     key: &ComposerDraftKey,
 ) -> Option<ControlsView> {
-    let lang = state.settings.lang();
+    if let Some(draft) = provider_switch::staged(state, key) {
+        let agent = provider_switch::session(state, key)?;
+        // The context window stays the running session's until the agent has moved.
+        return Some(ControlsView {
+            usage: agent.config.usage,
+            session: agent.config.session.clone(),
+            ..draft_controls(state, draft, ControlTarget::Switch(key.clone()))
+        });
+    }
     if let Some(server_id) = key.server_id.as_deref() {
         let remote = state.remote_agent.as_ref()?;
         if remote.server_id != server_id || remote.agent_id != key.agent_id {
@@ -2167,6 +2188,22 @@ pub(crate) fn controls_view_for_owner(
         }
         return Some(remote_controls(state, remote));
     }
+    if key.is_draft() {
+        let default = DraftConfig::default();
+        let draft = state.compose.drafts.get(key).unwrap_or(&default);
+        return Some(draft_controls(
+            state,
+            draft,
+            ControlTarget::Draft(key.clone()),
+        ));
+    }
+    let agent = provider_switch::session(state, key)?;
+    Some(agent_controls(state, agent))
+}
+
+/// The controls of a new agent's draft, or of the provider an agent is about to move to.
+fn draft_controls(state: &State, draft: &DraftConfig, target: ControlTarget) -> ControlsView {
+    let lang = state.settings.lang();
     let store = &state.compose;
     let loading = |catalog: Option<&ProviderCatalog>| {
         state.live_mode
@@ -2175,136 +2212,115 @@ pub(crate) fn controls_view_for_owner(
             && (store.catalogs.is_empty()
                 || catalog.is_some_and(|c| c.loading && c.models.is_empty()))
     };
-    if key.is_draft() {
-        let default = DraftConfig::default();
-        let draft = store.drafts.get(key).unwrap_or(&default);
-        let provider = draft
-            .fork
-            .as_ref()
-            .map(|f| f.provider.as_str())
-            .or(draft.provider.as_deref())
-            .or_else(|| {
-                draft.defaults["provider"]
-                    .as_str()
-                    .filter(|id| store.catalogue(id).is_some_and(|c| c.error.is_none()))
-            })
-            .unwrap_or(PROVIDER_CLAUDE);
-        let catalog = store.catalogue(provider);
-        let prefs = &draft.defaults["providerPreferences"][provider];
-        let remembered = prefs["model"]
-            .as_str()
-            .filter(|id| catalog.is_some_and(|c| c.model(id).is_some()));
-        let (model, mut model_id) =
-            resolve_model(catalog, &[draft.model.as_deref().or(remembered)]);
-        let effort = model.and_then(|m| {
-            prefs["thinkingByModel"][&m.id]
+    let provider = draft
+        .fork
+        .as_ref()
+        .map(|f| f.provider.as_str())
+        .or(draft.provider.as_deref())
+        .or_else(|| {
+            draft.defaults["provider"]
                 .as_str()
-                .filter(|id| m.thinking.iter().any(|choice| choice.id == *id))
-        });
-        let (mut thinking, mut thinking_id) =
-            resolve_thinking(model, &[draft.thinking_option_id.as_deref().or(effort)]);
-        // A fork may name an alias or an effort the current catalogue no longer lists.
-        // Keep the source choice until the user explicitly changes it.
-        if draft.is_fork() {
-            if draft.model.is_some() {
-                model_id.clone_from(&draft.model);
-            }
-            if let Some(id) = &draft.thinking_option_id {
-                thinking_id = Some(id.clone());
-                if !thinking.iter().any(|choice| choice.id == *id) {
-                    thinking.push(ThinkingChoice {
-                        id: id.clone(),
-                        label: String::new(),
-                    });
-                }
+                .filter(|id| store.catalogue(id).is_some_and(|c| c.error.is_none()))
+        })
+        .unwrap_or(PROVIDER_CLAUDE);
+    let catalog = store.catalogue(provider);
+    let prefs = &draft.defaults["providerPreferences"][provider];
+    let remembered = prefs["model"]
+        .as_str()
+        .filter(|id| catalog.is_some_and(|c| c.model(id).is_some()));
+    let (model, mut model_id) = resolve_model(catalog, &[draft.model.as_deref().or(remembered)]);
+    let effort = model.and_then(|m| {
+        prefs["thinkingByModel"][&m.id]
+            .as_str()
+            .filter(|id| m.thinking.iter().any(|choice| choice.id == *id))
+    });
+    let (mut thinking, mut thinking_id) =
+        resolve_thinking(model, &[draft.thinking_option_id.as_deref().or(effort)]);
+    // A fork may name an alias or an effort the current catalogue no longer lists.
+    // Keep the source choice until the user explicitly changes it.
+    if draft.is_fork() {
+        if draft.model.is_some() {
+            model_id.clone_from(&draft.model);
+        }
+        if let Some(id) = &draft.thinking_option_id {
+            thinking_id = Some(id.clone());
+            if !thinking.iter().any(|choice| choice.id == *id) {
+                thinking.push(ThinkingChoice {
+                    id: id.clone(),
+                    label: String::new(),
+                });
             }
         }
-        let modes = catalog
-            .map(|catalog| catalog.modes.clone())
-            .unwrap_or_default();
-        let mode_id = draft
-            .mode_id
-            .clone()
-            .or_else(|| {
-                prefs["mode"]
-                    .as_str()
-                    .filter(|id| modes.iter().any(|m| m.id == *id))
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                catalog
-                    .and_then(|catalog| catalog.default_mode.clone())
-                    .filter(|id| modes.iter().any(|m| m.id == *id))
-            });
-        // Until the selected model's controls arrive, the previous model's are neither shown
-        // nor sent with the creation.
-        let loaded = draft.controls_provider.as_deref() == Some(provider)
-            && draft.controls_loaded.as_ref() == Some(&model_id);
-        let toggles = draft
-            .controls
-            .iter()
-            .filter(|_| loaded)
-            .map(|control| ToggleControl {
-                value: draft
-                    .options
-                    .get(&control.key)
-                    .copied()
-                    .or_else(|| draft.profile_options.get(&control.key)?.as_bool())
-                    .unwrap_or(control.value),
-                ..control.clone()
-            })
-            .collect();
-        let model_loading = loading(catalog);
-        return Some(ControlsView {
-            lang,
-            target: ControlTarget::Draft(key.clone()),
-            provider: provider.to_owned(),
-            provider_label: catalog.map_or_else(
-                || {
-                    if provider == PROVIDER_CLAUDE {
-                        "Claude".into()
-                    } else {
-                        provider.to_owned()
-                    }
-                },
-                |c| provider_label(Some(c)),
-            ),
-            models: catalog
-                .map(|catalog| catalog.models.clone())
-                .unwrap_or_default(),
-            model_label: model_label(lang, model, model_id.as_deref(), model_loading),
-            model_loading,
-            model_id,
-            thinking,
-            thinking_id,
-            modes,
-            mode_id,
-            toggles,
-            usage: None,
-            session: Box::default(),
-        });
     }
-    let agent = state
-        .workspaces
+    let modes = catalog
+        .map(|catalog| catalog.modes.clone())
+        .unwrap_or_default();
+    let mode_id = draft
+        .mode_id
+        .clone()
+        .or_else(|| {
+            prefs["mode"]
+                .as_str()
+                .filter(|id| modes.iter().any(|m| m.id == *id))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            catalog
+                .and_then(|catalog| catalog.default_mode.clone())
+                .filter(|id| modes.iter().any(|m| m.id == *id))
+        });
+    // Until the selected model's controls arrive, the previous model's are neither shown
+    // nor sent with the creation.
+    let loaded = draft.controls_provider.as_deref() == Some(provider)
+        && draft.controls_loaded.as_ref() == Some(&model_id);
+    let toggles = draft
+        .controls
         .iter()
-        .find(|workspace| workspace.id == key.workspace_id)
-        .and_then(|workspace| {
-            workspace
-                .agents
-                .iter()
-                .find(|agent| agent.id == key.agent_id)
-        })?;
-    Some(agent_controls(state, agent))
+        .filter(|_| loaded)
+        .map(|control| ToggleControl {
+            value: draft
+                .options
+                .get(&control.key)
+                .copied()
+                .or_else(|| draft.profile_options.get(&control.key)?.as_bool())
+                .unwrap_or(control.value),
+            ..control.clone()
+        })
+        .collect();
+    let model_loading = loading(catalog);
+    ControlsView {
+        lang,
+        target,
+        provider: provider.to_owned(),
+        provider_label: catalog.map_or_else(
+            || {
+                if provider == PROVIDER_CLAUDE {
+                    "Claude".into()
+                } else {
+                    provider.to_owned()
+                }
+            },
+            |c| provider_label(Some(c)),
+        ),
+        models: catalog
+            .map(|catalog| catalog.models.clone())
+            .unwrap_or_default(),
+        model_label: model_label(lang, model, model_id.as_deref(), model_loading),
+        model_loading,
+        model_id,
+        thinking,
+        thinking_id,
+        modes,
+        mode_id,
+        toggles,
+        usage: None,
+        session: Box::default(),
+    }
 }
 
 /// The controls of a specific agent, for an unfocused pane's composer.
 pub(crate) fn controls_view_for_agent(state: &State, agent_id: &str) -> Option<ControlsView> {
-    let agent = state
-        .workspaces
-        .iter()
-        .flat_map(|workspace| workspace.agents.iter())
-        .find(|agent| agent.id == agent_id)?;
-    Some(agent_controls(state, agent))
+    controls_view_for_owner(state, &provider_switch::agent_key(state, agent_id)?)
 }
 
 fn remote_overlay_key(server_id: &str, agent_id: &str) -> String {
@@ -2317,11 +2333,7 @@ pub(crate) fn controls_view_for_remote(
     server_id: &str,
     agent_id: &str,
 ) -> Option<ControlsView> {
-    let remote = state.remote_agent.as_ref()?;
-    if remote.server_id != server_id || remote.agent_id != agent_id {
-        return None;
-    }
-    Some(remote_controls(state, remote))
+    controls_view_for_owner(state, &ComposerDraftKey::remote(server_id, agent_id))
 }
 
 fn remote_controls(state: &State, remote: &crate::state::RemoteAgentView) -> ControlsView {
@@ -2556,6 +2568,12 @@ pub(crate) fn apply_change_target(state: &mut State, target: &ControlTarget, cha
             provider,
         } => change_remote_agent_config(state, server_id, agent_id, provider, change),
         ControlTarget::Draft(_) => apply_change(state, change),
+        ControlTarget::Switch(key) => {
+            crate::state::set_open_menu(state, None);
+            if let Some(view) = controls_view_for_owner(state, key) {
+                apply_view_change(state, view, change);
+            }
+        }
     }
 }
 
@@ -2570,17 +2588,20 @@ pub(crate) fn apply_change_for(state: &mut State, agent_id: &str, change: Config
 
 fn apply_view_change(state: &mut State, view: ControlsView, change: ConfigChange) {
     match view.target {
-        // The draft's agent is being created with the choices it was sent with: a change now
+        // The choices were already sent, with a creation or a provider switch: a change now
         // would show but never apply.
-        ControlTarget::Draft(key) if state.compose.creating.contains_key(&key) => {}
-        ControlTarget::Draft(key) => {
-            remember_choice(
-                state,
-                &view.provider,
-                view.model_id.as_deref(),
-                &change,
-                false,
-            );
+        ref target if provider_switch::locked(state, target) => {}
+        ControlTarget::Draft(ref key) | ControlTarget::Switch(ref key) => {
+            if key.is_draft() {
+                remember_choice(
+                    state,
+                    &view.provider,
+                    view.model_id.as_deref(),
+                    &change,
+                    false,
+                );
+            }
+            let key = key.clone();
             let draft = state.compose.drafts.entry(key).or_default();
             draft.provider = Some(view.provider.clone());
             match change {
@@ -2947,6 +2968,7 @@ pub(crate) fn toggle_option_target(state: &mut State, target: &ControlTarget, ke
             ..
         } => controls_view_for_remote(state, server_id, agent_id),
         ControlTarget::Draft(_) => controls_view(state),
+        ControlTarget::Switch(key) => controls_view_for_owner(state, key),
     };
     let Some(view) = view else {
         return;
@@ -3044,19 +3066,17 @@ pub(crate) fn request_catalog(state: &mut State) {
 /// `provider.controls.list.request`).
 pub(crate) fn ensure_draft_controls(state: &mut State) {
     ensure_catalog(state);
-    if state
-        .selected_composer_key()
-        .is_some_and(|key| key.is_remote())
-    {
-        ensure_remote_controls(state);
-        return;
-    }
-    let Some(key) = state
-        .selected_composer_key()
-        .filter(ComposerDraftKey::is_draft)
-    else {
+    let Some(key) = state.selected_composer_key() else {
         return;
     };
+    provider_switch::settle(state, &key);
+    let switching = provider_switch::staged(state, &key).is_some();
+    if !key.is_draft() && !switching {
+        if key.is_remote() {
+            ensure_remote_controls(state);
+        }
+        return;
+    }
     state
         .compose
         .drafts
@@ -3100,11 +3120,16 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
     if !state.is_connected() || state.compose.draft_controls_failed {
         return;
     }
-    let Some(cwd) = fork.map(|setup| setup.cwd.clone()).or_else(|| {
-        state
-            .selected_workspace()
-            .map(|workspace| workspace.path.clone())
-    }) else {
+    let agent = provider_switch::session(state, &key);
+    let Some(cwd) = fork
+        .map(|setup| setup.cwd.clone())
+        .or_else(|| agent.map(|agent| agent.config.cwd.clone()))
+        .or_else(|| {
+            state
+                .selected_workspace()
+                .map(|workspace| workspace.path.clone())
+        })
+    else {
         return;
     };
     let query = DraftControlsQuery {
@@ -3117,11 +3142,19 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
         thinking_option_id: view.thinking_id.clone(),
         options: options.clone(),
     };
-    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
-        commands
-            .send(BridgeCommand::FetchDraftControls(query))
-            .is_ok()
-    });
+    let command = match &key.server_id {
+        Some(server_id) => BridgeCommand::FetchRemoteAgentControls {
+            server_id: server_id.clone(),
+            agent_id: key.agent_id.clone(),
+            options: options.clone(),
+            query,
+        },
+        None => BridgeCommand::FetchDraftControls(query),
+    };
+    let sent = state
+        .bridge_commands
+        .as_ref()
+        .is_some_and(|commands| commands.send(command).is_ok());
     if sent {
         let draft = state.compose.drafts.entry(key).or_default();
         if draft.controls_provider.as_ref() != Some(&view.provider) {
@@ -3228,6 +3261,15 @@ pub(crate) fn remote_controls_loaded(
     model: Option<String>,
     toggles: Vec<ToggleControl>,
 ) {
+    let key = ComposerDraftKey::remote(server_id, agent_id);
+    if let Some(draft) = state.compose.drafts.get_mut(&key)
+        && draft.controls_provider.as_deref() == Some(provider)
+        && draft.controls_model.as_ref() == Some(&model)
+    {
+        draft.controls = toggles;
+        draft.controls_loaded = Some(model);
+        return;
+    }
     let Some(remote) = state.remote_agent.as_mut() else {
         return;
     };
@@ -4679,7 +4721,15 @@ fn send_message(
     };
     let agent_id = agent.id.clone();
     if state.live_mode {
-        let behavior = send_behavior(state, agent, alternate);
+        let mut behavior = send_behavior(state, agent, alternate);
+        let switch = provider_switch::outgoing(state, &key).map(Box::new);
+        // A provider switch never cuts into the running turn.
+        let running = agent.status.can_interrupt();
+        // What follows a switch on its way must not overtake it.
+        let following = provider_switch::in_flight(state, &key);
+        if state.queue_supported && (following || (switch.is_some() && running)) {
+            behavior = SendBehavior::Queue;
+        }
         let send_id = state.compose.next_send_id();
         let attachment_ids: Vec<u64> = state
             .compose
@@ -4692,7 +4742,11 @@ fn send_message(
             .compose
             .resends
             .remove(&key)
-            .filter(|resend| resend.text == text && resend.attachment_ids == attachment_ids)
+            .filter(|resend| {
+                resend.text == text
+                    && resend.attachment_ids == attachment_ids
+                    && resend.switch == switch
+            })
             .map(|resend| resend.message_id);
         let reused_id = reused.is_some();
         let message_id = reused.unwrap_or_else(client_message_id);
@@ -4703,6 +4757,7 @@ fn send_message(
                 &text,
                 &images,
                 &attachments,
+                switch.as_deref(),
             );
         }
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
@@ -4713,6 +4768,7 @@ fn send_message(
                     message_id: message_id.clone(),
                     agent_id: agent_id.clone(),
                     text: text.clone(),
+                    switch: switch.clone(),
                     behavior,
                     images,
                     attachments,
@@ -4735,6 +4791,7 @@ fn send_message(
                     sent_id: message_id,
                     text,
                     attachments,
+                    switch,
                     reused_id,
                     queued: behavior == SendBehavior::Queue,
                     queue_subscription_interrupted: false,
@@ -5210,6 +5267,14 @@ pub(crate) fn withdraw_pending_sends(state: &State, agent_id: &str) {
     }
 }
 
+/// The host queued a send meant for now: its queue row, which can still be withdrawn, stands
+/// for it instead of a pending one.
+pub(crate) fn message_queued(state: &mut State, send_id: u64) {
+    if let Some(pending) = state.compose.pending_sends.get_mut(&send_id) {
+        pending.queued = true;
+    }
+}
+
 /// The bridge finished composer send `send_id` (including a withdrawal). An accepted
 /// message keeps only its pending row, until the timeline shows the message; a failed one,
 /// whose error the bridge reports on its own, goes back into its composer.
@@ -5219,8 +5284,10 @@ pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: b
     }
     if accepted {
         let mut sent = None;
+        let mut switched = None;
         if let Some(pending) = state.compose.pending_sends.get_mut(&send_id) {
             pending.accepted = true;
+            switched = pending.switch.is_some().then(|| pending.key.clone());
             sent = Some((
                 pending.key.workspace_id.clone(),
                 pending.attachments.clone(),
@@ -5230,6 +5297,10 @@ pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: b
                 let sent_id = pending.sent_id.clone();
                 state.reconcile_returned_enqueue(agent_id, &sent_id);
             }
+        }
+        // The host has the choice now, whether the agent moved or the message waits.
+        if let Some(key) = switched {
+            provider_switch::clear(state, &key);
         }
         if let Some((workspace_id, attachments)) = sent {
             crate::review::sent(state, &workspace_id, &attachments);
@@ -5291,6 +5362,9 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
             if !pending.accepted {
                 let workspace_id = &pending.key.workspace_id;
                 crate::review::sent(state, workspace_id, &pending.attachments);
+                if pending.switch.is_some() {
+                    provider_switch::clear(state, &pending.key);
+                }
             }
             state
                 .compose
@@ -5569,6 +5643,9 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
     // `rejectMessageSubmission` keeps a provider-acknowledged submission accepted): it is
     // never put back, so it is never sent twice.
     if pending.accepted || is_recorded(state, &pending.agent_id, &pending.sent_id) {
+        if pending.switch.is_some() {
+            provider_switch::clear(state, &pending.key);
+        }
         state.compose.drop_thumbnails(&pending.attachments);
         return;
     }
@@ -5591,6 +5668,7 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
             Resend {
                 text: pending.text,
                 attachment_ids,
+                switch: pending.switch,
                 message_id: pending.sent_id,
             },
         );
@@ -5753,6 +5831,7 @@ pub(crate) fn seed_pending_send_for_test(
             dispatch: SendDispatch::default(),
             sent_id: format!("msg_test_{send_id}"),
             text: text.to_owned(),
+            switch: None,
             attachments: Vec::new(),
             reused_id: false,
             queued: false,

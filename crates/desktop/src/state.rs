@@ -917,6 +917,7 @@ pub(crate) struct RemoteAgentView {
 struct RemoteResend {
     text: String,
     attachments: Vec<u64>,
+    switch: Option<Box<paseo_protocol::QueuedProviderSwitch>>,
     message_id: String,
 }
 
@@ -929,6 +930,8 @@ struct RemoteSend {
     /// flight (#580).
     raw_text: String,
     attachments: Vec<u64>,
+    /// Whether it moves the agent to another provider.
+    switches: bool,
     /// A queued send clears the composer and shows an optimistic queue row until it fails.
     queued: bool,
     queued_attachments: Vec<composer::ComposerAttachment>,
@@ -4562,13 +4565,14 @@ impl State {
         if view.sending {
             return;
         }
-        let behavior = crate::composer::send_behavior_for_host(
+        let mut behavior = crate::composer::send_behavior_for_host(
             self,
             Some(&view.server_id),
             &view.session,
             &view.pending_permissions,
             alternate,
         );
+        let running = view.session.status.can_interrupt();
         let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
         let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
         let raw_text = self.composer_text(&composer_key).to_owned();
@@ -4591,13 +4595,22 @@ impl State {
             }
             return;
         }
+        let switch = composer::provider_switch::outgoing(self, &composer_key).map(Box::new);
+        // A provider switch never cuts into the running turn.
+        if switch.is_some() && running && self.supports_agent_message_queue_for(Some(&server_id)) {
+            behavior = crate::composer::SendBehavior::Queue;
+        }
         let queued = behavior == crate::composer::SendBehavior::Queue;
         let owner_key = composer_key.queue_key();
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
         let key = (server_id.clone(), agent_id.clone());
         let message_id = match self.remote_resends.get(&key) {
-            Some(resend) if resend.text == text && resend.attachments == attachment_ids => {
+            Some(resend)
+                if resend.text == text
+                    && resend.attachments == attachment_ids
+                    && resend.switch == switch =>
+            {
                 resend.message_id.clone()
             }
             _ => composer::client_message_id(),
@@ -4607,6 +4620,7 @@ impl State {
             RemoteResend {
                 text: text.clone(),
                 attachments: attachment_ids.clone(),
+                switch: switch.clone(),
                 message_id: message_id.clone(),
             },
         );
@@ -4616,8 +4630,10 @@ impl State {
                 &text,
                 &images,
                 &ready,
+                switch.as_deref(),
             );
         }
+        let switches = switch.is_some();
         let sent = self.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(crate::bridge::BridgeCommand::SendRemoteMessage {
@@ -4628,6 +4644,7 @@ impl State {
                     message_id: message_id.clone(),
                     images,
                     attachments: ready,
+                    switch,
                     behavior,
                 })
                 .is_ok()
@@ -4651,6 +4668,7 @@ impl State {
                     text: text.clone(),
                     raw_text,
                     attachments: attachment_ids,
+                    switches,
                     queued,
                     queued_attachments,
                 },
@@ -4700,6 +4718,9 @@ impl State {
             Ok(()) => {
                 // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
+                if sent.switches {
+                    composer::provider_switch::clear(self, &composer_key);
+                }
                 if sent.queued {
                     // A queued send already cleared the composer; newer input stays. Its sent
                     // attachments are gone from the composer too, so drop their thumbnails (#585).
@@ -4795,6 +4816,13 @@ impl State {
 
     /// Undoes a failed queued remote send: removes its optimistic row and puts the message
     /// back into the remote composer.
+    /// Whether a message moving the remote agent to another provider awaits its answer.
+    pub(crate) fn remote_switch_in_flight(&self, server_id: &str, agent_id: &str) -> bool {
+        self.remote_sends
+            .get(&(server_id.to_owned(), agent_id.to_owned()))
+            .is_some_and(|sent| sent.switches)
+    }
+
     fn rollback_remote_queued_send(&mut self, server_id: &str, agent_id: &str, sent: &RemoteSend) {
         if !sent.queued {
             return;

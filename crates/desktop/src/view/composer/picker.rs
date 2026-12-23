@@ -675,13 +675,7 @@ fn push_item(list: &mut List, item: &Item, searching: bool, view: &ControlsView,
                 },
                 Rc::new(move |s: &mut State| match &target {
                     ControlTarget::Draft(_) => composer::select_draft_model(s, &provider, &id),
-                    ControlTarget::Agent { .. } | ControlTarget::Remote { .. } => {
-                        composer::apply_change_target(
-                            s,
-                            &target,
-                            ConfigChange::Model(Some(id.clone())),
-                        )
-                    }
+                    _ => composer::provider_switch::select_model(s, &target, &provider, &id),
                 }),
             )
         }

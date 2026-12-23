@@ -32,6 +32,11 @@ pub(super) struct AgentPrompt {
     /// The uploaded images (`uploaded_file` with `role: "image"`) the prompt was sent with, as
     /// its `user_message` row lists them (upstream `uploadedImages`).
     pub(super) uploaded_images: Vec<UploadedImage>,
+    /// Moves the agent to another provider before the prompt goes out.
+    pub(super) provider_switch: Option<Box<paseo_protocol::QueuedProviderSwitch>>,
+    /// The conversation before a provider switch, which goes to the provider ahead of the
+    /// prompt and is not part of what the user wrote.
+    pub(super) handoff: Option<String>,
 }
 
 impl AgentPrompt {
@@ -50,6 +55,19 @@ impl AgentPrompt {
 
     /// The Claude user-message content (upstream `buildAgentPrompt` + `toSdkUserMessage`).
     pub(super) fn to_claude(&self) -> ClaudePromptInput {
+        let input = self.content();
+        let Some(handoff) = &self.handoff else {
+            return input;
+        };
+        let mut blocks = vec![ClaudePromptBlock::Attachment(handoff.clone())];
+        match input {
+            ClaudePromptInput::Text(text) => blocks.push(ClaudePromptBlock::Text(text)),
+            ClaudePromptInput::Blocks(rest) => blocks.extend(rest),
+        }
+        ClaudePromptInput::Blocks(blocks)
+    }
+
+    fn content(&self) -> ClaudePromptInput {
         let input = build_claude_prompt(&self.text, &self.images, &self.attachments);
         if !self.marked() {
             return input;
@@ -78,6 +96,30 @@ impl AgentPrompt {
 
     fn marked(&self) -> bool {
         self.bundled || !self.is_from_user() || reserved(&self.text)
+    }
+
+    pub(super) fn has_chat_history(&self) -> bool {
+        self.attachments.iter().any(|attachment| {
+            matches!(
+                attachment,
+                AgentAttachment::Text {
+                    context_kind: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// The text the provider stores for the prompt, when it is not just the user's.
+    pub(super) fn provider_text(&self) -> Option<String> {
+        if self.attachments.is_empty() && self.handoff.is_none() {
+            return None;
+        }
+        let text = self.comparison_text();
+        Some(match self.handoff.as_deref().map(str::trim) {
+            Some(handoff) => format!("{handoff}\n\n{text}").trim_end().to_owned(),
+            None => text,
+        })
     }
 
     pub(super) fn comparison_text(&self) -> String {
@@ -280,6 +322,7 @@ pub(super) async fn queued_prompt(
         .is_some()
         .then(|| item.id.lossy().to_owned());
     prompt.queue_id = Some(item.id.lossy().to_owned());
+    prompt.provider_switch = provider_switch::of_row(item)?.map(Box::new);
     let source = item.source.as_ref().map(LosslessJson::lossy_value);
     if let Some(source) = source
         && source["kind"] == "change-request-update"

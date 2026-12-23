@@ -1320,6 +1320,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::BrowserAutomationExecuteResponse { .. }
         | SessionInboundMessage::AgentTimelineAppend(_)
         | SessionInboundMessage::ImportAgent(_)
+        | SessionInboundMessage::AgentProviderSwitch(_)
         | SessionInboundMessage::AgentRewind { .. }
         | SessionInboundMessage::ClearAgentAttention { .. }
         | SessionInboundMessage::DeleteAgent { .. } => {
@@ -1712,6 +1713,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::PluginDisable(_) => "plugin.disable.request",
         SessionInboundMessage::PluginRemove(_) => "plugin.remove.request",
         SessionInboundMessage::WorkspacePinSet { .. } => "workspace.pin.set.request",
+        SessionInboundMessage::AgentProviderSwitch(_) => "agent.provider.switch.request",
         SessionInboundMessage::AgentRewind { .. } => "agent.rewind.request",
         SessionInboundMessage::FetchRecentProviderSessions(_) => {
             "fetch_recent_provider_sessions_request"
@@ -1904,6 +1906,7 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(payload.request_id.as_str()),
+        SessionInboundMessage::AgentProviderSwitch(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::FetchRecentProviderSessions(payload) => Some(&payload.request_id),
         SessionInboundMessage::ImportAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
@@ -2599,6 +2602,12 @@ fn request_handler(
             services
                 .agent
                 .handle(&ctx, AgentRequest::WaitForFinish(payload))
+                .await;
+        }
+        SessionInboundMessage::AgentProviderSwitch(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::SwitchProvider(payload))
                 .await;
         }
         SessionInboundMessage::AgentRewind {

@@ -1338,6 +1338,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-plugin-tooltip",
             "composer-subagents",
             "composer-queue",
+            "composer-provider-switch",
             "composer-cancelling",
             "provider-toast",
             "model-menu",

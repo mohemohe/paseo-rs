@@ -1200,8 +1200,7 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
             if tx.key_repeat() {
                 return true;
             }
-            if matches!(&view.target, composer::ControlTarget::Draft(key) if state.compose.creating.contains_key(key))
-            {
+            if composer::provider_switch::locked(state, &view.target) {
                 return true;
             }
             match action {

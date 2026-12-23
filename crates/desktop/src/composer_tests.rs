@@ -6337,6 +6337,199 @@ fn provider_switch_queue_row_only_allows_send_and_cancel() {
     ));
 }
 
+/// The live state on a host whose agents can move to another provider, with Codex offered.
+fn switching_state() -> (State, Receiver<BridgeCommand>, ComposerDraftKey) {
+    let (mut state, received) = live_state();
+    state
+        .server_info
+        .get_or_insert_default()
+        .features
+        .insert(paseo_protocol::PROVIDER_SWITCHING_FEATURE.into());
+    state.queue_supported = true;
+    state.compose.catalogs.push(codex_catalog());
+    let key = state.selected_composer_key().unwrap();
+    (state, received, key)
+}
+
+fn sent_switch(received: &Receiver<BridgeCommand>) -> OutgoingMessage {
+    drain(received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SendMessage(message) => Some(*message),
+            _ => None,
+        })
+        .expect("a sent message")
+}
+
+#[test]
+fn picking_another_provider_moves_the_agent_with_the_next_message() {
+    let (state, received, key) = switching_state();
+    let live = view_of(&state);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-model");
+    // Profiles set up new agents only.
+    assert!(rt.find("composer-model-rail-profiles").is_none());
+    rt.click("composer-model-rail-codex");
+    rt.click("composer-model-codex-gpt-b");
+    rt.frame(0.);
+    let staged = view_of(&rt.state);
+    assert_eq!(staged.provider, "codex");
+    assert_eq!(staged.model_id.as_deref(), Some("gpt-b"));
+    assert_eq!(staged.mode_id.as_deref(), Some("sandbox"));
+    assert_eq!(staged.usage, live.usage);
+    assert!(rt.find("composer-provider-switch").is_some());
+    let commands = drain(&received);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::SetAgentConfig { .. })),
+        "{commands:?}"
+    );
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        BridgeCommand::FetchDraftControls(query)
+            if query.provider == "codex" && query.draft_id == key.agent_id
+    )));
+
+    // Its controls change the staged choice, not the agent.
+    rt.update(|state, _| apply_change(state, ConfigChange::Thinking(Some("high".into()))));
+    assert!(drain(&received).is_empty());
+
+    rt.click("composer-provider-switch-cancel");
+    rt.frame(0.);
+    assert_eq!(view_of(&rt.state).provider, live.provider);
+    assert!(rt.find("composer-provider-switch").is_none());
+}
+
+#[test]
+fn a_sent_switch_is_kept_until_the_host_takes_it() {
+    let (mut state, received, key) = switching_state();
+    state.set_agent_status(&key.workspace_id, &key.agent_id, AgentStatus::Idle);
+    let target = view_of(&state).target;
+    provider_switch::select_model(&mut state, &target, "codex", "gpt-b");
+    let mut rt = runtime(state);
+    rt.update(|state, _| {
+        state.set_composer_text(&state.selected_composer_key().unwrap(), "go".into())
+    });
+    rt.frame(0.);
+    drain(&received);
+    rt.update(submit);
+    let first = sent_switch(&received);
+    let switch = first.switch.as_deref().expect("a switch");
+    assert_eq!(switch.provider, "codex");
+    assert_eq!(switch.model.as_value().map(String::as_str), Some("gpt-b"));
+    assert_eq!(
+        switch.mode_id.as_value().map(String::as_str),
+        Some("sandbox")
+    );
+    assert_ne!(first.behavior, SendBehavior::Queue);
+    // The host has the choice: nothing can change it, and nothing offers to cancel it.
+    assert!(provider_switch::in_flight(&rt.state, &key));
+    assert!(provider_switch::banner(&rt.state, &key).is_none());
+    rt.update(|state, _| apply_change(state, ConfigChange::Model(Some("gpt-a".into()))));
+    assert_eq!(view_of(&rt.state).model_id.as_deref(), Some("gpt-b"));
+
+    // What is sent meanwhile follows the switch instead of asking for it again.
+    rt.update(|state, _| {
+        let key = state.selected_composer_key().unwrap();
+        state.set_composer_text(&key, "and this".into());
+    });
+    rt.update(submit);
+    let follow_up = sent_switch(&received);
+    assert_eq!(follow_up.switch, None);
+    assert_eq!(follow_up.behavior, SendBehavior::Queue);
+    let send_id = follow_up.send_id.unwrap();
+    rt.update(move |state, _| message_send_finished(state, send_id, true));
+    assert!(provider_switch::staged(&rt.state, &key).is_some());
+
+    // A refusal gives back both the text and the choice, and the retry is the same message.
+    let send_id = first.send_id.unwrap();
+    rt.update(move |state, _| message_send_finished(state, send_id, false));
+    assert_eq!(rt.state.composer_text(&key), "go");
+    assert!(provider_switch::banner(&rt.state, &key).is_some());
+    rt.update(submit);
+    let second = sent_switch(&received);
+    assert_eq!(second.message_id, first.message_id);
+    assert_eq!(second.switch, first.switch);
+    // A host with a held queue lines the switch up behind it: no pending row stays behind.
+    let send_id = second.send_id.unwrap();
+    assert_eq!(pending_rows(&rt.state, &key.agent_id).len(), 1);
+    rt.update(move |state, _| {
+        message_queued(state, send_id);
+        message_send_finished(state, send_id, true);
+    });
+    assert!(pending_rows(&rt.state, &key.agent_id).is_empty());
+    assert!(!rt.state.compose.drafts.contains_key(&key));
+}
+
+#[test]
+fn a_switch_during_a_turn_waits_in_the_queue_and_comes_back_for_editing() {
+    let (mut state, received, key) = switching_state();
+    state.settings.send_behavior = crate::preferences::SendBehavior::Interrupt;
+    state.set_agent_status(&key.workspace_id, &key.agent_id, AgentStatus::Streaming);
+    let target = view_of(&state).target;
+    provider_switch::select_model(&mut state, &target, "codex", "gpt-b");
+    state.set_composer_text(&key, "later".into());
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    drain(&received);
+    rt.update(submit);
+    let sent = sent_switch(&received);
+    assert_eq!(sent.behavior, SendBehavior::Queue);
+    let row = rt.state.queued_items(&key.agent_id)[0].clone();
+    assert_eq!(row.provider_switch.as_ref(), sent.switch.as_deref());
+    let send_id = sent.send_id.unwrap();
+    rt.update(move |state, _| message_send_finished(state, send_id, true));
+    assert_ne!(view_of(&rt.state).provider, "codex");
+
+    let agent = key.agent_id.clone();
+    rt.update(move |state, _| state.restore_queued(&agent, row));
+    assert_eq!(rt.state.composer_text(&key), "later");
+    let restored = view_of(&rt.state);
+    assert_eq!(restored.provider, "codex");
+    assert_eq!(restored.model_id.as_deref(), Some("gpt-b"));
+    assert_eq!(restored.mode_id.as_deref(), Some("sandbox"));
+}
+
+#[test]
+fn a_remote_agent_moves_to_the_provider_its_host_offers() {
+    let (mut state, received, _) = switching_state();
+    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Idle));
+    state.sync_composer_owner();
+    let key = state.selected_composer_key().unwrap();
+    let target = view_of(&state).target;
+    // Until the host says it can, picking another provider does nothing.
+    provider_switch::select_model(&mut state, &target, "codex", "gpt-b");
+    assert_ne!(view_of(&state).provider, "codex");
+    state.remote_host_features.insert(
+        "remote".into(),
+        [paseo_protocol::PROVIDER_SWITCHING_FEATURE.to_owned()].into(),
+    );
+    provider_switch::select_model(&mut state, &target, "codex", "gpt-b");
+    assert_eq!(view_of(&state).provider, "codex");
+    state.set_composer_text(&key, "go".into());
+    drain(&received);
+    let mut rt = runtime(state);
+    rt.update(submit);
+    let request_id = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SendRemoteMessage {
+                switch: Some(switch),
+                request_id,
+                ..
+            } if switch.provider == "codex" => Some(request_id),
+            _ => None,
+        })
+        .expect("a remote switch");
+    assert!(provider_switch::in_flight(&rt.state, &key));
+    rt.update(move |state, _| {
+        state.apply_remote_message_sent("remote".into(), "agent-review".into(), request_id, Ok(()));
+    });
+    assert!(!rt.state.compose.drafts.contains_key(&key));
+}
+
 #[test]
 fn missed_withdrawals_show_a_composer_notice() {
     for reason in ["already_dispatching", "not_found"] {

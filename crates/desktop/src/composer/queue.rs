@@ -48,6 +48,7 @@ impl Queue {
         text: &str,
         images: &[ComposerImage],
         ready: &[AgentAttachment],
+        switch: Option<&QueuedProviderSwitch>,
     ) {
         let mut attachments = ready.to_vec();
         attachments.extend(images.iter().enumerate().map(|(index, image)| {
@@ -78,7 +79,7 @@ impl Queue {
             sender: paseo_protocol::QueuedMessageSender::User,
             held: false,
             state: paseo_protocol::QueuedMessageState::Queued,
-            provider_switch: None,
+            provider_switch: switch.cloned(),
         });
         self.refresh();
     }
@@ -410,5 +411,8 @@ impl State {
             })
             .collect();
         put_back(self, &key, item.text, attachments, true);
+        if let Some(switch) = item.provider_switch {
+            provider_switch::restage(self, &key, switch);
+        }
     }
 }

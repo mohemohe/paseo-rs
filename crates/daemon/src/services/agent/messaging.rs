@@ -757,6 +757,8 @@ impl AgentService {
                 requested: behavior,
                 title,
                 requester: None,
+                provider_switch: None,
+                insert_before: None,
                 immediate_when_idle: true,
             },
         )

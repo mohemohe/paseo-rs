@@ -2102,6 +2102,10 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-plugin-tooltip", composer_plugin_tooltip_scene),
     ("composer-subagents", composer_subagents_scene),
     ("composer-queue", composer_queue_scene),
+    ("composer-provider-switch", |state| {
+        default_scene(state);
+        composer::provider_switch::scene(state);
+    }),
     ("composer-cancelling", composer_cancelling_scene),
     ("provider-toast", provider_toast_scene),
     ("model-menu", model_menu_scene),

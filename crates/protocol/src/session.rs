@@ -123,6 +123,7 @@ pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
 pub const AGENT_MESSAGE_QUEUE_FEATURE: &str = "agentMessageQueue";
 
 pub const REWIND_FEATURE: &str = "rewind";
+pub const PROVIDER_SWITCHING_FEATURE: &str = "providerSwitching";
 pub const TIMELINE_REWIND_OPERATIONS_FEATURE: &str = "timelineRewindOperations";
 pub const IMPORT_SESSION_WORKSPACE_TARGET_FEATURE: &str = "importSessionWorkspaceTarget";
 pub const IMPORT_SESSION_SEARCH_FEATURE: &str = "importSessionSearch";
@@ -1559,6 +1560,8 @@ pub enum SessionInboundMessage {
     AgentTimelineSearch(Box<AgentTimelineSearchRequestPayload>),
     #[serde(rename = "agent.timeline.list_prompts.request")]
     AgentTimelineListPrompts(Box<AgentTimelineListPromptsRequestPayload>),
+    #[serde(rename = "agent.provider.switch.request")]
+    AgentProviderSwitch(Box<AgentProviderSwitchRequestPayload>),
     #[serde(rename = "agent.rewind.request")]
     AgentRewind {
         agent_id: String,
@@ -2408,6 +2411,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "plugin.remove.response")]
     PluginRemoveResponse {
         payload: Box<PluginRemoveResponsePayload>,
+    },
+    #[serde(rename = "agent.provider.switch.response")]
+    AgentProviderSwitchResponse {
+        payload: Box<AgentProviderSwitchResponsePayload>,
     },
     #[serde(rename = "agent.rewind.response")]
     AgentRewindResponse {
@@ -4697,7 +4704,7 @@ fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 prune_agent_create_fields(message, &base, &mut output);
             }
         }
-        Some("send_agent_message_request") => {
+        Some("send_agent_message_request" | "agent.provider.switch.request") => {
             if let Some(message) = value.get_mut("message") {
                 prune_normalized_attachments(message, &base, &mut output);
             }
@@ -5434,6 +5441,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "archive_workspace_request"
                         | "workspace.archive.inspect.request"
                         | "workspace.archive.undo.request"
+                        | "agent.provider.switch.request"
                         | "agent.rewind.request"
                         | "fetch_recent_provider_sessions_request"
                         | "import_agent_request"
@@ -5716,6 +5724,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "archive_workspace_response"
                     | "workspace.archive.inspect.response"
                     | "workspace.archive.undo.response"
+                    | "agent.provider.switch.response"
                     | "agent.rewind.response"
                     | "fetch_recent_provider_sessions_response"
                     | "clear_agent_attention_response"
@@ -6161,6 +6170,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CreationSubscribe(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchWorkspaces(payload) => Some(&payload.request_id),
         SessionInboundMessage::SendAgentMessage(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentProviderSwitch(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentQueueSync(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentQueueWithdraw(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentQueuePromote(payload) => Some(&payload.request_id),

@@ -579,6 +579,7 @@ impl State {
             .to_owned(),
             behavior,
             images: Vec::new(),
+            switch: None,
             attachments: vec![attachment.clone()],
         };
         self.reviews.failed = None;

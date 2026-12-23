@@ -187,8 +187,11 @@ fn queue_row(state: &State, key: &ComposerDraftKey, item: &QueuedItem, t: &Theme
                 .on_press(move |state: &mut State| invoke(state, &owner, &id))
         };
     let mut actions = row().center_y().gap(4.0);
-    // A restored draft cannot switch an existing agent's provider.
-    if matches!(item.sender, Sender::User) && item.provider_switch.is_none() {
+    // Editing brings the switch back too, which the composer can only hold on a host with it.
+    if matches!(item.sender, Sender::User)
+        && (item.provider_switch.is_none()
+            || state.supports_provider_switching(key.server_id.as_deref()))
+    {
         actions.push_child(button(
             "edit",
             &icons::PENCIL,

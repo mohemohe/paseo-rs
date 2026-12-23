@@ -19,6 +19,7 @@ mod plugin_policy;
 mod prompt;
 mod provider_archive;
 mod provider_snapshot;
+mod provider_switch;
 mod provider_work;
 mod queue_recovery;
 mod queue_sync;
@@ -162,6 +163,7 @@ pub(crate) enum AgentRequest {
     AppendTimeline(Box<paseo_protocol::AgentTimelineAppendRequestPayload>),
     SearchTimeline(Box<AgentTimelineSearchRequestPayload>),
     ListTimelinePrompts(Box<AgentTimelineListPromptsRequestPayload>),
+    SwitchProvider(Box<paseo_protocol::AgentProviderSwitchRequestPayload>),
     Rewind {
         request_id: String,
         agent_id: String,
@@ -1285,6 +1287,9 @@ impl AgentService {
             }
             AgentRequest::FetchTimeline(payload) => {
                 self.handle_fetch_timeline(ctx, *payload).await;
+            }
+            AgentRequest::SwitchProvider(payload) => {
+                self.handle_provider_switch(ctx, *payload).await;
             }
             AgentRequest::Rewind {
                 request_id,
@@ -2759,11 +2764,13 @@ impl AgentService {
                 &agent_id,
                 &request,
                 QueuedDelivery {
+                    insert_before: None,
                     behavior,
                     requested,
                     title,
                     requester: Some(ctx.clone()),
                     immediate_when_idle: false,
+                    provider_switch: None,
                 },
             )
             .await
@@ -2771,7 +2778,7 @@ impl AgentService {
             let behavior = request
                 .active_turn_behavior
                 .unwrap_or(AgentActiveTurnBehavior::Interrupt);
-            send_direct_message(inner.clone(), &agent_id, &request, behavior, ctx).await
+            send_direct_message(inner.clone(), &agent_id, &request, behavior, ctx, None).await
         };
         send_agent_message_response(ctx, &request_id, &agent_id, result).await;
     }
@@ -3392,10 +3399,19 @@ async fn send_direct_message(
     request: &SendAgentMessageRequestPayload,
     behavior: AgentActiveTurnBehavior,
     ctx: &SessionContext,
+    provider_switch: Option<&paseo_protocol::QueuedProviderSwitch>,
 ) -> Result<Option<QueuedSendReceipt>, SendAgentError> {
     if let Some(message_id) = request.message_id.as_deref() {
-        return match send_direct_with_receipt(inner, agent_id, message_id, request, behavior, ctx)
-            .await?
+        return match send_direct_with_receipt(
+            inner,
+            agent_id,
+            message_id,
+            request,
+            behavior,
+            ctx,
+            provider_switch,
+        )
+        .await?
         {
             DirectSendAdmission::Delivered => Ok(None),
             DirectSendAdmission::Queued(receipt) => Ok(Some(receipt)),
@@ -3535,9 +3551,13 @@ async fn offer_queue(
         }
     }
     for _ in 0..QUEUE_HANDOFF_ATTEMPTS {
-        let commands = ensure_agent_session(inner.clone(), agent_id)
-            .await
-            .map_err(SendAgentError::Resume)?;
+        let commands = match provider_switch::next_in_queue(inner, agent_id).await {
+            Some((switch, message_id)) => {
+                provider_switch::session_for(inner.clone(), agent_id, switch, message_id).await
+            }
+            None => ensure_agent_session(inner.clone(), agent_id).await,
+        }
+        .map_err(SendAgentError::Resume)?;
         let (done, taken) = oneshot::channel();
         if commands
             .send(SessionCommand::FlushQueue { done })
@@ -4150,9 +4170,10 @@ async fn send_direct_with_receipt(
     request: &SendAgentMessageRequestPayload,
     behavior: AgentActiveTurnBehavior,
     ctx: &SessionContext,
+    provider_switch: Option<&paseo_protocol::QueuedProviderSwitch>,
 ) -> Result<DirectSendAdmission, SendAgentError> {
     let key = direct_message_receipt_key(agent_id, message_id);
-    let fingerprint = send_message_fingerprint(request, behavior);
+    let fingerprint = message_fingerprint(request, behavior, provider_switch);
     let queue_stop_generation = current_queue_stop_generation(inner.clone(), agent_id).await;
     let admission =
         claim_direct_message(inner.clone(), &key, &fingerprint, agent_id, message_id).await?;
@@ -4174,6 +4195,8 @@ async fn send_direct_with_receipt(
     let dispatch_inner = inner;
     let dispatch_agent_id = agent_id.to_owned();
     let request = request.clone();
+    let provider_switch = provider_switch.cloned();
+    let message_id = message_id.to_owned();
     let dispatch = tokio::spawn(async move {
         // The claimed message still has to be dispatched: only now are its images read back
         // and the agent loaded. A failure leaves no receipt, so a retry tries again.
@@ -4191,8 +4214,16 @@ async fn send_direct_with_receipt(
         };
         let dispatch_result = match admitted.await {
             Err(error) => Err(error),
-            Ok(prompt) => {
-                match ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await {
+            Ok(mut prompt) => {
+                let session = match provider_switch.clone() {
+                    Some(switch) => {
+                        let (inner, id) = (dispatch_inner.clone(), &dispatch_agent_id);
+                        provider_switch::session_for(inner, id, switch, message_id).await
+                    }
+                    None => ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await,
+                };
+                prompt.provider_switch = provider_switch.map(Box::new);
+                match session {
                     Ok(commands) => dispatch_direct_with_receipt(
                         dispatch_inner.clone(),
                         &key,
@@ -4571,6 +4602,17 @@ fn direct_message_receipt_path(paseo_home: &Path, key: &str) -> PathBuf {
 
 fn direct_message_receipt_key(agent_id: &str, message_id: &str) -> String {
     digest_json(&json!(["send", agent_id, message_id]))
+}
+
+fn message_fingerprint(
+    request: &SendAgentMessageRequestPayload,
+    behavior: AgentActiveTurnBehavior,
+    provider_switch: Option<&paseo_protocol::QueuedProviderSwitch>,
+) -> String {
+    match provider_switch {
+        Some(switch) => provider_switch::fingerprint(switch, request),
+        None => send_message_fingerprint(request, behavior),
+    }
 }
 
 fn send_message_fingerprint(
@@ -4986,6 +5028,8 @@ enum LoadIntent {
     Resume,
     RefreshStored,
     Refresh(mpsc::Sender<SessionCommand>),
+    /// Opens the agent on another provider for the message with this id.
+    Switch(Box<(paseo_protocol::QueuedProviderSwitch, String)>),
 }
 
 /// Subscribes to the agent's load in flight, or starts one.
@@ -5115,7 +5159,11 @@ async fn resume_non_claude(
     let session = match start_non_claude_for_record(inner, record, session_id, native).await {
         // Providers save a session with its first turn, so an agent that never ran one has
         // nothing to go back to.
-        Err(error) if may_restart && resume::timeline_size(inner, &record.id).await == Ok(0) => {
+        Err(error)
+            if may_restart
+                && (resume::timeline_size(inner, &record.id).await == Ok(0)
+                    || provider_switch::unprompted(inner, &record.id).await == Ok(true)) =>
+        {
             eprintln!(
                 "starting a new session for agent {} that has no turns: {error}",
                 record.id
@@ -5400,6 +5448,15 @@ struct QueuedDelivery {
     title: Option<String>,
     requester: Option<SessionContext>,
     immediate_when_idle: bool,
+    provider_switch: Option<paseo_protocol::QueuedProviderSwitch>,
+    /// The queued row it goes in front of, instead of last.
+    insert_before: Option<Utf16Text>,
+}
+
+impl QueuedDelivery {
+    fn fingerprint(&self, request: &SendAgentMessageRequestPayload) -> String {
+        message_fingerprint(request, self.requested, self.provider_switch.as_ref())
+    }
 }
 
 async fn enqueue_agent_message(
@@ -5430,7 +5487,7 @@ async fn enqueue_agent_message(
     let fingerprint = request
         .message_id
         .as_ref()
-        .map(|_| Utf16Text::from(send_message_fingerprint(request, delivery.requested)));
+        .map(|_| Utf16Text::from(delivery.fingerprint(request)));
     let attachments = prompt::queued_attachments(
         inner.paseo_home.clone(),
         request.images.clone().unwrap_or_default(),
@@ -5452,7 +5509,13 @@ async fn enqueue_agent_message(
             .session_mode
             .as_ref()
             .map(|mode| Utf16Text::from(mode.clone())),
-        provider_switch: None,
+        provider_switch: delivery
+            .provider_switch
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .map(LosslessJson::from_value),
         unarchive: false,
         clear_pending_permissions: false,
         urgency: match delivery.behavior {
@@ -5466,7 +5529,7 @@ async fn enqueue_agent_message(
         },
         held: false,
         fingerprint,
-        insert_before_id: None,
+        insert_before_id: delivery.insert_before.clone(),
     };
     enqueue_row(inner, agent_id, input, delivery.immediate_when_idle).await
 }
@@ -5512,7 +5575,7 @@ async fn accept_queued_message_with_receipt(
     delivery: &QueuedDelivery,
 ) -> Result<QueuedMessageAdmission, String> {
     let key = direct_message_receipt_key(agent_id, message_id);
-    let fingerprint = send_message_fingerprint(request, delivery.requested);
+    let fingerprint = delivery.fingerprint(request);
     loop {
         let lock = message_receipt_lock(inner.clone(), &key).await;
         let guard = lock.lock().await;
@@ -7965,6 +8028,16 @@ async fn process_session_event(
             // it releases is dispatched before the lifecycle can publish idle.
             complete_in_flight_queued_dispatch(&inner, agent_id, &settled.completed_waiters).await;
         }
+        if provider_switch::next_in_queue(&inner, agent_id)
+            .await
+            .is_some()
+        {
+            // The end of the turn belongs to the provider the switch leaves.
+            let turn = settled.turn.as_deref();
+            publish_session_event(inner.clone(), agent_id, event, in_turn, turn).await;
+            flush_agent_queue(inner, agent_id, session, &mut None).await;
+            return SessionEventOutcome::Continue;
+        }
         flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
     }
     let terminal_provider_in_turn =
@@ -8032,7 +8105,7 @@ async fn monitor_session(
 ) {
     let mut gate = plugin_policy::PermissionGate::new(policy);
     let mut observations = None;
-    let mut account_usage = session.take_account_usage();
+    let mut account_usage = None;
     let mut slash_commands = None;
     let mut accepting_commands = true;
     if let Some(inner) = inner.upgrade() {
@@ -8042,6 +8115,9 @@ async fn monitor_session(
         // A relaunch replaces the session and its channel.
         if let Some(receiver) = session.take_command_updates() {
             slash_commands = Some(receiver);
+        }
+        if let Some(receiver) = session.take_account_usage() {
+            account_usage = Some(receiver);
         }
         // A prompt after rewind can replace the CLI and its usage channel.
         if let Some(receiver) = session.take_usage_observations() {
@@ -8277,7 +8353,7 @@ async fn handle_session_command(
             None
         }
         SessionCommand::SendPrompt {
-            prompt,
+            mut prompt,
             delivery,
             session_mode,
             queue_stop_generation,
@@ -8298,7 +8374,7 @@ async fn handle_session_command(
                 inner.clone(),
                 agent_id,
                 session,
-                &prompt,
+                &mut prompt,
                 delivery,
                 session_mode.as_deref(),
                 before_dispatch,
@@ -8628,7 +8704,7 @@ async fn dispatch_direct_prompt(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ProviderSession,
-    prompt: &prompt::AgentPrompt,
+    prompt: &mut prompt::AgentPrompt,
     delivery: DirectDelivery,
     session_mode: Option<&str>,
     mut before_dispatch: Option<DispatchBoundary>,
@@ -8652,9 +8728,19 @@ async fn dispatch_direct_prompt(
     if behavior == AgentActiveTurnBehavior::Queue {
         return Err("queue behavior must be admitted through the durable message queue".to_owned());
     }
+    if let Some(switch) = prompt.provider_switch.take() {
+        let id = prompt.client_message_id.as_deref().unwrap_or_default();
+        let applied = provider_switch::apply(&inner, agent_id, session, &switch, id, false);
+        if Box::pin(applied).await? == provider_switch::Applied::AlreadyOn {
+            return Err(provider_switch::already_on(agent_id, &switch.provider));
+        }
+    }
     config::apply_message_mode(&inner, agent_id, session, session_mode).await?;
     wait_for_dispatch_boundary(&mut before_dispatch).await?;
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    if !(behavior == AgentActiveTurnBehavior::Steer && in_turn) {
+        provider_switch::attach_handoff(&inner, agent_id, prompt).await;
+    }
     let content = prompt.to_claude();
     if behavior == AgentActiveTurnBehavior::Steer && in_turn {
         let turn = steered_run_turn(&inner, agent_id).await;
@@ -8725,6 +8811,17 @@ async fn settle_and_relaunch(
     agent_id: &str,
     session: &mut ProviderSession,
 ) -> Result<(), String> {
+    let missing = settle_interrupted_turn(&inner, agent_id, session).await;
+    relaunch_session(&inner, agent_id, session, Some(missing)).await
+}
+
+/// Handles the interrupted turn's events until it ends or the settlement timeout passes.
+/// Returns whether the provider lost the conversation.
+async fn settle_interrupted_turn(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ProviderSession,
+) -> bool {
     let deadline = tokio::time::Instant::now() + INTERRUPT_SETTLEMENT_TIMEOUT;
     while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         match tokio::time::timeout_at(deadline, session.next_event()).await {
@@ -8737,14 +8834,14 @@ async fn settle_and_relaunch(
                 handle_session_event(inner.clone(), agent_id, event, terminal_provider_in_turn)
                     .await;
                 if missing {
-                    return relaunch_session(&inner, agent_id, session, Some(true)).await;
+                    return true;
                 }
             }
             // The process is gone or the turn outlasted the wait: the relaunch replaces it.
             Ok(None) | Err(_) => break,
         }
     }
-    relaunch_session(&inner, agent_id, session, Some(false)).await
+    false
 }
 
 async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> Result<(), String> {
@@ -9341,11 +9438,9 @@ async fn record_submitted_prompt(
     }
     let write =
         prompt::record_submitted_prompt(inner, agent_id, prompt, provider_message_id, steered_turn);
-    if !prompt.attachments.is_empty() {
-        let text = prompt.comparison_text();
-        PROVIDER_PROMPT_TEXT.scope(text, write).await;
-    } else {
-        write.await;
+    match prompt.provider_text() {
+        Some(text) => PROVIDER_PROMPT_TEXT.scope(text, write).await,
+        None => write.await,
     }
 }
 
@@ -9747,6 +9842,30 @@ fn queue_release(
     Vec<Utf16Text>,
 ) {
     items.retain(|item| item.state == QueuedMessageState::Queued && !item.held);
+    // A provider switch travels alone, and what is queued behind it runs on the new provider.
+    let switch = items.iter().position(|item| item.provider_switch.is_some());
+    let mut promoted = Vec::new();
+    if let Some(index) = switch {
+        let urgent = items[index].urgency.is_some();
+        if index == 0 {
+            items.truncate(1);
+            return if !running {
+                (items, None, Vec::new())
+            } else if urgent {
+                (items, Some(QueuedMessageUrgency::Interrupt), Vec::new())
+            } else {
+                (Vec::new(), None, Vec::new())
+            };
+        }
+        if running && urgent {
+            // What was queued first still goes first, now instead of at the turn's end.
+            promoted.push(items[index].id.clone());
+            for item in &mut items[..index] {
+                item.urgency.get_or_insert(QueuedMessageUrgency::Interrupt);
+            }
+        }
+        items.truncate(index);
+    }
     let urgency = if running {
         let Some(last) = items.iter().rposition(|item| item.urgency.is_some()) else {
             return (Vec::new(), None, Vec::new());
@@ -9789,6 +9908,7 @@ fn queue_release(
         .drain(split.unwrap_or(items.len())..)
         .filter(|item| item.urgency.is_some())
         .map(|item| item.id)
+        .chain(promoted)
         .collect();
     (items, urgency, deferred)
 }
@@ -9861,7 +9981,7 @@ async fn flush_agent_queue(
             Err(error) if ack.is_some() => return QueueFlushOutcome::DispatchFailed(error),
             Err(error) => return queue_storage_failure(inner, agent_id, Vec::new(), error).await,
         };
-        let (items, urgency, deferred) = queue_release(items, running);
+        let (items, mut urgency, deferred) = queue_release(items, running);
         if items.is_empty() {
             return QueueFlushOutcome::Owned;
         }
@@ -9924,6 +10044,24 @@ async fn flush_agent_queue(
                 }
             }
             Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
+        }
+        if let Some(switch) = submitted[0].provider_switch.take() {
+            // Opening the provider can outlast the sender's wait.
+            if let Some(done) = ack.take() {
+                let _ = done.send(QueueFlushOutcome::Owned);
+            }
+            let id = items[0].id.lossy();
+            let switched =
+                dispatch_queued_switch(&inner, agent_id, session, &switch, id, running).await;
+            if let Err(error) = switched {
+                eprintln!("queued provider switch failed: agent_id={agent_id} error={error}");
+                hand_back_queued_dispatch(inner, agent_id, ids, SWITCH_FAILED).await;
+                return QueueFlushOutcome::Owned;
+            }
+            urgency = None;
+        }
+        if urgency != Some(QueuedMessageUrgency::Steer) {
+            provider_switch::attach_handoff(&inner, agent_id, &mut submitted[0]).await;
         }
         let text = prompt::combine(&mut submitted);
         let ready = match urgency {
@@ -10071,6 +10209,26 @@ async fn flush_agent_queue(
             }
         };
     }
+}
+
+const SWITCH_FAILED: &str = "The agent could not switch to the queued message's provider";
+
+async fn dispatch_queued_switch(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ProviderSession,
+    switch: &paseo_protocol::QueuedProviderSwitch,
+    message_id: &str,
+    running: bool,
+) -> Result<(), String> {
+    if running {
+        provider_switch::stop_run(inner, agent_id, session, switch).await?;
+    }
+    let applied = provider_switch::apply(inner, agent_id, session, switch, message_id, running);
+    if Box::pin(applied).await? == provider_switch::Applied::AlreadyOn {
+        provider_switch::use_settings(inner, agent_id, switch).await?;
+    }
+    Ok(())
 }
 
 /// A submitted queue batch awaiting the provider's run start before delivery is recorded.
@@ -10320,18 +10478,22 @@ async fn settle_unanswered_queue_dispatch_failure(
     agent_id: &str,
     ids: Vec<Utf16Text>,
 ) {
+    let reason = "Claude could not start the queued turn";
+    hand_back_queued_dispatch(inner, agent_id, ids, reason).await;
+}
+
+async fn hand_back_queued_dispatch(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    ids: Vec<Utf16Text>,
+    reason: &'static str,
+) {
     if let Err(error) = revert_agent_queue_dispatching(inner.clone(), agent_id, ids.clone()).await {
         eprintln!("queued message hand-back failed: agent_id={agent_id} error={error}");
     }
     hold_agent_queue(inner.clone(), agent_id).await;
     for id in ids {
-        inner
-            .dispatch_failed(
-                agent_id,
-                id.lossy(),
-                "Claude could not start the queued turn",
-            )
-            .await;
+        inner.dispatch_failed(agent_id, id.lossy(), reason).await;
     }
 }
 
@@ -11976,6 +12138,8 @@ mod tests {
                 requested: AgentActiveTurnBehavior::Queue,
                 title: None,
                 requester: None,
+                provider_switch: None,
+                insert_before: None,
                 immediate_when_idle: false,
             },
         )
@@ -12005,6 +12169,29 @@ mod tests {
             json!({"kind":"agent-message","agentId":"peer"}),
         ));
         assert_eq!(queue_release(rows.clone(), true).0, rows);
+    }
+
+    #[tokio::test]
+    async fn a_provider_switch_travels_alone_after_what_was_queued_first() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Arc::default()));
+        for id in ["before", "switch", "after"] {
+            enqueue_test_message(&inner, id).await;
+        }
+        let mut rows = list_agent_queue(inner, LIFECYCLE_AGENT).await.unwrap();
+        rows[1].provider_switch = Some(LosslessJson::from_value(json!({"provider":"second"})));
+        assert_eq!(queue_release(rows.clone(), false).0, rows[..1]);
+        assert_eq!(queue_release(rows[1..].to_vec(), false).0, rows[1..2]);
+        // It waits for the running turn unless it was promoted.
+        assert!(queue_release(rows[1..].to_vec(), true).0.is_empty());
+        rows[1].urgency = Some(QueuedMessageUrgency::Steer);
+        let (batch, urgency, _) = queue_release(rows[1..].to_vec(), true);
+        assert_eq!(batch, rows[1..2]);
+        assert_eq!(urgency, Some(QueuedMessageUrgency::Interrupt));
+        let (batch, _, deferred) = queue_release(rows.clone(), true);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, rows[0].id);
+        assert_eq!(deferred, [rows[1].id.clone()]);
     }
 
     #[tokio::test]
@@ -12061,6 +12248,8 @@ mod tests {
                 requested: AgentActiveTurnBehavior::Interrupt,
                 title: None,
                 requester: None,
+                provider_switch: None,
+                insert_before: None,
                 immediate_when_idle: false,
             },
         )
@@ -12537,6 +12726,8 @@ mod tests {
                 requested: AgentActiveTurnBehavior::Queue,
                 title: None,
                 requester: None,
+                provider_switch: None,
+                insert_before: None,
                 immediate_when_idle: false,
             },
         )

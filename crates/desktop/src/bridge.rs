@@ -1125,6 +1125,7 @@ pub enum BridgeCommand {
         message_id: String,
         images: Vec<ComposerImage>,
         attachments: Vec<AgentAttachment>,
+        switch: Option<Box<paseo_protocol::QueuedProviderSwitch>>,
         behavior: SendBehavior,
     },
     /// Cancel the displayed remote agent's active turn on its host.
@@ -3426,6 +3427,11 @@ pub enum BridgeEvent {
         model: Option<String>,
         options: ProviderOptions,
     },
+    /// The host put a composer send meant for now into its queue instead. `MessageSendFinished`
+    /// follows.
+    MessageQueued {
+        send_id: u64,
+    },
     /// The daemon accepted composer send `send_id`, or it failed or was withdrawn.
     /// Only failures have a separate error event.
     MessageSendFinished {
@@ -5054,6 +5060,7 @@ enum ComposerCommand {
         message_id: String,
         images: Vec<ComposerImage>,
         attachments: Vec<AgentAttachment>,
+        switch: Option<Box<paseo_protocol::QueuedProviderSwitch>>,
         behavior: SendBehavior,
     },
     RemoteSetAgentConfig {
@@ -9016,6 +9023,7 @@ async fn run_connected(
                                             text,
                                             behavior: SendBehavior::Steer,
                                             images: Vec::new(),
+                                            switch: None,
                                             attachments: Vec::new(),
                                         })),
                                         events,
@@ -9588,6 +9596,7 @@ async fn run_connected(
                                     message_id,
                                     images,
                                     attachments,
+                                    switch,
                                     behavior,
                                 }) => {
                                     queue_composer_command(
@@ -9601,6 +9610,7 @@ async fn run_connected(
                                             message_id,
                                             images,
                                             attachments,
+                                            switch,
                                             behavior,
                                         },
                                         events,
@@ -10891,6 +10901,7 @@ async fn run_composer_command(
             message_id,
             images,
             attachments,
+            switch,
             behavior,
         } => {
             let result = remote_send_message(
@@ -10901,6 +10912,7 @@ async fn run_composer_command(
                 &message_id,
                 images,
                 attachments,
+                switch,
                 behavior,
                 &prepared_sends,
             )
@@ -13470,6 +13482,7 @@ async fn send_message_control_events(
     let dispatch = message.dispatch.clone();
     let message_id = message.message_id.clone();
     let request_id = new_request_id();
+    let mut queued = false;
     let failure =
         match bridge_composer::send_message_request(client, message, &request_id, prepared, lang)
             .await
@@ -13482,6 +13495,7 @@ async fn send_message_control_events(
                 let response = client
                     .request_with_timeout(request, &request_id, timeout)
                     .await;
+                queued = response.as_ref().is_ok_and(was_queued);
                 let failure = send_prompt_response_event(lang.get(), agent_id, response);
                 if failure.is_none() {
                     prepared
@@ -13504,11 +13518,39 @@ async fn send_message_control_events(
     let accepted = failure.is_none();
     let mut events: Vec<ControlEvent> = failure.into_iter().collect();
     if let Some(send_id) = send_id {
+        if queued && accepted {
+            events.push(ControlEvent::Emit(Box::new(BridgeEvent::MessageQueued {
+                send_id,
+            })));
+        }
         events.push(ControlEvent::Emit(Box::new(
             BridgeEvent::MessageSendFinished { send_id, accepted },
         )));
     }
     events
+}
+
+fn was_queued(response: &SessionOutboundMessage) -> bool {
+    let status = match response {
+        SessionOutboundMessage::SendAgentMessageResponse { payload } => payload.delivery_status,
+        SessionOutboundMessage::AgentProviderSwitchResponse { payload } => payload.delivery_status,
+        _ => None,
+    };
+    status.is_some()
+}
+
+/// Whether the host took a composer message, with or without a provider switch, and its error.
+/// `None` for the answer to something else.
+fn message_outcome(response: SessionOutboundMessage) -> Option<(bool, Option<String>)> {
+    match response {
+        SessionOutboundMessage::SendAgentMessageResponse { payload } => {
+            Some((payload.accepted, payload.error.into_option()))
+        }
+        SessionOutboundMessage::AgentProviderSwitchResponse { payload } => {
+            Some((payload.accepted, payload.error.into_option()))
+        }
+        _ => None,
+    }
 }
 
 /// Control event for a composer send reply; `None` when the prompt was accepted.
@@ -13517,11 +13559,9 @@ fn send_prompt_response_event(
     agent_id: String,
     response: Result<SessionOutboundMessage, paseo_client::ClientError>,
 ) -> Option<ControlEvent> {
-    match response {
-        Ok(SessionOutboundMessage::SendAgentMessageResponse { payload }) => {
-            let payload = *payload;
-            let error = payload.error.into_option();
-            if payload.accepted && error.is_none() {
+    match response.map(message_outcome) {
+        Ok(Some((accepted, error))) => {
+            if accepted && error.is_none() {
                 None
             } else {
                 Some(ControlEvent::agent_failed(
@@ -13536,7 +13576,7 @@ fn send_prompt_response_event(
                 ))
             }
         }
-        Ok(_other) => Some(ControlEvent::agent_failed(
+        Ok(None) => Some(ControlEvent::agent_failed(
             agent_id,
             tr(
                 lang,
@@ -15547,6 +15587,7 @@ async fn remote_send_message(
     message_id: &str,
     images: Vec<ComposerImage>,
     attachments: Vec<AgentAttachment>,
+    switch: Option<Box<paseo_protocol::QueuedProviderSwitch>>,
     behavior: SendBehavior,
     prepared: &Mutex<bridge_composer::PreparedSends>,
 ) -> Result<(), String> {
@@ -15565,25 +15606,35 @@ async fn remote_send_message(
     .await?;
     let attachments: Vec<AgentAttachment> = attachments.into_iter().chain(uploaded).collect();
     let request_id = new_request_id();
-    let message = remote_message_request(
-        agent_id,
-        text,
-        &request_id,
-        message_id,
-        inline,
-        attachments,
-        Some(behavior),
-    );
+    let message = match switch {
+        Some(switch) => bridge_composer::provider_switch_request(
+            &request_id,
+            agent_id,
+            *switch,
+            text,
+            message_id,
+            behavior,
+            inline,
+            attachments,
+        )?,
+        None => remote_message_request(
+            agent_id,
+            text,
+            &request_id,
+            message_id,
+            inline,
+            attachments,
+            Some(behavior),
+        ),
+    };
     let response = client
         .request_with_timeout(message, &request_id, SEND_AGENT_MESSAGE_TIMEOUT)
         .await
         .map_err(|error| connected_host_error(lang, error));
     client.completed();
-    let result = match response? {
-        SessionOutboundMessage::SendAgentMessageResponse { payload } => {
-            let payload = *payload;
-            let error = payload.error.into_option();
-            if payload.accepted && error.is_none() {
+    let result = match message_outcome(response?) {
+        Some((accepted, error)) => {
+            if accepted && error.is_none() {
                 Ok(())
             } else {
                 Err(trf(
@@ -15595,7 +15646,7 @@ async fn remote_send_message(
                 ))
             }
         }
-        _ => Err(tr(
+        None => Err(tr(
             lang,
             "プロンプトに対してデーモンから予期しない応答がありました",
         )
@@ -18695,6 +18746,7 @@ mod composer_withdrawal_tests {
                 text: "hello".to_owned(),
                 behavior: SendBehavior::Steer,
                 images: Vec::new(),
+                switch: None,
                 attachments: Vec::new(),
             }))
         };
@@ -18747,6 +18799,7 @@ mod composer_withdrawal_tests {
                 request_id,
                 message_id: format!("msg_{request_id}"),
                 images: Vec::new(),
+                switch: None,
                 attachments: Vec::new(),
                 behavior: SendBehavior::Steer,
             };
@@ -18861,6 +18914,7 @@ mod disconnected_command_tests {
                 text: "hello".to_owned(),
                 behavior: SendBehavior::Steer,
                 images: Vec::new(),
+                switch: None,
                 attachments: Vec::new(),
             })),
             BridgeCommand::SetAgentConfig {
@@ -19039,6 +19093,7 @@ mod remote_agent_tests {
                 request_id: 7,
                 message_id: "msg-7".into(),
                 images: Vec::new(),
+                switch: None,
                 attachments: Vec::new(),
                 behavior: SendBehavior::Steer,
             })

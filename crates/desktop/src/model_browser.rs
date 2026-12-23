@@ -116,7 +116,9 @@ impl Projection {
 
 pub(crate) fn can_switch(state: &State, view: &ControlsView) -> bool {
     match &view.target {
-        ControlTarget::Agent { .. } | ControlTarget::Remote { .. } => false,
+        ControlTarget::Agent { .. } | ControlTarget::Remote { .. } | ControlTarget::Switch(_) => {
+            crate::composer::provider_switch::can_choose_provider(state, &view.target)
+        }
         ControlTarget::Draft(key) => state
             .compose
             .drafts
@@ -146,7 +148,12 @@ pub(crate) fn has_models(state: &State, view: &ControlsView) -> bool {
 }
 
 pub(crate) fn has_profiles(state: &State, view: &ControlsView) -> bool {
-    can_switch(state, view) && state.compose.applicable_profiles().next().is_some()
+    takes_profiles(state, view) && state.compose.applicable_profiles().next().is_some()
+}
+
+/// Profiles set up new agents only.
+fn takes_profiles(state: &State, view: &ControlsView) -> bool {
+    matches!(view.target, ControlTarget::Draft(_)) && can_switch(state, view)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +167,7 @@ pub(crate) struct ProfileRow {
 }
 
 pub(crate) fn profile_rows(state: &State, view: &ControlsView, query: &str) -> Vec<ProfileRow> {
-    if !can_switch(state, view) {
+    if !takes_profiles(state, view) {
         return Vec::new();
     }
     let query = query.trim().to_lowercase();
@@ -267,7 +274,7 @@ fn status(catalog: &ProviderCatalog) -> Status {
     }
 }
 
-/// The providers the picker lists: every provider while a draft can switch, otherwise only the
+/// The providers the picker lists: every provider while the composer can switch, otherwise only the
 /// current one. Working providers come first and errored ones last (upstream
 /// `orderProvidersForPicker`).
 fn listed<'a>(state: &'a State, view: &ControlsView) -> Vec<&'a ProviderCatalog> {
@@ -292,7 +299,7 @@ pub(crate) struct PickerInput<'a> {
 
 pub(crate) fn project(state: &State, view: &ControlsView, input: &PickerInput) -> Projection {
     let providers = listed(state, view);
-    let profiles = can_switch(state, view).then(|| profile_rows(state, view, ""));
+    let profiles = takes_profiles(state, view).then(|| profile_rows(state, view, ""));
     let two_pane = providers.len() > 1;
     let rail: Vec<RailItem> = if two_pane {
         let working = providers.iter().any(|c| c.error.is_none());

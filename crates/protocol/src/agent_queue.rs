@@ -1,10 +1,14 @@
 //! Agent queue RPCs and collection sync from v0.20.3 `messages.ts` and `sync/schemas.ts`.
 
-use crate::agent::{AgentAttachment, ProviderOptions};
+use crate::agent::{
+    AgentAttachment, AgentSnapshot, ImageAttachment, NormalizedAttachments, ProviderOptions,
+    QueuedDeliveryStatus, deserialize_normalized_attachments,
+};
 use crate::json::{
     OptionalNullable, RequiredNullable, deserialize_object, deserialize_optional_nonnull as opt,
     deserialize_optional_object as opt_object,
 };
+use crate::validated::NonEmptyString;
 use serde::{Deserialize, Serialize};
 
 // A collection version may be zero. Delivery order always starts at one.
@@ -107,6 +111,70 @@ pub struct QueuedProviderSwitch {
         skip_serializing_if = "Option::is_none"
     )]
     pub provider_options: Option<ProviderOptions>,
+}
+
+/// The one behavior a provider switch takes: wait for the running turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSwitchTurnBehavior {
+    Queue,
+}
+
+/// Moves an agent to another provider and sends `text` as its first prompt there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProviderSwitchRequestPayload {
+    pub request_id: String,
+    pub agent_id: String,
+    #[serde(flatten)]
+    pub target: QueuedProviderSwitch,
+    pub text: String,
+    pub message_id: NonEmptyString,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub images: Option<Vec<ImageAttachment>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_normalized_attachments",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attachments: Option<NormalizedAttachments>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_turn_behavior: Option<ProviderSwitchTurnBehavior>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProviderSwitchResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub accepted: bool,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent: Option<Box<AgentSnapshot>>,
+    pub error: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delivery_status: Option<QueuedDeliveryStatus>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

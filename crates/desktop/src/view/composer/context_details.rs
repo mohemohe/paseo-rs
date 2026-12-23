@@ -45,6 +45,7 @@ pub(super) fn context_ring(
             agent_id,
             ..
         } => (Some(server_id.clone()), agent_id),
+        ControlTarget::Switch(key) => (key.server_id.clone(), &key.agent_id),
         ControlTarget::Draft(_) => return None,
     };
     let agent = AgentRef {

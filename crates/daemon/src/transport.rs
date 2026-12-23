@@ -1432,6 +1432,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
                 (paseo_protocol::REWIND_FEATURE.to_owned(), Value::Bool(true)),
                 (
+                    paseo_protocol::PROVIDER_SWITCHING_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                (
                     paseo_protocol::TIMELINE_REWIND_OPERATIONS_FEATURE.to_owned(),
                     Value::Bool(true),
                 ),

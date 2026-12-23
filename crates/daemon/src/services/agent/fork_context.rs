@@ -129,17 +129,33 @@ fn curate(
             item["error"] = Value::Null;
         }
         count += 1; // Upstream counts selected rows before filtering out reasoning etc.
-        let text = trim_javascript_whitespace(item["text"].as_str().unwrap_or_default());
-        match item["type"].as_str() {
-            Some("user_message") => entries.push(format!("[User] {text}")),
-            Some("assistant_message") if !text.is_empty() => {
-                entries.push(format!("[Assistant] {text}"))
-            }
-            Some("tool_call") => tools::append(&mut entries, item),
-            _ => {}
+        if item["type"] != "provider_switch" {
+            append_labeled(&mut entries, item);
         }
     }
     Ok((entries, count))
+}
+
+/// The messages, tool calls and provider switches of a conversation, as another agent reads it.
+pub(super) fn append_labeled(entries: &mut Vec<String>, item: &Value) {
+    let field = |key: &str| item[key].as_str().unwrap_or_default();
+    let text = trim_javascript_whitespace(field("text"));
+    match field("type") {
+        "user_message" => entries.push(format!("[User] {text}")),
+        "assistant_message" if !text.is_empty() => entries.push(format!("[Assistant] {text}")),
+        "tool_call" => tools::append(entries, item),
+        "provider_switch" => entries.push(switched(item)),
+        _ => {}
+    }
+}
+
+fn switched(item: &Value) -> String {
+    let field = |key: &str| item[key].as_str().unwrap_or_default();
+    format!(
+        "[Switched provider: {} -> {}]",
+        field("fromProvider"),
+        field("toProvider")
+    )
 }
 
 fn attachment(entries: &[String], title: Option<&str>, cwd: &str) -> TextAttachment {
@@ -184,22 +200,28 @@ fn fit_entries(entries: &[String], budget: usize) -> String {
             if start < entries.len() {
                 return format!("{OMITTED}{}", entries[start..].join("\n"));
             }
-            let latest = &entries[entries.len() - 1];
-            let available = budget - OMITTED.len() - TRUNCATED.len();
-            let head = utf16_prefix(latest, available.div_ceil(2));
-            let mut tail = latest.len();
-            let mut remaining = available / 2;
-            for ch in latest.chars().rev() {
-                if ch.len_utf16() > remaining {
-                    break;
-                }
-                remaining -= ch.len_utf16();
-                tail -= ch.len_utf8();
-            }
-            return format!("{OMITTED}{head}{TRUNCATED}{}", &latest[tail..]);
+            let latest = truncate_middle(&entries[entries.len() - 1], budget - OMITTED.len());
+            return format!("{OMITTED}{latest}");
         }
     }
     entries.join("\n")
+}
+
+/// The start and the end of `text`, in `budget` UTF-16 code units together with the marker
+/// between them.
+pub(super) fn truncate_middle(text: &str, budget: usize) -> String {
+    let available = budget.saturating_sub(TRUNCATED.len());
+    let head = utf16_prefix(text, available.div_ceil(2));
+    let mut tail = text.len();
+    let mut remaining = available / 2;
+    for ch in text.chars().rev() {
+        if ch.len_utf16() > remaining {
+            break;
+        }
+        remaining -= ch.len_utf16();
+        tail -= ch.len_utf8();
+    }
+    format!("{head}{TRUNCATED}{}", &text[tail..])
 }
 
 impl AgentService {
@@ -250,11 +272,7 @@ fn append_activity(entries: &mut Vec<String>, item: &Value) {
         "reasoning" if !text.is_empty() => entries.push(format!("[Thought] {text}")),
         "error" => entries.push(format!("[Error] {}", field("message"))),
         "compaction" if item["status"] == "completed" => entries.push("[Compacted]".into()),
-        "provider_switch" => entries.push(format!(
-            "[Switched provider: {} -> {}]",
-            field("fromProvider"),
-            field("toProvider")
-        )),
+        "provider_switch" => entries.push(switched(item)),
         "todo" => {
             entries.push("[Tasks]".into());
             for task in item["items"].as_array().into_iter().flatten() {

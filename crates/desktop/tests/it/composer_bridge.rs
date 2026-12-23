@@ -102,7 +102,11 @@ impl Fixture {
         let off = json!({"enabled": false});
         let config = json!({
             "agents": {"providers": {"codex": off, "copilot": off, "opencode": off, "pi": off,
-                "antigravity": off, "muse": off, "claude": {
+                "antigravity": off, "muse": off,
+                "second": {"extends": "claude", "label": "Second",
+                    "command": [fake_claude.to_string_lossy()],
+                    "env": {"PASEO_FAKE_CLAUDE_SCRIPT": "stream"}},
+                "claude": {
                 "command": [fake_claude.to_string_lossy()],
                 "env": {
                     "PASEO_FAKE_CLAUDE_RECORD_DIR": record_dir.to_string_lossy(),
@@ -820,6 +824,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
             mime_type: "image/png".to_owned(),
             source: ImageSource::Bytes(Arc::from(png_bytes())),
         }],
+        switch: None,
         attachments: vec![
             file.clone().into(),
             serde_json::from_value(json!({
@@ -1113,6 +1118,7 @@ async fn composer_queues_and_withdraws_during_a_running_turn() {
                 text: text.into(),
                 behavior: SendBehavior::Queue,
                 images: vec![],
+                switch: None,
                 attachments: vec![],
             })));
         }
@@ -1363,6 +1369,7 @@ async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
         text: "hello".to_owned(),
         behavior: SendBehavior::Steer,
         images: Vec::new(),
+        switch: None,
         attachments: Vec::new(),
     })));
     let first = wait_for_event(&fixture.bridge.events, |event| {
@@ -1387,6 +1394,40 @@ async fn a_slow_change_on_one_agent_does_not_hold_up_a_send_to_another() {
         _ => unreachable!(),
     }
 
+    fixture.shutdown().await;
+}
+
+/// A message with a provider switch moves the agent, and one the host refuses comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_message_moves_the_agent_to_another_provider() {
+    let Some(fixture) = Fixture::start().await else {
+        return;
+    };
+    let agent_id = fixture.empty_agent("draft:1");
+    for (send_id, provider, taken) in [(1, "not-a-provider", false), (2, "second", true)] {
+        let switch = serde_json::from_value(json!({"provider": provider, "model": null}));
+        fixture.send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
+            send_id: Some(send_id),
+            dispatch: Default::default(),
+            message_id: new_request_id(),
+            agent_id: agent_id.clone(),
+            text: "carry on".to_owned(),
+            switch: Some(switch.unwrap()),
+            behavior: SendBehavior::Steer,
+            images: Vec::new(),
+            attachments: Vec::new(),
+        })));
+        let reply = wait_for_event(&fixture.bridge.events, |event| {
+            matches!(event, BridgeEvent::MessageSendFinished { .. })
+        });
+        assert_eq!(
+            reply,
+            BridgeEvent::MessageSendFinished {
+                send_id,
+                accepted: taken,
+            }
+        );
+    }
     fixture.shutdown().await;
 }
 

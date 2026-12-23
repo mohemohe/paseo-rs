@@ -1521,6 +1521,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     options,
                 );
             }
+            BridgeEvent::MessageQueued { send_id } => composer::message_queued(state, send_id),
             BridgeEvent::MessageSendFinished { send_id, accepted } => {
                 composer::message_send_finished(state, send_id, accepted);
             }

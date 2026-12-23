@@ -18,8 +18,9 @@ use paseo_protocol::workspace::{
 };
 use paseo_protocol::{
     AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentFeature,
-    AgentOptionControl, AgentSessionConfig, AgentSnapshot, ImageAttachment, NormalizedAttachments,
-    OptionalNullable, ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus,
+    AgentOptionControl, AgentProviderSwitchRequestPayload, AgentSessionConfig, AgentSnapshot,
+    ImageAttachment, NonEmptyString, NormalizedAttachments, OptionalNullable, ProviderDraftConfig,
+    ProviderOptions, ProviderSnapshotEntry, ProviderStatus, ProviderSwitchTurnBehavior,
     SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage, UuidString,
 };
 use serde_json::Value;
@@ -28,7 +29,8 @@ use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT};
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
-    ProviderNotice, SendDispatch, SessionReport, ThinkingChoice, ToggleControl, UploadedFile,
+    ProviderNotice, SendBehavior, SendDispatch, SessionReport, ThinkingChoice, ToggleControl,
+    UploadedFile,
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::timeline::NoticeLevel;
@@ -55,7 +57,8 @@ pub(crate) const CREATION_REQUEST_TIMEOUT: Duration = Duration::MAX;
 /// `COMPOSER_REQUEST_TIMEOUT`.
 pub(crate) fn request_timeout(message: &SessionInboundMessage) -> Duration {
     match message {
-        SessionInboundMessage::SendAgentMessage(_) => SEND_AGENT_MESSAGE_TIMEOUT,
+        SessionInboundMessage::SendAgentMessage(_)
+        | SessionInboundMessage::AgentProviderSwitch(_) => SEND_AGENT_MESSAGE_TIMEOUT,
         _ => COMPOSER_REQUEST_TIMEOUT,
     }
 }
@@ -299,6 +302,18 @@ pub(crate) async fn send_message_request(
     // Image uploads follow the other attachments.
     let attachments: Vec<AgentAttachment> =
         message.attachments.into_iter().chain(uploaded).collect();
+    if let Some(switch) = message.switch {
+        return provider_switch_request(
+            request_id,
+            &message.agent_id,
+            *switch,
+            &message.text,
+            &message.message_id,
+            message.behavior,
+            images,
+            attachments,
+        );
+    }
     Ok(SessionInboundMessage::SendAgentMessage(Box::new(
         SendAgentMessageRequestPayload {
             request_id: request_id.to_owned(),
@@ -311,6 +326,33 @@ pub(crate) async fn send_message_request(
             active_turn_behavior: Some(message.behavior),
             images: (!images.is_empty()).then_some(images),
             attachments: (!attachments.is_empty()).then_some(NormalizedAttachments(attachments)),
+        },
+    )))
+}
+
+/// `agent.provider.switch.request`: the message that takes the agent to another provider.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn provider_switch_request(
+    request_id: &str,
+    agent_id: &str,
+    target: paseo_protocol::QueuedProviderSwitch,
+    text: &str,
+    message_id: &str,
+    behavior: SendBehavior,
+    images: Vec<ImageAttachment>,
+    attachments: Vec<AgentAttachment>,
+) -> Result<SessionInboundMessage, String> {
+    Ok(SessionInboundMessage::AgentProviderSwitch(Box::new(
+        AgentProviderSwitchRequestPayload {
+            request_id: request_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            target,
+            text: text.to_owned(),
+            message_id: NonEmptyString::new(message_id).map_err(|error| error.to_string())?,
+            images: (!images.is_empty()).then_some(images),
+            attachments: (!attachments.is_empty()).then_some(NormalizedAttachments(attachments)),
+            active_turn_behavior: (behavior == SendBehavior::Queue)
+                .then_some(ProviderSwitchTurnBehavior::Queue),
         },
     )))
 }

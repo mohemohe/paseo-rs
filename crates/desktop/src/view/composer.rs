@@ -145,6 +145,9 @@ pub(crate) fn composer(
                 .px(4.0),
         );
     }
+    if let Some(banner) = switch_banner(state, &key, &keys, t) {
+        column.push_child(banner);
+    }
 
     let mut boxed = col()
         .key(keys.get("composer-box"))
@@ -202,6 +205,56 @@ pub(crate) fn composer(
         true,
     ));
     column.child(boxed)
+}
+
+/// The provider the next message moves the agent to, with a way back.
+fn switch_banner(state: &State, key: &ComposerDraftKey, keys: &Keys, t: &Theme) -> Option<El> {
+    let message = composer::provider_switch::banner(state, key)?;
+    let owner = key.clone();
+    Some(
+        row()
+            .key(keys.get("composer-provider-switch"))
+            .role("status")
+            .label(message.clone())
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .pl(12.0)
+            .pr(6.0)
+            .py(4.0)
+            .fill(t.surface1)
+            .radius(6.0)
+            .border(1.0, t.border)
+            .child(icon(&icons::ARROW_RIGHT_LEFT, metrics::ICON_SM).color(t.foreground_muted))
+            .child(
+                text(message)
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(
+                row()
+                    .key(keys.get("composer-provider-switch-cancel"))
+                    .role("button")
+                    .label(tr(state.settings.lang(), "キャンセル"))
+                    .focusable(true)
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .center_y()
+                    .hover_fill(t.surface2)
+                    .on_press(move |state: &mut State| {
+                        composer::provider_switch::clear(state, &owner);
+                    })
+                    .child(
+                        text(tr(state.settings.lang(), "キャンセル"))
+                            .font(type_scale::sm())
+                            .color(t.foreground),
+                    ),
+            ),
+    )
 }
 
 /// An unfocused split pane's composer: the pane owner's own draft in the same `TextArea` as

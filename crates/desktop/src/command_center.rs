@@ -474,9 +474,7 @@ fn run_workspace_action(state: &mut State, kind: &WorkspaceAction, tx: &mut Tx) 
 
 fn selectable_models(state: &State) -> Option<composer::ControlsView> {
     let mut view = composer::controls_view(state)?;
-    if let composer::ControlTarget::Draft(key) = &view.target
-        && state.compose.creating.contains_key(key)
-    {
+    if composer::provider_switch::locked(state, &view.target) {
         return None;
     }
     view.models.retain(|m| !m.id.trim().is_empty());

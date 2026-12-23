@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 85] = [
+const SCENES: [&str; 86] = [
     "default",
     "external-link-prompt",
     "split-panes",
@@ -89,6 +89,7 @@ const SCENES: [&str; 85] = [
     "composer-plugin-tooltip",
     "composer-subagents",
     "composer-queue",
+    "composer-provider-switch",
     "composer-cancelling",
     "provider-toast",
     "model-menu",
