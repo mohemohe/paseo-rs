@@ -393,7 +393,7 @@ impl AgentService {
             self.authorize_queue(&agent_id).await?;
             let inner = self.inner.clone();
             let (id, target) = (agent_id.clone(), message_id.clone());
-            tokio::spawn(async move { withdraw_queued_message(inner, &id, &target).await })
+            caller::spawn(async move { withdraw_queued_message(inner, &id, &target).await })
                 .await
                 .map_err(|error| error.to_string())?
         }
@@ -446,7 +446,7 @@ impl AgentService {
             let (id, target) = (agent_id.clone(), message_id.clone());
             // Like admission, the committed promotion must reach the actor even
             // if the requesting connection goes away before its reply.
-            tokio::spawn(async move {
+            caller::spawn(async move {
                 let urgency = match active_turn_behavior {
                     ActiveTurnBehavior::Steer => QueuedMessageUrgency::Steer,
                     ActiveTurnBehavior::Interrupt => QueuedMessageUrgency::Interrupt,

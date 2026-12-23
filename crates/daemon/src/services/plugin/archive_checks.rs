@@ -39,7 +39,7 @@ impl PluginService {
                 let payload = payload.clone();
                 async move {
                     let plugin = id.clone();
-                    let answer = tokio::task::spawn_blocking(move || {
+                    let answer = super::caller::spawn_blocking(move || {
                         worker.invoke(&plugin, call, payload, HOOK_TIMEOUT)
                     })
                     .await

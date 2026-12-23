@@ -41,7 +41,7 @@ pub(crate) mod worktree;
 use super::SharedRegistries;
 use super::agent::{AgentLaunch, AgentLaunchError, AgentService, derive_initial_agent_title};
 use super::directory_sync::DirectorySync;
-use super::plugin::lifecycle;
+use super::plugin::{caller, lifecycle};
 use super::text_match::{MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -329,7 +329,7 @@ impl WorkspaceService {
     /// `(workspaceId, cwd)` of every active workspace (upstream `listActiveWorkspaceRefs`).
     pub(crate) async fn active_workspace_refs(&self) -> Vec<(String, String)> {
         let registry = self.inner.workspaces.clone();
-        match tokio::task::spawn_blocking(move || registry.list_active()).await {
+        match caller::spawn_blocking(move || registry.list_active()).await {
             Ok(Ok(records)) => records
                 .into_iter()
                 .map(|record| (record.workspace_id, record.cwd))
@@ -402,7 +402,7 @@ impl WorkspaceService {
         let inner = Arc::clone(&self.inner);
         let creator = ctx.clone();
         let creation =
-            tokio::spawn(async move { run_create_request(inner, creator, payload, agents).await });
+            caller::spawn(async move { run_create_request(inner, creator, payload, agents).await });
         if let Err(join_error) = creation.await {
             ctx.send_rpc_error(
                 request_id,
@@ -494,7 +494,7 @@ impl WorkspaceService {
 
             let disconnect = ctx.disconnect_watch();
             let watcher_registration_id = registration_id.clone();
-            tokio::spawn(async move {
+            caller::spawn(async move {
                 let mut disconnect = disconnect;
                 let _ = disconnect.wait_for(|disconnected| *disconnected).await;
                 inner
@@ -508,8 +508,7 @@ impl WorkspaceService {
         let inner = Arc::clone(&self.inner);
         let hides = ctx.hides_projectless();
         let listing =
-            tokio::task::spawn_blocking(move || list_workspaces_blocking(&inner, &payload, hides))
-                .await;
+            caller::spawn_blocking(move || list_workspaces_blocking(&inner, &payload, hides)).await;
         let listing = match listing {
             Ok(listing) => listing,
             Err(join_error) => {
@@ -642,7 +641,7 @@ async fn run_create_request(
         let (registration, updates) = inner.creations.observe(&identity);
         (
             registration,
-            tokio::spawn(creation::forward(updates, ctx.outbound(), None, None)),
+            caller::spawn(creation::forward(updates, ctx.outbound(), None, None)),
         )
     });
     let prepared = if let WorkspaceCreateSource::Worktree {
@@ -676,7 +675,7 @@ async fn run_create_request(
     };
     let lifecycle_response = uses_creation_response(&ctx, &payload);
     let provision_inner = Arc::clone(&inner);
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = caller::spawn_blocking(move || {
         let mut payload = payload;
         (
             run_create_flow_with_pr(
@@ -963,7 +962,7 @@ async fn announce_project(inner: &WorkspaceServiceInner, project_id: &str) {
     let projects = inner.projects.clone();
     let home = inner.paseo_home.clone();
     let id = project_id.to_owned();
-    let descriptor = tokio::task::spawn_blocking(move || {
+    let descriptor = caller::spawn_blocking(move || {
         projects
             .get(&id)
             .ok()
@@ -1078,7 +1077,7 @@ impl WorkspaceUpdatePublisher {
         live: bool,
     ) -> Result<paseo_core::agent_storage::StoredAgentRecord, String> {
         let storage = self.agent_storage();
-        tokio::task::spawn_blocking(move || {
+        caller::spawn_blocking(move || {
             creation_caller(&storage, &id, live).map_err(|error| error.message)
         })
         .await
@@ -1125,7 +1124,7 @@ impl WorkspaceUpdatePublisher {
     async fn describe(&self, workspace_id: &str) -> std::io::Result<Option<WorkspaceDescriptor>> {
         let inner = Arc::clone(&self.inner);
         let workspace_id = workspace_id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        caller::spawn_blocking(move || {
             let Some(workspace) = inner.workspaces.get(&workspace_id)? else {
                 return Ok(None);
             };
@@ -1311,7 +1310,7 @@ impl WorkspaceAgentReceipt {
         self,
         change: impl FnOnce(&Self, &mut CreationRecord) -> std::io::Result<()> + Send + 'static,
     ) -> Result<CreationSnapshot, String> {
-        tokio::task::spawn_blocking(move || {
+        caller::spawn_blocking(move || {
             let mut record = self
                 .inner
                 .creations

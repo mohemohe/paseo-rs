@@ -122,7 +122,7 @@ impl TunnelService {
         let mut disconnect = ctx.disconnect_watch();
         let result = tokio::select! {
             _ = disconnect.wait_for(|v| *v) => Err(TunnelError::aborted()),
-            result = self.open_for(p, permissions) => result,
+            result = self.open_for(p, &permissions) => result,
         };
         match result {
             Ok(exposure) => {

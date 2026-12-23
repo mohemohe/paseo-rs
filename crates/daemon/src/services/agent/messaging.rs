@@ -983,6 +983,7 @@ pub(super) async fn notify_undelivered(
         }
         let undelivered = message.id.lossy();
         let input = EnqueueStoreInput {
+            author: None,
             id: format!("undelivered:{id}:{undelivered}").into(),
             recipient_id: sender.to_owned(),
             enqueued_at: iso8601_utc_now(),
@@ -1183,6 +1184,7 @@ async fn reports_with(
         reports.push(Report {
             is_final: request.is_none(),
             input: EnqueueStoreInput {
+                author: None,
                 id: message_id.into(),
                 recipient_id: subscription.caller_agent_id.clone(),
                 enqueued_at: iso8601_utc_now(),

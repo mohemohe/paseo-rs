@@ -78,7 +78,7 @@ impl PluginRuntimeController {
                 if current != instance {
                     return Err(unavailable());
                 }
-                tokio::task::spawn_blocking(move || match call {
+                crate::services::plugin::caller::spawn_blocking(move || match call {
                     AgentCall::Open => runtime.open_agent_tools(payload, timeout),
                     AgentCall::Call => runtime.call_agent_tool(payload, timeout),
                     AgentCall::Detach => runtime.detach_agent_tools(payload, timeout),

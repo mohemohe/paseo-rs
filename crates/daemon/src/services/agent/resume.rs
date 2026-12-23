@@ -51,7 +51,7 @@ impl AgentService {
         }
         let inner = self.inner.clone();
         let storage = inner.storage.clone();
-        let agent_id = tokio::task::spawn_blocking(move || matching_agent(&storage, &handle))
+        let agent_id = caller::spawn_blocking(move || matching_agent(&storage, &handle))
             .await
             .map_err(|error| format!("agent storage task failed: {error}"))??;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
@@ -231,7 +231,7 @@ async fn set_archive_stamp(
 ) -> Result<StoredAgentRecord, AgentResumeError> {
     let storage = inner.storage.clone();
     let id = agent_id.to_owned();
-    tokio::task::spawn_blocking(move || {
+    caller::spawn_blocking(move || {
         storage.update_with(&id, |record| {
             record.archived_at = optional_string_to_stored(stamp);
         })
@@ -290,7 +290,7 @@ pub(super) async fn load_stored_session(
         }
     }
     let resume = (inner.resume)(inner.clone(), agent_id.to_owned());
-    let result = tokio::spawn(resume).await.unwrap_or_else(|error| {
+    let result = caller::spawn(resume).await.unwrap_or_else(|error| {
         Err(AgentResumeError::new(
             AgentResumeFailureReason::ClaudeLaunchFailed,
             format!("agent load task failed: {error}"),

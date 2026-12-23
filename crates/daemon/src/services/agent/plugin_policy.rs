@@ -3,6 +3,7 @@
 use super::*;
 use crate::services::plugin::{
     MessagePolicyAgent, MessagePolicyRequest, PermissionDecision, PluginHookAgent, PluginService,
+    caller,
 };
 use tokio::task::JoinHandle;
 
@@ -114,7 +115,8 @@ impl PermissionGate {
             live.held_permission = Some(request_id.clone());
         }
         let request = request.clone();
-        let decision = tokio::spawn(async move {
+        let caller = plugin_events::turn_caller(inner, agent_id).await;
+        let decision = tokio::spawn(caller::scope(caller, async move {
             plugins
                 .evaluate_permission(&agent, &request)
                 .await
@@ -122,7 +124,7 @@ impl PermissionGate {
                     eprintln!("agent.permission.before was not asked: {error}");
                     PermissionDecision::Passthrough
                 })
-        });
+        }));
         self.held = Some(Held {
             request_id,
             event,

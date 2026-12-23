@@ -2,6 +2,7 @@ use std::path::Path;
 
 use super::{CreateError, SessionContext, WorkspaceService, broadcast_created, runtime, worktree};
 use crate::router::iso8601_utc_from_unix_ms;
+use crate::services::plugin::caller;
 use paseo_core::paths::{get_realpath_aware_relative_path, normalize_path_for_identity};
 use paseo_core::workspace_provisioning::{
     GitClient, SystemProcessRunner, expand_tilde, has_paseo_worktree_metadata,
@@ -110,7 +111,7 @@ impl WorkspaceService {
     ) {
         let home = self.inner.paseo_home.clone();
         let cwd = request.repo_root.or(request.cwd).unwrap_or_default();
-        let result = tokio::task::spawn_blocking(move || list_worktrees(&home, &cwd))
+        let result = caller::spawn_blocking(move || list_worktrees(&home, &cwd))
             .await
             .unwrap_or_else(|error| Err(unknown(error)));
         let (worktrees, error) = match result {
@@ -140,7 +141,7 @@ impl WorkspaceService {
         CreateError,
     > {
         let inner = self.inner.clone();
-        let (mut descriptor, reason, publication) = tokio::task::spawn_blocking(move || {
+        let (mut descriptor, reason, publication) = caller::spawn_blocking(move || {
             let (provisioned, publication) = worktree::provision_worktree_workspace(
                 &inner,
                 &worktree::WorktreeRequest {

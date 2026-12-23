@@ -136,6 +136,7 @@ enum ControlMessage {
         error: Option<String>,
     },
     CancelLifecycle(u64),
+    Caller(Value),
     Invoke {
         lifecycle: Option<u64>,
         method: String,
@@ -428,6 +429,11 @@ impl PluginRuntime {
             subscription_id,
             error,
         })
+    }
+
+    /// Names who causes the next call, as `{account, origin}`.
+    pub fn set_caller(&self, caller: Value) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::Caller(caller))
     }
 
     /// Queue in wire order. The reply runs on the worker and must not wait on it.
@@ -764,6 +770,7 @@ fn worker_main(
                     sink(&PluginHostEvent::LifecycleCanceled { request_id: id });
                 }
             }
+            ControlMessage::Caller(caller) => worker.caller = Some(caller),
             ControlMessage::Invoke {
                 lifecycle,
                 method,
@@ -869,6 +876,8 @@ enum HandlerReturn {
 }
 
 struct PluginWorker {
+    /// Who causes the next call.
+    caller: Option<Value>,
     lifecycle_dispatch: JsFunction,
     context: Context,
     executor: Rc<PluginJobExecutor>,
@@ -1137,6 +1146,7 @@ impl PluginWorker {
             state,
             timers,
             subscriptions,
+            caller: None,
         })
     }
 
@@ -1251,6 +1261,7 @@ impl PluginWorker {
         input: Option<Value>,
         lifecycle: Option<u64>,
     ) -> Result<HandlerReturn, PluginError> {
+        let caller = self.caller.take();
         let (handler, input_js) = if lifecycle.is_some() {
             let payload = JsValue::from_json(&input.unwrap_or_default(), &mut self.context)
                 .map_err(|e| rpc_handler_error(method, e.to_string()))?;
@@ -1259,7 +1270,7 @@ impl PluginWorker {
             let (handler, input, _) = self.prepare_handler(method, input, false)?;
             (handler, input)
         };
-        let handler_context = create_handler_context(&mut self.context);
+        let handler_context = create_handler_context(&mut self.context, caller)?;
         let args = [
             input_js,
             handler_context.into(),

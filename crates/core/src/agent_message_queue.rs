@@ -36,13 +36,17 @@ CREATE TABLE agent_message_queue_items (
 );
 ";
 
-static AGENT_MESSAGE_QUEUE_MIGRATIONS: &[Migration] = &[Migration::additive(SCHEMA_V1)];
+static AGENT_MESSAGE_QUEUE_MIGRATIONS: &[Migration] = &[
+    Migration::additive(SCHEMA_V1),
+    // Who sent a message, so that a queued one keeps its sender across restarts.
+    Migration::additive("ALTER TABLE agent_message_queue_items ADD COLUMN author_json TEXT"),
+];
 
 /// The exact upstream `agent_message_queues` schema module.
 pub const AGENT_MESSAGE_QUEUE_SCHEMA: SchemaModule =
     SchemaModule::new("agent_message_queues", AGENT_MESSAGE_QUEUE_MIGRATIONS);
 
-const ITEM_COLUMNS: &str = "recipient_id, id_json, seq, enqueued_at, text_json, attachments_json, source_json, session_mode_json, provider_switch_json, unarchive, clear_pending_permissions, urgency, held, state, dispatch_attempted_at, fingerprint_json";
+const ITEM_COLUMNS: &str = "recipient_id, id_json, seq, enqueued_at, text_json, attachments_json, source_json, session_mode_json, provider_switch_json, unarchive, clear_pending_permissions, urgency, held, state, dispatch_attempted_at, fingerprint_json, author_json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -119,6 +123,9 @@ pub struct PersistedQueuedMessage {
     pub dispatch_attempted_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Utf16Text>,
+    /// Upstream `QueuedMessageSender`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<LosslessJson>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +136,7 @@ pub struct EnqueueStoreInput {
     pub text: Utf16Text,
     pub attachments: Vec<LosslessJson>,
     pub source: Option<LosslessJson>,
+    pub author: Option<LosslessJson>,
     pub session_mode: Option<Utf16Text>,
     pub provider_switch: Option<LosslessJson>,
     pub unarchive: bool,
@@ -182,6 +190,7 @@ struct QueueItemRow {
     state: String,
     dispatch_attempted_at: Option<String>,
     fingerprint_json: Option<String>,
+    author_json: Option<String>,
 }
 
 fn encode_text(value: &Utf16Text) -> DatabaseResult<String> {
@@ -231,6 +240,7 @@ fn deserialize_row(row: QueueItemRow) -> DatabaseResult<PersistedQueuedMessage> 
             .as_deref()
             .map(decode_text)
             .transpose()?,
+        author: row.author_json.as_deref().map(decode_payload).transpose()?,
     })
 }
 
@@ -252,6 +262,7 @@ fn read_item_row(row: &Row<'_>) -> rusqlite::Result<QueueItemRow> {
         state: row.get(13)?,
         dispatch_attempted_at: row.get(14)?,
         fingerprint_json: row.get(15)?,
+        author_json: row.get(16)?,
     })
 }
 
@@ -374,6 +385,7 @@ fn build_inserted_record(message: &EnqueueStoreInput, seq: i64) -> PersistedQueu
         state: QueuedMessageState::Queued,
         dispatch_attempted_at: None,
         fingerprint: message.fingerprint.clone(),
+        author: message.author.clone(),
     }
 }
 
@@ -395,7 +407,7 @@ fn insert_queue_row(
     connection.execute(
         &format!(
             "INSERT INTO agent_message_queue_items ({ITEM_COLUMNS}) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ),
         params![
             record.recipient_id,
@@ -414,6 +426,7 @@ fn insert_queue_row(
             record.state.as_str(),
             Option::<String>::None,
             fingerprint_json,
+            record.author.as_ref().map(LosslessJson::raw),
         ],
     )?;
     Ok(())

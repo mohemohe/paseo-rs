@@ -2111,7 +2111,23 @@ fn create_paseo_api(context: &mut Context) -> JsObject {
         .expect("paseo API factory returns an object")
 }
 
-pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
+/// `caller` is `{account, origin}`. Without it, the daemon itself calls.
+pub(crate) fn create_handler_context(
+    context: &mut Context,
+    caller: Option<serde_json::Value>,
+) -> Result<JsObject, crate::PluginError> {
+    let mut caller = caller.unwrap_or_else(|| {
+        serde_json::json!({
+            "account": {"id": "system", "service": true, "label": "System",
+                "permissions": [], "metadata": {}},
+            "origin": {},
+        })
+    });
+    let mut part = |name: &str| {
+        JsValue::from_json(&caller[name].take(), context)
+            .map_err(|error| crate::PluginError::transport(error.to_string()))
+    };
+    let (account, origin) = (part("account")?, part("origin")?);
     let state = HostStateHandle::get(context).expect("plugin host state is installed");
     let cached = state.0.borrow().paseo_api.clone();
     let paseo = match cached {
@@ -2122,9 +2138,11 @@ pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
             paseo
         }
     };
-    ObjectInitializer::new(context)
+    Ok(ObjectInitializer::new(context)
         .property(js_string!("paseo"), paseo, Attribute::all())
-        .build()
+        .property(js_string!("account"), account, Attribute::all())
+        .property(js_string!("origin"), origin, Attribute::all())
+        .build())
 }
 
 fn paseo_subscribe(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

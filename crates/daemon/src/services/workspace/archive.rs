@@ -29,7 +29,11 @@ use super::archive_checks::{ArchiveChecks, summary};
 use super::{
     SessionContext, WorkspaceService, backing, empty_projects_from_records, iso8601_utc_now,
 };
-use crate::services::{DaemonServices, agent::AgentService, plugin::lifecycle};
+use crate::services::{
+    DaemonServices,
+    agent::AgentService,
+    plugin::{caller, lifecycle},
+};
 use tokio::sync::{OwnedMutexGuard, watch};
 
 // Pre-stamp archives have only archivedAt, which may differ across agents.
@@ -128,7 +132,7 @@ impl ArchiveOperations {
             .worktree_root
             .clone()
             .unwrap_or_else(|| record.cwd.clone());
-        let key = tokio::task::spawn_blocking(move || normalize_path_for_identity(&path))
+        let key = caller::spawn_blocking(move || normalize_path_for_identity(&path))
             .await
             .map_err(|e| e.to_string())?;
         Ok(self.checkouts.lock(key).await)
@@ -199,7 +203,7 @@ impl ArchiveOperations {
         let canceled = Arc::new(AtomicBool::new(false));
         let token = Arc::clone(&canceled);
         let key = id.clone();
-        let task = tokio::spawn(async move {
+        let task = caller::spawn(async move {
             let interrupted = match previous {
                 Some(done) => match done.await {
                     Ok(Outcome::Canceled(stamp)) => Some(stamp),
@@ -375,7 +379,7 @@ impl WorkspaceService {
         };
         let inner = self.inner.clone();
         let result = async {
-            let (records, mut targets, removed_agents) = tokio::task::spawn_blocking(move || {
+            let (records, mut targets, removed_agents) = caller::spawn_blocking(move || {
                 let active = inner.workspaces.list_active().map_err(archive_error)?;
                 let records = archive_targets(&inner.paseo_home, active, &request)?;
                 let mut ids = Vec::new();
@@ -515,7 +519,7 @@ impl WorkspaceService {
                 ..Default::default()
             },
         );
-        tokio::spawn(async move {
+        caller::spawn(async move {
             let outcome = done.await;
             let message = match action {
                 ArchiveAction::Recover => unreachable!("recovery uses its own response"),
@@ -623,7 +627,7 @@ impl WorkspaceService {
             }
         }
         let inner = Arc::clone(&self.inner);
-        let (record, expected) = tokio::task::spawn_blocking(move || {
+        let (record, expected) = caller::spawn_blocking(move || {
             if missing {
                 return Ok((record, None));
             }
@@ -715,7 +719,7 @@ impl WorkspaceService {
     async fn archive_missing_record(&self, id: &str, at: &str) -> Result<Outcome, String> {
         let registry = self.inner.workspaces.clone();
         let (key, stamp) = (id.to_owned(), at.to_owned());
-        tokio::task::spawn_blocking(move || {
+        caller::spawn_blocking(move || {
             registry.update_with(&key, |current| {
                 current.updated_at = stamp.clone();
                 current
@@ -749,7 +753,7 @@ impl WorkspaceService {
         let registry = self.inner.workspaces.clone();
         let stamp = at.to_owned();
         let previous = record.auto_archived_change_request_url.clone();
-        let archived = tokio::task::spawn_blocking(move || {
+        let archived = caller::spawn_blocking(move || {
             let head = checked_head.or_else(|| backing::head(&record));
             registry.update_with(&record.workspace_id, |current| {
                 current.updated_at = stamp.clone();
@@ -771,7 +775,7 @@ impl WorkspaceService {
             let registry = self.inner.workspaces.clone();
             let key = id;
 
-            tokio::task::spawn_blocking(move || {
+            caller::spawn_blocking(move || {
                 registry.update_with(&key, |current| {
                     current.metadata.remove(ARCHIVE_MARKER);
                     current.archived_at = None.into();
@@ -794,7 +798,7 @@ impl WorkspaceService {
     ) -> Result<(Vec<String>, bool), String> {
         let inner = Arc::clone(&self.inner);
         let key = project_id.to_owned();
-        let records = tokio::task::spawn_blocking(move || {
+        let records = caller::spawn_blocking(move || {
             // Registry removal is idempotent. Even with no project record,
             // upstream still archives any active workspaces matching the ID.
             let mut records = inner.workspaces.list_active()?;
@@ -830,7 +834,7 @@ impl WorkspaceService {
             }
             let projects = self.inner.projects.clone();
             let key = project_id.to_owned();
-            tokio::task::spawn_blocking(move || projects.remove(&key))
+            caller::spawn_blocking(move || projects.remove(&key))
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())
@@ -868,7 +872,7 @@ impl WorkspaceService {
     ) -> ProjectRemoval {
         let mut removal = ProjectRemoval::default();
         let registry = self.inner.workspaces.clone();
-        let active = tokio::task::spawn_blocking(move || registry.list_active())
+        let active = caller::spawn_blocking(move || registry.list_active())
             .await
             .map_err(|e| e.to_string())
             .and_then(|active| active.map_err(|e| e.to_string()));
@@ -1005,7 +1009,7 @@ impl WorkspaceService {
         canceled: Arc<AtomicBool>,
     ) -> Result<Outcome, String> {
         let inner = Arc::clone(&self.inner);
-        let removal = tokio::task::spawn_blocking(move || {
+        let removal = caller::spawn_blocking(move || {
             backing::remove_if_unreferenced(
                 &inner.paseo_home,
                 &inner.workspaces,
@@ -1058,7 +1062,7 @@ impl WorkspaceService {
         } else {
             let inner = Arc::clone(&self.inner);
             let key = project_id.map(str::to_owned);
-            tokio::task::spawn_blocking(move || {
+            caller::spawn_blocking(move || {
                 let project = inner.projects.get(&key?).ok()??;
                 let active = inner.workspaces.list_active().ok()?;
                 empty_projects_from_records(&inner.paseo_home, &active, &[project], false)
@@ -1136,7 +1140,7 @@ impl WorkspaceService {
         let mut recreated = None;
         if archived_at.is_some() {
             let inner = Arc::clone(&self.inner);
-            recreated = tokio::task::spawn_blocking(move || {
+            recreated = caller::spawn_blocking(move || {
                 let project = inner
                     .projects
                     .of_workspace(&workspace)
@@ -1190,7 +1194,7 @@ impl WorkspaceService {
         if archived_at.is_some() {
             let registry = self.inner.workspaces.clone();
             let key = id.to_owned();
-            tokio::task::spawn_blocking(move || {
+            caller::spawn_blocking(move || {
                 let result = registry.update_with(&key, |current| {
                     if let Some(record) = &recreated {
                         current.worktree_manager_plugin_id =
@@ -1476,7 +1480,7 @@ impl WorkspaceService {
     > {
         let record = self.record(id, false).await?;
         let storage = self.inner.agents.clone();
-        let active = tokio::task::spawn_blocking(move || storage.list_active())
+        let active = caller::spawn_blocking(move || storage.list_active())
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;

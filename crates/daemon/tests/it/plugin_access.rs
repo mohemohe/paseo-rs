@@ -1,0 +1,369 @@
+//! Plugins that decide who may connect, and hear who did.
+use crate::workspace_rpc::{Client, offline};
+use futures_util::{SinkExt, StreamExt};
+use paseo_daemon::{
+    DaemonHandle, integrations::OfflineNetworkInterfaces, start_daemon_with_integrations,
+};
+use serde_json::{Value, json};
+use std::{fs, net::IpAddr, sync::Arc, time::Duration};
+use tempfile::TempDir;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+const SOURCE: &str = r#"
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const inspect = defineRpc({ name: "inspect", input: z.string(), output: z.string() });
+export default function contribute(server) {
+    const events = [];
+    let admit = () => {};
+    server.handle(inspect, (input, { account, origin }) => {
+        if (input) admit = {
+            narrow: () => ({ type: "allow",
+                permissions: ["daemon.read", "workspace.read", "hub.execute"],
+                expiresAt: "2999-12-31T00:00Z",
+                sessionMetadata: { team: "a" } }),
+            brief: () => ({ type: "allow", expiresAt: new Date(Date.now() + 1500).toISOString() }),
+            late: () => ({ type: "allow", expiresAt: "2020-01-01T00:00:00Z" }),
+            deny: () => ({ type: "deny", reason: "sso_required", message: "Sign in first",
+                action: { type: "open_url", url: "https://example.com/sign-in" } }),
+            broken: () => { throw new Error("policy broke"); },
+            open: () => {},
+        }[input];
+        return JSON.stringify({ events, account, origin });
+    });
+    server.addHook("access.admit.before", ({ request }, { account, origin }) => {
+        events.push({ name: "before", request, caller: account.id, origin });
+        return admit();
+    });
+    // Sees what the first handler left.
+    server.addHook("access.admit.before", ({ request }) => {
+        events.push({ name: "second", request });
+    });
+    for (const name of ["access.admit.after", "access.session.close.after", "access.denied.after"])
+        server.addHook(name, (event, { account, origin }) => {
+            events.push({ name, ...event, caller: account.id, origin });
+        });
+    return () => {};
+}
+"#;
+
+struct Fixture {
+    home: TempDir,
+    daemon: DaemonHandle,
+    client: Client,
+}
+
+impl Fixture {
+    async fn new(source: &str) -> Self {
+        Self::on_tailnet(source, None).await
+    }
+
+    /// A daemon on a machine that has this address in its tailnet.
+    async fn on_tailnet(source: &str, address: Option<IpAddr>) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("config.json"),
+            json!({"version": 1, "pluginsEnabled": true}).to_string(),
+        )
+        .unwrap();
+        let plugin = home.path().join("access-test");
+        fs::create_dir(&plugin).unwrap();
+        fs::write(
+            plugin.join("paseo-plugin.json"),
+            r#"{"id":"access-test","requirements":{"paseo":">=0.8.0"}}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("index.server.ts"), source).unwrap();
+        let (config, mut integrations) = offline(home.path());
+        integrations.network_interfaces = Arc::new(OfflineNetworkInterfaces {
+            detected_ip: address,
+            ..Default::default()
+        });
+        let daemon = start_daemon_with_integrations(config, integrations)
+            .await
+            .unwrap();
+        let mut client = Client::connect(&daemon, None).await;
+        let reply = client
+            .request(
+                json!({"type":"plugin.directory.install.request","path":plugin}),
+                "plugin.directory.install.response",
+            )
+            .await;
+        assert_eq!(reply["plugin"]["status"], "running", "{reply}");
+        Self {
+            home,
+            daemon,
+            client,
+        }
+    }
+
+    /// Selects what the plugin answers from now on, unless `mode` is empty.
+    async fn inspect(&mut self, mode: &str) -> Value {
+        inspect(&mut self.client, mode).await
+    }
+
+    async fn event(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let seen = self.inspect("").await;
+                let events = seen["events"].as_array().unwrap();
+                if let Some(event) = events.iter().rfind(|event| wanted(event)) {
+                    return event.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the event never came")
+    }
+
+    async fn connect(&self, client_id: &str) -> (Client, Value) {
+        let url = format!("ws://{}/ws", self.daemon.local_addr());
+        let (socket, _) = connect_async(url).await.unwrap();
+        Client::hello(socket, client_id.to_owned(), None, None).await
+    }
+
+    /// What a refused connection receives: the frame, if any, and the reason of the close.
+    async fn refused(&self, capabilities: Value) -> (Option<Value>, u16, String) {
+        let fields = json!({"clientId":"refused","capabilities":capabilities});
+        let mut socket = hello(&self.daemon, fields).await;
+        let mut frame = None;
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Text(text) => frame = Some(serde_json::from_str(&text).unwrap()),
+                Message::Close(Some(close)) => {
+                    return (frame, close.code.into(), close.reason.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn shutdown(self) {
+        drop(self.client);
+        self.daemon.shutdown().await.unwrap();
+    }
+}
+
+/// A connection that sent a hello with these fields.
+async fn hello(
+    daemon: &DaemonHandle,
+    fields: Value,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let url = format!("ws://{}/ws", daemon.local_addr());
+    let (mut socket, _) = connect_async(url).await.unwrap();
+    let mut hello = json!({"type":"hello","protocolVersion":1,"clientType":"cli"});
+    for (name, value) in fields.as_object().unwrap() {
+        hello[name] = value.clone();
+    }
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    socket
+}
+
+async fn inspect(client: &mut Client, mode: &str) -> Value {
+    let reply = client
+        .request(
+            json!({"type":"plugin.rpc.invoke.request","pluginId":"access-test",
+                   "method":"inspect","input":mode}),
+            "plugin.rpc.invoke.response",
+        )
+        .await;
+    let output = reply["output"].as_str();
+    serde_json::from_str(output.unwrap_or_else(|| panic!("{reply}"))).unwrap()
+}
+
+async fn limits_sessions(source: &str) {
+    let mut f = Fixture::new(source).await;
+    f.inspect("narrow").await;
+    let (mut limited, info) = Client::connect_with_options(&f.daemon, None, true).await;
+    assert_eq!(
+        info["permissions"],
+        json!(["daemon.read", "workspace.read", "hub.execute"]),
+        "{info}"
+    );
+    let before = f.event(|event| event["name"] == "before").await;
+    let request = &before["request"];
+    assert_eq!(request["authMethod"], "unprotected", "{before}");
+    assert_eq!(request["transport"], "direct");
+    assert_eq!(request["resumed"], false);
+    assert_eq!(request["credentialId"], Value::Null);
+    assert_eq!(before["caller"], "owner");
+    assert_eq!(before["origin"], json!({"transport":"direct"}));
+    let second = f.event(|event| event["name"] == "second").await;
+    assert_eq!(second["request"]["permissions"], info["permissions"]);
+    assert_eq!(second["request"]["sessionMetadata"], json!({"team":"a"}));
+    assert_eq!(second["request"]["expiresAt"], "2999-12-31T00:00Z");
+    let admitted = f.event(|event| event["outcome"] == "admitted").await;
+    assert_eq!(
+        admitted["origin"],
+        json!({"sessionId":admitted["sessionId"],"transport":"direct",
+               "sessionMetadata":{"team":"a"}})
+    );
+
+    // A refused request tells the plugins what was missing.
+    let dir = tempfile::tempdir().unwrap();
+    limited
+        .send_session(json!({"type":"workspace.create.request","requestId":"r1",
+            "source":{"kind":"directory","path":dir.path()}}))
+        .await;
+    let denied = f
+        .event(|event| event["name"] == "access.denied.after")
+        .await;
+    assert_eq!(denied["operation"], "workspace.create.request", "{denied}");
+    assert_eq!(
+        denied["requirement"],
+        json!({"kind":"any_permission","permissions":["workspace.manage"]}),
+        "{denied}"
+    );
+    assert_eq!(denied["origin"], admitted["origin"]);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn plugins_limit_sessions() {
+    limits_sessions(SOURCE).await;
+}
+
+#[tokio::test]
+async fn node_plugins_limit_sessions() {
+    let source = format!("import {{ existsSync }} from \"node:fs\";\nexistsSync(\".\");\n{SOURCE}");
+    limits_sessions(&source).await;
+}
+
+#[tokio::test]
+async fn plugins_tell_tailscale_from_other_connections() {
+    let f = Fixture::on_tailnet(SOURCE, Some("127.0.0.1".parse().unwrap()));
+    let mut f = f.await;
+    let _client = f.connect("tailnet").await;
+    let before = f.event(|event| event["name"] == "before").await;
+    assert_eq!(before["request"]["transport"], "tailscale", "{before}");
+    assert_eq!(before["origin"]["transport"], "direct", "{before}");
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn plugins_refuse_connections() {
+    let mut f = Fixture::new(SOURCE).await;
+    f.inspect("deny").await;
+    let evolvable = json!({"evolvable_hello_rejection":true});
+    assert_eq!(
+        f.refused(evolvable.clone()).await,
+        (
+            Some(
+                json!({"type":"hello.rejected","reason":"sso_required","accepts":[],
+                "message":"Sign in first",
+                "action":{"type":"open_url","url":"https://example.com/sign-in"}})
+            ),
+            4401,
+            "Connection refused".to_owned()
+        )
+    );
+    let rejected = f.event(|event| event["outcome"] == "rejected").await;
+    assert_eq!(rejected["reason"], "sso_required", "{rejected}");
+    assert_eq!(rejected["authMethod"], "unprotected");
+    assert_eq!(rejected["caller"], "system");
+    assert_eq!(rejected["origin"], json!({"transport":"direct"}));
+    // Older clients only know three reasons.
+    let (frame, code, _) = f.refused(json!({"hello_rejection":true})).await;
+    assert_eq!(
+        (frame.unwrap(), code),
+        (
+            json!({"type":"hello.rejected","reason":"incompatible_protocol","accepts":[]}),
+            4003
+        )
+    );
+    assert_eq!(f.refused(json!({})).await.0, None);
+    // This computer's own credential stays a way in.
+    let token = paseo_core::auth::read_local_credential(f.home.path()).unwrap();
+    let auth = json!({"kind":"localCredential","token":token});
+    let mut socket = hello(&f.daemon, json!({"clientId":"local","auth":auth})).await;
+    let Message::Text(info) = socket.next().await.unwrap().unwrap() else {
+        panic!("expected a frame");
+    };
+    assert!(info.contains("server_info"), "{info}");
+
+    f.inspect("late").await;
+    let (frame, ..) = f.refused(evolvable.clone()).await;
+    assert_eq!(frame.unwrap()["message"], "Session expired");
+
+    // A plugin nobody requires cannot lock everyone out by failing.
+    f.inspect("broken").await;
+    drop(Client::connect(&f.daemon, None).await);
+    let reply = f
+        .client
+        .request(
+            json!({"type":"plugin.set_required.request","pluginId":"access-test","required":true}),
+            "plugin.set_required.response",
+        )
+        .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    let (frame, ..) = f.refused(evolvable).await;
+    let frame = frame.unwrap();
+    assert_eq!(frame["reason"], "plugin_auth_required", "{frame}");
+    assert_eq!(frame["message"], "Required access admission hook failed");
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reconnect_keeps_the_limits_of_its_session() {
+    let mut f = Fixture::new(SOURCE).await;
+    f.inspect("narrow").await;
+    let (first, limited) = f.connect("phone").await;
+    drop(first);
+    f.inspect("open").await;
+    let (_again, info) = f.connect("phone").await;
+    assert_eq!(info["permissions"], limited["permissions"], "{info}");
+    let admitted = f
+        .event(|event| event["outcome"] == "admitted" && event["resumed"] == true)
+        .await;
+    assert_eq!(admitted["origin"]["sessionMetadata"], json!({"team":"a"}));
+    // A second connection of the same session narrows the first one too, which has to reconnect.
+    let mut other = hello(&f.daemon, json!({"clientId":"tablet"})).await;
+    let Message::Text(info) = other.next().await.unwrap().unwrap() else {
+        panic!("expected a frame");
+    };
+    let info: Value = serde_json::from_str(&info).unwrap();
+    let permissions = &info["message"]["payload"]["permissions"];
+    assert_ne!(permissions, &limited["permissions"], "{info}");
+    f.inspect("narrow").await;
+    let (_second, info) = f.connect("tablet").await;
+    assert_eq!(info["permissions"], limited["permissions"], "{info}");
+    let closed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Message::Close(Some(close)) = other.next().await.unwrap().unwrap() {
+                return close.reason.to_string();
+            }
+        }
+    })
+    .await
+    .expect("the first connection never closed");
+    assert_eq!(closed, "Session permissions changed");
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_session_ends_when_its_time_is_over() {
+    let mut f = Fixture::new(SOURCE).await;
+    f.inspect("brief").await;
+    let mut brief = Client::connect(&f.daemon, None).await;
+    let session = inspect(&mut brief, "").await["origin"]["sessionId"].clone();
+    assert!(session.is_string());
+    let closed = f
+        .event(|event| event["name"] == "access.session.close.after")
+        .await;
+    assert_eq!(closed["sessionId"], session, "{closed}");
+    assert_eq!(closed["reason"], "evicted", "{closed}");
+    assert_eq!(closed["caller"], "owner");
+
+    // The time also runs while nobody is connected.
+    let mut gone = Client::connect(&f.daemon, None).await;
+    let session = inspect(&mut gone, "").await["origin"]["sessionId"].clone();
+    drop(gone);
+    let closed = f
+        .event(|event| {
+            event["name"] == "access.session.close.after" && event["sessionId"] == session
+        })
+        .await;
+    assert_eq!(closed["reason"], "evicted", "{closed}");
+    f.shutdown().await;
+}

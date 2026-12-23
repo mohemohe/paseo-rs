@@ -27,6 +27,7 @@ use super::{
     creation_intent, creation_kind_name, publish_failure,
 };
 use crate::router::{OutboundSender, SessionContext};
+use crate::services::plugin::caller;
 use tokio::sync::{mpsc, watch};
 
 pub(crate) fn digest_bytes(data: &[u8]) -> String {
@@ -347,7 +348,7 @@ impl WorkspaceUpdatePublisher {
             paseo_protocol::WorkspaceCreateSource::Worktree { .. }
         );
         let inner = self.inner.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = caller::spawn_blocking(move || {
             super::run_create_flow(&inner, &request, &identity, false, false)
         })
         .await
@@ -402,7 +403,7 @@ impl WorkspaceUpdatePublisher {
             inner: self.inner.clone(),
             identity: identity.clone(),
         };
-        let (receipt, mut request, snapshot) = tokio::task::spawn_blocking(move || {
+        let (receipt, mut request, snapshot) = caller::spawn_blocking(move || {
             let snapshot = receipt.admit_agent(&request, active, live)?;
             Ok::<_, String>((receipt, request, snapshot))
         })
@@ -412,7 +413,7 @@ impl WorkspaceUpdatePublisher {
             // Joiners and replays start at the current revision. Observing before
             // the read closes the race with the next milestone.
             let initial = snapshot.clone();
-            let task = tokio::spawn(async move {
+            let task = caller::spawn(async move {
                 let revision = initial.revision;
                 if outbound
                     .send_session(SessionOutboundMessage::AgentCreateUpdate {
@@ -539,12 +540,12 @@ impl WorkspaceService {
         let read = if request.kind == CreationKind::Agent {
             let _admission = inner.receipt_locks.lock(identity.clone()).await;
             let active = inner.creations.active_agent(&identity).is_some();
-            tokio::task::spawn_blocking(move || read_agent_receipt(&inner, &identity, None, active))
+            caller::spawn_blocking(move || read_agent_receipt(&inner, &identity, None, active))
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
         } else {
-            tokio::task::spawn_blocking(move || inner.creations.read(&identity))
+            caller::spawn_blocking(move || inner.creations.read(&identity))
                 .await
                 .map_err(io::Error::other)
                 .and_then(|result| result)
@@ -570,7 +571,7 @@ impl WorkspaceService {
             let mut disconnect = ctx.disconnect_watch();
             let (start, ready) = tokio::sync::oneshot::channel();
             resume = Some(start);
-            let task = tokio::spawn(async move {
+            let task = caller::spawn(async move {
                 let Some((_registration, updates)) = stream else {
                     return;
                 };

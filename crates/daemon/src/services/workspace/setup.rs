@@ -1,5 +1,5 @@
 use super::{SessionContext, WorkspaceService, WorkspaceUpdatePublisher};
-use crate::services::plugin::lifecycle;
+use crate::services::plugin::{caller, lifecycle};
 use crate::services::terminal::CreateTerminal;
 use paseo_core::{
     atomic_file::write_json_file_atomic,
@@ -183,7 +183,7 @@ impl WorkspaceService {
     pub(super) async fn execution_workspace(&self, id: &str) -> Result<WorkspaceRecord, String> {
         let registry = self.inner.workspaces.clone();
         let key = id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        caller::spawn_blocking(move || {
             let Some(mut record) = registry
                 .get(&key)?
                 .filter(|w| w.archived_at.as_option().is_none())
@@ -235,7 +235,7 @@ impl WorkspaceService {
             },
         );
         let mut closed = disconnect.clone();
-        tokio::spawn(async move {
+        caller::spawn(async move {
             let _ = closed.wait_for(|closed| *closed).await;
             if let Some(inner) = inner.upgrade() {
                 inner.setups.state().sources.remove(&id);
@@ -249,7 +249,7 @@ impl WorkspaceService {
         }
         let ctx = ctx.clone();
         let mut updates = self.inner.setups.updates.subscribe();
-        tokio::spawn(async move {
+        caller::spawn(async move {
             loop {
                 let update = tokio::select! {
                     _ = disconnect.wait_for(|closed| *closed) => break,
@@ -362,7 +362,7 @@ impl WorkspaceService {
         let mut disconnect = ctx.disconnect_watch();
         let (start, ready) = oneshot::channel();
         let inner = Arc::downgrade(&self.inner);
-        let task = tokio::spawn(async move {
+        let task = caller::spawn(async move {
             if ready.await.is_err() {
                 return;
             }
@@ -464,12 +464,11 @@ impl WorkspaceService {
             let path = checkout(&workspace).to_owned();
             let registry = self.inner.workspaces.clone();
             let key = id.to_owned();
-            let approval = tokio::task::spawn_blocking(move || {
-                approve_checkout(&registry, &key, Path::new(&path))
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+            let approval =
+                caller::spawn_blocking(move || approve_checkout(&registry, &key, Path::new(&path)))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
             {
                 let mut state = self.inner.setups.state();
                 for key in &approval.cleared {
@@ -493,7 +492,7 @@ impl WorkspaceService {
             },
         );
         let publisher = self.update_publisher();
-        tokio::spawn(async move {
+        caller::spawn(async move {
             // Empty setup runs have no status transition to publish.
             for key in cleared {
                 publisher.publish_agent_status(&key).await;
@@ -716,7 +715,7 @@ async fn execute(
         .base_branch_locks
         .lock(root.clone())
         .await;
-    let (commands, port) = tokio::task::spawn_blocking(move || {
+    let (commands, port) = caller::spawn_blocking(move || {
         let _guard = guard;
         let config = load_paseo_config(Path::new(&cwd))
             .map_err(|e| e.to_string())?
@@ -758,7 +757,7 @@ async fn execute(
             command.clone(),
             env.clone(),
         );
-        let hook = tokio::task::spawn_blocking(move || {
+        let hook = caller::spawn_blocking(move || {
             let launch = lifecycle::CommandLaunch {
                 workspace_id: &id,
                 cwd: &cwd,
@@ -830,7 +829,7 @@ async fn open_terminals(
 ) {
     // Read now: setup may have written the file.
     let cwd = workspace.cwd.clone();
-    let config = tokio::task::spawn_blocking(move || load_paseo_config(Path::new(&cwd))).await;
+    let config = caller::spawn_blocking(move || load_paseo_config(Path::new(&cwd))).await;
     let terminals = match config {
         Ok(Ok(config)) => config.unwrap_or_default().worktree.terminals,
         error => {

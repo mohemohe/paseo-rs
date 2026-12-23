@@ -1,4 +1,5 @@
 use super::password::AuthMethod;
+use super::plugin::{Limits, caller::Caller};
 use crate::router::{SessionContext, iso8601_utc_now};
 use paseo_protocol::{
     ClientHeartbeatPayload, ClientType, DaemonClientsChangedPayload, DaemonClientsListRequest,
@@ -9,7 +10,8 @@ use paseo_protocol::{
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -27,6 +29,7 @@ pub(crate) struct Identity {
     pub peer_ip: Option<IpAddr>,
     pub user_agent: Option<String>,
     pub permissions: Vec<DaemonPermission>,
+    pub limits: Limits,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -63,12 +66,29 @@ struct Session {
     last_identity: Arc<SocketIdentity>,
     heartbeat: Option<ClientHeartbeatPayload>,
     expiry: Option<Instant>,
+    caller: Caller,
+    /// Every connection of the session follows them.
+    limits: watch::Sender<Limits>,
+}
+
+impl Session {
+    /// Why nobody can resume the session anymore.
+    fn ended(&self) -> Option<&'static str> {
+        let deadline = self.expiry?;
+        if self.limits.borrow().expired() {
+            Some("evicted")
+        } else {
+            (deadline <= Instant::now()).then_some("disconnect")
+        }
+    }
 }
 
 pub(crate) struct Registry {
     sessions: Mutex<HashMap<Key, Session>>,
     retention: Mutex<Duration>,
     changes: watch::Sender<()>,
+    /// Finds the plugins to tell about closed sessions.
+    home: OnceLock<PathBuf>,
 }
 
 impl Default for Registry {
@@ -77,6 +97,7 @@ impl Default for Registry {
             sessions: Mutex::default(),
             retention: Mutex::new(Duration::from_secs(90)),
             changes: watch::channel(()).0,
+            home: OnceLock::new(),
         }
     }
 }
@@ -104,10 +125,14 @@ impl Drop for Attachment {
         }
         // A virtual socket belongs to one route. It cannot reconnect independently.
         if session.summary.via_session_id.is_some() {
-            sessions.remove(&self.key);
+            let closed = sessions.remove(&self.key);
+            self.registry.closed(closed, "disconnect");
             return;
         }
-        let deadline = Instant::now() + *self.registry.retention.lock().expect("retention");
+        let mut deadline = Instant::now() + *self.registry.retention.lock().expect("retention");
+        if let Some(limit) = session.limits.borrow().deadline() {
+            deadline = deadline.min(limit);
+        }
         session.expiry = Some(deadline);
         let registry = Arc::downgrade(&self.registry);
         let key = self.key.clone();
@@ -118,23 +143,67 @@ impl Drop for Attachment {
             };
             let mut sessions = registry.sessions.lock().expect("client registry");
             // A newer disconnect owns its own deadline, even if it also has zero sockets.
-            if sessions
-                .get(&key)
-                .is_some_and(|s| s.expiry == Some(deadline))
+            if let Some(session) = sessions.get(&key)
+                && session.expiry == Some(deadline)
             {
-                sessions.remove(&key);
+                let reason = session.ended().unwrap_or("disconnect");
+                let closed = sessions.remove(&key);
+                registry.closed(closed, reason);
                 registry.changes.send_replace(());
             }
         });
     }
 }
 
+impl Attachment {
+    /// Ends the session instead of keeping it for a reconnect, unless another socket shares it.
+    pub(crate) fn evict(self) {
+        let mut sessions = self.registry.sessions.lock().expect("client registry");
+        if sessions
+            .get(&self.key)
+            .is_some_and(|session| session.sockets.len() == 1 && session.sockets[0].0 == self.id)
+        {
+            let closed = sessions.remove(&self.key);
+            self.registry.closed(closed, "evicted");
+            self.registry.changes.send_replace(());
+        }
+        // Dropping the attachment takes the lock.
+        drop(sessions);
+    }
+}
+
 impl Registry {
+    pub(super) fn set_home(&self, home: &Path) {
+        let _ = self.home.set(home.to_owned());
+    }
+
+    fn closed(&self, session: Option<Session>, reason: &'static str) {
+        if let (Some(session), Some(home)) = (session, self.home.get()) {
+            let id = &session.summary.session_id;
+            crate::services::plugin::session_closed(home, session.caller, id, reason);
+        }
+    }
+
+    /// The live or retained session a connection of this client resumes, and its limits.
+    pub(crate) fn resumable(&self, key: &Key) -> Option<(String, Limits)> {
+        let sessions = self.sessions.lock().expect("client registry");
+        let session = sessions
+            .get(key)
+            .filter(|session| session.ended().is_none())?;
+        Some((
+            session.summary.session_id.clone(),
+            session.limits.borrow().clone(),
+        ))
+    }
+
     pub(super) fn revoke_except(&self, exempt: Option<&Key>) -> HashSet<Key> {
         let mut sessions = self.sessions.lock().expect("client registry");
         let revoked: HashSet<_> = sessions
             .extract_if(|key, _| !key.is_password_exempt() && Some(key) != exempt)
-            .map(|(key, _)| key)
+            .map(|(key, session)| {
+                self.closed(Some(session), "policy_changed");
+                key
+            })
             .collect();
         if !revoked.is_empty() {
             self.changes.send_replace(());
@@ -163,10 +232,13 @@ impl Registry {
         let method = ctx.auth_method();
         let key = Key::new(method, &identity.client_id);
         let id = ctx.connection_id();
+        let permissions = identity.permissions.clone();
+        let limits = std::mem::take(&mut identity.limits);
         let mut sessions = self.sessions.lock().expect("client registry");
-        let previous = sessions
-            .remove(&key)
-            .filter(|s| s.expiry.is_none_or(|deadline| deadline > Instant::now()));
+        let mut previous = sessions.remove(&key);
+        if let Some(reason) = previous.as_ref().and_then(Session::ended) {
+            self.closed(previous.take(), reason);
+        }
         let socket = Arc::new(SocketIdentity {
             peer_ip: identity.peer_ip,
             user_agent: identity.user_agent.take(),
@@ -195,9 +267,15 @@ impl Registry {
                 last_identity: socket.clone(),
                 heartbeat: None,
                 expiry: None,
+                caller: Caller::system(),
+                limits: watch::channel(Limits::default()).0,
             }
         };
+        session.limits.send_modify(|own| own.merge(limits));
+        ctx.set_session_limits(session.limits.subscribe());
+        let caller = Caller::session(ctx, &permissions);
         ctx.hosts.set_session_id(session.summary.session_id.clone());
+        session.caller = caller.in_session(&session.summary.session_id);
         session.sockets.push((id, socket));
         sessions.insert(key.clone(), session);
         self.changes.send_replace(());
@@ -359,13 +437,7 @@ impl Identity {
         if let Some(version) = self.app_version.filter(|v| !v.is_empty()) {
             app_version = RequiredNullable(clean(&version).map(|v| v.chars().take(64).collect()));
         }
-        let auth = match method {
-            AuthMethod::Password => "password",
-            AuthMethod::HeaderBearer => "header_bearer",
-            AuthMethod::Unprotected => "unprotected",
-            AuthMethod::LocalCredential => "local_credential",
-            AuthMethod::Plugin => "plugin",
-        };
+        let auth = method.name();
         DaemonSessionSummary {
             session_id,
             connected_at,
@@ -523,6 +595,7 @@ mod tests {
             peer_ip: None,
             user_agent: None,
             permissions: vec![],
+            limits: Limits::default(),
         }
     }
 
@@ -568,6 +641,8 @@ mod tests {
                 client_info: None,
                 sockets: vec![(9, tcp), (3, ipc.clone())],
                 last_identity: ipc,
+                caller: Caller::system(),
+                limits: watch::channel(Limits::default()).0,
                 heartbeat: None,
                 expiry: None,
             },

@@ -40,9 +40,12 @@ use super::events::EventSources;
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
 use paseo_protocol::{OtherStatusPayload, SessionEventSubscription};
 
+mod access;
+pub(crate) use access::{Admission, Limits, Refusal, session_closed};
 #[allow(dead_code)]
 mod agent_tools;
 mod archive_checks;
+pub(crate) mod caller;
 #[allow(unused_imports)]
 pub(crate) use agent_tools::{
     AgentLaunch, AgentOpenRequest, AgentOpening, AgentToolDescriptor, AgentToolResult,

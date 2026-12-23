@@ -1,5 +1,6 @@
 //! JSON-RPC handling shared by Paseo MCP transports.
 use super::{ToolContext, ToolScope, plugin_tools};
+use crate::services::plugin::caller;
 use serde_json::{Value, json};
 
 pub(crate) struct McpServerInfo {
@@ -81,20 +82,31 @@ pub(crate) async fn handle_mcp_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let mut explicit_null = false;
-            let output = if tools.iter().any(|tool| tool.name == name) {
-                super::call(ctx, scope, name, args).await
-            } else if let ToolScope::Agent(caller) = scope
-                && let Some(tool) = plugins.iter().find(|t| t.definition.name == name)
-            {
-                let (result, null) = crate::services::plugin::AgentToolResult::track_null(
-                    tool.call(ctx, &caller.agent_id, args),
-                )
-                .await;
-                explicit_null = null;
-                Some(result)
-            } else {
-                None
+            let run = async {
+                let mut explicit_null = false;
+                let output = if tools.iter().any(|tool| tool.name == name) {
+                    super::call(ctx, scope, name, args).await
+                } else if let ToolScope::Agent(caller) = scope
+                    && let Some(tool) = plugins.iter().find(|t| t.definition.name == name)
+                {
+                    let (result, null) = crate::services::plugin::AgentToolResult::track_null(
+                        tool.call(ctx, &caller.agent_id, args),
+                    )
+                    .await;
+                    explicit_null = null;
+                    Some(result)
+                } else {
+                    None
+                };
+                (output, explicit_null)
+            };
+            // Plugins learn that the agent acts, for whoever caused its turn.
+            let (output, explicit_null) = match (scope, ctx.agent()) {
+                (ToolScope::Agent(agent), Ok(agents)) => {
+                    let caller = agents.tool_caller(&agent.agent_id).await;
+                    Box::pin(caller::scope(caller, run)).await
+                }
+                _ => Box::pin(run).await,
             };
             match output {
                 None => {

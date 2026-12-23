@@ -95,6 +95,7 @@ fn digest_input(
     let source = json!({"kind":"change-request-update", "url":url});
     let fingerprint = digest_json(&json!({"kind":"change-request-update", "url":url, "text":text}));
     let input = EnqueueStoreInput {
+        author: None,
         id: message_id.into(),
         recipient_id: agent_id.to_owned(),
         enqueued_at: iso8601_utc_now(),

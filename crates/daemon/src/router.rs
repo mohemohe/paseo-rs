@@ -20,7 +20,7 @@ use crate::services::DaemonServices;
 use crate::services::agent::AgentRequest;
 use crate::services::browser::BROWSER_HOST;
 use crate::services::git::requests::CheckoutMutation;
-use crate::services::plugin::PluginRequest;
+use crate::services::plugin::{Limits, PluginRequest, caller};
 use crate::services::workspace::{ArchiveAction, ArchiveChecks, WorkspaceRequest};
 
 /// Upstream `FrameTransport` byte limit for the logical outbound queue
@@ -688,6 +688,8 @@ pub(crate) struct SessionContext {
     client_id: Arc<OnceLock<String>>,
     auth_method: Arc<OnceLock<crate::services::password::AuthMethod>>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
+    /// What plugins allow the session. Another connection of the session can narrow it.
+    session_limits: Arc<OnceLock<watch::Receiver<Limits>>>,
     /// Set from the hello `owned_subscriptions` capability (upstream
     /// `SessionDelivery.attach(source, modern)`).
     owned_subscriptions: Arc<OnceLock<bool>>,
@@ -715,6 +717,7 @@ impl SessionContext {
             client_id: Arc::new(OnceLock::new()),
             auth_method: Arc::new(OnceLock::new()),
             effective_permissions: Arc::new(OnceLock::new()),
+            session_limits: Arc::default(),
             owned_subscriptions: Arc::new(OnceLock::new()),
             delivery_capabilities: Arc::new(OnceLock::new()),
             owned_streams: Arc::new(Mutex::new(OwnedStreams::default())),
@@ -743,14 +746,52 @@ impl SessionContext {
         *self.auth_method.get().expect("admission precedes dispatch")
     }
 
+    pub(crate) fn known_auth_method(&self) -> Option<crate::services::password::AuthMethod> {
+        self.auth_method.get().copied()
+    }
+
+    pub(crate) fn known_client_id(&self) -> Option<&str> {
+        self.client_id.get().map(String::as_str)
+    }
+
+    /// Empty until the session is admitted.
+    pub(crate) fn permissions(&self) -> Vec<DaemonPermission> {
+        self.effective_permissions().unwrap_or_default()
+    }
+
+    fn holds(&self, permission: &DaemonPermission) -> bool {
+        self.effective_permissions
+            .get()
+            .is_some_and(|permissions| permissions.contains(permission))
+            && self
+                .session_limits
+                .get()
+                .is_none_or(|limits| limits.borrow().allows(permission))
+    }
+
+    /// Whether another connection of the session took permissions away since the hello.
+    pub(crate) fn lost_permissions(&self) -> bool {
+        self.effective_permissions
+            .get()
+            .is_some_and(|permissions| !permissions.iter().all(|own| self.holds(own)))
+    }
+
+    pub(crate) fn set_session_limits(&self, limits: watch::Receiver<Limits>) {
+        let _ = self.session_limits.set(limits);
+    }
+
+    pub(crate) fn session_limits(&self) -> Option<&watch::Receiver<Limits>> {
+        self.session_limits.get()
+    }
+
     pub(crate) fn set_client_id(&self, client_id: String) {
         let _ = self.client_id.set(client_id);
     }
 
-    pub(crate) fn host_identity(&self) -> (&str, &[DaemonPermission]) {
+    pub(crate) fn host_identity(&self) -> (&str, Vec<DaemonPermission>) {
         (
             self.client_id.get().expect("hello received"),
-            self.effective_permissions.get().expect("hello received"),
+            self.effective_permissions().expect("hello received"),
         )
     }
 
@@ -1016,7 +1057,9 @@ impl SessionContext {
     }
 
     pub(crate) fn effective_permissions(&self) -> Option<Vec<DaemonPermission>> {
-        self.effective_permissions.get().cloned()
+        let mut permissions = self.effective_permissions.get()?.clone();
+        permissions.retain(|permission| self.holds(permission));
+        Some(permissions)
     }
 
     pub(crate) fn set_effective_permissions(&self, permissions: Vec<DaemonPermission>) {
@@ -1060,23 +1103,19 @@ impl SessionContext {
     /// Whether this source holds at least one of `required` (upstream
     /// `requiredPermissionForOutbound` checks before an event is emitted).
     pub(crate) fn has_any_permission(&self, required: &[DaemonPermission]) -> bool {
-        self.effective_permissions
-            .get()
-            .is_some_and(|permissions| required.iter().any(|p| permissions.contains(p)))
+        required.iter().any(|permission| self.holds(permission))
     }
 
     pub(crate) fn allows_inbound(&self, message: &SessionInboundMessage) -> bool {
-        let Some(permissions) = self.effective_permissions.get() else {
+        if self.effective_permissions.get().is_none() {
             return false;
-        };
+        }
         match required_permission_for_inbound(message) {
             InboundPermissionRequirement::None => true,
-            InboundPermissionRequirement::All(required) => required
-                .iter()
-                .all(|permission| permissions.contains(permission)),
-            InboundPermissionRequirement::Any(required) => required
-                .iter()
-                .any(|permission| permissions.contains(permission)),
+            InboundPermissionRequirement::All(required) => {
+                required.iter().all(|permission| self.holds(permission))
+            }
+            InboundPermissionRequirement::Any(required) => self.has_any_permission(required),
         }
     }
 
@@ -1970,7 +2009,24 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
     }
 }
 
-async fn send_authorization_denied(ctx: &SessionContext, message: &SessionInboundMessage) {
+async fn send_authorization_denied(
+    services: &DaemonServices,
+    ctx: &SessionContext,
+    message: &SessionInboundMessage,
+) {
+    let (kind, permissions) = match required_permission_for_inbound(message) {
+        InboundPermissionRequirement::None => ("any_permission", &[][..]),
+        InboundPermissionRequirement::Any(required) => ("any_permission", required),
+        InboundPermissionRequirement::All(required) => ("all_permissions", required),
+    };
+    let operation = inbound_message_type(message);
+    services.plugin.denied(
+        ctx,
+        operation,
+        kind,
+        permissions,
+        &format!("Session is not authorized for {operation}"),
+    );
     let request_id = inbound_request_id(message).filter(|request_id| !request_id.is_empty());
     let Some(request_id) = request_id else {
         return;
@@ -2025,11 +2081,29 @@ pub(crate) async fn dispatch(
     message: SessionInboundMessage,
 ) {
     if !ctx.allows_inbound(&message) {
-        send_authorization_denied(&ctx, &message).await;
+        send_authorization_denied(&services, &ctx, &message).await;
         return;
     }
 
-    request_handler(services, ctx, message).await;
+    let mut caller = caller::Caller::of(&ctx);
+    if let Some(agent_id) = acting_agent(&message) {
+        caller = caller.with_agent(agent_id);
+    }
+    caller::scope(caller, request_handler(services, ctx, message)).await;
+}
+
+/// The agent on whose behalf the client says it makes the request.
+fn acting_agent(message: &SessionInboundMessage) -> Option<&str> {
+    match message {
+        SessionInboundMessage::SendAgentMessage(payload) => {
+            payload.source_agent_id.as_ref().map(|id| id.as_str())
+        }
+        SessionInboundMessage::LegacyAgentCreate(payload)
+        | SessionInboundMessage::AgentCreate(payload) => payload.fields.caller_agent_id.as_deref(),
+        SessionInboundMessage::WorkspaceCreate(payload) => payload.caller_agent_id.as_deref(),
+        _ => None,
+    }
+    .filter(|id| !id.is_empty())
 }
 
 // In unoptimized builds the match can reserve stack space for temporaries

@@ -205,7 +205,7 @@ pub(crate) async fn before_agent_create(
         workspace_id: Some(workspace_id.to_owned()),
     };
     let home = home.to_owned();
-    let answer = tokio::task::spawn_blocking(move || {
+    let answer = super::caller::spawn_blocking(move || {
         let request = serde_json::to_value(request).map_err(|error| error.to_string())?;
         let request = before(&home, AGENT_CREATE, request, &["env"], None, accept_agent)?;
         serde_json::from_value::<AgentCreation>(request).map_err(|error| error.to_string())
@@ -289,7 +289,7 @@ pub(crate) async fn before_terminal_create(
     }
     let request = serde_json::to_value(launch).map_err(|error| error.to_string())?;
     let home = home.to_owned();
-    tokio::task::spawn_blocking(move || before_launch(&home, TERMINAL_CREATE, request, None))
+    super::caller::spawn_blocking(move || before_launch(&home, TERMINAL_CREATE, request, None))
         .await
         .map_err(|error| error.to_string())?
 }

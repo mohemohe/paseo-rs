@@ -469,7 +469,7 @@ impl WorkspaceService {
                 request.workspace_id,
                 request.script_name,
                 Some(request.provider_id),
-                Some(permissions),
+                Some(&permissions),
             )
             .await;
         ctx.send_session(SessionOutboundMessage::WorkspaceScriptTunnelOpenResponse { payload })

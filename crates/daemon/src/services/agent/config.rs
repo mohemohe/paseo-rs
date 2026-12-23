@@ -1154,7 +1154,7 @@ impl AgentService {
         // its steps.
         let inner = self.inner.clone();
         let target = agent_id.clone();
-        let result = tokio::spawn(async move {
+        let result = caller::spawn(async move {
             apply_agent_config(inner, &target, expected_provider, bundle).await
         })
         .await

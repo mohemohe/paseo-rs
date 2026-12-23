@@ -176,7 +176,7 @@ impl Network {
                 .source_id
                 .clone()
                 .unwrap_or_else(|| "owner".into()),
-            permissions: ctx.host_identity().1.to_vec(),
+            permissions: ctx.host_identity().1,
             session_id: ctx.connection_id(),
         };
         let now = SystemTime::now()
@@ -279,6 +279,13 @@ impl Network {
         tokio::task::spawn_blocking(move || Tailnet::inspect(source.as_ref()))
             .await
             .map_err(|_| "Tailscale is unavailable".into())
+    }
+    /// Whether a connection to this address of the daemon came over Tailscale.
+    pub(crate) async fn is_tailscale(&self, endpoint: SocketAddr) -> bool {
+        let ip = endpoint.ip().to_canonical();
+        self.inspect()
+            .await
+            .is_ok_and(|net| net.addresses.contains(&ip))
     }
     pub(crate) async fn status(
         &self,

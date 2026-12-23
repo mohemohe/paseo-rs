@@ -24,6 +24,18 @@ pub(crate) enum AuthMethod {
     Plugin,
 }
 
+impl AuthMethod {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::HeaderBearer => "header_bearer",
+            Self::Unprotected => "unprotected",
+            Self::LocalCredential => "local_credential",
+            Self::Plugin => "plugin",
+        }
+    }
+}
+
 struct Connection {
     session: Key,
     evict: oneshot::Sender<&'static str>,

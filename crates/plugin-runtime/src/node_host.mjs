@@ -1190,6 +1190,16 @@ const HOOK_NAMES = new Set([
   "agent.message.before",
   "terminal.create.before",
   "command.run.before",
+  "access.admit.before",
+  "access.admit.after",
+  "access.session.close.after",
+  "access.denied.after",
+  // This daemon has no accounts, invitations or access policy, so these never run.
+  "access.policy.before",
+  "access.policy.change.after",
+  "access.invitation.before",
+  "access.invitation.change.after",
+  "access.account.change.after",
 ]);
 // Hooks whose handlers decide instead of replacing the input.
 const DECISION_HOOKS = {
@@ -1222,6 +1232,27 @@ function parseDecision(name, raw) {
   )
     throw new Error(`Invalid ${name} decision`);
   return { type, message };
+}
+
+// The daemon only reads ISO 8601 times; plugins may use whatever `Date.parse` takes. It refuses
+// the ones that are left.
+function isoExpiry(decision) {
+  const at = typeof decision.expiresAt === "string" ? Date.parse(decision.expiresAt) : NaN;
+  return Number.isNaN(at) ? decision : { ...decision, expiresAt: new Date(at).toISOString() };
+}
+
+// What the next `access.admit.before` handler of a plugin sees once one allowed `limits`. The
+// daemon checks every decision and combines them.
+function nextAdmission(request, limits) {
+  const { permissions, expiresAt, sessionMetadata } = limits;
+  const next = { ...request };
+  if (permissions !== undefined)
+    next.permissions = request.permissions.filter((own) => permissions.includes(own));
+  if (expiresAt !== undefined &&
+      !(Date.parse(request.expiresAt) <= Date.parse(expiresAt))) next.expiresAt = expiresAt;
+  if (sessionMetadata !== undefined)
+    next.sessionMetadata = { ...request.sessionMetadata, ...sessionMetadata };
+  return next;
 }
 
 function archiveWarnings(result) {
@@ -1312,7 +1343,7 @@ function registerWorktreeManager(manager) {
   };
 }
 
-// Who caused a hook. This daemon has no accounts, so it is always the daemon itself.
+// Who causes a call when the daemon names nobody.
 const SYSTEM_ACCOUNT = Object.freeze({
   id: "system",
   service: true,
@@ -1322,8 +1353,18 @@ const SYSTEM_ACCOUNT = Object.freeze({
 });
 const NO_ORIGIN = Object.freeze({});
 
+// Who causes the next command.
+let nextCaller;
+
+// Read before the first await: the next command has a caller of its own.
+function takeCaller() {
+  const { account = SYSTEM_ACCOUNT, origin = NO_ORIGIN } = nextCaller ?? {};
+  nextCaller = undefined;
+  return { account, origin };
+}
+
 function lifecycleContext(signal) {
-  return { paseo: paseoApi, signal, account: SYSTEM_ACCOUNT, origin: NO_ORIGIN };
+  return { paseo: paseoApi, signal, ...takeCaller() };
 }
 
 // Upstream `checkArchive`. Checks only add warnings, so they run together. One failure
@@ -1472,6 +1513,17 @@ async function invokeLifecycle(requestId, name, payload) {
       result = await manager?.[method]?.(payload, context);
     } else if (name === "workspace.archive.before") {
       result = await checkArchive(payload, context);
+    } else if (name === "access.admit.before") {
+      result = [];
+      let { request } = payload;
+      for (const handler of [...(hookHandlers.get(name) ?? [])]) {
+        controller.signal.throwIfAborted();
+        const raw = await handler({ request: structuredCloneSafe(request) }, context);
+        if (raw === undefined || raw === null) continue;
+        result.push(isoExpiry(raw));
+        if (raw.type !== "allow") break;
+        request = nextAdmission(request, raw);
+      }
     } else if (Object.hasOwn(DECISION_HOOKS, name)) {
       result = [];
       for (const handler of [...(hookHandlers.get(name) ?? [])]) {
@@ -2456,6 +2508,7 @@ async function handleInitialize(command) {
 }
 
 async function handleInvoke(command) {
+  const caller = takeCaller();
   const registered = handlers.get(command.method);
   if (!registered) {
     sendRpcError(command.request_id, hostError("rpcUnknownMethod", { method: command.method }));
@@ -2463,7 +2516,7 @@ async function handleInvoke(command) {
   }
   try {
     const input = await registered.contract.input.parseAsync(command.input);
-    const output = await registered.handler(input, { paseo: paseoApi });
+    const output = await registered.handler(input, { paseo: paseoApi, ...caller });
     sendResult(command.request_id, output);
   } catch (error) {
     if (error instanceof ZodError) {
@@ -2481,6 +2534,7 @@ async function handleInvoke(command) {
 }
 
 async function handleSubscribe(command) {
+  const caller = takeCaller();
   const registered = subscriptions.get(command.method);
   if (!registered) {
     sendRpcError(command.request_id, hostError("rpcUnknownMethod", { method: command.method }));
@@ -2527,6 +2581,7 @@ async function handleSubscribe(command) {
   };
   const context = {
     paseo: paseoApi,
+    ...caller,
     signal: controller.signal,
     push: async (event) => {
       await undefined;
@@ -2819,6 +2874,9 @@ function handleCommand(command) {
         process.exitCode = 1;
         shutdown().finally(() => process.exit(1));
       });
+      return;
+    case "caller":
+      nextCaller = command.caller;
       return;
     case "hook.cancel":
     case "worktree.cancel":

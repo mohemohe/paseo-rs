@@ -197,6 +197,9 @@ fn run() -> i32 {
             | PluginHostCommand::WorktreeCancel { request_id } => {
                 let _ = runtime.cancel_lifecycle(request_id);
             }
+            PluginHostCommand::Caller { caller } => {
+                let _ = runtime.set_caller(caller);
+            }
             PluginHostCommand::Hook {
                 request_id,
                 name,

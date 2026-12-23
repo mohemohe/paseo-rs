@@ -44,6 +44,7 @@ pub(crate) use workspace_actions::{contribute_status, workspace_statuses, worksp
 
 use super::SharedRegistries;
 use super::paseo_tools::plugin_tools::PluginLaunch;
+use super::plugin::caller::{self, Caller};
 use super::plugin::lifecycle;
 use super::schedule::service::ScheduleService;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -500,6 +501,7 @@ enum SessionCommand {
         session_mode: Option<String>,
         queue_stop_generation: u64,
         before_dispatch: Option<DispatchBoundary>,
+        caller: Option<Box<Caller>>,
         respond: oneshot::Sender<Result<Option<run_start::RunStart>, String>>,
     },
     /// Dispatch what the queue holds; the actor answers once it has taken the queue.
@@ -516,6 +518,7 @@ enum SessionCommand {
     Permission {
         request_id: String,
         response: AgentPermissionResponsePayload,
+        caller: Option<Box<Caller>>,
         respond: oneshot::Sender<Result<(), String>>,
     },
     /// Apply config changes to the live session, in order, then store the change and mark a
@@ -678,6 +681,12 @@ struct LiveAgentState {
     pending_permissions: BTreeMap<String, paseo_protocol::AgentPermissionRequest>,
     /// The request plugins are deciding on. It is not pending for a person yet.
     held_permission: Option<String>,
+    /// Who caused the running turn. `None` is the daemon.
+    turn_caller: Option<Caller>,
+    /// The turn a new prompt interrupted and who caused it, until that turn reports its end.
+    replaced_turn: Option<(String, Option<Caller>)>,
+    /// Who answered a permission request that the provider has not resolved yet.
+    permission_callers: HashMap<String, Caller>,
     internal: bool,
     reopen_queue_on_turn_started: bool,
     queued_successor_turns: BTreeSet<String>,
@@ -747,6 +756,9 @@ impl Clone for LiveAgentState {
             reply_turns: self.reply_turns.clone(),
             pending_permissions: self.pending_permissions.clone(),
             held_permission: self.held_permission.clone(),
+            turn_caller: self.turn_caller.clone(),
+            replaced_turn: self.replaced_turn.clone(),
+            permission_callers: self.permission_callers.clone(),
             internal: self.internal,
             reopen_queue_on_turn_started: self.reopen_queue_on_turn_started,
             queued_successor_turns: self.queued_successor_turns.clone(),
@@ -1930,9 +1942,9 @@ impl AgentService {
             }
             // Finished creations leave their slot here.
             while creations.tasks.try_join_next().is_some() {}
-            creations.tasks.spawn(async move {
+            creations.tasks.spawn(caller::carry(async move {
                 let _ = outcome_tx.send(task.await);
-            });
+            }));
         }
         outcome_rx
             .await
@@ -3233,6 +3245,13 @@ impl AgentService {
             .await
     }
 
+    /// Who causes the tool calls of an agent.
+    pub(crate) async fn tool_caller(&self, agent_id: &str) -> Caller {
+        plugin_events::turn_caller(&self.inner, agent_id)
+            .await
+            .with_agent(agent_id)
+    }
+
     pub(crate) async fn answer_agent_permission(
         &self,
         agent_id: &str,
@@ -3252,6 +3271,7 @@ impl AgentService {
             .send(SessionCommand::Permission {
                 request_id: request_id.to_owned(),
                 response,
+                caller: caller::current().map(Box::new),
                 respond,
             })
             .await
@@ -3375,7 +3395,7 @@ async fn send_queued_message(
     send_request_prompt(&inner, request, false).await?;
     let agent_id = agent_id.to_owned();
     let request = request.clone();
-    tokio::spawn(async move { admit_queued_message(inner, &agent_id, &request, delivery).await })
+    caller::spawn(async move { admit_queued_message(inner, &agent_id, &request, delivery).await })
         .await
         .map_err(|error| format!("agent message queue task failed: {error}"))?
 }
@@ -3731,7 +3751,7 @@ fn resume_owned_queue(claim: QueueClaim, retry_id: Option<String>) {
         return;
     }
     while tasks.tasks.try_join_next().is_some() {}
-    tasks.tasks.spawn(async move {
+    tasks.tasks.spawn(caller::carry(async move {
         let inner = &claim.inner;
         let id = &claim.agent_id;
         if let Err(error) = offer_queue(inner, id, retry_id.as_deref()).await {
@@ -3745,7 +3765,7 @@ fn resume_owned_queue(claim: QueueClaim, retry_id: Option<String>) {
                 inner.dispatch_failed(id, &message_id, reason).await;
             }
         }
-    });
+    }));
 }
 
 async fn queued_message_discarded(
@@ -4157,6 +4177,7 @@ async fn send_direct_prompt(
             session_mode,
             queue_stop_generation,
             before_dispatch: None,
+            caller: caller::current().map(Box::new),
             respond,
         })
         .await
@@ -4277,7 +4298,7 @@ async fn send_direct_with_receipt(
     let request = request.clone();
     let provider_switch = provider_switch.cloned();
     let message_id = message_id.to_owned();
-    let dispatch = tokio::spawn(async move {
+    let dispatch = caller::spawn(async move {
         // The claimed message still has to be dispatched: only now are its images read back
         // and the agent loaded. A failure leaves no receipt, so a retry tries again.
         let admitted = async {
@@ -4496,6 +4517,7 @@ async fn dispatch_direct_with_receipt(
                 ready: boundary_ready,
                 proceed: proceed_rx,
             }),
+            caller: caller::current().map(Box::new),
             respond,
         })
         .await
@@ -5133,7 +5155,7 @@ async fn join_agent_load(
     drop(state);
     // The load runs on its own task: a caller that goes away does not abandon the callers
     // that share its load.
-    tokio::spawn(run_agent_load(inner, agent_id.to_owned(), outcome, intent));
+    caller::spawn(run_agent_load(inner, agent_id.to_owned(), outcome, intent));
     receiver
 }
 
@@ -5625,6 +5647,7 @@ async fn enqueue_agent_message(
         text: Utf16Text::from(request.text.clone()),
         attachments,
         source,
+        author: caller::current_sender(),
         session_mode: request
             .session_mode
             .as_ref()
@@ -6183,7 +6206,7 @@ async fn resolve_workspace_for_create(
         .as_deref()
         .and_then(derive_initial_agent_title);
     let background = request.fields.background.unwrap_or_default();
-    tokio::task::spawn_blocking(move || {
+    caller::spawn_blocking(move || {
         if let Some(workspace_id) = requested_workspace_id {
             // Register before reading active state so archive cannot miss a launch
             // that observed the workspace before its archive stamp was written.
@@ -8086,6 +8109,7 @@ async fn spawn_held_session_monitor(
             cannot_steer: !session.can_steer(),
             internal: record.internal == Some(true),
             pending_turn_ids: initial_turn.iter().cloned().collect(),
+            turn_caller: initial_turn.as_ref().and_then(|_| caller::current()),
             session_generation: generation,
             runtime_opened_at: crate::router::unix_time_ms(),
             ..LiveAgentState::default()
@@ -8645,6 +8669,7 @@ async fn handle_session_command(
             session_mode,
             queue_stop_generation,
             before_dispatch,
+            caller,
             respond,
         } => {
             let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
@@ -8657,7 +8682,8 @@ async fn handle_session_command(
             };
             let reopens_held_queue = !matches!(delivery, DirectDelivery::RestartRecovery)
                 && !is_command_prompt(&prompt.text);
-            let result = dispatch_direct_prompt(
+            let caller = caller.map(|caller| *caller);
+            let dispatched = dispatch_direct_prompt(
                 inner.clone(),
                 agent_id,
                 session,
@@ -8665,11 +8691,15 @@ async fn handle_session_command(
                 delivery,
                 session_mode.as_deref(),
                 before_dispatch,
-            )
-            .await;
+            );
+            // A provider that opens for the prompt opens for its sender.
+            let result = Box::pin(caller::carry_for(caller.clone(), dispatched)).await;
             let response = match result {
                 Ok(dispatched) => {
+                    let joins = matches!(dispatched.disposition, DirectPromptDisposition::Steered);
                     let message_id = dispatched.message_id;
+                    plugin_events::note_turn_caller(&inner, agent_id, &message_id, caller, joins)
+                        .await;
                     record_submitted_prompt(
                         inner.clone(),
                         agent_id,
@@ -8825,8 +8855,17 @@ async fn handle_session_command(
         SessionCommand::Permission {
             request_id,
             response,
+            caller,
             respond,
         } => {
+            if let Some(live) = inner.state.lock().await.live.get_mut(agent_id)
+                && live.pending_permissions.contains_key(&request_id)
+            {
+                live.permission_callers.insert(
+                    request_id.clone(),
+                    caller.map_or_else(Caller::system, |caller| *caller),
+                );
+            }
             let approves_plan = matches!(response, AgentPermissionResponsePayload::Allow { .. })
                 && inner
                     .state
@@ -9459,6 +9498,13 @@ async fn publish_session_event(
     }
     plugin_events::streamed(&inner, agent_id, &event).await;
     let terminal = is_terminal_turn_event(&event);
+    if terminal
+        && let Some(live) = inner.state.lock().await.live.get_mut(agent_id)
+        && live.active_turn.is_none()
+        && live.pending_turn_ids.is_empty()
+    {
+        live.turn_caller = None;
+    }
     if matches!(event, AgentStreamEvent::PermissionRequested { .. }) {
         messaging::notify(&inner, agent_id, messaging::Notice::Permission).await;
     }
@@ -10391,14 +10437,15 @@ async fn flush_agent_queue(
             }
             Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
         }
+        let sender = plugin_events::queued_caller(&items);
         if let Some(switch) = submitted[0].provider_switch.take() {
             // Opening the provider can outlast the sender's wait.
             if let Some(done) = ack.take() {
                 let _ = done.send(QueueFlushOutcome::Owned);
             }
             let id = items[0].id.lossy();
-            let switched =
-                dispatch_queued_switch(&inner, agent_id, session, &switch, id, running).await;
+            let switched = dispatch_queued_switch(&inner, agent_id, session, &switch, id, running);
+            let switched = Box::pin(caller::scope(sender.clone(), switched)).await;
             if let Err(error) = switched {
                 eprintln!("queued provider switch failed: agent_id={agent_id} error={error}");
                 hand_back_queued_dispatch(inner, agent_id, ids, SWITCH_FAILED).await;
@@ -10464,7 +10511,10 @@ async fn flush_agent_queue(
                         Ok(())
                     };
                 match interrupted {
-                    Ok(()) => relaunch_after_interrupt(inner.clone(), agent_id, session).await,
+                    Ok(()) => {
+                        let relaunched = relaunch_after_interrupt(inner.clone(), agent_id, session);
+                        Box::pin(caller::scope(sender.clone(), relaunched)).await
+                    }
                     Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
                         // Cancellation is a stop checkpoint, not a failed dispatch.
                         if let Err(error) =
@@ -10480,7 +10530,10 @@ async fn flush_agent_queue(
                     Err(error) => Err(error.to_string()),
                 }
             }
-            None => relaunch_session(&inner, agent_id, session, None).await,
+            None => {
+                let relaunched = relaunch_session(&inner, agent_id, session, None);
+                Box::pin(caller::scope(sender.clone(), relaunched)).await
+            }
         };
         // Keep history reads behind submission and persistence, but never behind
         // an interrupt or process restart.
@@ -10513,6 +10566,9 @@ async fn flush_agent_queue(
         return match result {
             Ok(turn_id) => {
                 note_queued_successor_dispatch(inner.clone(), agent_id, turn_id.clone()).await;
+                let joins = urgency == Some(QueuedMessageUrgency::Steer);
+                plugin_events::note_turn_caller(&inner, agent_id, &turn_id, Some(sender), joins)
+                    .await;
                 let disposition = if urgency == Some(QueuedMessageUrgency::Steer) {
                     PromptDisposition::Steered
                 } else {

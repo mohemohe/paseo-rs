@@ -124,7 +124,7 @@ pub(super) async fn update_activity<T: Send + 'static>(
 ) -> Option<(StoredAgentRecord, T)> {
     let storage = inner.storage.clone();
     let id = agent_id.to_owned();
-    let (record, changed, result) = tokio::task::spawn_blocking(move || {
+    let (record, changed, result) = caller::spawn_blocking(move || {
         let mut changed = false;
         let mut result = None;
         let record = storage
@@ -406,7 +406,7 @@ impl AgentService {
     ) -> Result<Vec<StoredAgentRecord>, String> {
         let storage = self.inner.storage.clone();
         let id = workspace_id.to_owned();
-        tokio::task::spawn_blocking(move || storage.list_by_workspace(&id))
+        caller::spawn_blocking(move || storage.list_by_workspace(&id))
             .await
             .map_err(|error| error.to_string())?
             .map_err(io_error_message)
@@ -573,7 +573,7 @@ impl AgentService {
         let service = self.clone();
         let id = agent_id.clone();
         let result =
-            tokio::spawn(async move { service.mutate_agent(None, &id, Mutation::Delete).await })
+            caller::spawn(async move { service.mutate_agent(None, &id, Mutation::Delete).await })
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
@@ -692,7 +692,7 @@ impl AgentService {
         // Disconnecting drops the join handle but must not interrupt teardown or publication.
         let service = self.clone();
         let id = agent_id.clone();
-        let result = tokio::spawn(async move { service.archive_tree(&id, None).await })
+        let result = caller::spawn(async move { service.archive_tree(&id, None).await })
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result)
@@ -969,7 +969,7 @@ impl AgentService {
                 Mutation::Archive(..) | Mutation::ClearAgent { .. }
             );
         let workspace_id = workspace_id.map(str::to_owned);
-        let (updated, outcome) = tokio::task::spawn_blocking(move || {
+        let (updated, outcome) = caller::spawn_blocking(move || {
             let mut outcome = MutationOutcome::default();
             storage
                 .update_with(&agent_id, |record| {

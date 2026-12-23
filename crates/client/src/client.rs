@@ -1221,11 +1221,13 @@ impl DaemonClient {
                                 "incorrect_password" => return Err(ClientError::IncorrectPassword),
                                 _ => {}
                             }
-                            let detail = if authenticated {
-                                "authentication rejected".to_owned()
-                            } else {
-                                message.unwrap_or_else(|| reason.into_string())
-                            };
+                            let detail = message.unwrap_or_else(|| {
+                                if authenticated {
+                                    "authentication rejected".to_owned()
+                                } else {
+                                    reason.into_string()
+                                }
+                            });
                             return Err(ClientError::connect(format!(
                                 "daemon rejected the {display_name} hello: {detail}",
                                 display_name = client_display_name(identity)

@@ -96,9 +96,12 @@ impl HostSession {
     }
 
     pub(crate) fn session_id(&self) -> &str {
-        self.session_id
-            .get()
+        self.known_session_id()
             .expect("client attached before dispatch")
+    }
+
+    pub(crate) fn known_session_id(&self) -> Option<&str> {
+        self.session_id.get().map(String::as_str)
     }
 
     pub(super) fn check_limit(&self, route: bool) -> Result<(), Error> {

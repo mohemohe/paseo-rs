@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
-use crate::services::plugin::{self, lifecycle};
+use crate::services::plugin::{self, caller, lifecycle};
 use paseo_core::get_pid_lock_info;
 use paseo_core::paths::{are_equivalent_paths, last_path_segment, normalize_path_for_identity};
 use paseo_core::registry::UntrustedWorkspaceSource;
@@ -156,7 +156,7 @@ pub(super) async fn prepare_pr(
     let git = pr.git.clone();
     let number = pr.number;
     let forge = pr.forge.clone();
-    pr.resolved = tokio::task::spawn_blocking(move || {
+    pr.resolved = caller::spawn_blocking(move || {
         if let Some(identity) = identity
             && let Ok(Some(record)) = inner.creations.read(&identity)
             && (record.snapshot.workspace.is_some()

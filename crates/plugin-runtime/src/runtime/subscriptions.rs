@@ -63,6 +63,7 @@ impl PluginWorker {
         sink: Arc<PluginHostEventSink>,
         ack: Box<dyn FnOnce() + Send>,
     ) -> Result<(), PluginError> {
+        let caller = self.caller.take();
         if self
             .subscriptions
             .active
@@ -97,7 +98,7 @@ impl PluginWorker {
             Ok(JsValue::undefined())
         })
         .to_js_function(self.context.realm());
-        let context = create_handler_context(&mut self.context);
+        let context = create_handler_context(&mut self.context, caller)?;
         let release = self.subscriptions.start.call(
             &JsValue::undefined(),
             &[

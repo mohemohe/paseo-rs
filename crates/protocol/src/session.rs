@@ -1007,6 +1007,13 @@ pub enum WSOutboundMessage {
             skip_serializing_if = "Option::is_none"
         )]
         message: Option<String>,
+        /// What the client can offer instead, like a page to sign in on. Its kinds may grow.
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        action: Option<Value>,
     },
     #[serde(rename = "session")]
     Session { message: SessionOutboundMessage },

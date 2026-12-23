@@ -81,6 +81,7 @@ mod paseo_tools_schedules;
 mod paseo_tools_terminals;
 mod paseo_tools_workspaces;
 mod paseo_worktree;
+mod plugin_access;
 mod plugin_agent_launch;
 mod plugin_catalog;
 mod plugin_lifecycle_hooks;

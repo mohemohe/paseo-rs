@@ -1,5 +1,6 @@
 use super::{cron, store::Store};
 use crate::services::AgentService;
+use crate::services::plugin::caller;
 use paseo_core::{
     PaseoHome,
     agent_work::DaemonWork,
@@ -649,9 +650,12 @@ impl ScheduleService {
         // The blocking claim may commit even if the RPC is dropped while awaiting it.
         let service = self.clone();
         let id = id.to_owned();
-        tokio::spawn(async move { service.execute(&id, manual).await })
-            .await
-            .map_err(|error| error.to_string())?
+        let caller = caller::Caller::schedule(&id);
+        tokio::spawn(caller::scope(caller, async move {
+            service.execute(&id, manual).await
+        }))
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     async fn execute(&self, id: &str, manual: bool) -> Result<(), String> {

@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::{WorkspaceService, backing};
 use crate::services::agent::AgentService;
+use crate::services::plugin::caller;
 
 const MAX_COUNTED_FILES: usize = 500;
 const MAX_COUNTED_BYTES: u64 = 512 * 1024;
@@ -88,7 +89,7 @@ impl WorkspaceService {
             let actor = actor.map(str::to_owned);
             let (inner, records, removing) =
                 (self.inner.clone(), records.to_vec(), removing.to_vec());
-            warnings = tokio::task::spawn_blocking(move || {
+            warnings = caller::spawn_blocking(move || {
                 let mut warnings = running_agents(&inner.agents, &ids, actor.as_deref())
                     .unwrap_or_else(|error| vec![check_failed(error)]);
                 let mut checked = HashSet::new();

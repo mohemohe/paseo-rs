@@ -78,7 +78,7 @@ fn spawn_socket(endpoint: Endpoint, services: Arc<DaemonServices>) {
     let (client, ceiling) = ctx.host_identity();
     let mut info = services.server_info().clone();
     let parent = json!([info.source_id, client]).to_string();
-    info.permissions = Some(ceiling.to_vec());
+    info.permissions = Some(ceiling);
     let failure = Arc::new(OnceLock::new());
     let read_failure = failure.clone();
     let reader = stream::unfold(

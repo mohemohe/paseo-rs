@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 use super::SubscriptionRelease;
+use super::caller::{self, Caller};
 use super::paseo::PaseoDelivery;
 use super::runtime_controller::WorktreeCall;
 use super::subscriptions::Events;
@@ -206,6 +207,7 @@ struct Request {
     request_id: u64,
     method: String,
     command: Box<PluginHostCommand>,
+    caller: Option<Box<Caller>>,
     events: Option<Events>,
     /// Gets what the plugin reports before it answers.
     reports: Option<mpsc::UnboundedSender<Value>>,
@@ -410,6 +412,7 @@ impl Process {
                     request_id,
                     method: method.to_owned(),
                     command: Box::new(build(request_id)),
+                    caller: caller::current().map(Box::new),
                     events: None,
                     reports,
                     deadline: Instant::now() + timeout,
@@ -694,6 +697,7 @@ impl Process {
                 request_id,
                 method: method.into(),
                 command: Box::new(command),
+                caller: caller::current().map(Box::new),
                 events: None,
                 reports: None,
                 deadline: Instant::now() + timeout,
@@ -781,6 +785,7 @@ impl Process {
                     }
                     .into(),
                     command: Box::new(command),
+                    caller: caller::current().map(Box::new),
                     events: None,
                     reports: None,
                     deadline: Instant::now() + timeout,
@@ -874,6 +879,7 @@ impl Process {
                             input,
                         }
                     }),
+                    caller: caller::current().map(Box::new),
                     events,
                     reports: None,
                     deadline: Instant::now() + timeout,
@@ -1601,7 +1607,7 @@ impl Supervisor {
                         })));
                         continue;
                     }
-                    let Request { request_id, method, command, events, reports, deadline, reply, .. } = call;
+                    let Request { request_id, method, command, caller, events, reports, deadline, reply, .. } = call;
                     let cancellation = match &*command {
                         PluginHostCommand::AgentToolCall { .. } |
                         PluginHostCommand::AgentOpen { .. } | PluginHostCommand::AgentToolDetach { .. } |
@@ -1624,6 +1630,10 @@ impl Supervisor {
                         // Install the route before sending. The session drains
                         // this channel only after responding to the subscriber.
                         subscriptions.insert(request_id, events);
+                    }
+                    if let Some(caller) = caller {
+                        let caller = serde_json::to_value(caller).unwrap_or_default();
+                        let _ = commands.send(PluginHostCommand::Caller { caller });
                     }
                     let _ = commands.send(*command);
                 }

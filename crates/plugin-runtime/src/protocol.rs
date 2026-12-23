@@ -106,6 +106,10 @@ pub enum PluginHostCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settings_directory: Option<PathBuf>,
     },
+    /// Who causes the next command, as `{account, origin}`. Without it, that is the daemon.
+    Caller {
+        caller: Value,
+    },
     #[serde(rename = "hook.cancel")]
     HookCancel {
         request_id: u64,

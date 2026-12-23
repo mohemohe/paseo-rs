@@ -38,6 +38,9 @@ fn temp_home() -> tempfile::TempDir {
 
 fn input(recipient_id: &str, id: &str, text: &str) -> EnqueueStoreInput {
     EnqueueStoreInput {
+        author: Some(paseo_core::LosslessJson::from_value(
+            json!({"accountId": "owner", "permissionCeiling": []}),
+        )),
         id: id.into(),
         recipient_id: recipient_id.to_owned(),
         enqueued_at: "2026-01-01T00:00:00.000Z".to_owned(),
@@ -196,7 +199,7 @@ fn fresh_database_uses_upstream_pragmas_schema_versions_and_private_modes() {
             assert_eq!(
                 versions,
                 vec![
-                    ("agent_message_queues".to_owned(), 1, 1),
+                    ("agent_message_queues".to_owned(), 2, 1),
                     ("timeline".to_owned(), 2, 2),
                 ]
             );

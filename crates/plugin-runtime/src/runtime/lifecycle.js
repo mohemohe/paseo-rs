@@ -26,6 +26,16 @@
     "agent.message.before",
     "terminal.create.before",
     "command.run.before",
+    "access.admit.before",
+    "access.admit.after",
+    "access.session.close.after",
+    "access.denied.after",
+    // This daemon has no accounts, invitations or access policy, so these never run.
+    "access.policy.before",
+    "access.policy.change.after",
+    "access.invitation.before",
+    "access.invitation.change.after",
+    "access.account.change.after",
   ]);
   const beforeHooks = new Set([
     "worktree.create.before",
@@ -62,6 +72,25 @@
       throw new Error("Invalid " + name + " decision");
     return { type, message };
   }
+  // The daemon only reads ISO 8601 times; plugins may use whatever `Date.parse` takes. It refuses
+  // the ones that are left.
+  function isoExpiry(decision) {
+    const at = typeof decision.expiresAt === "string" ? Date.parse(decision.expiresAt) : NaN;
+    return Number.isNaN(at) ? decision : { ...decision, expiresAt: new Date(at).toISOString() };
+  }
+  // What the next `access.admit.before` handler of a plugin sees once one allowed `limits`. The
+  // daemon checks every decision and combines them.
+  function nextAdmission(request, limits) {
+    const { permissions, expiresAt, sessionMetadata } = limits;
+    const next = { ...request };
+    if (permissions !== undefined)
+      next.permissions = request.permissions.filter((own) => permissions.includes(own));
+    if (expiresAt !== undefined &&
+        !(Date.parse(request.expiresAt) <= Date.parse(expiresAt))) next.expiresAt = expiresAt;
+    if (sessionMetadata !== undefined)
+      next.sessionMetadata = { ...request.sessionMetadata, ...sessionMetadata };
+    return next;
+  }
   function archiveWarnings(result) {
     if (result === undefined) return [];
     const invalid = issue =>
@@ -92,15 +121,6 @@
     "agent.create": "agent.create.before",
     "agent.session_open": "agent.open.before",
   };
-  // Who caused a hook. This daemon has no accounts, so it is always the daemon itself.
-  const systemAccount = Object.freeze({
-    id: "system",
-    service: true,
-    label: "System",
-    permissions: Object.freeze([]),
-    metadata: Object.freeze({}),
-  });
-  const noOrigin = Object.freeze({});
   const agentTools = new Map();
   function publish() {
     changed([...hooks.keys()], !!manager,
@@ -165,8 +185,6 @@
     }
     const { signal, abort } = controller();
     context.signal = signal;
-    context.account = systemAccount;
-    context.origin = noOrigin;
     const managerCall = name.startsWith("worktree.") && name !== before && name !== after;
     pending.set(id, {
       agentId: name === "tool.call" ? input.agent.id : undefined,
@@ -252,13 +270,13 @@
     return clone({ tools, env, mcpServers, appendSystemPrompt, wrap });
   }
 
-  async function callAgentTool({ agent, name, input }, { paseo, signal }) {
+  async function callAgentTool({ agent, name, input }, { paseo, signal, account, origin }) {
     try {
       const tool = agentTools.get(agent.id)?.get(name);
       if (!tool) throw new Error("Agent tool not attached: " + name);
       const parsed = await tool.input.parseAsync(input);
       signal.throwIfAborted();
-      const result = await tool.execute(parsed, { agent, paseo, signal });
+      const result = await tool.execute(parsed, { agent, paseo, signal, account, origin });
       signal.throwIfAborted();
       const { text, structuredContent, isError } = result;
       return { text, structuredContent, isError };
@@ -299,6 +317,19 @@
     }
     if (!hookNames.has(name)) return unsupported();
     if (name === "workspace.archive.before") return checkArchive(input, context);
+    if (name === "access.admit.before") {
+      let { request } = input;
+      const decisions = [];
+      for (const handler of hooks.get(name) ?? []) {
+        signal.throwIfAborted();
+        const raw = await handler({ request: clone(request) }, context);
+        if (raw === undefined || raw === null) continue;
+        decisions.push(isoExpiry(raw));
+        if (raw.type !== "allow") break;
+        request = nextAdmission(request, raw);
+      }
+      return clone(decisions);
+    }
     if (Object.hasOwn(decisionHooks, name)) {
       const decisions = [];
       for (const handler of hooks.get(name) ?? []) {

@@ -495,6 +495,7 @@ fn seed_interrupt(
         .expect("open test agent queue database");
     let result = create_sqlite_agent_message_queue_store(&database)
         .enqueue(&EnqueueStoreInput {
+            author: None,
             id: Utf16Text::from(message_id),
             recipient_id: agent_id.to_owned(),
             enqueued_at: "2026-01-01T00:00:00.000Z".to_owned(),
@@ -1950,6 +1951,7 @@ async fn queue_restores_held_senders_and_provider_switch() {
         for (index, source) in sources.iter().enumerate() {
             queue
                 .enqueue(&EnqueueStoreInput {
+                    author: None,
                     id: Utf16Text::from(format!("m{index}")),
                     recipient_id: id.clone(),
                     enqueued_at: "2026-01-01T00:00:00.000Z".into(),

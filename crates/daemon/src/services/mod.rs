@@ -277,7 +277,10 @@ impl DaemonServices {
                 listen.parse().ok(),
                 launch.main_dual_stack,
             ),
-            clients: Arc::clone(&launch.password.clients),
+            clients: {
+                launch.password.clients.set_home(&paseo_home);
+                Arc::clone(&launch.password.clients)
+            },
             password: Arc::clone(&launch.password),
             launch,
             started: std::time::Instant::now(),

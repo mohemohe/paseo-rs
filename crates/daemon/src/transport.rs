@@ -41,6 +41,7 @@ use crate::router::{
 };
 use crate::services::file_download;
 use crate::services::password::{AuthMethod, PasswordStore};
+use crate::services::plugin::{Admission, Limits, Refusal};
 use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
 use crate::services::{DaemonServices, ExtraListener};
@@ -1214,6 +1215,67 @@ fn base64url_9_bytes(bytes: [u8; 9]) -> String {
     output
 }
 
+/// How to tell a client that its hello is refused.
+struct HelloRejections {
+    /// The client shows any reason (upstream `evolvableHelloRejection`).
+    evolvable: bool,
+    /// The client knows the frame, but only its first three reasons.
+    framed: bool,
+    /// How the client tried to authenticate.
+    offered: AuthMethod,
+}
+
+impl HelloRejections {
+    /// Upstream `rejectHello`. `method` is how the connection authenticated, if it did.
+    async fn send(
+        &self,
+        outbound: &OutboundSender,
+        services: &DaemonServices,
+        method: Option<AuthMethod>,
+        refusal: Refusal,
+    ) {
+        let known = matches!(
+            refusal.reason.as_str(),
+            "password_required" | "incorrect_password" | "incompatible_protocol"
+        );
+        let accepts = matches!(
+            refusal.reason.as_str(),
+            "password_required" | "incorrect_password"
+        )
+        .then(|| NonEmptyString::new("password").expect("static method"));
+        let reason = if known || self.evolvable {
+            refusal.reason
+        } else {
+            "incompatible_protocol".to_owned()
+        };
+        if self.evolvable || self.framed {
+            let rejection = WSOutboundMessage::HelloRejected {
+                reason: NonEmptyString::new(reason.clone()).expect("a refusal has a reason"),
+                accepts: Some(accepts.into_iter().collect()),
+                message: refusal.message.filter(|_| self.evolvable),
+                action: refusal.action.filter(|_| self.evolvable),
+            };
+            if !send_outbound(outbound, &rejection).await {
+                return;
+            }
+        }
+        services
+            .plugin
+            .rejected(method.unwrap_or(self.offered), &reason);
+        let (code, close) = match reason.as_str() {
+            "incompatible_protocol" => (
+                WS_CLOSE_INCOMPATIBLE_PROTOCOL,
+                "Incompatible protocol version",
+            ),
+            "password_required" => (admission::AUTH_FAILED, "Password required"),
+            "incorrect_password" => (admission::AUTH_FAILED, "Incorrect password"),
+            "auth_required" => (admission::AUTH_FAILED, "Authentication required"),
+            _ => (admission::AUTH_FAILED, "Connection refused"),
+        };
+        send_close(outbound, code, close).await;
+    }
+}
+
 fn set_delivery_capabilities(
     ctx: &SessionContext,
     capabilities: Option<&paseo_protocol::HelloCapabilities>,
@@ -1728,6 +1790,7 @@ pub(crate) async fn run_session(
         gh_program: signals.gh_program,
         receipt: 0,
         client: None,
+        limits: None,
         request_tasks: signals.request_tasks,
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
     };
@@ -1741,6 +1804,10 @@ pub(crate) async fn run_session(
         }
 
         let stale_upload_due = connection.uploads.next_stale_deadline();
+        let session_expiry = connection
+            .limits
+            .as_ref()
+            .and_then(|limits| limits.borrow().deadline());
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 send_close(
@@ -1759,6 +1826,31 @@ pub(crate) async fn run_session(
                 eviction_open = false;
             }
             _ = disconnect_watch.changed() => {
+                break;
+            }
+            // Another connection of the session narrowed it.
+            Ok(()) = async {
+                match &mut connection.limits {
+                    Some(limits) => limits.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // Its subscriptions were opened with the old permissions. The client gets the
+                // new ones when it reconnects.
+                if ctx.lost_permissions() {
+                    send_close(&outbound, WS_CLOSE_SERVER_SHUTDOWN, "Session permissions changed")
+                        .await;
+                    break;
+                }
+            }
+            // A plugin limited how long the session may run.
+            _ = time::sleep_until(session_expiry.unwrap_or(hello_deadline)),
+                if session_expiry.is_some() =>
+            {
+                if let Some(client) = connection.client.take() {
+                    client.evict();
+                }
+                send_close(&outbound, admission::AUTH_FAILED, "Session expired").await;
                 break;
             }
             // An abandoned upload's partial file goes once it is stale, as upstream's
@@ -2077,6 +2169,7 @@ struct ConnectionState {
     gh_program: Arc<PathBuf>,
     receipt: u64,
     client: Option<crate::services::clients::Attachment>,
+    limits: Option<watch::Receiver<Limits>>,
     uploads: ConnectionUploads,
 }
 
@@ -2135,33 +2228,29 @@ async fn handle_text_message(
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello").await;
                 return false;
             }
-            let hello_rejection = capabilities
-                .as_ref()
-                .and_then(|caps| caps.hello_rejection)
-                .unwrap_or(false)
-                || capabilities
+            let reject = HelloRejections {
+                evolvable: capabilities
                     .as_ref()
                     .and_then(|caps| caps.evolvable_hello_rejection)
-                    .unwrap_or(false)
-                || auth.is_some();
+                    .unwrap_or(false),
+                framed: auth.is_some()
+                    || capabilities
+                        .as_ref()
+                        .and_then(|caps| caps.hello_rejection)
+                        .unwrap_or(false),
+                offered: if auth.is_some() {
+                    AuthMethod::Password
+                } else {
+                    AuthMethod::Unprotected
+                },
+            };
             if protocol_version < WS_PROTOCOL_VERSION {
-                if hello_rejection {
-                    let rejection = WSOutboundMessage::HelloRejected {
-                        reason: NonEmptyString::new("incompatible_protocol")
-                            .expect("static reason is non-empty"),
-                        accepts: Some(Vec::new()),
-                        message: None,
-                    };
-                    if !send_outbound(outbound, &rejection).await {
-                        return false;
-                    }
-                }
-                send_close(
-                    outbound,
-                    WS_CLOSE_INCOMPATIBLE_PROTOCOL,
-                    "Incompatible protocol version",
-                )
-                .await;
+                let refusal = Refusal {
+                    reason: "incompatible_protocol".to_owned(),
+                    message: None,
+                    action: None,
+                };
+                reject.send(outbound, services, None, refusal).await;
                 return false;
             }
             let client_id = client_id.as_str().trim();
@@ -2214,24 +2303,47 @@ async fn handle_text_message(
                 })
             };
             let Some(method) = admitted else {
-                let (reason, close) = if supplied {
-                    ("incorrect_password", "Incorrect password")
+                let reason = if supplied {
+                    "incorrect_password"
                 } else {
-                    ("password_required", "Password required")
+                    "password_required"
                 };
-                if hello_rejection {
-                    let rejection = WSOutboundMessage::HelloRejected {
-                        reason: NonEmptyString::new(reason).expect("static reason"),
-                        accepts: Some(vec![
-                            NonEmptyString::new("password").expect("static method"),
-                        ]),
-                        message: None,
-                    };
-                    send_outbound(outbound, &rejection).await;
-                }
-                send_close(outbound, admission::AUTH_FAILED, close).await;
+                let refusal = Refusal {
+                    reason: reason.to_owned(),
+                    message: None,
+                    action: None,
+                };
+                reject.send(outbound, services, None, refusal).await;
                 return false;
             };
+            let permissions = effective_permissions(server_info, session_permissions.as_deref());
+            let resumed = services.clients.resumable(&key(method));
+            let was_resumed = resumed.is_some();
+            let (session_id, session_limits) = resumed.unzip();
+            // The plugins themselves never wait for each other to connect. The local credential
+            // stays a way in when a plugin locks everyone out.
+            let admission = if matches!(method, AuthMethod::Plugin | AuthMethod::LocalCredential) {
+                Admission::unlimited(permissions)
+            } else {
+                let admitted = services.plugin.admit(
+                    &services.network,
+                    ctx.local_endpoint,
+                    method,
+                    session_id,
+                    permissions,
+                );
+                match admitted.await {
+                    Ok(admission) => admission.resume(session_limits.unwrap_or_default()),
+                    Err(refusal) => {
+                        reject.send(outbound, services, Some(method), refusal).await;
+                        return false;
+                    }
+                }
+            };
+            let Admission {
+                permissions: negotiated_permissions,
+                limits,
+            } = admission;
             ctx.set_auth_method(method);
             ctx.set_client_id(client_id.to_owned());
             ctx.set_owned_subscriptions(
@@ -2241,8 +2353,6 @@ async fn handle_text_message(
                     == Some(&Value::Bool(true)),
             );
             set_delivery_capabilities(ctx, capabilities.as_deref());
-            let negotiated_permissions =
-                effective_permissions(server_info, session_permissions.as_deref());
             let config = FrameTransportConfig {
                 chunking: capabilities
                     .as_ref()
@@ -2280,12 +2390,15 @@ async fn handle_text_message(
                     peer_ip: connection.admission.peer_ip,
                     user_agent: connection.admission.user_agent.take(),
                     permissions: negotiated_permissions.clone(),
+                    limits,
                 },
             ) else {
                 return false;
             };
             connection.client = Some(attachment);
+            connection.limits = ctx.session_limits().cloned();
             ctx.set_effective_permissions(negotiated_permissions);
+            services.plugin.admitted(ctx, was_resumed);
             // Queue server_info before a concurrent observer can send this
             // connection its initial checkout snapshot.
             let send_hello = outbound.send_server_info(server_info, config.clone());

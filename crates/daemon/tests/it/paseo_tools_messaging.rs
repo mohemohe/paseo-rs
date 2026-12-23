@@ -211,6 +211,7 @@ fn fill_queue(queue: &SqliteAgentMessageQueueStore<'_>, caller: &str) {
     for index in 0..100 {
         let result = queue
             .enqueue(&EnqueueStoreInput {
+                author: None,
                 id: Utf16Text::from(format!("held-{index}")),
                 recipient_id: caller.to_owned(),
                 enqueued_at: "2026-01-01T00:00:00.000Z".into(),

@@ -14,24 +14,27 @@ import { z } from "zod";
 const inspect = defineRpc({ name: "inspect", input: z.string(), output: z.string() });
 export default function contribute(server) {
     const events = [];
-    const note = (name, value) => { events.push({ name, ...value }); };
-    server.handle(inspect, () => JSON.stringify(events));
+    const note = (name, value, { account, origin } = {}) => {
+        events.push({ name, caller: account?.id, permissions: account?.permissions, origin, ...value });
+    };
+    server.handle(inspect, (_input, { account, origin }) =>
+        JSON.stringify([...events, { name: "inspect", caller: account.id, origin }]));
     for (const name of [
         "workspace.create.after", "workspace.archive.after", "agent.create.after",
         "agent.close.after", "agent.archive.after", "agent.turn.before", "agent.turn.after",
         "agent.permission.after",
-    ]) server.addHook(name, event => note(name, event));
+    ]) server.addHook(name, (event, context) => note(name, event, context));
     server.on("agent.turn_ended", event => note("legacy", { timeline: event.timeline }));
-    server.addHook("workspace.create.before", ({ request }) => {
+    server.addHook("workspace.create.before", ({ request }, context) => {
         if (request.title === "refuse") throw new Error("no workspace");
         if (request.title === "sandbox") return { ...request, wrap: ["/bin/box"] };
         if (request.title !== "original") return;
-        note("workspace.create.before", { request });
+        note("workspace.create.before", { request }, context);
         const { metadata, ...rest } = request;
         return { ...rest, title: "changed" };
     });
-    server.before("agent.create", ({ request }) => {
-        note("agent.create.before", { request });
+    server.before("agent.create", ({ request }, context) => {
+        note("agent.create.before", { request }, context);
         if (request.config.title === "move")
             return { ...request, config: { ...request.config, cwd: "/" } };
         return {
@@ -264,10 +267,18 @@ async fn follows_workspaces_and_agents(source: &str) {
         "{archived}"
     );
 
+    // The connected owner caused all of it, through the same session.
+    let events = f.events().await;
+    let origin = &events.last().unwrap()["origin"];
+    assert_eq!(origin["transport"], "direct");
+    assert!(origin["sessionId"].is_string(), "{origin}");
+    for event in events.iter().filter(|event| event["name"] != "legacy") {
+        assert_eq!(event["caller"], "owner", "{event}");
+        assert_eq!(&event["origin"], origin, "{event}");
+    }
+
     // Each happened once, in this order.
-    let order: Vec<_> = f
-        .events()
-        .await
+    let order: Vec<_> = events
         .iter()
         .map(|event| event["name"].as_str().unwrap().to_owned())
         .filter(|name| name.ends_with(".after"))
@@ -284,6 +295,137 @@ async fn follows_workspaces_and_agents(source: &str) {
             "workspace.archive.after",
         ]
     );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_turn_ends_for_the_one_who_started_it() {
+    let source = SOURCE.replace("permission-allow", "interrupt");
+    let mut f = Fixture::new(&source).await;
+    let dir = tempfile::tempdir().unwrap();
+    let created = f
+        .client
+        .request(
+            json!({"type":"agent.create.request",
+                   "config":{"provider":"claude","cwd":dir.path(),"title":"first"}}),
+            "agent.create.response",
+        )
+        .await;
+    let id = created["agent"]["id"].as_str().unwrap().to_owned();
+    let first = json!({"type":"send_agent_message_request","agentId":id,"text":"first",
+                       "messageId":"m1","sourceAgentId":"sender"});
+    let second = json!({"type":"send_agent_message_request","agentId":id,"text":"second",
+                        "messageId":"m2","activeTurnBehavior":"interrupt"});
+    for message in [first, second] {
+        let sent = f
+            .client
+            .request(message, "send_agent_message_response")
+            .await;
+        assert_eq!(sent["accepted"], true, "{sent}");
+        f.event("agent.turn.before").await;
+    }
+    f.event("agent.turn.after").await;
+    let events = f.events().await;
+    let ended = events
+        .iter()
+        .find(|event| event["name"] == "agent.turn.after")
+        .unwrap();
+    assert_eq!(ended["outcome"]["kind"], "canceled", "{ended}");
+    assert_eq!(ended["origin"]["agentId"], "sender", "{ended}");
+    f.shutdown().await;
+}
+
+/// What the plugin sees when the agent creates a workspace.
+async fn create_with_tool(f: &mut Fixture, agent: &str, title: &str) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = crate::mcp_http::post(
+        f.daemon.local_addr(),
+        &format!("?callerAgentId={agent}"),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"create_workspace",
+            "arguments":{"isolation":"local","path":dir.path(),"title":title}}}),
+    )
+    .await;
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let after = f.event("workspace.create.after").await;
+    assert_eq!(after["workspace"]["name"], title, "{after}");
+    after
+}
+
+#[tokio::test]
+async fn plugins_see_the_agent_that_uses_a_tool() {
+    let mut f = Fixture::new(SOURCE).await;
+    let dir = tempfile::tempdir().unwrap();
+    let created = f
+        .client
+        .request(
+            json!({"type":"agent.create.request",
+                   "config":{"provider":"claude","cwd":dir.path(),"title":"first"}}),
+            "agent.create.response",
+        )
+        .await;
+    let id = created["agent"]["id"].as_str().unwrap().to_owned();
+    // Outside a turn the agent works for nobody.
+    let after = create_with_tool(&mut f, &id, "idle").await;
+    assert_eq!(after["caller"], "system", "{after}");
+    assert_eq!(after["origin"], json!({"agentId":id}), "{after}");
+
+    // A queued message keeps its sender, also for what the agent does in its turn.
+    let sent = f
+        .client
+        .request(
+            json!({"type":"send_agent_message_request","agentId":id,"text":"run a tool",
+                   "messageId":"m1","activeTurnBehavior":"queue"}),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    let turn = f.event("agent.turn.before").await;
+    assert_eq!(turn["caller"], "owner", "{turn}");
+    let after = create_with_tool(&mut f, &id, "busy").await;
+    assert_eq!(after["caller"], "owner", "{after}");
+    let mut origin = turn["origin"].clone();
+    origin["agentId"] = json!(id);
+    assert_eq!(after["origin"], origin, "{after}");
+
+    // A client can act for the agent as well.
+    let dir = tempfile::tempdir().unwrap();
+    f.client
+        .request(
+            json!({"type":"workspace.create.request","title":"original","subscribe":false,
+                   "callerAgentId":id,"source":{"kind":"directory","path":dir.path()}}),
+            "workspace.create.response",
+        )
+        .await;
+    let before = f.event("workspace.create.before").await;
+    assert_eq!(before["caller"], "owner", "{before}");
+    assert_eq!(before["origin"], origin, "{before}");
+
+    let other = f
+        .client
+        .request(
+            json!({"type":"agent.create.request",
+                   "config":{"provider":"claude","cwd":dir.path(),"title":"second"}}),
+            "agent.create.response",
+        )
+        .await;
+    let other = other["agent"]["id"].as_str().unwrap();
+    let sent = f
+        .client
+        .request(
+            json!({"type":"send_agent_message_request","agentId":other,"text":"run a tool",
+                   "messageId":"m2","sourceAgentId":id}),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while f.event("agent.turn.before").await["origin"] != origin {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the turn names the agent that sent the message");
     f.shutdown().await;
 }
 
