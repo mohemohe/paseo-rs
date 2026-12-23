@@ -5314,6 +5314,7 @@ fn composer_profiles_follow_manager_config_while_settings_show_a_remote() {
     let manager = |config| BridgeEvent::ManagerConfigChanged {
         server_id: "manager".into(),
         config,
+        read_at: None,
     };
     events
         .send(manager(json!({"agentProfiles":saved_profiles()})))
@@ -5338,6 +5339,47 @@ fn composer_profiles_follow_manager_config_while_settings_show_a_remote() {
         crate::live::poll(s, 0., tx);
     });
     assert!(rt.state.compose.profiles.is_empty());
+}
+
+#[test]
+fn a_config_read_from_before_a_save_is_ignored() {
+    use crate::bridge::BridgeEvent;
+    use serde_json::json;
+    let (mut state, _commands) = live_state();
+    let (events, incoming) = channel();
+    state.bridge_events = Some(incoming);
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "manager".into(),
+        ..Default::default()
+    });
+    let mut rt = runtime(state);
+    let read = |read_at| BridgeEvent::ManagerConfigChanged {
+        server_id: "manager".into(),
+        config: json!({"resumePrompt":"old"}),
+        read_at: Some(read_at),
+    };
+    let before = std::time::Instant::now();
+    events
+        .send(BridgeEvent::HostDaemonConfig {
+            server_id: "manager".into(),
+            result: Ok(json!({"resumePrompt":"saved","agentProfiles":saved_profiles()})),
+        })
+        .unwrap();
+    events.send(read(before)).unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0., tx);
+    });
+    let shown = |rt: &Runtime<State>| {
+        rt.state.remote_settings.daemon_config.as_ref().unwrap()["resumePrompt"].clone()
+    };
+    assert_eq!(shown(&rt), "saved");
+    assert_eq!(rt.state.compose.profiles, saved_profiles());
+
+    events.send(read(std::time::Instant::now())).unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0., tx);
+    });
+    assert_eq!(shown(&rt), "old");
 }
 
 #[test]

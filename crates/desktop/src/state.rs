@@ -2369,6 +2369,8 @@ pub struct State {
         BTreeMap<String, std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
     /// Daemon features of remote hosts learned while reading their agents (browser routing).
     pub(crate) remote_host_features: BTreeMap<String, BTreeSet<String>>,
+    /// When a saved or announced daemon config was last applied, by host.
+    pub(crate) daemon_config_changed_at: BTreeMap<String, std::time::Instant>,
     /// Hosts whose restored browser tabs still need a proxy once features or connection state arrive (#652).
     pub(crate) pending_browser_proxy_hosts: BTreeSet<String>,
     /// Pending hosts whose handshake features were requested from the bridge (#652).
@@ -2936,6 +2938,7 @@ impl Default for State {
             active_host: None,
             host_directories: BTreeMap::new(),
             remote_host_features: BTreeMap::new(),
+            daemon_config_changed_at: BTreeMap::new(),
             pending_browser_proxy_hosts: BTreeSet::new(),
             pending_browser_proxy_feature_requests: BTreeSet::new(),
             pending_host_workspace: None,

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::composer::search::{Items, Search};
 use crate::daemon_host::{self, DaemonLauncher, DaemonStartError, DaemonStartRequest, OwnedDaemon};
@@ -3011,6 +3011,8 @@ pub enum BridgeEvent {
     ManagerConfigChanged {
         server_id: String,
         config: Value,
+        /// When the read behind this config started. `None` for a change the daemon announced.
+        read_at: Option<Instant>,
     },
     RemoteSettings {
         server_id: String,
@@ -7890,6 +7892,7 @@ async fn run_connected(
                                         BridgeEvent::ManagerConfigChanged {
                                             server_id: checkout_connector.manager_id.clone(),
                                             config: config.clone(),
+                                            read_at: None,
                                         },
                                     )
                                 {
@@ -8064,6 +8067,7 @@ async fn run_connected(
                                             emit(events, waker, BridgeEvent::ManagerConfigChanged {
                                                 server_id,
                                                 config: config.clone(),
+                                                read_at: None,
                                             });
                                         }
                                         // Replacing the list also makes the panel worker re-read the catalog.
@@ -12359,6 +12363,8 @@ fn plugin_error_message(lang: &LangHandle, error: paseo_client::ClientError) -> 
 
 async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> Vec<ControlEvent> {
     use PluginGalleryUpdate::{Config, LoadFailed, Registry};
+    // The config is delivered after the registry below, so a save can finish in between.
+    let read_at = Some(Instant::now());
     let mut events = match client.get_daemon_config().await {
         // This manager-only read already runs on every connection, even with settings closed.
         Ok(config) => vec![
@@ -12366,6 +12372,7 @@ async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> V
             ControlEvent::Emit(Box::new(BridgeEvent::ManagerConfigChanged {
                 server_id: client.server_info().server_id.as_str().to_owned(),
                 config: serde_json::to_value(config).expect("serializable daemon config"),
+                read_at,
             })),
         ],
         // Older daemons reject this RPC. Leave the global switch hidden.

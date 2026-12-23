@@ -498,7 +498,24 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     };
                 }
             }
-            BridgeEvent::ManagerConfigChanged { server_id, config } => {
+            BridgeEvent::ManagerConfigChanged {
+                server_id,
+                config,
+                read_at,
+            } => {
+                match read_at {
+                    // The read started before a change that is already applied.
+                    Some(read_at)
+                        if state
+                            .daemon_config_changed_at
+                            .get(&server_id)
+                            .is_some_and(|changed| *changed > read_at) =>
+                    {
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => state.daemon_config_changed(&server_id),
+                }
                 composer::update_profiles(state, &server_id, &config);
                 crate::terminal::remember_config(state, &server_id, &config);
                 if state.managed_host.is_none()
@@ -625,6 +642,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::HostDaemonConfig { server_id, result } => {
                 if let Ok(config) = &result {
+                    state.daemon_config_changed(&server_id);
                     composer::update_profiles(state, &server_id, config);
                     crate::terminal::remember_config(state, &server_id, config);
                 }

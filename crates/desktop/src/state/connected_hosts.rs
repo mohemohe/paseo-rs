@@ -238,6 +238,11 @@ impl State {
             (!sent).then(|| tr(self.settings.lang(), "ホストが利用できません").into());
     }
 
+    pub(crate) fn daemon_config_changed(&mut self, server_id: &str) {
+        self.daemon_config_changed_at
+            .insert(server_id.to_owned(), std::time::Instant::now());
+    }
+
     pub fn settings_target_server_id(&self) -> Option<&str> {
         self.managed_host.as_deref().or_else(|| host_id(self))
     }

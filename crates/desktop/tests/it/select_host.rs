@@ -210,7 +210,10 @@ fn wait_for_manager_profile(
         let remaining = deadline.saturating_duration_since(Instant::now());
         match handle.events.recv_timeout(remaining) {
             Ok(event @ BridgeEvent::ManagerConfigChanged { .. }) => {
-                let BridgeEvent::ManagerConfigChanged { server_id, config } = &event else {
+                let BridgeEvent::ManagerConfigChanged {
+                    server_id, config, ..
+                } = &event
+                else {
                     unreachable!()
                 };
                 if server_id == manager_id
