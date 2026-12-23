@@ -74,7 +74,7 @@ impl Target {
                 .row
                 .provider_message_id
                 .as_deref()
-                .ok_or("Could not match this prompt to the Claude transcript")?,
+                .ok_or("Could not match this prompt to the provider's conversation")?,
             None => id,
         };
         // All prompts in a submission rewind from its first row.
@@ -185,6 +185,38 @@ fn match_prompts(
     Ok(matches)
 }
 
+/// Replaces the ids sent prompts were recorded with by the provider's own, which it still knows
+/// after its session was opened again.
+pub(super) async fn record_message_ids(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    session: &mut ProviderSession,
+) {
+    let ids = session.take_message_ids();
+    if ids.is_empty() {
+        return;
+    }
+    const REPLACE: &str = "UPDATE timeline_rows SET row = json_set(row, '$.providerMessageId', ?)
+        WHERE scope_id = (SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL)
+        AND item_type = 'user_message' AND json_extract(row, '$.providerMessageId') = ?
+        AND retired_by IS NULL";
+    let agent = agent_id.to_owned();
+    let result = with_agent_database(inner.paseo_home.clone(), move |database| {
+        database
+            .write(|connection| {
+                for (recorded, id) in ids {
+                    connection.execute(REPLACE, (&id, &agent, &recorded))?;
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if let Err(error) = result {
+        eprintln!("Failed to record the message ids of agent {agent_id}: {error}");
+    }
+}
+
 pub(super) async fn apply(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
@@ -192,12 +224,14 @@ pub(super) async fn apply(
     message_id: String,
     mode: AgentRewindMode,
 ) -> Result<(), String> {
-    if !session.is_claude() {
+    let claude = session.is_claude();
+    if !claude && !matches!(session, ProviderSession::Plugin(_)) {
         return Err(format!(
             "Provider '{}' does not support rewind",
             session.provider_id()
         ));
     }
+    record_message_ids(&inner, agent_id, session).await;
     let conversation = mode != AgentRewindMode::Files;
     let scope = TimelineScope::root(agent_id);
     let service = inner.clone();
@@ -212,12 +246,22 @@ pub(super) async fn apply(
         }
         let mut prompts = timeline.prompt_rows(&scope).map_err(|e| e.to_string())?;
         prompts.retain(|p| p.seq_start > head.active_segment_start_seq && !p.row.rejected);
-        if let Some(index) = prompts
-            .iter()
-            .position(|p| p.row.item["messageId"] == message_id)
+        if claude
+            && let Some(index) = prompts
+                .iter()
+                .position(|p| p.row.item["messageId"] == message_id)
             && prompts[index].row.provider_message_id.is_none()
         {
             reconcile(&service, database, &scope, &mut prompts[..=index])?;
+        }
+        if !claude {
+            // A message the provider added itself is recorded with the provider's own id.
+            for prompt in &mut prompts {
+                if prompt.row.provider_message_id.is_none() {
+                    prompt.row.provider_message_id =
+                        prompt.row.item["messageId"].as_str().map(str::to_owned);
+                }
+            }
         }
         let target = Target::resolve(prompts, &message_id)?;
         if conversation {
@@ -260,7 +304,7 @@ async fn execute(
         while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
             let event = tokio::time::timeout_at(deadline, session.next_event())
                 .await
-                .map_err(|_| "Timed out waiting for Claude to stop")?
+                .map_err(|_| "Timed out waiting for the agent to stop")?
                 .ok_or_else(agent_session_stopped_message)?;
             handle_session_event(inner.clone(), agent_id, event, false).await;
         }
@@ -277,7 +321,13 @@ async fn execute(
             return Err(error);
         }
     };
-    let mut handle = StoredHandle::new("claude", session_id);
+    let handle_provider = if session.is_claude() {
+        "claude"
+    } else {
+        session.provider_id()
+    };
+    let saved = !session_id.is_empty();
+    let mut handle = StoredHandle::new(handle_provider, session_id);
     // No transcript exists until the first turn. ThreadStarted replaces this
     // handle with a normal resumable handle once Claude launches.
     if matches!(
@@ -295,7 +345,7 @@ async fn execute(
         inner.clone(),
         agent_id,
         Some(paseo_core::agent_storage::AgentStatus::Idle),
-        Some(handle),
+        saved.then_some(handle),
         None,
     )
     .await

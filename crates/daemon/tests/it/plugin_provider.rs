@@ -563,3 +563,231 @@ async fn saved_sessions_are_listed_imported_and_follow_the_models_the_agent_pick
     drop(client);
     daemon.shutdown().await.unwrap();
 }
+
+/// A provider that speaks the protocol itself, and can go back to an earlier message.
+const REVERTIBLE: &str = r#"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const root = "__ROOT__";
+const load = () => existsSync(root + "/saved.json")
+  ? JSON.parse(readFileSync(root + "/saved.json", "utf8")) : [];
+const save = (turns) => writeFileSync(root + "/saved.json", JSON.stringify(turns));
+export default function contribute(server) {
+  server.registerProvider({
+    id: "example-acp",
+    label: "Revertible",
+    async status() { return { available: true }; },
+    async connect() {
+      const listeners = new Set();
+      const emit = (event) => { for (const listener of listeners) listener(event); };
+      const capabilities = ["prompt.message", "session.archive", "session.unarchive",
+        "session.persistence", "session.revert.conversation", "permission.tool_policy"];
+      const say = (sessionId, turn, clientMessageId) => {
+        const item = (item) => emit({ type: "timeline.item", sessionId, item });
+        item({ type: "user_message", id: turn.id, text: turn.text, clientMessageId,
+          revertToken: { turn: turn.id } });
+        item({ type: "assistant_message", id: turn.id + "-reply", text: "You said " + turn.text });
+      };
+      return {
+        version: 1,
+        capabilities,
+        async send(input) {
+          appendFileSync(root + "/requests.jsonl",
+            JSON.stringify({ method: input.type, params: input }) + "\n");
+          const { requestId, sessionId } = input;
+          if (input.type === "catalog") {
+            emit({ type: "catalog", requestId, catalog: {
+              models: [{ id: "small", label: "Small", isDefault: true }], modes: [] } });
+          } else if (input.type === "session.open") {
+            emit({ type: "session.opened", requestId, sessionId, cwd: input.config.cwd, capabilities,
+              restoration: "core", ...(input.persistence ? { persistence: input.persistence } : {}) });
+            emit({ type: "session.commands", sessionId, commands: [
+              { name: "review", description: "Review" }, { name: "review", description: "Again" }] });
+            if (input.history === "replay") {
+              for (const turn of load()) {
+                emit({ type: "session.turn", sessionId, turnId: turn.id, state: "started" });
+                say(sessionId, turn);
+                emit({ type: "session.turn", sessionId, turnId: turn.id, state: "completed" });
+              }
+            }
+            emit({ type: "session.ready", requestId, sessionId });
+          } else if (input.type === "session.prompt") {
+            const { clientMessageId } = input.prompt;
+            const turns = load();
+            const turn = { id: "turn-" + Date.now(), text: input.prompt.input.content[0].text };
+            save([...turns, turn]);
+            // It saves a session once there is something in it.
+            emit({ type: "session.persistence", sessionId, persistence: { version: 1, data: "saved" } });
+            emit({ type: "session.prompt_result", sessionId, clientMessageId,
+              result: { type: "turn", turnId: turn.id } });
+            emit({ type: "session.turn", sessionId, turnId: turn.id, state: "started" });
+            say(sessionId, { ...turn, id: "message-" + turn.id }, clientMessageId);
+            save([...turns, { ...turn, id: "message-" + turn.id }]);
+            if (turn.text === "five") {
+              const added = { id: "added", text: "by the provider" };
+              say(sessionId, added);
+              save([...load(), added]);
+            }
+            emit({ type: "session.turn", sessionId, turnId: turn.id, state: "completed" });
+          } else if (input.type === "session.revert") {
+            const turns = load();
+            save(turns.slice(0, turns.findIndex((turn) => turn.id === input.token.turn)));
+            emit({ type: "request.completed", requestId });
+          } else if (input.type === "session.close") {
+            emit({ type: "session.closed", sessionId });
+          } else {
+            emit({ type: "request.completed", requestId });
+          }
+        },
+        onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+        async close() { listeners.clear(); },
+      };
+    },
+  });
+  return () => {};
+}
+"#;
+
+async fn rewind(client: &mut Client, id: &Value, message: &str) {
+    let reply = client
+        .request(
+            json!({"type": "agent.rewind.request", "agentId": id, "messageId": message,
+                "mode": "conversation"}),
+            "agent.rewind.response",
+        )
+        .await;
+    assert_eq!(reply["ok"], true, "{reply}");
+}
+
+async fn say(client: &mut Client, id: &Value, text: &str) {
+    let ack = client
+        .request(
+            json!({"type": "send_agent_message_request", "agentId": id, "text": text,
+                "messageId": text}),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(ack["accepted"], true, "{ack}");
+    for _ in 0..100 {
+        let said = messages(client, id).await;
+        if said
+            .last()
+            .is_some_and(|(_, last)| *last == format!("You said {text}"))
+        {
+            wait_for_agent(client, id, |agent| agent["status"] == "idle").await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no answer to {text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_rewinds_archives_and_lists_commands_for_a_draft() {
+    let f = Fixture::new(true);
+    let root = f.home.path().canonicalize().unwrap();
+    let source = REVERTIBLE.replace("__ROOT__", root.to_str().unwrap());
+    fs::write(root.join("acp-example/index.server.ts"), source).unwrap();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+
+    let mut draft = json!({"type": "list_commands_request", "agentId": "draft",
+        "draftConfig": {"provider": "example-acp", "cwd": f.cwd}});
+    let listed = client
+        .request(draft.clone(), "list_commands_response")
+        .await;
+    assert_eq!(listed["commands"], json!([]), "{listed}");
+    draft["draftConfig"]["model"] = json!("small");
+    let listed = client.request(draft, "list_commands_response").await;
+    assert_eq!(listed["commands"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["commands"][0]["name"], "review");
+    let opened = f.requests("session.open").pop().unwrap();
+    assert_eq!(opened["params"]["config"]["persist"], false);
+
+    let created = client
+        .request(
+            json!({"type": "create_agent_request", "config": {
+                "provider": "example-acp", "cwd": f.cwd, "toolPolicy": {"preapproved": [
+                    {"kind": "mcp", "server": "docs", "tool": "search"},
+                    {"kind": "tool", "name": "Read"}]}}}),
+            "status",
+        )
+        .await;
+    assert_eq!(created["status"], "agent_created", "{created}");
+    let id = &created["agentId"];
+    let opened = f.requests("session.open").pop().unwrap();
+    assert_eq!(
+        opened["params"]["config"]["toolPolicy"],
+        json!({"preapproved": [{"kind": "mcp", "server": "docs", "tool": "search"}]})
+    );
+    for text in ["one", "two", "three"] {
+        say(&mut client, id, text).await;
+    }
+    let capabilities = agent(&mut client, id).await["capabilities"].clone();
+    assert_eq!(capabilities["supportsRewindConversation"], true);
+    assert_ne!(capabilities["supportsRewindFiles"], true);
+
+    // The session goes on after a rewind, and what it replays is not recorded again.
+    rewind(&mut client, id, "three").await;
+    let two = [
+        ("user_message", "one"),
+        ("assistant_message", "You said one"),
+        ("user_message", "two"),
+        ("assistant_message", "You said two"),
+    ];
+    assert_eq!(messages(&mut client, id).await, said(&two));
+    say(&mut client, id, "four").await;
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    // The messages are still known after their session was opened again.
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let capabilities = agent(&mut client, id).await["capabilities"].clone();
+    assert_eq!(capabilities["supportsRewindConversation"], true);
+    rewind(&mut client, id, "two").await;
+    assert_eq!(messages(&mut client, id).await, said(&two[..2]));
+    prompt(&mut client, id, "five").await;
+    for _ in 0..100 {
+        if messages(&mut client, id).await.len() == 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_for_agent(&mut client, id, |agent| agent["status"] == "idle").await;
+    rewind(&mut client, id, "added").await;
+    assert_eq!(messages(&mut client, id).await.len(), 4);
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("saved.json")).unwrap()).unwrap();
+    let texts: Vec<_> = saved
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["text"])
+        .collect();
+    assert_eq!(texts, ["one", "five"]);
+
+    let archived = client
+        .request(
+            json!({"type": "archive_agent_request", "agentId": id}),
+            "agent_archived",
+        )
+        .await;
+    assert_eq!(&archived["agentId"], id, "{archived}");
+    let persistence = json!({"version": 1, "data": "saved"});
+    let sent = f.requests("session.archive");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["params"]["persistence"], persistence);
+    client
+        .request(
+            json!({"type": "refresh_agent_request", "agentId": id}),
+            "status",
+        )
+        .await;
+    let sent = f.requests("session.unarchive");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["params"]["persistence"], persistence);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

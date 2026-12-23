@@ -35,7 +35,8 @@ pub enum ClaudeRewindCut {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClaudeRewindOutcome {
-    /// Files-only keeps the current session ID and does not retire timeline entries.
+    /// Files-only keeps the current session ID, which is empty for a session that is not
+    /// saved, and does not retire timeline entries.
     Applied {
         cut: ClaudeRewindCut,
         new_session_id: String,

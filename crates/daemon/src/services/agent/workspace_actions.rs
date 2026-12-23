@@ -931,6 +931,13 @@ impl AgentService {
         {
             return Ok(MutationOutcome::default());
         }
+        if let Mutation::Restore(stamp) | Mutation::RestoreBeforeWorkspaceActivation(stamp) =
+            &mutation
+            && let Some(record) = lookup_agent_record(inner, agent_id).await?
+            && record.archived_at.as_option() == Some(stamp)
+        {
+            provider_archive::sync(inner, &record, false).await?;
+        }
         let storage = inner.storage.clone();
         let agent_id = agent_id.to_owned();
         let defer_publication = matches!(mutation, Mutation::RestoreBeforeWorkspaceActivation(_));
@@ -958,6 +965,10 @@ impl AgentService {
         if let Some(record) = updated
             && !defer_publication
         {
+            if archive {
+                // Best effort: it only reports what failed.
+                let _ = provider_archive::sync(inner, &record, true).await;
+            }
             if archive
                 && let Some(service) = inner.schedules.get().and_then(Weak::upgrade)
                 && let Err(error) = service.agent_archived(&record.id).await

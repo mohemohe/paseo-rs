@@ -5303,6 +5303,7 @@ pub(crate) fn permission_request_from_wire(
         .map(strip_ansi)
         .filter(|description| !description.is_empty());
     AgentPermissionRequest {
+        mcp: None,
         id: public_id,
         provider: PROVIDER.to_string(),
         name: tool_name.to_string(),

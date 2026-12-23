@@ -46,6 +46,8 @@ pub struct ProviderLaunchSpec {
     pub resume_session_id: Option<String>,
     pub native_handle: Option<Value>,
     pub disallowed_tools: Vec<String>,
+    /// The MCP tools approved in advance, for a plugin provider that can take them.
+    pub tool_policy: Option<Value>,
 }
 
 /// Discovered models and modes for a provider.
@@ -519,10 +521,19 @@ impl ProviderSession {
     ) -> crate::rewind::ClaudeRewindOutcome {
         match self {
             Self::Claude { inner, .. } => inner.rewind(message_id, mode).await,
+            Self::Plugin(s) => s.rewind(message_id, mode).await,
             _ => crate::rewind::ClaudeRewindOutcome::NotApplied(format!(
                 "Provider '{}' does not support rewind",
                 self.provider_id()
             )),
+        }
+    }
+
+    /// What [`PluginAgentSession::take_message_ids`] returns; nothing for other providers.
+    pub fn take_message_ids(&mut self) -> Vec<(String, String)> {
+        match self {
+            Self::Plugin(s) => s.take_message_ids(),
+            _ => Vec::new(),
         }
     }
 

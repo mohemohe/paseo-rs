@@ -1213,6 +1213,13 @@ pub struct AgentPermissionRequest {
     pub id: String,
     pub provider: String,
     pub name: String,
+    /// Set when the request is for an MCP tool.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mcp: Option<McpToolIdentity>,
     pub kind: PermissionRequestKind,
     #[serde(
         default,

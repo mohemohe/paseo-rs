@@ -167,6 +167,9 @@ async fn open_source(
         return Ok(Source::Claude(root));
     }
     if provider.kind == ProviderKind::Plugin {
+        if let Some(record) = archived {
+            provider_archive::sync(inner, record, false).await?;
+        }
         let connection = connect_plugin_provider(inner, &provider).await?;
         let spec = ProviderLaunchSpec {
             provider_id: provider.id,
@@ -185,6 +188,7 @@ async fn open_source(
             resume_session_id: Some(input.handle.clone()),
             native_handle: None,
             disallowed_tools: Vec::new(),
+            tool_policy: None,
         };
         return read_plugin_session(spec, connection)
             .await

@@ -236,6 +236,12 @@ pub(super) async fn load_stored_session(
             .cloned()
     };
     if archived.is_some() {
+        let record = load_agent_record(&inner, agent_id)
+            .await
+            .map_err(|error| AgentResumeError::new(AgentResumeFailureReason::Storage, error))?;
+        provider_archive::sync(&inner, &record, false)
+            .await
+            .map_err(|error| AgentResumeError::new(AgentResumeFailureReason::Storage, error))?;
         let record = set_archive_stamp(&inner, agent_id, None).await?;
         // Refresh publishes the unarchive before reload and keeps it on failure.
         if !matches!(intent, LoadIntent::Resume) {

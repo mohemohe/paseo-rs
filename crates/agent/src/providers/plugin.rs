@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use paseo_protocol::{
-    AgentCapabilityFlags, AgentMode, AgentOptionControl, AgentPermissionResponse,
+    AgentCapabilityFlags, AgentMode, AgentOptionControl, AgentPermissionResponse, AgentRewindMode,
     AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, ProviderSessionConfig,
     ProviderSubagentState, ProviderSubagentStatus, SlashCommandKind,
 };
@@ -19,6 +19,7 @@ use crate::SessionHistoryEntry;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::{ClaudePromptBlock, ClaudePromptInput};
+use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
 
 use super::common::{
@@ -38,12 +39,18 @@ pub const PLUGIN_CAPABILITIES: &[&str] = &[
     "prompt.image",
     "prompt.steer",
     "session.can_stop_runtime",
+    "session.archive",
     "session.configure",
     "session.list",
     "session.metrics",
     "session.persistence",
+    "session.revert.both",
+    "session.revert.conversation",
+    "session.revert.files",
     "session.subsession",
+    "session.unarchive",
     "permission",
+    "permission.tool_policy",
     "timeline.plugin",
 ];
 
@@ -116,12 +123,32 @@ struct Shared {
     prompts: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     /// Messages Paseo sent and already recorded, which the provider echoes.
     sent_messages: HashSet<String>,
+    /// What the provider takes to go back to each message.
+    revert_tokens: HashMap<String, Value>,
+    /// The message ids the daemon recorded for sent messages, and the provider's own ids for
+    /// the ones it can go back to.
+    recorded_messages: HashMap<String, String>,
+    echoed_messages: Vec<(String, String)>,
+    /// Set while a rewound session is closed to be opened again.
+    reopening: bool,
     texts: Texts,
     permission_responses: HashMap<String, AgentPermissionResponse>,
+    pending_permissions: BTreeSet<String>,
 }
 
 impl Shared {
     fn emit(&self, event: AgentStreamEvent) {
+        // The timeline already holds what a session replays while it opens.
+        if self.replay.is_some()
+            && !matches!(
+                event,
+                AgentStreamEvent::ThreadStarted { .. }
+                    | AgentStreamEvent::ModeChanged { .. }
+                    | AgentStreamEvent::SessionConfigChanged { .. }
+            )
+        {
+            return;
+        }
         if let Some(events) = &self.events {
             let _ = events.send(event);
         }
@@ -202,6 +229,7 @@ impl Shared {
             },
             "timeline.item" => {
                 let item = &event["item"];
+                self.remember_revert_token(item);
                 if let Some(replay) = &mut self.replay {
                     replay.add(item, event["timestamp"].as_str());
                     return;
@@ -219,6 +247,9 @@ impl Shared {
             }
             "session.permission" => {
                 let mut request = event["request"].clone();
+                if let Some(id) = request["id"].as_str() {
+                    self.pending_permissions.insert(id.to_owned());
+                }
                 request["provider"] = json!(self.provider);
                 match serde_json::from_value(request) {
                     Ok(request) => self.emit(AgentStreamEvent::PermissionRequested {
@@ -233,6 +264,7 @@ impl Shared {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
+                self.pending_permissions.remove(&request_id);
                 let resolution = self.permission_responses.remove(&request_id).unwrap_or(
                     AgentPermissionResponse::Deny {
                         selected_action_id: None,
@@ -293,9 +325,35 @@ impl Shared {
                 {
                     let _ = request.send(Ok(Value::Null));
                 }
+                if self.reopening {
+                    return;
+                }
                 self.end(event.get("error").filter(|error| !error.is_null()));
             }
             _ => {}
+        }
+    }
+
+    /// Upstream `rememberRevertToken`.
+    fn remember_revert_token(&mut self, item: &Value) {
+        let (Some(id), Some(token)) = (item["id"].as_str(), item.get("revertToken")) else {
+            return;
+        };
+        self.revert_tokens.insert(id.to_owned(), token.clone());
+        if !matches!(
+            item["type"].as_str(),
+            Some("user_message" | "assistant_message")
+        ) {
+            return;
+        }
+        let message_id = item["messageId"].as_str().unwrap_or(id);
+        self.revert_tokens
+            .insert(message_id.to_owned(), token.clone());
+        if let Some(sent) = item["clientMessageId"].as_str()
+            && self.sent_messages.contains(sent)
+        {
+            self.echoed_messages
+                .push((sent.to_owned(), message_id.to_owned()));
         }
     }
 
@@ -499,6 +557,8 @@ impl Shared {
 /// Live session of a plugin provider.
 pub struct PluginAgentSession {
     provider_id: String,
+    /// The config the session was opened with, which a rewind opens it again with.
+    config: Value,
     session_id: String,
     inputs: Option<mpsc::UnboundedSender<PluginInput>>,
     shared: Arc<Mutex<Shared>>,
@@ -514,42 +574,66 @@ impl PluginAgentSession {
         spec: ProviderLaunchSpec,
         connection: PluginConnection,
     ) -> Result<Self, String> {
-        Self::open(spec, connection, "skip").await
+        // The tokens a rewind needs come with the replayed messages.
+        let replay = spec.resume_session_id.is_some()
+            && connection
+                .capabilities
+                .iter()
+                .any(|capability| capability.starts_with("session.revert."));
+        let session = Self::open(spec, connection, replay, true).await?;
+        session.shared().replay = None;
+        Ok(session)
     }
 
     async fn open(
         spec: ProviderLaunchSpec,
         connection: PluginConnection,
-        history: &str,
+        replay: bool,
+        persist: bool,
     ) -> Result<Self, String> {
         let persistence = spec
             .resume_session_id
             .as_deref()
             .map(|id| decode_persistence(&spec.provider_id, id))
             .transpose()?;
-        let session = Self::attach(&spec.provider_id, connection, spec.provider_options.clone());
-        if history == "replay" {
-            session.shared().replay = Some(Replay::default());
+        let mut config = session_config(&spec, persist);
+        // Only a hint: the daemon enforces the policy itself.
+        if let Some(policy) = spec.tool_policy
+            && connection
+                .capabilities
+                .iter()
+                .any(|capability| capability == "permission.tool_policy")
+        {
+            config["toolPolicy"] = policy;
         }
+        let mut session = Self::attach(&spec.provider_id, connection, spec.provider_options);
+        session.config = config;
+        session.request_open(persistence, replay).await?;
+        Ok(session)
+    }
+
+    /// Opens the session. With `replay` its conversation is left in [`Shared::replay`].
+    async fn request_open(&self, persistence: Option<Value>, replay: bool) -> Result<(), String> {
+        self.shared().replay = replay.then(Replay::default);
         let mut open = json!({
             "type": "session.open",
-            "sessionId": session.session_id,
-            "config": session_config(&spec),
-            "history": history,
+            "sessionId": self.session_id,
+            "config": self.config,
+            "history": if replay { "replay" } else { "skip" },
         });
         if let Some(persistence) = persistence {
             open["persistence"] = persistence;
         }
-        tokio::time::timeout(OPEN_TIMEOUT, session.request(open))
+        tokio::time::timeout(OPEN_TIMEOUT, self.request(open))
             .await
             .map_err(|_| {
                 format!(
                     "Provider '{}' did not open its session within {} seconds",
-                    spec.provider_id,
+                    self.provider_id,
                     OPEN_TIMEOUT.as_secs()
                 )
             })??;
-        Ok(session)
+        Ok(())
     }
 
     /// Reads the events of `connection` for a session that is not open yet.
@@ -584,8 +668,13 @@ impl PluginAgentSession {
             close_request: None,
             prompts: HashMap::new(),
             sent_messages: HashSet::new(),
+            revert_tokens: HashMap::new(),
+            recorded_messages: HashMap::new(),
+            echoed_messages: Vec::new(),
+            reopening: false,
             texts: Texts::new(),
             permission_responses: HashMap::new(),
+            pending_permissions: BTreeSet::new(),
         }));
         let reader = shared.clone();
         tokio::spawn(async move {
@@ -596,6 +685,7 @@ impl PluginAgentSession {
         });
         Self {
             provider_id: provider.to_owned(),
+            config: Value::Null,
             session_id,
             inputs: Some(inputs),
             shared,
@@ -674,8 +764,15 @@ impl PluginAgentSession {
 
     pub fn capabilities(&self) -> AgentCapabilityFlags {
         let shared = self.shared();
+        let persistent = shared.supports("session.persistence");
+        // A cut conversation is opened again from its handle.
+        let resumable = persistent && shared.persistence.is_some();
         AgentCapabilityFlags {
-            supports_session_persistence: shared.supports("session.persistence"),
+            supports_rewind_conversation: resumable
+                && shared.supports("session.revert.conversation"),
+            supports_rewind_files: shared.supports("session.revert.files"),
+            supports_rewind_both: resumable && shared.supports("session.revert.both"),
+            supports_session_persistence: persistent,
             supports_dynamic_modes: shared.supports("session.configure"),
             supports_session_listing: Some(shared.supports("session.list")),
             ..default_provider_capabilities()
@@ -742,6 +839,9 @@ impl PluginAgentSession {
             .await
             .map_err(|reason| unsupported("prompt", reason))?;
         if let Some(turn_id) = result["turnId"].as_str() {
+            self.shared()
+                .recorded_messages
+                .insert(message_id, turn_id.to_owned());
             return Ok(turn_id.to_owned());
         }
         // The provider answered a command without a turn.
@@ -759,10 +859,153 @@ impl PluginAgentSession {
                 format!("Provider '{}' does not support steering", self.provider_id),
             ));
         }
-        self.prompt("steer", message_input(&input))
+        let (message_id, _) = self
+            .prompt("steer", message_input(&input))
             .await
-            .map(|(message_id, _)| message_id)
-            .map_err(|reason| unsupported("steer", reason))
+            .map_err(|reason| unsupported("steer", reason))?;
+        self.shared()
+            .recorded_messages
+            .insert(message_id.clone(), message_id.clone());
+        Ok(message_id)
+    }
+
+    /// The ids [`Self::send_prompt`] and [`Self::steer`] returned, each with the provider's own
+    /// id of the message, for the messages a rewind can go back to. Each is returned once.
+    pub fn take_message_ids(&mut self) -> Vec<(String, String)> {
+        let mut shared = self.shared();
+        std::mem::take(&mut shared.echoed_messages)
+            .into_iter()
+            .filter_map(|(sent, id)| Some((shared.recorded_messages.remove(&sent)?, id)))
+            .collect()
+    }
+
+    /// Goes back to before the message with the provider's id `message_id` (upstream `revert`).
+    pub async fn rewind(&mut self, message_id: &str, mode: AgentRewindMode) -> ClaudeRewindOutcome {
+        use ClaudeRewindOutcome::{Applied, NotApplied, Unknown};
+
+        let capabilities = self.capabilities();
+        let (scope, supported) = match mode {
+            AgentRewindMode::Conversation => {
+                ("conversation", capabilities.supports_rewind_conversation)
+            }
+            AgentRewindMode::Files => ("files", capabilities.supports_rewind_files),
+            AgentRewindMode::Both => ("both", capabilities.supports_rewind_both),
+        };
+        if !supported {
+            return NotApplied(format!(
+                "Provider '{}' does not support rewinding {scope}",
+                self.provider_id
+            ));
+        }
+        let Some(token) = self.shared().revert_tokens.get(message_id).cloned() else {
+            return NotApplied(format!("No provider revert token for message {message_id}"));
+        };
+        let reverted = self
+            .request(json!({
+                "type": "session.revert",
+                "sessionId": self.session_id,
+                "token": token,
+                "scope": scope,
+            }))
+            .await;
+        if let Err(error) = reverted {
+            return Unknown(error);
+        }
+        let session_id = match self.session_id() {
+            Some(session_id) => session_id,
+            // Going back to earlier files does not need a session that is saved.
+            None if mode == AgentRewindMode::Files => String::new(),
+            None => return Unknown("Plugin rewind removed session persistence".to_owned()),
+        };
+        // The conversation is cut now. A session that does not open again ends, and the next
+        // prompt opens a new one from the same handle.
+        if mode != AgentRewindMode::Files
+            && let Err(error) = self.reopen(&session_id).await
+        {
+            eprintln!(
+                "Provider '{}' did not reopen its session after a rewind: {error}",
+                self.provider_id
+            );
+            self.shared().end(Some(&json!({ "message": error })));
+        }
+        Applied {
+            cut: ClaudeRewindCut::AtTarget,
+            new_session_id: self.session_id().unwrap_or(session_id),
+        }
+    }
+
+    /// Replaces the session on its connection with a new one that replays the conversation as
+    /// it is now (upstream `replayBinding`).
+    async fn reopen(&mut self, handle: &str) -> Result<(), String> {
+        let persistence = decode_persistence(&self.provider_id, handle)?;
+        // The new session does not know the requests of the old one.
+        let pending = std::mem::take(&mut self.shared().pending_permissions);
+        for request_id in pending {
+            let resolution = AgentPermissionResponse::Deny {
+                selected_action_id: None,
+                message: Some("Session replaced after rewind".to_owned()),
+                interrupt: None,
+            };
+            self.send(json!({
+                "type": "session.permission",
+                "sessionId": self.session_id,
+                "permissionId": request_id,
+                "response": resolution,
+            }))
+            .await?;
+            self.shared().emit(AgentStreamEvent::PermissionResolved {
+                provider: self.provider_id.clone(),
+                request_id,
+                resolution,
+            });
+        }
+        self.shared().reopening = true;
+        let closed = self.request_close().await;
+        self.session_id = new_id();
+        {
+            // Borrows only this field, so the config can change along with it.
+            let mut shared = lock(&self.shared);
+            shared.reopening = false;
+            // What the provider reported last replaces what the session was opened with, also
+            // where it went back to its default.
+            if shared.config.is_object()
+                && let Some(config) = self.config.as_object_mut()
+            {
+                for key in ["model", "mode", "thinkingOption"] {
+                    match shared.config[key].as_str() {
+                        Some(value) => config.insert(key.to_owned(), json!(value)),
+                        None => config.remove(key),
+                    };
+                }
+            }
+            self.config["settings"] = json!(shared.known_options);
+            self.config["providerOptions"] = json!(shared.known_options);
+            shared.session_id.clone_from(&self.session_id);
+            shared.children.clear();
+            shared.texts.clear();
+            shared.sent_messages.clear();
+            shared.revert_tokens.clear();
+            shared.recorded_messages.clear();
+            shared.echoed_messages.clear();
+            shared.permission_responses.clear();
+            shared.active_turns.clear();
+            shared.current_turn = None;
+        }
+        closed?;
+        self.request_open(Some(persistence), true).await?;
+        self.shared().replay = None;
+        Ok(())
+    }
+
+    async fn request_close(&self) -> Result<(), String> {
+        let request = self.request(json!({
+            "type": "session.close",
+            "sessionId": self.session_id,
+        }));
+        match tokio::time::timeout(CLOSE_TIMEOUT, request).await {
+            Ok(closed) => closed.map(|_| ()),
+            Err(_) => Err("it did not close in time".to_owned()),
+        }
     }
 
     pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
@@ -901,18 +1144,10 @@ impl PluginAgentSession {
     }
 
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
-        if self.shared().ended.is_none() {
-            let request = self.request(json!({
-                "type": "session.close",
-                "sessionId": self.session_id,
-            }));
-            match tokio::time::timeout(CLOSE_TIMEOUT, request).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    eprintln!("Provider '{}' failed to close: {error}", self.provider_id);
-                }
-                Err(_) => eprintln!("Provider '{}' did not close in time", self.provider_id),
-            }
+        if self.shared().ended.is_none()
+            && let Err(error) = self.request_close().await
+        {
+            eprintln!("Provider '{}' failed to close: {error}", self.provider_id);
         }
         self.inputs = None;
         self.shared().end(None);
@@ -1104,6 +1339,43 @@ pub async fn list_plugin_sessions(
         .collect())
 }
 
+/// Tells the provider that the session with this handle was archived or restored, when it keeps
+/// track of that.
+pub async fn archive_plugin_session(
+    provider: &str,
+    connection: PluginConnection,
+    handle: &str,
+    archived: bool,
+) -> Result<(), String> {
+    let kind = if archived {
+        "session.archive"
+    } else {
+        "session.unarchive"
+    };
+    if !connection.capabilities.iter().any(|c| c == kind) {
+        return Ok(());
+    }
+    let persistence = decode_persistence(provider, handle)?;
+    let mut session = PluginAgentSession::attach(provider, connection, BTreeMap::new());
+    let request = session.request(json!({ "type": kind, "persistence": persistence }));
+    let result = tokio::time::timeout(CLOSE_TIMEOUT, request)
+        .await
+        .map_err(|_| format!("Provider '{provider}' did not answer {kind} in time"));
+    session.inputs = None;
+    result?.map(|_| ())
+}
+
+/// The commands of a session that is not created yet, from one that is opened for them.
+pub async fn list_plugin_commands(
+    spec: ProviderLaunchSpec,
+    connection: PluginConnection,
+) -> Result<Vec<AgentSlashCommand>, String> {
+    let mut session = PluginAgentSession::open(spec, connection, false, false).await?;
+    let commands = session.list_commands();
+    let _ = session.close().await;
+    Ok(commands)
+}
+
 /// Opens a saved session to read its conversation and settings, and closes it again.
 pub async fn read_plugin_session(
     spec: ProviderLaunchSpec,
@@ -1111,7 +1383,7 @@ pub async fn read_plugin_session(
 ) -> Result<ImportedSession, String> {
     let provider = spec.provider_id.clone();
     let handle = spec.resume_session_id.clone().unwrap_or_default();
-    let mut session = PluginAgentSession::open(spec, connection, "replay").await?;
+    let mut session = PluginAgentSession::open(spec, connection, true, true).await?;
     let imported = {
         let mut shared = session.shared();
         shared
@@ -1155,14 +1427,14 @@ fn slash_command(value: &Value) -> Option<AgentSlashCommand> {
     })
 }
 
-fn session_config(spec: &ProviderLaunchSpec) -> Value {
+fn session_config(spec: &ProviderLaunchSpec, persist: bool) -> Value {
     let mut config = Map::from_iter([
         ("cwd".to_owned(), json!(spec.cwd)),
         ("env".to_owned(), json!(spec.env)),
         ("mcpServers".to_owned(), json!(spec.mcp_servers)),
         ("settings".to_owned(), json!(spec.provider_options)),
         ("providerOptions".to_owned(), json!(spec.provider_options)),
-        ("persist".to_owned(), json!(true)),
+        ("persist".to_owned(), json!(persist)),
     ]);
     // The protocol omits what is not set instead of sending null.
     for (key, value) in [

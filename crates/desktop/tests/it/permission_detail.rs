@@ -142,6 +142,7 @@ fn bare_bash_request(
     detail: Option<ToolCallDetail>,
 ) -> AgentPermissionRequest {
     AgentPermissionRequest {
+        mcp: None,
         id: "perm-test".to_owned(),
         provider: "claude".to_owned(),
         name: "Bash".to_owned(),

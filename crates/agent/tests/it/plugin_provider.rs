@@ -48,6 +48,7 @@ fn spec() -> ProviderLaunchSpec {
         resume_session_id: None,
         native_handle: None,
         disallowed_tools: Vec::new(),
+        tool_policy: None,
     }
 }
 
@@ -320,4 +321,167 @@ async fn sessions_report_their_settings_metrics_and_subagents() {
         let (answered, ()) = tokio::join!(agent.confirm_can_stop_runtime(), answer);
         assert_eq!(answered, can_stop);
     }
+}
+
+#[tokio::test]
+async fn files_go_back_without_a_saved_session_but_the_conversation_does_not() {
+    use paseo_agent::ClaudeRewindOutcome;
+    use paseo_protocol::AgentRewindMode;
+
+    let (mut agent, mut provider, session) = open().await;
+    provider.emit(
+        &session,
+        json!({"type": "session.opened", "cwd": "/tmp", "restoration": "core",
+            "capabilities": ["session.persistence", "session.revert.files",
+                "session.revert.conversation"]}),
+    );
+    provider.emit(
+        &session,
+        json!({"type": "timeline.item", "item": {"type": "user_message", "id": "m1",
+            "text": "one", "revertToken": 1}}),
+    );
+    assert!(agent.next_event().await.is_some());
+    let capabilities = agent.capabilities();
+    assert!(capabilities.supports_rewind_files && !capabilities.supports_rewind_conversation);
+    assert!(matches!(
+        agent.rewind("m1", AgentRewindMode::Conversation).await,
+        ClaudeRewindOutcome::NotApplied(_)
+    ));
+    let answer = async {
+        let input = provider.next().await;
+        assert_eq!(input["scope"], "files");
+        let completed = json!({"type": "request.completed", "requestId": input["requestId"]});
+        provider.events.send(completed).unwrap();
+    };
+    let (outcome, ()) = tokio::join!(agent.rewind("m1", AgentRewindMode::Files), answer);
+    assert!(matches!(outcome, ClaudeRewindOutcome::Applied { .. }));
+}
+
+/// Answers the opening of a session that can go back, replaying `messages`.
+async fn reopen(provider: &mut Provider, messages: &[&str]) -> (Value, Value) {
+    let opening = provider.next().await;
+    assert_eq!(opening["type"], "session.open", "{opening}");
+    let session = opening["sessionId"].clone();
+    provider.emit(
+        &session,
+        json!({"type": "session.opened", "requestId": opening["requestId"], "cwd": "/tmp",
+            "capabilities": ["prompt.message", "session.persistence",
+                "session.revert.conversation"],
+            "restoration": "core", "persistence": {"version": 1, "data": "abc"}}),
+    );
+    for id in messages {
+        provider.emit(
+            &session,
+            json!({"type": "timeline.item", "item": {"type": "user_message", "id": id,
+                "text": id, "revertToken": {"before": id}}}),
+        );
+    }
+    provider.emit(
+        &session,
+        json!({"type": "session.ready", "requestId": opening["requestId"]}),
+    );
+    (session, opening)
+}
+
+#[tokio::test]
+async fn a_rewind_cuts_the_conversation_and_opens_its_session_again() {
+    use paseo_agent::{ClaudeRewindCut, ClaudeRewindOutcome};
+    use paseo_protocol::AgentRewindMode;
+
+    let (inputs_tx, inputs) = mpsc::unbounded_channel();
+    let (events, events_rx) = mpsc::unbounded_channel();
+    let mut provider = Provider { inputs, events };
+    let connection = PluginConnection {
+        capabilities: vec!["session.revert.conversation".to_owned()],
+        inputs: inputs_tx,
+        events: events_rx,
+    };
+    let handle = r#"plugin:{"version":1,"data":"abc"}"#;
+    let spec = ProviderLaunchSpec {
+        resume_session_id: Some(handle.to_owned()),
+        thinking_option_id: Some("high".to_owned()),
+        ..spec()
+    };
+    let start = tokio::spawn(PluginAgentSession::start(spec, connection));
+    let (session, opening) = reopen(&mut provider, &["m1"]).await;
+    assert_eq!(opening["history"], "replay");
+    let mut agent = start.await.unwrap().unwrap();
+    assert_eq!(agent.received_event_count(), 0);
+
+    let turn = json!({"type": "turn", "turnId": "t2"});
+    let (turn_id, input) = prompt(&mut agent, &mut provider, &session, "two", turn).await;
+    let sent = &input["prompt"]["clientMessageId"];
+    provider.emit(
+        &session,
+        json!({"type": "timeline.item", "item": {"type": "user_message", "id": "m2",
+            "text": "two", "clientMessageId": sent, "revertToken": {"before": "m2"}}}),
+    );
+    provider.emit(
+        &session,
+        json!({"type": "session.turn", "turnId": "t2", "state": "completed"}),
+    );
+    assert!(matches!(
+        agent.next_event().await,
+        Some(AgentStreamEvent::TurnCompleted { .. })
+    ));
+    assert_eq!(agent.take_message_ids(), [(turn_id, "m2".to_owned())]);
+    assert!(agent.take_message_ids().is_empty());
+
+    for (message, mode) in [
+        ("unknown", AgentRewindMode::Conversation),
+        ("m2", AgentRewindMode::Files),
+    ] {
+        assert!(matches!(
+            agent.rewind(message, mode).await,
+            ClaudeRewindOutcome::NotApplied(_)
+        ));
+    }
+    // Back at its default thinking, and asking for something outside a turn.
+    provider.emit(
+        &session,
+        json!({"type": "session.config", "config": {"model": "large", "modes": []}}),
+    );
+    provider.emit(
+        &session,
+        json!({"type": "session.permission", "request": {"id": "p1", "name": "Edit",
+            "kind": "tool"}}),
+    );
+    for _ in 0..3 {
+        agent.next_event().await.unwrap();
+    }
+    let answers = async {
+        let revert = provider.next().await;
+        assert_eq!(revert["type"], "session.revert");
+        assert_eq!(revert["scope"], "conversation");
+        assert_eq!(revert["token"], json!({"before": "m2"}));
+        let completed = json!({"type": "request.completed", "requestId": revert["requestId"]});
+        provider.events.send(completed).unwrap();
+        let denied = provider.next().await;
+        assert_eq!(denied["permissionId"], "p1", "{denied}");
+        assert_eq!(denied["response"]["behavior"], "deny");
+        let closing = provider.next().await;
+        assert_eq!(closing["type"], "session.close");
+        provider.emit(&session, json!({"type": "session.closed"}));
+        reopen(&mut provider, &["m1"]).await
+    };
+    let (outcome, (reopened, opening)) =
+        tokio::join!(agent.rewind("m2", AgentRewindMode::Conversation), answers);
+    assert_eq!(
+        outcome,
+        ClaudeRewindOutcome::Applied {
+            cut: ClaudeRewindCut::AtTarget,
+            new_session_id: handle.to_owned(),
+        }
+    );
+    assert_ne!(reopened, session);
+    assert_eq!(opening["config"]["model"], "large");
+    assert!(opening["config"].get("thinkingOption").is_none());
+    assert!(matches!(
+        agent.next_event().await,
+        Some(AgentStreamEvent::PermissionResolved { request_id, .. }) if request_id == "p1"
+    ));
+    assert_eq!(opening["persistence"], json!({"version": 1, "data": "abc"}));
+    assert_eq!(agent.received_event_count(), 0);
+    let turn = json!({"type": "turn", "turnId": "t3"});
+    prompt(&mut agent, &mut provider, &reopened, "again", turn).await;
 }

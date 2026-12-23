@@ -586,6 +586,9 @@ pub struct StoredAgentRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub controls: Option<Vec<AgentOptionControl>>,
+    /// What the agent's session could do when it last ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_capabilities: Option<JsonObject>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub persistence: OptionalNullable<AgentPersistenceHandle>,
     #[serde(
@@ -671,6 +674,8 @@ struct RawStoredAgentRecord {
     #[serde(default, deserialize_with = "optional_nonnull")]
     features: Option<Vec<AgentFeature>>,
     #[serde(default)]
+    last_capabilities: Value,
+    #[serde(default)]
     persistence: OptionalNullable<AgentPersistenceHandle>,
     #[serde(default, deserialize_with = "optional_nonnull")]
     previous_sessions: Option<Vec<AgentPersistenceHandle>>,
@@ -720,6 +725,11 @@ impl<'de> Deserialize<'de> for StoredAgentRecord {
             launch_env: raw.launch_env,
             runtime_info: raw.runtime_info,
             controls,
+            // An unreadable value counts as none, as upstream.
+            last_capabilities: match raw.last_capabilities {
+                Value::Object(flags) => Some(flags),
+                _ => None,
+            },
             persistence: raw.persistence,
             previous_sessions: raw.previous_sessions,
             session_metrics: raw.session_metrics,
@@ -762,6 +772,7 @@ impl StoredAgentRecord {
             launch_env: None,
             runtime_info: None,
             controls: None,
+            last_capabilities: None,
             persistence: OptionalNullable::Missing,
             previous_sessions: None,
             session_metrics: None,
@@ -1052,6 +1063,7 @@ fn snapshot_to_record(
         launch_env: snapshot.launch_env.clone(),
         runtime_info: snapshot.runtime_info.clone(),
         controls: snapshot.controls.clone(),
+        last_capabilities: None,
         persistence: snapshot
             .persistence
             .clone()
@@ -1124,6 +1136,9 @@ pub fn merge_stored_agent_snapshot(
     {
         record.archived_at = existing.archived_at.clone();
     }
+    record.last_capabilities = existing
+        .filter(|existing| existing.provider == record.provider)
+        .and_then(|existing| existing.last_capabilities.clone());
     if existing.and_then(|record| record.background) == Some(true) {
         record.background = Some(true);
     }

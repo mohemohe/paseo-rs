@@ -15,6 +15,7 @@ mod messaging;
 mod paseo_mcp;
 mod peer_window;
 mod prompt;
+mod provider_archive;
 mod provider_snapshot;
 mod provider_work;
 mod queue_recovery;
@@ -648,6 +649,7 @@ struct LiveAgentState {
     // A provider can observe a queued prompt before its timeline row is committed.
     queue_publication: Arc<Mutex<()>>,
     slash_commands: Vec<paseo_protocol::AgentSlashCommand>,
+    capabilities: Option<AgentCapabilityFlags>,
     active_turn: Option<AgentActiveTurn>,
     // New-agent schedules dispatch the first turn. Preserve its outcome even
     // if a queued successor finishes before the schedule waiter resumes.
@@ -720,6 +722,7 @@ impl Clone for LiveAgentState {
             effective_options: self.effective_options.clone(),
             queue_publication: self.queue_publication.clone(),
             slash_commands: self.slash_commands.clone(),
+            capabilities: self.capabilities.clone(),
             active_turn: self.active_turn.clone(),
             first_turn_canceled: self.first_turn_canceled,
             pending_turn_ids: self.pending_turn_ids.clone(),
@@ -1140,7 +1143,7 @@ impl AgentService {
             PathBuf::from(record.cwd)
         } else if let Some(draft) = &request.draft_config {
             if draft.provider != "claude" {
-                return Ok(vec![]);
+                return self.list_plugin_draft_commands(draft).await;
             }
             PathBuf::from(expand_tilde(&draft.cwd))
         } else {
@@ -1155,6 +1158,47 @@ impl AgentService {
         paseo_agent::discover_claude_commands(&launcher, &launch.args, &launch.env, &cwd)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// The commands a plugin provider offers for the agent being composed. Without a model
+    /// there is nothing to open a session with, as upstream.
+    async fn list_plugin_draft_commands(
+        &self,
+        draft: &paseo_protocol::ProviderDraftConfig,
+    ) -> Result<Vec<paseo_protocol::AgentSlashCommand>, String> {
+        let Some(provider) = resolve_provider(&self.inner, &draft.provider).await? else {
+            return Ok(vec![]);
+        };
+        if provider.kind != ProviderKind::Plugin || draft.model.is_none() {
+            return Ok(vec![]);
+        }
+        if !provider.enabled {
+            return Err(format!("Provider '{}' is disabled", provider.id));
+        }
+        let connection = connect_plugin_provider(&self.inner, &provider).await?;
+        let spec = ProviderLaunchSpec {
+            provider_id: provider.id,
+            label: provider.label,
+            kind: provider.kind,
+            executable: PathBuf::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: PathBuf::from(expand_tilde(&draft.cwd)),
+            model: draft.model.clone(),
+            mode_id: draft.mode_id.clone().or(provider.default_mode_id),
+            thinking_option_id: draft.thinking_option_id.clone(),
+            system_prompt: None,
+            provider_options: provider.options.into_iter().collect(),
+            mcp_servers: BTreeMap::new(),
+            resume_session_id: None,
+            native_handle: None,
+            disallowed_tools: Vec::new(),
+            tool_policy: None,
+        };
+        let mut commands = paseo_agent::providers::list_plugin_commands(spec, connection).await?;
+        let mut names = HashSet::new();
+        commands.retain(|command| names.insert(command.name.clone()));
+        Ok(commands)
     }
 
     pub(crate) async fn register_agent_event_connection(
@@ -5554,7 +5598,10 @@ fn snapshot_from_captured_live(
                     )
                 })
             }),
-        live.as_ref().map(|_| claude_live_capabilities()),
+        live.as_ref().map(|live| {
+            let known = live.capabilities.clone();
+            known.unwrap_or_else(claude_live_capabilities)
+        }),
         None,
     );
     if let Some(live) = live {
@@ -6706,6 +6753,9 @@ async fn start_non_claude_for_record(
         },
         native_handle,
         disallowed_tools: provider.disallowed_tools.clone(),
+        tool_policy: config
+            .and_then(|config| config.tool_policy.as_option())
+            .and_then(preapproved_mcp_tools),
     };
     if plugin {
         let connection = connect_plugin_provider(inner, &provider).await?;
@@ -7199,7 +7249,40 @@ fn claude_live_capabilities() -> AgentCapabilityFlags {
     }
 }
 
+/// Publishes and stores what the session can do now. A provider can start to save a session
+/// only once it was prompted.
+async fn note_capabilities(inner: &AgentServiceInner, agent_id: &str, session: &ProviderSession) {
+    if session.is_claude() {
+        return;
+    }
+    let capabilities = session.capabilities();
+    let Ok(Value::Object(flags)) = serde_json::to_value(&capabilities) else {
+        return;
+    };
+    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.capabilities = Some(capabilities);
+    }
+    let storage = inner.storage.clone();
+    let id = agent_id.to_owned();
+    let stored = tokio::task::spawn_blocking(move || match storage.get(&id)? {
+        Some(record) if record.last_capabilities.as_ref() != Some(&flags) => storage
+            .update_with(&id, |record| record.last_capabilities = Some(flags))
+            .map(|_| ()),
+        _ => Ok(()),
+    })
+    .await;
+    if let Ok(Err(error)) = stored {
+        eprintln!("Failed to store the capabilities of agent {agent_id}: {error}");
+    }
+}
+
 fn default_stored_capabilities(record: &StoredAgentRecord) -> AgentCapabilityFlags {
+    if record.provider != "claude"
+        && let Some(flags) = &record.last_capabilities
+        && let Ok(capabilities) = serde_json::from_value(Value::Object(flags.clone()))
+    {
+        return capabilities;
+    }
     let resumable = record.provider == "claude"
         && record.archived_at.as_option().is_none()
         && stored_resume_session_id(record).is_some();
@@ -7426,6 +7509,7 @@ async fn spawn_held_session_monitor(
         let mut live = LiveAgentState {
             effective_options,
             slash_commands: session.list_commands(),
+            capabilities: Some(session.capabilities()),
             internal: record.internal == Some(true),
             pending_turn_ids: initial_turn.iter().cloned().collect(),
             session_generation: generation,
@@ -7522,16 +7606,37 @@ enum SessionIo {
     Event(Option<AgentStreamEvent>),
 }
 
+/// Upstream `providerToolPolicy`: the provider contract carries approved MCP tools only.
+fn preapproved_mcp_tools(
+    policy: &paseo_core::agent_storage::SerializableToolPolicy,
+) -> Option<Value> {
+    let tools: Vec<_> = policy
+        .preapproved
+        .iter()
+        .filter(|tool| matches!(tool, paseo_core::agent_storage::PreapprovedTool::Mcp { .. }))
+        .collect();
+    (!tools.is_empty()).then(|| json!({ "preapproved": tools }))
+}
+
 fn tool_policy_response(
     policy: &paseo_core::agent_storage::SerializableToolPolicy,
     name: &str,
+    mcp: Option<&paseo_protocol::McpToolIdentity>,
 ) -> Option<AgentPermissionResponsePayload> {
     use paseo_core::agent_storage::{PreapprovedTool, UnmatchedToolPolicy};
     const DEFAULT_DENY_MESSAGE: &str = "This request was refused automatically: no person is available to approve tools or answer questions. Do not ask. Continue without this tool call, or do the work another way that needs no approval.";
     // Claude reports the fully qualified MCP name in the request.
     if policy.preapproved.iter().any(|tool| match tool {
-        PreapprovedTool::Tool { name: native } => !name.starts_with("mcp__") && native == name,
-        PreapprovedTool::Mcp { .. } => tool.claude_name() == name,
+        PreapprovedTool::Tool { name: native } => {
+            mcp.is_none() && !name.starts_with("mcp__") && native == name
+        }
+        PreapprovedTool::Mcp {
+            server,
+            tool: called,
+        } => match mcp {
+            Some(mcp) => mcp.server == *server && mcp.tool == *called,
+            None => tool.claude_name() == name,
+        },
     }) {
         return Some(AgentPermissionResponsePayload::Allow {
             selected_action_id: None,
@@ -7587,7 +7692,8 @@ async fn process_session_event(
         return SessionEventOutcome::Exit;
     }
     if let AgentStreamEvent::PermissionRequested { request, .. } = &event
-        && let Some(response) = policy.and_then(|p| tool_policy_response(p, &request.name))
+        && let Some(response) =
+            policy.and_then(|p| tool_policy_response(p, &request.name, request.mcp.as_ref()))
     {
         if let Err(error) = session.respond_permission(&request.id, response).await {
             eprintln!("Claude automatic permission response failed: {error}");
@@ -7595,8 +7701,12 @@ async fn process_session_event(
             return SessionEventOutcome::Continue;
         }
     }
+    if terminal || matches!(event, AgentStreamEvent::ThreadStarted { .. }) {
+        note_capabilities(&inner, agent_id, session).await;
+    }
     let mut settled = messaging::SettledTerminal::default();
     if terminal {
+        rewind::record_message_ids(&inner, agent_id, session).await;
         // Dispatch can activate a new watch and keep the agent running.
         let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
         settled = messaging::settle_turn(&inner, agent_id, &event, in_turn).await;
@@ -7655,6 +7765,9 @@ async fn monitor_session(
     let mut account_usage = session.take_account_usage();
     let mut slash_commands = None;
     let mut accepting_commands = true;
+    if let Some(inner) = inner.upgrade() {
+        note_capabilities(&inner, &agent_id, &session).await;
+    }
     loop {
         // A relaunch replaces the session and its channel.
         if let Some(receiver) = session.take_command_updates() {
@@ -11191,17 +11304,38 @@ mod tests {
         let mut policy = stored.tool_policy.as_option().unwrap().clone();
         for name in ["Read", "mcp__docs__search"] {
             assert!(matches!(
-                tool_policy_response(&policy, name),
+                tool_policy_response(&policy, name, None),
                 Some(AgentPermissionResponsePayload::Allow { .. })
             ));
         }
         assert!(
-            matches!(tool_policy_response(&policy,"mcp__other__search"), Some(AgentPermissionResponsePayload::Deny {message:Some(m), ..}) if m.starts_with("This request was refused automatically"))
+            matches!(tool_policy_response(&policy,"mcp__other__search", None), Some(AgentPermissionResponsePayload::Deny {message:Some(m), ..}) if m.starts_with("This request was refused automatically"))
         );
+        assert_eq!(
+            preapproved_mcp_tools(&policy),
+            Some(json!({"preapproved": [{"kind": "mcp", "server": "docs", "tool": "search"}]}))
+        );
+        // A provider that names the MCP tool itself is not matched by name.
+        let mcp = |server: &str| paseo_protocol::McpToolIdentity {
+            server: server.into(),
+            tool: "search".into(),
+        };
+        for (name, server, allowed) in [
+            ("Search docs", "docs", true),
+            ("mcp__docs__search", "other", false),
+            ("Read", "other", false),
+        ] {
+            let response = tool_policy_response(&policy, name, Some(&mcp(server)));
+            assert_eq!(
+                matches!(response, Some(AgentPermissionResponsePayload::Allow { .. })),
+                allowed,
+                "{name}"
+            );
+        }
         policy.unmatched = None;
-        assert!(tool_policy_response(&policy, "Write").is_none());
+        assert!(tool_policy_response(&policy, "Write", None).is_none());
         policy.unmatched = Some(paseo_core::agent_storage::UnmatchedToolPolicy::Ask);
-        assert!(tool_policy_response(&policy, "Write").is_none());
+        assert!(tool_policy_response(&policy, "Write", None).is_none());
     }
 
     #[tokio::test]

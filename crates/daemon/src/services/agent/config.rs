@@ -974,6 +974,7 @@ pub(super) async fn relaunch(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.runtime_opened_at = crate::router::unix_time_ms();
             live.slash_commands = session.list_commands();
+            live.capabilities = Some(session.capabilities());
             live.restart_needed = false;
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
@@ -1012,6 +1013,7 @@ pub(super) async fn relaunch(
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
         live.runtime_opened_at = crate::router::unix_time_ms();
         live.slash_commands = session.list_commands();
+        live.capabilities = Some(session.capabilities());
         live.restart_needed = false;
         // Queued successors dispatched to the retired process died with it: no terminal event
         // will ever name them, so they must not keep the agent running.
@@ -1031,6 +1033,8 @@ pub(super) async fn retire_provider(
 ) -> bool {
     let provider_id = session.provider_id().to_owned();
     let mut unsettled = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    // The turn that would have recorded them does not end any more.
+    super::rewind::record_message_ids(&inner, agent_id, session).await;
     let _ = session.close().await;
     while let Some(event) = session.try_next_event() {
         if is_terminal_turn_event(&event) {

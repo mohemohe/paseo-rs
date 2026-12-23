@@ -368,6 +368,7 @@ pub(crate) fn permission_event(
     AgentStreamEvent::PermissionRequested {
         provider: provider.to_owned(),
         request: Box::new(AgentPermissionRequest {
+            mcp: None,
             id,
             provider: provider.to_owned(),
             name,
