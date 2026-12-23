@@ -634,7 +634,7 @@ fn sync_plugin_text_inputs_node(
             plugin_id,
             panel_id,
             revision,
-            &format!("{node_path}-{index}"),
+            &format!("{node_path}-{}", child_slot(children, index)),
             seen,
             inputs,
         );
@@ -730,15 +730,18 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             context.parent_size[1],
         ),
     ];
-    let child_context = |index: usize| NeutralContext {
-        state: context.state,
-        tree,
-        plugin_id,
-        palette,
-        path: format!("{path}-{index}"),
-        node_path: format!("{node_path}-{index}"),
-        ink: style_color(style, "color").unwrap_or(context.ink),
-        parent_size: dimensions.map(|d| d.points),
+    let child_context = |index: usize| {
+        let slot = child_slot(children, index);
+        NeutralContext {
+            state: context.state,
+            tree,
+            plugin_id,
+            palette,
+            path: format!("{path}-{slot}"),
+            node_path: format!("{node_path}-{slot}"),
+            ink: style_color(style, "color").unwrap_or(context.ink),
+            parent_size: dimensions.map(|d| d.points),
+        }
     };
 
     let mut element = match component {
@@ -1606,6 +1609,31 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 dispatch_plugin_ui_event(state, &plugin_id, &panel_id, revision, handler_id);
             });
     }
+    if let Some(handler_id) = events.get(paseo_plugin_ui::PAN_GESTURE_EVENT).copied() {
+        let plugin_id = plugin_id.to_owned();
+        let panel_id = tree.panel_id.clone();
+        let revision = tree.revision;
+        element = element.on_drag(move |state: &mut State, drag, _| {
+            let phase = match drag.phase {
+                rune::Phase::Down => "down",
+                rune::Phase::Move => "move",
+                rune::Phase::Up if drag.cancelled() => "cancel",
+                rune::Phase::Up => "up",
+            };
+            let [x, y] = drag.window_point();
+            let payload = serde_json::json!({
+                "gesture": phase, "x": x, "y": y, "localX": drag.x, "localY": drag.y,
+            });
+            dispatch_plugin_ui_event_with_payload(
+                state,
+                &plugin_id,
+                &panel_id,
+                revision,
+                handler_id,
+                Some(payload),
+            );
+        });
+    }
     // Keep the entire trailing slot, including gaps, outside the row's press target.
     if matches!(component, HostComponentKind::SidebarRow) && !children.is_empty() {
         let mut wrapper = row().w_full().center_y();
@@ -1619,6 +1647,31 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         element = wrapper;
     }
     apply_layout_style(element, style, dimensions, context.parent_size)
+}
+
+/// A child's part of its element path: its index, unless it keeps its element while it changes
+/// places among its siblings. A drag that reorders a list must not lose the element it began on.
+/// Nested lists are flattened, so a key can repeat.
+fn child_slot(children: &[NeutralNode], index: usize) -> String {
+    fn pans(node: &NeutralNode) -> bool {
+        matches!(node, NeutralNode::Element { events, children, .. }
+            if events.contains_key(paseo_plugin_ui::PAN_GESTURE_EVENT) || children.iter().any(pans))
+    }
+    fn key(node: &NeutralNode) -> Option<&str> {
+        match node {
+            NeutralNode::Element { key, .. } => key.as_deref().filter(|key| !key.is_empty()),
+            _ => None,
+        }
+    }
+    let moves = children.get(index).is_some_and(|child| {
+        let same = |other: &&NeutralNode| key(other) == key(child);
+        key(child).is_some() && pans(child) && children.iter().filter(same).count() == 1
+    });
+    if moves {
+        "keyed".to_owned()
+    } else {
+        index.to_string()
+    }
 }
 
 fn is_settings_section_trailing(node: &NeutralNode) -> bool {
@@ -3221,6 +3274,69 @@ mod tests {
             let child = rt.presented("root-0").unwrap().0;
             assert_eq!((child[0], child[1]), (12.0, 12.0), "scroll {scroll}");
         }
+    }
+
+    #[test]
+    fn a_pan_gesture_goes_on_while_its_card_changes_places() {
+        let (commands, received) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.bridge_commands = Some(commands);
+        let mut rt = rune::Runtime::new(
+            state,
+            |state, _| {
+                let card = |key: &str, handler: u64| NeutralNode::Element {
+                    component: HostComponentKind::View,
+                    key: Some(key.into()),
+                    props: BTreeMap::new(),
+                    style: serde_json::from_value(json!({"width": 80, "height": 24})).unwrap(),
+                    accessibility_role: None,
+                    accessibility_label: None,
+                    events: BTreeMap::from([(paseo_plugin_ui::PAN_GESTURE_EVENT.into(), handler)]),
+                    children: vec![],
+                };
+                let mut cards = vec![card("a", 1), card("b", 2)];
+                if !state.sidebar_open {
+                    cards.reverse();
+                }
+                let tree = NeutralUiTree {
+                    panel_id: "cards".into(),
+                    instance_id: 1,
+                    revision: 1,
+                    root: node(HostComponentKind::View, json!({}), cards),
+                };
+                render_neutral_tree(&tree, "test", &PluginPalette::new(theme::theme(true)))
+            },
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_move(10.0, 20.0);
+        rt.update(|state, _| state.sidebar_open = !state.sidebar_open);
+        rt.frame(0.016);
+        rt.pointer_move(10.0, 34.0);
+        rt.pointer_up(10.0, 34.0);
+        rt.frame(0.032);
+        let phases: Vec<_> = received
+            .try_iter()
+            .filter_map(|command| match command {
+                crate::bridge::BridgeCommand::DispatchPluginUiEvent {
+                    handler_id: 1,
+                    payload: Some(payload),
+                    ..
+                } => Some((
+                    payload["gesture"].as_str()?.to_owned(),
+                    payload["y"].as_f64()?,
+                )),
+                _ => None,
+            })
+            .collect();
+        let expected = [("down", 10.0), ("move", 20.0), ("move", 34.0), ("up", 34.0)];
+        assert_eq!(phases, expected.map(|(phase, y)| (phase.to_owned(), y)));
     }
 
     #[test]

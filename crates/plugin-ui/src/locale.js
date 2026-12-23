@@ -20,6 +20,16 @@
         short: { year: "2-digit", month: "numeric", day: "numeric" },
     };
     const UTC = /^(etc\/)?(utc|gmt)$/i;
+    const { ZonedDateTime } = globalThis.Temporal;
+    // The zones English names by abbreviation, by their standard offset in hours.
+    const AMERICAN = {
+        "America/New_York": ["E", -5], "America/Detroit": ["E", -5], "America/Toronto": ["E", -5],
+        "America/Chicago": ["C", -6], "America/Denver": ["M", -7], "America/Phoenix": ["M", -7],
+        "America/Los_Angeles": ["P", -8], "America/Anchorage": ["AK", -9],
+    };
+    // A browser rejects a zone it does not know, and so does this.
+    const zoned = (date, timeZone) =>
+        new ZonedDateTime(BigInt(date.getTime()) * 1000000n, String(timeZone));
     const pad = (value, width = 2) => String(value).padStart(width, "0");
 
     const language = (locales) => {
@@ -32,6 +42,13 @@
     };
 
     const fields = (date, timeZone) => {
+        if (timeZone !== undefined && !UTC.test(timeZone)) {
+            const at = zoned(date, timeZone);
+            return {
+                year: at.year, month: at.month - 1, day: at.day, weekday: at.dayOfWeek % 7,
+                hour: at.hour, minute: at.minute, second: at.second, millisecond: at.millisecond,
+            };
+        }
         const get = UTC.test(timeZone ?? "")
             ? (name) => date[`getUTC${name}`]()
             : (name) => date[`get${name}`]();
@@ -42,14 +59,23 @@
         };
     };
 
-    const zoneText = (date, timeZone, language) => {
-        if (UTC.test(timeZone ?? "")) return "UTC";
-        const offset = -date.getTimezoneOffset();
-        if (language === "ja" && offset === 540) return "JST";
+    const zoneText = (date, timeZone, language, style) => {
+        const named = style !== "shortOffset" && style !== "longOffset";
+        const utc = UTC.test(timeZone ?? "");
+        if (utc && named) return "UTC";
+        const offset = utc ? 0 : timeZone === undefined
+            ? -date.getTimezoneOffset()
+            : zoned(date, timeZone).offsetNanoseconds / 60e9;
+        const american = named && language === "en" && AMERICAN[timeZone];
+        if (american) return american[0] + (offset === american[1] * 60 ? "ST" : "DT");
+        if (named && language === "ja" && offset === 540 && /^(asia\/tokyo|japan)$/i.test(timeZone ?? "Japan"))
+            return "JST";
         const minutes = Math.abs(offset) % 60;
         const hours = Math.floor(Math.abs(offset) / 60);
         if (!offset) return "GMT";
-        return `GMT${offset < 0 ? "-" : "+"}${hours}${minutes ? `:${pad(minutes)}` : ""}`;
+        const sign = offset < 0 ? "-" : "+";
+        if (style === "longOffset") return `GMT${sign}${pad(hours)}:${pad(minutes)}`;
+        return `GMT${sign}${hours}${minutes ? `:${pad(minutes)}` : ""}`;
     };
 
     const styled = (options, language) => {
@@ -154,7 +180,7 @@
             const date = dateText(at, options, to);
             let clock = timeText(at, options, to);
             if (options.timeZoneName)
-                clock += (clock && " ") + zoneText(this, options.timeZone, to);
+                clock += (clock && " ") + zoneText(this, options.timeZone, to, options.timeZoneName);
             if (!date || !clock) return date || clock;
             if (to === "ja") return `${date} ${clock}`;
             return date + (options.month === "long" ? " at " : ", ") + clock;

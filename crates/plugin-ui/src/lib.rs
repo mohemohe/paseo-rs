@@ -32,13 +32,13 @@ pub use types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
     CommandCenterItemContribution, ComposerPillBehavior, ComposerPillContribution,
     ComposerPillMenuEntry, ComposerSurface, ConsoleStream, HostCallError, HostCompletion,
-    HostComponentKind, NeutralNode, NeutralUiTree, PanelLayout, PanelRenderInput, PanelTheme,
-    PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
-    PluginComposerPillItem, PluginContributions, PluginIcon, PluginLegacySidebarItem, PluginScreen,
-    PluginSidebarHeaderItem, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
-    PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
-    SETTINGS_SECTION_TRAILING_KEY, TimelineRenderInput, TimelineRendererRegistration,
-    WorkspacePanelContribution,
+    HostComponentKind, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout,
+    PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
+    PluginClientHost, PluginComposerPillItem, PluginContributions, PluginIcon,
+    PluginLegacySidebarItem, PluginScreen, PluginSidebarHeaderItem, PluginUiDiagnostic,
+    PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink,
+    RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
+    TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

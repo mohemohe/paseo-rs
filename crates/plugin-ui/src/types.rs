@@ -281,6 +281,9 @@ pub enum HostComponentKind {
     WorkspaceRowBadge,
 }
 
+/// The event of a view with `PanResponder` handlers. It takes `{gesture, x, y, localX, localY}`.
+pub const PAN_GESTURE_EVENT: &str = "onPanGesture";
+
 /// Synthetic child key carrying a `SettingsSection`'s `trailing` React node to the host renderer.
 pub const SETTINGS_SECTION_TRAILING_KEY: &str = "paseo-settings-section-trailing";
 

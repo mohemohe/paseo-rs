@@ -8,10 +8,10 @@ use crate::host::{
 use crate::loader::ClientModuleLoader;
 use crate::render::neutralize_root;
 use crate::types::{
-    ComposerSurface, HostCallError, NeutralNode, NeutralUiTree, PanelRenderInput,
-    PluginAgentSubscriptionEvent, PluginClientHost, PluginContributions, PluginUiDiagnostic,
-    PluginUiDiagnosticKind, PluginUiEvent, SharedPluginState, SharedStateHandle, emit_diagnostic,
-    emit_event, lock_shared,
+    ComposerSurface, HostCallError, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT,
+    PanelRenderInput, PluginAgentSubscriptionEvent, PluginClientHost, PluginContributions,
+    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, SharedPluginState,
+    SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
 };
 use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent, TimelineRenderInput};
 use boa_engine::builtins::promise::PromiseState;
@@ -2977,24 +2977,61 @@ fn retain_control_ids(
     if component != next || key != next_key {
         return;
     }
-    for (before, after) in children.iter().zip(next_children.iter_mut()) {
-        retain_control_ids(before, after, handlers);
+    let next_keys: Vec<_> = next_children
+        .iter()
+        .map(|child| node_key(child).map(str::to_owned))
+        .collect();
+    for (index, after) in next_children.iter_mut().enumerate() {
+        let key = &next_keys[index];
+        let same = |before: &&NeutralNode| node_key(before) == key.as_deref();
+        // A keyed child is the same one wherever it moves in the list. Nested lists are
+        // flattened, so only a key that does not repeat tells.
+        let moved = || {
+            let once = key.is_some()
+                && next_keys.iter().filter(|other| *other == key).count() == 1
+                && children.iter().filter(same).count() == 1;
+            children.iter().find(same).filter(|_| once)
+        };
+        if let Some(before) = children.get(index).filter(same).or_else(moved) {
+            retain_control_ids(before, after, handlers);
+        }
     }
+    // A gesture, and the press that ends with it, runs on through the renders it causes,
+    // whatever they change.
+    let pans = events.contains_key(PAN_GESTURE_EVENT);
     if events.is_empty()
-        || props != next_props
-        || accessibility_label != next_label
-        || accessibility_role != next_role
-        || style != next_style
-        || children != next_children
+        || !pans
+            && (props != next_props
+                || accessibility_label != next_label
+                || accessibility_role != next_role
+                || style != next_style
+                || children != next_children)
     {
         return;
     }
-    for (name, id) in next_events {
-        if let Some(previous) = events.get(name)
-            && let Some(callback) = handlers.remove(id)
-        {
-            *id = *previous;
-            handlers.insert(*id, callback);
-        }
+    for name in events.keys() {
+        retain_handler_id(name, events, next_events, handlers);
+    }
+}
+
+fn node_key(node: &NeutralNode) -> Option<&str> {
+    match node {
+        NeutralNode::Element { key, .. } => key.as_deref(),
+        _ => None,
+    }
+}
+
+fn retain_handler_id(
+    name: &str,
+    old: &BTreeMap<String, u64>,
+    new: &mut BTreeMap<String, u64>,
+    handlers: &mut BTreeMap<u64, JsFunction>,
+) {
+    if let Some(previous) = old.get(name)
+        && let Some(id) = new.get_mut(name)
+        && let Some(callback) = handlers.remove(id)
+    {
+        *id = *previous;
+        handlers.insert(*id, callback);
     }
 }

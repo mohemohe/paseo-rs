@@ -22,7 +22,7 @@ const SERVER_ENTRY_TSX: &str = "index.server.tsx";
 /// What an import without an extension may resolve to.
 const SUPPORTED_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx"];
 /// What only an import naming the extension resolves to.
-const EXPLICIT_EXTENSIONS: &[&str] = &["mts", "mjs"];
+const EXPLICIT_EXTENSIONS: &[&str] = &["mts", "mjs", "cts"];
 const SHARED_HOSTS: &[&str] = &["@getpaseo/plugin", "zod"];
 const CLIENT_ONLY_HOSTS: &[&str] = &[
     "@getpaseo/plugin/client",
@@ -573,11 +573,13 @@ impl GraphCompiler {
                 specifier,
                 span,
                 UnsupportedModuleKind::UnsupportedExtension,
-                "only .ts, .tsx, .js, .jsx, explicit .mts, .mjs, .svg and .json relative imports are supported",
+                "only .ts, .tsx, .js, .jsx, explicit .mts, .mjs, .cts, .svg and .json relative imports are supported",
             ))
         };
         // "./notes.client" names no extension: it stands for "./notes.client.ts".
-        let dotted_name = extension_of(&base).is_some_and(unsupported);
+        // "./old.cjs" is how TypeScript names "./old.cts".
+        let dotted_name = extension_of(&base)
+            .is_some_and(|extension| extension != "cjs" && unsupported(extension));
         if dotted_name && self.root.join(&base).is_file() {
             return Err(unsupported_extension(self));
         }

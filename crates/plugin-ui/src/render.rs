@@ -8,7 +8,7 @@ use crate::types::{
 };
 use boa_engine::object::JsObject;
 use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsFunction;
+use boa_engine::object::builtins::{JsArray, JsFunction};
 use boa_engine::property::PropertyKey;
 use boa_engine::{Context, JsError, JsValue, js_string};
 use serde_json::Value;
@@ -56,6 +56,47 @@ fn child_path(parent: &str, index: usize) -> String {
     }
 }
 
+fn element_key(object: &JsObject, context: &mut Context) -> Result<Option<String>, JsError> {
+    let key = object.get(js_string!("key"), context)?;
+    Ok(key.as_string().map(|key| key.to_std_string_escaped()))
+}
+
+/// The items of an array of children with their paths. A keyed item keeps its path, and with it
+/// its hooks, wherever it moves in the array.
+fn array_items(
+    array: &JsObject,
+    path: &str,
+    context: &mut Context,
+) -> Result<Vec<(JsValue, String)>, JsError> {
+    let length = array
+        .get(js_string!("length"), context)?
+        .to_length(context)?;
+    let mut items = Vec::new();
+    let mut seen = BTreeMap::<String, usize>::new();
+    for index in 0..length {
+        let item = array.get(index, context)?;
+        let key = match item.as_object() {
+            Some(object) if !object.is_array() => element_key(&object, context)?,
+            _ => None,
+        };
+        if let Some(key) = &key {
+            *seen.entry(key.clone()).or_default() += 1;
+        }
+        items.push((item, key));
+    }
+    Ok(items
+        .into_iter()
+        .enumerate()
+        .map(|(index, (item, key))| {
+            let path = match key.filter(|key| seen[key] == 1) {
+                Some(key) => format!("{path}/{key:?}"),
+                None => child_path(path, index),
+            };
+            (item, path)
+        })
+        .collect())
+}
+
 fn neutralize_child(
     value: JsValue,
     instance_id: u64,
@@ -98,22 +139,47 @@ fn neutralize_child(
         return Ok(());
     };
     if object.is_array() {
-        let length = object
-            .get(js_string!("length"), context)?
-            .to_length(context)?;
-        for index in 0..length {
+        for (item, path) in array_items(&object, path, context)? {
             neutralize_child(
-                object.get(index, context)?,
+                item,
                 instance_id,
                 context,
                 output,
                 depth + 1,
-                &child_path(path, index as usize),
+                &path,
                 event_handlers,
             )?;
         }
         return Ok(());
     }
+    let start = output.len();
+    neutralize_object(
+        &object,
+        instance_id,
+        context,
+        output,
+        depth,
+        path,
+        event_handlers,
+    )?;
+    // A component's key tells its element from its siblings.
+    if let [NeutralNode::Element { key, .. }] = &mut output[start..]
+        && let Some(outer) = element_key(&object, context)?
+    {
+        *key = Some(outer);
+    }
+    Ok(())
+}
+
+fn neutralize_object(
+    object: &JsObject,
+    instance_id: u64,
+    context: &mut Context,
+    output: &mut Vec<NeutralNode>,
+    depth: usize,
+    path: &str,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<(), JsError> {
     let type_value = object.get(js_string!("type"), context)?;
     let props_value = object.get(js_string!("props"), context)?;
     if type_value
@@ -137,7 +203,7 @@ fn neutralize_child(
     }
     if type_value.is_string() {
         output.push(neutralize_element(
-            &object,
+            object,
             type_value,
             instance_id,
             context,
@@ -267,17 +333,14 @@ fn neutralize_children_value(
     if let Some(object) = value.as_object()
         && object.is_array()
     {
-        let length = object
-            .get(js_string!("length"), context)?
-            .to_length(context)?;
-        for index in 0..length {
+        for (item, path) in array_items(&object, path, context)? {
             neutralize_child(
-                object.get(index, context)?,
+                item,
                 instance_id,
                 context,
                 output,
                 depth,
-                &child_path(path, index as usize),
+                &path,
                 event_handlers,
             )?;
         }
@@ -501,11 +564,7 @@ fn neutralize_element(
             "unsupported host component {type_name:?} in plugin UI"
         )));
     };
-    let key_value = object.get(js_string!("key"), context)?;
-    let key = key_value
-        .as_string()
-        .map(|value| value.to_std_string_escaped())
-        .filter(|_| !key_value.is_null() && !key_value.is_undefined());
+    let key = element_key(object, context)?;
     let props_value = object.get(js_string!("props"), context)?;
     let props_object = props_value
         .as_object()
@@ -792,8 +851,10 @@ fn neutralize_element(
                 let length = data
                     .get(js_string!("length"), context)?
                     .to_length(context)?;
+                let rows = JsArray::new(context)?;
                 for index in 0..length {
                     let item = data.get(index, context)?;
+                    let key = flat_list_key(&props_object, &item, index, context)?;
                     let info = ObjectInitializer::new(context)
                         .property(
                             js_string!("item"),
@@ -808,8 +869,9 @@ fn neutralize_element(
                         .build();
                     let rendered =
                         render_item.call(&JsValue::undefined(), &[info.into()], context)?;
-                    children_values.push(rendered);
+                    rows.push(with_key(rendered, key, context)?, context)?;
                 }
+                children_values.push(rows.into());
             } else {
                 children_values.clear();
             }
@@ -838,6 +900,54 @@ fn neutralize_element(
         events,
         children,
     })
+}
+
+/// The key React Native's `FlatList` gives a row: `keyExtractor`'s, or the item's `key` or `id`.
+fn flat_list_key(
+    props: &JsObject,
+    item: &JsValue,
+    index: u64,
+    context: &mut Context,
+) -> Result<Option<JsValue>, JsError> {
+    let extractor = props.get(js_string!("keyExtractor"), context)?;
+    if let Some(extractor) = extractor.as_callable() {
+        let args = [item.clone(), JsValue::from(index as f64)];
+        let key = extractor.call(&JsValue::undefined(), &args, context)?;
+        return Ok(Some(key.to_string(context)?.into()));
+    }
+    let Some(item) = item.as_object() else {
+        return Ok(None);
+    };
+    for name in [js_string!("key"), js_string!("id")] {
+        let key = item.get(name, context)?;
+        if !key.is_null_or_undefined() {
+            return Ok(Some(key.to_string(context)?.into()));
+        }
+    }
+    Ok(None)
+}
+
+/// The element with `key`; a value that is no element, or no key, leaves it as it is.
+fn with_key(
+    element: JsValue,
+    key: Option<JsValue>,
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let (Some(key), Some(object)) = (key, element.as_object()) else {
+        return Ok(element);
+    };
+    if object.is_array() {
+        return Ok(element);
+    }
+    let type_value = object.get(js_string!("type"), context)?;
+    let props = object.get(js_string!("props"), context)?;
+    let attribute = boa_engine::property::Attribute::all();
+    Ok(ObjectInitializer::new(context)
+        .property(js_string!("type"), type_value, attribute)
+        .property(js_string!("key"), key, attribute)
+        .property(js_string!("props"), props, attribute)
+        .build()
+        .into())
 }
 
 fn register_event_handler(

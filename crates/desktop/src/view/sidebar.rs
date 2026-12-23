@@ -234,26 +234,86 @@ pub(crate) fn nav_row_with_icon(
         )
 }
 
-/// The plugins' sidebar items (upstream `SidebarNavRows`), or `None` when there are none.
-fn nav_rows(state: &State, t: &Theme) -> Option<El> {
-    // Follow installation order. Within a plugin its `addSidebarItem` rows lead, each kind in
-    // registration order.
+/// A plugin's row above the workspace list.
+pub(super) struct NavItem<'a> {
+    /// The key upstream stores the row's order and visibility under.
+    pub key: String,
+    pub title: &'a str,
+    pub visible: bool,
+    plugin_id: &'a str,
+    source: NavSource<'a>,
+}
+
+enum NavSource<'a> {
+    Legacy(&'a paseo_plugin_ui::PluginLegacySidebarItem),
+    Panel(&'a crate::state::PluginWorkspacePanelSnapshot),
+}
+
+/// The plugins' sidebar items in display order, hidden ones included (upstream
+/// `resolveSidebarNavItems`).
+pub(super) fn nav_items(state: &State) -> Vec<NavItem<'_>> {
+    // Without a stored order, follow installation order. Within a plugin its `addSidebarItem`
+    // rows lead, each kind in registration order.
     let legacy = state.plugin_runtime_snapshots.iter().flat_map(|plugin| {
         plugin.sidebar_items.iter().map(|item| {
-            let row = crate::plugin_view::legacy_sidebar_item(state, &plugin.plugin_id, item, t);
-            (&plugin.plugin_id, row)
+            let source = NavSource::Legacy(item);
+            (plugin.plugin_id.as_str(), &item.id, &item.title, source)
         })
     });
-    let items = state
+    let panels = state
         .plugin_surfaces
         .iter()
         .filter(|panel| panel.location == "sidebar")
-        .filter_map(|panel| {
-            let row = crate::plugin_view::sidebar_item(state, panel, t)?;
-            Some((&panel.plugin_id, row))
+        .map(|panel| {
+            let source = NavSource::Panel(panel);
+            (
+                panel.plugin_id.as_str(),
+                &panel.panel_id,
+                &panel.title,
+                source,
+            )
         });
-    let mut rows: Vec<_> = legacy.chain(items).collect();
-    rows.sort_by_key(|(id, _)| state.plugins.iter().position(|p| p.id == **id));
+    let stored = &state.settings.sidebar_nav_items;
+    let mut items: Vec<_> = legacy
+        .chain(panels)
+        .map(|(plugin_id, id, title, source)| {
+            let key = format!("plugin:{plugin_id}:{id}");
+            let visible = stored
+                .iter()
+                .find(|item| item.key == key)
+                .is_none_or(|item| item.visible);
+            NavItem {
+                key,
+                title,
+                visible,
+                plugin_id,
+                source,
+            }
+        })
+        .collect();
+    items.sort_by_key(|item| {
+        let place = stored.iter().position(|stored| stored.key == item.key);
+        let installed = state.plugins.iter().position(|p| p.id == item.plugin_id);
+        (place.unwrap_or(usize::MAX), installed)
+    });
+    items
+}
+
+/// The plugins' sidebar items (upstream `SidebarNavRows`), or `None` when there are none.
+fn nav_rows(state: &State, t: &Theme) -> Option<El> {
+    let rows: Vec<_> = nav_items(state)
+        .into_iter()
+        .filter(|item| item.visible)
+        .filter_map(|item| match item.source {
+            NavSource::Legacy(source) => Some(crate::plugin_view::legacy_sidebar_item(
+                state,
+                item.plugin_id,
+                source,
+                t,
+            )),
+            NavSource::Panel(panel) => crate::plugin_view::sidebar_item(state, panel, t),
+        })
+        .collect();
     (!rows.is_empty()).then(|| {
         col()
             .key("sidebar-nav")
@@ -261,7 +321,7 @@ fn nav_rows(state: &State, t: &Theme) -> Option<El> {
             .px(8.0)
             .pb(6.0)
             .gap(2.0)
-            .children(rows.into_iter().map(|(_, row)| row))
+            .children(rows)
     })
 }
 

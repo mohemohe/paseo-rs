@@ -3706,6 +3706,41 @@ fn legacy_plugin_sidebar_items_open_their_surface() {
     let row = |id: &str| format!("sidebar-plugin-greeting-example-{id}");
     assert_eq!(rows, [row("limits"), row("history"), row("greeting")]);
 
+    // Settings orders and hides the rows; a stopped plugin's entry keeps its place.
+    let stored = |key: &str, visible| crate::preferences::SidebarFooterItem {
+        key: key.into(),
+        visible,
+    };
+    let mut state = std::mem::take(&mut rt.state);
+    state.settings.sidebar_nav_items = vec![stored("plugin:gone:x", false)];
+    crate::state::open_settings(&mut state);
+    crate::state::select_settings_section(&mut state, crate::state::SettingsSection::Sidebar);
+    rt = Runtime::new(
+        state,
+        crate::view,
+        (1280.0, 2400.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    rt.click("sidebar-nav-move-up-plugin:greeting-example:history");
+    rt.click("sidebar-nav-toggle-plugin:greeting-example:limits");
+    assert_eq!(
+        rt.state.settings.sidebar_nav_items,
+        [
+            stored("plugin:gone:x", false),
+            stored("plugin:greeting-example:history", true),
+            stored("plugin:greeting-example:limits", false),
+            stored("plugin:greeting-example:greeting", true),
+        ]
+    );
+    rt.update(|state, _| state.page = Page::History);
+    rt.frame(0.016);
+    assert!(rt.find(&row("limits")).is_none());
+    let place = |rt: &Runtime<State>, id: &str| rt.find(&row(id)).unwrap().1;
+    assert!(place(&rt, "history") < place(&rt, "greeting"));
+    rt.update(|state, _| state.settings.sidebar_nav_items.clear());
+    rt.frame(0.016);
+
     let title = |rt: &mut Runtime<State>| {
         rt.elements()
             .into_iter()

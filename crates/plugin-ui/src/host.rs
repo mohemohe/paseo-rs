@@ -2526,8 +2526,72 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
                     return this._transform;
                 }
             }
-            // The desktop reports presses only, so a responder never becomes active.
-            const PanResponder = { create() { return { panHandlers: {} }; } };
+            // The desktop reports a view's own pointer gesture: "down", "move", "up" and "cancel"
+            // in window points. One responder claims it, as nothing else competes for it.
+            // The one pointer's gesture outlives a responder that a render creates anew.
+            const gesture = {
+                stateID: 0, moveX: 0, moveY: 0, x0: 0, y0: 0, dx: 0, dy: 0, vx: 0, vy: 0,
+                numberActiveTouches: 0,
+            };
+            let active = false;
+            let last = 0;
+            const PanResponder = {
+                create(config) {
+                    const onPanGesture = ({ gesture: phase, x, y, localX, localY }) => {
+                        const now = Date.now();
+                        const nativeEvent = {
+                            pageX: x, pageY: y, locationX: localX, locationY: localY,
+                            timestamp: now, touches: [], changedTouches: [],
+                        };
+                        const event = { nativeEvent, preventDefault() {}, stopPropagation() {}, persist() {} };
+                        const ask = (name) => typeof config[name] === "function" && !!config[name](event, gesture);
+                        const tell = (name) => { if (typeof config[name] === "function") config[name](event, gesture); };
+                        const start = () => Object.assign(gesture, { x0: x, y0: y, dx: 0, dy: 0, vx: 0, vy: 0 });
+                        const grant = () => {
+                            active = true;
+                            start();
+                            tell("onPanResponderGrant");
+                        };
+                        if (phase === "down") {
+                            active = false;
+                            start();
+                            Object.assign(gesture, {
+                                stateID: Math.random(), moveX: x, moveY: y, numberActiveTouches: 1,
+                            });
+                            if (ask("onStartShouldSetPanResponderCapture") || ask("onStartShouldSetPanResponder")) {
+                                grant();
+                                tell("onPanResponderStart");
+                            }
+                        } else if (phase === "move") {
+                            const elapsed = Math.max(now - last, 1);
+                            const [dx, dy] = [x - gesture.x0, y - gesture.y0];
+                            Object.assign(gesture, {
+                                moveX: x, moveY: y, dx, dy,
+                                vx: (dx - gesture.dx) / elapsed, vy: (dy - gesture.dy) / elapsed,
+                            });
+                            if (active) tell("onPanResponderMove");
+                            else if (ask("onMoveShouldSetPanResponderCapture") || ask("onMoveShouldSetPanResponder")) grant();
+                        } else {
+                            gesture.numberActiveTouches = 0;
+                            if (active) {
+                                active = false;
+                                tell("onPanResponderEnd");
+                                tell(phase === "up" ? "onPanResponderRelease" : "onPanResponderTerminate");
+                            }
+                        }
+                        last = now;
+                        requestRender();
+                    };
+                    return { panHandlers: { onPanGesture }, getInteractionHandle: () => null };
+                },
+            };
+            const setAnimated = (mapping, value) => {
+                if (mapping instanceof AnimatedValue) {
+                    if (typeof value === "number") mapping.setValue(value);
+                } else if (mapping && typeof mapping === "object") {
+                    for (const key of Object.keys(mapping)) setAnimated(mapping[key], value?.[key]);
+                }
+            };
             function runAnimation(value, config) {
                 if (value instanceof AnimatedValue && config && typeof config.toValue === "number") {
                     value.setValue(config.toValue);
@@ -2593,7 +2657,12 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
                         stop() { if (animation && animation.stop) animation.stop(); },
                     };
                 },
-                event() { return () => {}; },
+                event(mappings, config) {
+                    return (...args) => {
+                        setAnimated(mappings, args);
+                        if (typeof config?.listener === "function") config.listener(...args);
+                    };
+                },
                 add(value, animation) { return { start(cb) { animation.start(cb); }, stop() { animation.stop(); } }; },
                 divide(value, animation) { return animation; },
                 multiply(value, animation) { return animation; },

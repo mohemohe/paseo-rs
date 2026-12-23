@@ -760,6 +760,13 @@ impl SidebarFooterItem {
         })
     }
 
+    /// One invalid entry drops the whole list, as upstream's schema does.
+    fn parse_list(v: &Value) -> Vec<Self> {
+        v.as_array()
+            .and_then(|items| items.iter().map(Self::parse).collect())
+            .unwrap_or_default()
+    }
+
     fn to_json(&self) -> Value {
         json!({"key":self.key,"visible":self.visible})
     }
@@ -927,6 +934,8 @@ pub struct AppSettings {
     /// Plugin row badges by `<plugin>/<item>`. One that was never toggled shows.
     pub sidebar_plugin_row_badge_items: BTreeMap<String, bool>,
     pub sidebar_footer_items: Vec<SidebarFooterItem>,
+    /// The order and visibility of the rows above the workspace list, as upstream stores them.
+    pub sidebar_nav_items: Vec<SidebarFooterItem>,
 }
 
 impl Default for AppSettings {
@@ -977,10 +986,8 @@ impl AppSettings {
                 .flatten()
                 .filter_map(|(key, shown)| Some((key.clone(), shown.as_bool()?)))
                 .collect(),
-            sidebar_footer_items: v["sidebarFooterItems"]
-                .as_array()
-                .and_then(|a| a.iter().map(SidebarFooterItem::parse).collect())
-                .unwrap_or_default(),
+            sidebar_footer_items: SidebarFooterItem::parse_list(&v["sidebarFooterItems"]),
+            sidebar_nav_items: SidebarFooterItem::parse_list(&v["sidebarNavItems"]),
         };
         settings.sanitize();
         settings
@@ -1019,6 +1026,7 @@ impl AppSettings {
             },
             "sidebarPluginRowBadgeItems": self.sidebar_plugin_row_badge_items,
             "sidebarFooterItems": self.sidebar_footer_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
+            "sidebarNavItems": self.sidebar_nav_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
         })
     }
 
@@ -1048,6 +1056,28 @@ impl AppSettings {
         self.code_font_size = size(self.code_font_size, 12., 9., 22.);
         self.mono_font_family = sanitize_font_family(&self.mono_font_family).unwrap_or_default();
     }
+    /// Stores the shown rows' order. Rows that are not available now, such as those of a plugin
+    /// that is not running, keep their places (upstream `toPreferences`).
+    pub(crate) fn set_sidebar_nav_items(&mut self, items: Vec<SidebarFooterItem>) {
+        let available: std::collections::HashSet<_> =
+            items.iter().map(|item| item.key.clone()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut remaining = items.into_iter();
+        let mut next = Vec::new();
+        for item in std::mem::take(&mut self.sidebar_nav_items) {
+            if !seen.insert(item.key.clone()) {
+                continue;
+            }
+            if available.contains(&item.key) {
+                next.extend(remaining.next());
+            } else {
+                next.push(item);
+            }
+        }
+        next.extend(remaining);
+        self.sidebar_nav_items = next;
+    }
+
     pub fn usage_in_sidebar(&self) -> bool {
         !self
             .sidebar_footer_items

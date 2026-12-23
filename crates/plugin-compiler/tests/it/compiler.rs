@@ -308,14 +308,19 @@ fn resolves_dotted_names_and_explicit_mjs() {
     let temporary = write_plugin(&[
         (
             "index.client.ts",
-            "import { a } from './client/notes.client'; import { b } from './client/util.mjs';\nexport default () => a + b;\n",
+            "import { a } from './client/notes.client'; import { b } from './client/util.mjs'; import { c } from './client/old.cjs';\nexport default () => a + b + c;\n",
         ),
         ("client/notes.client.ts", "export const a = 1;\n"),
         ("client/util.mjs", "export const b = 2;\n"),
+        ("client/old.cts", "export const c: number = 3;\n"),
     ]);
     let compiled = compile_test_plugin(&temporary).unwrap();
     let modules = &compiled.client.as_ref().unwrap().modules;
-    for module in ["client/notes.client.ts", "client/util.mjs"] {
+    for module in [
+        "client/notes.client.ts",
+        "client/util.mjs",
+        "client/old.cts",
+    ] {
         assert!(
             modules.contains_key(&ModuleSpecifier::Local(module.to_owned())),
             "{module}"

@@ -1519,13 +1519,16 @@ impl SupervisorState {
         let Some(runtime) = entry.runtime.as_ref() else {
             return;
         };
+        // A render can land between an event and its delivery: a pill's label ticks, a gesture
+        // moves its card, a sidebar drains its startup contributions. The runtime keeps an
+        // unchanged control's handler ID across renders, but never across remounts.
+        let shown = |tree: &NeutralUiTree| revision <= tree.revision;
         if let Some(row) = entry.timeline.values_mut().find(|row| {
             row.tree.as_ref().is_some_and(|tree| {
-                tree.panel_id == panel_id
-                    && tree.revision == revision
-                    && node_has_handler(&tree.root, handler_id)
+                tree.panel_id == panel_id && shown(tree) && node_has_handler(&tree.root, handler_id)
             })
         }) {
+            let revision = row.tree.as_ref().map_or(revision, |tree| tree.revision);
             if let Ok(tree) = runtime.dispatch_ui_event_with_payload(revision, handler_id, payload)
             {
                 row.tree = Some(Arc::new(tree));
@@ -1534,10 +1537,9 @@ impl SupervisorState {
             return;
         }
         if let Some(badge) = entry.row_badges.values_mut().flatten().find(|tree| {
-            tree.panel_id == panel_id
-                && tree.revision == revision
-                && node_has_handler(&tree.root, handler_id)
+            tree.panel_id == panel_id && shown(tree) && node_has_handler(&tree.root, handler_id)
         }) {
+            let revision = badge.revision;
             if let Ok(tree) = runtime.dispatch_ui_event_with_payload(revision, handler_id, payload)
             {
                 *badge = Arc::new(tree);
@@ -1545,12 +1547,8 @@ impl SupervisorState {
             self.emit_snapshot();
             return;
         }
-        // A pill's label can tick between the press and its delivery. An unchanged control keeps
-        // its handler ID across those renders.
         if let Some(surface) = entry.composer.values_mut().flatten().find(|tree| {
-            tree.panel_id == panel_id
-                && revision <= tree.revision
-                && node_has_handler(&tree.root, handler_id)
+            tree.panel_id == panel_id && shown(tree) && node_has_handler(&tree.root, handler_id)
         }) {
             let revision = surface.revision;
             if let Ok(tree) = runtime.dispatch_ui_event_with_payload(revision, handler_id, payload)
@@ -1560,16 +1558,13 @@ impl SupervisorState {
             self.emit_snapshot();
             return;
         }
-        // Draining startup contributions can re-render the sidebar after its first
-        // snapshot was published. The runtime retains an unchanged control's handler
-        // ID across renders, but never across remounts. Resolve that ID only once.
+        // Resolve the ID only once.
         let Some((key, panel)) = entry.panels.iter_mut().find(|(_, panel)| {
             panel.panel_id == panel_id
-                && panel.tree.as_ref().is_some_and(|tree| {
-                    (tree.revision == revision
-                        || (panel.location == "sidebar" && revision < tree.revision))
-                        && node_has_handler(&tree.root, handler_id)
-                })
+                && panel
+                    .tree
+                    .as_ref()
+                    .is_some_and(|tree| shown(tree) && node_has_handler(&tree.root, handler_id))
         }) else {
             return;
         };

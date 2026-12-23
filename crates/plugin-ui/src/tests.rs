@@ -5549,6 +5549,11 @@ fn dates_follow_the_requested_locale_and_options() {
                     date.toLocaleDateString("en-GB"),
                     new Date(0).toLocaleTimeString("en-US", { timeZone: "UTC", timeZoneName: "short" }),
                     new Date(NaN).toLocaleString(),
+                    new Date(0).toLocaleString("en-US", { timeZone: "America/New_York", timeZoneName: "short" }),
+                    new Date(Date.UTC(2026, 6, 1)).toLocaleString("ja", { timeZone: "Asia/Kolkata", timeZoneName: "short" }),
+                    new Date(0).toLocaleTimeString("ja", { timeZone: "Asia/Seoul", timeZoneName: "short" }),
+                    new Date(0).toLocaleTimeString("en-US", { timeZone: "America/New_York", timeZoneName: "shortOffset" }),
+                    new Date(0).toLocaleTimeString("ja", { timeZone: "Asia/Tokyo", timeZoneName: "longOffset" }),
                 ].join("|"));
             } });
             return () => {};
@@ -5558,20 +5563,24 @@ fn dates_follow_the_requested_locale_and_options() {
     let tree = runtime.render_workspace_panel("dates", input()).unwrap();
     assert_eq!(
         texts(&tree).concat(),
-        "12/25/2026, 2:05:09 PM|Dec 25|2:05 PM|2026年12月25日金曜日 14:05|25/12/2026|12:00:00 AM UTC|Invalid Date"
+        "12/25/2026, 2:05:09 PM|Dec 25|2:05 PM|2026年12月25日金曜日 14:05|25/12/2026|12:00:00 AM UTC|Invalid Date|12/31/1969, 7:00:00 PM EST|2026/7/1 5:30:00 GMT+5:30|9:00:00 GMT+9|7:00:00 PM GMT-5|9:00:00 GMT+09:00"
     );
     runtime.shutdown().unwrap();
 }
 
 #[test]
-fn animated_xy_values_drive_transforms_and_pan_responder_is_inert() {
+fn animated_xy_values_drive_transforms_and_follow_a_pan_gesture() {
     let runtime = start_synthetic(
         r#"import { createElement as h, useMemo, useRef } from "react";
         import { Animated, PanResponder, Pressable, View } from "react-native";
         export default client => {
             client.addWorkspacePanel({ id: "drag", title: "Drag", Component() {
                 const drag = useRef(new Animated.ValueXY()).current;
-                const pan = useMemo(() => PanResponder.create({ onPanResponderMove() {} }), []);
+                const pan = PanResponder.create({
+                    onMoveShouldSetPanResponder: (_, { dx }) => dx > 2,
+                    onPanResponderMove: Animated.event([null, { dx: drag.x, dy: drag.y }]),
+                    onPanResponderRelease: (_, { dx, dy }) => console.error(`released ${dx},${dy}`),
+                });
                 const style = useMemo(() => ({ transform: drag.getTranslateTransform() }), []);
                 const move = () => {
                     const seen = [];
@@ -5581,8 +5590,11 @@ fn animated_xy_values_drive_transforms_and_pan_responder_is_inert() {
                     drag.setValue({ x: 5, y: 6 });
                     console.error(seen.join(" "));
                 };
+                // The dragged card changes places on the way, as a sortable list's does.
+                const other = h(View, { key: "other" });
+                const card = h(Animated.View, { ...pan.panHandlers, key: "card", style });
                 return h(View, {},
-                    h(Animated.View, { ...pan.panHandlers, key: "card", style }),
+                    ...(drag.x._value > 2 && drag.x._value < 5 ? [other, card] : [card, other]),
                     h(Pressable, { accessibilityRole: "button", accessibilityLabel: "Move", onPress: move }));
             } });
             return () => {};
@@ -5609,7 +5621,89 @@ fn animated_xy_values_drive_transforms_and_pan_responder_is_inert() {
     assert!(runtime.drain_events().iter().any(
         |event| matches!(event, PluginUiEvent::Console { message, .. } if message == "3,0 3,4")
     ));
+    // Every phase reaches the handler the gesture began with, through the renders it causes.
+    let handler = nodes(&tree)
+        .into_iter()
+        .find_map(|node| match node {
+            NeutralNode::Element { events, .. } => events.get(crate::PAN_GESTURE_EVENT).copied(),
+            _ => None,
+        })
+        .unwrap();
+    let mut tree = tree;
+    for (phase, x, y) in [
+        ("down", 10, 10),
+        ("move", 11, 10),
+        ("move", 13, 10),
+        ("move", 20, 14),
+        ("up", 20, 14),
+    ] {
+        let payload = json!({"gesture": phase, "x": x, "y": y, "localX": 0, "localY": 0});
+        tree = runtime
+            .dispatch_ui_event_with_payload(tree.revision, handler, Some(payload))
+            .unwrap();
+    }
+    assert_eq!(transform(&tree)[0]["translateX"].as_f64(), Some(7.0));
+    assert_eq!(transform(&tree)[1]["translateY"].as_f64(), Some(4.0));
+    assert!(runtime.drain_events().iter().any(
+        |event| matches!(event, PluginUiEvent::Console { message, .. } if message == "released 7,4")
+    ));
     runtime.shutdown().unwrap();
+}
+
+#[test]
+fn keyed_components_keep_their_hooks_and_gesture_when_they_change_places() {
+    // `FlatList` keys its rows itself.
+    for list in [
+        "h(\"View\", null, items.map(item => row({ item })))",
+        "h(FlatList, { data: items, renderItem: row, keyExtractor: item => item })",
+    ] {
+        let source = r#"import { createElement as h, useRef, useState } from "react";
+        import { FlatList, PanResponder, Pressable, Text } from "react-native";
+        export default client => {
+            const Row = ({ item, items, swap }) => {
+                const first = useRef(item).current;
+                const pan = useRef(PanResponder.create({
+                    onStartShouldSetPanResponder: () => true,
+                    onPanResponderMove: swap,
+                    onPanResponderRelease: () => console.error(`released ${first}`),
+                })).current;
+                return h(Pressable, { ...pan.panHandlers, accessibilityRole: "button", accessibilityLabel: first,
+                    onPress: () => console.error(`pressed ${first}`), style: { opacity: items[0] === "a" ? 1 : 0.5 } }, h(Text, null, `${item}:${first}`));
+            };
+            client.addWorkspacePanel({ id: "rows", title: "Rows", Component() {
+                const [items, setItems] = useState(["a", "b"]);
+                const swap = () => setItems(["b", "a"]);
+                const row = ({ item }) => h(Row, { key: item, item, items, swap });
+                return LIST;
+            } });
+            return () => {};
+        }"#;
+        let runtime = start_synthetic(&source.replace("LIST", list)).unwrap();
+        let mut tree = runtime.render_workspace_panel("rows", input()).unwrap();
+        assert_eq!(texts(&tree), ["a:a", "b:b"]);
+        let handler = nodes(&tree)
+            .into_iter()
+            .find_map(|node| match node {
+                NeutralNode::Element { events, .. } => {
+                    events.get(crate::PAN_GESTURE_EVENT).copied()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let press = labeled_press_handler(&tree, "a");
+        for (phase, y) in [("down", 10), ("move", 40), ("up", 40)] {
+            let payload = json!({"gesture": phase, "x": 5, "y": y, "localX": 0, "localY": 0});
+            tree = runtime
+                .dispatch_ui_event_with_payload(tree.revision, handler, Some(payload))
+                .unwrap();
+        }
+        assert_eq!(texts(&tree), ["b:b", "a:a"]);
+        assert_eq!(labeled_press_handler(&tree, "a"), press);
+        assert!(runtime.drain_events().iter().any(
+        |event| matches!(event, PluginUiEvent::Console { message, .. } if message == "released a")
+    ));
+        runtime.shutdown().unwrap();
+    }
 }
 
 #[test]

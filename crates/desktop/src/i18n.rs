@@ -1056,6 +1056,7 @@ static EN: &[(&str, &str)] = &[
     ("プロンプトのプレビューなし", "No prompt preview"),
     ("プロンプトを入力してください", "Enter a prompt"),
     ("プロンプト間を移動するためのアウトラインを表示します", "Show an outline for jumping between prompts"),
+    ("ヘッダー", "Header"),
     ("ヘッダーが不正です", "Invalid header"),
     ("ヘルプ", "Help"),
     ("ヘルプとサポート", "Help and support"),
