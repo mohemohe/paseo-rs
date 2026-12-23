@@ -716,7 +716,10 @@ impl AgentService {
     ) -> Result<(QueuedSendReceipt, AgentStatus), String> {
         let target = &request.agent_id;
         let record = load_agent_record(&self.inner, target).await?;
-        check_visible_agent(target, Some(&record), None)?;
+        // The message brings an archived agent back.
+        if record.internal == Some(true) {
+            return Err(format!("Unknown agent '{target}'"));
+        }
         let Some(caller) = request.source_agent_id.as_ref() else {
             // A top-level prompt is a direct client turn, not an agent queue entry.
             let behavior = request
@@ -728,7 +731,7 @@ impl AgentService {
                     SendAgentError::Rejected(message) => message,
                     SendAgentError::Resume(error) => error.client_message(),
                 })?;
-            let commands = ensure_agent_session(self.inner.clone(), target)
+            let commands = resume::session_for_message(self.inner.clone(), target)
                 .await
                 .map_err(|e| e.client_message())?;
             let previous = steering_turn(&self.inner, target).await;

@@ -250,13 +250,15 @@ async fn a_message_that_cannot_join_the_turn_replaces_it() {
     ] {
         assert_eq!(turn_event(&mut client).await, event(kind, turn));
     }
+    // What still waits when the agent is archived does not bring it back.
+    send(&mut client, "too late", "queue").await;
     client
-        .send_session(json!({"type": "cancel_agent_request", "requestId": "stop", "agentId": id}))
+        .request(
+            json!({"type": "archive_agent_request", "agentId": id}),
+            "agent_archived",
+        )
         .await;
-    assert_eq!(
-        turn_event(&mut client).await,
-        event("turn_canceled", "turn-6")
-    );
+    send(&mut client, "back", "steer").await;
 
     let requests: Vec<Value> = fs::read_to_string(&log)
         .unwrap()
@@ -288,6 +290,7 @@ async fn a_message_that_cannot_join_the_turn_replaces_it() {
             ["turn/steer", "goes in"],
             ["thread/compact/start", ""],
             ["turn/start", "after it"],
+            ["turn/start", "back"],
         ])
     );
     daemon.shutdown().await.unwrap();

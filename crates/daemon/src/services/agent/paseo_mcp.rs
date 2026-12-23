@@ -47,6 +47,14 @@ pub(super) async fn open(
     mcp.plugin_tools.open(record, reason, capabilities).await
 }
 
+/// Whether the plugins changed in a way that only a new launch of the agent's provider shows.
+pub(super) async fn launch_is_stale(inner: &AgentServiceInner, agent_id: &str) -> bool {
+    match inner.paseo_mcp.get() {
+        Some(mcp) => mcp.plugin_tools.is_stale(mcp, agent_id).await,
+        None => false,
+    }
+}
+
 /// Drops what the plugins attached to an agent whose launch failed.
 pub(super) async fn launch_failed(inner: &AgentServiceInner, agent_id: &str) {
     if let Some(mcp) = inner.paseo_mcp.get() {

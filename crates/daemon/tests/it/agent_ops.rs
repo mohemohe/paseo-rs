@@ -269,6 +269,10 @@ async fn only_refresh_keeps_agent_unarchived_after_failed_reload() {
     };
     let handle = f.prompt("first").await["persistence"].clone();
     let stamp = f.archive().await;
+    f.daemon.shutdown().await.unwrap();
+    configure(f.home.path(), &f.home.path().join("missing-claude"));
+    f.daemon = start(f.home.path()).await;
+    f.client = Client::connect(&f.daemon, None).await;
     let ack = f
         .client
         .request(
@@ -277,10 +281,6 @@ async fn only_refresh_keeps_agent_unarchived_after_failed_reload() {
         )
         .await;
     assert_eq!(ack["accepted"], false);
-    f.daemon.shutdown().await.unwrap();
-    configure(f.home.path(), &f.home.path().join("missing-claude"));
-    f.daemon = start(f.home.path()).await;
-    f.client = Client::connect(&f.daemon, None).await;
     let reply = f
         .client
         .request(

@@ -68,6 +68,10 @@ async fn install(f: &mut Fixture, id: &str, code: &str) {
 }
 
 async fn http_lists_echo(f: &Fixture, query: &str) -> bool {
+    http_tools(f, query).await.iter().any(|t| t == "echo_note")
+}
+
+async fn http_tools(f: &Fixture, query: &str) -> Vec<String> {
     let addr = f.daemon.local_addr();
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     let request = format!(
@@ -88,7 +92,21 @@ async fn http_lists_echo(f: &Fixture, query: &str) -> bool {
         .as_array()
         .unwrap()
         .iter()
-        .any(|t| t["name"] == "echo_note")
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The next message starts the provider again, which reports what the plugins got wrong.
+async fn reports(f: &mut Fixture, id: &str, expected: &str) {
+    let sent = f
+        .client
+        .request(
+            json!({"type":"send_agent_message_request","agentId":id,"text":"go on"}),
+            "send_agent_message_response",
+        )
+        .await;
+    let error = sent["error"].as_str().unwrap_or_default();
+    assert!(error.contains(expected), "{sent}");
 }
 
 #[tokio::test]
@@ -168,16 +186,17 @@ async fn a_tool_named_like_a_paseo_tool_fails_the_launch() {
 }
 
 #[tokio::test]
-async fn refresh_keeps_siblings_of_reserved_tools() {
+async fn a_running_agent_gets_no_tools_of_a_plugin_with_a_reserved_one() {
     let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true}))).await;
     install(&mut f, "agent-test", &with_tools(r#"["list_agents"]"#)).await;
     let id = f.id.clone();
-    let names = f.relist_tools(&id).await;
-    assert!(names.iter().any(|name| name == "echo_note"));
+    let names = http_tools(&f, &format!("?callerAgentId={id}")).await;
+    assert!(names.iter().all(|name| name != "echo_note"));
     assert_eq!(
         names.iter().filter(|name| *name == "list_agents").count(),
         1
     );
+    reports(&mut f, &id, "collides with Paseo tool list_agents").await;
     f.shutdown().await;
 }
 
@@ -250,10 +269,10 @@ async fn refresh_keeps_live_owner() {
     let id = f.create_agent().await;
     let other = with_tools(r#"["extra_note"]"#).replace("note=", "other=");
     install(&mut f, "aaa-test", &other).await;
-    let names = f.relist_tools(&id).await;
-    assert!(names.iter().any(|name| name == "extra_note"));
-    let echo = f.call_tool(&id, "echo_note", json!({"note":"hello"})).await;
-    assert_eq!(echo["structuredContent"]["reason"], "create", "{echo}");
+    let names = http_tools(&f, &format!("?callerAgentId={id}")).await;
+    assert!(names.iter().all(|name| name != "extra_note"));
+    assert!(names.iter().any(|name| name == "echo_note"));
+    reports(&mut f, &id, "echo_note from plugin agent-test collides").await;
     f.shutdown().await;
 }
 

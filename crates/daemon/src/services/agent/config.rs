@@ -937,6 +937,29 @@ pub(super) async fn restart_needed(inner: &AgentServiceInner, agent_id: &str) ->
         .is_some_and(|live| live.restart_needed)
 }
 
+/// Whether the plugins changed what the provider starts with, and nothing else would stop with
+/// it (upstream `needsPluginSessionReload`). Work in the background delays the restart.
+async fn plugins_need_restart(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    session: &ProviderSession,
+) -> bool {
+    if !super::paseo_mcp::launch_is_stale(inner, agent_id).await {
+        return false;
+    }
+    let (children, working) = {
+        let state = inner.state.lock().await;
+        let live = state.live.get(agent_id);
+        let working = live
+            .and_then(|live| live.background.summary())
+            .is_some_and(|work| work.count > 0);
+        (state.children.clone(), working)
+    };
+    !working
+        && !children.lock().await.has_running(agent_id)
+        && session.confirm_can_stop_runtime().await
+}
+
 /// Relaunches the session actor's Claude process when a config change needs it (upstream
 /// `queryRestartNeeded`), resuming its conversation, before the next prompt starts a turn.
 pub(super) async fn relaunch_if_needed(
@@ -945,7 +968,8 @@ pub(super) async fn relaunch_if_needed(
     session: &mut ProviderSession,
 ) -> Result<(), String> {
     if matches!(session.process_state(), ClaudeProcessState::InTurn { .. })
-        || !restart_needed(&inner, agent_id).await
+        || !(restart_needed(&inner, agent_id).await
+            || plugins_need_restart(&inner, agent_id, session).await)
     {
         return Ok(());
     }
@@ -972,7 +996,7 @@ pub(super) async fn relaunch(
                 .or_else(|| stored_provider_handle(&record).map(|h| h.session_id.clone()))
         };
         let _ = retire_provider(inner.clone(), agent_id, session).await;
-        let relaunched = resume_non_claude(&inner, &record, resume_id).await?;
+        let relaunched = resume_non_claude(&inner, &record, resume_id, "refresh").await?;
         *session = relaunched;
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.runtime_opened_at = crate::router::unix_time_ms();

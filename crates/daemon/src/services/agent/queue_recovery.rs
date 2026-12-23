@@ -86,20 +86,6 @@ impl AgentService {
             if rows.iter().all(|row| row.held) {
                 continue;
             }
-            // Only explicit unarchive requests survived the archive filter.
-            if archived {
-                let storage = inner.storage.clone();
-                let recipient = id.clone();
-                tokio::task::spawn_blocking(move || {
-                    storage.update_with(&recipient, |record| {
-                        record.archived_at = StoredOptionalNullable::Null;
-                        record.updated_at = iso8601_utc_now();
-                    })
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(io_error_message)?;
-            }
             claims.push(claim_agent_queue(inner, &id));
         }
         let retries = messaging::restore(inner, &queued, &mut claims).await?;

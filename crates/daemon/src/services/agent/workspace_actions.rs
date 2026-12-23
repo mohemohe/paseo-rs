@@ -967,6 +967,13 @@ impl AgentService {
             && !defer_publication
         {
             if archive {
+                // What waited for the agent must not bring it back.
+                let cleared = queue_sync::mutate(inner, &record.id, |store, recipient| {
+                    store.clear_recipient(recipient)
+                });
+                if let Err(error) = cleared.await {
+                    tracing::warn!(%error, agent_id = %record.id, "Failed to clear the queue of an archived agent");
+                }
                 plugin_events::archived(inner, &record);
                 // Best effort: it only reports what failed.
                 let _ = provider_archive::sync(inner, &record, true).await;

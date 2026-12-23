@@ -1,7 +1,7 @@
 use super::{ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope};
 use crate::services::plugin::{
-    AgentLaunch, AgentOpenRequest, AgentOpening, AgentToolResult, PluginAgentTools,
-    PluginHookAgent, PluginService, SessionCapabilities,
+    AgentLaunch, AgentOpenRequest, AgentOpening, AgentToolDescriptor, AgentToolResult,
+    PluginAgentTools, PluginHookAgent, PluginService, SessionCapabilities,
 };
 use paseo_core::agent_storage::StoredAgentRecord;
 use serde_json::{Value, json};
@@ -23,6 +23,16 @@ struct Session {
     facts: AgentOpenRequest,
     attachments: Vec<PluginAgentTools>,
     tools: Vec<Arc<PluginTool>>,
+    /// What the running provider was launched with.
+    launched: Option<Contract>,
+}
+
+/// What the plugins ask of a launch. A session runs with it until its provider starts again.
+#[derive(PartialEq)]
+struct Contract {
+    launch: AgentLaunch,
+    servers: BTreeMap<String, Value>,
+    tools: Vec<(String, AgentToolDescriptor)>,
 }
 
 /// How to launch an agent once the plugins saw it.
@@ -115,27 +125,28 @@ impl Session {
         let mut replayed = HashSet::new();
         let mut request = self.facts.clone();
         for (plugin_id, instance) in providers {
-            if let Some(i) = old
-                .iter()
-                .position(|p| p.plugin_id == plugin_id && p.instance == instance)
-            {
+            if let Some(i) = old.iter().position(|p| {
+                p.plugin_id == plugin_id && p.instance == instance && p.input == request.launch
+            }) {
                 let kept = old.swap_remove(i);
                 request.launch = kept.opening.launch.clone();
                 self.attachments.push(kept);
                 continue;
             }
-            if self.facts.reason == "refresh" {
+            if keep_going {
                 replayed.insert(self.attachments.len());
             }
             let opened = service
                 .open_agent_tools(&plugin_id, instance, &request)
                 .await
                 .map_err(|error| format!("Plugin {plugin_id} agent.open.before failed: {error}"));
+            let input = request.launch.clone();
+            let failed = opened.is_err();
             let opening = match opened {
                 Err(error) if keep_going => {
                     eprintln!("{error}");
                     AgentOpening {
-                        launch: request.launch.clone(),
+                        launch: input.clone(),
                         ..Default::default()
                     }
                 }
@@ -146,7 +157,9 @@ impl Session {
             self.attachments.push(PluginAgentTools {
                 plugin_id,
                 instance,
+                input,
                 opening,
+                failed,
             });
         }
         if !replayed.is_empty() {
@@ -186,22 +199,41 @@ impl Session {
             if !replayed.contains(&i) {
                 continue;
             }
-            plugin.opening.tools.retain(|tool| {
-                let conflict = RESERVED.contains(tool.name.as_str())
+            // It keeps no tools at all. The next launch reports the collision.
+            let conflict = plugin.opening.tools.iter().find(|tool| {
+                RESERVED.contains(tool.name.as_str())
                     || taken.contains(&tool.name)
                     || retained
                         .get(&tool.name)
-                        .is_some_and(|owner| owner != &plugin.plugin_id);
-                if conflict {
-                    eprintln!(
-                        "Refreshed plugin {} collides on agent tool {}",
-                        plugin.plugin_id, tool.name
-                    );
-                }
-                !conflict
+                        .is_some_and(|owner| owner != &plugin.plugin_id)
             });
+            if let Some(tool) = conflict {
+                eprintln!(
+                    "Refreshed plugin {} collides on agent tool {}",
+                    plugin.plugin_id, tool.name
+                );
+                plugin.opening.tools.clear();
+                plugin.failed = true;
+            }
             taken.extend(plugin.opening.tools.iter().map(|tool| tool.name.clone()));
         }
+    }
+
+    fn contract(&self) -> Option<Contract> {
+        let PluginLaunch { launch, servers } = self.launch().ok()?;
+        let tools = self.attachments.iter().flat_map(|plugin| {
+            let id = &plugin.plugin_id;
+            let tools = plugin.opening.tools.iter();
+            tools.map(move |tool| (id.clone(), tool.clone()))
+        });
+        Some(Contract {
+            launch,
+            servers: servers
+                .into_iter()
+                .map(|(name, (_, server))| (name, server))
+                .collect(),
+            tools: tools.collect(),
+        })
     }
 
     /// What the opened plugins ask of the provider launch.
@@ -261,6 +293,7 @@ impl Registry {
             facts: facts(record, reason, capabilities, base.launch),
             attachments: vec![],
             tools: vec![],
+            launched: None,
         };
         let opened = session
             .sync(&service, service.agent_tool_providers(), false)
@@ -268,6 +301,7 @@ impl Registry {
             .and_then(|()| session.launch());
         match opened {
             Ok(launch) => {
+                session.launched = session.contract();
                 *guard = Some(session);
                 Ok(launch)
             }
@@ -294,6 +328,22 @@ impl Registry {
             Some(service) => service.required_plugins_ready().await,
             None => Ok(()),
         }
+    }
+
+    /// Whether the plugins would launch the agent's provider differently now (upstream
+    /// `SessionAttachments.refresh`).
+    pub(in crate::services) async fn is_stale(&self, ctx: &ToolContext, id: &str) -> bool {
+        if self.ready().await.is_err() || self.refresh(ctx, id).await.is_none() {
+            return false;
+        }
+        let Some(slot) = self.sessions.lock().await.get(id).cloned() else {
+            return false;
+        };
+        let guard = slot.lock().await;
+        guard.as_ref().is_some_and(|session| {
+            session.attachments.iter().any(|plugin| plugin.failed)
+                || session.contract() != session.launched
+        })
     }
 
     async fn refresh(&self, ctx: &ToolContext, id: &str) -> Option<Vec<Arc<PluginTool>>> {

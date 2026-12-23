@@ -788,6 +788,38 @@ async fn a_provider_rewinds_archives_and_lists_commands_for_a_draft() {
     let sent = f.requests("session.unarchive");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["params"]["persistence"], persistence);
+
+    // A message brings an archived agent back, but only if it can take it.
+    for behavior in ["interrupt", "queue"] {
+        client
+            .request(
+                json!({"type": "archive_agent_request", "agentId": id}),
+                "agent_archived",
+            )
+            .await;
+        let mut message = json!({"type": "send_agent_message_request", "agentId": id,
+            "text": "lost", "activeTurnBehavior": behavior});
+        let away = f.cwd.with_extension("away");
+        fs::rename(&f.cwd, &away).unwrap();
+        let refused = client
+            .request(message.clone(), "send_agent_message_response")
+            .await;
+        assert_eq!(refused["accepted"], false, "{refused}");
+        assert!(agent(&mut client, id).await["archivedAt"].is_string());
+        // Its provider hears of both.
+        let archives = f.requests("session.archive").len();
+        assert_eq!(archives, f.requests("session.unarchive").len() + 1);
+        fs::rename(&away, &f.cwd).unwrap();
+        message["text"] = json!(behavior);
+        let taken = client.request(message, "send_agent_message_response").await;
+        assert_eq!(taken["accepted"], true, "{taken}");
+        let answer = format!("You said {behavior}");
+        while messages(&mut client, id).await.last().unwrap().1 != answer {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_for_agent(&mut client, id, |agent| agent["status"] == "idle").await;
+        assert!(agent(&mut client, id).await["archivedAt"].is_null());
+    }
     drop(client);
     daemon.shutdown().await.unwrap();
 }

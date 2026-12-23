@@ -2470,7 +2470,8 @@ impl AgentService {
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(agent_config.mode_id.clone());
 
-        let mut session = start_non_claude_for_record(&inner, &record, None, None).await?;
+        let mut session =
+            start_non_claude_for_record(&inner, &record, None, None, "create").await?;
         let capabilities = session.capabilities();
         if let Some(session_id) = session.session_id() {
             let mut handle = StoredHandle::new(resolved_provider.id.clone(), session_id);
@@ -3445,7 +3446,7 @@ async fn send_direct_message(
     }
     plugin_policy::check_message(&inner, agent_id, request, None, behavior, false).await?;
     let prompt = send_request_prompt(&inner, request, true).await?;
-    let commands = ensure_agent_session(inner.clone(), agent_id)
+    let commands = resume::session_for_message(inner.clone(), agent_id)
         .await
         .map_err(SendAgentError::Resume)?;
     let queue_stop_generation = current_queue_stop_generation(inner, agent_id).await;
@@ -3581,7 +3582,7 @@ async fn offer_queue(
             Some((switch, message_id)) => {
                 provider_switch::session_for(inner.clone(), agent_id, switch, message_id).await
             }
-            None => ensure_agent_session(inner.clone(), agent_id).await,
+            None => resume::session_for_queue(inner.clone(), agent_id).await,
         }
         .map_err(SendAgentError::Resume)?;
         let (done, taken) = oneshot::channel();
@@ -4246,7 +4247,10 @@ async fn send_direct_with_receipt(
                         let (inner, id) = (dispatch_inner.clone(), &dispatch_agent_id);
                         provider_switch::session_for(inner, id, switch, message_id).await
                     }
-                    None => ensure_agent_session(dispatch_inner.clone(), &dispatch_agent_id).await,
+                    None => {
+                        resume::session_for_message(dispatch_inner.clone(), &dispatch_agent_id)
+                            .await
+                    }
                 };
                 prompt.provider_switch = provider_switch.map(Box::new);
                 match session {
@@ -5167,11 +5171,12 @@ fn is_imported(record: &StoredAgentRecord) -> bool {
 }
 
 /// Starts a provider other than Claude for a stored agent, in `session_id` when it is given,
-/// and records the session it then runs.
+/// and records the session it then runs. Plugins learn the `reason`.
 async fn resume_non_claude(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,
     session_id: Option<String>,
+    reason: &'static str,
 ) -> Result<ProviderSession, String> {
     let saved = record
         .persistence
@@ -5182,7 +5187,8 @@ async fn resume_non_claude(
         .cloned();
     let mut metadata = saved.and_then(|handle| handle.metadata.clone());
     let may_restart = session_id.is_some() && !is_imported(record);
-    let session = match start_non_claude_for_record(inner, record, session_id, native).await {
+    let session = match start_non_claude_for_record(inner, record, session_id, native, reason).await
+    {
         // Providers save a session with its first turn, so an agent that never ran one has
         // nothing to go back to.
         Err(error)
@@ -5195,7 +5201,7 @@ async fn resume_non_claude(
                 record.id
             );
             metadata = None;
-            start_non_claude_for_record(inner, record, None, None).await?
+            start_non_claude_for_record(inner, record, None, None, reason).await?
         }
         result => result?,
     };
@@ -5297,7 +5303,8 @@ async fn resume_agent_session(
     }
 
     if resolved_provider.kind != ProviderKind::Claude {
-        let session = resume_non_claude(&inner, &record, resume_session_id)
+        let reason = if resuming { "resume" } else { "create" };
+        let session = resume_non_claude(&inner, &record, resume_session_id, reason)
             .await
             .map_err(|error| {
                 AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
@@ -5542,7 +5549,7 @@ async fn enqueue_agent_message(
             .transpose()
             .map_err(|error| error.to_string())?
             .map(LosslessJson::from_value),
-        unarchive: false,
+        unarchive: true,
         clear_pending_permissions: false,
         urgency: match delivery.behavior {
             AgentActiveTurnBehavior::Steer => {
@@ -6881,6 +6888,7 @@ async fn start_non_claude_for_record(
     record: &StoredAgentRecord,
     resume_session_id: Option<String>,
     native_handle: Option<Value>,
+    reason: &'static str,
 ) -> Result<ProviderSession, String> {
     let Some(provider) = resolve_provider(inner, &record.provider).await? else {
         return Err(format!("Unknown provider '{}'", record.provider));
@@ -6888,11 +6896,6 @@ async fn start_non_claude_for_record(
     if !provider.enabled {
         return Err(format!("Provider '{}' is disabled", record.provider));
     }
-    let reason = if resume_session_id.is_some() {
-        "resume"
-    } else {
-        "create"
-    };
     let mut options: BTreeMap<String, Value> = provider.options.clone().into_iter().collect();
     if let Some(cfg_opts) = record
         .config
@@ -13733,6 +13736,15 @@ mod tests {
                     .unwrap();
             }
             enqueue_test_message(&inner, "obsolete").await;
+            // The message of a person brings an archived agent back. This is not one.
+            let query = "UPDATE agent_message_queue_items SET unarchive = 0";
+            with_agent_database(inner.paseo_home.clone(), move |database| {
+                database
+                    .write(|connection| Ok(connection.execute(query, [])?))
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap();
             let service = AgentService {
                 inner: inner.clone(),
             };

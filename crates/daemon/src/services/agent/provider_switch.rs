@@ -257,6 +257,10 @@ pub(super) async fn session_for(
     if !matches!(live_session(&inner, agent_id).await, LiveSession::Absent) {
         return ensure_agent_session(inner, agent_id).await;
     }
+    if resume::is_archived(&inner, agent_id).await {
+        // The message switches the provider once the agent is back.
+        return resume::session_for_message(inner, agent_id).await;
+    }
     let intent = LoadIntent::Switch(Box::new((switch, message_id)));
     wait_for_agent_load(join_agent_load(inner, agent_id, intent).await).await
 }
@@ -636,7 +640,7 @@ async fn open_target(
         config.mode_id = optional_to_stored(mode.clone());
         record.last_mode_id = optional_string_to_stored(mode);
         record.config = StoredOptionalNullable::Value(config);
-        let session = start_non_claude_for_record(inner, &record, None, None).await?;
+        let session = start_non_claude_for_record(inner, &record, None, None, "create").await?;
         if let Some(session_id) = session.session_id() {
             let mut handle = StoredHandle::new(provider.id.clone(), session_id);
             if let Some(native) = session.native_handle() {

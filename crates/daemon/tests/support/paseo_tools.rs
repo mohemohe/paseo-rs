@@ -128,12 +128,15 @@ impl Fixture {
 
     pub async fn relist_tools(&mut self, agent_id: &str) -> Vec<String> {
         let input = self.records[agent_id].join("stdin.jsonl");
-        let before = fs::read_to_string(&input).unwrap().len();
+        let before = fs::read_to_string(&input).unwrap();
         self.prompt(agent_id, "mcp-list:paseo").await;
         let frames = fs::read_to_string(input).unwrap();
-        frames[before..]
+        // A provider that started again writes a new file.
+        frames
+            .strip_prefix(&before)
+            .unwrap_or(&frames)
             .lines()
-            .find_map(|line| {
+            .filter_map(|line| {
                 let frame: Value = serde_json::from_str(line).unwrap();
                 let tools = frame
                     .pointer("/response/response/mcp_response/result/tools")?
@@ -145,6 +148,7 @@ impl Fixture {
                         .collect(),
                 )
             })
+            .next_back()
             .expect("fresh tools/list response")
     }
 
@@ -169,17 +173,20 @@ impl Fixture {
 
     pub async fn call_tool(&mut self, agent_id: &str, name: &str, args: Value) -> Value {
         let input = self.records[agent_id].join("stdin.jsonl");
-        let before = fs::read_to_string(&input).unwrap().len();
+        let before = fs::read_to_string(&input).unwrap();
         self.prompt(agent_id, &format!("mcp:paseo:{name} {args}"))
             .await;
         let frames = fs::read_to_string(input).unwrap();
-        frames[before..]
+        frames
+            .strip_prefix(&before)
+            .unwrap_or(&frames)
             .lines()
-            .find_map(|line| {
+            .filter_map(|line| {
                 let frame: Value = serde_json::from_str(line).unwrap();
                 let rpc = frame.pointer("/response/response/mcp_response")?;
                 rpc.get("error").or_else(|| rpc.get("result")).cloned()
             })
+            .next_back()
             .unwrap_or_else(|| panic!("missing MCP response for {name}"))
     }
 

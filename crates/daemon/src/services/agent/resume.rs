@@ -176,6 +176,38 @@ impl AgentService {
     }
 }
 
+pub(super) async fn is_archived(inner: &AgentServiceInner, agent_id: &str) -> bool {
+    load_agent_record(inner, agent_id)
+        .await
+        .is_ok_and(|record| record.archived_at.as_option().is_some())
+}
+
+/// The session that takes a message (upstream `sendPreparedPromptToAgent`). An archived agent
+/// comes back for it, unless its session does not open.
+pub(super) async fn session_for_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> AgentLoadOutcome {
+    if is_archived(&inner, agent_id).await {
+        return explicit_load(inner, agent_id, LoadIntent::Resume).await;
+    }
+    ensure_agent_session(inner, agent_id).await
+}
+
+/// The session that takes the queued messages. Not every message brings back an archived agent.
+pub(super) async fn session_for_queue(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+) -> AgentLoadOutcome {
+    let unarchive = persisted_agent_queue(&inner, agent_id)
+        .await
+        .is_ok_and(|rows| rows.iter().any(|row| row.unarchive && !row.held));
+    if unarchive {
+        return session_for_message(inner, agent_id).await;
+    }
+    ensure_agent_session(inner, agent_id).await
+}
+
 async fn explicit_load(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
@@ -185,9 +217,7 @@ async fn explicit_load(
     let result = wait_for_agent_load(outcome).await;
     // An incidental load already in flight may have rejected the archived record.
     if matches!(&result, Err(error) if matches!(error.reason, AgentResumeFailureReason::AgentNotFound))
-        && load_agent_record(&inner, agent_id)
-            .await
-            .is_ok_and(|record| record.archived_at.as_option().is_some())
+        && is_archived(&inner, agent_id).await
     {
         return wait_for_agent_load(join_agent_load(inner, agent_id, intent).await).await;
     }
@@ -269,6 +299,7 @@ pub(super) async fn load_stored_session(
     if let Some(stamp) = archived {
         if result.is_err() && matches!(intent, LoadIntent::Resume) {
             let record = set_archive_stamp(&inner, agent_id, Some(stamp)).await?;
+            let _ = provider_archive::sync(&inner, &record, true).await;
             broadcast_agent_upsert(inner.clone(), record, None).await;
         } else if let Ok(record) = load_agent_record(&inner, agent_id).await
             && let Some(id) = record.workspace_id

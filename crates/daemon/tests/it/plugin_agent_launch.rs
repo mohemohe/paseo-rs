@@ -55,12 +55,21 @@ for line in sys.stdin:
     if msg.get("method") in ("thread/start", "thread/resume"):
         json.dump(msg["params"], open(os.environ["LAUNCH_LOG"] + ".thread", "w"))
         result = {"thread": {"id": "thr-1"}}
+    elif msg.get("method") in ("thread/loaded/list", "thread/backgroundTerminals/list"):
+        result = {"data": []}
+    elif msg.get("method") == "turn/start":
+        turn = {"id": "turn-%s" % msg["id"], "status": "completed"}
+        result = {"turn": turn}
     elif msg.get("method") == "config/read":
         result = {"config": {"developer_instructions": "Configured."}}
     else:
         result = {}
     if "id" in msg:
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+    if msg.get("method") == "turn/start":
+        for event in ("turn/started", "turn/completed"):
+            params = {"threadId": "thr-1", "turn": turn}
+            print(json.dumps({"jsonrpc": "2.0", "method": event, "params": params}), flush=True)
 "#;
 
 async fn install(client: &mut Client, home: &Path, id: &str, code: &str) {
@@ -153,6 +162,40 @@ async fn plugins_change_the_launch(first: &str) {
                     thread["config"]["mcp_servers.notes"]["command"], "notes",
                     "{thread}"
                 );
+            }
+            // The next message reaches a provider with what the plugin says now.
+            let source = home.path().join("b-second/index.server.ts");
+            let said = r#"request.reason === "refresh" ? "Changed." : "From second.""#;
+            let changed = SECOND.replace(r#""From second.""#, said);
+            for (code, restarts) in [
+                (changed.clone(), true),
+                (changed.clone() + "// The same", false),
+                (SECOND.to_owned(), true),
+            ] {
+                let thread = log.with_extension("log.thread");
+                fs::remove_file(&thread).unwrap();
+                fs::write(&source, &code).unwrap();
+                let reload = json!({"type": "plugin.reload.request", "pluginId": "b-second"});
+                let reply = client.request(reload, "plugin.reload.response").await;
+                assert_eq!(reply["plugin"]["status"], "running", "{reply}");
+                let fetch = json!({"type": "fetch_agent_request", "agentId": id});
+                while client.request(fetch.clone(), "fetch_agent_response").await["agent"]["status"]
+                    == "running"
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let message = json!({"type": "send_agent_message_request", "agentId": id,
+                    "text": "go on"});
+                client.request(message, "send_agent_message_response").await;
+                assert_eq!(thread.exists(), restarts, "{code}");
+                if restarts {
+                    let thread: Value =
+                        serde_json::from_slice(&fs::read(&thread).unwrap()).unwrap();
+                    let instructions = thread["developerInstructions"].as_str().unwrap();
+                    assert_eq!(instructions.contains("Changed."), code.contains("Changed."));
+                } else {
+                    fs::write(&thread, "").unwrap();
+                }
             }
         }
         fs::remove_file(&log).unwrap();

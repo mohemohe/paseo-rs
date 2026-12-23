@@ -83,7 +83,11 @@ pub(crate) struct AgentToolDescriptor {
 pub(crate) struct PluginAgentTools {
     pub plugin_id: String,
     pub instance: u64,
+    /// What the plugins before it passed on.
+    pub input: AgentLaunch,
     pub opening: AgentOpening,
+    /// It did not open, or its tools had to go. Opening the session again tells why.
+    pub failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
