@@ -88,9 +88,12 @@ impl CommandSource {
         answer.ok().map(|answer| commands::skills(&answer))
     }
 
-    /// The skills come from Codex, the rest is known without it.
-    fn list(&self, skills: &[commands::Skill]) -> Vec<AgentSlashCommand> {
-        let mut all = commands::list(skills, self.goals);
+    /// The skills come from Codex, the rest is known without it. An older Codex does not list
+    /// its skills.
+    fn list(&self, skills: Option<Vec<commands::Skill>>) -> Vec<AgentSlashCommand> {
+        let skills =
+            skills.unwrap_or_else(|| commands::scan_skills(&self.cwd, self.home.as_deref()));
+        let mut all = commands::list(&skills, self.goals);
         commands::read_prompts(&mut all, self.home.as_deref());
         all
     }
@@ -105,15 +108,13 @@ fn refresh_commands(
     let (source, rpc, shared) = (source.clone(), rpc.clone(), shared.clone());
     tokio::spawn(async move {
         let Some(rpc) = rpc.upgrade() else { return };
-        if let Some(skills) = source.skills(&rpc).await {
-            let all = source.list(&skills);
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .commands
-                .clone_from(&all);
-            let _ = source.updates.send(all);
-        }
+        let all = source.list(source.skills(&rpc).await);
+        shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commands
+            .clone_from(&all);
+        let _ = source.updates.send(all);
     });
 }
 
@@ -319,7 +320,7 @@ impl CodexAgentSession {
             pending_permissions: HashMap::new(),
             texts: StreamedText::default(),
             images: None,
-            commands: commands.list(&[]),
+            commands: commands.list(Some(Vec::new())),
             subagents: subagents::Subagents::default(),
         }));
         refresh_commands(&commands, &Arc::downgrade(&rpc), &shared);
@@ -939,7 +940,7 @@ pub async fn list_codex_commands(
     let skills = source.skills(&rpc).await;
     rpc.close().await;
     drain.abort();
-    Ok(source.list(&skills.unwrap_or_default()))
+    Ok(source.list(skills))
 }
 
 /// Reads the custom prompts again, which Codex does not report when they change.

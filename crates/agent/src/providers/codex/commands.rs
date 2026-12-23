@@ -68,6 +68,41 @@ pub(super) fn skills(answer: &Value) -> Vec<Skill> {
     skills
 }
 
+/// The skills in the directories where Codex looks for them (upstream `listCodexSkills`).
+pub(super) fn scan_skills(cwd: &Path, home: Option<&Path>) -> Vec<Skill> {
+    let own = |dir: &Path| dir.join(".codex").join("skills");
+    let mut places = vec![own(cwd)];
+    if let Some(root) = cwd.ancestors().find(|dir| dir.join(".git").exists()) {
+        places.extend(cwd.parent().map(own));
+        places.push(own(root));
+    }
+    places.extend(home.map(|home| home.join("skills")));
+    let mut skills: Vec<Skill> = Vec::new();
+    for entry in places
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+    {
+        let file = entry.path().join("SKILL.md");
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let (mut meta, _) = front_matter(&content);
+        let (Some(name), Some(description)) = (meta.remove("name"), meta.remove("description"))
+        else {
+            continue;
+        };
+        if skills.iter().all(|own| own.name != name) {
+            skills.push(Skill {
+                name,
+                description,
+                path: file.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    skills
+}
+
 /// Every command but the custom prompts.
 pub(super) fn list(skills: &[Skill], goals: bool) -> Vec<AgentSlashCommand> {
     let command = |name: &str, description: &str, hint: &str, kind| AgentSlashCommand {

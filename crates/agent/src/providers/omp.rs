@@ -27,7 +27,7 @@ use super::common::{
 };
 use super::extension_file::ExtensionFile;
 use super::extension_ui::{self, Dialog};
-use super::import::omp_children;
+use super::import::{omp_blobs, omp_children};
 use super::live_turn::{
     self, Prompt, STATS_INTERVAL, StatsReporter, StopSender, Stopped, TurnEnd, end_stopped,
     end_turn, now_ms, prompt_command,
@@ -176,7 +176,8 @@ pub struct OmpAgentSession {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
-    child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
+    /// What the subagents did before is still to be read.
+    restores: bool,
     stops: StopSender,
     watcher: Watcher,
     /// Starts OMP again for a mode, which it only takes at its launch.
@@ -434,20 +435,6 @@ impl OmpAgentSession {
                 }
             }
         });
-        let child_history = resume_file.is_some().then(|| {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let (provider, shared) = (spec.provider_id.clone(), shared.clone());
-            tokio::task::spawn_blocking(move || {
-                let (file, images) = {
-                    let st = lock(&shared);
-                    (st.session_file.clone(), st.replies.images.clone())
-                };
-                if let Some(file) = file {
-                    let _ = tx.send(omp_children(&provider, file.as_ref(), images));
-                }
-            });
-            rx
-        });
 
         Ok(Self {
             provider_id: spec.provider_id.clone(),
@@ -456,7 +443,7 @@ impl OmpAgentSession {
             events_rx,
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
-            child_history,
+            restores: resume_file.is_some(),
             stops,
             watcher,
             spec,
@@ -741,7 +728,23 @@ impl OmpAgentSession {
     pub fn take_child_history(
         &mut self,
     ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
-        self.child_history.take()
+        if !std::mem::take(&mut self.restores) {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (file, images) = {
+            let st = lock(&self.shared);
+            (st.session_file.clone(), st.replies.images.clone())
+        };
+        let (args, env) = (self.spec.args.clone(), self.spec.env.clone());
+        let (provider, cwd) = (self.spec.provider_id.clone(), self.spec.cwd.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Some(file) = file {
+                let blobs = omp_blobs(&args, &env, &cwd.to_string_lossy()).ok();
+                let _ = tx.send(omp_children(&provider, file.as_ref(), images, blobs));
+            }
+        });
+        Some(rx)
     }
 
     pub fn can_stop_runtime(&self) -> bool {

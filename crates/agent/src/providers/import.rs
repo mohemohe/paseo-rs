@@ -12,7 +12,7 @@ use super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
 use crate::{ChildHistoryEntry, ProviderImageStore, SessionHistoryEntry};
 
 mod session_files;
-pub(super) use session_files::{Replay, omp_children};
+pub(super) use session_files::{Replay, omp_blobs, omp_children};
 
 const PREVIEW_LENGTH: usize = 160;
 /// Upstream never scans more sessions than this for one listing.

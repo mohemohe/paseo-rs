@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use paseo_agent::providers::{
     ProviderKind, ProviderLaunchSpec, ProviderOverrideInput, ProviderSession,
     read_importable_session, resolve_provider_registry,
 };
-use paseo_agent::{ClaudeError, ClaudePromptInput};
+use paseo_agent::{ClaudeError, ClaudePromptInput, ProviderImageStore};
 use paseo_protocol::{AgentPermissionResponse, AgentStreamEvent, AgentTimelineItem};
 use serde_json::json;
 
@@ -395,6 +395,10 @@ async fn omp_shows_and_restores_what_its_subagents_do() {
                 "details": {"results": [{"id": "1-Reader", "exitCode": 1}, {"id": "../../gone", "aborted": true}]}}),
         ],
     );
+    let hash = "a".repeat(64);
+    let agent = dir.path().join(".omp/profiles/work/agent");
+    fs::create_dir_all(agent.join("blobs")).unwrap();
+    fs::write(agent.join("blobs").join(&hash), "hi").unwrap();
     write(
         &children.join("1-Reader.jsonl"),
         "child",
@@ -402,24 +406,39 @@ async fn omp_shows_and_restores_what_its_subagents_do() {
             json!({"role": "user", "content": "read"}),
             json!({"role": "assistant", "provider": "p", "model": "m",
                 "content": [{"type": "text", "text": "cannot"}]}),
+            json!({"role": "toolResult", "toolCallId": "x", "toolName": "read", "content": [
+                {"type": "image", "data": format!("blob:sha256:{hash}"), "mimeType": "image/png"}]}),
         ],
     );
 
     let script = script(dir.path(), "fake-omp", OMP);
     let mut start = spec(ProviderKind::Omp, "omp", script, dir.path());
-    start.args = vec![file.to_string_lossy().into_owned()];
+    start.args = vec![
+        file.to_string_lossy().into_owned(),
+        "--profile=work".to_owned(),
+    ];
+    let home = dir.path().to_string_lossy().into_owned();
+    start.env.insert("HOME".to_owned(), home);
+    start.env.insert("XDG_DATA_HOME".to_owned(), String::new());
     start.resume_session_id = Some("s".to_owned());
     let mut session = ProviderSession::start_non_claude(start).await.unwrap();
+    let uid = fs::metadata(dir.path()).unwrap().uid();
+    session.set_image_store(ProviderImageStore::new(dir.path(), uid, |_| {
+        Ok("image".to_owned())
+    }));
     let mut history = session.take_child_history().unwrap();
     let restored = tokio::time::timeout(Duration::from_secs(10), history.recv());
     let restored = restored.await.unwrap().unwrap();
-    let lines: Vec<String> = restored.iter().filter_map(|e| line(&e.event)).collect();
+    let mut lines: Vec<String> = restored.iter().filter_map(|e| line(&e.event)).collect();
+    let image = lines.remove(4);
+    assert!(image.contains("paseo-attachments/image.png"), "{image}");
     assert_eq!(
         lines,
         [
             "+1-Reader running parent=- call=old title=review · m (p)",
             "1-Reader: user_message read",
             "1-Reader: assistant_message cannot",
+            "1-Reader: read x completed",
             "+1-Reader failed parent=- call=old title=review · m (p)",
             "+../../gone running parent=- call=old title=review",
             "+../../gone canceled parent=- call=old title=review",

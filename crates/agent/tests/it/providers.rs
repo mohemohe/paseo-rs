@@ -712,6 +712,67 @@ for line in sys.stdin:
     session.close().await.unwrap();
 }
 
+/// An older Codex cannot list its skills.
+#[tokio::test]
+async fn codex_skills_are_read_from_their_directories_without_a_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv:
+    print("codex-cli 0.40.0")
+    sys.exit()
+for line in sys.stdin:
+    msg = json.loads(line)
+    answer = {"result": {"thread": {"id": "root"}} if msg.get("method") == "thread/start" else {}}
+    if msg.get("method") == "skills/list":
+        answer = {"error": {"code": -32600, "message": "unknown variant `skills/list`"}}
+    if "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **answer}), flush=True)
+"#,
+    );
+    let repo = dir.path().join("repo");
+    let cwd = repo.join("a/b");
+    let home = dir.path().join("home");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for (place, name, description) in [
+        (cwd.join(".codex/skills"), "docs", "Nearest"),
+        (repo.join("a/.codex/skills"), "above", "Above"),
+        (repo.join(".codex/skills"), "docs", "Farther"),
+        (home.join("skills"), "own", "Own"),
+        (home.join("skills"), "bare", ""),
+    ] {
+        fs::create_dir_all(place.join(name)).unwrap();
+        fs::write(
+            place.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\nRead"),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(&cwd).unwrap();
+    let mut start = spec("codex", ProviderKind::Codex, script, &[], &cwd);
+    let home = home.to_string_lossy().into_owned();
+    start.env.insert("CODEX_HOME".to_owned(), home);
+    let mut session = ProviderSession::start_non_claude(start).await.unwrap();
+    let commands = session.take_command_updates().unwrap().recv().await;
+    let named: Vec<_> = commands
+        .unwrap()
+        .into_iter()
+        .map(|own| (own.name, own.description))
+        .collect();
+    let named: Vec<_> = named
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    assert_eq!(named[0], ("above", "Above"));
+    assert_eq!(named[1].0, "compact");
+    assert_eq!(named[2..], [("docs", "Nearest"), ("own", "Own")]);
+    session.close().await.unwrap();
+}
+
 /// Codex keeps the terminals of finished commands, and an idle stop would end them.
 #[tokio::test]
 async fn codex_can_stop_only_without_terminals_in_any_loaded_thread() {

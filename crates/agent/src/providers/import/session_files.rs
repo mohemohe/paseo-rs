@@ -1,7 +1,7 @@
 //! Pi and OMP session files (upstream `pi/session-descriptor.ts`, `omp/session-descriptor.ts`,
 //! `pi/transcript.ts` and `omp/history.ts`): one JSON record per line, forming a tree.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ pub(super) fn read(
     let images = Images {
         store: images.cloned(),
         blobs: if omp {
-            Some(omp_blobs(provider, cwd)?)
+            Some(omp_blobs(provider.args(), &provider.env, cwd)?)
         } else {
             None
         },
@@ -161,12 +161,13 @@ pub(crate) fn omp_children(
     provider: &str,
     file: &Path,
     images: Option<ProviderImageStore>,
+    blobs: Option<PathBuf>,
 ) -> Vec<ChildHistoryEntry> {
     let mut children = Vec::new();
     if let Ok(records) = read_records(file) {
         let images = Images {
             store: images,
-            blobs: None,
+            blobs,
         };
         let mut seen = HashSet::from([file.to_owned()]);
         let branch = active_branch(records);
@@ -349,7 +350,26 @@ fn resolve(provider: &ResolvedProviderConfig, handle: &str, cwd: &str) -> Result
 }
 
 fn sessions_dir(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<PathBuf, String> {
-    storage(provider, cwd).map(|storage| storage.sessions)
+    storage(&Launch::of(provider), cwd).map(|storage| storage.sessions)
+}
+
+/// What decides where the CLI keeps its files.
+struct Launch<'a> {
+    omp: bool,
+    args: &'a [String],
+    env: &'a BTreeMap<String, String>,
+    session_dir: Option<String>,
+}
+
+impl<'a> Launch<'a> {
+    fn of(provider: &'a ResolvedProviderConfig) -> Self {
+        Self {
+            omp: provider.kind == ProviderKind::Omp,
+            args: provider.args(),
+            env: &provider.env,
+            session_dir: provider.options.get("sessionDir").and_then(text),
+        }
+    }
 }
 
 struct Storage {
@@ -362,9 +382,22 @@ struct Storage {
 
 /// Where OMP keeps what it took out of its session files. It fills the variables its launch left
 /// empty from `.env` files first (upstream `resolveOmpBlobDirectory`).
-fn omp_blobs(provider: &ResolvedProviderConfig, cwd: &str) -> Result<PathBuf, String> {
-    let launched = storage(provider, Some(cwd))?;
-    let mut provider = provider.clone();
+pub(crate) fn omp_blobs(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &str,
+) -> Result<PathBuf, String> {
+    let find = |env: &BTreeMap<String, String>| {
+        let launch = Launch {
+            omp: true,
+            args,
+            env,
+            session_dir: None,
+        };
+        storage(&launch, Some(cwd))
+    };
+    let launched = find(env)?;
+    let mut env = env.clone();
     for directory in std::iter::once(PathBuf::from(cwd)).chain(launched.config) {
         let file = directory.join(".env");
         // Reading a pipe would wait for its writer.
@@ -383,13 +416,13 @@ fn omp_blobs(provider: &ResolvedProviderConfig, cwd: &str) -> Result<PathBuf, St
             ),
             ("PI_CONFIG_DIR", &["OMP_CONFIG_DIR", "PI_CONFIG_DIR"]),
         ] {
-            let empty = provider_env(&provider.env, key).is_none_or(|value| value.is_empty());
+            let empty = provider_env(&env, key).is_none_or(|value| value.is_empty());
             if empty && let Some(value) = names.iter().find_map(|name| found.get(*name)) {
-                provider.env.insert(key.to_owned(), value.clone());
+                env.insert(key.to_owned(), value.clone());
             }
         }
     }
-    Ok(storage(&provider, Some(cwd))?.data.join("blobs"))
+    Ok(find(&env)?.data.join("blobs"))
 }
 
 fn parse_dotenv(contents: &str) -> HashMap<String, String> {
@@ -415,9 +448,9 @@ fn parse_dotenv(contents: &str) -> HashMap<String, String> {
     found
 }
 
-fn storage(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<Storage, String> {
-    let omp = provider.kind == ProviderKind::Omp;
-    let env = |key: &str| provider_env(&provider.env, key).filter(|value| !value.trim().is_empty());
+fn storage(launch: &Launch, cwd: Option<&str>) -> Result<Storage, String> {
+    let omp = launch.omp;
+    let env = |key: &str| provider_env(launch.env, key).filter(|value| !value.trim().is_empty());
     let home = env("HOME")
         .map(PathBuf::from)
         .or_else(std::env::home_dir)
@@ -433,7 +466,7 @@ fn storage(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<Stora
         None => base.join(value),
     };
     let profile = if omp {
-        omp_profile(provider.args(), &env)?
+        omp_profile(launch.args, &env)?
     } else {
         None
     };
@@ -469,10 +502,9 @@ fn storage(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<Stora
         let settings: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
         text(&settings["sessionDir"])
     };
-    let configured_dir = provider
-        .options
-        .get("sessionDir")
-        .and_then(text)
+    let configured_dir = launch
+        .session_dir
+        .clone()
         .or_else(|| env("PI_CODING_AGENT_SESSION_DIR"))
         .or_else(|| setting(Path::new(cwd?).join(config_dir).join("settings.json")))
         .or_else(|| setting(agent_dir.join("settings.json")));
