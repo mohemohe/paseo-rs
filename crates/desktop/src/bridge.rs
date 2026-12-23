@@ -15957,9 +15957,18 @@ fn timeline_entry(
         AgentTimelineItem::ProviderSwitch {
             from_provider,
             to_provider,
+            from_model,
+            to_model,
+            context,
             ..
         } => {
-            entry.marker = Some(TimelineMarker::ProviderSwitch);
+            entry.marker = Some(TimelineMarker::ProviderSwitch(Arc::new(
+                timeline::ProviderMove {
+                    from: (from_provider.clone(), from_model.as_value().cloned()),
+                    to: (to_provider.clone(), to_model.as_value().cloned()),
+                    context: context.clone(),
+                },
+            )));
             (
                 TimelineKind::System,
                 tr(lang, "プロバイダーの切り替え").to_owned(),

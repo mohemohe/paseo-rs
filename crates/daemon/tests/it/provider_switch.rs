@@ -1,4 +1,5 @@
-//! Moving an agent to another provider, between two configured Claude providers.
+//! Moving an agent to another provider: between two configured Claude providers, and to Codex
+//! and back.
 use std::{fs, path::Path, time::Duration};
 
 use crate::fake_claude;
@@ -6,6 +7,34 @@ use crate::workspace_rpc::{Client, start};
 use paseo_daemon::DaemonHandle;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
+
+#[cfg(unix)]
+const FAKE_CODEX: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    results = {
+        "model/list": {"data": [{"id": "gpt-test", "displayName": "Test", "isDefault": True}],
+                       "nextCursor": None},
+        "thread/start": {"thread": {"id": "thread"}},
+        "turn/start": {"turn": {"id": "turn"}},
+    }
+    if "id" in request:
+        send({"id": request["id"], "result": results.get(method, {})})
+    if method in ("thread/start", "turn/start"):
+        with open(os.environ["CODEX_LOG"], "a") as log:
+            log.write(line)
+    if method == "turn/start":
+        send({"method": "turn/started", "params": {"turn": {"id": "turn"}}})
+        send({"method": "item/completed", "params": {"item": {
+            "type": "agentMessage", "id": "a1", "text": "From Codex"}}})
+        send({"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}})
+"#;
 
 struct Fixture {
     home: tempfile::TempDir,
@@ -16,6 +45,13 @@ struct Fixture {
 }
 
 fn configure(home: &Path, claude: &Path, script: &str, second: &Path) {
+    let codex = home.join("fake-codex");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&codex, FAKE_CODEX).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let config = json!({"version": 1, "agents": {"providers": {
         "claude": {"command": [claude], "env": {
             "PASEO_FAKE_CLAUDE_SCRIPT": script,
@@ -28,6 +64,7 @@ fn configure(home: &Path, claude: &Path, script: &str, second: &Path) {
             "PASEO_FAKE_CLAUDE_RECORD_DIR": home.join("second-cli"),
             "CLAUDE_CONFIG_DIR": home.join("claude"),
         }},
+        "codex": {"command": [codex], "env": {"CODEX_LOG": home.join("codex.jsonl")}},
     }}});
     fs::write(home.join("config.json"), config.to_string()).unwrap();
 }
@@ -307,6 +344,72 @@ async fn a_switch_keeps_the_conversation_and_hands_it_to_the_new_provider() {
     assert_eq!(sent["accepted"], true, "{sent}");
     f.idle_on("second").await;
     assert_eq!(f.prompts("second-cli")[1..], [vec!["next".to_owned()]]);
+    f.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_conversation_goes_to_codex_and_back() {
+    let mut f = Fixture::new("stream", None).await;
+    f.idle_on("claude").await;
+    let extra = json!({"provider": "codex", "model": "gpt-test", "modeId": "full-access"});
+    let reply = f.switch("over to you", extra).await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(reply["agent"]["provider"], "codex", "{reply}");
+    let log = f.home.path().join("codex.jsonl");
+    let requests = timeout(Duration::from_secs(5), async {
+        loop {
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            let requests: Vec<Value> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if requests.iter().any(|r| r["method"] == "turn/start") {
+                return requests;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a turn on Codex");
+    assert_eq!(requests[0]["method"], "thread/start");
+    assert_eq!(requests[0]["params"]["model"], "gpt-test", "{requests:?}");
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let input = requests[1]["params"]["input"].to_string();
+    assert!(input.contains("[User] first prompt"), "{input}");
+    assert!(input.contains("over to you"), "{input}");
+    let agent = f.idle_on("codex").await;
+    assert_eq!(agent["model"], "gpt-test", "{agent}");
+    assert_eq!(agent["currentModeId"], "full-access", "{agent}");
+
+    let reply = f.switch("and back", json!({})).await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    let prompt = f.prompted_on_second().await;
+    let [history, text] = prompt.as_slice() else {
+        panic!("{prompt:?}")
+    };
+    assert_eq!(text, "and back");
+    assert!(
+        history.contains("before switching from codex to second"),
+        "{history}"
+    );
+    assert!(
+        history.contains("[User] over to you\n[Assistant] From Codex"),
+        "{history}"
+    );
+    let items = f.items().await;
+    let providers: Vec<_> = items
+        .iter()
+        .filter(|item| item["type"] == "provider_switch")
+        .map(|item| (item["fromProvider"].clone(), item["toProvider"].clone()))
+        .collect();
+    assert_eq!(
+        providers,
+        [
+            (json!("claude"), json!("codex")),
+            (json!("codex"), json!("second"))
+        ]
+    );
     f.shutdown().await;
 }
 

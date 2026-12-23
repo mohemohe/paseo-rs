@@ -916,7 +916,7 @@ fn stream_item(
         StreamItem::Todo(entry) => todo_row(state, entry, t),
         StreamItem::Plugin(entry) => plugin_row(state, session, entry, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
-        StreamItem::Marker(entry) => marker_row(state.settings.lang(), entry, t),
+        StreamItem::Marker(entry) => marker_row(state, entry, t),
         StreamItem::Footer(footer) => turn_footer(state, footer, t, layer, session),
         StreamItem::Running { key, started_ms } => {
             running_indicator(state, key, *started_ms, t, layer, session)
@@ -2558,10 +2558,13 @@ fn notice_row(entry: &TimelineEntry, t: &Theme) -> El {
 }
 
 /// A divider row such as upstream's compaction marker: rules either side of a muted label.
-fn marker_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {
-    let (glyph, body) = match entry.marker {
+fn marker_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let (glyph, body) = match &entry.marker {
         Some(TimelineMarker::Compaction(marker)) => (&icons::SCISSORS, marker.display_label(lang)),
-        Some(TimelineMarker::ProviderSwitch) => (&icons::ARROW_RIGHT_LEFT, entry.body.clone()),
+        Some(TimelineMarker::ProviderSwitch(moved)) => {
+            return provider_switch_row(state, entry, moved, t);
+        }
         None => (&icons::INFO, entry.body.clone()),
     };
     let rule = || el().h(1.0).grow(1.0).fill(t.border);
@@ -2582,6 +2585,154 @@ fn marker_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {
                 .color(t.foreground_muted),
         )
         .child(rule())
+}
+
+/// A provider switch: its divider opens a card with the models and what was handed over
+/// (upstream `ProviderSwitchMarker`).
+fn provider_switch_row(
+    state: &State,
+    entry: &TimelineEntry,
+    moved: &timeline::ProviderMove,
+    t: &Theme,
+) -> El {
+    let expanded = state.timeline_expanded.contains(&entry.id);
+    let rule = || el().h(1.0).grow(1.0).fill(t.border);
+    let toggle = entry.id.clone();
+    let hold = format!("{toggle}-toggle");
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(rule())
+        .child(
+            row()
+                .key(hold.clone())
+                .role("button")
+                .label(entry.body.clone())
+                .expanded(expanded)
+                .focusable(true)
+                .shrink()
+                .min_w(0.0)
+                .px(8.0)
+                .py(4.0)
+                .center_y()
+                .gap(6.0)
+                .radius(6.0)
+                .hover_fill(t.surface_hover)
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    tx.keep_on_screen(hold.clone());
+                    toggle_timeline_row(state, &toggle);
+                })
+                .child(icon(&icons::ARROW_RIGHT_LEFT, metrics::ICON_XS).color(t.foreground_muted))
+                .child(
+                    text(entry.body.clone())
+                        .font(type_scale::meta())
+                        .color(t.foreground_muted)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    icon(
+                        if expanded {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        metrics::ICON_XS,
+                    )
+                    .color(t.foreground_muted),
+                ),
+        )
+        .child(rule());
+    let mut column = col()
+        .key(format!("timeline-entry-{}", entry.id))
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(8.0)
+        .items_center()
+        .child(header);
+    if expanded {
+        let mut card = col()
+            .key(format!("timeline-entry-{}-details", entry.id))
+            .w_full()
+            .max_w(480.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(6.0)
+            .border(1.0, t.border);
+        for line in provider_switch_details(state, moved) {
+            card.push_child(
+                text(line)
+                    .font(type_scale::meta())
+                    .color(t.foreground_muted)
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+        column.push_child(card);
+    }
+    column
+}
+
+fn provider_switch_details(state: &State, moved: &timeline::ProviderMove) -> Vec<String> {
+    let lang = state.settings.lang();
+    let endpoint = |(provider, model): &(String, Option<String>)| {
+        let catalog = state.compose.catalogue(provider);
+        let label = catalog.map_or_else(
+            || crate::bridge::provider_label(provider),
+            |catalog| crate::composer::provider_label(Some(catalog)),
+        );
+        match model {
+            Some(id) => {
+                let model = catalog
+                    .and_then(|catalog| catalog.model(id))
+                    .map_or(id, |model| &model.label);
+                format!("{label} ({model})")
+            }
+            None => label,
+        }
+    };
+    let context = &moved.context;
+    let mut lines = vec![
+        format!("{} → {}", endpoint(&moved.from), endpoint(&moved.to)),
+        trf(
+            lang,
+            "{0} 件を引き継ぎました ({1} / {2} 文字)",
+            &[
+                &context.included_items.to_string(),
+                &grouped(context.char_count),
+                &grouped(context.budget_chars),
+            ],
+        ),
+    ];
+    let reasons = context.omitted_reasons.iter().flatten();
+    let reasons: Vec<&str> = reasons
+        .map(|reason| match reason.as_str() {
+            "tail_window_limit" => tr(lang, "ウィンドウ外の古い履歴"),
+            "char_budget" => tr(lang, "文字数上限"),
+            other => other,
+        })
+        .collect();
+    if context.truncated && !reasons.is_empty() {
+        lines.push(trf(lang, "省略: {0}", &[&reasons.join(", ")]));
+    }
+    lines
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 const COPY_FEEDBACK_SECONDS: f64 = 1.5;

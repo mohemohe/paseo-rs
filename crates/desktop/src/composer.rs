@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 pub use paseo_protocol::AgentActiveTurnBehavior as SendBehavior;
 use paseo_protocol::{
-    AgentAttachment, NonEmptyString, ProjectPlacement, ProviderOptions, QueuedProviderSwitch,
-    TextAttachment, WorkspaceCreateSource, WorktreeAction,
+    AgentAttachment, AgentConfigApply, NonEmptyString, OptionalNullable, ProjectPlacement,
+    ProviderOptions, QueuedProviderSwitch, TextAttachment, WorkspaceCreateSource, WorktreeAction,
 };
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
@@ -381,6 +381,8 @@ pub enum ConfigChange {
     Mode(String),
     /// `agent.config.apply.request` with `{options: {key: value}}`.
     Toggle { key: String, value: bool },
+    /// `agent.config.apply.request` with several settings at once.
+    Apply(Box<AgentConfigApply>),
 }
 
 /// Where an image's bytes are.
@@ -1111,6 +1113,8 @@ pub struct ConfigOverlay {
     pub thinking: Option<(u64, Option<String>)>,
     pub mode: Option<(u64, String)>,
     pub toggles: BTreeMap<String, (u64, bool)>,
+    /// The bundles behind some of the values above.
+    applied: Vec<(u64, Box<AgentConfigApply>)>,
 }
 
 impl ConfigOverlay {
@@ -1119,10 +1123,36 @@ impl ConfigOverlay {
             && self.thinking.is_none()
             && self.mode.is_none()
             && self.toggles.is_empty()
+            && self.applied.is_empty()
+    }
+
+    fn record(&mut self, seq: u64, change: &ConfigChange) {
+        match change {
+            ConfigChange::Model(model) => self.model = Some((seq, model.clone())),
+            ConfigChange::Thinking(thinking) => self.thinking = Some((seq, thinking.clone())),
+            ConfigChange::Mode(mode) => self.mode = Some((seq, mode.clone())),
+            ConfigChange::Toggle { key, value } => {
+                self.toggles.insert(key.clone(), (seq, *value));
+            }
+            ConfigChange::Apply(config) => {
+                for change in single_changes(config) {
+                    self.record(seq, &change);
+                }
+                self.applied.push((seq, config.clone()));
+            }
+        }
     }
 
     /// Removes the change `seq`, returning it.
     fn take(&mut self, seq: u64) -> Option<ConfigChange> {
+        if let Some(index) = self.applied.iter().position(|(at, _)| *at == seq) {
+            let (_, config) = self.applied.remove(index);
+            self.model.take_if(|(at, _)| *at == seq);
+            self.thinking.take_if(|(at, _)| *at == seq);
+            self.mode.take_if(|(at, _)| *at == seq);
+            self.toggles.retain(|_, (at, _)| *at != seq);
+            return Some(ConfigChange::Apply(config));
+        }
         if self.model.as_ref().is_some_and(|(at, _)| *at == seq) {
             return self
                 .model
@@ -1147,6 +1177,28 @@ impl ConfigOverlay {
             .remove(&key)
             .map(|(_, value)| ConfigChange::Toggle { key, value })
     }
+}
+
+/// The settings of a bundle the controls can show, one by one.
+fn single_changes(config: &AgentConfigApply) -> Vec<ConfigChange> {
+    let mut changes = Vec::new();
+    if !config.model_id.is_missing() {
+        changes.push(ConfigChange::Model(config.model_id.clone().into_option()));
+    }
+    if !config.thinking_option_id.is_missing() {
+        let thinking = config.thinking_option_id.clone().into_option();
+        changes.push(ConfigChange::Thinking(thinking));
+    }
+    if let Some(mode) = &config.mode_id {
+        changes.push(ConfigChange::Mode(mode.clone()));
+    }
+    for (key, value) in config.options.iter().flatten() {
+        if let Some(value) = value.as_bool() {
+            let key = key.clone();
+            changes.push(ConfigChange::Toggle { key, value });
+        }
+    }
+    changes
 }
 
 /// A thumbnail's pixels, with the decode handle that fills them.
@@ -1476,6 +1528,8 @@ pub struct ComposerStore {
     /// The choices of new agents, and under an agent's own key those of the provider its next
     /// message moves it to (see [`provider_switch`]).
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
+    /// The provider switches on their way to the host, as their composers held them.
+    pub(crate) sent_switches: BTreeMap<ComposerDraftKey, DraftConfig>,
     pub(crate) branches: BTreeMap<ComposerDraftKey, BranchInputs>,
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
@@ -1541,6 +1595,7 @@ impl Default for ComposerStore {
         let (picked_sender, picked) = std::sync::mpsc::channel();
         Self {
             profiles: Vec::new(),
+            sent_switches: BTreeMap::new(),
             toolbar_density: None,
             menu_owner: None,
             pane_toolbar_press: None,
@@ -1665,6 +1720,7 @@ impl ComposerStore {
         self.completion = Default::default();
         self.attachments.clear();
         self.drafts.clear();
+        self.sent_switches.clear();
         self.overlays.clear();
         self.catalog_disabled = false;
         self.catalogs.clear();
@@ -2283,6 +2339,7 @@ fn draft_controls(state: &State, draft: &DraftConfig, target: ControlTarget) -> 
                 .get(&control.key)
                 .copied()
                 .or_else(|| draft.profile_options.get(&control.key)?.as_bool())
+                .or_else(|| draft.remembered_option(&control.key))
                 .unwrap_or(control.value),
             ..control.clone()
         })
@@ -2481,6 +2538,18 @@ fn commit_change(config: &mut AgentConfig, change: &ConfigChange) {
                 toggle.value = *value;
             }
         }
+        ConfigChange::Apply(bundle) => {
+            for change in single_changes(bundle) {
+                commit_change(config, &change);
+            }
+            for (key, value) in bundle.options.iter().flatten() {
+                if value.is_null() {
+                    config.options.remove(key);
+                } else {
+                    config.options.insert(key.clone(), value.clone());
+                }
+            }
+        }
     }
 }
 
@@ -2543,7 +2612,16 @@ fn remember_choice(
                 );
             }
         }
-        _ => {}
+        ConfigChange::Toggle { key, value } => {
+            state.prefs.remember_agent_option(provider, key, *value)
+        }
+        ConfigChange::Apply(config) => {
+            let model = config.model_id.as_value().map(String::as_str).or(model);
+            for change in single_changes(config) {
+                remember_choice(state, provider, model, &change, live);
+            }
+        }
+        ConfigChange::Model(None) | ConfigChange::Thinking(None) => {}
     }
 }
 
@@ -2588,11 +2666,11 @@ pub(crate) fn apply_change_for(state: &mut State, agent_id: &str, change: Config
 
 fn apply_view_change(state: &mut State, view: ControlsView, change: ConfigChange) {
     match view.target {
-        // The choices were already sent, with a creation or a provider switch: a change now
-        // would show but never apply.
+        // The choices were already sent with the creation: a change now would show but never
+        // apply.
         ref target if provider_switch::locked(state, target) => {}
         ControlTarget::Draft(ref key) | ControlTarget::Switch(ref key) => {
-            if key.is_draft() {
+            if key.is_draft() || matches!(change, ConfigChange::Toggle { .. }) {
                 remember_choice(
                     state,
                     &view.provider,
@@ -2619,6 +2697,8 @@ fn apply_view_change(state: &mut State, view: ControlsView, change: ConfigChange
                 ConfigChange::Toggle { key, value } => {
                     draft.options.insert(key, value);
                 }
+                // Bundles only go to running agents.
+                ConfigChange::Apply(_) => {}
             }
             ensure_draft_controls(state);
         }
@@ -2683,14 +2763,7 @@ fn change_agent_config(state: &mut State, agent_id: &str, provider: &str, change
         .overlays
         .entry(agent_id.to_owned())
         .or_default();
-    match &change {
-        ConfigChange::Model(model) => overlay.model = Some((seq, model.clone())),
-        ConfigChange::Thinking(thinking) => overlay.thinking = Some((seq, thinking.clone())),
-        ConfigChange::Mode(mode) => overlay.mode = Some((seq, mode.clone())),
-        ConfigChange::Toggle { key, value } => {
-            overlay.toggles.insert(key.clone(), (seq, *value));
-        }
-    }
+    overlay.record(seq, &change);
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands
             .send(BridgeCommand::SetAgentConfig {
@@ -2736,14 +2809,7 @@ fn change_remote_agent_config(
     let seq = state.compose.next_seq();
     let key = remote_overlay_key(server_id, agent_id);
     let overlay = state.compose.overlays.entry(key).or_default();
-    match &change {
-        ConfigChange::Model(model) => overlay.model = Some((seq, model.clone())),
-        ConfigChange::Thinking(thinking) => overlay.thinking = Some((seq, thinking.clone())),
-        ConfigChange::Mode(mode) => overlay.mode = Some((seq, mode.clone())),
-        ConfigChange::Toggle { key, value } => {
-            overlay.toggles.insert(key.clone(), (seq, *value));
-        }
-    }
+    overlay.record(seq, &change);
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands
             .send(BridgeCommand::SetRemoteAgentConfig {
@@ -4782,6 +4848,9 @@ fn send_message(
             let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
             state.clear_composer_draft(&key);
             state.compose.restored.remove(&key);
+            if switch.is_some() {
+                provider_switch::dispatched(state, &key);
+            }
             state.compose.pending_sends.insert(
                 send_id,
                 PendingSend {
@@ -5287,7 +5356,10 @@ pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: b
         let mut switched = None;
         if let Some(pending) = state.compose.pending_sends.get_mut(&send_id) {
             pending.accepted = true;
-            switched = pending.switch.is_some().then(|| pending.key.clone());
+            switched = pending
+                .switch
+                .is_some()
+                .then(|| (pending.key.clone(), pending.queued));
             sent = Some((
                 pending.key.workspace_id.clone(),
                 pending.attachments.clone(),
@@ -5298,9 +5370,8 @@ pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: b
                 state.reconcile_returned_enqueue(agent_id, &sent_id);
             }
         }
-        // The host has the choice now, whether the agent moved or the message waits.
-        if let Some(key) = switched {
-            provider_switch::clear(state, &key);
+        if let Some((key, queued)) = switched {
+            provider_switch::delivered(state, &key, queued);
         }
         if let Some((workspace_id, attachments)) = sent {
             crate::review::sent(state, &workspace_id, &attachments);
@@ -5363,7 +5434,7 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
                 let workspace_id = &pending.key.workspace_id;
                 crate::review::sent(state, workspace_id, &pending.attachments);
                 if pending.switch.is_some() {
-                    provider_switch::clear(state, &pending.key);
+                    provider_switch::delivered(state, &pending.key, pending.queued);
                 }
             }
             state
@@ -5644,10 +5715,13 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
     // never put back, so it is never sent twice.
     if pending.accepted || is_recorded(state, &pending.agent_id, &pending.sent_id) {
         if pending.switch.is_some() {
-            provider_switch::clear(state, &pending.key);
+            provider_switch::delivered(state, &pending.key, pending.queued);
         }
         state.compose.drop_thumbnails(&pending.attachments);
         return;
+    }
+    if pending.switch.is_some() {
+        state.compose.sent_switches.remove(&pending.key);
     }
     let attachment_ids = pending
         .attachments

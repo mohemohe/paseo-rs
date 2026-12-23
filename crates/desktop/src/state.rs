@@ -4663,6 +4663,9 @@ impl State {
                 self.clear_composer_draft(&composer_key);
                 self.compose.notices.remove(&owner_key);
             }
+            if switches {
+                composer::provider_switch::dispatched(self, &composer_key);
+            }
             self.remote_sends.insert(
                 key,
                 RemoteSend {
@@ -4722,7 +4725,7 @@ impl State {
                 // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
                 if sent.switches {
-                    composer::provider_switch::clear(self, &composer_key);
+                    composer::provider_switch::delivered(self, &composer_key, sent.queued);
                 }
                 if sent.queued {
                     // A queued send already cleared the composer; newer input stays. Its sent
@@ -4789,6 +4792,9 @@ impl State {
                 }
             }
             Err(message) => {
+                if sent.switches {
+                    self.compose.sent_switches.remove(&composer_key);
+                }
                 if sent.queued {
                     self.rollback_remote_queued_send(&server_id, &agent_id, &sent);
                 }

@@ -243,29 +243,35 @@ impl PreferenceStore {
         mode: Option<&str>,
         thinking: Option<(&str, &str)>,
     ) {
+        self.remember_for_provider(provider, |changes| {
+            if let Some(model) = model {
+                changes["model"] = json!(model);
+            }
+            if let Some(mode) = mode {
+                changes["mode"] = json!(mode);
+            }
+            if let Some((model, effort)) = thinking {
+                object(&mut changes["thinkingByModel"])[model] = json!(effort);
+            }
+        });
+    }
+
+    /// The last value of a provider's option, for the agents set up later.
+    pub(crate) fn remember_agent_option(&mut self, provider: &str, key: &str, on: bool) {
+        self.remember_for_provider(provider, |changes| {
+            object(&mut changes["options"])[key] = json!(on);
+        });
+    }
+
+    fn remember_for_provider(&mut self, provider: &str, change: impl FnOnce(&mut Value)) {
         if self.corrupt {
             return;
-        }
-        fn object(slot: &mut Value) -> &mut Value {
-            if !slot.is_object() {
-                *slot = json!({});
-            }
-            slot
         }
         let mut value = self.create_agent_preferences().clone();
         let root = object(&mut value);
         root["provider"] = json!(provider);
         let providers = object(&mut root["providerPreferences"]);
-        let changes = object(&mut providers[provider]);
-        if let Some(model) = model {
-            changes["model"] = json!(model);
-        }
-        if let Some(mode) = mode {
-            changes["mode"] = json!(mode);
-        }
-        if let Some((model, effort)) = thinking {
-            object(&mut changes["thinkingByModel"])[model] = json!(effort);
-        }
+        change(object(&mut providers[provider]));
         self.set(CREATE_AGENT_PREFERENCES_KEY, value);
     }
 
@@ -621,6 +627,13 @@ impl PreferenceStore {
 
 /// Host filter ids from the current `hostFilters` array or the legacy single `hostFilter`
 /// string (null or absent meant every host).
+fn object(slot: &mut Value) -> &mut Value {
+    if !slot.is_object() {
+        *slot = json!({});
+    }
+    slot
+}
+
 fn sidebar_host_filters(view: &Value) -> Vec<String> {
     fn clean(values: impl IntoIterator<Item = String>) -> Vec<String> {
         let mut seen = BTreeSet::new();

@@ -1046,7 +1046,7 @@ pub struct SetAgentFeatureRequestPayload {
 /// `AgentConfigApplySchema`: every field is optional and an omitted field is left alone;
 /// `null` on model and thinking clears them. `options` patches top-level keys (`null` removes
 /// a key); `featureValues` (COMPAT) folds into the same patch.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigApply {
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]

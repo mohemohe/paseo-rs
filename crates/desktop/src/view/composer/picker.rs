@@ -731,6 +731,7 @@ fn push_item(list: &mut List, item: &Item, searching: bool, view: &ControlsView,
                 tint,
             );
             let id = profile.id.clone();
+            let target = view.target.clone();
             (
                 RowParts {
                     key: key.clone(),
@@ -741,7 +742,7 @@ fn push_item(list: &mut List, item: &Item, searching: bool, view: &ControlsView,
                     description: Some(profile.summary),
                     check: None,
                 },
-                Rc::new(move |s: &mut State| composer::apply_profile(s, &id)),
+                Rc::new(move |s: &mut State| composer::apply_profile(s, &target, &id)),
             )
         }
         Item::CreateProfile => (

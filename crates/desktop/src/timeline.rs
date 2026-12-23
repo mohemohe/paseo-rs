@@ -110,11 +110,20 @@ impl Compaction {
 }
 
 /// What a divider row marks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimelineMarker {
     Compaction(Compaction),
     /// The agent moved to another provider (upstream `provider_switch`), which starts a turn.
-    ProviderSwitch,
+    ProviderSwitch(Arc<ProviderMove>),
+}
+
+/// Where an agent went, and how much of the conversation it took along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderMove {
+    /// A provider and its model, by id.
+    pub from: (String, Option<String>),
+    pub to: (String, Option<String>),
+    pub context: paseo_protocol::ProviderSwitchContext,
 }
 
 /// A tool call's lifecycle status.
@@ -849,8 +858,8 @@ impl TimelineEntry {
 
     /// The compaction this row marks, if it is a compaction marker.
     fn compaction(&self) -> Option<Compaction> {
-        match self.marker {
-            Some(TimelineMarker::Compaction(compaction)) => Some(compaction),
+        match &self.marker {
+            Some(TimelineMarker::Compaction(compaction)) => Some(*compaction),
             _ => None,
         }
     }
@@ -1723,7 +1732,7 @@ const DELIVERED_PROMPT_TOOL_NAMES: [&str; 6] = [
 fn is_turn_trigger(row: &TimelineEntry) -> bool {
     match row.kind {
         TimelineKind::User => true,
-        TimelineKind::System => row.marker == Some(TimelineMarker::ProviderSwitch),
+        TimelineKind::System => matches!(row.marker, Some(TimelineMarker::ProviderSwitch(_))),
         TimelineKind::Tool => row
             .tool
             .as_ref()
@@ -3486,7 +3495,17 @@ mod tests {
             tool(3, "call-message", ToolStatus::Completed, None),
             chunk(4, TimelineKind::Assistant, "返信しました", Some("m2")),
             TimelineEntry {
-                marker: Some(TimelineMarker::ProviderSwitch),
+                marker: Some(TimelineMarker::ProviderSwitch(Arc::new(ProviderMove {
+                    from: ("claude".into(), None),
+                    to: ("codex".into(), None),
+                    context: paseo_protocol::ProviderSwitchContext {
+                        included_items: 2,
+                        truncated: false,
+                        char_count: 10,
+                        budget_chars: 100,
+                        omitted_reasons: None,
+                    },
+                }))),
                 ..chunk(
                     5,
                     TimelineKind::System,

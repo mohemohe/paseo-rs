@@ -1,9 +1,10 @@
 //! A provider chosen for an agent that runs on another one (upstream
 //! `composer/provider-switch`). It waits in the composer, with the settings of a draft, until
 //! the next message takes the agent there.
-use paseo_protocol::{OptionalNullable, QueuedProviderSwitch};
+use paseo_protocol::QueuedProviderSwitch;
 
 use super::*;
+use crate::timeline::{ProviderMove, TimelineEntry, TimelineMarker};
 
 impl State {
     pub(crate) fn supports_provider_switching(&self, server_id: Option<&str>) -> bool {
@@ -36,6 +37,17 @@ pub(super) fn session<'a>(state: &'a State, key: &ComposerDraftKey) -> Option<&'
         .find(|agent| agent.id == key.agent_id)
 }
 
+fn session_mut<'a>(state: &'a mut State, key: &ComposerDraftKey) -> Option<&'a mut AgentSession> {
+    if let Some(server_id) = &key.server_id {
+        return state
+            .remote_agent
+            .as_mut()
+            .filter(|view| &view.server_id == server_id && view.agent_id == key.agent_id)
+            .map(|view| &mut view.session);
+    }
+    state.agent_by_id_mut(&key.agent_id)
+}
+
 /// The composer a toolbar's controls belong to.
 fn owner(state: &State, target: &ControlTarget) -> Option<ComposerDraftKey> {
     match target {
@@ -57,20 +69,21 @@ pub(super) fn agent_key(state: &State, agent_id: &str) -> Option<ComposerDraftKe
         .map(|workspace| ComposerDraftKey::new(&workspace.id, agent_id))
 }
 
-/// The provider waiting in an agent's composer, while it differs from the one that runs.
+/// The provider waiting in an agent's composer, while it differs from the one that runs. During
+/// a switch even the one that still runs waits: the agent is about to leave it.
 pub(crate) fn staged<'a>(state: &'a State, key: &ComposerDraftKey) -> Option<&'a DraftConfig> {
     if key.is_draft() {
         return None;
     }
     let draft = state.compose.drafts.get(key)?;
     let live = &session(state, key)?.config.provider;
-    (draft.provider.as_ref() != Some(live)
+    ((draft.provider.as_ref() != Some(live) || in_flight(state, key))
         && state.supports_provider_switching(key.server_id.as_deref()))
     .then_some(draft)
 }
 
-/// Whether a message is taking the agent to its staged provider right now. The choice can no
-/// longer change: the host already has it.
+/// Whether a message is taking the agent to its staged provider right now. A change made
+/// meanwhile reaches the agent once it has moved (see [`delivered`]).
 pub(crate) fn in_flight(state: &State, key: &ComposerDraftKey) -> bool {
     if let Some(server_id) = &key.server_id {
         return state.remote_switch_in_flight(server_id, &key.agent_id);
@@ -84,17 +97,12 @@ pub(crate) fn in_flight(state: &State, key: &ComposerDraftKey) -> bool {
 
 /// Whether `target`'s controls show choices that were already sent.
 pub(crate) fn locked(state: &State, target: &ControlTarget) -> bool {
-    match target {
-        ControlTarget::Draft(key) => state.compose.creating.contains_key(key),
-        ControlTarget::Switch(key) => in_flight(state, key),
-        ControlTarget::Agent { .. } | ControlTarget::Remote { .. } => false,
-    }
+    matches!(target, ControlTarget::Draft(key) if state.compose.creating.contains_key(key))
 }
 
 pub(crate) fn can_choose_provider(state: &State, target: &ControlTarget) -> bool {
-    owner(state, target).is_some_and(|key| {
-        state.supports_provider_switching(key.server_id.as_deref()) && !in_flight(state, &key)
-    })
+    owner(state, target)
+        .is_some_and(|key| state.supports_provider_switching(key.server_id.as_deref()))
 }
 
 /// Picks `model` of `provider` for a running agent: a setting of the agent when it already
@@ -107,10 +115,7 @@ pub(crate) fn select_model(state: &mut State, target: &ControlTarget, provider: 
     let Some(live) = session(state, &key).map(|agent| agent.config.provider.clone()) else {
         return;
     };
-    if in_flight(state, &key) {
-        return;
-    }
-    if provider == live {
+    if provider == live && !in_flight(state, &key) {
         clear(state, &key);
         let Some(view) = controls_view_for_owner(state, &key) else {
             return;
@@ -137,6 +142,34 @@ pub(crate) fn select_model(state: &mut State, target: &ControlTarget, provider: 
             ..DraftConfig::default()
         },
     );
+}
+
+/// Applies a profile to the agent `target` belongs to: `bundle` when it runs on the
+/// profile's provider, else `draft` as the switch its next message makes.
+pub(super) fn apply_profile(
+    state: &mut State,
+    target: &ControlTarget,
+    draft: DraftConfig,
+    bundle: AgentConfigApply,
+) {
+    let Some(key) = owner(state, target) else {
+        return;
+    };
+    let Some(agent) = session(state, &key) else {
+        return;
+    };
+    if draft.provider.as_ref() != Some(&agent.config.provider) || in_flight(state, &key) {
+        if state.supports_provider_switching(key.server_id.as_deref()) {
+            stage(state, key, draft);
+        }
+        return;
+    }
+    clear(state, &key);
+    if bundle != AgentConfigApply::default()
+        && let Some(view) = controls_view_for_owner(state, &key)
+    {
+        apply_change_target(state, &view.target, ConfigChange::Apply(Box::new(bundle)));
+    }
 }
 
 fn stage(state: &mut State, key: ComposerDraftKey, mut draft: DraftConfig) {
@@ -174,6 +207,111 @@ pub(crate) fn clear(state: &mut State, key: &ComposerDraftKey) {
     }
 }
 
+/// A message left with `key`'s staged provider.
+pub(crate) fn dispatched(state: &mut State, key: &ComposerDraftKey) {
+    if let Some(draft) = state.compose.drafts.get(key) {
+        state
+            .compose
+            .sent_switches
+            .insert(key.clone(), draft.clone());
+    }
+}
+
+/// The host has the switch now: the agent moved, or the message waits in the queue. A choice
+/// made since it was sent is not lost (upstream `settleCommittedProviderSwitch`): settings of
+/// the provider the agent moved to go to the agent, another provider stays staged.
+pub(crate) fn delivered(state: &mut State, key: &ComposerDraftKey, queued: bool) {
+    let sent = state.compose.sent_switches.remove(key);
+    let Some((sent, draft)) = sent.zip(state.compose.drafts.get(key).cloned()) else {
+        return clear(state, key);
+    };
+    let choices = |draft: &DraftConfig| {
+        (
+            draft.provider.clone(),
+            draft.model.clone(),
+            draft.mode_id.clone(),
+            draft.thinking_option_id.clone(),
+            draft.profile_options.clone(),
+            draft.options.clone(),
+        )
+    };
+    if choices(&sent) == choices(&draft) {
+        return clear(state, key);
+    }
+    let Some(provider) = sent.provider.clone().filter(|_| !queued) else {
+        return;
+    };
+    // The agent's own update can still be on its way.
+    if let Some(agent) = session_mut(state, key) {
+        agent.config.provider.clone_from(&provider);
+    }
+    if draft.provider != sent.provider {
+        return;
+    }
+    let config = edits(state, key, &sent, &draft);
+    clear(state, key);
+    if config == AgentConfigApply::default() {
+        return;
+    }
+    let change = ConfigChange::Apply(Box::new(config));
+    match &key.server_id {
+        Some(server_id) => {
+            change_remote_agent_config(state, server_id, &key.agent_id, &provider, change);
+        }
+        None => change_agent_config(state, &key.agent_id, &provider, change),
+    }
+}
+
+/// What the user changed between two drafts of one provider.
+fn edits(
+    state: &State,
+    key: &ComposerDraftKey,
+    sent: &DraftConfig,
+    draft: &DraftConfig,
+) -> AgentConfigApply {
+    let view = |draft| draft_controls(state, draft, ControlTarget::Switch(key.clone()));
+    let (before, after) = (view(sent), view(draft));
+    let mut config = AgentConfigApply::default();
+    let model = sent.model != draft.model;
+    if model && before.model_id != after.model_id {
+        config.model_id = nullable(after.model_id);
+    }
+    if (model || sent.thinking_option_id != draft.thinking_option_id)
+        && before.thinking_id != after.thinking_id
+        && let Some(thinking) = after.thinking_id
+    {
+        config.thinking_option_id = OptionalNullable::Value(thinking);
+    }
+    if sent.mode_id != draft.mode_id && before.mode_id != after.mode_id {
+        config.mode_id = after.mode_id;
+    }
+    let mut options = ProviderOptions::new();
+    // A profile starts the options over, so what it takes back must be compared as well.
+    let restarted = sent
+        .options
+        .keys()
+        .any(|key| !draft.options.contains_key(key));
+    if restarted || sent.profile_options != draft.profile_options {
+        let had = sent.creation_options(&before.toggles);
+        options = draft.creation_options(&after.toggles);
+        options.retain(|key, value| had.get(key) != Some(value));
+    }
+    for (key, value) in &draft.options {
+        if sent.options.get(key) != Some(value) {
+            options.insert(key.clone(), (*value).into());
+        }
+    }
+    config.options = (!options.is_empty()).then_some(options);
+    config
+}
+
+fn nullable(value: Option<String>) -> OptionalNullable<String> {
+    match value {
+        Some(value) => OptionalNullable::Value(value),
+        None => OptionalNullable::Null,
+    }
+}
+
 /// Forgets a staged provider the agent already runs on, so it cannot return after a later
 /// switch made elsewhere.
 pub(super) fn settle(state: &mut State, key: &ComposerDraftKey) {
@@ -193,10 +331,6 @@ pub(super) fn settle(state: &mut State, key: &ComposerDraftKey) {
 pub(crate) fn outgoing(state: &State, key: &ComposerDraftKey) -> Option<QueuedProviderSwitch> {
     let draft = staged(state, key).filter(|_| !in_flight(state, key))?;
     let view = controls_view_for_owner(state, key)?;
-    let nullable = |value: Option<String>| match value {
-        Some(value) => OptionalNullable::Value(value),
-        None => OptionalNullable::Null,
-    };
     Some(QueuedProviderSwitch {
         provider: view.provider,
         model: nullable(view.model_id),
@@ -225,7 +359,7 @@ pub(crate) fn banner(state: &State, key: &ComposerDraftKey) -> Option<String> {
     Some(trf(state.settings.lang(), template, &[&label]))
 }
 
-/// A running agent whose next message takes it to Codex.
+/// A running agent that once came from Codex, and whose next message takes it back.
 pub(crate) fn scene(state: &mut State) {
     state
         .server_info
@@ -239,6 +373,29 @@ pub(crate) fn scene(state: &mut State) {
     codex.models[0].id = "gpt-6".into();
     codex.models[0].label = "GPT-6".into();
     state.compose.catalogs.push(codex);
+    let marker = TimelineEntry {
+        id: "switched".into(),
+        kind: TimelineKind::System,
+        title: "プロバイダーの切り替え".into(),
+        body: "Codex から Claude に切り替えました".into(),
+        marker: Some(TimelineMarker::ProviderSwitch(Arc::new(ProviderMove {
+            from: ("codex".into(), Some("gpt-6".into())),
+            to: ("claude".into(), Some("claude-opus-5-5".into())),
+            context: paseo_protocol::ProviderSwitchContext {
+                included_items: 42,
+                truncated: true,
+                char_count: 118_204,
+                budget_chars: 120_000,
+                omitted_reasons: Some(vec!["tail_window_limit".into(), "char_budget".into()]),
+            },
+        }))),
+        ..TimelineEntry::default()
+    };
+    state.timeline_expanded.insert(marker.id.clone());
+    let agent_id = state.selected_agent.clone();
+    if let Some(agent) = state.agent_by_id_mut(&agent_id) {
+        agent.timeline.push(marker);
+    }
     if let Some(view) = controls_view(state) {
         select_model(state, &view.target, "codex", "gpt-6");
     }

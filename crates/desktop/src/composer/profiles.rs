@@ -1,11 +1,11 @@
-//! Saved profiles belong to the connected manager. Applying one copies only creation values.
+//! Saved profiles belong to the connected manager. Applying one copies its values.
 use paseo_core::config::AgentProfile;
 use serde_json::Value;
 
 use super::{
-    ComposerDraftKey, ComposerStore, DraftConfig, HashSet, Lang, ProviderCatalog, ProviderOptions,
-    State, ToggleControl, controls_view, ensure_draft_controls, localized_thinking_label,
-    mode_label, provider_label,
+    AgentConfigApply, ComposerDraftKey, ComposerStore, ControlTarget, DraftConfig, HashSet, Lang,
+    OptionalNullable, ProviderCatalog, ProviderOptions, State, ToggleControl, controls_view,
+    ensure_draft_controls, localized_thinking_label, mode_label, provider_label, provider_switch,
 };
 
 pub(crate) fn update_profiles(state: &mut State, server_id: &str, config: &Value) {
@@ -88,6 +88,20 @@ impl DraftConfig {
         self.profile_options.clear();
     }
 
+    /// The value this provider's option had last, unless the draft started with one.
+    pub(super) fn remembered_option(&self, key: &str) -> Option<bool> {
+        let seeded = self.profile_options.contains_key(key)
+            || self
+                .fork
+                .as_ref()
+                .is_some_and(|setup| setup.options.contains_key(key));
+        if seeded {
+            return None;
+        }
+        let provider = self.controls_provider.as_deref()?;
+        self.defaults["providerPreferences"][provider]["options"][key].as_bool()
+    }
+
     pub(super) fn creation_options(&self, toggles: &[ToggleControl]) -> ProviderOptions {
         let mut options: ProviderOptions = self
             .profile_options
@@ -95,6 +109,11 @@ impl DraftConfig {
             .filter(|(_, value)| !value.is_null())
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
+        for toggle in toggles {
+            if let Some(value) = self.remembered_option(&toggle.key) {
+                options.insert(toggle.key.clone(), Value::Bool(value));
+            }
+        }
         for (key, value) in &self.options {
             if self.is_fork() || toggles.iter().any(|toggle| &toggle.key == key) {
                 options.insert(key.clone(), Value::Bool(*value));
@@ -128,7 +147,76 @@ pub(crate) fn merge_creation_options(
     merged
 }
 
-pub(crate) fn apply_profile(state: &mut State, id: &str) {
+/// Sets up what `target`'s controls belong to: a new agent's draft, or a running agent.
+pub(crate) fn apply_profile(state: &mut State, target: &ControlTarget, id: &str) {
+    if matches!(target, ControlTarget::Draft(_)) {
+        apply_to_draft(state, id);
+    } else {
+        apply_to_agent(state, target, id);
+    }
+}
+
+fn find<'a>(state: &'a State, id: &str) -> Option<(&'a AgentProfile, Option<String>)> {
+    let (profile, catalog) = state
+        .compose
+        .applicable_profiles()
+        .find(|(p, _)| p.id == id)?;
+    let model = trimmed(&profile.model).and_then(|id| {
+        if catalog.models.is_empty() {
+            Some(id.to_owned())
+        } else {
+            catalog.model(id).map(|m| m.id.clone())
+        }
+    });
+    Some((profile, model))
+}
+
+fn seed_options(profile: &AgentProfile) -> serde_json::Map<String, Value> {
+    let mut options = profile.feature_values.clone().unwrap_or_default();
+    options.extend(profile.options.clone().unwrap_or_default());
+    options
+}
+
+/// A running agent takes the settings of a profile of its own provider; a profile of another
+/// provider waits for the next message, which moves the agent there.
+fn apply_to_agent(state: &mut State, target: &ControlTarget, id: &str) {
+    crate::state::set_open_menu(state, None);
+    let Some((profile, model)) = find(state, id) else {
+        return;
+    };
+    let provider = profile.provider.trim().to_owned();
+    let mode_id = trimmed(&profile.mode_id)
+        .filter(|id| {
+            state
+                .compose
+                .catalogue(&provider)
+                .is_some_and(|catalog| catalog.modes.iter().any(|mode| mode.id == *id))
+        })
+        .map(str::to_owned);
+    let options = seed_options(profile);
+    let given = |value: &Option<String>| match trimmed(value) {
+        Some(value) => OptionalNullable::Value(value.to_owned()),
+        None => OptionalNullable::Missing,
+    };
+    let bundle = AgentConfigApply {
+        model_id: given(&profile.model),
+        mode_id: mode_id.clone(),
+        thinking_option_id: given(&profile.thinking_option_id),
+        feature_values: None,
+        options: (!options.is_empty()).then(|| options.clone().into_iter().collect()),
+    };
+    let draft = DraftConfig {
+        provider: Some(provider),
+        model,
+        mode_id,
+        thinking_option_id: trimmed(&profile.thinking_option_id).map(str::to_owned),
+        profile_options: options,
+        ..DraftConfig::default()
+    };
+    provider_switch::apply_profile(state, target, draft, bundle);
+}
+
+fn apply_to_draft(state: &mut State, id: &str) {
     let Some(key) = state
         .selected_composer_key()
         .filter(ComposerDraftKey::is_draft)
@@ -144,30 +232,16 @@ pub(crate) fn apply_profile(state: &mut State, id: &str) {
     {
         return;
     }
-    let Some((profile, catalog)) = state
-        .compose
-        .applicable_profiles()
-        .find(|(p, _)| p.id == id)
-    else {
+    let Some((profile, model)) = find(state, id) else {
         return;
     };
-    let model = trimmed(&profile.model).and_then(|id| {
-        if catalog.models.is_empty() {
-            Some(id.to_owned())
-        } else {
-            catalog.model(id).map(|m| m.id.clone())
-        }
-    });
     let profile = profile.clone();
     let provider = profile.provider.trim();
     let draft = state.compose.drafts.entry(key.clone()).or_default();
     draft.reset_provider(provider, state.prefs.create_agent_preferences());
     draft.model = model;
     draft.profile_system_prompt = trimmed(&profile.system_prompt).map(str::to_owned);
-    draft.profile_options = profile.feature_values.unwrap_or_default();
-    draft
-        .profile_options
-        .extend(profile.options.unwrap_or_default());
+    draft.profile_options = seed_options(&profile);
 
     // Resolve the model first so effort validation and fallbacks use the same preferences
     // and offered choices as a manual pick. Freeze the result on this draft.

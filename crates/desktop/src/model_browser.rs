@@ -3,6 +3,8 @@
 //! replaces both panes with ranked results from every provider, folded models included.
 use std::collections::BTreeMap;
 
+use paseo_core::config::AgentProfile;
+
 use crate::State;
 use crate::autocomplete::score;
 use crate::composer::{
@@ -148,12 +150,29 @@ pub(crate) fn has_models(state: &State, view: &ControlsView) -> bool {
 }
 
 pub(crate) fn has_profiles(state: &State, view: &ControlsView) -> bool {
-    takes_profiles(state, view) && state.compose.applicable_profiles().next().is_some()
+    takes_profiles(state, view) && offered_profiles(state, view).next().is_some()
 }
 
-/// Profiles set up new agents only.
+/// The profiles are the connected host's, so an agent of another host cannot take them.
 fn takes_profiles(state: &State, view: &ControlsView) -> bool {
-    matches!(view.target, ControlTarget::Draft(_)) && can_switch(state, view)
+    match &view.target {
+        ControlTarget::Draft(_) => can_switch(state, view),
+        ControlTarget::Agent { .. } => true,
+        ControlTarget::Switch(key) => !key.is_remote(),
+        ControlTarget::Remote { .. } => false,
+    }
+}
+
+/// An agent that cannot change its provider takes the profiles of its own only.
+fn offered_profiles<'a>(
+    state: &'a State,
+    view: &'a ControlsView,
+) -> impl Iterator<Item = (&'a AgentProfile, &'a ProviderCatalog)> {
+    let switch = can_switch(state, view);
+    state
+        .compose
+        .applicable_profiles()
+        .filter(move |(_, catalog)| switch || catalog.provider == view.provider)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,9 +190,7 @@ pub(crate) fn profile_rows(state: &State, view: &ControlsView, query: &str) -> V
         return Vec::new();
     }
     let query = query.trim().to_lowercase();
-    let mut rows: Vec<_> = state
-        .compose
-        .applicable_profiles()
+    let mut rows: Vec<_> = offered_profiles(state, view)
         .filter_map(|(profile, catalog)| {
             let name = profile.name.trim();
             let summary = profile_summary(view.lang, profile, catalog);
@@ -529,8 +546,8 @@ fn single_pane_height(state: &State, view: &ControlsView, providers: &[&Provider
         }
         catalog.models.len() + usize::from(partition_models(catalog).fold().is_some())
     });
-    let profile_rows = if can_switch(state, view) {
-        match state.compose.applicable_profiles().count() {
+    let profile_rows = if takes_profiles(state, view) {
+        match offered_profiles(state, view).count() {
             0 => 1,
             n => n + 2,
         }

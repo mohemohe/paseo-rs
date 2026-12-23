@@ -5403,13 +5403,15 @@ fn profiles_keep_the_first_applicable_id_in_saved_order() {
 }
 
 #[test]
-fn profile_picker_searches_names_and_stays_hidden_on_agents_and_forks() {
+fn profile_picker_searches_names_and_stays_hidden_on_forks() {
     let mut state = State::default();
     state.compose.profiles = saved_profiles();
-    assert!(!crate::model_browser::has_profiles(
-        &state,
-        &view_of(&state)
-    ));
+    state.compose.catalogs.push(codex_catalog());
+    // An agent that cannot change its provider is offered the profiles of its own.
+    let rows = crate::model_browser::profile_rows(&state, &view_of(&state), "");
+    let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["fast", "empty"]);
+    state.compose.catalogs.pop();
     let source = state.selected_workspace.clone();
     open_fork_draft(
         &mut state,
@@ -5643,7 +5645,12 @@ fn profile_edits_override_seed_and_manual_model_or_provider_picks_clear_it() {
     let draft = &state.compose.drafts[&key];
     assert!(draft.profile_system_prompt.is_none());
     assert!(draft.profile_options.is_empty());
-    assert!(draft.creation_options(&view_of(&state).toggles).is_empty());
+    // Only what was last chosen by hand is left.
+    let options = draft.creation_options(&view_of(&state).toggles);
+    assert_eq!(
+        serde_json::json!(options),
+        serde_json::json!({"ultracode":true})
+    );
     apply_profile(&mut state, "review");
     select_draft_model(&mut state, "claude", "claude-fable-5-2");
     let draft = &state.compose.drafts[&key];
@@ -6379,6 +6386,11 @@ fn provider_switch_queue_row_only_allows_send_and_cancel() {
     ));
 }
 
+fn apply_profile(state: &mut State, id: &str) {
+    let target = view_of(state).target;
+    super::apply_profile(state, &target, id);
+}
+
 /// The live state on a host whose agents can move to another provider, with Codex offered.
 fn switching_state() -> (State, Receiver<BridgeCommand>, ComposerDraftKey) {
     let (mut state, received) = live_state();
@@ -6410,8 +6422,6 @@ fn picking_another_provider_moves_the_agent_with_the_next_message() {
     let mut rt = runtime(state);
     rt.frame(0.);
     rt.click("composer-model");
-    // Profiles set up new agents only.
-    assert!(rt.find("composer-model-rail-profiles").is_none());
     rt.click("composer-model-rail-codex");
     rt.click("composer-model-codex-gpt-b");
     rt.frame(0.);
@@ -6466,11 +6476,9 @@ fn a_sent_switch_is_kept_until_the_host_takes_it() {
         Some("sandbox")
     );
     assert_ne!(first.behavior, SendBehavior::Queue);
-    // The host has the choice: nothing can change it, and nothing offers to cancel it.
+    // The host has the choice: nothing offers to cancel it.
     assert!(provider_switch::in_flight(&rt.state, &key));
     assert!(provider_switch::banner(&rt.state, &key).is_none());
-    rt.update(|state, _| apply_change(state, ConfigChange::Model(Some("gpt-a".into()))));
-    assert_eq!(view_of(&rt.state).model_id.as_deref(), Some("gpt-b"));
 
     // What is sent meanwhile follows the switch instead of asking for it again.
     rt.update(|state, _| {
@@ -6503,6 +6511,192 @@ fn a_sent_switch_is_kept_until_the_host_takes_it() {
     });
     assert!(pending_rows(&rt.state, &key.agent_id).is_empty());
     assert!(!rt.state.compose.drafts.contains_key(&key));
+}
+
+fn sent_config(received: &Receiver<BridgeCommand>) -> Option<(String, serde_json::Value)> {
+    drain(received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::SetAgentConfig {
+                provider,
+                change: ConfigChange::Apply(config),
+                ..
+            } => Some((provider, serde_json::to_value(config).unwrap())),
+            _ => None,
+        })
+}
+
+#[test]
+fn a_profile_configures_a_running_agent_or_stages_its_provider() {
+    let (mut state, received, key) = switching_state();
+    state.compose.profiles = saved_profiles();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-model");
+    rt.click("composer-model-rail-profiles");
+    rt.click("composer-profile-review");
+    rt.frame(0.);
+    let staged = view_of(&rt.state);
+    assert_eq!(staged.provider, "codex");
+    assert_eq!(staged.model_id.as_deref(), Some("gpt-b"));
+    assert_eq!(staged.thinking_id.as_deref(), Some("high"));
+    let switch = provider_switch::outgoing(&rt.state, &key).unwrap();
+    assert_eq!(
+        serde_json::json!(switch.provider_options),
+        serde_json::json!({"legacy":1,"tier":"fast","opaque":{"keys":[1,2]}})
+    );
+    assert_eq!(sent_config(&received), None);
+
+    // A profile of the running provider takes the staged one away and changes the agent.
+    rt.update(|state, _| apply_profile(state, "fast"));
+    assert!(provider_switch::staged(&rt.state, &key).is_none());
+    let (provider, config) = sent_config(&received).expect("a bundle");
+    assert_eq!(provider, "claude");
+    assert_eq!(
+        config,
+        serde_json::json!({"modelId":"claude-opus-5-5","modeId":"plan",
+            "options":{"fast_mode":true}})
+    );
+    let view = view_of(&rt.state);
+    assert_eq!(view.model_id.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(view.mode_id.as_deref(), Some("plan"));
+    let (agent, seq) = (key.agent_id.clone(), rt.state.compose.next_seq - 1);
+    rt.update(move |state, _| finish_config_change(state, &agent, seq, None, None));
+    assert!(rt.state.compose.overlays.is_empty());
+    let view = view_of(&rt.state);
+    assert_eq!(view.model_id.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(view.mode_id.as_deref(), Some("plan"));
+}
+
+#[test]
+fn changes_made_while_a_switch_is_sent_reach_the_agent_after_it() {
+    for (choose, expected) in [
+        (
+            Box::new(|state: &mut State| {
+                apply_change(state, ConfigChange::Thinking(Some("high".into())));
+            }) as Box<dyn Fn(&mut State)>,
+            Some(serde_json::json!({"thinkingOptionId":"high"})),
+        ),
+        (
+            Box::new(|state: &mut State| {
+                apply_change(state, ConfigChange::Model(Some("gpt-a".into())));
+            }),
+            Some(serde_json::json!({"modelId":"gpt-a"})),
+        ),
+        (Box::new(|_: &mut State| {}), None),
+    ] {
+        let (mut state, received, key) = switching_state();
+        state.set_agent_status(&key.workspace_id, &key.agent_id, AgentStatus::Idle);
+        let target = view_of(&state).target;
+        provider_switch::select_model(&mut state, &target, "codex", "gpt-b");
+        state.set_composer_text(&key, "go".into());
+        let mut rt = runtime(state);
+        rt.update(submit);
+        let send_id = sent_switch(&received).send_id.unwrap();
+        rt.update(move |state, _| choose(state));
+        assert_eq!(sent_config(&received), None);
+        rt.update(move |state, _| message_send_finished(state, send_id, true));
+        let sent = sent_config(&received);
+        assert_eq!(sent, expected.map(|config| ("codex".to_owned(), config)));
+        assert!(!rt.state.compose.drafts.contains_key(&key));
+        assert!(rt.state.compose.sent_switches.is_empty());
+    }
+}
+
+#[test]
+fn another_provider_chosen_while_a_switch_is_sent_stays_staged() {
+    let (mut state, received, key) = switching_state();
+    state.set_agent_status(&key.workspace_id, &key.agent_id, AgentStatus::Idle);
+    let live = view_of(&state);
+    provider_switch::select_model(&mut state, &live.target, "codex", "gpt-b");
+    state.set_composer_text(&key, "go".into());
+    let mut rt = runtime(state);
+    rt.update(submit);
+    let send_id = sent_switch(&received).send_id.unwrap();
+    // Back to the provider it is just leaving.
+    let model = live.model_id.clone().unwrap();
+    rt.update(move |state, _| {
+        let target = view_of(state).target;
+        provider_switch::select_model(state, &target, "claude", &model);
+        ensure_draft_controls(state);
+        apply_change(state, ConfigChange::Mode("plan".into()));
+    });
+    // The agent is leaving: the change belongs to its way back.
+    assert!(
+        !drain(&received)
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::SetAgentConfig { .. }))
+    );
+    rt.update(move |state, _| {
+        message_send_finished(state, send_id, true);
+        ensure_draft_controls(state);
+    });
+    let staged = provider_switch::staged(&rt.state, &key).expect("the way back");
+    assert_eq!(staged.provider.as_deref(), Some("claude"));
+    assert_eq!(staged.mode_id.as_deref(), Some("plan"));
+    assert_eq!(sent_config(&received), None);
+}
+
+#[test]
+fn a_profile_applied_again_while_a_switch_is_sent_takes_back_manual_options() {
+    let (mut state, received, key) = switching_state();
+    state.set_agent_status(&key.workspace_id, &key.agent_id, AgentStatus::Idle);
+    state.compose.profiles = saved_profiles();
+    state.compose.profiles[0].options =
+        Some(serde_json::from_value(serde_json::json!({"fast_mode":true})).unwrap());
+    state.compose.profiles[0].feature_values = None;
+    apply_profile(&mut state, "review");
+    let draft = state.compose.drafts.get_mut(&key).unwrap();
+    draft.controls = mock_controls(Some("claude-opus-5-5"));
+    draft.controls_loaded = draft.controls_model.clone();
+    toggle_option(&mut state, "fast_mode");
+    state.set_composer_text(&key, "go".into());
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(submit);
+    let sent = sent_switch(&received);
+    let options = sent.switch.unwrap().provider_options;
+    assert_eq!(
+        serde_json::json!(options),
+        serde_json::json!({"fast_mode":false})
+    );
+    rt.update(|state, _| apply_profile(state, "review"));
+    let send_id = sent.send_id.unwrap();
+    rt.update(move |state, _| message_send_finished(state, send_id, true));
+    assert_eq!(
+        sent_config(&received),
+        Some((
+            "codex".to_owned(),
+            serde_json::json!({"options":{"fast_mode":true}})
+        ))
+    );
+}
+
+#[test]
+fn a_provider_starts_with_the_options_it_had_last() {
+    let mut state = State::default();
+    toggle_option(&mut state, "fast_mode");
+    let on = view_of(&state)
+        .toggles
+        .iter()
+        .find(|toggle| toggle.key == "fast_mode")
+        .unwrap()
+        .value;
+    open_new_agent_tab(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let view = view_of(&state);
+    let toggle = view.toggles.iter().find(|toggle| toggle.key == "fast_mode");
+    assert_eq!(toggle.unwrap().value, on);
+    let draft = &state.compose.drafts[&key];
+    assert_eq!(draft.creation_options(&view.toggles)["fast_mode"], on);
+    // A value the draft starts with wins.
+    let draft = state.compose.drafts.get_mut(&key).unwrap();
+    draft
+        .profile_options
+        .insert("fast_mode".into(), (!on).into());
+    let toggles = view_of(&state).toggles;
+    let draft = &state.compose.drafts[&key];
+    assert_eq!(draft.creation_options(&toggles)["fast_mode"], !on);
 }
 
 #[test]

@@ -639,7 +639,7 @@ fn agent_id_taken(error: &str) -> bool {
 }
 
 /// `set_agent_model_request`, `set_agent_thinking_request`, `set_agent_mode_request`, or
-/// `agent.config.apply.request` for a toggle.
+/// `agent.config.apply.request` for a toggle or several settings.
 pub(crate) async fn apply_config(
     client: &mut DaemonClient,
     agent_id: String,
@@ -667,9 +667,12 @@ pub(crate) async fn apply_config(
             },
             expected,
         ),
+        ConfigChange::Apply(config) => {
+            agent_config_apply_request(&request_id, &agent_id, config.as_ref().clone(), expected)
+        }
     };
     let timeout = match change {
-        ConfigChange::Model(_) => MODEL_CHANGE_TIMEOUT,
+        ConfigChange::Model(_) | ConfigChange::Apply(_) => MODEL_CHANGE_TIMEOUT,
         _ => COMPOSER_REQUEST_TIMEOUT,
     };
     let (error, notice) = match client
