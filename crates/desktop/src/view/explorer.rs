@@ -540,6 +540,18 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
                             s.open_explorer_target(&path, false, OpenSource::Diffs, overlay);
                         }),
                 );
+                if !overlay {
+                    let path = file.path.clone();
+                    menu = menu.item(
+                        MenuItem::new(tr(lang, "横に開く").to_owned())
+                            .key("changes-open-side")
+                            .on_select_tx(move |s: &mut State, tx| {
+                                s.explorer_model_mut().menu = None;
+                                s.open_explorer_beside(&path, true);
+                                tx.scroll_center(format!("working-diff-header-{path}"));
+                            }),
+                    );
+                }
             }
             if let Some((file, _)) = target
                 && discard
@@ -830,6 +842,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
                 Action::File => ("file", tr(lang, "新規ファイル"), &icons::FILE_PLUS),
                 Action::Folder => ("folder", tr(lang, "新規フォルダ"), &icons::FOLDER_PLUS),
                 Action::Open => ("open", "Open file", &icons::FILE_TEXT),
+                Action::Side => ("side", tr(lang, "横に開く"), &icons::PANEL_RIGHT),
                 Action::DefaultApp => ("default-app", "Open in default app", &icons::EXTERNAL_LINK),
                 Action::External => (
                     "external",
@@ -870,6 +883,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
                                     );
                                 }
                             }
+                            Action::Side => s.open_explorer_beside(&path, false),
                             Action::DefaultApp => s.explorer_open_default_app(&path),
                             Action::External => s.explorer_open_external(&path, directory),
                             Action::Download => s.explorer_download(&path),

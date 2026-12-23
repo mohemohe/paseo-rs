@@ -120,10 +120,13 @@ impl Pane {
         let slot = self.slots.remove(index);
         self.history
             .retain(|s| s != &slot && self.slots.contains(s));
-        self.selected = self
-            .history
-            .pop()
-            .or_else(|| self.slots.get(index).or_else(|| self.slots.last()).cloned());
+        // The pane goes on showing another tab.
+        if self.selected.as_ref().is_none_or(|shown| *shown == slot) {
+            self.selected = self
+                .history
+                .pop()
+                .or_else(|| self.slots.get(index).or_else(|| self.slots.last()).cloned());
+        }
         slot
     }
 }
@@ -614,6 +617,40 @@ impl State {
             self.focus_new_pane(id);
             self.notify_selected_agent();
         }
+    }
+
+    /// Focuses the side pane with the tab in it, taking an open tab there from its pane.
+    pub(crate) fn move_to_side_pane(&mut self, tab: &Slot) {
+        self.focus_side_pane_for(tab);
+        let owner = self.selected_workspace_layout().and_then(|layout| {
+            let (pane, _) = layout.panes().find(|(pane, _)| pane.slots.contains(tab))?;
+            Some((pane.id, pane.slots.iter().position(|slot| slot == tab)?))
+        });
+        let Some((source, index)) = owner else {
+            return;
+        };
+        if self.narrow_window.get() == Some(true) {
+            return;
+        }
+        let Some(side) = self.ensure_side_pane().filter(|side| *side != source) else {
+            return;
+        };
+        let workspace = self.selected_workspace.clone();
+        let layout = self.workspace_tabs.get_mut(&workspace).unwrap();
+        let pane = layout.pane_mut(source).expect("owner pane");
+        let slot = pane.detach(index);
+        let emptied = pane.slots.is_empty();
+        if emptied {
+            layout.remove_pane(source);
+        }
+        layout.focused_pane_id = side;
+        let pane = layout.focused_mut();
+        pane.slots.push(slot.clone());
+        pane.select(Some(slot));
+        if emptied {
+            self.forget_pane_toolbar_density(&workspace, source);
+        }
+        self.pane_changed();
     }
 
     /// Gives the composer of a pane without tabs one of its own, so that it stays with the pane.

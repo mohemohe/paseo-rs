@@ -73,6 +73,10 @@ pub(crate) enum SessionAccess<'a> {
         composer: &'a ComposerDraftKey,
     },
     ReadOnly,
+    /// The timeline of a child that the provider runs inside the agent.
+    Child {
+        timeline: &'a ChildTimeline,
+    },
     /// A read-only conversation from another host, keyed apart from local panes.
     Remote {
         key_prefix: &'a str,
@@ -131,9 +135,15 @@ pub(crate) fn session_content(
     };
     let composer_owner = match access {
         SessionAccess::Unfocused { composer } => Some(composer),
-        SessionAccess::Focused | SessionAccess::ReadOnly | SessionAccess::Remote { .. } => None,
+        SessionAccess::Focused
+        | SessionAccess::ReadOnly
+        | SessionAccess::Child { .. }
+        | SessionAccess::Remote { .. } => None,
     };
-    let child = state.child_timeline().filter(|_| focused);
+    let child = match access {
+        SessionAccess::Child { timeline } => Some(timeline),
+        _ => None,
+    };
     let viewport_rect = rune::Live::new([0.0; 4]);
     let before = state.plugin_rows.borrow().len();
     let session = SessionPane {
@@ -249,11 +259,9 @@ pub(crate) fn session_content(
         .pb(16.0)
         .gap(12.0)
         .items_center()
-        .children(child.map(|child| child_header(lang, child, t)));
+        .children(child.map(|child| child_header(state, child, session, t)));
     if child.is_some() {
-        return pane
-            .child(scroll)
-            .on_escape(|state: &mut State, _| state.close_child());
+        return pane.child(scroll);
     }
     if interactive && matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
         pane.push_child(history_error(
@@ -492,8 +500,9 @@ fn timeline_entries(
         .py(16.0);
     if let Some(child) = child {
         if child.has_older {
+            let (parent, id) = (agent.id.clone(), child.id.clone());
             entries.push_child(row().w_full().center().mb(16.0).child(super::action_button(
-                "subagent-load-older",
+                session.key("subagent-load-older"),
                 if child.loading {
                     tr(lang, "読み込み中…")
                 } else {
@@ -503,7 +512,7 @@ fn timeline_entries(
                 !child.loading,
                 t.surface3,
                 t.foreground,
-                |state, _| state.load_older_child(),
+                move |state, _| state.load_older_child(&parent, &id),
             )));
         } else if items.is_empty() && child.error.is_none() {
             entries.push_child(
@@ -668,15 +677,19 @@ fn timeline_entries(
     (entries, prompts)
 }
 
-fn child_header(lang: Lang, child: &ChildTimeline, t: &Theme) -> El {
+fn child_header(state: &State, child: &ChildTimeline, session: SessionPane<'_>, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let parent = session.agent.id.clone();
+    let mut agents = state.visible_workspaces().flat_map(|ws| &ws.agents);
+    let listed = agents.any(|agent| agent.id == parent);
     let mut header = super::content_width(col()).pt(12.0).gap(8.0).child(
         row()
             .w_full()
             .center_y()
             .gap(8.0)
-            .child(
+            .children(listed.then(|| {
                 super::icon_button(
-                    "subagent-back",
+                    session.key("subagent-back"),
                     &icons::ARROW_LEFT,
                     tr(lang, "親エージェントに戻る"),
                     28.0,
@@ -684,15 +697,15 @@ fn child_header(lang: Lang, child: &ChildTimeline, t: &Theme) -> El {
                     t.foreground,
                     t,
                 )
-                .on_press(State::close_child),
-            )
+                .on_press(move |state: &mut State| state.open_listed_agent(&parent))
+            }))
             .child(
                 col()
                     .shrink()
                     .min_w(0.0)
                     .child(
                         text(child.title.clone())
-                            .key("subagent-title")
+                            .key(session.key("subagent-title"))
                             .font(type_scale::BASE_MEDIUM)
                             .color(t.foreground)
                             .truncate()
@@ -700,7 +713,7 @@ fn child_header(lang: Lang, child: &ChildTimeline, t: &Theme) -> El {
                     )
                     .child(
                         text(crate::tracks::status_label(lang, child.status))
-                            .key("subagent-status")
+                            .key(session.key("subagent-status"))
                             .font(type_scale::META)
                             .color(t.foreground_muted),
                     ),
@@ -709,7 +722,7 @@ fn child_header(lang: Lang, child: &ChildTimeline, t: &Theme) -> El {
     if let Some(error) = &child.error {
         header.push_child(
             text(error.clone())
-                .key("subagent-timeline-error")
+                .key(session.key("subagent-timeline-error"))
                 .role("alert")
                 .w_full()
                 .wrap_anywhere()
@@ -1364,7 +1377,7 @@ fn user_message(
         &entry.body,
         t,
     ));
-    if session.interactive || session.remote {
+    if session.child.is_none() && (session.interactive || session.remote) {
         // Split panes keep one pane-scoped menu across the focus swap; the unsplit focused
         // pane keeps the shared menu that targets the selected agent. The remote view uses
         // the peer host's capabilities and sends its rewind to that host.

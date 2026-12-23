@@ -1201,7 +1201,6 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         .get_mut()
                         .as_ref()
                         .and_then(|l| l.first_visible())
-                    && state.child_timeline().is_none()
                 {
                     tx.keep_on_screen(key);
                 }
@@ -1797,14 +1796,12 @@ pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
     };
     let timed = (state.open_menu == Some(crate::state::ShellMenu::BackgroundWork)
         && state.work_count() > 0)
-        || match state.child_timeline() {
-            Some(child) => {
-                child.status.eq_ignore_ascii_case("running") && has_prompt_time(&child.entries)
-            }
-            None => state
-                .selected_agent()
-                .is_some_and(|agent| agent.turn_running() && has_prompt_time(&agent.timeline)),
-        };
+        || state
+            .visible_children()
+            .any(|child| child.status == "running" && has_prompt_time(&child.entries))
+        || state
+            .selected_agent()
+            .is_some_and(|agent| agent.turn_running() && has_prompt_time(&agent.timeline));
     if !timed {
         return false;
     }

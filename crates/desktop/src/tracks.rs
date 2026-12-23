@@ -1,4 +1,4 @@
-//! Composer tracks are connection-scoped. Only the visible provider child owns a stream.
+//! Composer tracks are connection-scoped. Only provider children with a tab own a stream.
 use crate::{
     State,
     bridge::{BridgeCommand, TrackCommand, TrackEvent},
@@ -7,8 +7,8 @@ use crate::{
     preferences::OpenSource,
     sidebar_model::StatusBucket,
     state::{
-        AgentSession, AgentStatus, ShellMenu, TimelineEntry, TimelineKind, Workspace,
-        WorkspaceTabSlot, select_agent,
+        AgentSession, AgentStatus, Page, ShellMenu, TimelineEntry, TimelineKind, Workspace,
+        WorkspaceTab, WorkspaceTabSlot, open_workspace_tab, select_agent,
     },
     timeline,
 };
@@ -16,7 +16,7 @@ use paseo_protocol::{
     AgentBackgroundWorkItem, AgentTimelineCursor, ProviderSubagentDescriptor,
     ProviderSubagentStatus,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Default)]
 pub(crate) struct Features {
@@ -62,7 +62,8 @@ impl ArchiveFinished {
 pub(crate) struct Tracks {
     pub features: Features,
     parents: HashMap<String, Parent>,
-    child: Option<ChildTimeline>,
+    /// The provider children with a tab, by parent and id. One is read once its tab shows.
+    children: BTreeMap<(String, String), ChildTimeline>,
     /// Subagents being archived, hidden until the daemon answers.
     archiving: HashSet<String>,
 }
@@ -94,7 +95,6 @@ impl ChildRow {
 
 #[derive(Default)]
 pub(crate) struct ChildTimeline {
-    parent: String,
     pub id: String,
     pub title: String,
     pub status: &'static str,
@@ -153,6 +153,16 @@ fn provider_row(lang: Lang, row: &ProviderSubagentDescriptor) -> ChildRow {
     }
 }
 
+/// The parent and id of a provider child's tab.
+fn child_key(slot: &WorkspaceTabSlot) -> Option<(String, String)> {
+    match slot {
+        WorkspaceTabSlot::Other(WorkspaceTab::ProviderSubagent { parent, id }) => {
+            Some((parent.clone(), id.clone()))
+        }
+        _ => None,
+    }
+}
+
 impl State {
     pub(crate) fn clear_tracks(&mut self) {
         // A provider child archived from the list stays out of it after a reconnect.
@@ -197,6 +207,7 @@ impl State {
     }
 
     pub(crate) fn refresh_tracks(&mut self) {
+        self.sync_children();
         let Some(agent) = self.selected_agent() else {
             return;
         };
@@ -497,14 +508,16 @@ impl State {
             self.open_listed_agent(&row.id);
             self.remember_parent_tab(&workspace, parent);
         } else if self.tracks.features.timeline {
-            self.tracks.child = Some(ChildTimeline {
+            let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
+            let tab = WorkspaceTab::ProviderSubagent {
                 parent: self.selected_agent.clone(),
                 id: row.id.clone(),
-                title: row.title.clone(),
-                status: row.status,
-                ..Default::default()
-            });
-            self.fetch_child(None);
+            };
+            if self.opens_beside(OpenSource::Subagents) {
+                self.focus_side_pane_for(&WorkspaceTabSlot::Other(tab.clone()));
+            }
+            open_workspace_tab(self, tab);
+            self.remember_parent_tab(&workspace, parent);
         }
     }
 
@@ -519,42 +532,119 @@ impl State {
         }
     }
 
-    pub(crate) fn child_timeline(&self) -> Option<&ChildTimeline> {
-        self.tracks
-            .child
-            .as_ref()
-            .filter(|c| c.parent == self.selected_agent)
+    /// The provider child of a tab, once it is being read.
+    pub(crate) fn child_timeline(&self, parent: &str, id: &str) -> Option<&ChildTimeline> {
+        self.tracks.children.get(&(parent.into(), id.into()))
     }
 
-    pub(crate) fn close_child(&mut self) {
-        self.tracks.child = None;
+    /// The provider child as its parent lists it.
+    pub(crate) fn provider_child(&self, parent: &str, id: &str) -> Option<ChildRow> {
+        let rows = &self.tracks.parents.get(parent)?.providers;
+        let row = rows.iter().find(|row| row.id == id)?;
+        Some(provider_row(self.settings.lang(), row))
     }
 
-    pub(crate) fn load_older_child(&mut self) {
-        if let Some(child) = self.child_timeline().filter(|c| c.has_older && !c.loading) {
-            self.fetch_child(child.first.clone());
+    /// The provider children whose tabs show.
+    pub(crate) fn visible_children(&self) -> impl Iterator<Item = &ChildTimeline> {
+        self.selected_workspace_layout()
+            .into_iter()
+            .flat_map(|layout| layout.panes())
+            .filter_map(|(pane, _)| child_key(pane.selected.as_ref()?))
+            .filter_map(|key| self.tracks.children.get(&key))
+    }
+
+    /// Reads the children whose tabs came into view and forgets those whose tabs are gone.
+    pub(crate) fn sync_children(&mut self) {
+        let open: BTreeSet<_> = self
+            .workspace_tabs
+            .values()
+            .flat_map(|layout| layout.panes())
+            .flat_map(|(pane, _)| pane.slots.iter().filter_map(child_key))
+            .collect();
+        self.tracks.children.retain(|key, _| open.contains(key));
+        if self.page != Page::Workspace || !self.tracks.features.timeline {
+            return;
+        }
+        let shown: Vec<_> = self
+            .selected_workspace_layout()
+            .into_iter()
+            .flat_map(|layout| layout.panes())
+            .filter_map(|(pane, _)| child_key(pane.selected.as_ref()?))
+            .filter(|key| !self.tracks.children.contains_key(key))
+            .collect();
+        for key in shown {
+            let row = self.provider_child(&key.0, &key.1);
+            // The selected agent's children are listed anyway.
+            if row.is_none() && key.0 != self.selected_agent {
+                self.send_track(TrackCommand::List(key.0.clone()));
+            }
+            let (title, status) = row.map(|row| (row.title, row.status)).unwrap_or_default();
+            self.tracks.children.insert(
+                key.clone(),
+                ChildTimeline {
+                    id: key.1.clone(),
+                    title,
+                    status,
+                    ..Default::default()
+                },
+            );
+            self.fetch_child(&key, None);
         }
     }
 
-    fn fetch_child(&mut self, before: Option<AgentTimelineCursor>) {
-        let Some(child) = self.tracks.child.as_mut() else {
+    fn update_children(&mut self, parent: &str) {
+        let rows: Vec<_> = self
+            .tracks
+            .children
+            .keys()
+            .filter(|key| key.0 == parent)
+            .map(|key| (key.clone(), self.provider_child(&key.0, &key.1)))
+            .collect();
+        for (key, row) in rows {
+            let child = self.tracks.children.get_mut(&key).unwrap();
+            match row {
+                Some(row) => (child.title, child.status) = (row.title, row.status),
+                // Nothing says that it still runs.
+                None => child.status = "",
+            }
+        }
+    }
+
+    pub(crate) fn load_older_child(&mut self, parent: &str, id: &str) {
+        if let Some(child) = self
+            .child_timeline(parent, id)
+            .filter(|c| c.has_older && !c.loading)
+        {
+            let before = child.first.clone();
+            self.fetch_child(&(parent.into(), id.into()), before);
+        }
+    }
+
+    fn fetch_child(&mut self, key: &(String, String), before: Option<AgentTimelineCursor>) {
+        let Some(child) = self.tracks.children.get_mut(key) else {
             return;
         };
         child.loading = true;
         child.before = before.clone();
         child.error = None;
         let command = TrackCommand::Timeline {
-            parent: child.parent.clone(),
-            child: child.id.clone(),
+            parent: key.0.clone(),
+            child: key.1.clone(),
             before,
         };
         if !self.send_track(command) {
-            self.close_child();
+            self.tracks.children.remove(key);
         }
     }
 
-    fn append_child(&mut self, epoch: String, seq: u64, entry: TimelineEntry) {
-        let Some(stream) = self.tracks.child.as_mut() else {
+    fn append_child(
+        &mut self,
+        key: &(String, String),
+        epoch: String,
+        seq: u64,
+        entry: TimelineEntry,
+    ) {
+        let Some(stream) = self.tracks.children.get_mut(key) else {
             return;
         };
         if stream.loading && stream.before.is_none() {
@@ -565,7 +655,7 @@ impl State {
             return;
         }
         if stream.epoch.as_ref() != Some(&epoch) || stream.last.is_some_and(|last| seq > last + 1) {
-            self.fetch_child(None);
+            self.fetch_child(key, None);
             return;
         }
         stream.last = Some(seq);
@@ -602,9 +692,9 @@ impl State {
             } => {
                 if let Some(c) = self
                     .tracks
-                    .child
-                    .as_mut()
-                    .filter(|c| c.parent == parent && c.id == child && c.before == before)
+                    .children
+                    .get_mut(&(parent, child))
+                    .filter(|c| c.before == before)
                 {
                     c.loading = false;
                     c.error = error;
@@ -633,43 +723,33 @@ impl State {
                 self.refresh_tracks();
             }
             TrackEvent::Providers { parent, rows } => {
-                self.tracks.parents.entry(parent).or_default().providers = rows;
+                self.tracks
+                    .parents
+                    .entry(parent.clone())
+                    .or_default()
+                    .providers = rows;
+                self.update_children(&parent);
             }
             TrackEvent::Upsert(row) => {
+                let parent = row.parent_agent_id.clone();
                 let rows = &mut self
                     .tracks
                     .parents
                     .entry(row.parent_agent_id.clone())
                     .or_default()
                     .providers;
-                if let Some(c) = self
-                    .tracks
-                    .child
-                    .as_mut()
-                    .filter(|c| c.parent == row.parent_agent_id && c.id == row.id)
-                {
-                    let updated = provider_row(self.settings.lang(), &row);
-                    c.title = updated.title;
-                    c.status = updated.status;
-                }
                 if let Some(old) = rows.iter_mut().find(|r| r.id == row.id) {
                     *old = row;
                 } else {
                     rows.push(row);
                 }
+                self.update_children(&parent);
             }
             TrackEvent::Remove { parent, child } => {
                 if let Some(p) = self.tracks.parents.get_mut(&parent) {
                     p.providers.retain(|r| r.id != child);
                 }
-                if self
-                    .tracks
-                    .child
-                    .as_ref()
-                    .is_some_and(|c| c.parent == parent && c.id == child)
-                {
-                    self.close_child();
-                }
+                self.update_children(&parent);
             }
             TrackEvent::Background { parent, mut items } => {
                 // Stopping a heartbeat can delete its recurring schedule.
@@ -686,16 +766,7 @@ impl State {
                 epoch,
                 seq,
                 entry,
-            } => {
-                if self
-                    .tracks
-                    .child
-                    .as_ref()
-                    .is_some_and(|c| c.parent == parent && c.id == child)
-                {
-                    self.append_child(epoch, seq, *entry);
-                }
-            }
+            } => self.append_child(&(parent, child), epoch, seq, *entry),
             TrackEvent::Page {
                 parent,
                 child,
@@ -707,14 +778,18 @@ impl State {
                 reset,
                 entries,
             } => {
-                let Some(c) = self.tracks.child.as_mut().filter(|c| {
-                    c.parent == parent && c.id == child && c.before == before && c.loading
-                }) else {
+                let key = (parent, child);
+                let Some(c) = self
+                    .tracks
+                    .children
+                    .get_mut(&key)
+                    .filter(|c| c.before == before && c.loading)
+                else {
                     return;
                 };
                 if before.is_some() {
                     if reset || c.epoch.as_ref() != Some(&epoch) {
-                        self.fetch_child(None);
+                        self.fetch_child(&key, None);
                         return;
                     }
                 } else {
@@ -727,7 +802,7 @@ impl State {
                 c.has_older = has_older && first.is_some();
                 c.first = first;
                 for (epoch, seq, entry) in std::mem::take(&mut c.buffered) {
-                    self.append_child(epoch, seq, entry);
+                    self.append_child(&key, epoch, seq, entry);
                 }
             }
         }

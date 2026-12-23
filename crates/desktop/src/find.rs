@@ -224,7 +224,6 @@ impl State {
     pub(crate) fn find_marks(&self, entry: &TimelineEntry) -> (&str, Option<usize>) {
         let find = &self.find;
         if find.open_for(&self.selected_agent)
-            && self.child_timeline().is_none()
             && find.can_navigate()
             && find.selected.as_deref() == Some(&entry.id)
         {

@@ -21,7 +21,6 @@ impl State {
         use AgentRewindMode::*;
         if !self.supports_rewind
             || !self.is_connected()
-            || self.child_timeline().is_some()
             || entry.kind != TimelineKind::User
             || entry.message_id.as_deref().is_none_or(str::is_empty)
             || entry.body.trim().is_empty()

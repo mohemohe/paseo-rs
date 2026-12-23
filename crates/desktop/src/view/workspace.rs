@@ -342,6 +342,37 @@ impl WorkspaceView<'_> {
                         .color(t.foreground_muted),
                 )
             }
+            WorkspaceTab::ProviderSubagent { parent, id: child } => {
+                // Its history stays readable once the parent is archived.
+                let archived;
+                let agent = match workspace.agents.iter().find(|agent| agent.id == *parent) {
+                    Some(agent) => agent,
+                    None => {
+                        archived = AgentSession {
+                            id: parent.clone(),
+                            ..Default::default()
+                        };
+                        &archived
+                    }
+                };
+                match state.child_timeline(parent, child) {
+                    Some(timeline) => session::session_content(
+                        state,
+                        agent,
+                        t,
+                        chrome,
+                        layer,
+                        session::SessionAccess::Child { timeline },
+                        id,
+                    ),
+                    None => empty_state(
+                        id,
+                        "subagent-pane-empty",
+                        tr(lang, "サブエージェントの履歴を表示できません"),
+                        t,
+                    ),
+                }
+            }
             WorkspaceTab::NewWorkspace { .. } if focused => draft_pane(
                 state,
                 id,
@@ -2214,6 +2245,7 @@ fn other_tab(
     let mut status = AgentStatus::Idle;
     let mut idle = IdleMark::None;
     let mut help = None;
+    let subagent_provider;
     let (title, glyph) = match tab {
         WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id } => {
             // Upstream `buildDraftPanelDescriptor`: while its agent is being created the draft
@@ -2244,6 +2276,27 @@ fn other_tab(
             (
                 agent.title.clone(),
                 TabGlyph::Provider(&agent.provider, None),
+            )
+        }
+        WorkspaceTab::ProviderSubagent { parent, id } => {
+            let row = state.provider_child(parent, id);
+            match row.as_ref().map(|row| row.status) {
+                Some("running") => status = AgentStatus::Streaming,
+                Some("failed") => status = AgentStatus::Error,
+                _ => {}
+            }
+            let (title, provider) = row.map(|row| (row.title, row.icon)).unzip();
+            let provider = provider
+                .or_else(|| {
+                    let mut agents = state.workspaces.iter().flat_map(|ws| &ws.agents);
+                    let agent = agents.find(|agent| agent.id == *parent)?;
+                    Some(agent.provider.clone())
+                })
+                .unwrap_or_default();
+            subagent_provider = provider;
+            (
+                title.unwrap_or_else(|| tr(lang, "サブエージェント").to_owned()),
+                TabGlyph::Provider(&subagent_provider, None),
             )
         }
         WorkspaceTab::WorkingDiff => (

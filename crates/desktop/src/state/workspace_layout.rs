@@ -71,6 +71,10 @@ enum TabId {
         setup: (),
     },
     Agent(String),
+    ProviderSubagent {
+        parent_agent_id: String,
+        subagent_id: String,
+    },
     Panel {
         plugin_id: String,
         panel_id: String,
@@ -125,6 +129,12 @@ impl TabId {
             }
             WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
+            WorkspaceTabSlot::Other(WorkspaceTab::ProviderSubagent { parent, id }) => {
+                Some(Self::ProviderSubagent {
+                    parent_agent_id: parent.clone(),
+                    subagent_id: id.clone(),
+                })
+            }
             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
                 let browser = browsers.get(browser_id)?;
                 Some(Self::Browser {
@@ -162,6 +172,13 @@ impl TabId {
             Self::PullRequest { .. } => WorkspaceTabSlot::Other(WorkspaceTab::PullRequest),
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
+            Self::ProviderSubagent {
+                parent_agent_id,
+                subagent_id,
+            } => WorkspaceTabSlot::Other(WorkspaceTab::ProviderSubagent {
+                parent: parent_agent_id.clone(),
+                id: subagent_id.clone(),
+            }),
             Self::Browser { browser_id, .. } => WorkspaceTabSlot::Other(WorkspaceTab::Browser {
                 browser_id: browser_id.clone(),
             }),

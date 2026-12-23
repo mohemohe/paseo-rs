@@ -24,6 +24,7 @@ pub(crate) enum Action {
     File,
     Folder,
     Open,
+    Side,
     External,
     DefaultApp,
     Copy,
@@ -479,6 +480,20 @@ impl State {
         self.explorer_model_mut().sheet = sheet;
     }
 
+    /// Opens a file, or the diff at it, in the side panel even when it is open elsewhere
+    /// (upstream `openWorkspaceTargetBeside`).
+    pub(crate) fn open_explorer_beside(&mut self, path: &str, diff: bool) {
+        if diff {
+            self.move_to_side_pane(&WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff));
+            self.open_working_diff(path);
+        } else {
+            let tab = WorkspaceTab::File { path: path.into() };
+            self.move_to_side_pane(&WorkspaceTabSlot::Other(tab));
+            self.explorer_model_mut().selected = Some(path.into());
+            self.open_file_tab(path);
+        }
+    }
+
     /// Opens a file of the working diff, in place of the diff where that shows in a sheet.
     pub(crate) fn open_diff_file(&mut self, path: &str) {
         let sheet = self.explorer_sheet().is_some();
@@ -916,6 +931,7 @@ impl State {
             return;
         }
         self.sync_pull_request();
+        self.sync_children();
         let needed = self.page == Page::Workspace
             && self.is_connected()
             && ((self.explorer_open && self.explorer_tab() == ExplorerTab::Changes)
@@ -1316,6 +1332,9 @@ impl State {
         let Some(kind) = kind else { return items };
         if *kind == Kind::File {
             items.push(Open);
+            if self.narrow_window.get() != Some(true) {
+                items.push(Side);
+            }
             if self.row_actions.local {
                 items.push(DefaultApp);
             }

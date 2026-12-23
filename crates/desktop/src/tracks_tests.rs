@@ -169,7 +169,7 @@ fn host_flags_gate_track_lists_and_actions_independently() {
         Some("Explore")
     );
     rt.click("provider-row-research");
-    assert!(rt.state.child_timeline().is_none());
+    assert!(rt.state.child_timeline(PARENT, "research").is_none());
 }
 
 #[test]
@@ -340,7 +340,13 @@ fn running_child_ticks_after_parent_finishes_only_while_visible() {
     rt.update(|state, tx| {
         state.elapsed_second = 0;
         assert!(crate::live::tick_running_elapsed(state, tx));
-        state.close_child();
+        crate::state::close_workspace_tab(
+            state,
+            &crate::state::WorkspaceTab::ProviderSubagent {
+                parent: PARENT.into(),
+                id: "research".into(),
+            },
+        );
         state.elapsed_second = 0;
         assert!(!crate::live::tick_running_elapsed(state, tx));
     });
@@ -388,7 +394,7 @@ fn expanded_unresolved_child_tool_shows_cancellation_without_settling() {
             .any(|e| !e.exiting
                 && e.text.as_deref() == Some("ツールの呼び出しがキャンセルされました"))
     );
-    let stored = &rt.state.child_timeline().unwrap().entries[0];
+    let stored = &rt.state.child_timeline(PARENT, "research").unwrap().entries[0];
     assert_eq!(stored.body, "Tool call running");
     assert_eq!(stored.tool.as_ref().unwrap().status, ToolStatus::Running);
 }
@@ -411,7 +417,7 @@ fn initial_child_tail_folds_assistant_chunks() {
         row.kind = TimelineKind::Assistant;
     }
     receive(&mut rt, tail);
-    let rows = &rt.state.child_timeline().unwrap().entries;
+    let rows = &rt.state.child_timeline(PARENT, "research").unwrap().entries;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].body, "message 1message 2");
 }
@@ -433,7 +439,7 @@ fn provider_pane_pages_older_and_resyncs_on_a_gap_or_epoch_change() {
     for seq in [3, 3, 2] {
         receive(&mut rt, live(seq, "epoch"));
     }
-    let child = rt.state.child_timeline().unwrap();
+    let child = rt.state.child_timeline(PARENT, "research").unwrap();
     assert_eq!(
         child
             .entries
@@ -477,7 +483,7 @@ fn reconnect_clears_the_child_and_refreshes_only_supported_tracks() {
         state.bridge_events = Some(events);
         crate::live::poll(state, 0.0, tx);
     });
-    assert!(rt.state.child_timeline().is_none());
+    assert!(rt.state.child_timeline(PARENT, "research").is_none());
     assert!(rt.state.track_rows().is_empty());
     assert_eq!(rt.state.work_count(), 0);
 
@@ -506,7 +512,18 @@ fn reconnect_clears_the_child_and_refreshes_only_supported_tracks() {
             _ => None,
         })
         .collect();
-    assert_eq!(reads, [TrackCommand::List(PARENT.into())]);
+    // Its tab is still open, so it is read again.
+    assert_eq!(
+        reads,
+        [
+            TrackCommand::Timeline {
+                parent: PARENT.into(),
+                child: "research".into(),
+                before: None,
+            },
+            TrackCommand::List(PARENT.into()),
+        ]
+    );
 }
 
 fn segments(rt: &Runtime<State>, key: &str) -> Option<String> {
@@ -658,4 +675,84 @@ fn a_child_opens_beside_its_parent_when_the_user_chose_so() {
     };
     assert!(parent.slots.iter().any(|s| s.agent_id() == Some(PARENT)));
     assert_eq!(child.slots.len(), 1);
+}
+
+#[test]
+fn a_provider_child_has_a_tab_that_comes_back_after_a_restart() {
+    use crate::state::{WorkspaceTab, WorkspaceTabSlot};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-layout.json");
+    let connect = |state: &mut State| {
+        state.set_layout_store_path(&path);
+        state.connect_layout("srv", "local mock endpoint");
+        let rows = state.workspaces.clone();
+        state.replace_live_workspaces(rows);
+    };
+    let slot = WorkspaceTabSlot::Other(WorkspaceTab::ProviderSubagent {
+        parent: PARENT.into(),
+        id: "research".into(),
+    });
+    let (mut rt, rx) = runtime();
+    rt.update(move |state, _| {
+        connect(state);
+        state.settings.open_in_side_pane = [crate::preferences::OpenSource::Subagents].into();
+    });
+    receive(&mut rt, provider());
+    rt.click(CHILDREN);
+    rt.frame(1.0 / 60.0);
+    rx.try_iter().for_each(drop);
+    rt.click("provider-row-research");
+    let fetched = |command: &BridgeCommand| {
+        matches!(command, BridgeCommand::Track(TrackCommand::Timeline { .. }))
+    };
+    assert_eq!(rx.try_iter().filter(fetched).count(), 1);
+    receive(&mut rt, page(1, None));
+    // Both show: the parent keeps its composer.
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .map(|(pane, focused)| (pane.slots.contains(&slot), focused))
+            .collect::<Vec<_>>(),
+        [(false, false), (true, true)]
+    );
+    assert_eq!(rt.state.visible_children().count(), 1);
+    // A child that stops being listed does not look as if it still ran.
+    receive(
+        &mut rt,
+        TrackEvent::Remove {
+            parent: PARENT.into(),
+            child: "research".into(),
+        },
+    );
+    let child = rt.state.child_timeline(PARENT, "research").unwrap();
+    assert_eq!((child.status, child.entries.len()), ("", 1));
+
+    // Nor does the history go with its parent.
+    rt.update(|state, _| {
+        let mut rows = state.workspaces.clone();
+        for workspace in &mut rows {
+            workspace.agents.retain(|agent| agent.id != PARENT);
+        }
+        state.replace_live_workspaces(rows);
+    });
+    rt.frame(1.0 / 60.0);
+    let shown = |key: &str| {
+        rt.elements()
+            .iter()
+            .filter(|el| !el.exiting)
+            .filter_map(|el| el.key.as_deref())
+            .any(|shown| shown.ends_with(key))
+    };
+    assert!(shown("timeline-entry-row-1") && !shown("subagent-back"));
+
+    rt.update(|state, _| state.flush_layout());
+    let mut state = State::default();
+    state.set_layout_store_path(dir.path().join("desktop-layout.json"));
+    state.connect_layout("srv", "local mock endpoint");
+    let rows = state.workspaces.clone();
+    state.replace_live_workspaces(rows);
+    let layout = state.selected_workspace_layout().unwrap();
+    assert!(layout.panes().last().unwrap().0.slots.contains(&slot));
 }

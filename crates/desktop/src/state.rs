@@ -429,6 +429,11 @@ pub enum WorkspaceTab {
     Terminal {
         terminal_id: String,
     },
+    /// A child the provider runs inside one of the workspace's agents, read-only.
+    ProviderSubagent {
+        parent: String,
+        id: String,
+    },
     /// A plugin panel scoped to the workspace or one of its agents.
     PluginPanel {
         plugin_id: String,
@@ -444,6 +449,7 @@ impl WorkspaceTab {
             Self::ArchivedAgent { agent_id } => format!("tab-archived-{agent_id}"),
             Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
             Self::Terminal { terminal_id } => format!("tab-terminal-{terminal_id}"),
+            Self::ProviderSubagent { parent, id } => format!("tab-subagent-{parent}:{id}"),
             Self::WorkingDiff => "tab-working-diff".into(),
             Self::PullRequest => "tab-pull-request".into(),
             Self::Setup => "tab-setup".into(),
@@ -5352,10 +5358,7 @@ impl State {
         for id in older {
             changed |= self.load_older_timeline_for(&id);
         }
-        if self.active_tab != ActiveTab::Agent
-            || self.child_timeline().is_some()
-            || self.compose.pending_selection.is_some()
-        {
+        if self.active_tab != ActiveTab::Agent || self.compose.pending_selection.is_some() {
             return changed;
         }
         let Some(page) = self.timeline_pages.get_mut(&self.selected_agent) else {
@@ -6408,7 +6411,6 @@ impl State {
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;
         }
-        self.close_child();
         self.turn_overlay.dismiss();
         self.compose.lightbox = None;
         self.flush_composer();

@@ -518,10 +518,55 @@ impl State {
         self.settings.open_in_side_pane.contains(&source)
     }
 
-    /// Opens a file where the user wants the ones picked from `source`.
+    /// Opens a file where the user wants the ones picked from `source`. It takes the place of an
+    /// unmodified file that shows there (upstream `openPreferredWorkspacePreview`).
     pub(crate) fn open_file_tab_at(&mut self, path: &str, source: OpenSource) {
+        let tab = WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.into() });
+        let open = self
+            .selected_workspace_layout()
+            .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(&tab)));
         self.focus_file_pane(path, source);
+        let preview = self
+            .selected_workspace_layout()
+            .and_then(|layout| layout.focused().selected.clone())
+            .filter(|_| !open && self.narrow_window.get() != Some(true))
+            .and_then(|slot| match slot {
+                WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => Some(path),
+                _ => None,
+            })
+            .filter(|shown| {
+                self.file_tab(shown)
+                    .is_none_or(|file| !file.dirty() && !file.saving())
+            });
         self.open_file_tab(path);
+        if let Some(shown) = preview {
+            self.replace_tab(&WorkspaceTab::File { path: shown }, &tab);
+        }
+    }
+
+    /// Gives a tab of the focused pane the place of another one, which closes.
+    fn replace_tab(&mut self, old: &WorkspaceTab, new: &WorkspaceTabSlot) {
+        let old_slot = WorkspaceTabSlot::Other(old.clone());
+        let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) else {
+            return;
+        };
+        let tabs = &mut layout.focused_mut().slots;
+        tabs.retain(|tab| tab != new);
+        let Some(at) = tabs.iter().position(|tab| *tab == old_slot) else {
+            tabs.push(new.clone());
+            return;
+        };
+        tabs.insert(at, new.clone());
+        for (workspace, tab, parent) in &mut self.tab_parents {
+            if *workspace == self.selected_workspace {
+                for slot in [tab, parent] {
+                    if *slot == old_slot {
+                        slot.clone_from(new);
+                    }
+                }
+            }
+        }
+        super::remove_workspace_tab(self, old);
     }
 
     fn focus_file_pane(&mut self, path: &str, source: OpenSource) {

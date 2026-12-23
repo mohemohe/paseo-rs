@@ -192,7 +192,6 @@ impl State {
     pub(crate) fn timeline_active(&self) -> bool {
         self.page == Page::Workspace
             && self.active_tab == ActiveTab::Agent
-            && self.child_timeline().is_none()
             && self.selected_agent().is_some()
     }
 

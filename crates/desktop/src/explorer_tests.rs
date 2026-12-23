@@ -722,8 +722,8 @@ fn explorer_menu_capabilities() {
     assert_eq!(
         s.explorer_actions(Some(&Kind::File), true),
         [
-            File, Folder, Open, DefaultApp, External, Copy, Relative, Download, AddToChat, Rename,
-            Duplicate, Delete
+            File, Folder, Open, Side, DefaultApp, External, Copy, Relative, Download, AddToChat,
+            Rename, Duplicate, Delete
         ]
     );
     assert!(
@@ -736,7 +736,7 @@ fn explorer_menu_capabilities() {
     assert!(s.explorer_actions(None, false).is_empty());
     assert_eq!(
         s.explorer_actions(Some(&Kind::File), false),
-        [Open, Copy, Relative, Download, Duplicate]
+        [Open, Side, Copy, Relative, Download, Duplicate]
     );
     s.server_info = None;
     assert_eq!(
@@ -1318,4 +1318,59 @@ fn a_file_opens_from_its_diff() {
         [WorkspaceTabSlot::Other(WorkspaceTab::File { path })]
     );
     assert_eq!(panes.len(), 2);
+}
+
+#[test]
+fn a_file_replaces_the_unmodified_one_that_shows() {
+    let file = |path: &str| WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.into() });
+    let open = |s: &mut State, path: &str| {
+        s.open_explorer_target(path, false, OpenSource::ExplorerFiles, false);
+    };
+    let (mut s, _rx) = fixture();
+    let count = panes(&s)[0].1.len();
+    open(&mut s, "a.rs");
+    open(&mut s, "b.rs");
+    let tabs = panes(&s).remove(0).1;
+    assert_eq!(tabs.len(), count + 1);
+    assert!(tabs.contains(&file("b.rs")) && s.file_tab("a.rs").is_none());
+    assert_eq!(s.active_slot(), Some(file("b.rs")));
+
+    // Edits, and tabs that show something else, stay.
+    crate::state::file_tab::open_dirty_file(&mut s, "b.rs");
+    open(&mut s, "c.rs");
+    s.open_working_diff("");
+    open(&mut s, "d.rs");
+    let tabs = panes(&s).remove(0).1;
+    for path in ["b.rs", "c.rs", "d.rs"] {
+        assert!(tabs.contains(&file(path)), "{path}");
+    }
+    // An open one only shows.
+    open(&mut s, "c.rs");
+    assert_eq!(panes(&s)[0].1, tabs);
+}
+
+#[test]
+fn opening_to_the_side_takes_an_open_tab_along() {
+    let file = WorkspaceTabSlot::Other(WorkspaceTab::File {
+        path: "a.rs".into(),
+    });
+    let diff = WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff);
+    let (mut s, _rx) = fixture();
+    let main = panes(&s).remove(0).1;
+    let shown = |s: &State| {
+        let layout = s.selected_workspace_layout().unwrap();
+        layout.panes().next().unwrap().0.selected.clone()
+    };
+    s.open_file_tab("a.rs");
+    let workspace = s.selected_workspace.clone();
+    crate::state::select_agent(&mut s, &workspace, main[1].agent_id().unwrap());
+    s.open_explorer_beside("a.rs", false);
+    // The pane it left shows what it did.
+    assert_eq!(shown(&s).as_ref(), Some(&main[1]));
+    s.open_explorer_beside("a.rs", true);
+    let [(_, left, false), (_, right, true)] = &panes(&s)[..] else {
+        panic!("{:?}", panes(&s))
+    };
+    assert_eq!((left, &right[..]), (&main, &[file, diff.clone()][..]));
+    assert_eq!(s.active_slot(), Some(diff));
 }
