@@ -527,6 +527,7 @@ struct GitInner {
     status_fingerprints: Mutex<HashMap<(u64, String), String>>,
     merge_sink: OnceLock<auto_archive::MergeSink>,
     change_sink: OnceLock<GitChangeSink>,
+    diff_targets: diff_stream::Targets,
 }
 
 #[derive(Clone)]
@@ -586,6 +587,7 @@ impl GitRuntimeService {
                 status_fingerprints: Mutex::new(HashMap::new()),
                 merge_sink: OnceLock::new(),
                 change_sink: OnceLock::new(),
+                diff_targets: Default::default(),
             }),
         }
     }

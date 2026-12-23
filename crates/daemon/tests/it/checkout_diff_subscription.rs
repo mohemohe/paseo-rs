@@ -278,3 +278,50 @@ async fn diff_revisions_carry_only_the_files_that_changed() {
     drop(client);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn clients_of_one_comparison_each_follow_it() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = staged_repo();
+    let cwd = repo.path().canonicalize().unwrap();
+    let daemon = start(home.path()).await;
+    let subscribe = json!({
+        "type": "diff.subscribe.request",
+        "cwd": cwd,
+        "base": {"kind": "rev", "rev": "HEAD"},
+        "head": {"kind": "worktree"},
+    });
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let (mut client, _) =
+            Client::connect_with_options(&daemon, Some(json!(["workspace.read"])), true).await;
+        let response = client
+            .request(subscribe.clone(), "diff.subscribe.response")
+            .await;
+        let slot = u8::try_from(response["slot"].as_u64().unwrap()).unwrap();
+        let id = response["subscriptionId"].as_str().unwrap().to_owned();
+        // A client that joins later starts with the whole diff too.
+        let (_, _, bodies, end) = revision(&mut client, slot).await;
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(end, COMPLETE);
+        clients.push((client, slot, id));
+    }
+    fs::write(cwd.join("a.txt"), "second\n").unwrap();
+    for (client, slot, _) in &mut clients {
+        let (_, _, bodies, _) = revision(client, *slot).await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].hunks[0].lines[1].content, "second");
+    }
+    // One leaving does not end it for the other.
+    let (mut first, _, id) = clients.remove(0);
+    first
+        .send_session(json!({"type":"diff.unsubscribe.request","subscriptionId":id}))
+        .await;
+    drop(first);
+    fs::write(cwd.join("a.txt"), "third\n").unwrap();
+    let (client, slot, _) = &mut clients[0];
+    let (_, _, bodies, _) = revision(client, *slot).await;
+    assert_eq!(bodies[0].hunks[0].lines[1].content, "third");
+    drop(clients);
+    daemon.shutdown().await.unwrap();
+}
