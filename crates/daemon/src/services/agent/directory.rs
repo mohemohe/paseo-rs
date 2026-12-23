@@ -35,7 +35,7 @@ impl DirectoryRow {
             &self.record,
             self.live.map(|live| *live),
             self.usage,
-            provider.filter(|_| self.record.provider == "claude"),
+            provider,
         );
         work::apply(&mut agent, &self.work);
         AgentDirectoryResponseEntry {
@@ -586,14 +586,14 @@ pub(super) async fn list(
     } else {
         page(request, rows)?
     };
-    let provider = if rows.iter().any(|row| row.record.provider == "claude") {
-        claude_provider(&inner).await.ok()
-    } else {
-        None
-    };
+    let ids = rows.iter().map(|row| row.record.provider.clone()).collect();
+    let providers = claude_providers(&inner, ids).await;
     let mut entries: Vec<_> = rows
         .into_iter()
-        .map(|row| row.into_entry(provider.as_ref()))
+        .map(|row| {
+            let provider = providers.get(&row.record.provider);
+            row.into_entry(provider)
+        })
         .collect();
     // A resumed subscriber already holds unchanged visible agents. Remember
     // them too, so subsequent filter exits still produce removals.

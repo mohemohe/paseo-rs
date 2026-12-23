@@ -73,6 +73,7 @@ fn setup() -> (TempDir, PathBuf) {
             "codex":{"command":[codex],"label":"Offline Codex","env":{"CODEX_FAKE_HOME":root}},
             "pi":{"env":{"HOME":root.join("missing")}},
             "broken":{"extends":"codex","label":"Broken","command":[root.join("missing-codex")]},
+            "work":{"extends":"codex","label":"Work","enabled":false},
         }}})
         .to_string(),
     )
@@ -203,6 +204,34 @@ async fn codex_session_imports_with_its_history_and_resumes_after_a_restart() {
         assert!(turns[resumes - 1].get("approvalPolicy").is_none());
     }
     assert!(requests(home.path(), "thread/start").is_empty());
+    daemon.shutdown().await.unwrap();
+}
+
+/// Both providers use the same Codex directory, so they keep the same threads.
+#[tokio::test]
+async fn a_thread_of_one_codex_provider_is_not_imported_again_by_another() {
+    let (home, cwd) = setup();
+    let config = home.path().join("config.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["agents"]["providers"]["work"]["enabled"] = json!(true);
+    fs::write(&config, settings.to_string()).unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    assert_eq!(
+        list(&mut client).await["entries"].as_array().unwrap().len(),
+        2
+    );
+    let import = |provider: &str| {
+        json!({"type":"import_agent_request","providerId":provider,
+            "providerHandleId":THREAD,"cwd":cwd})
+    };
+    let reply = client.request(import("work"), "status").await;
+    assert_eq!(reply["status"], "agent_resumed", "{reply}");
+    let page = list(&mut client).await;
+    assert_eq!(page["entries"], json!([]));
+    assert_eq!(page["filteredAlreadyImportedCount"], 2);
+    let again = client.request(import("codex"), "status").await;
+    assert_eq!(again["status"], "agent_create_failed", "{again}");
     daemon.shutdown().await.unwrap();
 }
 

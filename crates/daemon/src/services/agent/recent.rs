@@ -1,4 +1,5 @@
 //! Listing sessions kept by providers (upstream agent/import-sessions.ts).
+use super::import::SessionStores;
 use super::*;
 use crate::router::iso8601_utc_from_unix_ms;
 use crate::services::workspace::iso8601_to_unix_ms;
@@ -108,7 +109,8 @@ impl AgentService {
         let records = load_agent_records(self.inner.clone())
             .await
             .map_err(failed)?;
-        let imported = imported_handles(&self.inner, &records).await;
+        let stores = SessionStores::read(&self.inner).await.map_err(failed)?;
+        let imported = imported_handles(&self.inner, &stores, &records).await;
         let limit = options.limit.map_or(20, |value| value.get() as usize);
         let query = options
             .query
@@ -188,7 +190,10 @@ impl AgentService {
             .await
             .map_err(|error| failed(error.to_string()))?;
         let before = sessions.len();
-        sessions.retain(|entry| !imported.contains(&entry.provider, &entry.session.handle));
+        sessions.retain(|entry| {
+            let store = stores.representative(&entry.provider);
+            !imported.contains(store, &entry.session.handle)
+        });
         let filtered = before - sessions.len();
         sessions.sort_by_key(|entry| std::cmp::Reverse(entry.activity));
         response.filtered_already_imported_count = (filtered > 0).then_some(filtered as u64);
@@ -276,7 +281,7 @@ fn scan_claude(
     list_persisted_sessions(&root, cwd, count, scan_limit).map_err(io_error_message)
 }
 
-/// The sessions agents already have, by provider and session or native id.
+/// The sessions agents already have, by session store and session or native id.
 #[derive(Default)]
 struct Imported {
     sessions: HashSet<(String, String)>,
@@ -300,7 +305,11 @@ impl Imported {
 }
 
 // Live agents persist their current handle on the record, not in LiveAgentState.
-async fn imported_handles(inner: &AgentServiceInner, records: &[StoredAgentRecord]) -> Imported {
+async fn imported_handles(
+    inner: &AgentServiceInner,
+    stores: &SessionStores,
+    records: &[StoredAgentRecord],
+) -> Imported {
     let state = inner.state.lock().await;
     let mut imported = Imported::default();
     for record in records {
@@ -310,11 +319,11 @@ async fn imported_handles(inner: &AgentServiceInner, records: &[StoredAgentRecor
         if (!archived_foreground || state.live.get(&record.id).is_some_and(|live| live.internal))
             && let Some(handle) = record.persistence.as_option()
         {
-            imported.add(&record.provider, handle);
+            imported.add(stores.representative(&record.provider), handle);
         }
         if !archived_foreground && let Some(previous) = &record.previous_sessions {
             for handle in previous {
-                imported.add(&handle.provider, handle);
+                imported.add(stores.representative(&handle.provider), handle);
             }
         }
     }

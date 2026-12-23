@@ -2276,6 +2276,7 @@ impl AgentService {
         if let Some(receipt) = receipt {
             let ready = snapshot_from_record_with_live(
                 &record,
+                true,
                 Some(effective.clone()),
                 Some(capabilities.clone()),
                 request.fields.config.mode_id.clone(),
@@ -2331,6 +2332,7 @@ impl AgentService {
 
         let snapshot = snapshot_from_record_with_live(
             &record,
+            true,
             Some(effective.clone()),
             Some(capabilities),
             request.fields.config.mode_id.clone(),
@@ -2464,6 +2466,7 @@ impl AgentService {
         if let Some(receipt) = receipt {
             let ready = snapshot_from_record_with_live(
                 &record,
+                false,
                 Some(effective.clone()),
                 Some(capabilities.clone()),
                 agent_config.mode_id.clone(),
@@ -2516,6 +2519,7 @@ impl AgentService {
 
         let snapshot = snapshot_from_record_with_live(
             &record,
+            false,
             Some(effective.clone()),
             Some(capabilities),
             agent_config.mode_id.clone(),
@@ -5722,24 +5726,25 @@ async fn snapshot_from_record_live(
             state.last_usage.get(&record.id).cloned(),
         )
     };
-    let provider = if live.is_none() && record.provider == "claude" {
-        claude_provider(&inner).await.ok()
-    } else {
-        None
-    };
-    let mut snapshot = snapshot_from_captured_live(record, live, usage, provider.as_ref());
+    let providers = claude_providers(&inner, [record.provider.clone()].into()).await;
+    let provider = providers.get(&record.provider);
+    let mut snapshot = snapshot_from_captured_live(record, live, usage, provider);
     work::apply(&mut snapshot, &inner.storage.work().get(&record.id));
     snapshot
 }
 
+/// `provider` holds the settings of a Claude agent's provider. An agent of another provider
+/// has none.
 fn snapshot_from_captured_live(
     record: &StoredAgentRecord,
     live: Option<LiveAgentState>,
     usage: Option<paseo_protocol::AgentUsage>,
     provider: Option<&paseo_core::config::ProviderOverride>,
 ) -> AgentSnapshot {
+    let claude = provider.is_some() || record.provider == "claude";
     let mut snapshot = snapshot_from_record_with_live(
         record,
+        claude,
         live.as_ref()
             .map(|state| state.effective_options.clone())
             .or_else(|| {
@@ -5769,7 +5774,7 @@ fn snapshot_from_captured_live(
             snapshot.available_modes = live.modes;
         }
     }
-    snapshot.last_usage = usage.map(|usage| snapshot_usage(record, usage));
+    snapshot.last_usage = usage.map(|usage| snapshot_usage(record, claude, usage));
     snapshot
 }
 
@@ -6745,17 +6750,52 @@ async fn claude_provider_for(
         .map_err(|error| format!("config read task failed: {error}"))?
 }
 
+/// The settings of those of `ids` that are Claude: the built-in provider and ones extending it.
+async fn claude_providers(
+    inner: &AgentServiceInner,
+    mut ids: HashSet<String>,
+) -> HashMap<String, paseo_core::config::ProviderOverride> {
+    ids.retain(|id| id == "claude" || ProviderKind::from_builtin_id(id).is_none());
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let home = inner.paseo_home.clone();
+    let read = move || {
+        let overrides = read_provider_overrides(&home).ok()?;
+        let claude = |id: &String| {
+            id == "claude"
+                || overrides
+                    .get(id)
+                    .is_some_and(|provider| provider.extends.as_deref() == Some("claude"))
+        };
+        Some(
+            ids.into_iter()
+                .filter(claude)
+                .map(|id| {
+                    let provider = merge_claude_provider(&overrides, &id);
+                    (id, provider)
+                })
+                .collect(),
+        )
+    };
+    let read = tokio::task::spawn_blocking(read).await;
+    read.ok().flatten().unwrap_or_default()
+}
+
 /// The settings of the built-in Claude provider, or of one that extends it.
 fn read_claude_provider_for(
     home: &Path,
     id: &str,
 ) -> Result<paseo_core::config::ProviderOverride, String> {
-    let overrides = read_provider_overrides(home)?;
-    if id == "claude" {
-        return Ok(overrides.get("claude").cloned().unwrap_or_default());
-    }
+    Ok(merge_claude_provider(&read_provider_overrides(home)?, id))
+}
+
+fn merge_claude_provider(
+    overrides: &BTreeMap<String, paseo_core::config::ProviderOverride>,
+    id: &str,
+) -> paseo_core::config::ProviderOverride {
     let mut merged = overrides.get("claude").cloned().unwrap_or_default();
-    if let Some(derived) = overrides.get(id) {
+    if let Some(derived) = overrides.get(id).filter(|_| id != "claude") {
         if derived.command.is_some() {
             merged.command = derived.command.clone();
         }
@@ -6790,7 +6830,7 @@ fn read_claude_provider_for(
             merged.enabled = derived.enabled;
         }
     }
-    Ok(merged)
+    merged
 }
 
 async fn is_claude_record(inner: &AgentServiceInner, record: &StoredAgentRecord) -> bool {
@@ -7620,6 +7660,7 @@ fn stored_required_string(value: &StoredOptionalNullable<String>) -> RequiredNul
 
 fn snapshot_from_record_with_live(
     record: &StoredAgentRecord,
+    claude: bool,
     options: Option<paseo_protocol::ProviderOptions>,
     capabilities: Option<AgentCapabilityFlags>,
     live_mode_id: Option<String>,
@@ -7667,14 +7708,20 @@ fn snapshot_from_record_with_live(
     });
     // Upstream `toAgentPayload`: the provider's controls, `features` built from them for apps
     // that predate controls, and the provider's modes.
-    let controls = config::record_controls(record);
+    let controls = config::record_controls(record, claude);
     let features = controls
         .as_deref()
         .map(|controls| config::features_from_controls(controls, options.as_ref()));
     let available_modes = if record.provider == "claude" {
         config::claude_modes()
     } else {
-        stored_list(record.last_available_modes.as_ref()).unwrap_or_default()
+        stored_list(record.last_available_modes.as_ref()).unwrap_or_else(|| {
+            if claude {
+                config::claude_modes()
+            } else {
+                Vec::new()
+            }
+        })
     };
     AgentSnapshot {
         id: record.id.clone(),
@@ -9369,10 +9416,11 @@ fn merge_usage(
 /// `getClaudeContextWindowMaxTokens`).
 fn snapshot_usage(
     record: &StoredAgentRecord,
+    claude: bool,
     usage: paseo_protocol::AgentUsage,
 ) -> paseo_protocol::AgentUsage {
     let mut usage = usage;
-    if usage.context_window_max_tokens.is_none() && record.provider == "claude" {
+    if usage.context_window_max_tokens.is_none() && claude {
         let model = record
             .config
             .as_option()

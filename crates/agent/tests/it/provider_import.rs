@@ -640,7 +640,11 @@ async fn omp_replays_its_todos_images_and_turn_metrics() {
     let mut provider = provider(
         "omp",
         None,
-        &[("HOME", home.path()), ("OMP_PROFILE", Path::new("other"))],
+        &[
+            ("HOME", home.path()),
+            ("OMP_PROFILE", Path::new("other")),
+            ("XDG_DATA_HOME", Path::new("")),
+        ],
     );
     // The command's own profile wins.
     provider.command.push("--profile=work".into());
@@ -677,6 +681,22 @@ async fn omp_replays_its_todos_images_and_turn_metrics() {
     let items = json!(todo.item)["items"].clone();
     assert_eq!(items.as_array().unwrap().len(), 2, "{items}");
     assert_eq!(items[1]["text"], "Print (blocked: paper)");
+
+    // OMP takes the variables its launch left empty from `.env` files.
+    let data = cwd.join("data/omp/profiles/work");
+    fs::create_dir_all(&data).unwrap();
+    fs::rename(agent.join("blobs"), data.join("blobs")).unwrap();
+    let env = format!(
+        "# paths\nexport XDG_DATA_HOME='{}'\n",
+        cwd.join("data").display()
+    );
+    fs::write(cwd.join(".env"), env).unwrap();
+    let handle = agent.join("sessions/2025_abc.jsonl");
+    let read = read_importable_session(&provider, handle.to_str().unwrap(), &cwd, Some(&images))
+        .await
+        .unwrap();
+    let text = json!(read.history[3].item)["text"].to_string();
+    assert!(text.contains("paseo-attachments/image.png"), "{text}");
 }
 
 #[tokio::test]

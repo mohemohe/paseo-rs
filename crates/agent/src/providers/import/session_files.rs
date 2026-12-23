@@ -119,7 +119,7 @@ pub(super) fn read(
     let images = Images {
         store: images,
         blobs: if omp {
-            Some(storage(provider, Some(cwd))?.data.join("blobs"))
+            Some(omp_blobs(provider, cwd)?)
         } else {
             None
         },
@@ -166,6 +166,63 @@ struct Storage {
     sessions: PathBuf,
     /// Holds what the CLI keeps besides its settings.
     data: PathBuf,
+    /// Where the CLI looks for settings, from the most to the least specific.
+    config: [PathBuf; 3],
+}
+
+/// Where OMP keeps what it took out of its session files. It fills the variables its launch left
+/// empty from `.env` files first (upstream `resolveOmpBlobDirectory`).
+fn omp_blobs(provider: &ResolvedProviderConfig, cwd: &str) -> Result<PathBuf, String> {
+    let launched = storage(provider, Some(cwd))?;
+    let mut provider = provider.clone();
+    for directory in std::iter::once(PathBuf::from(cwd)).chain(launched.config) {
+        let file = directory.join(".env");
+        // Reading a pipe would wait for its writer.
+        if !file.is_file() {
+            continue;
+        }
+        let Ok(contents) = fs::read(&file) else {
+            continue;
+        };
+        let found = parse_dotenv(&String::from_utf8_lossy(&contents));
+        for (key, names) in [
+            ("XDG_DATA_HOME", &["XDG_DATA_HOME"][..]),
+            (
+                "PI_CODING_AGENT_DIR",
+                &["OMP_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"],
+            ),
+            ("PI_CONFIG_DIR", &["OMP_CONFIG_DIR", "PI_CONFIG_DIR"]),
+        ] {
+            let empty = provider_env(&provider.env, key).is_none_or(|value| value.is_empty());
+            if empty && let Some(value) = names.iter().find_map(|name| found.get(*name)) {
+                provider.env.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    Ok(storage(&provider, Some(cwd))?.data.join("blobs"))
+}
+
+fn parse_dotenv(contents: &str) -> HashMap<String, String> {
+    let mut found = HashMap::new();
+    for line in contents.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let quoted = ['"', '\'', '`']
+            .into_iter()
+            .find_map(|quote| value.strip_prefix(quote)?.split_once(quote));
+        let value = match quoted {
+            Some((value, _)) => value,
+            None => value.split('#').next().unwrap_or_default().trim_end(),
+        };
+        found.insert(key.trim().to_owned(), value.to_owned());
+    }
+    found
 }
 
 fn storage(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<Storage, String> {
@@ -192,19 +249,17 @@ fn storage(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<Stora
     };
     let configured = env("PI_CODING_AGENT_DIR").filter(|_| profile.is_none());
     let config_dir = if omp { ".omp" } else { ".pi" };
+    let mut config_root = home.join(if omp {
+        env("PI_CONFIG_DIR").unwrap_or_else(|| config_dir.into())
+    } else {
+        config_dir.into()
+    });
+    if let Some(profile) = &profile {
+        config_root = config_root.join("profiles").join(profile);
+    }
     let agent_dir = match &configured {
         Some(dir) => expand(dir),
-        None => {
-            let root = home.join(if omp {
-                env("PI_CONFIG_DIR").unwrap_or_else(|| config_dir.into())
-            } else {
-                config_dir.into()
-            });
-            match &profile {
-                Some(profile) => root.join("profiles").join(profile).join("agent"),
-                None => root.join("agent"),
-            }
-        }
+        None => config_root.join("agent"),
     };
     let mut data = agent_dir.clone();
     if omp
@@ -235,7 +290,11 @@ fn storage(provider: &ResolvedProviderConfig, cwd: Option<&str>) -> Result<Stora
         Some(dir) => expand(&dir),
         None => data.join("sessions"),
     };
-    Ok(Storage { sessions, data })
+    Ok(Storage {
+        sessions,
+        data,
+        config: [agent_dir, config_root, home.clone()],
+    })
 }
 
 /// The profile of the command's own arguments, or else of its environment.

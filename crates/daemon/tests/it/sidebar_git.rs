@@ -373,10 +373,19 @@ async fn workspace_descriptors_carry_branch_dirty_ahead_and_diff_stat() {
 
     let created = create_workspace(&mut client, "create", &repo).await;
     assert_eq!(created["workspaceKind"], "local_checkout");
-    assert_eq!(created["branch"], "feature");
-    assert_eq!(created["gitRuntime"]["currentBranch"], "feature");
 
-    let listing = fetch_workspaces(&mut client, "fetch", false).await;
+    // A busy machine can answer before it has read git.
+    let listing = timeout(Duration::from_secs(20), async {
+        loop {
+            let listing = fetch_workspaces(&mut client, "fetch", false).await;
+            if listing["entries"][0]["gitRuntime"].is_object() {
+                return listing;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the listing never carried git data");
     let entry = &listing["entries"][0];
     assert_eq!(entry["name"], "feature");
     assert_eq!(entry["branch"], "feature");

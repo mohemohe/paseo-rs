@@ -1,12 +1,12 @@
 //! How the turns of a live Pi or Oh My Pi session end, and what they report then (upstream
 //! `pi/agent.ts`, `omp/agent.ts` and their `metrics.ts` and `usage-poller.ts`).
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use paseo_protocol::{AgentStreamEvent, AgentUsage};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 
 use super::common::{turn_canceled, turn_completed, turn_failed};
@@ -20,6 +20,9 @@ pub(super) fn now_ms() -> f64 {
 }
 
 const STATS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a running turn reports its usage.
+pub(super) const STATS_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Asks the event loop of a session to end a stopped turn, and tells when it did.
 pub(super) type StopSender = UnboundedSender<(String, oneshot::Sender<()>)>;
@@ -116,33 +119,92 @@ fn error_message(reply: &Value) -> Option<String> {
     })
 }
 
-/// Reports the session's totals after a turn, which only the provider itself knows.
-pub(super) fn report_stats(
-    provider: &str,
-    turn_id: Option<String>,
-    last_reply: Option<Tokens>,
-    rpc: &Weak<JsonlRpcProcess>,
-    events: &UnboundedSender<AgentStreamEvent>,
-) {
-    let Some(rpc) = rpc.upgrade() else { return };
-    let (provider, events) = (provider.to_owned(), events.clone());
-    tokio::spawn(async move {
+/// Reports the session's totals, which only the provider itself knows, when they changed.
+#[derive(Clone)]
+pub(super) struct StatsReporter {
+    provider: String,
+    rpc: Weak<JsonlRpcProcess>,
+    /// The events of a session end when its loop does, so this must not keep them open.
+    events: WeakUnboundedSender<AgentStreamEvent>,
+    last: Arc<Mutex<Option<AgentUsage>>>,
+}
+
+impl StatsReporter {
+    pub(super) fn new(
+        provider: &str,
+        rpc: &Arc<JsonlRpcProcess>,
+        events: &UnboundedSender<AgentStreamEvent>,
+    ) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            rpc: Arc::downgrade(rpc),
+            events: events.downgrade(),
+            last: Arc::default(),
+        }
+    }
+
+    /// Reports what a turn that completed left.
+    pub(super) fn completed(&self, turn_id: Option<String>, last_reply: Option<Tokens>) {
+        let reporter = self.clone();
+        tokio::spawn(async move {
+            if let Some(stats) = reporter.read().await {
+                reporter.publish(&stats, turn_id, last_reply);
+            }
+        });
+    }
+
+    /// Reports every `interval` while `running` gives the last reply of the running turn.
+    pub(super) fn follow(
+        &self,
+        interval: Duration,
+        running: impl Fn() -> Option<Option<Tokens>> + Send + 'static,
+    ) {
+        let reporter = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                if running().is_none() {
+                    return;
+                }
+                let stats = reporter.read().await;
+                let Some(last_reply) = running() else { return };
+                if let Some(stats) = stats {
+                    reporter.publish(&stats, None, last_reply);
+                }
+            }
+        });
+    }
+
+    async fn read(&self) -> Option<Value> {
+        let rpc = self.rpc.upgrade()?;
         let request = json!({ "type": "get_session_stats" });
-        let stats = rpc.request(request, STATS_TIMEOUT).await;
-        drop::<Arc<_>>(rpc);
-        let Ok(stats) = stats else { return };
-        if let Some(usage) = session_usage(&stats) {
-            let _ = events.send(AgentStreamEvent::UsageUpdated {
-                provider: provider.clone(),
-                usage,
-                turn_id,
-            });
+        rpc.request(request, STATS_TIMEOUT).await.ok()
+    }
+
+    fn publish(&self, stats: &Value, turn_id: Option<String>, last_reply: Option<Tokens>) {
+        let Some(usage) = session_usage(stats) else {
+            return;
+        };
+        let Some(events) = self.events.upgrade() else {
+            return;
+        };
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&usage) {
+            return;
         }
-        let metrics = session_metrics(&stats, last_reply);
+        *last = Some(usage.clone());
+        let provider = self.provider.clone();
+        let _ = events.send(AgentStreamEvent::UsageUpdated {
+            provider: provider.clone(),
+            usage,
+            turn_id,
+        });
+        let metrics = session_metrics(stats, last_reply);
         if !metrics.is_empty() {
-            let _ = events.send(AgentStreamEvent::SessionMetricsUpdated { provider, metrics });
+            let event = AgentStreamEvent::SessionMetricsUpdated { provider, metrics };
+            let _ = events.send(event);
         }
-    });
+    }
 }
 
 fn session_usage(stats: &Value) -> Option<AgentUsage> {

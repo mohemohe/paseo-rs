@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
@@ -22,22 +22,49 @@ use crate::translator::ObservedUsageWindow;
 use super::common::{
     STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
     new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
-    turn_canceled, turn_started,
+    turn_canceled, turn_failed, turn_started,
 };
 use super::extension_file::ExtensionFile;
-use super::live_turn::{StopSender, Stopped, end_stopped, end_turn, now_ms, report_stats};
+use super::live_turn::{
+    STATS_INTERVAL, StatsReporter, StopSender, Stopped, end_stopped, end_turn, now_ms,
+};
 use super::manifest::OMP_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
 use super::turn_metrics::TurnMeter;
 
+mod approval;
 mod host_tools;
+#[cfg(all(test, unix))]
+mod tests;
+mod watch;
 
 use host_tools::HostTools;
+use watch::{TurnEnd, Watcher};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct Timing {
+    /// How long OMP may say nothing during a turn.
+    silence: Duration,
+    stats: Duration,
+}
+
+const TIMING: Timing = Timing {
+    silence: Duration::from_secs(600),
+    stats: STATS_INTERVAL,
+};
+
+/// A dialog that waits for the user.
+struct PendingUi {
+    id: String,
+    /// The answers of a tool approval.
+    approval: Option<approval::Choices>,
+}
 
 struct OmpSharedState {
     process_state: ClaudeProcessState,
@@ -46,12 +73,58 @@ struct OmpSharedState {
     model: Option<String>,
     thinking_option_id: Option<String>,
     commands: Vec<AgentSlashCommand>,
-    pending_ui: HashMap<String, String>,
+    pending_ui: HashMap<String, PendingUi>,
     replies: ReplyStream,
     meter: TurnMeter,
     /// The last reply, for an end that does not repeat it.
     last_reply: Value,
     active_turn_id: Option<String>,
+    /// The turn that is already watched.
+    watched: Option<String>,
+    /// What the end of the turn brought, until OMP says that it is idle.
+    ending: Option<Value>,
+    last_activity: Instant,
+    /// OMP says nothing while its tools run.
+    awaiting_tools: bool,
+    /// Background work holds the turn open.
+    suspended: bool,
+}
+
+impl OmpSharedState {
+    fn is_running(&self, turn_id: &str) -> bool {
+        matches!(self.process_state, ClaudeProcessState::InTurn { .. })
+            && self.active_turn_id.as_deref() == Some(turn_id)
+    }
+
+    fn end_turn(&mut self) -> Option<String> {
+        self.ending = None;
+        // A dialog of an ended turn has nobody left to answer to.
+        self.pending_ui.clear();
+        self.process_state = ClaudeProcessState::Ready {
+            session_id: self.session_id.clone(),
+        };
+        self.active_turn_id.take()
+    }
+
+    fn observe_activity(&mut self, event: &Value) {
+        self.last_activity = Instant::now();
+        match event["type"].as_str() {
+            Some("message_end") if event["message"]["role"] == "assistant" => {
+                self.awaiting_tools = event["message"]["stopReason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.eq_ignore_ascii_case("toolUse"));
+            }
+            Some("agent_start" | "turn_start") => {
+                self.awaiting_tools = false;
+                self.suspended = false;
+            }
+            Some("agent_end") => {
+                self.awaiting_tools = false;
+                self.suspended = event["isTerminal"] == false;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Live Oh My Pi RPC agent session.
@@ -63,6 +136,9 @@ pub struct OmpAgentSession {
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
     stops: StopSender,
+    watcher: Watcher,
+    /// Starts OMP again for a mode, which it only takes at its launch.
+    spec: ProviderLaunchSpec,
     capabilities: AgentCapabilityFlags,
     host_tools: Option<Arc<HostTools>>,
     /// OMP can read it again when it reloads its extensions.
@@ -71,12 +147,17 @@ pub struct OmpAgentSession {
 
 impl OmpAgentSession {
     pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
+        Self::start_with(spec, TIMING).await
+    }
+
+    async fn start_with(spec: ProviderLaunchSpec, timing: Timing) -> Result<Self, String> {
         let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
         let mut args = spec.args.clone();
         if !has_mode_flag(&args) {
             args.push("--mode".to_owned());
             args.push("rpc".to_owned());
         }
+        args.extend(mode_args(&spec)?);
         if let Some(model) = spec.model.as_deref().filter(|m| !m.is_empty()) {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -170,13 +251,20 @@ impl OmpAgentSession {
             meter: TurnMeter::new(true),
             last_reply: Value::Null,
             active_turn_id: None,
+            watched: None,
+            ending: None,
+            last_activity: Instant::now(),
+            awaiting_tools: false,
+            suspended: false,
         }));
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
         let (host_bg, rpc_bg) = (host_tools.clone(), rpc.clone());
-        let rpc_stats = Arc::downgrade(&rpc);
+        let stats = StatsReporter::new(&spec.provider_id, &rpc, &events_tx);
+        let (watcher, mut ends_rx) = Watcher::new(&rpc, &shared, stats, timing);
+        let watcher_bg = watcher.clone();
         let (stops, mut stops_rx): (StopSender, _) = mpsc::unbounded_channel();
         let bg_task = tokio::spawn(async move {
             loop {
@@ -186,30 +274,65 @@ impl OmpAgentSession {
                     Some((turn_id, done)) = stops_rx.recv() => {
                         let mut st = lock(&shared_bg);
                         if st.active_turn_id.as_ref() == Some(&turn_id) {
-                            st.active_turn_id = None;
-                            st.process_state = ClaudeProcessState::Ready {
-                                session_id: st.session_id.clone(),
-                            };
-                            let turn_id = Some(turn_id);
+                            let turn_id = st.end_turn();
                             let _ = tx_bg.send(turn_canceled(&provider_bg, turn_id, "interrupted"));
                         }
                         let _ = done.send(());
+                        continue;
+                    }
+                    Some((turn_id, end)) = ends_rx.recv() => {
+                        let mut st = lock(&shared_bg);
+                        if !st.is_running(&turn_id) {
+                            continue;
+                        }
+                        match end {
+                            TurnEnd::Idle => {
+                                let messages = st.ending.take().unwrap_or_default();
+                                let turn_id = st.end_turn();
+                                let event = end_turn(
+                                    &provider_bg,
+                                    turn_id.clone(),
+                                    &messages,
+                                    Stopped::Aborted,
+                                    &mut st.meter,
+                                );
+                                if matches!(event, AgentStreamEvent::TurnCompleted { .. }) {
+                                    watcher_bg.stats.completed(turn_id, st.meter.last_reply());
+                                }
+                                let _ = tx_bg.send(event);
+                            }
+                            TurnEnd::Silent { aborted } => {
+                                let turn_id = st.end_turn();
+                                if !aborted {
+                                    // It still owns the turn, so the next prompt needs a new one.
+                                    st.process_state = ClaudeProcessState::Exited {
+                                        code: None,
+                                        signal: None,
+                                    };
+                                }
+                                let error = "OMP provider idle deadline exceeded".to_owned();
+                                let _ = tx_bg.send(turn_failed(&provider_bg, turn_id, error, None));
+                                if !aborted {
+                                    break;
+                                }
+                            }
+                        }
                         continue;
                     }
                     else => break,
                 };
                 match msg {
                     JsonlRpcIncoming::Event(ev) => {
+                        lock(&shared_bg).observe_activity(&ev);
                         if let Some(host) = &host_bg
                             && host.handle(&ev, &rpc_bg)
                         {
                             continue;
                         }
-                        if let Some(ended) = handle_omp_event(&provider_bg, &ev, &shared_bg, &tx_bg)
-                        {
-                            let last_reply = lock(&shared_bg).meter.last_reply();
-                            report_stats(&provider_bg, ended, last_reply, &rpc_stats, &tx_bg);
+                        if handle_omp_event(&provider_bg, &ev, &shared_bg, &tx_bg) {
+                            watcher_bg.end_when_idle();
                         }
+                        watcher_bg.watch();
                     }
                     JsonlRpcIncoming::Exited { exit_code, .. } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,13 +349,15 @@ impl OmpAgentSession {
         });
 
         Ok(Self {
-            provider_id: spec.provider_id,
+            provider_id: spec.provider_id.clone(),
             rpc,
             shared,
             events_rx,
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
             stops,
+            watcher,
+            spec,
             capabilities: default_provider_capabilities(),
             host_tools,
             _extension: extension,
@@ -312,21 +437,30 @@ impl OmpAgentSession {
             st.replies.reset();
             st.meter.begin(now_ms());
             st.last_reply = Value::Null;
+            st.ending = None;
+            st.last_activity = Instant::now();
+            st.awaiting_tools = false;
+            st.suspended = false;
             st.process_state = ClaudeProcessState::InTurn {
                 session_id: st.session_id.clone(),
             };
         }
-        self.rpc
-            .request(cmd, RPC_TIMEOUT)
-            .await
-            .map_err(|e| ClaudeError::Unsupported {
+        self.watcher.watch();
+        if let Err(error) = self.rpc.request(cmd, RPC_TIMEOUT).await {
+            let mut st = lock(&self.shared);
+            if st.is_running(&turn_id) {
+                st.end_turn();
+            }
+            return Err(ClaudeError::Unsupported {
                 feature: "prompt",
-                reason: e.message,
-            })?;
+                reason: error.message,
+            });
+        }
         Ok(turn_id)
     }
 
     pub async fn steer(&mut self, text: String) -> Result<(), ClaudeError> {
+        lock(&self.shared).last_activity = Instant::now();
         self.rpc
             .request(json!({ "type": "steer", "message": text }), RPC_TIMEOUT)
             .await
@@ -345,7 +479,7 @@ impl OmpAgentSession {
         let turn_id = lock(&self.shared).active_turn_id.clone();
         let aborted = self
             .rpc
-            .request(json!({ "type": "abort" }), Duration::from_secs(10))
+            .request(json!({ "type": "abort" }), ABORT_TIMEOUT)
             .await;
         if aborted.is_ok()
             && let Some(turn_id) = turn_id
@@ -360,17 +494,23 @@ impl OmpAgentSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<(), ClaudeError> {
-        let ui_id = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_ui
-            .remove(request_id)
-            .ok_or_else(|| ClaudeError::UnknownPermission {
-                id: request_id.to_owned(),
-            })?;
+        let PendingUi {
+            id: ui_id,
+            approval,
+        } = {
+            let mut st = lock(&self.shared);
+            st.last_activity = Instant::now();
+            st.pending_ui
+                .remove(request_id)
+                .ok_or_else(|| ClaudeError::UnknownPermission {
+                    id: request_id.to_owned(),
+                })?
+        };
         let allow = permission_is_allow(&response);
-        let frame = if allow {
+        let frame = if let Some(choices) = approval {
+            let answer = choices.answer(&response);
+            json!({ "type": "extension_ui_response", "id": ui_id, "value": answer })
+        } else if allow {
             if let Some(val) = permission_updated_input(&response)
                 .and_then(|m| m.get("value"))
                 .and_then(Value::as_str)
@@ -389,6 +529,40 @@ impl OmpAgentSession {
                 feature: "respond_permission",
                 reason: e.message,
             })
+    }
+
+    /// OMP takes its approval mode only at its launch, so a new one goes on with the conversation.
+    pub async fn set_mode(&mut self, mode_id: &str) -> Result<(), ClaudeError> {
+        let refused = |reason: String| ClaudeError::Unsupported {
+            feature: "set_mode",
+            reason,
+        };
+        let mut spec = self.spec.clone();
+        spec.mode_id = Some(mode_id.to_owned());
+        if mode_args(&spec).map_err(refused)? == mode_args(&self.spec).map_err(refused)? {
+            self.spec = spec;
+            return Ok(());
+        }
+        let images = {
+            let st = lock(&self.shared);
+            if matches!(st.process_state, ClaudeProcessState::InTurn { .. }) {
+                let reason = "Change approval mode once the current turn ends";
+                return Err(refused(reason.to_owned()));
+            }
+            if let Some(file) = &st.session_file {
+                spec.native_handle = Some(Value::String(file.clone()));
+            }
+            spec.resume_session_id = st.session_id.clone();
+            spec.model = st.model.clone();
+            spec.thinking_option_id = st.thinking_option_id.clone();
+            st.replies.images.clone()
+        };
+        let next = Self::start_with(spec, self.watcher.timing).await;
+        let mut old = std::mem::replace(self, next.map_err(refused)?);
+        lock(&self.shared).replies.images = images;
+        drain_into_buffer(&mut old.events_rx, &mut old.event_buf);
+        self.event_buf = std::mem::take(&mut old.event_buf);
+        old.close().await
     }
 
     pub async fn set_model(&mut self, model: Option<&str>) -> Result<(), ClaudeError> {
@@ -624,6 +798,28 @@ async fn wait_ready_and_negotiate(
     Ok(())
 }
 
+/// The approval mode, and the models OMP uses for special work (upstream `resolveOmpLaunchMode`).
+fn mode_args(spec: &ProviderLaunchSpec) -> Result<Vec<String>, String> {
+    let mode = match spec.mode_id.as_deref().unwrap_or("full") {
+        "full" => "yolo",
+        "write" => "write",
+        "ask" => "always-ask",
+        mode => return Err(format!("Unsupported OMP mode '{mode}'")),
+    };
+    let mut args = vec!["--approval-mode".to_owned(), mode.to_owned()];
+    for (option, flag) in [
+        ("smolModel", "--smol"),
+        ("slowModel", "--slow"),
+        ("planModel", "--plan"),
+    ] {
+        let model = spec.provider_options.get(option).and_then(Value::as_str);
+        if let Some(model) = model.filter(|model| !model.is_empty()) {
+            args.extend([flag.to_owned(), model.to_owned()]);
+        }
+    }
+    Ok(args)
+}
+
 fn has_mode_flag(args: &[String]) -> bool {
     args.iter()
         .any(|a| a == "--mode" || a.starts_with("--mode="))
@@ -738,13 +934,13 @@ fn lock(shared: &Mutex<OmpSharedState>) -> std::sync::MutexGuard<'_, OmpSharedSt
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Returns the id of a turn that the event completed.
+/// Returns whether the event ends the turn once OMP is idle.
 fn handle_omp_event(
     provider: &str,
     ev: &Value,
     shared: &Arc<Mutex<OmpSharedState>>,
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
-) -> Option<Option<String>> {
+) -> bool {
     let event_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
     let items = {
         let mut st = lock(shared);
@@ -775,7 +971,26 @@ fn handle_omp_event(
                 .unwrap_or("")
                 .to_owned();
             if ui_id.is_empty() {
-                return None;
+                return false;
+            }
+            let request_id = new_id();
+            {
+                let mut st = lock(shared);
+                let read =
+                    approval::read(ev, provider, &request_id, |name| st.replies.bridged(name));
+                let (request, choices) = read.unzip();
+                let pending = PendingUi {
+                    id: ui_id,
+                    approval: choices,
+                };
+                st.pending_ui.insert(request_id.clone(), pending);
+                if let Some(request) = request {
+                    let _ = tx.send(AgentStreamEvent::PermissionRequested {
+                        provider: provider.to_owned(),
+                        request: Box::new(request),
+                    });
+                    return false;
+                }
             }
             let method = ev
                 .get("method")
@@ -786,12 +1001,6 @@ fn handle_omp_event(
                 .or_else(|| ev.get("title"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let request_id = new_id();
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending_ui
-                .insert(request_id.clone(), ui_id);
             let kind = if matches!(method, "select" | "input") {
                 PermissionRequestKind::Question
             } else {
@@ -812,13 +1021,13 @@ fn handle_omp_event(
         "agent_end" | "agent_settled" => {
             // A queued continuation or background work still belongs to the turn.
             if ev["willRetry"] == true || ev["isTerminal"] == false {
-                return None;
+                return false;
             }
             let mut st = lock(shared);
             if st.active_turn_id.is_none()
                 && !matches!(st.process_state, ClaudeProcessState::InTurn { .. })
             {
-                return None;
+                return false;
             }
             let last_reply = std::mem::take(&mut st.last_reply);
             let mut messages = ev["messages"].clone();
@@ -830,25 +1039,12 @@ fn handle_omp_event(
             if !replied {
                 // OMP can end a cycle of extension notices before the prompt's own turn.
                 if last_reply.is_null() {
-                    return None;
+                    return false;
                 }
                 messages = json!([last_reply]);
             }
-            let turn_id = st.active_turn_id.take();
-            st.process_state = ClaudeProcessState::Ready {
-                session_id: st.session_id.clone(),
-            };
-            let event = end_turn(
-                provider,
-                turn_id.clone(),
-                &messages,
-                Stopped::Aborted,
-                &mut st.meter,
-            );
-            drop(st);
-            let completed = matches!(event, AgentStreamEvent::TurnCompleted { .. });
-            let _ = tx.send(event);
-            return completed.then_some(turn_id);
+            // The end that comes last is the one that counts, and one check waits for it.
+            return st.ending.replace(messages).is_none();
         }
         "thinking_level_changed" => {
             if let Some(level) = ev.get("level").and_then(Value::as_str) {
@@ -860,5 +1056,5 @@ fn handle_omp_event(
         }
         _ => {}
     }
-    None
+    false
 }

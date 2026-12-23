@@ -87,6 +87,11 @@ pub(crate) struct ReplyStream {
 }
 
 impl ReplyStream {
+    /// The server and tool behind a name OMP uses.
+    pub(crate) fn bridged(&self, name: &str) -> Option<&McpToolIdentity> {
+        self.bridged.get(name)
+    }
+
     pub(crate) fn new(bridged: HashMap<String, McpToolIdentity>) -> Self {
         Self {
             bridged,

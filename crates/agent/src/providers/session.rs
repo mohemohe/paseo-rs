@@ -402,7 +402,8 @@ impl ProviderSession {
             Self::OpenCode(s) => s.set_mode(mode_id).await,
             Self::Muse(s) => s.set_mode(mode_id).await,
             Self::Plugin(s) => s.set_mode(mode_id).await,
-            Self::Pi(_) | Self::Omp(_) => Ok(()),
+            Self::Omp(s) => s.set_mode(mode_id).await,
+            Self::Pi(_) => Ok(()),
         }
     }
 

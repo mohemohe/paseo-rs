@@ -580,13 +580,16 @@ pub(super) fn stored_controls(
 }
 
 /// A record's controls: the stored ones, or Claude's for its model.
-pub(super) fn record_controls(record: &StoredAgentRecord) -> Option<Vec<AgentOptionControl>> {
+pub(super) fn record_controls(
+    record: &StoredAgentRecord,
+    claude: bool,
+) -> Option<Vec<AgentOptionControl>> {
     if let Some(controls) = record.controls.as_ref() {
         return serde_json::to_value(controls)
             .ok()
             .and_then(|value| serde_json::from_value(value).ok());
     }
-    if record.provider != "claude" {
+    if !claude {
         return None;
     }
     let model = record
@@ -1335,7 +1338,7 @@ pub(super) async fn sync_session_config(
         }
         changed = true;
     }
-    if record_controls(&record).unwrap_or_default() != reported.controls {
+    if record_controls(&record, false).unwrap_or_default() != reported.controls {
         change.controls = Some(reported.controls);
         changed = true;
     }

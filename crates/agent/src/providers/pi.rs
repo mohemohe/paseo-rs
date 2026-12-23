@@ -25,7 +25,9 @@ use super::common::{
     turn_canceled, turn_started,
 };
 use super::extension_file::ExtensionFile;
-use super::live_turn::{StopSender, Stopped, end_stopped, end_turn, now_ms, report_stats};
+use super::live_turn::{
+    STATS_INTERVAL, StatsReporter, StopSender, Stopped, end_stopped, end_turn, now_ms,
+};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
@@ -53,6 +55,8 @@ struct PiSharedState {
     /// The user stopped the running turn.
     interrupting: bool,
     active_turn_id: Option<String>,
+    /// The turn whose usage is already followed.
+    followed: Option<String>,
 }
 
 /// Live Pi RPC agent session.
@@ -64,6 +68,7 @@ pub struct PiAgentSession {
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
     stops: StopSender,
+    stats: StatsReporter,
     capabilities: AgentCapabilityFlags,
     /// Pi can read them again when it reloads its extensions.
     _files: Vec<ExtensionFile>,
@@ -322,12 +327,14 @@ impl PiAgentSession {
             ended: Value::Null,
             interrupting: false,
             active_turn_id: None,
+            followed: None,
         }));
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
-        let rpc_stats = Arc::downgrade(&rpc);
+        let stats = StatsReporter::new(&spec.provider_id, &rpc, &events_tx);
+        let stats_bg = stats.clone();
         let (stops, mut stops_rx): (StopSender, _) = mpsc::unbounded_channel();
         let bg_task = tokio::spawn(async move {
             loop {
@@ -354,8 +361,9 @@ impl PiAgentSession {
                         if let Some(ended) = handle_pi_event(&provider_bg, &ev, &shared_bg, &tx_bg)
                         {
                             let last_reply = lock(&shared_bg).meter.last_reply();
-                            report_stats(&provider_bg, ended, last_reply, &rpc_stats, &tx_bg);
+                            stats_bg.completed(ended, last_reply);
                         }
+                        follow_usage(&stats_bg, &shared_bg);
                     }
                     JsonlRpcIncoming::Exited { exit_code, .. } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -379,6 +387,7 @@ impl PiAgentSession {
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
             stops,
+            stats,
             capabilities: AgentCapabilityFlags {
                 supports_mcp_servers: supports_mcp,
                 ..default_provider_capabilities()
@@ -465,6 +474,7 @@ impl PiAgentSession {
                 session_id: st.session_id.clone(),
             };
         }
+        follow_usage(&self.stats, &self.shared);
         self.rpc
             .request(cmd, RPC_TIMEOUT)
             .await
@@ -791,6 +801,21 @@ fn parse_pi_commands(data: &Value) -> Vec<AgentSlashCommand> {
 
 fn lock(shared: &Mutex<PiSharedState>) -> std::sync::MutexGuard<'_, PiSharedState> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Follows the usage of the running turn, once per turn.
+fn follow_usage(stats: &StatsReporter, shared: &Arc<Mutex<PiSharedState>>) {
+    let mut st = lock(shared);
+    if st.active_turn_id.is_none() || st.active_turn_id == st.followed {
+        return;
+    }
+    st.followed = st.active_turn_id.clone();
+    let (turn_id, shared) = (st.followed.clone(), shared.clone());
+    stats.follow(STATS_INTERVAL, move || {
+        let st = lock(&shared);
+        let running = matches!(st.process_state, ClaudeProcessState::InTurn { .. });
+        (running && st.active_turn_id == turn_id).then(|| st.meter.last_reply())
+    });
 }
 
 /// Returns the id of a turn that the event completed.

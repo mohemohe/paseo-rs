@@ -3,7 +3,7 @@ use super::*;
 use crate::services::workspace::import_workspace;
 use paseo_agent::providers::{
     ImportedSession, bare_session_id, read_importable_session, read_plugin_session,
-    supports_session_import,
+    shared_session_store, supports_session_import,
 };
 use paseo_core::paths::normalize_path_for_identity;
 use paseo_protocol::{
@@ -99,16 +99,59 @@ async fn send_failure(ctx: &SessionContext, request_id: String, error: String) {
     .await;
 }
 
+/// The providers that keep their sessions in the same place, by provider.
+pub(super) struct SessionStores(HashMap<String, Vec<String>>);
+
+impl SessionStores {
+    pub(super) async fn read(inner: &AgentServiceInner) -> Result<Self, String> {
+        let providers = provider_registry(inner).await?;
+        tokio::task::spawn_blocking(move || {
+            let mut stores: HashMap<String, Vec<String>> = HashMap::new();
+            // Agents of a disabled provider still have their sessions.
+            for provider in providers {
+                if let Some(store) = shared_session_store(&provider) {
+                    let store = normalize_path_for_identity(&store.to_string_lossy());
+                    stores.entry(store).or_default().push(provider.id);
+                }
+            }
+            let mut shared = HashMap::new();
+            for mut providers in stores.into_values() {
+                providers.sort();
+                for provider in &providers {
+                    shared.insert(provider.clone(), providers.clone());
+                }
+            }
+            Self(shared)
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    fn providers(&self, provider: &str) -> Vec<String> {
+        let shared = self.0.get(provider).cloned();
+        shared.unwrap_or_else(|| vec![provider.to_owned()])
+    }
+
+    /// The provider that names the store.
+    pub(super) fn representative<'a>(&'a self, provider: &'a str) -> &'a str {
+        self.0.get(provider).map_or(provider, |shared| &shared[0])
+    }
+}
+
 async fn matches_for(
     inner: &AgentServiceInner,
     provider: &str,
     handle: &str,
 ) -> Result<Vec<StoredAgentRecord>, String> {
+    let shared = SessionStores::read(inner).await?.providers(provider);
     let storage = inner.storage.clone();
     let (provider, handle) = (provider.to_owned(), handle.to_owned());
     tokio::task::spawn_blocking(move || {
-        let mut matches =
-            storage.list_by_provider_session_with_options(&provider, &handle, true)?;
+        let mut matches = Vec::new();
+        for provider in &shared {
+            let stored = storage.list_by_provider_session_with_options(provider, &handle, true)?;
+            matches.extend(stored);
+        }
         // An agent from before its provider became a plugin has the bare id.
         let bare = bare_session_id(handle.clone());
         if bare != handle {
@@ -222,7 +265,9 @@ async fn import(
     input: Import,
     request_id: String,
 ) -> Result<AgentResumedStatusPayload, String> {
-    let key = format!("import:{}:{}", input.provider, input.handle);
+    let stores = SessionStores::read(&inner).await?;
+    let store = stores.representative(&input.provider);
+    let key = format!("import:{store}:{}", input.handle);
     let lane = message_receipt_lock(inner.clone(), &key).await;
     let guard = lane.lock().await;
     let result = import_serialized(inner.clone(), ctx, input, request_id).await;

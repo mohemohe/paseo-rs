@@ -1,13 +1,13 @@
 //! Listing and reading sessions that a provider keeps outside Paseo (upstream
 //! `listImportableSessions` and `importSession`), for every provider but Claude.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
 use serde_json::Value;
 
 use super::acp::AcpFlavor;
-use super::manifest::{ProviderKind, ResolvedProviderConfig};
+use super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
 use crate::{ProviderImageStore, SessionHistoryEntry};
 
 mod session_files;
@@ -58,6 +58,23 @@ pub fn supports_session_import(kind: ProviderKind) -> bool {
 /// Pi and OMP keep their sessions in files, which are readable without the CLI.
 pub fn session_import_needs_cli(kind: ProviderKind) -> bool {
     !matches!(kind, ProviderKind::Pi | ProviderKind::Omp)
+}
+
+/// Where providers that are other names of one CLI keep the same sessions (upstream
+/// `nativeSessionStoreKey`). `None` when the sessions are the provider's own.
+pub fn shared_session_store(provider: &ResolvedProviderConfig) -> Option<PathBuf> {
+    if provider.kind != ProviderKind::Codex {
+        return None;
+    }
+    let env = |key| provider_env(&provider.env, key).filter(|value| !value.is_empty());
+    let home = env("CODEX_HOME").map(PathBuf::from).or_else(|| {
+        let home = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        Some(
+            home.map_or_else(std::env::home_dir, |home| Some(home.into()))?
+                .join(".codex"),
+        )
+    })?;
+    std::path::absolute(home).ok()
 }
 
 pub async fn list_importable_sessions(

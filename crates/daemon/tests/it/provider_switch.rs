@@ -1,6 +1,10 @@
 //! Moving an agent to another provider: between two configured Claude providers, and to Codex
 //! and back.
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::fake_claude;
 use crate::workspace_rpc::{Client, start};
@@ -213,13 +217,17 @@ impl Fixture {
     }
 
     fn record(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.record_path()).unwrap()).unwrap()
+    }
+
+    fn record_path(&self) -> PathBuf {
         let mut pending = vec![self.home.path().join("agents")];
         while let Some(path) = pending.pop() {
             for entry in fs::read_dir(path).unwrap().flatten() {
                 if entry.path().is_dir() {
                     pending.push(entry.path());
                 } else if entry.file_name().to_str() == Some(&format!("{}.json", self.id)) {
-                    return serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+                    return entry.path();
                 }
             }
         }
@@ -344,6 +352,22 @@ async fn a_switch_keeps_the_conversation_and_hands_it_to_the_new_provider() {
     assert_eq!(sent["accepted"], true, "{sent}");
     f.idle_on("second").await;
     assert_eq!(f.prompts("second-cli")[1..], [vec!["next".to_owned()]]);
+
+    // A stopped agent has Claude's controls and modes even when its record names none.
+    let live = f.agent().await;
+    f.daemon.take().unwrap().shutdown().await.unwrap();
+    let mut record = f.record();
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("controls");
+    fields.remove("lastAvailableModes");
+    fields["config"]["model"] = json!("claude-opus-5-5");
+    fs::write(f.record_path(), record.to_string()).unwrap();
+    let daemon = start(f.home.path()).await;
+    f.client = connect(&daemon).await;
+    f.daemon = Some(daemon);
+    let stopped = f.agent().await;
+    assert_eq!(stopped["features"][0]["id"], "fast_mode", "{stopped}");
+    assert_eq!(stopped["availableModes"], live["availableModes"]);
     f.shutdown().await;
 }
 
