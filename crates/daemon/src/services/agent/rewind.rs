@@ -114,22 +114,15 @@ impl Target {
 // Current submissions carry their UUID before the actor processes another command.
 // Older timelines only have the public ID, which need not be a clientMessageId.
 fn reconcile(
-    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    root: &std::path::Path,
     database: &DaemonDatabase,
     scope: &TimelineScope,
     prompts: &mut [ProjectedTimelineRow],
 ) -> Result<(), String> {
-    let record = inner
-        .storage
-        .get(&scope.agent_id)
-        .map_err(io_error_message)?
-        .ok_or("Missing agent record for rewind")?;
-    let session_id =
-        stored_resume_session_id(&record).ok_or("Missing Claude session for rewind")?;
-    let provider = read_claude_provider_for(&inner.paseo_home, &record.provider)?;
-    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
+    let session_id = stored_resume_session_id(record).ok_or("Missing Claude session for rewind")?;
     let history = paseo_agent::read_session_history(
-        &claude_root(&launch.env)?,
+        root,
         &session_id,
         Some(std::path::Path::new(&record.cwd)),
     )
@@ -333,7 +326,13 @@ pub(super) async fn apply(
     record_message_ids(&inner, agent_id, session).await;
     let conversation = mode != AgentRewindMode::Files;
     let scope = TimelineScope::root(agent_id);
-    let service = inner.clone();
+    let stored_at = if claude {
+        let record = load_agent_record(&inner, agent_id).await?;
+        let root = claude_root_of(&inner, &record).await?;
+        Some((record, root))
+    } else {
+        None
+    };
     let target = with_agent_database(inner.paseo_home.clone(), move |database| {
         let timeline = create_sqlite_timeline_backend(database);
         let head = timeline
@@ -345,13 +344,13 @@ pub(super) async fn apply(
         }
         let mut prompts = timeline.prompt_rows(&scope).map_err(|e| e.to_string())?;
         prompts.retain(|p| p.seq_start > head.active_segment_start_seq && !p.row.rejected);
-        if claude
+        if let Some((record, root)) = &stored_at
             && let Some(index) = prompts
                 .iter()
                 .position(|p| p.row.item["messageId"] == message_id)
             && prompts[index].row.provider_message_id.is_none()
         {
-            reconcile(&service, database, &scope, &mut prompts[..=index])?;
+            reconcile(record, root, database, &scope, &mut prompts[..=index])?;
         }
         if !claude {
             // A message the provider added itself is recorded with the provider's own id.

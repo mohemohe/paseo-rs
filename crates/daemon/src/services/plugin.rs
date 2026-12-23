@@ -68,6 +68,7 @@ pub(crate) use runtime_controller::worktree::{
 };
 use runtime_controller::{PluginRuntimeController, PluginRuntimeStatus};
 use subscriptions::SubscriptionRelease;
+pub(crate) use supervisor::InstallationCall;
 
 use super::usage::plugin_sources::PluginUsageSource;
 
@@ -227,6 +228,21 @@ impl PluginService {
     ) -> Result<Value, String> {
         self.runtime
             .provider_catalog(plugin_id, provider_id, options)
+            .await
+    }
+
+    /// `reports` gets the output of an update while it runs.
+    pub(crate) async fn provider_installation(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        call: InstallationCall,
+        request: Value,
+        timeout: std::time::Duration,
+        reports: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value, String> {
+        self.runtime
+            .provider_installation(plugin_id, provider_id, call, request, timeout, reports)
             .await
     }
 

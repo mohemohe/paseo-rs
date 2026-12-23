@@ -61,7 +61,14 @@ pub struct ProviderLaunchSpec {
 
 /// Upstream `LaunchWrapUnsupportedError`. Running without the wrap would drop a sandbox.
 pub fn launch_wrap_unsupported(provider_id: &str) -> String {
-    format!("Provider '{provider_id}' cannot run a session behind a launch wrap")
+    format!("Provider '{provider_id}'{NO_LAUNCH_WRAP}")
+}
+
+const NO_LAUNCH_WRAP: &str = " cannot run a session behind a launch wrap";
+
+/// Whether a session did not start because of [`launch_wrap_unsupported`].
+pub fn is_launch_wrap_unsupported(error: &str) -> bool {
+    error.ends_with(NO_LAUNCH_WRAP)
 }
 
 /// The command that starts `executable` behind `wrap`.

@@ -255,3 +255,113 @@ async fn node_plugins_change_the_launch_of_an_agent() {
     let node = "import { existsSync } from \"node:fs\";\nexistsSync(\".\");";
     plugins_change_the_launch(&FIRST.replace("// NODE", node)).await;
 }
+
+#[tokio::test]
+async fn history_is_read_where_a_plugin_moved_it() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let claude = fake_claude::find().unwrap();
+    let config = json!({
+        "version": 1,
+        "pluginsEnabled": true,
+        "agents": {"providers": {"claude": {
+            "command": [claude],
+            "env": {"CLAUDE_CONFIG_DIR": home.path().join("claude")},
+        }}}
+    });
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let moved = home.path().join("moved");
+    let code = r#"
+export default function contribute(server) {
+    server.addHook("agent.open.before", ({ request }) => {
+        const folder = request.purpose === "history" ? "MOVED/history" : "MOVED";
+        return { ...request, env: { ...request.env, CLAUDE_CONFIG_DIR: folder } };
+    });
+    return () => {};
+}
+"#
+    .replace("MOVED", moved.to_str().unwrap());
+    install(&mut client, home.path(), "mover", &code).await;
+    let create = json!({
+        "type": "agent.create.request", "initialPrompt": "first",
+        "config": {"provider": "claude", "cwd": cwd.path()},
+        "env": {"PASEO_FAKE_CLAUDE_SCRIPT": "stream"}
+    });
+    let reply = client.request(create, "agent.create.response").await;
+    let id = reply["agent"]["id"].clone();
+    let timeline = json!({"type": "fetch_agent_timeline_request", "agentId": id,
+        "direction": "tail", "projection": "projected"});
+    let fetch = json!({"type": "fetch_agent_request", "agentId": id});
+    let mut prompt = None;
+    while prompt.is_none() {
+        let page = client
+            .request(timeline.clone(), "fetch_agent_timeline_response")
+            .await;
+        let agent = client.request(fetch.clone(), "fetch_agent_response").await["agent"].clone();
+        let entries = page["entries"].as_array().unwrap();
+        let sent = entries
+            .iter()
+            .find(|entry| entry["item"]["type"] == "user_message");
+        if agent["status"] == "idle"
+            && let Some(session) = agent["persistence"]["sessionId"].as_str()
+        {
+            prompt = sent.map(|sent| (sent["item"]["messageId"].clone(), session.to_owned()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (message, session) = prompt.unwrap();
+    // Somebody went on with the conversation in the CLI.
+    let transcript = [
+        json!({"type": "user", "cwd": cwd.path(), "sessionId": session, "uuid": message,
+            "message": {"role": "user", "content": "first"}}),
+        json!({"type": "assistant", "uuid": "reply", "message": {"id": "msg-1",
+            "role": "assistant", "content": [{"type": "text", "text": "done"}]}}),
+        json!({"type": "user", "uuid": "next", "timestamp": "2025-01-01T00:00:00.000Z",
+            "message": {"role": "user", "content": "from the CLI"}}),
+    ];
+    let folder = paseo_agent::claude_project_dir(&moved, cwd.path());
+    fs::create_dir_all(&folder).unwrap();
+    let lines = transcript.map(|line| line.to_string() + "\n");
+    fs::write(folder.join(format!("{session}.jsonl")), lines.concat()).unwrap();
+    let refresh = json!({"type": "refresh_agent_request", "agentId": id});
+    let reply = client.request(refresh, "status").await;
+    assert_eq!(reply["status"], "agent_refreshed", "{reply}");
+    let page = client
+        .request(timeline.clone(), "fetch_agent_timeline_response")
+        .await;
+    let shows_all = |page: &Value| {
+        let shown = page["entries"].as_array().unwrap().iter();
+        let mut texts = shown.map(|entry| entry["item"]["text"].as_str());
+        texts.any(|text| text == Some("from the CLI"))
+    };
+    assert!(shows_all(&page), "{page}");
+    let archive = json!({"type": "archive_agent_request", "agentId": id});
+    client.request(archive, "agent_archived").await;
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    // Without a timeline of its own, an agent that does not run shows what the provider has.
+    for name in ["paseo.db", "paseo.db-wal", "paseo.db-shm"] {
+        let _ = fs::remove_file(home.path().join(name));
+    }
+    fs::create_dir(moved.join("history")).unwrap();
+    fs::rename(moved.join("projects"), moved.join("history/projects")).unwrap();
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let mut page = Value::Null;
+    for _ in 0..100 {
+        page = client
+            .request(timeline.clone(), "fetch_agent_timeline_response")
+            .await;
+        if shows_all(&page) {
+            break;
+        }
+        // The plugin is still starting.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(shows_all(&page), "{page}");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

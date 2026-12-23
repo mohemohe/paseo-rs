@@ -196,7 +196,11 @@ async fn open_source(
     }
     if provider.kind == ProviderKind::Claude {
         let provider = claude_provider_for(inner, &provider.id).await?;
-        let launch = resolve_claude_launch(inner, &provider, launch_env)?;
+        let env = match archived {
+            Some(record) => Some(paseo_mcp::provider_env(inner, record).await?),
+            None => None,
+        };
+        let launch = resolve_claude_launch(inner, &provider, env.as_ref())?;
         let root = claude_root(&launch.env)?;
         if archived.is_none() {
             tokio::task::spawn_blocking(move || {

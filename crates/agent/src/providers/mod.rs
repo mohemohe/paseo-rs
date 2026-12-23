@@ -51,7 +51,7 @@ pub use plugin::{
 };
 pub use session::{
     ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,
-    ProviderSession, StoredPrompt, launch_wrap_unsupported,
+    ProviderSession, StoredPrompt, is_launch_wrap_unsupported, launch_wrap_unsupported,
 };
 
 /// Discover models and modes for any non-Claude provider.

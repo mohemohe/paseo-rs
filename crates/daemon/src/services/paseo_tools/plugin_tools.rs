@@ -94,6 +94,7 @@ impl PluginLaunch {
 fn facts(
     record: &StoredAgentRecord,
     reason: &'static str,
+    purpose: &'static str,
     capabilities: SessionCapabilities,
     launch: AgentLaunch,
 ) -> AgentOpenRequest {
@@ -103,7 +104,7 @@ fn facts(
         provider: record.provider.clone(),
         cwd: record.cwd.clone(),
         reason,
-        purpose: "interactive",
+        purpose,
         title: record.title.as_option().cloned(),
         background: record.background.unwrap_or_default(),
         labels: record.labels.clone(),
@@ -290,7 +291,7 @@ impl Registry {
             .clone();
         let mut guard = slot.lock().await;
         let mut session = Session {
-            facts: facts(record, reason, capabilities, base.launch),
+            facts: facts(record, reason, "interactive", capabilities, base.launch),
             attachments: vec![],
             tools: vec![],
             launched: None,
@@ -311,6 +312,56 @@ impl Registry {
                 Err(error)
             }
         }
+    }
+
+    /// The environment that an agent's provider has, or would have, for reading what the
+    /// provider stored.
+    pub(in crate::services) async fn env(
+        &self,
+        record: &StoredAgentRecord,
+        disabled_tools: Vec<String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let base = PluginLaunch::without_plugins(record).launch;
+        let Some(service) = self.service.upgrade() else {
+            return Ok(base.env);
+        };
+        service.required_plugins_ready().await?;
+        let slot = self
+            .sessions
+            .lock()
+            .await
+            .entry(record.id.clone())
+            .or_default()
+            .clone();
+        let guard = slot.lock().await;
+        if let Some(launched) = guard.as_ref().and_then(|session| session.launched.as_ref()) {
+            return Ok(launched.launch.env.clone());
+        }
+        let providers = service.agent_tool_providers();
+        if providers.is_empty() {
+            return Ok(base.env);
+        }
+        let capabilities = SessionCapabilities {
+            disabled_tools,
+            ..Default::default()
+        };
+        // Upstream `resolveResumePurpose`: what can still run is opened to run.
+        let archived = record.archived_at.as_option().is_some();
+        let purpose = if archived || !std::path::Path::new(&record.cwd).exists() {
+            "history"
+        } else {
+            "interactive"
+        };
+        let mut session = Session {
+            facts: facts(record, "resume", purpose, capabilities, base),
+            attachments: vec![],
+            tools: vec![],
+            launched: None,
+        };
+        let opened = session.sync(&service, providers, false).await;
+        service.detach_agent_tools(&record.id).await;
+        opened?;
+        Ok(session.launch()?.launch.env)
     }
 
     pub(in crate::services) async fn detach(&self, id: &str) {
@@ -364,7 +415,7 @@ impl Registry {
                     launch,
                     ..
                 } = session.facts.clone();
-                session.facts = facts(&record, "refresh", capabilities, launch);
+                session.facts = facts(&record, "refresh", "interactive", capabilities, launch);
             } else {
                 session.facts.reason = "refresh";
             }

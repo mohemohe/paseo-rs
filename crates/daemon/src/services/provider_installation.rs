@@ -9,6 +9,7 @@ use paseo_agent::ClaudeCliLocator;
 use paseo_agent::providers::{ProviderKind, locate_executable};
 use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::workspace_provisioning::expand_tilde;
+use paseo_plugin_runtime::PluginProviderInstallationMetadata;
 use paseo_protocol::{
     ProviderInstallation, ProviderInstallationInspection as Inspection,
     ProviderInstallationUpdate as Update, ProviderInstallationUpdateCheck as Check,
@@ -21,12 +22,13 @@ use paseo_protocol::{
     SessionOutboundMessage, WSOutboundMessage, encode_ws_outbound,
 };
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::agent::AgentService;
+use super::plugin::{InstallationCall, PluginService};
 use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
 
 const SHORT_TTL: Duration = Duration::from_secs(30);
@@ -34,6 +36,10 @@ const CHECK_TTL: Duration = Duration::from_secs(3600);
 const OUTPUT_LIMIT: usize = 65_536;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const OMP_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const PLUGIN_INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
+const PLUGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
+/// An update runs until it is done. The supervisor wants a deadline, so this one is a year.
+const NO_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const CODEX_RELEASE_API: &str = "https://api.github.com/repos/openai/codex/releases/latest";
 const CODEX_RELEASE_PAGE: &str = "https://github.com/openai/codex/releases/latest";
 const PI_RELEASE_API: &str = "https://pi.dev/api/latest-version";
@@ -223,6 +229,115 @@ fn exit_message(line: &str, status: ExitStatus) -> String {
     }
 }
 
+/// The installation of a provider that a plugin contributes. The plugin answers for it.
+pub(crate) struct PluginInstallation {
+    pub(crate) service: Arc<PluginService>,
+    pub(crate) plugin_id: String,
+    pub(crate) provider_id: String,
+    pub(crate) metadata: PluginProviderInstallationMetadata,
+    /// The command it runs, and whether that was found.
+    pub(crate) launch: Option<Value>,
+}
+
+impl PluginInstallation {
+    fn updates(&self) -> bool {
+        self.metadata.has_update == Some(true)
+    }
+
+    async fn call(
+        &self,
+        call: InstallationCall,
+        installed: Option<&str>,
+        timeout: Duration,
+        reports: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value, String> {
+        let mut request = json!({});
+        if let Some(launch) = &self.launch {
+            request["launch"] = launch.clone();
+        }
+        if let Some(version) = installed {
+            request["installedVersion"] = json!(version);
+        }
+        let (plugin, provider) = (&self.plugin_id, &self.provider_id);
+        self.service
+            .provider_installation(plugin, provider, call, request, timeout, reports)
+            .await
+    }
+
+    async fn inspect(&self, caches: &ReadCaches, refresh: bool) -> Option<Inspection> {
+        if !self.metadata.has_inspect {
+            return None;
+        }
+        let requested = Instant::now();
+        let mut cache = caches.plugin_inspection.lock().await;
+        if let Some(entry) = cache
+            .as_ref()
+            .filter(|entry| entry.fresh(&self.launch, requested, refresh))
+        {
+            return Some(entry.value.clone());
+        }
+        let answer = self
+            .call(
+                InstallationCall::Inspect,
+                None,
+                PLUGIN_INSPECT_TIMEOUT,
+                None,
+            )
+            .await;
+        let value = parsed(answer).unwrap_or_else(|message| Inspection::Error { message });
+        *cache = Some(Cached {
+            key: self.launch.clone(),
+            value: value.clone(),
+            settled: Instant::now(),
+            ttl: SHORT_TTL,
+        });
+        Some(value)
+    }
+
+    async fn check(&self, caches: &ReadCaches, refresh: bool) -> Check {
+        let version = match self.inspect(caches, refresh).await {
+            Some(Inspection::NotInstalled) => return unknown("Not installed"),
+            Some(Inspection::Error { message }) => return Check::Error { message },
+            Some(Inspection::Installed { version }) => version,
+            None => None,
+        };
+        let requested = Instant::now();
+        let mut cache = caches.plugin_check.lock().await;
+        let key = (self.launch.clone(), version);
+        if let Some(entry) = cache
+            .as_ref()
+            .filter(|entry| entry.fresh(&key, requested, refresh))
+        {
+            return entry.value.clone();
+        }
+        let call = InstallationCall::CheckUpdates;
+        let answer = self
+            .call(call, key.1.as_deref(), PLUGIN_CHECK_TIMEOUT, None)
+            .await;
+        let value = parsed(answer).unwrap_or_else(|message| Check::Error { message });
+        *cache = Some(Cached {
+            key,
+            ttl: check_ttl(&value),
+            value: value.clone(),
+            settled: Instant::now(),
+        });
+        value
+    }
+}
+
+fn parsed<T: serde::de::DeserializeOwned>(answer: Result<Value, String>) -> Result<T, String> {
+    serde_json::from_value(answer?).map_err(|error| error.to_string())
+}
+
+/// An answer that says nothing is asked for again soon.
+fn check_ttl(check: &Check) -> Duration {
+    if matches!(check, Check::Current | Check::Available { .. }) {
+        CHECK_TTL
+    } else {
+        SHORT_TTL
+    }
+}
+
 struct Cached<K, V> {
     key: K,
     value: V,
@@ -241,11 +356,15 @@ impl<K: PartialEq, V> Cached<K, V> {
 type ReleaseFetcher = dyn Fn(&str) -> Result<String, String> + Send + Sync;
 type InspectionCache = Cached<ProviderCommand, (Inspection, Option<PathBuf>)>;
 type CheckCache = Cached<(ProviderCommand, String), Check>;
+type PluginInspectionCache = Cached<Option<Value>, Inspection>;
+type PluginCheckCache = Cached<(Option<Value>, Option<String>), Check>;
 
 #[derive(Default)]
 struct ReadCaches {
     inspection: Mutex<Option<InspectionCache>>,
     check: Mutex<Option<CheckCache>>,
+    plugin_inspection: Mutex<Option<PluginInspectionCache>>,
+    plugin_check: Mutex<Option<PluginCheckCache>>,
 }
 
 #[derive(Default)]
@@ -367,10 +486,14 @@ impl ProviderInstallationService {
         agent: &AgentService,
         provider: &str,
     ) -> Result<Option<Update>, String> {
-        let updates = agent
-            .resolved_provider(provider)
-            .await?
-            .is_some_and(|resolved| CliDef::of(resolved.kind).is_some());
+        let plugin = agent.plugin_installation(provider).await?;
+        let updates = match &plugin {
+            Some(plugin) => plugin.updates(),
+            None => agent
+                .resolved_provider(provider)
+                .await?
+                .is_some_and(|resolved| CliDef::of(resolved.kind).is_some()),
+        };
         if !updates {
             return Ok(None);
         }
@@ -396,7 +519,10 @@ impl ProviderInstallationService {
         let name = provider.to_owned();
         let task = tokio::spawn(async move {
             progress(observers, &name, &start, None).await;
-            let result = service.run_command(&agent, &name).await;
+            let result = match plugin {
+                Some(plugin) => service.run_plugin(&name, &plugin).await,
+                None => service.run_command(&agent, &name).await.map(Some),
+            };
             agent.refresh_known_providers().await;
             service.settle(&name, result).await;
         });
@@ -539,7 +665,7 @@ impl ProviderInstallationService {
         }
     }
 
-    async fn settle(&self, provider: &str, result: Result<String, String>) {
+    async fn settle(&self, provider: &str, result: Result<Option<String>, String>) {
         let mut registry = self.registry.lock().await;
         if result.is_ok() {
             // An in-flight read can finish against its old cache without restoring stale data.
@@ -558,7 +684,7 @@ impl ProviderInstallationService {
                 id,
                 started_at,
                 finished_at,
-                message: Some(message),
+                message,
             },
             Err(message) => Operation::Failed {
                 id,
@@ -568,6 +694,38 @@ impl ProviderInstallationService {
             },
         };
         progress(observers, provider, &update.operation, None).await;
+    }
+
+    /// Lets a plugin update its provider, for as long as that takes.
+    async fn run_plugin(
+        &self,
+        provider: &str,
+        plugin: &PluginInstallation,
+    ) -> Result<Option<String>, String> {
+        let show = async |report: Value| {
+            if let Ok(Output { r#type, text }) = serde_json::from_value(report) {
+                self.report(provider, r#type, text).await;
+            }
+        };
+        let (sender, mut reports) = mpsc::unbounded_channel();
+        let update = plugin.call(InstallationCall::Update, None, NO_TIMEOUT, Some(sender));
+        tokio::pin!(update);
+        let answer = loop {
+            tokio::select! {
+                biased;
+                Some(report) = reports.recv() => show(report).await,
+                answer = &mut update => break answer?,
+            }
+        };
+        while let Ok(report) = reports.try_recv() {
+            show(report).await;
+        }
+        let message = answer["message"].as_str().map(str::to_owned);
+        if answer["status"] == "succeeded" {
+            Ok(message)
+        } else {
+            Err(message.unwrap_or_else(|| format!("Provider {provider} did not update")))
+        }
     }
 
     /// Run the CLI's own updater. `Ok` is the message for a finished update.
@@ -761,6 +919,15 @@ impl ProviderInstallationService {
         provider: &str,
         refresh: bool,
     ) -> Result<Option<ProviderInstallation>, String> {
+        if let Some(plugin) = agent.plugin_installation(provider).await? {
+            let caches = self.read_caches(provider, refresh).await;
+            return Ok(Some(ProviderInstallation {
+                install_url: plugin.metadata.install_url.clone(),
+                update_url: plugin.metadata.update_url.clone(),
+                can_update: plugin.updates().then_some(true),
+                inspection: plugin.inspect(&caches, refresh).await,
+            }));
+        }
         let Some(command) = agent.installation_command(provider).await? else {
             return Ok(None);
         };
@@ -850,6 +1017,13 @@ impl ProviderInstallationService {
         provider: &str,
         refresh: bool,
     ) -> Result<Option<Check>, String> {
+        if let Some(plugin) = agent.plugin_installation(provider).await? {
+            if !plugin.metadata.has_check_for_updates {
+                return Ok(None);
+            }
+            let caches = self.read_caches(provider, refresh).await;
+            return Ok(Some(plugin.check(&caches, refresh).await));
+        }
         let Some(command) = agent.installation_command(provider).await? else {
             return Ok(None);
         };
@@ -899,16 +1073,11 @@ impl ProviderInstallationService {
                     .map_err(|error| error.to_string())?;
             release_check(&key.1, release)
         };
-        let ttl = if matches!(value, Check::Current | Check::Available { .. }) {
-            CHECK_TTL
-        } else {
-            SHORT_TTL
-        };
         *cache = Some(Cached {
             key,
+            ttl: check_ttl(&value),
             value: value.clone(),
             settled: Instant::now(),
-            ttl,
         });
         Ok(Some(value))
     }

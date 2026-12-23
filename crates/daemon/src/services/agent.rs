@@ -1535,7 +1535,8 @@ impl AgentService {
                         .await;
                     }
                     Err(error) => {
-                        self.send_legacy_create_error(ctx, &request_id, error, "unknown")
+                        let code = create_error_code(&error);
+                        self.send_legacy_create_error(ctx, &request_id, error, code)
                             .await
                     }
                 }
@@ -1553,7 +1554,8 @@ impl AgentService {
         match reply {
             AgentCreateReplyKind::Modern => self.send_create_error(ctx, request_id, error).await,
             AgentCreateReplyKind::Legacy => {
-                self.send_legacy_create_error(ctx, request_id, error, "unknown")
+                let code = create_error_code(&error);
+                self.send_legacy_create_error(ctx, request_id, error, code)
                     .await;
             }
         }
@@ -5367,7 +5369,6 @@ async fn resume_agent_session(
     .await;
     let (spec, settings, version) = launch
         .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
-    let root = claude_root(&spec.env);
     let mut session = ProviderSession::wrap_claude(
         record.provider.clone(),
         Box::pin(paseo_mcp::start(
@@ -5393,7 +5394,7 @@ async fn resume_agent_session(
         })?;
 
     if resuming {
-        resume::hydrate_from_root(&inner, &record, root)
+        resume::hydrate_timeline(&inner, &record)
             .await
             .map_err(|error| AgentResumeError::new(Reason::Storage, error).resuming(true))?;
     }
@@ -6893,6 +6894,14 @@ fn merge_claude_provider(
     merged
 }
 
+fn create_error_code(error: &str) -> &'static str {
+    if paseo_agent::providers::is_launch_wrap_unsupported(error) {
+        "launch_wrap_unsupported"
+    } else {
+        "unknown"
+    }
+}
+
 async fn is_claude_record(inner: &AgentServiceInner, record: &StoredAgentRecord) -> bool {
     if record.provider == "claude" {
         return true;
@@ -7078,6 +7087,16 @@ async fn launch_non_claude(
     let mut session = ProviderSession::start_non_claude(spec).await?;
     session.set_image_store(config::provider_image_store(&inner.paseo_home));
     Ok(session)
+}
+
+/// Where Claude keeps the conversations of an agent. Its plugins can move that.
+async fn claude_root_of(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+) -> Result<PathBuf, String> {
+    let provider = claude_provider_for(inner, &record.provider).await?;
+    let env = paseo_mcp::provider_env(inner, record).await?;
+    claude_root(&resolve_claude_launch(inner, &provider, Some(&env))?.env)
 }
 
 fn claude_root(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {

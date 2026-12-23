@@ -823,3 +823,94 @@ async fn a_provider_rewinds_archives_and_lists_commands_for_a_draft() {
     drop(client);
     daemon.shutdown().await.unwrap();
 }
+
+const INSTALLATION: &str = r#"
+import { runAcpProvider } from "@getpaseo/plugin/server/acp";
+export default function contribute(server) {
+  const provider = runAcpProvider({
+    id: "example-acp",
+    label: "Example ACP",
+    command: ["example-acp", "--stdio"],
+  });
+  let version = "1.0";
+  server.registerProvider({ ...provider, installation: {
+    installUrl: "https://example.com/install",
+    async inspect({ launch, signal }) {
+      if (signal.aborted || !launch.args.includes("--stdio")) throw new Error("no launch");
+      return launch.resolved ? { status: "installed", version } : { status: "not_installed" };
+    },
+    async checkForUpdates({ installedVersion }) {
+      if (installedVersion === "2.0") return { status: "current" };
+      return { status: "available", versions: ["2.0"] };
+    },
+    async update({ report }) {
+      if (version === "2.0") throw new Error("Nothing to do");
+      report({ type: "stdout", text: "Downloading\n" });
+      report({ type: "unknown", text: "?" });
+      await new Promise((done) => setTimeout(done, 20));
+      report({ type: "message", text: "Installing\n" });
+      version = "2.0";
+      return { status: "succeeded", message: "Now 2.0" };
+    },
+  } });
+  return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn a_plugin_tells_of_the_installation_and_updates_its_provider() {
+    let fixture = Fixture::new(true);
+    let source = fixture.home.path().join("acp-example/index.server.ts");
+    fs::write(source, INSTALLATION).unwrap();
+    let daemon = start(fixture.home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, true).await;
+    wait_for_plugin(&mut client).await;
+    let ask = async |client: &mut Client, operation: &str| {
+        let operation = format!("provider.installation.{operation}");
+        let request = json!({"type": format!("{operation}.request"), "provider": "example-acp"});
+        let response = format!("{operation}.response");
+        client.request(request, &response).await
+    };
+    let reply = ask(&mut client, "inspect").await;
+    let expected = json!({
+        "installUrl": "https://example.com/install",
+        "inspection": {"status": "installed", "version": "1.0"},
+        "canUpdate": true,
+    });
+    assert_eq!(reply["installation"], expected, "{reply}");
+    let reply = ask(&mut client, "check_updates").await;
+    let expected = json!({"status": "available", "versions": ["2.0"]});
+    assert_eq!(reply["updateCheck"], expected, "{reply}");
+
+    for (status, message, output) in [
+        (
+            "succeeded",
+            "Now 2.0",
+            json!([{"type": "stdout", "text": "Downloading\n"},
+                {"type": "message", "text": "Installing\n"}]),
+        ),
+        ("failed", "Nothing to do", json!([])),
+    ] {
+        let reply = ask(&mut client, "update").await;
+        assert_eq!(reply["update"]["operation"]["status"], "running", "{reply}");
+        let update = loop {
+            let reply = ask(&mut client, "update.subscribe").await;
+            if reply["update"]["operation"]["status"] != "running" {
+                break reply["update"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(update["operation"]["status"], status, "{update}");
+        assert_eq!(update["operation"]["message"], message, "{update}");
+        assert_eq!(update["output"], output, "{update}");
+        // The version is read again after an update.
+        let reply = ask(&mut client, "check_updates").await;
+        assert_eq!(
+            reply["updateCheck"],
+            json!({"status": "current"}),
+            "{reply}"
+        );
+    }
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

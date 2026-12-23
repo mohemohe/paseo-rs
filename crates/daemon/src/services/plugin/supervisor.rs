@@ -207,12 +207,23 @@ struct Request {
     method: String,
     command: Box<PluginHostCommand>,
     events: Option<Events>,
+    /// Gets what the plugin reports before it answers.
+    reports: Option<mpsc::UnboundedSender<Value>>,
     deadline: Instant,
     reply: oneshot::Sender<Reply>,
 }
 
+/// What the daemon asks a plugin about the installation of its provider.
+#[derive(Clone, Copy)]
+pub(crate) enum InstallationCall {
+    Inspect,
+    CheckUpdates,
+    Update,
+}
+
 enum Cancellation {
     Hook,
+    Installation,
     Worktree,
 }
 
@@ -220,6 +231,7 @@ struct Pending {
     cancellation: Option<Cancellation>,
     method: String,
     deadline: Instant,
+    reports: Option<mpsc::UnboundedSender<Value>>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -375,6 +387,7 @@ impl Process {
         method: &str,
         build: impl FnOnce(u64) -> PluginHostCommand,
         timeout: Duration,
+        reports: Option<mpsc::UnboundedSender<Value>>,
     ) -> Result<Value, String> {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = oneshot::channel();
@@ -390,6 +403,7 @@ impl Process {
                     method: method.to_owned(),
                     command: Box::new(build(request_id)),
                     events: None,
+                    reports,
                     deadline: Instant::now() + timeout,
                     reply,
                 }))
@@ -400,6 +414,7 @@ impl Process {
             Ok(Reply::Rpc(Ok(PluginOutput::Binary(_)))) => {
                 Err("expected JSON provider result".into())
             }
+            Ok(Reply::Rpc(Err(PluginError::RpcHandler { message, .. }))) => Err(message),
             Ok(Reply::Rpc(Err(error))) => Err(error.to_string()),
             Ok(Reply::Error(message)) => Err(message),
             Ok(Reply::Stopped) | Err(_) => Err(format!("Plugin stopped: {id}")),
@@ -423,6 +438,7 @@ impl Process {
                 request,
             },
             timeout,
+            None,
         )
         .await
     }
@@ -444,8 +460,45 @@ impl Process {
                 options,
             },
             timeout,
+            None,
         )
         .await
+    }
+
+    pub(super) async fn provider_installation(
+        &self,
+        id: &str,
+        provider_id: &str,
+        call: InstallationCall,
+        request: Value,
+        timeout: Duration,
+        reports: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value, String> {
+        let provider_id = provider_id.to_owned();
+        let method = match call {
+            InstallationCall::Inspect => "provider.installation.inspect",
+            InstallationCall::CheckUpdates => "provider.installation.check_updates",
+            InstallationCall::Update => "provider.installation.update",
+        };
+        let build = move |request_id| match call {
+            InstallationCall::Inspect => PluginHostCommand::ProviderInstallationInspect {
+                request_id,
+                provider_id,
+                request,
+            },
+            InstallationCall::CheckUpdates => PluginHostCommand::ProviderInstallationCheckUpdates {
+                request_id,
+                provider_id,
+                request,
+            },
+            InstallationCall::Update => PluginHostCommand::ProviderInstallationUpdate {
+                request_id,
+                provider_id,
+                request,
+            },
+        };
+        self.provider_command(id, method, build, timeout, reports)
+            .await
     }
 
     /// Connects to a provider for one agent session. Dropping the connection's inputs, or this
@@ -521,6 +574,7 @@ impl Process {
                 scope,
             },
             timeout,
+            None,
         )
         .await
     }
@@ -542,6 +596,7 @@ impl Process {
                 input,
             },
             timeout,
+            None,
         )
         .await
     }
@@ -609,6 +664,7 @@ impl Process {
                 method: method.into(),
                 command: Box::new(command),
                 events: None,
+                reports: None,
                 deadline: Instant::now() + timeout,
                 reply,
             }))
@@ -695,6 +751,7 @@ impl Process {
                     .into(),
                     command: Box::new(command),
                     events: None,
+                    reports: None,
                     deadline: Instant::now() + timeout,
                     reply,
                 }))
@@ -787,6 +844,7 @@ impl Process {
                         }
                     }),
                     events,
+                    reports: None,
                     deadline: Instant::now() + timeout,
                     reply,
                 }))
@@ -1202,6 +1260,9 @@ impl Supervisor {
                         if let Some(kind) = call.cancellation {
                             let _ = commands.send(match kind {
                                 Cancellation::Hook => PluginHostCommand::HookCancel { request_id: id },
+                                Cancellation::Installation => {
+                                    PluginHostCommand::ProviderInstallationCancel { request_id: id }
+                                }
                                 Cancellation::Worktree => PluginHostCommand::WorktreeCancel { request_id: id },
                             });
                         }
@@ -1379,7 +1440,11 @@ impl Supervisor {
                             reason = Some(error.to_string());
                             break;
                         }
-                        Some(PluginHostEvent::ProviderInstallationReport { .. }) => {}
+                        Some(PluginHostEvent::ProviderInstallationReport { request_id, report }) => {
+                            if let Some(reports) = pending.get(&request_id).and_then(|call| call.reports.as_ref()) {
+                                let _ = reports.send(report);
+                            }
+                        }
                         Some(PluginHostEvent::ProviderConnected { connection_id, version, capabilities }) => {
                             let connecting = links
                                 .get_mut(&connection_id)
@@ -1505,7 +1570,7 @@ impl Supervisor {
                         })));
                         continue;
                     }
-                    let Request { request_id, method, command, events, deadline, reply, .. } = call;
+                    let Request { request_id, method, command, events, reports, deadline, reply, .. } = call;
                     let cancellation = match &*command {
                         PluginHostCommand::AgentToolCall { .. } |
                         PluginHostCommand::AgentOpen { .. } | PluginHostCommand::AgentToolDetach { .. } |
@@ -1513,11 +1578,16 @@ impl Supervisor {
                         PluginHostCommand::WorktreeCreate { .. }
                         | PluginHostCommand::WorktreeRemove { .. }
                         | PluginHostCommand::WorktreeRestore { .. } => Some(Cancellation::Worktree),
+                        PluginHostCommand::ProviderInstallationInspect { .. }
+                        | PluginHostCommand::ProviderInstallationCheckUpdates { .. }
+                        | PluginHostCommand::ProviderInstallationUpdate { .. } => {
+                            Some(Cancellation::Installation)
+                        }
                         _ => None,
                     };
                     pending.insert(request_id, Pending {
                         cancellation,
-                        method, deadline, reply,
+                        method, deadline, reports, reply,
                     });
                     if let Some(events) = events {
                         // Install the route before sending. The session drains

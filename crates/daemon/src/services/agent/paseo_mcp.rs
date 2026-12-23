@@ -47,6 +47,20 @@ pub(super) async fn open(
     mcp.plugin_tools.open(record, reason, capabilities).await
 }
 
+/// The environment that an agent's provider has, or would have, to read what it stored.
+pub(super) async fn provider_env(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+) -> Result<BTreeMap<String, String>, String> {
+    let Some(mcp) = inner.paseo_mcp.get() else {
+        return Ok(record.launch_env.clone().unwrap_or_default());
+    };
+    let disabled = mcp.config().paseo_catalog(&agent_scope(record)).await.1;
+    mcp.plugin_tools
+        .env(record, disabled.unwrap_or_default())
+        .await
+}
+
 /// Whether the plugins changed in a way that only a new launch of the agent's provider shows.
 pub(super) async fn launch_is_stale(inner: &AgentServiceInner, agent_id: &str) -> bool {
     match inner.paseo_mcp.get() {

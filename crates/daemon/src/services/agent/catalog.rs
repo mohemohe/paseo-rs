@@ -21,7 +21,7 @@ use paseo_protocol::{
 };
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
-use crate::services::provider_installation::ProviderCommand;
+use crate::services::provider_installation::{PluginInstallation, ProviderCommand};
 
 const CLAUDE_PROVIDER: &str = "claude";
 const CLAUDE_LABEL: &str = "Claude";
@@ -721,6 +721,38 @@ impl CatalogTarget {
 }
 
 impl AgentService {
+    /// What the plugin that contributes a provider can tell of its installation.
+    pub(crate) async fn plugin_installation(
+        &self,
+        id: &str,
+    ) -> Result<Option<PluginInstallation>, String> {
+        let Some(service) = self.inner.plugin.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(None);
+        };
+        let providers = super::plugin_providers(&self.inner).await?;
+        let provider = providers.into_iter().find(|found| found.config.id == id);
+        Ok(provider.and_then(|provider| {
+            let config = provider.config;
+            let launch = config.program().map(|program| {
+                let found =
+                    paseo_agent::providers::locate_executable(program.as_ref(), &config.env);
+                serde_json::json!({
+                    "resolved": found.is_ok(),
+                    "command": found.unwrap_or_else(|_| program.into()),
+                    "args": config.args(),
+                    "env": paseo_agent::login_shell::launch_env(config.env.clone()),
+                })
+            });
+            Some(PluginInstallation {
+                service,
+                plugin_id: provider.plugin_id,
+                metadata: provider.metadata.installation?,
+                provider_id: config.id,
+                launch,
+            })
+        }))
+    }
+
     /// The CLI a configured provider runs. `None` for an unknown provider.
     pub(crate) async fn installation_command(
         &self,

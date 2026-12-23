@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use super::paseo::PaseoDelivery;
 use super::subscriptions::Events;
-use super::supervisor::{Host, Process};
+use super::supervisor::{Host, InstallationCall, Process};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 use crate::services::usage::plugin_sources::PluginUsageSource;
 
@@ -999,6 +999,21 @@ impl PluginRuntimeController {
         let process = self.provider_process(plugin_id)?;
         process
             .provider_catalog(plugin_id, provider_id, options, self.rpc_timeout)
+            .await
+    }
+
+    pub(crate) async fn provider_installation(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        call: InstallationCall,
+        request: Value,
+        timeout: Duration,
+        reports: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .provider_installation(plugin_id, provider_id, call, request, timeout, reports)
             .await
     }
 

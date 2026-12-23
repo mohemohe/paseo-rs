@@ -2665,33 +2665,37 @@ async function handleProviderMessage(command) {
     const provider = providers.get(command.provider_id);
     const installation = provider?.installation;
     const requestId = command.request_id;
+    const controller = new AbortController();
+    pendingHostRequests.set(`install:${requestId}`, { controller });
+    const context = { ...command.request, signal: controller.signal };
+    let settled = false;
     try {
       if (command.type === "provider.installation.inspect") {
         if (!installation || typeof installation.inspect !== "function")
           throw new Error(`Provider has no inspect capability: ${command.provider_id}`);
-        sendResult(requestId, ProviderInspectionSchema.parse(await installation.inspect(command.request)));
+        sendResult(requestId, ProviderInspectionSchema.parse(await installation.inspect(context)));
       } else if (command.type === "provider.installation.check_updates") {
         if (!installation || typeof installation.checkForUpdates !== "function")
           throw new Error(`Provider has no checkForUpdates capability: ${command.provider_id}`);
-        sendResult(requestId, ProviderUpdateCheckSchema.parse(await installation.checkForUpdates(command.request)));
+        sendResult(requestId, ProviderUpdateCheckSchema.parse(await installation.checkForUpdates(context)));
       } else {
         if (!installation || typeof installation.update !== "function")
           throw new Error(`Provider has no update capability: ${command.provider_id}`);
-        const controller = new AbortController();
-        pendingHostRequests.set(`install:${requestId}`, { controller });
         const output = await installation.update({
-          ...command.request,
-          signal: controller.signal,
+          ...context,
           report: (report) => {
-            const parsed = ProviderUpdateReportSchema.parse(report);
-            writeEvent({ type: "providerInstallationReport", request_id: requestId, report: parsed });
+            const parsed = ProviderUpdateReportSchema.safeParse(report);
+            if (settled || !parsed.success) return;
+            writeEvent({ type: "providerInstallationReport", request_id: requestId, report: parsed.data });
           },
         });
-        pendingHostRequests.delete(`install:${requestId}`);
         sendResult(requestId, ProviderUpdateResultSchema.parse(output));
       }
     } catch (error) {
       sendRpcError(requestId, hostError("rpcHandler", { method: command.type, message: errorMessage(error) }));
+    } finally {
+      settled = true;
+      pendingHostRequests.delete(`install:${requestId}`);
     }
     return;
   }

@@ -340,9 +340,7 @@ pub(super) async fn hydrate_timeline(
     if !is_claude_record(inner, record).await {
         return timeline_size(inner, &record.id).await;
     }
-    let provider = claude_provider_for(inner, &record.provider).await?;
-    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
-    hydrate_from_root(inner, record, claude_root(&launch.env)).await
+    hydrate_from_root(inner, record, claude_root_of(inner, record).await).await
 }
 
 pub(super) async fn hydrate_from_root(
@@ -450,6 +448,10 @@ pub(super) async fn stage_history(
             return Ok(history);
         }
         if head.is_some() {
+            return Ok(history);
+        }
+        if rows.is_empty() {
+            // The conversation can still turn up, such as when a plugin that moved it starts.
             return Ok(history);
         }
         let title = rows
@@ -579,9 +581,7 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
     let Some(session_id) = stored_resume_session_id(&record) else {
         return Ok(false);
     };
-    let provider = claude_provider_for(inner, &record.provider).await?;
-    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
-    let root = claude_root(&launch.env)?;
+    let root = claude_root_of(inner, &record).await?;
     let scope = TimelineScope::root(agent_id);
     let cwd = PathBuf::from(&record.cwd);
     let images = super::config::provider_image_store(&inner.paseo_home);

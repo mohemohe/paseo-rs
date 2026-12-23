@@ -211,11 +211,17 @@ impl AgentService {
                 .map(|limit| i64::try_from(limit).unwrap_or(i64::MAX)),
             whole_turns: request.whole_turns == Some(true),
         };
-        let scope = TimelineScope::root(record.id.clone());
-        let page: TimelinePage = with_agent_database(inner.paseo_home.clone(), move |database| {
-            fetch_page(database, &scope, &options)
-        })
-        .await?;
+        let read = async || {
+            let (scope, options) = (TimelineScope::root(record.id.clone()), options.clone());
+            with_agent_database(inner.paseo_home.clone(), move |database| {
+                fetch_page(database, &scope, &options)
+            })
+            .await
+        };
+        let mut page: TimelinePage = read().await?;
+        if page.is_none() && read_provider_history(&inner, &record).await {
+            page = read().await?;
+        }
         Ok(timeline_page_payload(
             ctx, request, direction, snapshot, page,
         ))
@@ -239,6 +245,30 @@ impl AgentService {
             payload: Box::new(payload),
         })
         .await;
+    }
+}
+
+/// Fills the empty timeline of an agent that does not run from what its provider stored.
+async fn read_provider_history(
+    inner: &Arc<AgentServiceInner>,
+    record: &super::StoredAgentRecord,
+) -> bool {
+    if super::stored_resume_session_id(record).is_none()
+        || matches!(live_session(inner, &record.id).await, LiveSession::Open(_))
+    {
+        return false;
+    }
+    let lock = super::agent_lifecycle_lock(inner.clone(), &record.id).await;
+    let guard = lock.lock().await;
+    let read = super::resume::hydrate_timeline(inner, record).await;
+    drop(guard);
+    super::release_agent_lifecycle_lock(inner.clone(), &record.id, &lock).await;
+    match read {
+        Ok(size) => size > 0,
+        Err(error) => {
+            eprintln!("history not read: agent_id={} error={error}", record.id);
+            false
+        }
     }
 }
 
