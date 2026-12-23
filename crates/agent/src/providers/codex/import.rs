@@ -103,10 +103,14 @@ impl Client {
         &self,
         thread: &Value,
         id: &str,
+        provider: &str,
         images: Option<&ProviderImageStore>,
-    ) -> Result<Vec<SessionHistoryEntry>, String> {
+    ) -> Result<(Vec<SessionHistoryEntry>, Vec<ChildHistoryEntry>), String> {
         let items = read_items(&self.rpc, thread, id).await?;
-        Ok(items.iter().flat_map(|row| rows(row, images)).collect())
+        let mut history = subagents::project(&items, images);
+        let children = subagents::read_children(&self.rpc, id, &mut history, images).await;
+        let children = subagents::child_history(provider, children);
+        Ok((history.rows, children))
     }
 }
 
@@ -129,6 +133,21 @@ pub(super) struct ThreadItem {
     times: Option<Value>,
     /// The turn of the item, without its items.
     pub(super) turn: Value,
+}
+
+/// How the last turn of a thread ended (upstream `readLatestTurnStatus`).
+pub(super) async fn last_status(rpc: &JsonRpcProcess, thread: &Value, id: &str) -> Option<String> {
+    let status = |turn: Option<&Value>| turn.and_then(|turn| text(&turn["status"]));
+    if thread["historyMode"] != "paginated" {
+        let thread = read_thread(rpc, id, true).await.ok()?;
+        return status(thread["turns"].as_array()?.last());
+    }
+    let params = json!({
+        "threadId": id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
+    });
+    // Older versions of Codex do not have it.
+    let page = rpc.request("thread/turns/list", params, HISTORY_TIMEOUT);
+    status(page.await.ok()?["data"].as_array()?.first())
 }
 
 /// The thread's items in order. Codex pages them only for a paginated thread.
@@ -257,7 +276,9 @@ pub(crate) async fn read(
     let custom = client.custom.take();
     let result = async {
         let thread = client.thread(handle).await?;
-        let history = client.history(&thread, handle, images).await?;
+        let history = client
+            .history(&thread, handle, &provider.id, images)
+            .await?;
         // Only a resumed thread reports the settings it last ran with.
         let mut params = json!({ "threadId": handle, "excludeTurns": true });
         if let Some(mut custom) = custom {
@@ -274,7 +295,7 @@ pub(crate) async fn read(
     }
     .await;
     client.close().await;
-    let (thread, settings, history) = result?;
+    let (thread, settings, (history, children)) = result?;
     let mut provider_options = serde_json::Map::new();
     if let Some(mode @ ("plan" | "default")) = settings["collaborationMode"]["mode"].as_str() {
         provider_options.insert("plan_mode".to_owned(), json!(mode == "plan"));
@@ -291,10 +312,11 @@ pub(crate) async fn read(
             .filter(|effort| effort != "default"),
         provider_options,
         history,
+        children,
     })
 }
 
-fn rows(row: &ThreadItem, images: Option<&ProviderImageStore>) -> Vec<SessionHistoryEntry> {
+pub(super) fn row_time(row: &ThreadItem) -> Option<String> {
     let (item, turn) = (&row.item, &row.turn);
     let times = row.times.as_ref().unwrap_or(item);
     let turn_time = if item["type"] == "userMessage" {
@@ -302,12 +324,19 @@ fn rows(row: &ThreadItem, images: Option<&ProviderImageStore>) -> Vec<SessionHis
     } else {
         "completedAt"
     };
-    let time = ["startedAtMs", "completedAtMs"]
+    ["startedAtMs", "completedAtMs"]
         .into_iter()
         .find_map(|key| timestamp(&times[key]))
         .or_else(|| timestamp(&turn[turn_time]))
-        .or_else(|| timestamp(&turn["startedAt"]));
-    timeline_items(item, images)
+        .or_else(|| timestamp(&turn["startedAt"]))
+}
+
+pub(super) fn rows(
+    row: &ThreadItem,
+    images: Option<&ProviderImageStore>,
+) -> Vec<SessionHistoryEntry> {
+    let time = row_time(row);
+    timeline_items(&row.item, images)
         .into_iter()
         .map(|item| SessionHistoryEntry::new(time.clone(), item))
         .collect()

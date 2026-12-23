@@ -86,7 +86,7 @@ pub(crate) async fn read(
 ) -> Result<ImportedSession, String> {
     let server = open(provider, cwd).await?;
     if server.is_v2() {
-        let imported = v2::history::read(&server, handle, cwd, images).await;
+        let imported = v2::history::read(&provider.id, &server, handle, cwd, images).await;
         server.close().await;
         return imported
             .map_err(|error| format!("Failed to load OpenCode session {handle}: {error}"));
@@ -96,11 +96,19 @@ pub(crate) async fn read(
     let result = async {
         let session = get(&server, &format!("{path}{query}")).await?;
         let messages = get(&server, &format!("{path}/message{query}")).await?;
-        Ok::<_, String>((session, messages))
+        let shown = active_messages(&session, &messages);
+        let cwd = cwd.to_string_lossy();
+        let target = &server.target;
+        let children = subagents::read(target, &provider.id, handle, &cwd, &shown, images).await;
+        let children = children.unwrap_or_else(|error| {
+            eprintln!("OpenCode did not list the subagents: {error}");
+            Vec::new()
+        });
+        Ok::<_, String>((session, messages, children))
     }
     .await;
     server.close().await;
-    let (session, messages) =
+    let (session, messages, children) =
         result.map_err(|error| format!("Failed to load OpenCode session {handle}: {error}"))?;
     let messages = active_messages(&session, &messages);
     let join =
@@ -128,6 +136,7 @@ pub(crate) async fn read(
         thinking_option_id: None,
         provider_options: serde_json::Map::new(),
         history: history(&provider.id, &messages, images),
+        children: subagents::entries(&provider.id, children),
     })
 }
 
@@ -182,7 +191,7 @@ pub(crate) async fn archive(
     result.map(|_| ())
 }
 
-fn history(
+pub(super) fn history(
     provider: &str,
     messages: &[&Value],
     images: Option<&ProviderImageStore>,

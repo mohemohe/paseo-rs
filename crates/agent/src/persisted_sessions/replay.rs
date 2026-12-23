@@ -13,7 +13,7 @@ pub struct SessionReplay {
     pub children: Vec<ChildHistoryEntry>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChildHistoryEntry {
     pub timestamp: Option<String>,
     pub event: AgentStreamEvent,

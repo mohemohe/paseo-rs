@@ -15,11 +15,13 @@ use super::super::super::common::{mode_changed, timeline_event, turn_canceled, t
 use super::super::super::turn_metrics::{
     Tokens, opencode_session_metrics, opencode_tokens, opencode_turns,
 };
-use super::super::url_encode;
+use super::super::subagents::{child_history, child_row};
+use super::children::{self, Children, Found};
 use super::history;
 use super::requests::{allowed, denied, dropped};
 use super::timeline::Timeline;
 use super::{End, Shared, Turn, chosen_variant, model_id, session_path};
+use crate::ChildHistoryEntry;
 use crate::session::ClaudeProcessState;
 
 /// OpenCode sends something every 15 seconds, so a silent stream is dead.
@@ -31,8 +33,6 @@ const RECOVERY: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_millis(250);
 /// How long the end of a stopped turn waits for its last rows.
 const LAST_ROWS: Duration = Duration::from_millis(250);
-const PAGE: usize = 25;
-const MAX_PAGES: usize = 40;
 
 enum Input {
     Event(Value),
@@ -45,10 +45,16 @@ pub(super) async fn spawn(
     info: Value,
     servers: Vec<String>,
     ready: oneshot::Sender<()>,
+    history: mpsc::UnboundedSender<Vec<ChildHistoryEntry>>,
 ) -> Result<Vec<JoinHandle<()>>, String> {
+    let (restored, found) = oneshot::channel();
     let mut worker = Worker {
         shared: shared.clone(),
-        timeline: Timeline::new(servers),
+        timeline: Timeline::new(servers.clone()),
+        children: Children::new(servers),
+        children_at: None,
+        restored: Some(restored),
+        history,
         info,
         limits: HashMap::new(),
         step_model: None,
@@ -68,7 +74,7 @@ pub(super) async fn spawn(
     let (inputs, received) = mpsc::unbounded_channel();
     Ok(vec![
         tokio::spawn(read_events(shared.clone(), inputs)),
-        tokio::spawn(worker.run(received)),
+        tokio::spawn(worker.run(received, found)),
     ])
 }
 
@@ -102,6 +108,11 @@ struct Snapshot {
 struct Worker {
     shared: Arc<Shared>,
     timeline: Timeline,
+    children: Children,
+    children_at: Option<Instant>,
+    /// Takes the subagents of an earlier run, which are read once.
+    restored: Option<oneshot::Sender<Vec<Found>>>,
+    history: mpsc::UnboundedSender<Vec<ChildHistoryEntry>>,
     info: Value,
     /// The context window of each model.
     limits: HashMap<String, f64>,
@@ -120,7 +131,12 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
+    async fn run(
+        mut self,
+        mut inputs: mpsc::UnboundedReceiver<Input>,
+        mut found: oneshot::Receiver<Vec<Found>>,
+    ) {
+        let mut restoring = true;
         let shared = self.shared.clone();
         let mut recover_at = Instant::now() + RECOVERY;
         loop {
@@ -135,10 +151,24 @@ impl Worker {
                     self.check = true;
                     self.sync_at = Some(Instant::now());
                 }
+                found = &mut found, if restoring => {
+                    restoring = false;
+                    if let Ok(found) = found {
+                        self.restore(found);
+                    }
+                }
+                () = tokio::time::sleep_until(self.children_at.unwrap_or(next)),
+                    if self.children_at.is_some() =>
+                {
+                    self.children_at = None;
+                    self.sync_children().await;
+                }
                 () = tokio::time::sleep_until(next) => {
                     let recovering = self.sync_at.take().is_none_or(|at| at > next);
                     recover_at = Instant::now() + RECOVERY;
                     if recovering {
+                        self.children.recover();
+                        self.sync_children_soon();
                         if shared.state().turn.is_none() {
                             continue;
                         }
@@ -151,7 +181,10 @@ impl Worker {
         }
     }
 
-    fn exited(&self, code: Option<i32>) {
+    fn exited(&mut self, code: Option<i32>) {
+        for event in self.children.cancel(&self.shared.provider) {
+            self.shared.emit(event);
+        }
         let turn = {
             let mut state = self.shared.state();
             state
@@ -181,10 +214,12 @@ impl Worker {
         match kind {
             "server.connected" => return self.connected().await,
             "session.created" => {
-                let mut state = self.shared.state();
-                let parent = data["parentID"].as_str();
-                if parent.is_some_and(|parent| state.family.contains(parent)) {
-                    state.family.insert(session.to_owned());
+                let parent = data["parentID"].as_str().unwrap_or_default();
+                let known = self.shared.state().family.contains(parent);
+                if known && session != self.shared.session {
+                    self.shared.state().family.insert(session.to_owned());
+                    self.children.add(session, parent);
+                    self.sync_children_soon();
                 }
                 return;
             }
@@ -206,6 +241,13 @@ impl Worker {
             let family = self.shared.state().family.contains(session);
             if family && (asks || ended) {
                 self.sync_requests(session).await;
+            }
+            if family {
+                if let Some(item) = self.children.observe(session, kind, data) {
+                    let provider = &self.shared.provider;
+                    self.shared.emit(child_row(provider, session, item));
+                }
+                self.sync_children_soon();
             }
             return;
         }
@@ -284,6 +326,7 @@ impl Worker {
         if let Err(error) = self.find_children().await {
             eprintln!("OpenCode did not list the subagents: {error}");
         }
+        self.sync_children_soon();
         let family = self.shared.state().family.clone();
         for session in family {
             if session != self.shared.session {
@@ -303,24 +346,66 @@ impl Worker {
         }
     }
 
+    /// Looks for the subagents, and tells what those of an earlier run did.
     async fn find_children(&mut self) -> Result<(), String> {
-        let mut parents: Vec<String> = self.shared.state().family.iter().cloned().collect();
-        let mut asked = HashSet::new();
-        while let Some(parent) = parents.pop() {
-            if !asked.insert(parent.clone()) {
-                continue;
+        let shared = &self.shared;
+        let infos = children::tree(&shared.api, &shared.session).await?;
+        let ids = infos.iter().filter_map(|info| info["id"].as_str());
+        shared.state().family.extend(ids.map(str::to_owned));
+        let Some(restored) = self.restored.take() else {
+            self.children.reconnect(&infos);
+            return Ok(());
+        };
+        let shared = shared.clone();
+        let servers = self.children.servers().to_vec();
+        // The session does not wait for this.
+        tokio::spawn(async move {
+            let images = || shared.state().images.clone();
+            let found = children::read(&shared.api, &shared.session, &infos, &servers, images);
+            match found.await {
+                Ok(found) => {
+                    let _ = restored.send(found);
+                }
+                Err(error) => eprintln!("OpenCode did not show the subagents: {error}"),
             }
-            let children = self
-                .shared
-                .api
-                .children(&parent, super::HTTP_TIMEOUT)
-                .await?;
-            let ids = children.iter().filter_map(|child| child["id"].as_str());
-            let ids: Vec<String> = ids.map(str::to_owned).collect();
-            self.shared.state().family.extend(ids.iter().cloned());
-            parents.extend(ids);
-        }
+        });
         Ok(())
+    }
+
+    fn restore(&mut self, found: Vec<Found>) {
+        let shown = self.children.follow(found);
+        let _ = self
+            .history
+            .send(child_history(&self.shared.provider, shown));
+        self.sync_children_soon();
+    }
+
+    fn sync_children_soon(&mut self) {
+        if self.children.is_changed() {
+            self.children_at
+                .get_or_insert_with(|| Instant::now() + SETTLE);
+        }
+    }
+
+    async fn sync_children(&mut self) {
+        let shared = &self.shared;
+        let images = shared.state().images.clone();
+        let emit = |event| shared.emit(event);
+        let synced = self
+            .children
+            .sync(
+                &shared.api,
+                &shared.provider,
+                &shared.session,
+                images.as_ref(),
+                emit,
+            )
+            .await;
+        match synced {
+            Ok(false) => {}
+            Ok(true) => self.children_at = Some(Instant::now() + RETRY),
+            Err(error) => eprintln!("OpenCode did not list the subagents: {error}"),
+        }
     }
 
     fn settle(&self, id: &Value, refused: bool) {
@@ -364,40 +449,12 @@ impl Worker {
         }
     }
 
-    /// The messages since the last one that can not change any more.
-    async fn tail(&self) -> Result<Vec<Value>, String> {
-        let path = self.shared.path("/message");
-        let mut open = self.timeline.open.clone();
-        let mut newest_first = Vec::new();
-        let mut query = "order=desc".to_owned();
-        for _ in 0..MAX_PAGES {
-            let path = format!("{path}?limit={PAGE}&{query}");
-            let mut page = self.shared.api.get(&path).await?;
-            let mut reached = self.timeline.settled.is_empty();
-            if let Value::Array(rows) = page["data"].take() {
-                for row in rows {
-                    let id = row["id"].as_str().unwrap_or_default();
-                    reached |= self.timeline.settled.contains(id);
-                    open.remove(id);
-                    newest_first.push(row);
-                }
-            }
-            let next = page["cursor"]["next"].as_str();
-            let Some(next) = next.filter(|_| !(reached && open.is_empty())) else {
-                break;
-            };
-            query = format!("cursor={}", url_encode(next));
-        }
-        newest_first.reverse();
-        Ok(newest_first)
-    }
-
     async fn fetch(&self) -> Result<Snapshot, String> {
         let revision = self.shared.state().revision;
         let path = self.shared.path("");
         let (info, messages, (permissions, forms)) = tokio::try_join!(
             self.shared.api.data(&path),
-            self.tail(),
+            history::tail(&self.shared.api, &self.shared.session, &self.timeline),
             self.requests(&self.shared.session)
         )?;
         Ok(Snapshot {
@@ -651,7 +708,7 @@ impl Worker {
     }
 }
 
-fn part_kind(event: &str) -> &'static str {
+pub(super) fn part_kind(event: &str) -> &'static str {
     if event.starts_with("session.text.") {
         "text"
     } else {

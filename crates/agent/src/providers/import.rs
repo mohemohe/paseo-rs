@@ -9,9 +9,10 @@ use serde_json::Value;
 
 use super::acp::AcpFlavor;
 use super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
-use crate::{ProviderImageStore, SessionHistoryEntry};
+use crate::{ChildHistoryEntry, ProviderImageStore, SessionHistoryEntry};
 
 mod session_files;
+pub(super) use session_files::{Replay, omp_children};
 
 const PREVIEW_LENGTH: usize = 160;
 /// Upstream never scans more sessions than this for one listing.
@@ -49,6 +50,8 @@ pub struct ImportedSession {
     pub thinking_option_id: Option<String>,
     pub provider_options: serde_json::Map<String, Value>,
     pub history: Vec<SessionHistoryEntry>,
+    /// What its subagents did.
+    pub children: Vec<ChildHistoryEntry>,
 }
 
 /// Whether sessions of this kind of provider can be listed and imported here.

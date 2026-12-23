@@ -13,11 +13,11 @@ use paseo_protocol::{
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
 use crate::session::ClaudeProcessState;
+use crate::{ChildHistoryEntry, ProviderImageStore};
 
 use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, compaction_item, default_provider_capabilities,
@@ -36,6 +36,7 @@ mod commands;
 pub(super) mod import;
 mod rate_limit_usage;
 mod rewind;
+mod subagents;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,6 +68,7 @@ struct CodexSharedState {
     texts: StreamedText,
     images: Option<ProviderImageStore>,
     commands: Vec<AgentSlashCommand>,
+    subagents: subagents::Subagents,
 }
 
 /// Where the skills and commands of a session come from.
@@ -113,6 +115,31 @@ fn refresh_commands(
     });
 }
 
+/// Reads what the subagents of a resumed thread did before.
+async fn restore_subagents(
+    provider: String,
+    rpc: Weak<JsonRpcProcess>,
+    shared: Arc<Mutex<CodexSharedState>>,
+    history: mpsc::UnboundedSender<Vec<ChildHistoryEntry>>,
+) {
+    let state = || shared.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rpc) = rpc.upgrade() else { return };
+    let Some(id) = state().thread_id.clone() else {
+        return;
+    };
+    let read = async {
+        let thread = import::read_thread(&rpc, &id, false).await?;
+        import::read_items(&rpc, &thread, &id).await
+    };
+    // The session works without them.
+    let Ok(items) = read.await else { return };
+    let images = state().images.clone();
+    let mut root = subagents::project(&items, images.as_ref());
+    let children = subagents::read_children(&rpc, &id, &mut root, images.as_ref()).await;
+    state().subagents.restore(&children);
+    let _ = history.send(subagents::child_history(&provider, children));
+}
+
 /// Live Codex app-server agent session.
 pub struct CodexAgentSession {
     provider_id: String,
@@ -129,6 +156,7 @@ pub struct CodexAgentSession {
     has_rollback: bool,
     commands: Arc<CommandSource>,
     command_updates: Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>>,
+    child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
     /// Holds back what Codex reports while something else goes first.
     reports: Arc<tokio::sync::Mutex<()>>,
 }
@@ -276,8 +304,19 @@ impl CodexAgentSession {
             texts: StreamedText::default(),
             images: None,
             commands: commands.list(&[]),
+            subagents: subagents::Subagents::default(),
         }));
         refresh_commands(&commands, &Arc::downgrade(&rpc), &shared);
+        let child_history = spec.resume_session_id.as_ref().map(|_| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(restore_subagents(
+                spec.provider_id.clone(),
+                Arc::downgrade(&rpc),
+                shared.clone(),
+                tx,
+            ));
+            rx
+        });
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
@@ -319,6 +358,11 @@ impl CodexAgentSession {
                                 signal: None,
                             };
                         }
+                        let mut out = subagents::Reports::new(&provider_bg, None);
+                        st.subagents.cancel(&mut out);
+                        for event in out.events {
+                            let _ = tx_bg.send(event);
+                        }
                         break;
                     }
                 }
@@ -342,6 +386,7 @@ impl CodexAgentSession {
             has_rollback: rewind::has_rollback(&user_agent),
             commands,
             command_updates: Some(command_updates),
+            child_history,
             reports,
         })
     }
@@ -720,6 +765,12 @@ impl CodexAgentSession {
         &mut self,
     ) -> Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>> {
         self.command_updates.take()
+    }
+
+    pub fn take_child_history(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
+        self.child_history.take()
     }
 
     pub fn can_stop_runtime(&self) -> bool {
@@ -1200,9 +1251,19 @@ fn handle_codex_notification(
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
 ) {
     // The threads of subagents report here too.
-    if let Some(thread) = params["threadId"].as_str() {
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if st.thread_id.as_deref().is_some_and(|own| own != thread) {
+    let thread = params["threadId"]
+        .as_str()
+        .or_else(|| params["thread"]["id"].as_str());
+    if let Some(thread) = thread {
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let root = st.thread_id.clone();
+        if root.as_deref().is_some_and(|own| own != thread) {
+            let mut out = subagents::Reports::new(provider, st.images.clone());
+            st.subagents
+                .report(root.as_deref(), thread, method, params, &mut out);
+            for event in out.events {
+                let _ = tx.send(event);
+            }
             return;
         }
     }
@@ -1258,70 +1319,29 @@ fn handle_codex_notification(
                 }
             }
         }
-        "item/agentMessage/delta" => {
-            let item_id = params
-                .get("itemId")
-                .and_then(Value::as_str)
-                .unwrap_or("assistant");
-            let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
-            if delta.is_empty() {
-                return;
-            }
-            let text = {
+        "item/agentMessage/delta"
+        | "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta"
+        | "item/started"
+        | "item/completed" => {
+            let items = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let started = !st.texts.sent(item_id).trim().is_empty();
-                st.texts.push(item_id, delta);
-                if started {
-                    Some(delta.to_owned())
-                } else {
-                    // Blank text cannot start a row, so it goes out with the first words.
-                    Some(st.texts.sent(item_id).to_owned()).filter(|text| !text.trim().is_empty())
+                let mut out = subagents::Reports::new(provider, st.images.clone());
+                let root = st.thread_id.clone();
+                if st
+                    .subagents
+                    .item(root.as_deref(), None, &params["item"], &mut out)
+                {
+                    for event in out.events {
+                        let _ = tx.send(event);
+                    }
+                    return;
                 }
+                let images = st.images.clone();
+                reported_items(&mut st.texts, images.as_ref(), method, params)
             };
-            if let Some(text) = text {
-                let item = assistant_chunk(text, Some(item_id.to_owned()));
+            for item in items {
                 let _ = tx.send(timeline_event(provider, item));
-            }
-        }
-        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-            let item_id = params
-                .get("itemId")
-                .and_then(Value::as_str)
-                .unwrap_or("reasoning");
-            let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
-            if delta.is_empty() {
-                return;
-            }
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .texts
-                .push(item_id, delta);
-            let _ = tx.send(timeline_event(provider, reasoning_item(delta.to_owned())));
-        }
-        "item/started" | "item/completed" => {
-            let completed = method == "item/completed";
-            // Only a finished item has its images.
-            if completed
-                && let Some(item) = params.get("item")
-                && matches!(
-                    item["type"].as_str(),
-                    Some("imageView" | "imageGeneration" | "mcpToolCall")
-                )
-            {
-                let images = shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .images
-                    .clone();
-                for item in import::timeline_items(item, images.as_ref()) {
-                    let _ = tx.send(timeline_event(provider, item));
-                }
-            } else if let Some(item) = params.get("item")
-                && let Some(mapped) = map_codex_item(item, completed)
-                && let Some(mapped) = unsent_part(item, mapped, completed, shared)
-            {
-                let _ = tx.send(timeline_event(provider, mapped));
             }
         }
         "turn/plan/updated" => {
@@ -1345,13 +1365,57 @@ fn handle_codex_notification(
     }
 }
 
+/// What a report about an item adds to the timeline of its thread.
+fn reported_items(
+    texts: &mut StreamedText,
+    images: Option<&ProviderImageStore>,
+    method: &str,
+    params: &Value,
+) -> Vec<AgentTimelineItem> {
+    let delta = params["delta"].as_str().unwrap_or_default();
+    let item = &params["item"];
+    let completed = method == "item/completed";
+    let added = match method {
+        "item/agentMessage/delta" if !delta.is_empty() => {
+            let item_id = params["itemId"].as_str().unwrap_or("assistant");
+            let started = !texts.sent(item_id).trim().is_empty();
+            texts.push(item_id, delta);
+            let text = if started {
+                Some(delta.to_owned())
+            } else {
+                // Blank text cannot start a row, so it goes out with the first words.
+                Some(texts.sent(item_id).to_owned()).filter(|text| !text.trim().is_empty())
+            };
+            text.map(|text| assistant_chunk(text, Some(item_id.to_owned())))
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" if !delta.is_empty() => {
+            let item_id = params["itemId"].as_str().unwrap_or("reasoning");
+            texts.push(item_id, delta);
+            Some(reasoning_item(delta.to_owned()))
+        }
+        // Only a finished item has its images.
+        "item/completed"
+            if matches!(
+                item["type"].as_str(),
+                Some("imageView" | "imageGeneration" | "mcpToolCall")
+            ) =>
+        {
+            return import::timeline_items(item, images);
+        }
+        "item/started" | "item/completed" => map_codex_item(item, completed)
+            .and_then(|mapped| unsent_part(item, mapped, completed, texts)),
+        _ => None,
+    };
+    added.into_iter().collect()
+}
+
 /// What a reported item adds to the timeline. Text arrives as deltas, so a finished item adds
 /// only what they left out.
 fn unsent_part(
     item: &Value,
     mut mapped: AgentTimelineItem,
     completed: bool,
-    shared: &Mutex<CodexSharedState>,
+    texts: &mut StreamedText,
 ) -> Option<AgentTimelineItem> {
     let is_reply = matches!(mapped, AgentTimelineItem::AssistantMessage { .. });
     if let AgentTimelineItem::AssistantMessage { text, .. }
@@ -1361,17 +1425,16 @@ fn unsent_part(
             return None;
         }
         let id = item["id"].as_str().unwrap_or_default();
-        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if st.texts.sent(id).trim().is_empty() {
-            st.texts.remove(id);
+        if texts.sent(id).trim().is_empty() {
+            texts.remove(id);
         }
-        match st.texts.advance(id, text) {
+        match texts.advance(id, text) {
             Some(rest) => *text = rest,
             // The finished thought joins its parts with line breaks that the deltas lack.
             None if !is_reply => text.clear(),
             None => {}
         }
-        st.texts.remove(id);
+        texts.remove(id);
         if text.is_empty() {
             return None;
         }

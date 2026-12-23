@@ -23,13 +23,14 @@ use super::{
     HTTP_TIMEOUT, HttpTarget, Server, opencode_mcp_config, parse_agents_as_modes, parse_v2_models,
     refuse_mcp_servers, stop, url_encode,
 };
-use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
 use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
+use crate::{ChildHistoryEntry, ProviderImageStore};
 
+mod children;
 pub(super) mod history;
 mod prompt;
 mod requests;
@@ -38,6 +39,7 @@ mod worker;
 
 use prompt::Prepared;
 use requests::Requests;
+pub(super) use timeline::detail as tool_detail;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a stop waits for the turn to end.
@@ -501,6 +503,7 @@ pub struct OpenCodeV2Session {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
 }
 
 impl OpenCodeV2Session {
@@ -549,12 +552,14 @@ impl OpenCodeV2Session {
         });
         let servers = spec.mcp_servers.into_keys().collect();
         let (ready, started) = oneshot::channel();
-        let tasks = worker::spawn(&shared, info, servers, ready).await?;
+        let (history, child_history) = mpsc::unbounded_channel();
+        let tasks = worker::spawn(&shared, info, servers, ready, history).await?;
         let session = Self {
             shared,
             events_rx,
             event_buf: VecDeque::new(),
             tasks,
+            child_history: Some(child_history),
         };
         // Until the stream runs, a prompt could end unseen.
         match tokio::time::timeout(READY_TIMEOUT, started).await {
@@ -604,6 +609,12 @@ impl OpenCodeV2Session {
             return Some(event);
         }
         self.events_rx.recv().await
+    }
+
+    pub fn take_child_history(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
+        self.child_history.take()
     }
 
     pub fn set_image_store(&mut self, store: ProviderImageStore) {

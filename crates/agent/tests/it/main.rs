@@ -12,6 +12,8 @@ mod opencode_v2;
 mod plugin_provider;
 #[cfg(unix)]
 mod provider_import;
+#[cfg(unix)]
+mod provider_subagents;
 mod providers;
 mod sdk_mcp;
 mod session_replay;

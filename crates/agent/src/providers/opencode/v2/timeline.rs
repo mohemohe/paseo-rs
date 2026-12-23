@@ -68,6 +68,13 @@ impl Timeline {
         self.text(message, kind, ordinal, &text)
     }
 
+    /// Keeps a delta for the time when its message shows.
+    pub(super) fn buffer(&mut self, message: &str, kind: &str, ordinal: u64, delta: &str) {
+        if let Some(stream) = self.streams.get_mut(&part_key(message, kind, ordinal)) {
+            stream.push_str(delta);
+        }
+    }
+
     fn text(
         &mut self,
         message: &str,
@@ -272,7 +279,12 @@ pub(super) fn mcp_tool(name: &str, servers: &[String]) -> Option<McpToolIdentity
 }
 
 /// Upstream `deriveOpencodeToolDetail`.
-fn detail(name: &str, input: &Value, output: Option<&str>, metadata: &Value) -> ToolCallDetail {
+pub(in super::super) fn detail(
+    name: &str,
+    input: &Value,
+    output: Option<&str>,
+    metadata: &Value,
+) -> ToolCallDetail {
     let text = |value: &Value| {
         let words = value.as_str()?.split_whitespace().collect::<Vec<_>>();
         (!words.is_empty()).then(|| words.join(" "))

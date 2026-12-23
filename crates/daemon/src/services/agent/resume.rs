@@ -359,7 +359,10 @@ pub(super) async fn hydrate_from_root(
 pub(super) enum HistorySource {
     Claude(Result<PathBuf, String>),
     /// Already read from another provider.
-    Read(Vec<paseo_agent::SessionHistoryEntry>),
+    Read(
+        Vec<paseo_agent::SessionHistoryEntry>,
+        Vec<paseo_agent::ChildHistoryEntry>,
+    ),
 }
 
 #[derive(Default)]
@@ -389,12 +392,14 @@ fn read_history(
         Some(images),
     )
     .map_err(io_error_message)?;
-    let children = replay
-        .children
-        .into_iter()
+    Ok((replay.root, child_events(replay.children)))
+}
+
+pub(super) fn child_events(entries: Vec<paseo_agent::ChildHistoryEntry>) -> children::ChildHistory {
+    let entries = entries.into_iter();
+    entries
         .map(|entry| (entry.timestamp, entry.event))
-        .collect();
-    Ok((replay.root, children))
+        .collect()
 }
 
 /// Only archived imports reconcile existing roots. Always stage children until
@@ -419,7 +424,7 @@ pub(super) async fn stage_history(
             ..History::default()
         };
         let (rows, children) = match source {
-            HistorySource::Read(rows) => (rows, children::ChildHistory::default()),
+            HistorySource::Read(rows, children) => (rows, child_events(children)),
             HistorySource::Claude(root) => {
                 let Some(session_id) = session_id else {
                     return Ok(history);

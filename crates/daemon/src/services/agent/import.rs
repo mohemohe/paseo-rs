@@ -441,7 +441,7 @@ async fn register(
     // record, including its workspace and labels, untouched.
     let source = match source {
         Source::Claude(root) => resume::HistorySource::Claude(Ok(root)),
-        Source::Other(session) => resume::HistorySource::Read(session.history),
+        Source::Other(session) => resume::HistorySource::Read(session.history, session.children),
     };
     let history = resume::stage_history(&inner, &record, source, archived.is_some()).await?;
     record.archived_at = StoredOptionalNullable::Null;

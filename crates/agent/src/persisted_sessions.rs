@@ -2,7 +2,8 @@
 mod replay;
 pub use replay::envelope;
 mod workflow;
-use replay::{ChildHistoryEntry, subtitle, translate};
+pub use replay::ChildHistoryEntry;
+use replay::{subtitle, translate};
 
 use std::cmp::Reverse;
 use std::fs::{self, File};

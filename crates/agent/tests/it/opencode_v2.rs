@@ -102,6 +102,21 @@ def work(session, text):
         finish_tool(session, tool, status="error", error={"type": "aborted", "message": "Stopped"})
         message["time"]["completed"] = now()
         return end(session, "interrupted", reason="user")
+    if text == "team":
+        owner = new("ses")
+        info = {"id": owner, "parentID": session, "title": "Look around", "agent": "look", "time": {"created": now()},
+                "model": {"providerID": "p", "id": "m", "variant": "high"}, "tokens": usage, "location": {"directory": "/kid"}}
+        store[owner] = {"info": info, "messages": []}
+        active[owner] = {"type": "running"}
+        emit("session.created", owner, parentID=session)
+        add(owner, "user", text="look")
+        reply = add(owner, "assistant", agent="look", model=info["model"], content=[])
+        say(owner, reply, 0, ["fo", "und"])
+        finish_tool(owner, run_tool(owner, reply, "bash"), status="completed", content=[{"type": "text", "text": "a.txt"}])
+        reply["time"]["completed"] = now()
+        end(owner, "succeeded")
+        # The subagent has to show before the turn ends.
+        time.sleep(0.5)
     if text in ("ask", "form", "child"):
         owner, id = session, new("req")
         if text == "child":
@@ -546,6 +561,89 @@ async fn permissions_and_questions_wait_for_the_user() {
     let (_, end) = turn(&mut session).await;
     assert!(matches!(end, AgentStreamEvent::TurnCanceled { .. }));
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn subagents_show_live_and_after_a_restart() {
+    /// The rows of the subagent, with its text joined, and its states.
+    fn read(events: &[AgentStreamEvent]) -> (Vec<String>, Vec<Value>) {
+        let (mut rows, mut states) = (Vec::<String>::new(), Vec::new());
+        for event in events {
+            match event {
+                AgentStreamEvent::ProviderSubagentUpserted { subagent, .. } => {
+                    let mut state = json!(subagent);
+                    state.as_object_mut().unwrap().remove("id");
+                    states.push(state);
+                }
+                AgentStreamEvent::ProviderSubagentTimeline { item, .. } => {
+                    let item = json!(item);
+                    let text = item["text"].as_str().or(item["status"].as_str());
+                    let row = format!("{} {}", item["type"].as_str().unwrap(), text.unwrap());
+                    match rows.last_mut() {
+                        Some(last)
+                            if last.starts_with("assistant") && row.starts_with("assistant") =>
+                        {
+                            last.push_str(text.unwrap());
+                        }
+                        _ => rows.push(row),
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The running tool can end before Paseo reads it.
+        rows.retain(|row| row != "tool_call running");
+        (rows, states)
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = ProviderSession::start_non_claude(spec(dir.path()))
+        .await
+        .unwrap();
+    send(&mut session, "team").await;
+    let mut events = Vec::new();
+    while !matches!(events.last(), Some(AgentStreamEvent::TurnCompleted { .. })) {
+        events.push(next(&mut session).await);
+    }
+    let rows = [
+        "user_message look",
+        "assistant_message found",
+        "tool_call completed",
+    ];
+    let state = json!({"title": "Look around", "status": "completed", "cwd": "/kid",
+        "subtitle": "look · m · High · 46 tokens"});
+    let (live, states) = read(&events);
+    assert_eq!(live, rows);
+    assert_eq!(states.last(), Some(&state));
+    let id = session.session_id().unwrap();
+    session.close().await.unwrap();
+
+    let mut again = spec(dir.path());
+    again.resume_session_id = Some(id.clone());
+    let mut session = ProviderSession::start_non_claude(again).await.unwrap();
+    let mut history = session.take_child_history().unwrap();
+    let restored = tokio::time::timeout(Duration::from_secs(10), history.recv());
+    let restored = restored.await.unwrap().unwrap();
+    let restored: Vec<_> = restored.into_iter().map(|entry| entry.event).collect();
+    let expected = (rows.map(str::to_owned).to_vec(), vec![state]);
+    assert_eq!(read(&restored), expected);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut again = Vec::new();
+    while let Some(event) = session.try_next_event() {
+        again.push(event);
+    }
+    assert_eq!(read(&again), (Vec::new(), Vec::new()), "the earlier rows");
+    session.close().await.unwrap();
+
+    let provider = provider(dir.path(), &[]);
+    let imported = read_importable_session(&provider, &id, dir.path(), None)
+        .await
+        .unwrap();
+    let children: Vec<_> = imported
+        .children
+        .into_iter()
+        .map(|entry| entry.event)
+        .collect();
+    assert_eq!(read(&children), expected);
 }
 
 #[tokio::test]

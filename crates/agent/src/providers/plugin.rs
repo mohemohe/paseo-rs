@@ -1408,6 +1408,7 @@ pub async fn read_plugin_session(
                 thinking_option_id: text(&shared.config["thinkingOption"]),
                 provider_options: option_state(&shared.config).1.into_iter().collect(),
                 history: shared.replay.take().unwrap_or_default().history(),
+                children: Vec::new(),
             })
     };
     let _ = session.close().await;

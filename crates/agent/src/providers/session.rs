@@ -11,6 +11,7 @@ use paseo_protocol::{
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::ChildHistoryEntry;
 use crate::control::{ClaudeControlClient, ClaudeInterruptReceipt};
 use crate::error::ClaudeError;
 use crate::launch::ClaudeFlagSettings;
@@ -394,7 +395,8 @@ impl ProviderSession {
             }
             Self::Plugin(s) => s.steer(input).await,
             Self::OpenCode2(s) => s.steer(input).await,
-            Self::Acp(_) | Self::OpenCode(_) => Err(ClaudeError::CannotSteer {
+            Self::OpenCode(s) => s.steer(&input).await,
+            Self::Acp(_) => Err(ClaudeError::CannotSteer {
                 reason: format!(
                     "Provider '{}' does not support steering",
                     self.provider_id()
@@ -522,6 +524,17 @@ impl ProviderSession {
         match self {
             Self::Codex(s) => s.take_command_updates(),
             Self::Plugin(s) => s.take_command_updates(),
+            _ => None,
+        }
+    }
+
+    /// What the subagents of a resumed session did before, once it is read.
+    pub fn take_child_history(&mut self) -> Option<UnboundedReceiver<Vec<ChildHistoryEntry>>> {
+        match self {
+            Self::Codex(s) => s.take_child_history(),
+            Self::Omp(s) => s.take_child_history(),
+            Self::OpenCode(s) => s.take_child_history(),
+            Self::OpenCode2(s) => s.take_child_history(),
             _ => None,
         }
     }

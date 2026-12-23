@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem,
-    PermissionRequestKind, TodoItem, ToolCallStatus,
+    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, TodoItem,
+    ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -17,25 +17,26 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
-use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
 use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
+use crate::{ChildHistoryEntry, ProviderImageStore};
 
 use super::common::{
     STOP_PROBE_TIMEOUT, base64_encode, default_provider_capabilities, drain_into_buffer,
-    extract_prompt_parts, is_paseo_mcp, map_tool_detail, mode_changed, new_id, permission_event,
-    permission_is_allow, reasoning_item, timeline_event, todo_item, tool_call_item, turn_completed,
-    turn_failed, turn_started,
+    extract_prompt_parts, is_paseo_mcp, mode_changed, new_id, reasoning_item, timeline_event,
+    todo_item, tool_call_item, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::{OPENCODE_MODES, apply_merged_env};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
 use super::stream::{StreamedText, assistant_chunk};
 
 pub(super) mod import;
+mod requests;
+mod subagents;
 pub(super) mod v2;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -605,13 +606,21 @@ struct OpenCodeSharedState {
     thinking_option_id: Option<String>,
     system_prompt: Option<String>,
     active_turn_id: Option<String>,
+    parts: Parts,
+    subagents: subagents::Subagents,
+    requests: requests::Requests,
+    images: Option<ProviderImageStore>,
+}
+
+/// The message parts of one session.
+#[derive(Default)]
+struct Parts {
     /// The text sent for each unfinished part.
     texts: StreamedText,
     /// Finished text parts, which OpenCode can report again.
-    closed_parts: HashSet<String>,
-    reasoning_parts: HashSet<String>,
+    closed: HashSet<String>,
+    reasoning: HashSet<String>,
     user_messages: HashSet<String>,
-    images: Option<ProviderImageStore>,
 }
 
 /// Live OpenCode HTTP + SSE agent session.
@@ -625,6 +634,7 @@ pub struct OpenCodeAgentSession {
     events_tx: mpsc::UnboundedSender<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     sse_task: Option<tokio::task::JoinHandle<()>>,
+    child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
     capabilities: AgentCapabilityFlags,
 }
 
@@ -665,10 +675,9 @@ impl OpenCodeAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             system_prompt: spec.system_prompt.clone(),
             active_turn_id: None,
-            texts: StreamedText::default(),
-            closed_parts: HashSet::new(),
-            reasoning_parts: HashSet::new(),
-            user_messages: HashSet::new(),
+            parts: Parts::default(),
+            subagents: subagents::Subagents::default(),
+            requests: requests::Requests::default(),
             images: None,
         }));
 
@@ -676,7 +685,7 @@ impl OpenCodeAgentSession {
         let shared_sse = shared.clone();
         let tx_sse = events_tx.clone();
         let provider_sse = spec.provider_id.clone();
-        let sid_sse = session_id;
+        let sid_sse = session_id.clone();
         let cwd_enc = url_encode(&spec.cwd.to_string_lossy());
         let sse_task = tokio::spawn(async move {
             let sse_path = format!("/event?directory={cwd_enc}");
@@ -686,6 +695,26 @@ impl OpenCodeAgentSession {
             while let Some(event) = events.next(Duration::MAX).await {
                 handle_opencode_event(&provider_sse, &sid_sse, &event, &shared_sse, &tx_sse);
             }
+            let mut st = shared_sse.lock().unwrap_or_else(|e| e.into_inner());
+            for event in st.subagents.cancel(&provider_sse) {
+                let _ = tx_sse.send(event);
+            }
+        });
+        let child_history = spec.resume_session_id.is_some().then(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (target, shared) = (target.clone(), shared.clone());
+            let provider = spec.provider_id.clone();
+            let cwd = spec.cwd.to_string_lossy().into_owned();
+            tokio::spawn(async move {
+                let restored = restore_subagents(&target, &provider, &session_id, &cwd, &shared);
+                match restored.await {
+                    Ok(history) => {
+                        let _ = tx.send(history);
+                    }
+                    Err(error) => eprintln!("OpenCode did not list the subagents: {error}"),
+                }
+            });
+            rx
         });
 
         Ok(Self {
@@ -698,6 +727,7 @@ impl OpenCodeAgentSession {
             events_tx,
             event_buf: VecDeque::new(),
             sse_task: Some(sse_task),
+            child_history,
             capabilities: AgentCapabilityFlags {
                 supports_rewind_both: true,
                 ..default_provider_capabilities()
@@ -747,55 +777,7 @@ impl OpenCodeAgentSession {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
-        let (session_id, model, mode_id, thinking, sys_prompt) = {
-            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let sid = st
-                .session_id
-                .clone()
-                .ok_or_else(|| ClaudeError::InvalidState {
-                    expected: "active OpenCode session",
-                    actual: "missing session_id".to_owned(),
-                })?;
-            (
-                sid,
-                st.model.clone(),
-                st.mode_id.clone(),
-                st.thinking_option_id.clone(),
-                st.system_prompt.clone(),
-            )
-        };
-        let (text, images) = extract_prompt_parts(&input);
-        let mut parts = Vec::new();
-        if !text.is_empty() {
-            parts.push(json!({ "type": "text", "text": text }));
-        }
-        for (mime_type, data) in images {
-            parts.push(json!({
-                "type": "file",
-                "mime": mime_type,
-                "url": format!("data:{mime_type};base64,{data}"),
-            }));
-        }
-
-        let mut body = json!({ "parts": parts });
-        if let Some(model_str) = model.as_deref()
-            && let Some((provider_id, model_id)) = model_str.split_once('/')
-        {
-            body["model"] = json!({
-                "providerID": provider_id,
-                "modelID": model_id,
-            });
-        }
-        if let Some(agent) = mode_id.filter(|m| !m.is_empty()) {
-            body["agent"] = Value::String(agent);
-        }
-        if let Some(variant) = thinking.filter(|t| !t.is_empty() && t != "default") {
-            body["variant"] = Value::String(variant);
-        }
-        if let Some(sys) = sys_prompt.filter(|s| !s.is_empty()) {
-            body["system"] = Value::String(sys);
-        }
-
+        let (session_id, body) = self.prompt_body(&input)?;
         let turn_id = new_id();
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,6 +808,84 @@ impl OpenCodeAgentSession {
         Ok(turn_id)
     }
 
+    /// The session, and what it takes for a prompt.
+    fn prompt_body(&self, input: &ClaudePromptInput) -> Result<(String, Value), ClaudeError> {
+        let (session_id, model, mode_id, thinking, sys_prompt) = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let sid = st
+                .session_id
+                .clone()
+                .ok_or_else(|| ClaudeError::InvalidState {
+                    expected: "active OpenCode session",
+                    actual: "missing session_id".to_owned(),
+                })?;
+            (
+                sid,
+                st.model.clone(),
+                st.mode_id.clone(),
+                st.thinking_option_id.clone(),
+                st.system_prompt.clone(),
+            )
+        };
+        let (text, images) = extract_prompt_parts(input);
+        let mut parts = Vec::new();
+        if !text.is_empty() {
+            parts.push(json!({ "type": "text", "text": text }));
+        }
+        for (mime_type, data) in images {
+            parts.push(json!({
+                "type": "file",
+                "mime": mime_type,
+                "url": format!("data:{mime_type};base64,{data}"),
+            }));
+        }
+
+        let mut body = json!({ "parts": parts });
+        if let Some(model_str) = model.as_deref()
+            && let Some((provider_id, model_id)) = model_str.split_once('/')
+        {
+            body["model"] = json!({
+                "providerID": provider_id,
+                "modelID": model_id,
+            });
+        }
+        if let Some(agent) = mode_id.filter(|m| !m.is_empty()) {
+            body["agent"] = Value::String(agent);
+        }
+        if let Some(variant) = thinking.filter(|t| !t.is_empty() && t != "default") {
+            body["variant"] = Value::String(variant);
+        }
+        if let Some(sys) = sys_prompt.filter(|s| !s.is_empty()) {
+            body["system"] = Value::String(sys);
+        }
+        Ok((session_id, body))
+    }
+
+    /// Adds the prompt to the running turn, which goes on with it after its current step.
+    pub async fn steer(&mut self, input: &ClaudePromptInput) -> Result<String, ClaudeError> {
+        if self.can_stop_runtime() {
+            return Err(ClaudeError::CannotSteer {
+                reason: "OpenCode has no running turn".to_owned(),
+            });
+        }
+        let (session_id, body) = self.prompt_body(input)?;
+        let path = format!("/session/{session_id}/prompt_async");
+        let sent = self
+            .target
+            .request_raw("POST", &path, Some(&body), HTTP_TIMEOUT)
+            .await;
+        let reason = match sent {
+            Ok((status, _)) if status < 400 => return Ok(new_id()),
+            Ok((404, reason)) => return Err(ClaudeError::CannotSteer { reason }),
+            Ok((status, text)) => format!("OpenCode returned HTTP {status}: {text}"),
+            Err(error) => error,
+        };
+        Err(ClaudeError::Unsupported {
+            feature: "steer",
+            reason,
+        })
+    }
+
     pub fn set_image_store(&mut self, store: ProviderImageStore) {
         let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         st.images = Some(store);
@@ -848,21 +908,19 @@ impl OpenCodeAgentSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<(), ClaudeError> {
-        let session_id = self.session_id().ok_or_else(|| ClaudeError::InvalidState {
+        let root = self.session_id();
+        let state = || self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let reply = state()
+            .requests
+            .reply(request_id, root, &self.cwd, &response);
+        let (path, body) = reply.ok_or_else(|| ClaudeError::InvalidState {
             expected: "active OpenCode session",
             actual: "missing session_id".to_owned(),
         })?;
-        let reply = if permission_is_allow(&response) {
-            "once"
-        } else {
-            "reject"
-        };
-        let path = format!("/session/{session_id}/permissions/{request_id}");
-        let body = json!({ "response": reply });
         self.target
             .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
             .await
-            .map(|_| ())
+            .map(|_| state().requests.settle(request_id))
             .map_err(|e| ClaudeError::Unsupported {
                 feature: "respond_permission",
                 reason: e,
@@ -897,6 +955,12 @@ impl OpenCodeAgentSession {
 
     pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
         Vec::new()
+    }
+
+    pub fn take_child_history(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
+        self.child_history.take()
     }
 
     pub fn can_stop_runtime(&self) -> bool {
@@ -1236,13 +1300,32 @@ fn part_event(provider: &str, part: &Value) -> Option<AgentStreamEvent> {
                 _ => ToolCallStatus::Running,
             };
             let input = state.get("input").cloned().unwrap_or_else(|| json!({}));
-            let detail = map_tool_detail(&name, &input, state["output"].as_str());
+            let output = state["output"].as_str();
+            let mut detail = v2::tool_detail(&name, &input, output, &state["metadata"]);
+            if let ToolCallDetail::SubAgent {
+                child_session_id: child @ None,
+                ..
+            } = &mut detail
+            {
+                *child = output.and_then(named_session);
+            }
             let error = state["error"].as_str().map(str::to_owned);
             tool_call_item(call_id, name, status, detail, error)
         }
         _ => return None,
     };
     Some(timeline_event(provider, item))
+}
+
+/// The session that a `task` result names as `task_id: ses_1`.
+fn named_session(output: &str) -> Option<String> {
+    let (_, rest) = output.split_once("task_id:")?;
+    let rest = rest.trim_start();
+    let id = rest.strip_prefix("ses_")?;
+    let end = id
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(id.len());
+    (end > 0).then(|| format!("ses_{}", &id[..end]))
 }
 
 fn is_todo_write(part: &Value) -> bool {
@@ -1271,6 +1354,111 @@ fn todo_list(value: &Value) -> Option<Vec<TodoItem>> {
     }
 }
 
+impl Parts {
+    /// For a session whose rows show these parts already.
+    fn shown(parts: impl Iterator<Item = String>) -> Self {
+        Self {
+            closed: parts.collect(),
+            ..Self::default()
+        }
+    }
+
+    /// What an event about messages adds to the timeline.
+    fn items(
+        &mut self,
+        provider: &str,
+        kind: &str,
+        props: &Value,
+        images: Option<&ProviderImageStore>,
+    ) -> Vec<AgentTimelineItem> {
+        match kind {
+            "message.part.updated" => self.updated(provider, &props["part"], images),
+            "message.part.delta" => self.delta(props).into_iter().collect(),
+            "message.updated" => {
+                let info = &props["info"];
+                if info["role"] == "user"
+                    && let Some(id) = info["id"].as_str()
+                {
+                    self.user_messages.insert(id.to_owned());
+                }
+                Vec::new()
+            }
+            "todo.updated" => {
+                let todos = todo_list(&props["todos"]);
+                let list = todos.map(|items| AgentTimelineItem::Todo { items });
+                list.into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn updated(
+        &mut self,
+        provider: &str,
+        part: &Value,
+        images: Option<&ProviderImageStore>,
+    ) -> Vec<AgentTimelineItem> {
+        // `todo.updated` reports the list.
+        if is_todo_write(part) {
+            return Vec::new();
+        }
+        let mut part = part.clone();
+        if matches!(part["type"].as_str(), Some("text" | "reasoning")) {
+            let part_id = part["id"].as_str().unwrap_or("part").to_owned();
+            let message_id = part["messageID"].as_str().unwrap_or_default();
+            if part["type"] == "reasoning" {
+                self.reasoning.insert(part_id.clone());
+            }
+            // The deltas already showed the text, except for what they left out.
+            if self.user_messages.contains(message_id)
+                || part["time"]["end"].is_null()
+                || !self.closed.insert(part_id.clone())
+            {
+                return Vec::new();
+            }
+            let text = part["text"].as_str().unwrap_or_default();
+            let rest = self.texts.advance(&part_id, text).unwrap_or_default();
+            self.texts.remove(&part_id);
+            part["text"] = Value::String(rest);
+        }
+        let mut items: Vec<_> = part_event(provider, &part)
+            .and_then(super::import::timeline_item)
+            .into_iter()
+            .collect();
+        // OpenCode can report a finished call again, but its images show once.
+        if part["type"] == "tool"
+            && part["state"]["status"] == "completed"
+            && let Some(id) = part["id"].as_str()
+            && self.closed.insert(id.to_owned())
+        {
+            items.extend(import::attached_images(&part, images));
+        }
+        items
+    }
+
+    fn delta(&mut self, props: &Value) -> Option<AgentTimelineItem> {
+        let part_id = props["partID"].as_str().unwrap_or("part");
+        let delta = props["delta"].as_str().unwrap_or_default();
+        let field = props["field"].as_str().unwrap_or("text");
+        let message_id = props["messageID"].as_str();
+        let reasoning = field == "reasoning" || self.reasoning.contains(part_id);
+        if delta.is_empty()
+            || !(reasoning || field == "text")
+            || self.closed.contains(part_id)
+            || message_id.is_some_and(|id| self.user_messages.contains(id))
+        {
+            return None;
+        }
+        self.texts.push(part_id, delta);
+        Some(if reasoning {
+            reasoning_item(delta.to_owned())
+        } else {
+            let message_id = message_id.unwrap_or(part_id).to_owned();
+            assistant_chunk(delta.to_owned(), Some(message_id))
+        })
+    }
+}
+
 fn handle_opencode_event(
     provider: &str,
     session_id: &str,
@@ -1285,94 +1473,38 @@ fn handle_opencode_event(
         .or_else(|| props.pointer("/part/sessionID"))
         .or_else(|| props.pointer("/info/sessionID"))
         .and_then(Value::as_str);
-    if let Some(ev_sid) = ev_sid
-        && ev_sid != session_id
     {
-        return;
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *st;
+        let images = st.images.as_ref();
+        let mut events = Vec::new();
+        let other = ev_sid.filter(|session| *session != session_id);
+        if matches!(kind, "session.created" | "session.updated") {
+            let info = &props["info"];
+            st.subagents
+                .session(provider, session_id, info, &mut events);
+        } else if let Some(other) = other {
+            st.subagents
+                .event(provider, other, kind, props, images, &mut events);
+            if st.subagents.knows(other) {
+                events.extend(st.requests.ask(provider, other, kind, props));
+            }
+        } else {
+            events.extend(st.requests.ask(provider, session_id, kind, props));
+            for mut item in st.parts.items(provider, kind, props, images) {
+                st.subagents.call(provider, &mut item, &mut events);
+                events.push(timeline_event(provider, item));
+            }
+        }
+        for event in events {
+            let _ = tx.send(event);
+        }
+        if other.is_some() {
+            return;
+        }
     }
 
     match kind {
-        "message.part.updated" => {
-            let part = props.get("part").unwrap_or(&Value::Null);
-            // `todo.updated` reports the list.
-            if is_todo_write(part) {
-                return;
-            }
-            let mut part = part.clone();
-            if matches!(part["type"].as_str(), Some("text" | "reasoning")) {
-                let part_id = part["id"].as_str().unwrap_or("part").to_owned();
-                let message_id = part["messageID"].as_str().unwrap_or_default();
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if part["type"] == "reasoning" {
-                    st.reasoning_parts.insert(part_id.clone());
-                }
-                // The deltas already showed the text, except for what they left out.
-                if st.user_messages.contains(message_id)
-                    || part["time"]["end"].is_null()
-                    || !st.closed_parts.insert(part_id.clone())
-                {
-                    return;
-                }
-                let text = part["text"].as_str().unwrap_or_default();
-                let rest = st.texts.advance(&part_id, text).unwrap_or_default();
-                st.texts.remove(&part_id);
-                part["text"] = Value::String(rest);
-            }
-            if let Some(event) = part_event(provider, &part) {
-                let _ = tx.send(event);
-            }
-            // OpenCode can report a finished call again, but its images show once.
-            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if part["type"] == "tool"
-                && part["state"]["status"] == "completed"
-                && let Some(id) = part["id"].as_str()
-                && st.closed_parts.insert(id.to_owned())
-            {
-                for item in import::attached_images(&part, st.images.as_ref()) {
-                    let _ = tx.send(timeline_event(provider, item));
-                }
-            }
-        }
-        "message.updated" => {
-            let info = &props["info"];
-            if info["role"] == "user"
-                && let Some(id) = info["id"].as_str()
-            {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                st.user_messages.insert(id.to_owned());
-            }
-        }
-        "todo.updated" => {
-            if let Some(items) = todo_list(&props["todos"]) {
-                let _ = tx.send(timeline_event(provider, AgentTimelineItem::Todo { items }));
-            }
-        }
-        "message.part.delta" => {
-            let part_id = props
-                .get("partID")
-                .and_then(Value::as_str)
-                .unwrap_or("part");
-            let delta = props.get("delta").and_then(Value::as_str).unwrap_or("");
-            let field = props["field"].as_str().unwrap_or("text");
-            let message_id = props["messageID"].as_str();
-            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let reasoning = field == "reasoning" || st.reasoning_parts.contains(part_id);
-            if delta.is_empty()
-                || !(reasoning || field == "text")
-                || st.closed_parts.contains(part_id)
-                || message_id.is_some_and(|id| st.user_messages.contains(id))
-            {
-                return;
-            }
-            st.texts.push(part_id, delta);
-            let item = if reasoning {
-                reasoning_item(delta.to_owned())
-            } else {
-                let message_id = message_id.unwrap_or(part_id).to_owned();
-                assistant_chunk(delta.to_owned(), Some(message_id))
-            };
-            let _ = tx.send(timeline_event(provider, item));
-        }
         "session.idle" => {
             let turn_id = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1401,33 +1533,33 @@ fn handle_opencode_event(
                 .to_owned();
             let _ = tx.send(turn_failed(provider, turn_id, error, None));
         }
-        "permission.updated" | "permission.asked" => {
-            let req_id = props
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(new_id);
-            let name = props
-                .get("permission")
-                .or_else(|| props.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("permission")
-                .to_owned();
-            let description = props
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let _ = tx.send(permission_event(
-                provider,
-                req_id,
-                name,
-                PermissionRequestKind::Tool,
-                description,
-                props.clone(),
-            ));
-        }
         _ => {}
     }
+}
+
+/// Reads what the subagents of a resumed session did before.
+async fn restore_subagents(
+    target: &HttpTarget,
+    provider: &str,
+    session: &str,
+    cwd: &str,
+    shared: &Mutex<OpenCodeSharedState>,
+) -> Result<Vec<ChildHistoryEntry>, String> {
+    let path = format!(
+        "/session/{}/message?directory={}",
+        url_encode(session),
+        url_encode(cwd)
+    );
+    let messages = target
+        .request_json("GET", &path, None, HTTP_TIMEOUT)
+        .await?;
+    let messages: Vec<&Value> = messages.as_array().into_iter().flatten().collect();
+    let state = || shared.lock().unwrap_or_else(|e| e.into_inner());
+    let images = state().images.clone();
+    let children =
+        subagents::read(target, provider, session, cwd, &messages, images.as_ref()).await?;
+    state().subagents.restore(&children);
+    Ok(subagents::entries(provider, children))
 }
 
 fn url_encode(input: &str) -> String {
@@ -1461,10 +1593,9 @@ mod tests {
             thinking_option_id: None,
             system_prompt: None,
             active_turn_id: None,
-            texts: StreamedText::default(),
-            closed_parts: HashSet::new(),
-            reasoning_parts: HashSet::new(),
-            user_messages: HashSet::new(),
+            parts: Parts::default(),
+            subagents: subagents::Subagents::default(),
+            requests: requests::Requests::default(),
             images: Some(ProviderImageStore::new(home.path(), uid, |_| {
                 Ok("shot".to_owned())
             })),

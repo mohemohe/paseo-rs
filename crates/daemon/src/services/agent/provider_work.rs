@@ -216,6 +216,18 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
     }
 }
 
+/// Shows the subagents again that a resumed session had before.
+pub(super) async fn restore_children(
+    inner: &Weak<AgentServiceInner>,
+    id: &str,
+    history: Vec<paseo_agent::ChildHistoryEntry>,
+) {
+    let Some(inner) = inner.upgrade() else { return };
+    if let Ok(record) = load_agent_record(&inner, id).await {
+        apply_history(&inner, &record, super::resume::child_events(history)).await;
+    }
+}
+
 pub(super) async fn apply_history(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,

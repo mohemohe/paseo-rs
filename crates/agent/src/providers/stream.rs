@@ -7,6 +7,7 @@ use paseo_protocol::{AgentTimelineItem, McpToolIdentity, ToolCallDetail, ToolCal
 use serde_json::{Value, json};
 
 use super::common::{assistant_message, map_tool_detail, new_id, reasoning_item, tool_call_item};
+use super::omp::subagents::task_detail;
 
 use crate::ProviderImageStore;
 use crate::provider_image::Image;
@@ -109,6 +110,8 @@ pub(crate) struct ReplyStream {
     calls: HashMap<String, Value>,
     /// The MCP tools behind the names of tools that Paseo runs for the session.
     bridged: HashMap<String, McpToolIdentity>,
+    /// OMP's own tools have rows of their own.
+    omp: bool,
     /// Where the images that tools return go.
     pub(crate) images: Option<ProviderImageStore>,
 }
@@ -119,9 +122,10 @@ impl ReplyStream {
         self.bridged.get(name)
     }
 
-    pub(crate) fn new(bridged: HashMap<String, McpToolIdentity>) -> Self {
+    pub(crate) fn omp(bridged: HashMap<String, McpToolIdentity>) -> Self {
         Self {
             bridged,
+            omp: true,
             ..Self::default()
         }
     }
@@ -129,6 +133,7 @@ impl ReplyStream {
     pub(crate) fn reset(&mut self) {
         *self = Self {
             bridged: std::mem::take(&mut self.bridged),
+            omp: self.omp,
             images: self.images.take(),
             ..Self::default()
         };
@@ -294,7 +299,12 @@ impl ReplyStream {
             }
             return item;
         }
-        let detail = map_tool_detail(&name, &args, output.as_deref());
+        let detail = if self.omp && name == "task" {
+            let details = result.map_or(&Value::Null, |result| &result["details"]);
+            task_detail(&args, output.as_deref(), details)
+        } else {
+            map_tool_detail(&name, &args, output.as_deref())
+        };
         tool_call_item(call_id, name, status, detail, error)
     }
 }

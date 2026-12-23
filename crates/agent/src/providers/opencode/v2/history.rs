@@ -6,12 +6,15 @@ use serde_json::Value;
 
 use super::super::super::import::{ImportedSession, text, timestamp, user_message};
 use super::super::super::turn_metrics::opencode_turns;
+use super::super::subagents::child_history;
 use super::super::{Server, url_encode};
-use super::Api;
 use super::timeline::Timeline;
+use super::{Api, children, session_path};
 use crate::{ProviderImageStore, SessionHistoryEntry};
 
 const PAGE: usize = 100;
+const TAIL_PAGE: usize = 25;
+const MAX_TAIL_PAGES: usize = 40;
 
 /// The newest sessions, without subagents and archived ones.
 pub(in super::super) async fn sessions(
@@ -58,7 +61,41 @@ pub(super) async fn messages(api: &Api, session: &str) -> Result<Vec<Value>, Str
     }
 }
 
+/// The messages since the last one that can not change any more.
+pub(super) async fn tail(
+    api: &Api,
+    session: &str,
+    timeline: &Timeline,
+) -> Result<Vec<Value>, String> {
+    let path = session_path(session, "/message");
+    let mut open = timeline.open.clone();
+    let mut newest_first = Vec::new();
+    let mut query = "order=desc".to_owned();
+    for _ in 0..MAX_TAIL_PAGES {
+        let mut page = api
+            .get(&format!("{path}?limit={TAIL_PAGE}&{query}"))
+            .await?;
+        let mut reached = timeline.settled.is_empty();
+        if let Value::Array(rows) = page["data"].take() {
+            for row in rows {
+                let id = row["id"].as_str().unwrap_or_default();
+                reached |= timeline.settled.contains(id);
+                open.remove(id);
+                newest_first.push(row);
+            }
+        }
+        let next = page["cursor"]["next"].as_str();
+        let Some(next) = next.filter(|_| !(reached && open.is_empty())) else {
+            break;
+        };
+        query = format!("cursor={}", url_encode(next));
+    }
+    newest_first.reverse();
+    Ok(newest_first)
+}
+
 pub(in super::super) async fn read(
+    provider: &str,
     server: &Server,
     session: &str,
     cwd: &Path,
@@ -69,6 +106,15 @@ pub(in super::super) async fn read(
         .data(&format!("/session/{}", url_encode(session)))
         .await?;
     let messages = messages(&api, session).await?;
+    let children = async {
+        let infos = children::tree(&api, session).await?;
+        children::read(&api, session, &infos, &[], || images.cloned()).await
+    };
+    let children = children.await.unwrap_or_else(|error| {
+        eprintln!("OpenCode did not list the subagents: {error}");
+        Vec::new()
+    });
+    let children = children.into_iter().map(|child| child.shown).collect();
     let model = &info["model"];
     Ok(ImportedSession {
         session_id: session.to_owned(),
@@ -80,13 +126,17 @@ pub(in super::super) async fn read(
         mode_id: text(&info["agent"]),
         thinking_option_id: text(&model["variant"]),
         provider_options: serde_json::Map::new(),
-        history: rows(&messages, images),
+        history: rows(&messages, &mut Timeline::default(), images),
+        children: child_history(provider, children),
     })
 }
 
-fn rows(messages: &[Value], images: Option<&ProviderImageStore>) -> Vec<SessionHistoryEntry> {
+pub(super) fn rows(
+    messages: &[Value],
+    timeline: &mut Timeline,
+    images: Option<&ProviderImageStore>,
+) -> Vec<SessionHistoryEntry> {
     let mut metrics = opencode_turns(messages, true);
-    let mut timeline = Timeline::default();
     let mut rows: Vec<SessionHistoryEntry> = Vec::new();
     for message in messages {
         let sent = timestamp(&message["time"]["created"]);
@@ -95,6 +145,7 @@ fn rows(messages: &[Value], images: Option<&ProviderImageStore>) -> Vec<SessionH
             let prompt = message["text"].as_str().unwrap_or_default();
             let item = user_message(prompt.to_owned(), text(&message["id"]));
             rows.push(SessionHistoryEntry::new(sent, item));
+            timeline.message(message, None);
             continue;
         }
         let items = timeline.message(message, images);

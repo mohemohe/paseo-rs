@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use paseo_protocol::{
-    AgentMetric, AgentTimelineItem, OptionalNullable, TodoItem, ToolCallDetail, ToolCallStatus,
+    AgentMetric, AgentTimelineItem, OptionalNullable, ProviderSubagentState,
+    ProviderSubagentStatus, TodoItem, ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Value, json};
 
@@ -17,7 +18,7 @@ use super::super::common::{
     tool_call_item,
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
-use super::super::omp::custom;
+use super::super::omp::{custom, subagents};
 use super::super::stream::{content_text, custom_message, tool_result_text};
 use super::super::turn_metrics::ReplayedTurns;
 use super::*;
@@ -102,13 +103,8 @@ pub(super) fn read(
     let shown = file.display();
     let descriptor = describe(&file, omp, None)
         .ok_or_else(|| format!("{} session has no header: {shown}", provider.label))?;
-    let contents =
-        fs::read(&file).map_err(|error| format!("Could not read session {shown}: {error}"))?;
-    // A provider that is writing the file can leave a partial last record.
-    let records: Vec<Value> = String::from_utf8_lossy(&contents)
-        .lines()
-        .filter_map(|line| serde_json::from_str(line.trim()).ok())
-        .collect();
+    let records =
+        read_records(&file).map_err(|error| format!("Could not read session {shown}: {error}"))?;
     let mut title = descriptor.title;
     if !omp {
         // The descriptor samples the ends of the file; a name can lie between them.
@@ -118,13 +114,26 @@ pub(super) fn read(
             .find_map(|entry| explicit_title(entry, omp));
     }
     let images = Images {
-        store: images,
+        store: images.cloned(),
         blobs: if omp {
             Some(omp_blobs(provider, cwd)?)
         } else {
             None
         },
     };
+    let branch = active_branch(records);
+    let mut children = Vec::new();
+    if omp {
+        let mut seen = HashSet::from([file.clone()]);
+        read_children(
+            &provider.id,
+            &file,
+            &branch,
+            &images,
+            &mut seen,
+            &mut children,
+        );
+    }
     Ok(ImportedSession {
         session_id: descriptor.session_id,
         native_handle: file.to_string_lossy().into_owned(),
@@ -133,8 +142,188 @@ pub(super) fn read(
         mode_id: None,
         thinking_option_id: descriptor.thinking,
         provider_options: serde_json::Map::new(),
-        history: history(&provider.id, &active_branch(records), omp, &images),
+        history: history(&provider.id, &branch, omp, &images),
+        children,
     })
+}
+
+fn read_records(file: &Path) -> std::io::Result<Vec<Value>> {
+    let contents = fs::read(file)?;
+    // A provider that is writing the file can leave a partial last record.
+    Ok(String::from_utf8_lossy(&contents)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line.trim()).ok())
+        .collect())
+}
+
+/// What the subagents of an OMP session did before.
+pub(crate) fn omp_children(
+    provider: &str,
+    file: &Path,
+    images: Option<ProviderImageStore>,
+) -> Vec<ChildHistoryEntry> {
+    let mut children = Vec::new();
+    if let Ok(records) = read_records(file) {
+        let images = Images {
+            store: images,
+            blobs: None,
+        };
+        let mut seen = HashSet::from([file.to_owned()]);
+        let branch = active_branch(records);
+        read_children(provider, file, &branch, &images, &mut seen, &mut children);
+    }
+    children
+}
+
+/// The transcript of a subagent.
+struct Transcript {
+    id: String,
+    name: String,
+    call: String,
+    file: PathBuf,
+    status: ProviderSubagentStatus,
+}
+
+/// Upstream `readSubagentTranscripts`.
+fn transcripts(file: &Path, branch: &[Value]) -> Vec<Transcript> {
+    let mut names = HashMap::new();
+    let mut found = Vec::new();
+    for message in branch.iter().map(|entry| &entry["message"]) {
+        if message["role"] == "assistant" {
+            for block in message["content"].as_array().into_iter().flatten() {
+                if block["type"] == "toolCall"
+                    && block["name"] == "task"
+                    && let Some(id) = block["id"].as_str()
+                {
+                    names.insert(id, text(&block["arguments"]["agent"]).unwrap_or_default());
+                }
+            }
+        }
+        if message["role"] != "toolResult" || message["toolName"] != "task" {
+            continue;
+        }
+        let call = message["toolCallId"].as_str().unwrap_or_default();
+        let Some(name) = names.get(call) else {
+            continue;
+        };
+        let failed = message["isError"] == true;
+        let before = found.len();
+        for result in message["details"]["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            // The id names the file, which has to stay beside the session's own.
+            let id = result["id"].as_str().map(Path::new);
+            let Some(base) = id.and_then(Path::file_name).and_then(|base| base.to_str()) else {
+                continue;
+            };
+            let error = match &result["error"] {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(error) => !error.is_empty(),
+                _ => true,
+            };
+            let exited = result["exitCode"].as_f64().is_some_and(|code| code != 0.0);
+            found.push(Transcript {
+                id: result["id"].as_str().unwrap_or(base).to_owned(),
+                name: text(&result["agent"]).unwrap_or_else(|| name.clone()),
+                call: call.to_owned(),
+                file: file.with_extension("").join(format!("{base}.jsonl")),
+                status: if failed || error || exited {
+                    ProviderSubagentStatus::Failed
+                } else if result["aborted"] == true {
+                    ProviderSubagentStatus::Canceled
+                } else {
+                    ProviderSubagentStatus::Completed
+                },
+            });
+        }
+        if found.len() > before {
+            continue;
+        }
+        let output = content_text(&message["content"], "\n");
+        if let Some(path) = subagents::transcript_path(&output).map(PathBuf::from)
+            && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+        {
+            found.push(Transcript {
+                id: id.to_owned(),
+                name: name.clone(),
+                call: call.to_owned(),
+                file: path.clone(),
+                status: if failed {
+                    ProviderSubagentStatus::Failed
+                } else {
+                    ProviderSubagentStatus::Completed
+                },
+            });
+        }
+    }
+    found
+}
+
+/// Upstream `replaySubagentTranscript`.
+fn read_children(
+    provider: &str,
+    file: &Path,
+    branch: &[Value],
+    images: &Images,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<ChildHistoryEntry>,
+) {
+    for transcript in transcripts(file, branch) {
+        if !seen.insert(transcript.file.clone()) {
+            continue;
+        }
+        let branch = active_branch(read_records(&transcript.file).unwrap_or_default());
+        let model = branch.iter().rev().find_map(used_model);
+        let upsert = |status, entry: Option<&Value>| ChildHistoryEntry {
+            timestamp: entry.and_then(|entry| timestamp(&entry["timestamp"])),
+            event: AgentStreamEvent::ProviderSubagentUpserted {
+                provider: provider.to_owned(),
+                subagent: ProviderSubagentState {
+                    id: transcript.id.clone(),
+                    parent_subagent_id: None,
+                    title: Some(subagents::title(&transcript.name, model.as_deref())),
+                    description: None,
+                    status,
+                    tool_call_id: Some(transcript.call.clone()),
+                    subtitle: None,
+                    cwd: None,
+                },
+            },
+        };
+        out.push(upsert(ProviderSubagentStatus::Running, branch.first()));
+        for row in history(provider, &branch, true, images) {
+            out.push(ChildHistoryEntry {
+                timestamp: row.timestamp,
+                event: AgentStreamEvent::ProviderSubagentTimeline {
+                    provider: provider.to_owned(),
+                    subagent_id: transcript.id.clone(),
+                    item: row.item,
+                },
+            });
+        }
+        read_children(provider, &transcript.file, &branch, images, seen, out);
+        out.push(upsert(transcript.status, branch.last()));
+    }
+}
+
+/// The model that an entry chose or that answered, as `provider/model`.
+fn used_model(entry: &Value) -> Option<String> {
+    let (source, model) = if entry["type"] == "model_change" {
+        (entry, &entry["modelId"])
+    } else if entry["type"] == "message" && entry["message"]["role"] == "assistant" {
+        let message = &entry["message"];
+        let model = match &message["responseModel"] {
+            Value::Null => &message["model"],
+            model => model,
+        };
+        (message, model)
+    } else {
+        return None;
+    };
+    let provider = text(&source["provider"])?;
+    text(model).map(|model| format!("{provider}/{model}"))
 }
 
 /// A session file, or the file of a session id under the configured directory.
@@ -538,16 +727,17 @@ struct OpenCall {
 }
 
 /// Where the images of tool results go, and where OMP keeps the ones it took out of the file.
-struct Images<'a> {
-    store: Option<&'a ProviderImageStore>,
+#[derive(Clone, Default)]
+struct Images {
+    store: Option<ProviderImageStore>,
     blobs: Option<PathBuf>,
 }
 
-impl Images<'_> {
+impl Images {
     fn markdown(&self, block: &Value) -> Option<String> {
         let image = Image::from_block(block)?;
         let Some(hash) = image.data().strip_prefix("blob:sha256:") else {
-            return image.markdown(self.store);
+            return image.markdown(self.store.as_ref());
         };
         let plain = hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
         let blob = self.blobs.as_ref().filter(|_| plain)?.join(hash);
@@ -561,24 +751,66 @@ impl Images<'_> {
         match bytes {
             Some(bytes) => {
                 let data = base64_encode(&bytes);
-                Image::new(&data, block["mimeType"].as_str()).markdown(self.store)
+                Image::new(&data, block["mimeType"].as_str()).markdown(self.store.as_ref())
             }
             None => image.markdown(None),
         }
     }
 }
 
-struct Replay<'a> {
-    provider: &'a str,
+/// Turns stored messages into rows.
+pub(crate) struct Replay {
+    provider: String,
     omp: bool,
-    images: &'a Images<'a>,
+    images: Images,
     turns: ReplayedTurns,
     rows: Vec<SessionHistoryEntry>,
     open: Vec<OpenCall>,
     time: Option<String>,
+    /// How many rows were already taken.
+    taken: usize,
 }
 
-impl Replay<'_> {
+impl Replay {
+    fn new(provider: &str, omp: bool, images: Images) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            omp,
+            images,
+            turns: ReplayedTurns::new(omp),
+            rows: Vec::new(),
+            open: Vec::new(),
+            time: None,
+            taken: 0,
+        }
+    }
+
+    /// For the messages that OMP reports while it works.
+    pub(crate) fn omp(provider: &str, store: Option<ProviderImageStore>) -> Self {
+        Self::new(provider, true, Images { store, blobs: None })
+    }
+
+    /// The rows that a message adds.
+    pub(crate) fn add(&mut self, message: &Value) -> Vec<AgentTimelineItem> {
+        self.message(message, None);
+        self.taken += self.rows.len();
+        self.rows.drain(..).map(|row| row.item).collect()
+    }
+
+    fn detail(
+        &self,
+        name: &str,
+        args: &Value,
+        output: Option<&str>,
+        details: &Value,
+    ) -> ToolCallDetail {
+        if self.omp && name == "task" {
+            subagents::task_detail(args, output, details)
+        } else {
+            map_tool_detail(name, args, output)
+        }
+    }
+
     fn push(&mut self, item: AgentTimelineItem) {
         self.rows
             .push(SessionHistoryEntry::new(self.time.clone(), item));
@@ -590,7 +822,7 @@ impl Replay<'_> {
         }
     }
 
-    fn finish_call(&mut self, id: &str, name: &str, output: String, failed: bool) {
+    fn finish_call(&mut self, id: &str, name: &str, output: String, failed: bool, details: &Value) {
         let call = self
             .open
             .iter()
@@ -605,7 +837,8 @@ impl Replay<'_> {
         } else {
             ToolCallStatus::Completed
         };
-        let detail = map_tool_detail(&name, &args, (!output.is_empty()).then_some(&output));
+        let shown = (!output.is_empty()).then_some(output.as_str());
+        let detail = self.detail(&name, &args, shown, details);
         let error = (failed && !output.is_empty()).then_some(output);
         self.push(tool_call_item(id.to_owned(), name, status, detail, error));
     }
@@ -615,7 +848,7 @@ impl Replay<'_> {
         for call in std::mem::take(&mut self.open) {
             let OpenCall { id, name, args } = call;
             let error = "Interrupted".to_owned();
-            let detail = map_tool_detail(&name, &args, Some(&error));
+            let detail = self.detail(&name, &args, Some(&error), &Value::Null);
             let status = ToolCallStatus::Failed;
             self.push(tool_call_item(id, name, status, detail, Some(error)));
         }
@@ -646,7 +879,7 @@ impl Replay<'_> {
                         Some("thinking") => field("thinking").map(reasoning_item),
                         Some("toolCall") => field("id").zip(field("name")).map(|(id, name)| {
                             let args = part["arguments"].clone();
-                            let detail = map_tool_detail(&name, &args, None);
+                            let detail = self.detail(&name, &args, None, &Value::Null);
                             self.open.push(OpenCall {
                                 id: id.clone(),
                                 name: name.clone(),
@@ -669,7 +902,8 @@ impl Replay<'_> {
                 } else {
                     tool_result_text(blocks)
                 };
-                self.finish_call(id, name, output, message["isError"] == true);
+                let failed = message["isError"] == true;
+                self.finish_call(id, name, output, failed, &message["details"]);
                 for block in blocks {
                     if let Some(image) = self.images.markdown(block) {
                         self.push(assistant_message(image));
@@ -694,7 +928,11 @@ impl Replay<'_> {
                 self.push(tool_call_item(id, "bash".into(), status, detail, None));
             }
             "custom" if message["display"] != false => {
-                let id = format!("{}-custom-{}", self.provider, self.rows.len() + 1);
+                let id = format!(
+                    "{}-custom-{}",
+                    self.provider,
+                    self.taken + self.rows.len() + 1
+                );
                 if self.omp {
                     if let Some(item) = custom::read(message, id) {
                         self.push(item);
@@ -715,17 +953,9 @@ fn history(
     provider: &str,
     branch: &[Value],
     omp: bool,
-    images: &Images<'_>,
+    images: &Images,
 ) -> Vec<SessionHistoryEntry> {
-    let mut replay = Replay {
-        provider,
-        omp,
-        images,
-        turns: ReplayedTurns::new(omp),
-        rows: Vec::new(),
-        open: Vec::new(),
-        time: None,
-    };
+    let mut replay = Replay::new(provider, omp, images.clone());
     for entry in branch {
         replay.time = timestamp(&entry["timestamp"]);
         match entry["type"].as_str() {

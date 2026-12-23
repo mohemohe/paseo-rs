@@ -8183,6 +8183,7 @@ async fn monitor_session(
     let mut observations = None;
     let mut account_usage = None;
     let mut slash_commands = None;
+    let mut child_history = None;
     let mut accepting_commands = true;
     if let Some(inner) = inner.upgrade() {
         note_session(&inner, &agent_id, &session).await;
@@ -8194,6 +8195,9 @@ async fn monitor_session(
         }
         if let Some(receiver) = session.take_account_usage() {
             account_usage = Some(receiver);
+        }
+        if let Some(receiver) = session.take_child_history() {
+            child_history = Some(receiver);
         }
         // A prompt after rewind can replace the CLI and its usage channel.
         if let Some(receiver) = session.take_usage_observations() {
@@ -8215,6 +8219,10 @@ async fn monitor_session(
                 }
                 Some(usage) = async { account_usage.as_mut()?.recv().await } => {
                     provider_work::forward_account_usage(&inner, &agent_id, usage);
+                    continue;
+                }
+                Some(history) = async { child_history.as_mut()?.recv().await } => {
+                    provider_work::restore_children(&inner, &agent_id, history).await;
                     continue;
                 }
                 Some(_) = async { slash_commands.as_mut()?.recv().await } => {

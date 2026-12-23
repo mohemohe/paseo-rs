@@ -13,13 +13,13 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::ProviderImageStore;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::ClaudePromptInput;
 use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
+use crate::{ChildHistoryEntry, ProviderImageStore};
 
 use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, default_provider_capabilities, drain_into_buffer,
@@ -27,6 +27,7 @@ use super::common::{
 };
 use super::extension_file::ExtensionFile;
 use super::extension_ui::{self, Dialog};
+use super::import::omp_children;
 use super::live_turn::{
     self, Prompt, STATS_INTERVAL, StatsReporter, StopSender, Stopped, TurnEnd, end_stopped,
     end_turn, now_ms, prompt_command,
@@ -44,6 +45,7 @@ mod host_tools;
 mod html;
 mod jobs;
 pub(super) mod questions;
+pub(super) mod subagents;
 #[cfg(all(test, unix))]
 mod tests;
 mod watch;
@@ -98,6 +100,7 @@ struct OmpSharedState {
     /// How many `/jobs kill` commands OMP is answering.
     stopping_jobs: usize,
     replies: ReplyStream,
+    subagents: subagents::Subagents,
     meter: TurnMeter,
     /// The last reply, for an end that does not repeat it.
     last_reply: Value,
@@ -129,6 +132,21 @@ impl OmpSharedState {
         self.active_turn_id.take()
     }
 
+    /// Reports how a turn ended. Unless it was completed, nothing it started goes on.
+    fn finish(
+        &mut self,
+        provider: &str,
+        event: AgentStreamEvent,
+        tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+    ) {
+        if !matches!(event, AgentStreamEvent::TurnCompleted { .. }) {
+            for event in self.subagents.cancel(provider) {
+                let _ = tx.send(event);
+            }
+        }
+        let _ = tx.send(event);
+    }
+
     fn observe_activity(&mut self, event: &Value) {
         self.last_activity = Instant::now();
         match event["type"].as_str() {
@@ -158,6 +176,7 @@ pub struct OmpAgentSession {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
+    child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
     stops: StopSender,
     watcher: Watcher,
     /// Starts OMP again for a mode, which it only takes at its launch.
@@ -269,12 +288,13 @@ impl OmpAgentSession {
             jobs: None,
             can_stop_jobs,
             stopping_jobs: 0,
-            replies: ReplyStream::new(
+            replies: ReplyStream::omp(
                 host_tools
                     .as_ref()
                     .map(|host| host.identities())
                     .unwrap_or_default(),
             ),
+            subagents: subagents::Subagents::default(),
             meter: TurnMeter::new(true),
             last_reply: Value::Null,
             active_turn_id: None,
@@ -302,7 +322,8 @@ impl OmpAgentSession {
                         let mut st = lock(&shared_bg);
                         if st.active_turn_id.as_ref() == Some(&turn_id) {
                             let turn_id = st.end_turn();
-                            let _ = tx_bg.send(turn_canceled(&provider_bg, turn_id, "interrupted"));
+                            let event = turn_canceled(&provider_bg, turn_id, "interrupted");
+                            st.finish(&provider_bg, event, &tx_bg);
                         }
                         let _ = done.send(());
                         continue;
@@ -326,7 +347,7 @@ impl OmpAgentSession {
                                 if matches!(event, AgentStreamEvent::TurnCompleted { .. }) {
                                     watcher_bg.stats.completed(turn_id, st.meter.last_reply());
                                 }
-                                let _ = tx_bg.send(event);
+                                st.finish(&provider_bg, event, &tx_bg);
                             }
                             TurnEnd::Silent { aborted } => {
                                 let turn_id = st.end_turn();
@@ -338,14 +359,16 @@ impl OmpAgentSession {
                                     };
                                 }
                                 let error = "OMP provider idle deadline exceeded".to_owned();
-                                let _ = tx_bg.send(turn_failed(&provider_bg, turn_id, error, None));
+                                let event = turn_failed(&provider_bg, turn_id, error, None);
+                                st.finish(&provider_bg, event, &tx_bg);
                                 if !aborted {
                                     break;
                                 }
                             }
                             TurnEnd::Refused(error) => {
                                 let turn_id = st.end_turn();
-                                let _ = tx_bg.send(turn_failed(&provider_bg, turn_id, error, None));
+                                let event = turn_failed(&provider_bg, turn_id, error, None);
+                                st.finish(&provider_bg, event, &tx_bg);
                             }
                             TurnEnd::Answered => {}
                             TurnEnd::Local => {
@@ -389,10 +412,41 @@ impl OmpAgentSession {
                                 signal: None,
                             };
                         }
+                        for event in st.subagents.cancel(&provider_bg) {
+                            let _ = tx_bg.send(event);
+                        }
                         break;
                     }
                 }
             }
+        });
+
+        // An older OMP reports less, or nothing.
+        let follower = Arc::downgrade(&rpc);
+        tokio::spawn(async move {
+            for level in ["events", "progress"] {
+                let Some(rpc) = follower.upgrade() else {
+                    return;
+                };
+                let command = json!({ "type": "set_subagent_subscription", "level": level });
+                if rpc.request(command, RPC_TIMEOUT).await.is_ok() {
+                    return;
+                }
+            }
+        });
+        let child_history = resume_file.is_some().then(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (provider, shared) = (spec.provider_id.clone(), shared.clone());
+            tokio::task::spawn_blocking(move || {
+                let (file, images) = {
+                    let st = lock(&shared);
+                    (st.session_file.clone(), st.replies.images.clone())
+                };
+                if let Some(file) = file {
+                    let _ = tx.send(omp_children(&provider, file.as_ref(), images));
+                }
+            });
+            rx
         });
 
         Ok(Self {
@@ -402,6 +456,7 @@ impl OmpAgentSession {
             events_rx,
             event_buf: VecDeque::new(),
             bg_task: Some(bg_task),
+            child_history,
             stops,
             watcher,
             spec,
@@ -681,6 +736,12 @@ impl OmpAgentSession {
             .unwrap_or_else(|e| e.into_inner())
             .commands
             .clone()
+    }
+
+    pub fn take_child_history(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
+        self.child_history.take()
     }
 
     pub fn can_stop_runtime(&self) -> bool {
@@ -1122,7 +1183,15 @@ fn handle_omp_event(
                 return Handled::Local;
             }
         }
-        st.replies.items(ev)
+        let images = st.replies.images.clone();
+        for event in st.subagents.observe(provider, ev, images.as_ref()) {
+            let _ = tx.send(event);
+        }
+        let mut items = st.replies.items(ev);
+        for item in &mut items {
+            st.subagents.complete(item);
+        }
+        items
     };
     for item in items {
         let _ = tx.send(timeline_event(provider, item));
