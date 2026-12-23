@@ -669,7 +669,8 @@ setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dar
 setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
 setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
 setting_enum!(ServiceUrlBehavior, Ask, Ask => "ask", InApp => "in-app", External => "external");
-setting_enum!(PullRequestLocation, Explorer, Main => "main", Explorer => "explorer");
+setting_enum!(PullRequestLocation, Explorer,
+    Main => "main", Side => "side", Explorer => "explorer");
 setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
 setting_enum!(pub(crate) TurnDisplayMode, CollapseTurns,
     CollapseTurns => "collapseTurns", All => "full", CollapseToolCalls => "collapseToolCalls");
@@ -678,6 +679,36 @@ setting_enum!(SyntaxThemeId, One,
     Github => "github", Catppuccin => "catppuccin",
     Dracula => "dracula", TokyoNight => "tokyo-night", One => "one",
     Nord => "nord", Gruvbox => "gruvbox", Solarized => "solarized");
+
+/// What opens in the main panel or in the workspace's side panel, as the user chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OpenSource {
+    ExplorerFiles,
+    Diffs,
+    ChatFiles,
+    DiffFiles,
+    Subagents,
+}
+
+impl OpenSource {
+    pub const ALL: [Self; 5] = [
+        Self::ExplorerFiles,
+        Self::Diffs,
+        Self::ChatFiles,
+        Self::DiffFiles,
+        Self::Subagents,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::ExplorerFiles => "explorerFiles",
+            Self::Diffs => "diffs",
+            Self::ChatFiles => "chatFiles",
+            Self::DiffFiles => "diffFiles",
+            Self::Subagents => "subagents",
+        }
+    }
+}
 
 impl ContentWidth {
     pub fn max_width(self) -> Option<f32> {
@@ -944,6 +975,8 @@ pub struct AppSettings {
     pub send_shortcut: SendShortcut,
     pub service_url_behavior: ServiceUrlBehavior,
     pub pull_request_location: PullRequestLocation,
+    /// What opens in the side panel; the rest opens in the main one.
+    pub(crate) open_in_side_pane: BTreeSet<OpenSource>,
     pub send_behavior: SendBehavior,
     pub(crate) turn_display_mode: TurnDisplayMode,
     pub chat_outline_enabled: bool,
@@ -992,6 +1025,10 @@ impl AppSettings {
             send_shortcut: SendShortcut::parse(&v["sendShortcut"]),
             service_url_behavior: ServiceUrlBehavior::parse(&v["serviceUrlBehavior"]),
             pull_request_location: PullRequestLocation::parse(&v["pullRequestOpenLocation"]),
+            open_in_side_pane: OpenSource::ALL
+                .into_iter()
+                .filter(|source| v["openInSidePane"][source.key()] == true)
+                .collect(),
             send_behavior: SendBehavior::parse(&v["sendBehavior"]),
             turn_display_mode: TurnDisplayMode::parse(&v["chatDisplay"]),
             chat_outline_enabled: v["chatOutlineEnabled"].as_bool().unwrap_or(true),
@@ -1030,6 +1067,10 @@ impl AppSettings {
             "sendShortcut": self.send_shortcut.as_str(),
             "serviceUrlBehavior": self.service_url_behavior.as_str(),
             "pullRequestOpenLocation": self.pull_request_location.as_str(),
+            "openInSidePane": OpenSource::ALL
+                .map(|source| (source.key().to_owned(), self.open_in_side_pane.contains(&source)))
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
             "sendBehavior": self.send_behavior.as_str(),
             "chatDisplay": self.turn_display_mode.as_str(),
             "chatOutlineEnabled": self.chat_outline_enabled,
@@ -1567,7 +1608,7 @@ mod tests {
     fn pull_request_location_round_trip() {
         use PullRequestLocation::*;
         let mut store = PreferenceStore::in_memory();
-        for (choice, key) in [(Main, "main"), (Explorer, "explorer")] {
+        for (choice, key) in [(Main, "main"), (Side, "side"), (Explorer, "explorer")] {
             let mut settings = store.app_settings();
             assert_eq!(settings.pull_request_location, Explorer);
             settings.pull_request_location = choice;
@@ -1579,6 +1620,26 @@ mod tests {
             assert_eq!(store.app_settings().pull_request_location, choice);
             store.set(APP_SETTINGS_KEY, json!({}));
         }
+    }
+
+    #[test]
+    fn open_in_side_pane_round_trip() {
+        let mut store = PreferenceStore::in_memory();
+        let mut settings = store.app_settings();
+        assert!(settings.open_in_side_pane.is_empty());
+        settings.open_in_side_pane.insert(OpenSource::ChatFiles);
+        store.set_app_settings(&settings);
+        assert_eq!(
+            store.get(APP_SETTINGS_KEY).unwrap()["openInSidePane"],
+            json!({
+                "explorerFiles": false,
+                "diffs": false,
+                "chatFiles": true,
+                "diffFiles": false,
+                "subagents": false,
+            })
+        );
+        assert_eq!(store.app_settings(), settings);
     }
 
     #[test]

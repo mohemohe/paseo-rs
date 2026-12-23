@@ -10,6 +10,7 @@ use crate::{
     },
     icons,
     plugin_view::PluginPalette,
+    preferences::OpenSource,
     theme::{Theme, type_scale},
 };
 use paseo_protocol::CheckoutDiffMode;
@@ -536,7 +537,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
                         .key("changes-open-file")
                         .on_select_tx(move |s: &mut State, _| {
                             s.explorer_model_mut().menu = None;
-                            s.open_explorer_target(&path, false, overlay);
+                            s.open_explorer_target(&path, false, OpenSource::Diffs, overlay);
                         }),
                 );
             }
@@ -640,7 +641,7 @@ fn change_row(
     item.role("button")
         .hover_fill(t.surface_hover)
         .on_press_tx(move |s: &mut State, tx| {
-            s.open_explorer_target(&path, true, overlay);
+            s.open_explorer_target(&path, true, OpenSource::Diffs, overlay);
             tx.scroll_center(format!("working-diff-header-{path}"));
         })
 }
@@ -861,7 +862,12 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
                                 if directory {
                                     s.explorer_press_row(&path);
                                 } else {
-                                    s.open_explorer_target(&path, false, overlay);
+                                    s.open_explorer_target(
+                                        &path,
+                                        false,
+                                        OpenSource::ExplorerFiles,
+                                        overlay,
+                                    );
                                 }
                             }
                             Action::DefaultApp => s.explorer_open_default_app(&path),
@@ -1003,7 +1009,7 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: boo
         if dir {
             s.explorer_press_row(&path);
         } else {
-            s.open_explorer_target(&path, false, overlay);
+            s.open_explorer_target(&path, false, OpenSource::ExplorerFiles, overlay);
         }
         if filtering && dir {
             tx.focus_when_shown(format!("explorer-row-{path}"), true);

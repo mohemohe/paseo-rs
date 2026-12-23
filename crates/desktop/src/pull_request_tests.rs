@@ -265,6 +265,7 @@ fn a_failed_check_is_attached_with_its_log_when_there_is_one() {
     assert_eq!(attached.len(), 1);
     assert!(!attached[0].1.contains("Conclusion"));
 
+    assert!(rt.find("pr-pane-checks-ring").is_some());
     rt.click("pr-pane-check-group-Failure");
     rt.frame(0.2);
     assert!(rt.find("pr-pane-check-Failure-0").is_none());
@@ -416,6 +417,25 @@ fn the_pull_request_opens_where_the_setting_says() {
     rt.state.workspaces = rows;
     rt.frame(0.3);
     assert!(rt.find("pull-request-empty-state").is_some());
+}
+
+#[test]
+fn a_pull_request_found_for_the_side_panel_loads_its_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, received) = fixture();
+    state.explorer_open = false;
+    state.select_explorer_tab(ExplorerTab::Files);
+    state.settings.pull_request_location = crate::preferences::PullRequestLocation::Side;
+    state.set_layout_store_path(dir.path().join("desktop-layout.json"));
+    state.connect_layout("srv", "local mock endpoint");
+    let rows = state.workspaces.clone();
+    state.replace_live_workspaces(rows);
+    state.narrow_window.set(Some(false));
+    // The fixture's explorer asked for it already.
+    state.pull_request_pane_mut().requested = None;
+    reads(&received);
+    assert!(state.add_found_pull_request());
+    assert_eq!(reads(&received).len(), 1);
 }
 
 #[test]

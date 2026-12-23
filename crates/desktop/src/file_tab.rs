@@ -2,6 +2,7 @@
 use super::{ActiveTab, Page, State, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab};
 use crate::bridge::{BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES};
 use crate::i18n::{LangHandle, tr};
+use crate::preferences::OpenSource;
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
 use rune::{Image, ImageCache, ImageLimits, TextEdit, Tx};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc::Sender};
@@ -513,10 +514,28 @@ impl State {
         self.open_file_tab_inner(path, None, false);
     }
 
+    pub(crate) fn opens_beside(&self, source: OpenSource) -> bool {
+        self.settings.open_in_side_pane.contains(&source)
+    }
+
+    /// Opens a file where the user wants the ones picked from `source`.
+    pub(crate) fn open_file_tab_at(&mut self, path: &str, source: OpenSource) {
+        self.focus_file_pane(path, source);
+        self.open_file_tab(path);
+    }
+
+    fn focus_file_pane(&mut self, path: &str, source: OpenSource) {
+        if self.opens_beside(source) {
+            let tab = WorkspaceTab::File { path: path.into() };
+            self.focus_side_pane_for(&WorkspaceTabSlot::Other(tab));
+        }
+    }
+
     /// Opens a file referenced by a timeline reply link, handing what the tab cannot show to
     /// the preferred external editor.
     pub(crate) fn open_file_tab_from_link(&mut self, path: &str, line: Option<(u64, u64)>) {
         let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
+        self.focus_file_pane(path, OpenSource::ChatFiles);
         self.open_file_tab_inner(path, line, true);
         self.remember_parent_tab(&workspace, parent);
     }

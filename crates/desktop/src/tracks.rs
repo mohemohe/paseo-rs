@@ -4,9 +4,11 @@ use crate::{
     bridge::{BridgeCommand, TrackCommand, TrackEvent},
     composer::controls_view_for_agent,
     i18n::{Lang, tr},
+    preferences::OpenSource,
     sidebar_model::StatusBucket,
     state::{
-        AgentSession, AgentStatus, ShellMenu, TimelineEntry, TimelineKind, Workspace, select_agent,
+        AgentSession, AgentStatus, ShellMenu, TimelineEntry, TimelineKind, Workspace,
+        WorkspaceTabSlot, select_agent,
     },
     timeline,
 };
@@ -484,6 +486,14 @@ impl State {
         self.open_menu = None;
         if !row.provider {
             let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
+            let here = |ws: &Workspace| ws.agents.iter().any(|agent| agent.id == row.id);
+            // A subagent of another workspace opens among that workspace's tabs.
+            if self.opens_beside(OpenSource::Subagents)
+                && !self.pending_archives.contains_key(&row.id)
+                && self.selected_workspace().is_some_and(here)
+            {
+                self.focus_side_pane_for(&WorkspaceTabSlot::Agent(row.id.clone()));
+            }
             self.open_listed_agent(&row.id);
             self.remember_parent_tab(&workspace, parent);
         } else if self.tracks.features.timeline {

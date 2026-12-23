@@ -192,6 +192,19 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
         )
         .on_press(move |state: &mut State| state.request_discard(pending.clone()))
     });
+    let open = (!file.is_deleted).then(|| {
+        let target = path.clone();
+        icon_button(
+            format!("working-diff-open-{path}"),
+            &icons::FILE,
+            tr(lang, "ファイルを開く"),
+            24.,
+            14.,
+            t.foreground_muted,
+            t,
+        )
+        .on_press(move |state: &mut State| state.open_diff_file(&target))
+    });
     row()
         .key(format!("working-diff-header-{path}"))
         .role("button")
@@ -225,6 +238,7 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
                 .font(type_scale::code())
                 .color(t.diff_deletion),
         )
+        .children(open)
         .children(discard)
         .on_press(move |state: &mut State| state.toggle_diff_file(&path))
 }

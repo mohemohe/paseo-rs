@@ -1919,10 +1919,33 @@ pub(crate) fn working_diff_scene(s: &mut State) {
     s.open_working_diff("src/lib.rs");
 }
 
+fn pull_request_scene(s: &mut State) {
+    let check = |name: &str, status: &str| serde_json::json!({"name": name, "status": status, "url": "https://example.org/check"});
+    let status = serde_json::from_value(serde_json::json!({
+        "url": "https://github.com/example/app/pull/12", "title": "Filter bookmarks by account",
+        "state": "open", "headRefName": "feature", "baseRefName": "main", "isMerged": false,
+        "isDraft": false, "repoOwner": "example", "repoName": "app",
+        "checks": [
+            check("lint", "failure"),
+            check("build", "pending"),
+            check("test", "success"),
+            check("docs", "success"),
+            check("release", "skipped"),
+        ]
+    }))
+    .unwrap();
+    let id = s.selected_workspace.clone();
+    let workspace = s.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+    workspace.pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
+    s.explorer_open = true;
+    s.select_explorer_tab(crate::explorer::ExplorerTab::PullRequest);
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("split-panes", split_panes_scene),
     ("explorer-files", explorer_files),
+    ("explorer-pull-request", pull_request_scene),
     ("explorer-changes", |s| {
         explorer_files(s);
         s.select_explorer_tab(crate::explorer::ExplorerTab::Changes);

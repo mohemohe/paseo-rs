@@ -631,3 +631,31 @@ fn a_subagent_leads_back_to_its_parent_and_tasks_count_progress() {
     rt.click(parent);
     assert_eq!(rt.state.selected_agent, PARENT);
 }
+
+#[test]
+fn a_child_opens_beside_its_parent_when_the_user_chose_so() {
+    let (mut rt, _rx) = runtime();
+    rt.update(|state, _| {
+        child_of_parent(state, crate::state::AgentStatus::Error);
+        let id = state.selected_workspace.clone();
+        let layout = state.workspace_tabs.get_mut(&id).unwrap();
+        layout.update_panes(|pane| {
+            pane.slots
+                .retain(|slot| slot.agent_id() != Some("agent-review"));
+        });
+        state.settings.open_in_side_pane = [crate::preferences::OpenSource::Subagents].into();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click(CHILDREN);
+    rt.frame(1.0 / 60.0);
+    rt.click("child-row-agent-review");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected_agent, "agent-review");
+    let layout = rt.state.selected_workspace_layout().unwrap();
+    let panes: Vec<_> = layout.panes().collect();
+    let [(parent, false), (child, true)] = panes[..] else {
+        panic!("{panes:?}")
+    };
+    assert!(parent.slots.iter().any(|s| s.agent_id() == Some(PARENT)));
+    assert_eq!(child.slots.len(), 1);
+}

@@ -1274,6 +1274,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "default",
             "split-panes",
             "explorer-files",
+            "explorer-pull-request",
             "explorer-changes",
             "working-diff",
             "explorer-search",

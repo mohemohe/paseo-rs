@@ -202,6 +202,7 @@ impl Document {
                                         key,
                                         WorkspaceLayout {
                                             focused_pane_id: tabs.id,
+                                            side_pane_id: None,
                                             root: SplitNode::Pane(tabs),
                                         },
                                     )
@@ -426,9 +427,15 @@ impl State {
             let mut layout = WorkspaceLayout {
                 root,
                 focused_pane_id: saved.focused_pane_id,
+                side_pane_id: saved.side_pane_id,
             };
             if !layout.root.validate(&mut BTreeSet::new(), 1) {
                 continue;
+            }
+            if let Some(side) = layout.side_pane_id
+                && !layout.panes().any(|(pane, _)| pane.id == side)
+            {
+                layout.side_pane_id = None;
             }
             self.layout.dirty |= !migrated.is_empty();
             for (id, browser) in &browsers {
@@ -505,26 +512,34 @@ impl State {
             return false;
         }
         let add = !narrow
-            && self.settings.pull_request_location == PullRequestLocation::Main
+            && self.settings.pull_request_location != PullRequestLocation::Explorer
             && self.explorer_tab() != crate::explorer::ExplorerTab::PullRequest
             && !self.pull_request_in_main();
         if add {
+            let side = (self.settings.pull_request_location == PullRequestLocation::Side)
+                .then(|| self.ensure_side_pane())
+                .flatten();
             let pane = self
                 .workspace_tabs
                 .get_mut(&self.selected_workspace)
                 .and_then(|layout| {
-                    let id = layout.panes().next()?.0.id;
-                    layout.pane_mut(id)
+                    let first = layout.panes().next()?.0.id;
+                    layout.pane_mut(side.unwrap_or(first))
                 });
             // As the only tab it would replace the draft that shows without one: wait for a tab.
-            let Some(pane) = pane.filter(|pane| !pane.slots.is_empty()) else {
+            let Some(pane) = pane.filter(|pane| side.is_some() || !pane.slots.is_empty()) else {
                 return false;
             };
             let slot = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
             pane.slots.push(slot);
+            pane.repair_selection();
         }
         self.layout.pull_requests.insert(key);
         self.layout.dirty = true;
+        if add {
+            // A side panel made for it shows it at once.
+            self.sync_changes();
+        }
         add
     }
 
@@ -583,6 +598,7 @@ impl State {
                     format!("{prefix}{}", ws.id),
                     WorkspaceLayout {
                         focused_pane_id: layout.focused_pane_id,
+                        side_pane_id: layout.side_pane_id,
                         root: layout.root.map_panes(&mut |pane| Tabs {
                             id: pane.id,
                             order: pane.slots.iter().filter_map(from_slot).collect(),
@@ -1100,6 +1116,53 @@ mod tests {
         let mut s = restart(PullRequestLocation::Main);
         find(&mut s);
         assert!(!s.pull_request_in_main());
+
+        // Beside the chats, still without taking the focus; the panel is known after a restart.
+        fs::remove_file(&path).unwrap();
+        let mut s = restart(PullRequestLocation::Side);
+        find(&mut s);
+        let layout = s.selected_workspace_layout().unwrap();
+        let side = layout.panes().last().unwrap().0;
+        assert_eq!(side.slots, [WorkspaceTabSlot::Other(tab.clone())]);
+        assert_eq!(layout.side_pane_id, Some(side.id));
+        assert_ne!(layout.focused_pane_id, side.id);
+        assert_eq!(s.active_tab, active);
+        s.flush_layout();
+        let s = restart(PullRequestLocation::Side);
+        let layout = s.selected_workspace_layout().unwrap();
+        assert_eq!(
+            layout.side_pane_id,
+            Some(layout.panes().last().unwrap().0.id)
+        );
+
+        // Beside a draft too, which keeps its pane.
+        fs::remove_file(&path).unwrap();
+        let mut s = restart(PullRequestLocation::Side);
+        let id = s.selected_workspace.clone();
+        for ws in &mut s.workspaces {
+            ws.agents.clear();
+        }
+        s.workspace_tabs.insert(id, Default::default());
+        s.selected_agent.clear();
+        s.sync_composer_owner();
+        find(&mut s);
+        let tabs = |s: &State| {
+            let layout = s.selected_workspace_layout().unwrap();
+            let panes = layout
+                .panes()
+                .map(|(pane, focused)| (pane.slots.len(), focused));
+            panes.collect::<Vec<_>>()
+        };
+        assert_eq!(tabs(&s), [(0, true), (1, false)]);
+        assert_eq!(s.active_tab, ActiveTab::Agent);
+        s.flush_layout();
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("srv", "local mock endpoint");
+        let mut rows = s.workspaces.clone();
+        rows.iter_mut().for_each(|ws| ws.agents.clear());
+        s.replace_live_workspaces(rows);
+        assert_eq!(tabs(&s), [(0, true), (1, false)]);
 
         // The explorer has its tab already, and that counts as found.
         for narrow in [false, true] {

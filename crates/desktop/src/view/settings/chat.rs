@@ -1,6 +1,7 @@
 use super::*;
 use crate::preferences::{
-    PullRequestLocation, SendBehavior, SendShortcut, ServiceUrlBehavior, TurnDisplayMode,
+    OpenSource, PullRequestLocation, SendBehavior, SendShortcut, ServiceUrlBehavior,
+    TurnDisplayMode,
 };
 use crate::state::update_settings;
 
@@ -164,6 +165,7 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         s.pull_request_location,
         [
             (PullRequestLocation::Main, "main", tr(lang, "メインパネル")),
+            (PullRequestLocation::Side, "side", tr(lang, "サイドパネル")),
             (
                 PullRequestLocation::Explorer,
                 "explorer",
@@ -173,6 +175,51 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         |state, value| update_settings(state, |s| s.pull_request_location = value),
         t,
     );
+    let sources = OpenSource::ALL.map(|source| {
+        let (key, label) = match source {
+            OpenSource::ExplorerFiles => (
+                "settings-open-explorer-files",
+                "エクスプローラーサイドバーのファイルをクリックしたとき",
+            ),
+            OpenSource::Diffs => (
+                "settings-open-diffs",
+                "エクスプローラーサイドバーまたはチャットの変更をクリックしたとき",
+            ),
+            OpenSource::ChatFiles => (
+                "settings-open-chat-files",
+                "エージェントチャットのファイルをクリックしたとき",
+            ),
+            OpenSource::DiffFiles => (
+                "settings-open-diff-files",
+                "差分のファイルをクリックしたとき",
+            ),
+            OpenSource::Subagents => (
+                "settings-open-subagents",
+                "エージェントチャットのサブエージェントをクリックしたとき",
+            ),
+        };
+        let label = tr(lang, label);
+        let choice = segments(
+            key,
+            label,
+            (source, s.open_in_side_pane.contains(&source)),
+            [
+                ((source, false), "main", tr(lang, "メインパネル")),
+                ((source, true), "side", tr(lang, "サイドパネル")),
+            ],
+            |state, (source, side)| {
+                update_settings(state, |s| {
+                    if side {
+                        s.open_in_side_pane.insert(source);
+                    } else {
+                        s.open_in_side_pane.remove(&source);
+                    }
+                })
+            },
+            t,
+        );
+        setting_row(label, None, Some(choice), t)
+    });
     let service_label = tr(lang, "スクリプトのサービスURLをクリックしたとき");
     let service_urls = segments(
         "settings-service-url",
@@ -230,10 +277,13 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         )
         .child(section("settings-open-location", tr(lang, "開く場所"), t).child(card(
             "settings-open-location-card",
-            vec![
-                setting_row(pull_request_label, None, Some(pull_requests), t),
-                setting_row(service_label, None, Some(service_urls), t),
-            ],
+            sources
+                .into_iter()
+                .chain([
+                    setting_row(pull_request_label, None, Some(pull_requests), t),
+                    setting_row(service_label, None, Some(service_urls), t),
+                ])
+                .collect(),
             t,
         )))
 }
@@ -247,7 +297,7 @@ mod tests {
         let mut state = State::default();
         state.settings.send_behavior = SendBehavior::Queue;
         state.settings.send_shortcut = SendShortcut::Enter;
-        let mut rt = Runtime::new(state, crate::view, (1280., 1000.), Env::new(true, 1.));
+        let mut rt = Runtime::new(state, crate::view, (1280., 1600.), Env::new(true, 1.));
         rt.frame(0.);
         rt.click("sidebar-settings");
         for slug in ["shortcuts", "notifications", "about", "chat"] {
@@ -272,6 +322,18 @@ mod tests {
         assert_eq!(
             rt.state.prefs.app_settings().pull_request_location,
             PullRequestLocation::Main
+        );
+        rt.click("settings-pull-request-location-side");
+        assert_eq!(
+            rt.state.prefs.app_settings().pull_request_location,
+            PullRequestLocation::Side
+        );
+        rt.click("settings-open-diffs-side");
+        rt.click("settings-open-subagents-side");
+        rt.click("settings-open-diffs-main");
+        assert_eq!(
+            Vec::from_iter(rt.state.prefs.app_settings().open_in_side_pane),
+            [OpenSource::Subagents]
         );
         rt.click("settings-chat-outline");
         assert!(!rt.state.settings.chat_outline_enabled);

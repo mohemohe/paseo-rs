@@ -25,6 +25,9 @@ pub enum PaneDirection {
 pub struct WorkspaceLayout<P = Pane> {
     pub root: SplitNode<P>,
     pub focused_pane_id: u64,
+    /// The pane that supporting views open in, once something did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_pane_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +56,7 @@ impl Default for WorkspaceLayout {
         Self {
             root: SplitNode::Pane(Pane::default()),
             focused_pane_id: 0,
+            side_pane_id: None,
         }
     }
 }
@@ -210,6 +214,13 @@ impl SplitNode {
         }
     }
 
+    fn depth(&self) -> usize {
+        match self {
+            Self::Pane(_) => 1,
+            Self::Group { children, .. } => 1 + children.iter().map(Self::depth).max().unwrap_or(0),
+        }
+    }
+
     fn split(&mut self, target: u64, axis: SplitDirection, new_id: u64, depth: usize) -> bool {
         let new_pane = || {
             Self::Pane(Pane {
@@ -326,6 +337,8 @@ impl WorkspaceLayout {
         if id == self.focused_pane_id {
             self.focused_pane_id = fallback;
         }
+        // A later pane may reuse the id.
+        self.side_pane_id.take_if(|side| *side == id);
         Some(removed)
     }
 
@@ -348,11 +361,17 @@ impl WorkspaceLayout {
     }
 
     pub(super) fn prune_empty(&mut self) {
+        // Beside the side pane alone, an empty one is where the draft without a tab shows.
+        let only_side = self
+            .root
+            .leaves()
+            .all(|p| p.slots.is_empty() || Some(p.id) == self.side_pane_id);
         let empty: Vec<_> = self
             .root
             .leaves()
             .filter(|p| p.slots.is_empty())
             .map(|p| p.id)
+            .skip(usize::from(only_side))
             .collect();
         for id in empty {
             self.remove_pane(id);
@@ -514,8 +533,93 @@ impl State {
         if max > u64::MAX - 2 || !layout.root.split(layout.focused_pane_id, axis, max + 1, 1) {
             return false;
         }
-        // Give the implicit composer a transferable slot once the split succeeds.
-        if layout.focused().slots.is_empty() {
+        self.keep_implicit_composer();
+        // The new id may have belonged to a closed pane; do not inherit its density (#549).
+        self.forget_pane_toolbar_density(&workspace, max + 1);
+        self.focus_new_pane(max + 1);
+        open_new_agent_tab(self);
+        self.notify_selected_agent();
+        true
+    }
+
+    /// Leaves the focused pane for one that has no tab yet.
+    fn focus_new_pane(&mut self, id: u64) {
+        self.workspace_tabs
+            .get_mut(&self.selected_workspace)
+            .unwrap()
+            .focused_pane_id = id;
+        self.selected_agent.clear();
+        self.tab_actions = Default::default();
+        self.tab_drag = None;
+    }
+
+    /// The pane at the workspace's right edge where supporting views open, made when there is
+    /// none (upstream `ensureSidePane`). A new one is empty: the caller gives it a tab.
+    pub(super) fn ensure_side_pane(&mut self) -> Option<u64> {
+        let workspace = self.selected_workspace.clone();
+        let layout = self.workspace_tabs.entry(workspace.clone()).or_default();
+        if let Some(id) = layout.side_pane_id {
+            return Some(id);
+        }
+        let max = layout.root.max_id();
+        if max > u64::MAX - 2 || layout.root.depth() >= MAX_DEPTH {
+            return None;
+        }
+        self.keep_implicit_composer();
+        self.forget_pane_toolbar_density(&workspace, max + 1);
+        let layout = self.workspace_tabs.get_mut(&workspace)?;
+        let main = std::mem::replace(&mut layout.root, SplitNode::Pane(Pane::default()));
+        layout.root = SplitNode::Group {
+            id: max + 2,
+            direction: SplitDirection::Horizontal,
+            children: vec![
+                main,
+                SplitNode::Pane(Pane {
+                    id: max + 1,
+                    ..Default::default()
+                }),
+            ],
+            sizes: vec![0.7, 0.3],
+        };
+        layout.side_pane_id = Some(max + 1);
+        self.layout.dirty = true;
+        Some(max + 1)
+    }
+
+    /// Focuses the side pane for a tab about to open there. One that is open already shows where
+    /// it is, and a narrow window has no room beside (upstream `openWorkspaceTargetAtLocation`).
+    pub(crate) fn focus_side_pane_for(&mut self, tab: &Slot) {
+        if self.narrow_window.get() == Some(true) || self.selected_workspace().is_none() {
+            return;
+        }
+        let open = |slot: &Slot| {
+            slot == tab || slot.agent_id().is_some() && slot.agent_id() == tab.agent_id()
+        };
+        let layout = self.selected_workspace_layout();
+        if layout.is_some_and(|l| l.panes().any(|(pane, _)| pane.slots.iter().any(open))) {
+            return;
+        }
+        self.remember_workspace_tab();
+        let Some(id) = self.ensure_side_pane() else {
+            return;
+        };
+        let layout = &self.workspace_tabs[&self.selected_workspace];
+        if layout
+            .root
+            .pane(id)
+            .is_some_and(|pane| !pane.slots.is_empty())
+        {
+            self.focus_pane(id);
+        } else {
+            self.focus_new_pane(id);
+            self.notify_selected_agent();
+        }
+    }
+
+    /// Gives the composer of a pane without tabs one of its own, so that it stays with the pane.
+    fn keep_implicit_composer(&mut self) {
+        let layout = self.selected_workspace_layout();
+        if layout.is_some_and(|layout| layout.focused().slots.is_empty()) {
             let key = ComposerDraftKey::empty_workspace(&self.selected_workspace);
             if !self.compose.creating.contains_key(&key) && !self.pristine_draft(&key) {
                 let mut draft = self.compose.drafts.remove(&key);
@@ -541,18 +645,6 @@ impl State {
                 }
             }
         }
-        // The new id may have belonged to a closed pane; do not inherit its density (#549).
-        self.forget_pane_toolbar_density(&workspace, max + 1);
-        self.workspace_tabs
-            .get_mut(&self.selected_workspace)
-            .unwrap()
-            .focused_pane_id = max + 1;
-        self.selected_agent.clear();
-        self.tab_actions = Default::default();
-        self.tab_drag = None;
-        open_new_agent_tab(self);
-        self.notify_selected_agent();
-        true
     }
 
     pub fn focus_pane(&mut self, id: u64) -> bool {

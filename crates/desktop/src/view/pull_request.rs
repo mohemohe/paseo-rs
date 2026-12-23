@@ -3,7 +3,7 @@ use paseo_protocol::{
     PullRequestTimelineItem as Item, PullRequestTimelineKind as Kind,
     PullRequestTimelineReviewState as ReviewState,
 };
-use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, Shape, Tx, col, el, icon, row, spacer, text};
 use rune_kit::Markdown;
 
 use super::sidebar::{AVATAR_TEXT, identity_color};
@@ -65,9 +65,12 @@ fn section_header(
     section: Section,
     title: &'static str,
     detail: &str,
+    ring: Option<El>,
     t: &Theme,
 ) -> El {
     let open = is_open(state, section);
+    // The ring takes the chevron's place, which moves to the end of the line.
+    let trailing = ring.is_some().then(|| chevron(open, t));
     row()
         .key(format!("pr-pane-section-{section:?}"))
         .role("button")
@@ -84,7 +87,7 @@ fn section_header(
         .gap(8.0)
         .center_y()
         .hover_fill(t.surface_hover)
-        .child(chevron(open, t))
+        .child(ring.unwrap_or_else(|| chevron(open, t)))
         .child(
             col()
                 .shrink()
@@ -97,6 +100,7 @@ fn section_header(
                 .children((!detail.is_empty()).then(|| muted(detail, t).truncate())),
         )
         .child(spacer())
+        .children(trailing)
         .on_press(move |s: &mut State| s.toggle_pull_request_section(section))
 }
 
@@ -240,6 +244,72 @@ pub(super) fn panel(state: &State, pull_request: &PullRequestHint, t: &Theme) ->
         )
 }
 
+/// The ring's segments as start and end lengths along its middle line, clockwise from twelve.
+fn ring_segments(counts: &[(CheckKind, usize)], around: f32) -> Vec<(CheckKind, f32, f32)> {
+    const GAP: f32 = 2.0;
+    // One failure among many checks stays visible.
+    const SHORTEST: f32 = 1.5;
+    let total: usize = counts.iter().map(|(_, count)| count).sum();
+    let mut start = 0.0;
+    counts
+        .iter()
+        .map(|&(kind, count)| {
+            let share = around * count as f32 / total as f32;
+            let painted = if counts.len() == 1 {
+                around
+            } else {
+                (share - GAP).max(SHORTEST)
+            };
+            let segment = (kind, start, start + painted);
+            start += share;
+            segment
+        })
+        .collect()
+}
+
+/// How the checks went as one glyph: each kind's share of the circle, the worst first (upstream
+/// `ChecksRing`).
+fn checks_ring(counts: &[(CheckKind, usize)], t: &Theme) -> El {
+    const SIZE: f32 = 20.0;
+    const WIDTH: f32 = 3.0;
+    const RADIUS: f32 = (SIZE - WIDTH) / 2.0;
+    let around = std::f32::consts::TAU * RADIUS;
+    let band = |start: f32, end: f32| {
+        let steps = ((end - start) / 0.8).ceil().max(1.0) as usize;
+        let edge = move |radius: f32| {
+            (0..=steps).map(move |step| {
+                let angle = (start + (end - start) * step as f32 / steps as f32) / RADIUS;
+                [
+                    SIZE / 2.0 + radius * angle.sin(),
+                    SIZE / 2.0 - radius * angle.cos(),
+                ]
+            })
+        };
+        edge(RADIUS + WIDTH / 2.0)
+            .chain(edge(RADIUS - WIDTH / 2.0).rev())
+            .collect::<Vec<_>>()
+    };
+    let circle = |shape: Shape, color| {
+        let (first, second) = (band(0.0, around / 2.0), band(around / 2.0, around));
+        shape.fill(first, color).fill(second, color)
+    };
+    let mut shape = circle(Shape::new(), t.surface3);
+    for (kind, start, end) in ring_segments(counts, around) {
+        let color = match kind {
+            CheckKind::Ignored => t.foreground_extra_muted,
+            _ => check_look(kind, t).1,
+        };
+        shape = if counts.len() == 1 {
+            circle(shape, color)
+        } else {
+            shape.fill(band(start, end), color)
+        };
+    }
+    el().key("pr-pane-checks-ring")
+        .size(SIZE, SIZE)
+        .shape(shape)
+}
+
 /// Upstream `ChecksSection`: how the run went, then the checks grouped by what they need.
 fn checks(state: &State, checks: &[PrCheck], t: &Theme) -> El {
     let lang = state.settings.lang();
@@ -269,6 +339,10 @@ fn checks(state: &State, checks: &[PrCheck], t: &Theme) -> El {
         .iter()
         .map(|(kind, group)| trf(lang, check_look(*kind, t).2, &[&group.len().to_string()]))
         .collect();
+    let counts: Vec<_> = groups
+        .iter()
+        .map(|(kind, group)| (*kind, group.len()))
+        .collect();
     let mut section = col()
         .key("pr-pane-checks")
         .w_full()
@@ -278,6 +352,7 @@ fn checks(state: &State, checks: &[PrCheck], t: &Theme) -> El {
             Section::Checks,
             tr(lang, headline),
             &detail.join(", "),
+            Some(checks_ring(&counts, t)),
             t,
         ));
     if !is_open(state, Section::Checks) {
@@ -336,7 +411,14 @@ fn pipeline(state: &State, summary: &PrPipeline, t: &Theme) -> El {
         let (glyph, color, _) = check_look(CheckKind::of_job(status, allow_failure), t);
         icon(glyph, 14.0).color(color)
     };
-    let mut header = section_header(state, Section::Checks, tr(lang, "パイプライン"), "", t);
+    let mut header = section_header(
+        state,
+        Section::Checks,
+        tr(lang, "パイプライン"),
+        "",
+        None,
+        t,
+    );
     let mut counted = false;
     for kind in CheckKind::ORDER {
         let count = stages
@@ -565,7 +647,14 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
     };
     let entries = timeline::entries(items);
     let attach = state.pull_request_chat().is_some();
-    let mut header = section_header(state, Section::Activity, tr(lang, "アクティビティ"), "", t);
+    let mut header = section_header(
+        state,
+        Section::Activity,
+        tr(lang, "アクティビティ"),
+        "",
+        None,
+        t,
+    );
     let count = |wanted: fn(&Item) -> bool| items.iter().filter(|item| wanted(item)).count();
     let counts = [
         (
@@ -889,4 +978,24 @@ fn muted(label: &str, t: &Theme) -> El {
     text(label.to_owned())
         .font(type_scale::sm())
         .color(t.foreground_muted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ring_shares_its_circle_out_by_count() {
+        use CheckKind::{Failure, Pending, Success};
+        assert_eq!(ring_segments(&[(Success, 3)], 40.0), [(Success, 0.0, 40.0)]);
+        assert_eq!(
+            ring_segments(&[(Failure, 1), (Pending, 1), (Success, 18)], 40.0),
+            [
+                (Failure, 0.0, 1.5),
+                (Pending, 2.0, 3.5),
+                (Success, 4.0, 38.0)
+            ]
+        );
+        assert!(ring_segments(&[], 40.0).is_empty());
+    }
 }

@@ -1209,3 +1209,113 @@ fn desktop_t1_picker_checks_missing_upstream_base() {
         .unwrap();
     assert_eq!(row.1.toggled(), Some(Toggled::True));
 }
+
+/// Each pane's id, tabs and whether it has the focus.
+fn panes(s: &State) -> Vec<(u64, Vec<WorkspaceTabSlot>, bool)> {
+    s.selected_workspace_layout()
+        .unwrap()
+        .panes()
+        .map(|(pane, focused)| (pane.id, pane.slots.clone(), focused))
+        .collect()
+}
+
+#[test]
+fn what_the_user_chose_opens_in_the_side_panel() {
+    let file = |path: &str| WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.into() });
+    let diff = WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff);
+    let (mut s, _rx) = fixture();
+    s.narrow_window.set(Some(false));
+    let chat = s.active_slot().unwrap();
+    s.open_explorer_target("main.rs", false, OpenSource::ExplorerFiles, false);
+    assert_eq!(panes(&s).len(), 1);
+
+    s.settings.open_in_side_pane = [OpenSource::ExplorerFiles, OpenSource::Diffs].into();
+    // An open file shows where it is.
+    s.open_explorer_target("main.rs", false, OpenSource::ExplorerFiles, false);
+    assert_eq!(panes(&s).len(), 1);
+    s.open_explorer_target("a.rs", false, OpenSource::ExplorerFiles, false);
+    let [(main, tabs, false), (side, beside, true)] = &panes(&s)[..] else {
+        panic!("{:?}", panes(&s))
+    };
+    assert!(tabs.contains(&chat) && tabs.contains(&file("main.rs")));
+    assert_eq!(beside, &[file("a.rs")]);
+    assert_eq!(s.active_slot(), Some(file("a.rs")));
+
+    // The next ones join it, wherever the focus is; the others stay with the focus.
+    s.focus_pane(*main);
+    s.open_working_diff("");
+    s.focus_pane(*main);
+    s.open_file_tab_from_link("b.rs", None);
+    assert!(panes(&s)[0].1.contains(&file("b.rs")));
+    assert_eq!(panes(&s)[1].1, [file("a.rs"), diff]);
+
+    // Once closed, the panel comes back for the next one.
+    s.focus_pane(*side);
+    while panes(&s).iter().any(|(id, ..)| id == side) {
+        assert!(s.close_active_tab());
+    }
+    assert_eq!(panes(&s).len(), 1);
+    s.open_explorer_target("c.rs", false, OpenSource::ExplorerFiles, false);
+    assert_eq!(panes(&s)[1].1, [file("c.rs")]);
+
+    // A narrow window has no room for it.
+    s.narrow_window.set(Some(true));
+    s.focus_pane(*main);
+    s.open_explorer_target("d.rs", false, OpenSource::ExplorerFiles, true);
+    assert!(panes(&s)[0].1.contains(&file("d.rs")));
+}
+
+#[test]
+fn the_side_panel_leaves_a_draft_without_a_tab_in_its_pane() {
+    let (mut s, _rx) = fixture();
+    let id = s.selected_workspace.clone();
+    s.workspace_tabs.insert(id, Default::default());
+    s.selected_agent.clear();
+    s.sync_composer_owner();
+    s.composer.replace_text("draft");
+    s.settings.open_in_side_pane = [OpenSource::Diffs].into();
+    s.open_working_diff("");
+    let panes = panes(&s);
+    assert!(matches!(
+        &panes[0].1[..],
+        [WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { .. })]
+    ));
+    s.focus_pane(panes[0].0);
+    assert_eq!(s.composer.text, "draft");
+}
+
+#[test]
+fn the_diff_pill_opens_the_diff_beside_an_open_explorer() {
+    let (mut s, _rx) = fixture();
+    let diff = ActiveTab::Other(WorkspaceTab::WorkingDiff);
+    s.explorer_open = false;
+    s.open_changes();
+    assert_eq!(s.explorer_tab(), ExplorerTab::Changes);
+    assert_ne!(s.active_tab, diff);
+    s.open_changes();
+    assert_eq!(s.active_tab, diff);
+}
+
+#[test]
+fn a_file_opens_from_its_diff() {
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    let files = s
+        .explorer_model()
+        .unwrap()
+        .changes
+        .clone()
+        .unwrap()
+        .unwrap();
+    let path = files.iter().find(|f| !f.is_deleted).unwrap().path.clone();
+    s.settings.open_in_side_pane = [OpenSource::DiffFiles].into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    rt.click(&format!("working-diff-open-{path}"));
+    let panes = panes(&rt.state);
+    assert_eq!(
+        panes.last().unwrap().1,
+        [WorkspaceTabSlot::Other(WorkspaceTab::File { path })]
+    );
+    assert_eq!(panes.len(), 2);
+}

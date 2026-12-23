@@ -5,6 +5,7 @@ use crate::{
     State,
     bridge::{BridgeCommand, ExplorerReply},
     i18n::{Lang, tr, trf},
+    preferences::{OpenSource, PullRequestLocation},
     state::{
         ActiveTab, ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab,
     },
@@ -447,7 +448,13 @@ impl State {
     }
 
     // Use the regular tab lifecycle for file subscriptions, editing and discard prompts.
-    pub(crate) fn open_explorer_target(&mut self, path: &str, diff: bool, overlay: bool) {
+    pub(crate) fn open_explorer_target(
+        &mut self,
+        path: &str,
+        diff: bool,
+        source: OpenSource,
+        overlay: bool,
+    ) {
         let sheet = overlay.then(|| {
             let target = if diff {
                 WorkspaceTab::WorkingDiff
@@ -467,9 +474,18 @@ impl State {
             self.open_working_diff(path);
         } else {
             self.explorer_model_mut().selected = Some(path.into());
-            self.open_file_tab(path);
+            self.open_file_tab_at(path, source);
         }
         self.explorer_model_mut().sheet = sheet;
+    }
+
+    /// Opens a file of the working diff, in place of the diff where that shows in a sheet.
+    pub(crate) fn open_diff_file(&mut self, path: &str) {
+        let sheet = self.explorer_sheet().is_some();
+        if sheet {
+            self.close_explorer_sheet();
+        }
+        self.open_explorer_target(path, false, OpenSource::DiffFiles, sheet);
     }
 
     pub(crate) fn explorer_sheet(&self) -> Option<&WorkspaceTab> {
@@ -552,9 +568,8 @@ impl State {
     /// Shows the pull request where the user wants it, or where it already is (upstream
     /// `openWorkspacePullRequest`). A narrow window has room for the explorer only.
     pub(crate) fn open_pull_request(&mut self, narrow: bool) {
-        let wanted =
-            self.settings.pull_request_location == crate::preferences::PullRequestLocation::Main;
-        if !self.pull_request_in_main() && (narrow || !wanted) {
+        let location = self.settings.pull_request_location;
+        if !self.pull_request_in_main() && (narrow || location == PullRequestLocation::Explorer) {
             return self.select_explorer_tab(ExplorerTab::PullRequest);
         }
         if self.explorer_tab() == ExplorerTab::PullRequest {
@@ -562,6 +577,9 @@ impl State {
         }
         if narrow && self.explorer_open {
             self.toggle_explorer();
+        }
+        if location == PullRequestLocation::Side {
+            self.focus_side_pane_for(&WorkspaceTabSlot::Other(WorkspaceTab::PullRequest));
         }
         open_workspace_tab(self, WorkspaceTab::PullRequest);
     }
@@ -754,12 +772,16 @@ impl State {
             }
         } else {
             m.selected = Some(path.into());
-            self.open_file_tab(path);
+            self.open_file_tab_at(path, OpenSource::ExplorerFiles);
         }
     }
 
-    /// Shows the Changes tab, as the composer's diff pill does.
+    /// Shows the changes as the composer's diff pill does: the explorer lists them, and beside
+    /// an open explorer the diff itself opens (upstream `openComposerChanges`).
     pub(crate) fn open_changes(&mut self) {
+        if self.explorer_open && self.narrow_window.get() != Some(true) {
+            return self.open_working_diff("");
+        }
         self.explorer_open = true;
         self.select_explorer_tab(ExplorerTab::Changes);
     }
@@ -870,6 +892,9 @@ impl State {
 
     pub(crate) fn open_working_diff(&mut self, path: &str) {
         self.explorer_model_mut().collapsed_diffs.remove(path);
+        if self.opens_beside(OpenSource::Diffs) {
+            self.focus_side_pane_for(&WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff));
+        }
         open_workspace_tab(self, WorkspaceTab::WorkingDiff);
     }
 
