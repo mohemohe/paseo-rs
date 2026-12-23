@@ -1333,6 +1333,7 @@ impl State {
                 }
                 _ => return,
             });
+            self.sync_review();
             return;
         }
         if m.search_request == Some(generation) {

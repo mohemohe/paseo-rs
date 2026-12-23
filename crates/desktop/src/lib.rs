@@ -56,6 +56,7 @@ mod provider_catalog_cache;
 mod pull_request;
 mod qr;
 mod remote_agent_view;
+mod review;
 mod scenes;
 pub mod schedules;
 mod shortcuts;

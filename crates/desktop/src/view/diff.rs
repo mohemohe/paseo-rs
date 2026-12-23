@@ -7,6 +7,7 @@ use crate::{
     preferences::DiffLayout,
     theme::{Theme, type_scale},
 };
+use paseo_protocol::ReviewCommentSide;
 use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLine, DiffLineType, ParsedDiffFile};
 use rune::{El, ScrollSpec, Span, col, icon, row, spacer, text};
 use rune_kit::{
@@ -17,6 +18,7 @@ use rune_kit::{
 use super::ScrollBarExt;
 use super::explorer::{comparison_menu, discard_dialog, error_row, other_comparison_link};
 use super::icon_button;
+use super::review::{FileReview, feedback};
 
 pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
@@ -74,14 +76,15 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
         .w_full()
         .child(toolbar)
         .children(error.map(|error| error_row(lang, error, t)))
-        .child(document(state, layout, t))
+        .child(document(state, layout, t, kit))
+        .children(feedback(state, t, kit, layer))
 }
 
-fn document(state: &State, layout: DiffLayout, t: &Theme) -> El {
-    document_body(state, layout, t).with_scroll_bar(t)
+fn document(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El {
+    document_body(state, layout, t, kit).with_scroll_bar(t)
 }
 
-fn document_body(state: &State, layout: DiffLayout, t: &Theme) -> El {
+fn document_body(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El {
     let lang = state.settings.lang();
     let mut document = col()
         .key(format!("working-diff-{}", state.selected_workspace))
@@ -111,6 +114,8 @@ fn document_body(state: &State, layout: DiffLayout, t: &Theme) -> El {
     }
     let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
     let discard = state.can_discard_changes();
+    let comments = state.review_comments();
+    let editor = state.review_editor();
     for file in files {
         let collapsed = model.collapsed_diffs.contains(&file.path);
         document.push_child(header(lang, file, collapsed, discard, t));
@@ -125,8 +130,16 @@ fn document_body(state: &State, layout: DiffLayout, t: &Theme) -> El {
                 document.push_child(message(tr(lang, "差分が大きすぎて表示できません"), t));
             }
             Some(DiffFileStatus::Ok) | None => {
+                let review = FileReview {
+                    lang,
+                    path: &file.path,
+                    comments,
+                    editor,
+                    t,
+                    kit,
+                };
                 for hunk in &file.hunks {
-                    append_hunk(&mut document, hunk, layout, t, &palette);
+                    append_hunk(&mut document, hunk, layout, &review, &palette);
                 }
             }
         }
@@ -220,20 +233,15 @@ fn append_hunk(
     document: &mut El,
     hunk: &DiffHunk,
     layout: DiffLayout,
-    t: &Theme,
+    review: &FileReview<'_>,
     palette: &SyntaxTheme,
 ) {
+    let t = review.t;
     let code = type_scale::code();
-    let mut old = hunk.old_start as usize;
-    let mut new = hunk.new_start as usize;
-    let heading = hunk
-        .lines
-        .first()
-        .filter(|line| line.r#type == DiffLineType::Header)
-        .map(|line| line.content.clone())
-        .unwrap_or_else(|| format!("@@ -{old},{} +{new},{} @@", hunk.old_count, hunk.new_count));
+    let mut old = hunk.old_start as u64;
+    let mut new = hunk.new_start as u64;
     document.push_child(
-        text(heading)
+        text(crate::review::hunk_header(hunk))
             .font(code)
             .w_full()
             .px(12.)
@@ -244,15 +252,25 @@ fn append_hunk(
     );
     if layout == DiffLayout::Split {
         for (left, right) in split_rows(&hunk.lines) {
+            use ReviewCommentSide::{New, Old};
+            let threads = [
+                left.and_then(|_| review.thread(Old, old)),
+                right.and_then(|_| review.thread(New, new)),
+            ];
             document.push_child(
                 row()
                     .w_full()
-                    .child(split_cell(left, &mut old, t, palette))
+                    .child(split_cell(left, Old, &mut old, review, palette))
                     .child(
-                        split_cell(right, &mut new, t, palette)
+                        split_cell(right, New, &mut new, review, palette)
                             .border_sides([0., 0., 0., 1.], t.border),
                     ),
             );
+            if threads.iter().any(Option::is_some) {
+                document.push_child(row().w_full().items_start().children(
+                    threads.map(|thread| thread.unwrap_or_else(col).w(0.).grow(1.).min_w(0.)),
+                ));
+            }
         }
         return;
     }
@@ -263,36 +281,51 @@ fn append_hunk(
             DiffLineType::Remove => format!("{old:>5}      "),
             DiffLineType::Context => format!("{old:>5} {new:>5}"),
         };
-        old += usize::from(line.r#type != DiffLineType::Add);
-        new += usize::from(line.r#type != DiffLineType::Remove);
-        document.push_child(line_cell(line, numbers, code.size * 7., t, palette).w_full());
+        let (side, number) = match line.r#type {
+            DiffLineType::Remove => (ReviewCommentSide::Old, old),
+            _ => (ReviewCommentSide::New, new),
+        };
+        old += u64::from(line.r#type != DiffLineType::Add);
+        new += u64::from(line.r#type != DiffLineType::Remove);
+        let gutter = review.gutter(numbers, code.size * 7., side, number);
+        document.push_child(line_cell(line, gutter, t, palette).w_full());
+        if let Some(thread) = review.thread(side, number) {
+            document.push_child(thread);
+        }
     }
 }
 
-fn split_cell(line: Option<&DiffLine>, number: &mut usize, t: &Theme, palette: &SyntaxTheme) -> El {
+fn split_cell(
+    line: Option<&DiffLine>,
+    side: ReviewCommentSide,
+    number: &mut u64,
+    review: &FileReview<'_>,
+    palette: &SyntaxTheme,
+) -> El {
     let cell = match line {
         Some(line) => {
-            let numbers = format!("{number:>5}");
+            let width = type_scale::code().size * 3.5;
+            let gutter = review.gutter(format!("{number:>5}"), width, side, *number);
             *number += 1;
-            line_cell(line, numbers, type_scale::code().size * 3.5, t, palette)
+            line_cell(line, gutter, review.t, palette)
         }
         None => row().px(8.),
     };
     cell.w(0.).grow(1.).min_w(0.)
 }
 
-fn line_cell(line: &DiffLine, numbers: String, width: f32, t: &Theme, palette: &SyntaxTheme) -> El {
+fn line_cell(line: &DiffLine, gutter: El, t: &Theme, palette: &SyntaxTheme) -> El {
     let code = type_scale::code();
     let (marker, color) = match line.r#type {
         DiffLineType::Add => ("+", t.diff_addition),
         DiffLineType::Remove => ("-", t.diff_deletion),
         _ => (" ", t.foreground_muted),
     };
-    let mut item = row().px(8.).gap(8.);
+    let mut item = row().px(8.).gap(8.).hover_group();
     if line.r#type != DiffLineType::Context {
         item = item.fill(color.alpha(0.12));
     }
-    item.child(text(numbers).w(width).font(code).color(t.foreground_muted))
+    item.child(gutter)
         .child(text(marker).w(code.size).font(code).color(color))
         .child(
             text(line.content.clone())

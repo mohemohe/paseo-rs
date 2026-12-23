@@ -1591,7 +1591,7 @@ impl ComposerStore {
         seq
     }
 
-    fn next_send_id(&mut self) -> u64 {
+    pub(crate) fn next_send_id(&mut self) -> u64 {
         let id = self.next_send_id;
         self.next_send_id += 1;
         id
@@ -3819,6 +3819,83 @@ pub(crate) fn attach_text(
     push_attachment(state, key, attachment);
 }
 
+/// Makes the selected workspace's composers carry `review` as their only review: the selected
+/// one gains it, the others follow what they already have. Nothing is attached while a message
+/// carrying `source` is on its way.
+pub(crate) fn sync_review_attachment(
+    state: &mut State,
+    source: &str,
+    review: Option<AgentAttachment>,
+) {
+    let carries = |attachment: &ComposerAttachment| {
+        matches!(&attachment.kind, AttachmentKind::Restored { source_id: Some(id), .. }
+            if id == source)
+    };
+    let in_flight = state
+        .compose
+        .pending_sends
+        .values()
+        .filter(|send| !send.accepted)
+        .flat_map(|send| &send.attachments)
+        .chain(
+            state
+                .compose
+                .creating
+                .values()
+                .flat_map(|creation| &creation.attachments),
+        )
+        .any(carries);
+    let review = review.filter(|_| !in_flight);
+    let selected = state.selected_composer_key();
+    let workspace_id = state.selected_workspace.clone();
+    for (key, attachments) in &mut state.compose.attachments {
+        if key.is_remote()
+            || key.workspace_id != workspace_id
+            || state.compose.creating.contains_key(key)
+        {
+            continue;
+        }
+        attachments.retain(|attachment| {
+            let AttachmentKind::Restored {
+                value,
+                source_id: Some(id),
+            } = &attachment.kind
+            else {
+                return true;
+            };
+            !id.starts_with(crate::review::SOURCE_PREFIX)
+                || (id == source && review.as_ref() == Some(&**value))
+        });
+    }
+    state
+        .compose
+        .attachments
+        .retain(|_, attachments| !attachments.is_empty());
+    let (Some(review), Some(key)) = (review, selected) else {
+        return;
+    };
+    // The new-workspace form borrows the selected workspace's id, but its agent works elsewhere.
+    let elsewhere = matches!(
+        state.active_tab,
+        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+    );
+    if elsewhere
+        || key.is_remote()
+        || key.workspace_id != workspace_id
+        || state.compose.creating.contains_key(&key)
+        || state
+            .compose
+            .attachments
+            .get(&key)
+            .is_some_and(|attachments| attachments.iter().any(carries))
+    {
+        return;
+    }
+    let id = state.compose.next_attachment_id();
+    let attachment = ComposerAttachment::from_wire(id, review, Some(source.to_owned()));
+    push_attachment(state, &key, attachment);
+}
+
 fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: ComposerAttachment) {
     state
         .compose
@@ -4121,23 +4198,24 @@ pub(crate) fn paste_for(
 }
 
 pub(crate) fn remove_attachment(state: &mut State, id: u64) {
-    let mut removed = false;
+    let mut removed = None;
     for (key, attachments) in &mut state.compose.attachments {
         if state.compose.creating.contains_key(key) {
             continue;
         }
-        let before = attachments.len();
-        attachments.retain(|attachment| attachment.id != id);
-        removed |= attachments.len() != before;
+        if let Some(index) = attachments.iter().position(|a| a.id == id) {
+            removed = Some(attachments.remove(index));
+        }
     }
-    if !removed {
+    let Some(removed) = removed else {
         return;
-    }
+    };
     state
         .compose
         .attachments
         .retain(|_, attachments| !attachments.is_empty());
     state.compose.thumbnails.remove(&id);
+    crate::review::removed(state, &removed);
 }
 
 /// The daemon answered an upload.
@@ -4906,6 +4984,7 @@ fn finish_creation(
         .as_ref()
         .is_some_and(|creation| creation.tab_closed);
     if let Some(creation) = creation {
+        crate::review::sent(state, workspace_id, &creation.attachments);
         state.compose.record_attachments(
             crate::bridge_composer::initial_message_id(agent_id),
             creation.attachments,
@@ -4998,6 +5077,7 @@ pub(crate) fn agent_create_failed(
     if let Some(creation) = creation {
         restore_creation(state, &key, creation);
         state.reconcile_workspace_tabs();
+        crate::review::send_settled(state, workspace_id);
     }
     state.visible_error = Some(VisibleError {
         title: tr(state.settings.lang(), FAILED_TO_CREATE_AGENT).to_owned(),
@@ -5072,19 +5152,38 @@ pub(crate) fn withdraw_pending_sends(state: &State, agent_id: &str) {
 /// message keeps only its pending row, until the timeline shows the message; a failed one,
 /// whose error the bridge reports on its own, goes back into its composer.
 pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: bool) {
+    if crate::review::feedback_finished(state, send_id, accepted) {
+        return;
+    }
     if accepted {
+        let mut sent = None;
         if let Some(pending) = state.compose.pending_sends.get_mut(&send_id) {
             pending.accepted = true;
+            sent = Some((
+                pending.key.workspace_id.clone(),
+                pending.attachments.clone(),
+            ));
             if pending.queue_subscription_interrupted {
                 let agent_id = pending.agent_id.clone();
                 let sent_id = pending.sent_id.clone();
                 state.reconcile_returned_enqueue(agent_id, &sent_id);
             }
         }
+        if let Some((workspace_id, attachments)) = sent {
+            crate::review::sent(state, &workspace_id, &attachments);
+        }
         forget_recorded_sends(state);
         state.prune_unfocused_additions();
     } else {
+        let workspace_id = state
+            .compose
+            .pending_sends
+            .get(&send_id)
+            .map(|pending| pending.key.workspace_id.clone());
         restore_pending_send(state, send_id);
+        if let Some(workspace_id) = workspace_id {
+            crate::review::send_settled(state, &workspace_id);
+        }
     }
 }
 
@@ -5126,6 +5225,11 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
         .collect();
     for send_id in recorded {
         if let Some(pending) = state.compose.pending_sends.remove(&send_id) {
+            // The queue may show the message before its send is answered.
+            if !pending.accepted {
+                let workspace_id = &pending.key.workspace_id;
+                crate::review::sent(state, workspace_id, &pending.attachments);
+            }
             state
                 .compose
                 .record_attachments(pending.sent_id, pending.attachments);

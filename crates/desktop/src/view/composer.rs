@@ -686,10 +686,13 @@ fn attachment_pill(
     let lang = state.settings.lang();
     let id = attachment.id;
     // Upstream ja `composer.attachments.removeImage` / `removeFile`.
-    let remove_label = match attachment.kind {
+    let review = matches!(&attachment.kind, AttachmentKind::Restored { value, .. }
+        if matches!(**value, paseo_protocol::AgentAttachment::Review { .. }));
+    let remove_label = match &attachment.kind {
         AttachmentKind::Restored { .. } if attachment.restored_image_path().is_some() => {
             tr(lang, "画像添付ファイルを削除")
         }
+        AttachmentKind::Restored { .. } if review => tr(lang, "レビュー添付ファイルを削除"),
         AttachmentKind::Image(_) => tr(lang, "画像添付ファイルを削除"),
         AttachmentKind::WorkspaceFile { .. }
         | AttachmentKind::File { .. }
@@ -720,12 +723,19 @@ fn attachment_pill(
         }
     };
     // Upstream shows the remove badge while the pill is hovered (or its badge focused).
-    let pill = el()
+    let mut pill = el()
         .key(keys.get(&format!("composer-attachment-{id}")))
         .role("group")
         .label(attachment.name.clone())
         .hover_group()
         .child(body);
+    if review {
+        pill = pill
+            .role("button")
+            .label(tr(lang, "レビュー添付ファイルを開く"))
+            .focusable(true)
+            .on_press(|state: &mut State| state.open_working_diff(""));
+    }
     if locked {
         return pill;
     }
@@ -1065,6 +1075,19 @@ pub(crate) fn sent_attachment(
             }
             AgentAttachment::ForgeChangeRequest { .. } => {
                 Some((symbol(&icons::GIT_PULL_REQUEST), "PR"))
+            }
+            AgentAttachment::Review { comments, .. } => {
+                let count = match comments.len() {
+                    1 => tr(lang, "1件のコメント").to_owned(),
+                    count => trf(lang, "{0}件のコメント", &[&count.to_string()]),
+                };
+                return resource_label(
+                    tr(lang, "レビュー"),
+                    count,
+                    t.foreground_muted,
+                    t,
+                    symbol(&icons::MESSAGE_CIRCLE),
+                );
             }
             AgentAttachment::Text {
                 external_resource: Some(meta),

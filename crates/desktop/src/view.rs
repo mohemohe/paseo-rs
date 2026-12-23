@@ -18,6 +18,7 @@ mod onboarding;
 mod plugin_approval;
 mod plugin_pills;
 mod pull_request;
+mod review;
 mod schedules;
 pub(crate) mod session;
 pub(crate) mod settings;

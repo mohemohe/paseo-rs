@@ -32,6 +32,7 @@ struct ChangesPreferences {
 
 const SHORTCUTS_KEY: &str = "@paseo:keyboard-shortcut-overrides";
 const DRAFTS_KEY: &str = "paseo-drafts";
+const REVIEW_DRAFTS_KEY: &str = "@paseo:review-draft-store";
 pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences";
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
@@ -165,6 +166,26 @@ impl PreferenceStore {
             Some(raw) => serde_json::from_str(raw.as_str()?).ok()?,
         };
         (doc["version"] == 5 && doc["state"]["drafts"].is_object()).then_some(doc)
+    }
+
+    /// Upstream's review draft store, another zustand entry.
+    fn review_document(&self) -> Option<Value> {
+        let doc: Value = serde_json::from_str(self.get(REVIEW_DRAFTS_KEY)?.as_str()?).ok()?;
+        (doc["version"] == 2).then_some(doc)
+    }
+
+    pub(crate) fn review_drafts(&self) -> crate::review::Drafts {
+        self.review_document()
+            .and_then(|mut doc| serde_json::from_value(doc["state"]["drafts"].take()).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save_review_drafts(&mut self, drafts: &crate::review::Drafts) {
+        if self.corrupt {
+            return;
+        }
+        let doc = json!({"state":{"drafts":drafts},"version":2});
+        self.set(REVIEW_DRAFTS_KEY, Value::String(doc.to_string()));
     }
 
     pub(crate) fn agent_draft(&self, key: &str) -> Option<String> {

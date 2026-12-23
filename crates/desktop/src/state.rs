@@ -2411,6 +2411,7 @@ pub struct State {
     pub(crate) find: crate::find::Find,
     pub(crate) history_controls: HistoryControls,
     /// The remote agent view opened from a peer link, while shown.
+    pub(crate) reviews: crate::review::Reviews,
     pub(crate) remote_agent: Option<RemoteAgentView>,
     /// Composer text of remote agents kept across view changes, by `(server_id, agent_id)`.
     remote_drafts: BTreeMap<(String, String), String>,
@@ -2897,6 +2898,7 @@ impl Default for State {
             next_timeline_request: 0,
             find: Default::default(),
             history_controls: Default::default(),
+            reviews: Default::default(),
             remote_agent: None,
             remote_drafts: BTreeMap::new(),
             remote_resends: BTreeMap::new(),
@@ -6352,6 +6354,7 @@ impl State {
             self.sync_changes();
             self.sync_timeline_selection(false);
         }
+        self.sync_review();
         let selected = self.selected_composer_key();
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;
@@ -8564,6 +8567,7 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
     state.sidebar_layout = prefs.sidebar_layout();
     state.sidebar_order = prefs.sidebar_order();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
+    state.reviews.drafts = prefs.review_drafts();
     state.prefs = prefs;
     sync_theme(state);
 }
