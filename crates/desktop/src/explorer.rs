@@ -121,6 +121,8 @@ pub(crate) struct Model {
     pub(crate) listings: BTreeMap<String, Listing>,
     pub(crate) expanded: BTreeSet<String>,
     pub(crate) selected: Option<String>,
+    /// The entry to scroll to once its row is listed.
+    pub(crate) reveal: Option<String>,
     pub(crate) sort: Sort,
     pub(crate) show_hidden: bool,
     pub(crate) draft: Option<Draft>,
@@ -157,6 +159,7 @@ impl Default for Model {
             changes: None,
             expanded: BTreeSet::new(),
             selected: None,
+            reveal: None,
             sort: Sort::Name,
             show_hidden: true,
             draft: None,
@@ -761,6 +764,30 @@ impl State {
         self.reveal_explorer_directory(path);
     }
 
+    /// Shows a file or folder of the workspace in the Files panel.
+    pub(crate) fn reveal_explorer_entry(&mut self, path: &str, directory: bool) {
+        let folder = if directory { path } else { parent(path) };
+        // The entry may be newer than the listings on its way.
+        let workspace = self.selected_workspace.clone();
+        let mut at = folder;
+        loop {
+            let listing = self.explorer_model_mut().listings.get(at);
+            if matches!(listing, Some(Listing::Loaded(_))) {
+                self.list_explorer(&workspace, at);
+            }
+            if at == ROOT {
+                break;
+            }
+            at = parent(at);
+        }
+        self.reveal_explorer_folder(folder);
+        let m = self.explorer_model_mut();
+        m.selected = Some(path.into());
+        m.reveal = Some(path.into());
+        // A hidden entry has no row otherwise.
+        m.show_hidden |= path != ROOT && path.split('/').any(|part| part.starts_with('.'));
+    }
+
     fn reveal_explorer_directory(&mut self, mut path: &str) {
         let m = self.explorer_model_mut();
         m.clear_search();
@@ -1177,10 +1204,16 @@ impl State {
         let Some(destination) = choose(path.rsplit('/').next().unwrap_or(path)) else {
             return;
         };
+        // A path outside the workspace is read from its filesystem root or from home.
+        let root = if path.starts_with('~') {
+            Some("~".to_owned())
+        } else {
+            crate::sidebar_actions::filesystem_root(path)
+        };
         self.mutate_explorer(
             |workspace, cwd, generation| BridgeCommand::ExplorerDownload {
                 workspace,
-                cwd,
+                cwd: root.unwrap_or(cwd),
                 generation,
                 path: path.into(),
                 destination,

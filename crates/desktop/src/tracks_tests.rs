@@ -22,6 +22,7 @@ fn runtime() -> (Runtime<State>, Receiver<BridgeCommand>) {
         provider: true,
         background: true,
         projected: true,
+        nesting: true,
         stop: true,
     });
     rx.try_iter().for_each(drop);
@@ -119,6 +120,7 @@ fn host_flags_gate_track_lists_and_actions_independently() {
             provider: false,
             background: true,
             projected: true,
+            nesting: true,
             stop: false,
         },
     );
@@ -133,6 +135,7 @@ fn host_flags_gate_track_lists_and_actions_independently() {
             provider: true,
             background: false,
             projected: false,
+            nesting: true,
             stop: true,
         },
     );
@@ -498,6 +501,7 @@ fn reconnect_clears_the_child_and_refreshes_only_supported_tracks() {
         provider: true,
         background: false,
         projected: true,
+        nesting: true,
         stop: false,
     }))
     .unwrap();
@@ -755,4 +759,48 @@ fn a_provider_child_has_a_tab_that_comes_back_after_a_restart() {
     state.replace_live_workspaces(rows);
     let layout = state.selected_workspace_layout().unwrap();
     assert!(layout.panes().last().unwrap().0.slots.contains(&slot));
+}
+
+#[test]
+fn a_nested_child_is_listed_by_the_subagent_that_started_it() {
+    use crate::state::{ActiveTab, WorkspaceTab};
+    let (mut rt, _rx) = runtime();
+    receive(&mut rt, provider());
+    let TrackEvent::Upsert(mut row) = provider() else {
+        unreachable!()
+    };
+    row.id = "digger".into();
+    row.parent_subagent_id = Some("research".into());
+    row.status = paseo_protocol::ProviderSubagentStatus::Completed;
+    receive(&mut rt, TrackEvent::Upsert(row.clone()));
+    // The agent lists only what it started itself.
+    assert_label(&rt, CHILDREN, "1 件実行中");
+    rt.click(CHILDREN);
+    rt.frame(1.0 / 60.0);
+    rt.click("provider-row-research");
+    receive(&mut rt, page(1, None));
+    let nested = "nested-subagents-pill";
+    assert_label(&rt, nested, "サブエージェント 1 件");
+    rt.click(nested);
+    rt.frame(1.0 / 60.0);
+    rt.click("provider-row-digger");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.active_tab,
+        ActiveTab::Other(WorkspaceTab::ProviderSubagent {
+            parent: PARENT.into(),
+            id: "digger".into(),
+        })
+    );
+    assert_eq!(rt.state.nested_rows(PARENT, "digger").count(), 0);
+
+    // A finished one leaves its own list only.
+    rt.update(|state, _| state.archive_nested_children(PARENT, "research"));
+    assert_eq!(rt.state.nested_rows(PARENT, "research").count(), 0);
+    assert_eq!(rt.state.track_rows().len(), 1);
+
+    // It comes back once it runs again.
+    row.status = paseo_protocol::ProviderSubagentStatus::Running;
+    receive(&mut rt, TrackEvent::Upsert(row));
+    assert_eq!(rt.state.nested_rows(PARENT, "research").count(), 1);
 }

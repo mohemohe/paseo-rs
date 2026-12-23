@@ -326,6 +326,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             &prefix,
         ));
     }
+    let link_menu = crate::link_menu::menu(state, &kit, &mut layer);
     command_center::command_center(state, t, &kit, &mut layer);
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
     layer.extend(crate::workspace_switcher::hud(state, t));
@@ -397,7 +398,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(t.surface0)
-        .child(body);
+        .child(body)
+        .children(link_menu);
     if state.plugin_rows.borrow().is_empty()
         && !state.requested_rows.is_empty()
         && let Some(wake) = &state.compose.waker

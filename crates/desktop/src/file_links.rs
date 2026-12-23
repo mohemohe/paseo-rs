@@ -310,6 +310,15 @@ fn file_location(target: &str) -> Option<(String, &str)> {
         return (!path.is_empty()).then(|| (path.to_owned(), suffix));
     }
     let target = target.trim();
+    // Codex writes links to files it saw in its sandbox as `sandbox:/absolute/path`.
+    let target = target
+        .split_at_checked("sandbox:".len())
+        .filter(|(scheme, path)| {
+            scheme.eq_ignore_ascii_case("sandbox:")
+                && path.starts_with('/')
+                && !path.starts_with("//")
+        })
+        .map_or(target, |(_, path)| path);
     let explicit_file = target.starts_with("file:");
     let target = if explicit_file {
         target.split_once('?').map_or(target, |(path, _)| path)
@@ -1043,6 +1052,13 @@ mod tests {
             Some("/tmp/a.rs")
         );
         assert_eq!(file_link_path("file://remote.example/dir/test.rs"), None);
+        let sandboxed = file_link_location;
+        assert_eq!(
+            sandboxed("sandbox:/tmp/my%20guide.md#L12"),
+            Some(("/tmp/my guide.md".into(), Some((12, 12))))
+        );
+        assert_eq!(sandboxed("sandbox:relative/guide.md"), None);
+        assert_eq!(sandboxed("sandbox://host/guide.md"), None);
         assert!(is_web_link("https://example.com"));
         assert!(is_web_link("HTTPS://Example.com"));
         assert!(is_web_link("hTtP://Example.com"));

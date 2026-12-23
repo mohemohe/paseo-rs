@@ -572,7 +572,9 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             }
             return menu
                 .on_close(|s: &mut State| s.explorer_model_mut().menu = None)
-                .build(kit, layer);
+                .build(kit, layer)
+                .shrink()
+                .min_h(0.);
         }
     };
     list.child(
@@ -899,8 +901,11 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
             );
         }
     }
+    // The menu's wrapper would grow with the rows, and the tree could not scroll.
     menu.on_close(|s: &mut State| s.explorer_model_mut().menu = None)
         .build(kit, layer)
+        .shrink()
+        .min_h(0.)
 }
 
 fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: bool) -> El {
@@ -938,6 +943,16 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: boo
         .hover_fill(t.surface_hover);
     if m.selected.as_ref() == Some(&item.path) {
         line = line.fill(t.surface_selected);
+    }
+    if m.reveal.as_ref() == Some(&item.path) {
+        let key = format!("explorer-row-{}", item.path);
+        // The mark mounts with the row, or on it when the row already shows.
+        line.push_child(el().key("explorer-reveal").absolute(0., 0.).on_mount(
+            move |s: &mut State, tx| {
+                s.explorer_model_mut().reveal = None;
+                tx.scroll_into_view(key.clone());
+            },
+        ));
     }
     let glyph = if dir {
         let chevron = if item.expanded {

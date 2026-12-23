@@ -579,8 +579,19 @@ impl State {
     /// Opens a file referenced by a timeline reply link, handing what the tab cannot show to
     /// the preferred external editor.
     pub(crate) fn open_file_tab_from_link(&mut self, path: &str, line: Option<(u64, u64)>) {
+        self.open_linked_file(path, line, false);
+    }
+
+    /// [`Self::open_file_tab_from_link`], or the same in the side panel whatever the settings
+    /// say, taking the tab there when it is open elsewhere.
+    pub(crate) fn open_linked_file(&mut self, path: &str, line: Option<(u64, u64)>, beside: bool) {
         let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
-        self.focus_file_pane(path, OpenSource::ChatFiles);
+        if beside {
+            let tab = WorkspaceTab::File { path: path.into() };
+            self.move_to_side_pane(&WorkspaceTabSlot::Other(tab));
+        } else {
+            self.focus_file_pane(path, OpenSource::ChatFiles);
+        }
         self.open_file_tab_inner(path, line, true);
         self.remember_parent_tab(&workspace, parent);
     }

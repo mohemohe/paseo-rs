@@ -5071,6 +5071,16 @@ fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
     );
     assert!(state.file_tab("/outside/notes.md").is_some());
 
+    // So does a relative one that leaves the workspace.
+    crate::sidebar_actions::open_timeline_link_at(
+        &mut state,
+        None,
+        "../sibling/README.md",
+        Some(std::path::Path::new("/elsewhere/app")),
+    );
+    assert!(state.outgoing_actions.is_empty());
+    assert!(state.file_tab("/elsewhere/sibling/README.md").is_some());
+
     crate::sidebar_actions::open_timeline_link(&mut state, None, "docs/");
     assert!(state.explorer_open);
     assert_eq!(state.explorer_tab(), crate::explorer::ExplorerTab::Files);
@@ -5310,6 +5320,73 @@ fn tab_menu_runtime(state: State, key: &str) -> Runtime<State> {
     rt.secondary_up(x + w / 2., y + h / 2.);
     rt.frame(0.2);
     rt
+}
+
+/// Right-clicks the link of a reply and picks an item of its menu.
+fn pick_link_action(rt: &mut Runtime<State>, link: &str, item: &str) {
+    let elements = rt.elements();
+    let found = elements.iter().find(|e| e.key.as_deref() == Some(link));
+    let [x, y, w, h] = found.unwrap_or_else(|| panic!("no {link}")).rect;
+    rt.secondary_down(x + w / 2., y + h / 2.);
+    rt.secondary_up(x + w / 2., y + h / 2.);
+    rt.frame(0.2);
+    rt.click(item);
+    rt.frame(0.2);
+    assert!(rt.state.link_menu.is_none());
+}
+
+#[test]
+fn a_reply_link_has_a_menu_that_opens_it_to_the_side() {
+    use crate::state::{WorkspaceTab, WorkspaceTabSlot};
+    let mut state = State::default();
+    let agent = state.selected_agent.clone();
+    state.agent_by_id_mut(&agent).unwrap().timeline = vec![TimelineEntry {
+        id: "reply".into(),
+        kind: TimelineKind::Assistant,
+        body: "[code](src/query/filter.rs:12), [docs](https://example.com/docs) and \
+               [review](paseo://h/local/agent/agent-review)"
+            .into(),
+        ..Default::default()
+    }];
+    let mut rt = runtime(state);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.);
+    let (code, docs) = ("src/query/filter.rs:12", "https://example.com/docs");
+
+    pick_link_action(&mut rt, code, "link-menu-copy-relative");
+    let copied = || clipboard.text().map(|text| text.to_string());
+    assert_eq!(copied().as_deref(), Some("src/query/filter.rs"));
+    pick_link_action(&mut rt, docs, "link-menu-copy");
+    assert_eq!(copied().as_deref(), Some(docs));
+    pick_link_action(&mut rt, docs, "link-menu-open");
+    assert_eq!(
+        rt.state.outgoing_actions,
+        [MockOutgoingAction::ExternalUrlRequested { url: docs.into() }]
+    );
+
+    let review = "paseo://h/local/agent/agent-review";
+    pick_link_action(&mut rt, review, "link-menu-copy");
+    assert_eq!(copied().as_deref(), Some(review));
+
+    pick_link_action(&mut rt, code, "link-menu-side");
+    let slot = WorkspaceTabSlot::Other(WorkspaceTab::File {
+        path: "src/query/filter.rs".into(),
+    });
+    let layout = rt.state.selected_workspace_layout().unwrap();
+    let panes: Vec<_> = layout.panes().collect();
+    let [(chat, false), (side, true)] = panes[..] else {
+        panic!("{panes:?}")
+    };
+    assert!(!chat.slots.contains(&slot));
+    assert_eq!(side.slots, [slot]);
+
+    // The Files panel shows where the file is.
+    pick_link_action(&mut rt, code, "link-menu-reveal");
+    assert!(rt.state.explorer_open);
+    let model = rt.state.explorer_model().unwrap();
+    assert_eq!(model.selected.as_deref(), Some("src/query/filter.rs"));
+    assert_eq!(model.reveal.as_deref(), Some("src/query/filter.rs"));
 }
 
 #[test]

@@ -38,6 +38,7 @@ pub mod icons;
 mod import_session;
 mod import_session_view;
 pub mod internal_link;
+mod link_menu;
 mod live;
 mod locale_time;
 mod markdown_html;

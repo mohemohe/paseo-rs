@@ -46,8 +46,8 @@ fn mark(key: &str, bucket: StatusBucket, t: &Theme) -> El {
 
 /// Upstream `ComposerTrackPill`: a pill that names its states and opens a panel over itself.
 struct TrackPill<'a> {
-    key: &'static str,
-    panel: &'static str,
+    key: String,
+    panel: String,
     menu: ShellMenu,
     segments: Vec<Segment>,
     title: &'a str,
@@ -87,7 +87,7 @@ impl TrackPill<'_> {
                     )
                     .child(text(words).font(type_scale::sm()).color(ink))
             });
-        let mut trigger = pill(self.key, t)
+        let mut trigger = pill(&self.key, t)
             .role("button")
             .label(label)
             .expanded(open)
@@ -103,7 +103,7 @@ impl TrackPill<'_> {
         if open {
             trigger = trigger.fill(t.surface2);
         }
-        let mut panel = Popover::new(self.panel)
+        let mut panel = Popover::new(self.panel.clone())
             .trigger(trigger)
             .label(self.title.to_owned())
             .open(open)
@@ -205,13 +205,7 @@ fn counted(lang: Lang, count: usize, one: &'static str, many: &'static str) -> S
     }
 }
 
-fn subagents(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
-    let lang = state.settings.lang();
-    let rows = state.track_rows();
-    let archive = state.archive_finished().cloned();
-    if rows.is_empty() && archive.is_none() {
-        return;
-    }
+fn child_segments(lang: Lang, rows: &[ChildRow]) -> Vec<Segment> {
     // Every state present keeps its own mark: a fan-out with one failure still says what works.
     let mut segments: Vec<Segment> = [
         (StatusBucket::Failed, "{0} 件失敗"),
@@ -233,9 +227,20 @@ fn subagents(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>)
         );
         segments.push((None, label));
     }
+    segments
+}
+
+fn subagents(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    let rows = state.track_rows();
+    let archive = state.archive_finished().cloned();
+    if rows.is_empty() && archive.is_none() {
+        return;
+    }
+    let segments = child_segments(lang, &rows);
     let track = TrackPill {
-        key: "composer-subagents-pill",
-        panel: "subagents",
+        key: "composer-subagents-pill".into(),
+        panel: "subagents".into(),
         menu: ShellMenu::Subagents,
         segments,
         title: tr(lang, "サブエージェント"),
@@ -245,7 +250,8 @@ fn subagents(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>)
         if archive.is_some() || rows.iter().any(|row| row.finished) {
             let label = tr(lang, ARCHIVE_FINISHED);
             let status = if archive.is_some() { 88.0 } else { 0.0 };
-            let element = archive_finished_row(lang, archive.as_ref(), t);
+            let element =
+                archive_finished_row(lang, archive.as_ref(), State::archive_finished_children, t);
             list.push(element, [label], 22.0 + status);
             if !rows.is_empty() {
                 list.list.push(separator(t));
@@ -255,16 +261,66 @@ fn subagents(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>)
             let actions = if child.provider { 0.0 } else { 60.0 };
             let (title, facts) = (child.title.clone(), child.subtitle.clone());
             let lines = std::iter::once(title.as_str()).chain(facts.as_deref());
-            list.push(child_row(state, child, t), lines, 22.0 + actions);
+            let open = {
+                let child = child.clone();
+                move |state: &mut State| state.open_child(&child)
+            };
+            list.push(child_row(state, child, open, t), lines, 22.0 + actions);
         }
         list
     }));
 }
 
+/// The pill over the children of a provider subagent, in that subagent's own pane (upstream
+/// `ProviderSubagentChildTrack`).
+pub(super) fn nested(
+    state: &State,
+    (parent, id): (&str, &str),
+    pane: Option<u64>,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let rows: Vec<_> = state.nested_rows(parent, id).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let lang = state.settings.lang();
+    let track = TrackPill {
+        key: super::pane_key(pane, "nested-subagents-pill"),
+        panel: super::pane_key(pane, "nested-subagents"),
+        menu: ShellMenu::NestedSubagents(pane),
+        segments: child_segments(lang, &rows),
+        title: tr(lang, "サブエージェント"),
+    };
+    Some(track.build(state, t, layer, || {
+        let mut list = Rows::default();
+        if rows.iter().any(|row| row.finished) {
+            let (parent, id) = (parent.to_owned(), id.to_owned());
+            let archive = move |state: &mut State| state.archive_nested_children(&parent, &id);
+            let element = archive_finished_row(lang, None, archive, t);
+            list.push(element, [tr(lang, ARCHIVE_FINISHED)], 22.0);
+            list.list.push(separator(t));
+        }
+        for child in rows {
+            let (title, facts) = (child.title.clone(), child.subtitle.clone());
+            let lines = std::iter::once(title.as_str()).chain(facts.as_deref());
+            let (parent, id) = (parent.to_owned(), child.id.clone());
+            let open = move |state: &mut State| state.open_nested_child(&parent, &id);
+            list.push(child_row(state, child, open, t), lines, 22.0);
+        }
+        list
+    }))
+}
+
 const ARCHIVE_FINISHED: &str = "完了したサブエージェントをアーカイブ";
 
 /// Bulk archive, as a row over the list: its progress and failures show on it.
-fn archive_finished_row(lang: Lang, archive: Option<&ArchiveFinished>, t: &Theme) -> El {
+fn archive_finished_row(
+    lang: Lang,
+    archive: Option<&ArchiveFinished>,
+    run: impl Fn(&mut State) + 'static,
+    t: &Theme,
+) -> El {
     let label = tr(lang, ARCHIVE_FINISHED);
     let running = archive.is_some_and(ArchiveFinished::running);
     let mut line = track_row()
@@ -297,12 +353,10 @@ fn archive_finished_row(lang: Lang, archive: Option<&ArchiveFinished>, t: &Theme
     if running {
         return line.disabled(true);
     }
-    line.focusable(true)
-        .hover_fill(t.surface2)
-        .on_press(State::archive_finished_children)
+    line.focusable(true).hover_fill(t.surface2).on_press(run)
 }
 
-fn child_row(state: &State, child: ChildRow, t: &Theme) -> El {
+fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static, t: &Theme) -> El {
     let lang = state.settings.lang();
     let id = child.id.clone();
     let kind = if child.provider { "provider" } else { "child" };
@@ -380,7 +434,7 @@ fn child_row(state: &State, child: ChildRow, t: &Theme) -> El {
             .role("button")
             .focusable(true)
             .hover_fill(t.surface2)
-            .on_press(move |state: &mut State| state.open_child(&child));
+            .on_press(open);
     }
     match error {
         Some(error) => col()
@@ -410,8 +464,8 @@ fn background_work(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Ve
         "バックグラウンドタスク{0}件",
     );
     let track = TrackPill {
-        key: "composer-background-pill",
-        panel: "background-work",
+        key: "composer-background-pill".into(),
+        panel: "background-work".into(),
         menu: ShellMenu::BackgroundWork,
         segments: vec![(bucket, label)],
         title: tr(lang, "バックグラウンド作業"),
@@ -438,8 +492,8 @@ fn heartbeats(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>
         label = format!("{label} · {when}");
     }
     let track = TrackPill {
-        key: "composer-heartbeats-pill",
-        panel: "heartbeats",
+        key: "composer-heartbeats-pill".into(),
+        panel: "heartbeats".into(),
         menu: ShellMenu::Heartbeats,
         segments: vec![(None, label)],
         title: tr(lang, "ハートビート"),
@@ -601,8 +655,8 @@ fn tasks(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
         &[&completed.to_string(), &tasks.len().to_string()],
     );
     let track = TrackPill {
-        key: "composer-tasks-pill",
-        panel: "agent-tasks",
+        key: "composer-tasks-pill".into(),
+        panel: "agent-tasks".into(),
         menu: ShellMenu::Tasks,
         segments: vec![(None, label)],
         title: tr(lang, "タスク"),

@@ -2025,25 +2025,127 @@ pub(crate) fn open_timeline_link_at(
         {
             return;
         }
-        if state.live_mode {
-            if let Err(message) = editors::open_browser_url(state.settings.lang(), target) {
-                state.visible_error = Some(VisibleError {
-                    title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
-                    message,
-                });
-            }
-        } else if let Some(url) = crate::browser::validated_url(target) {
-            state
-                .outgoing_actions
-                .push(MockOutgoingAction::ExternalUrlRequested { url });
-        }
+        open_web_link(state, target);
+        return;
+    }
+    if open_agent_link(state, target) {
         return;
     }
     let inline_code = file_links::is_inline_code_path_target(target);
     let Some((path, lines)) = file_links::file_link_location(target) else {
         return;
     };
-    open_timeline_path(state, server_id, path, lines, cwd, inline_code, true);
+    let link = timeline_link(state, server_id, path, lines, cwd, inline_code, true);
+    begin_timeline_link(state, link);
+}
+
+/// Opens a web link in a browser tab of the workspace, through the host's proxy when the address
+/// is the host's own.
+pub(crate) fn open_link_in_workspace(state: &mut State, server_id: Option<&str>, target: &str) {
+    let host = state.resolve_browser_host(server_id.unwrap_or(""));
+    if crate::browser_proxy::classify::should_open_url_in_proxied_workspace_browser(
+        target,
+        state.host_browser_routing(&host),
+    ) && !state.ensure_browser_proxy_for_host(&host)
+    {
+        // Without the proxy the address would be this machine's.
+        let message = tr(state.settings.lang(), "リンクを開けませんでした");
+        crate::sidebar_archive::toast(state, message);
+        return;
+    }
+    state.open_browser_tab_for_host(&host, Some(target.to_owned()));
+}
+
+/// Opens a `paseo://` link to an agent. Returns whether the target was one.
+pub(crate) fn open_agent_link(state: &mut State, target: &str) -> bool {
+    let Some(link) = crate::internal_link::parse_agent_link(target) else {
+        return false;
+    };
+    state.pending_agent_link = Some(link);
+    crate::internal_link::resolve(state);
+    true
+}
+
+/// Opens a web link in the default browser.
+pub(crate) fn open_web_link(state: &mut State, target: &str) {
+    if state.live_mode {
+        if let Err(message) = editors::open_browser_url(state.settings.lang(), target) {
+            state.visible_error = Some(VisibleError {
+                title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
+                message,
+            });
+        }
+    } else if let Some(url) = crate::browser::validated_url(target) {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::ExternalUrlRequested { url });
+    }
+}
+
+/// What the menu of a reply link does with the path once the daemon has found it (upstream
+/// `WorkspaceFileActionId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkAction {
+    Open,
+    Side,
+    Reveal,
+    Finder,
+    DefaultApp,
+    Download,
+    CopyPath,
+    CopyRelative,
+}
+
+impl LinkAction {
+    /// Whether it shows the path in the app.
+    pub(crate) fn opens(self) -> bool {
+        matches!(self, Self::Open | Self::Side)
+    }
+}
+
+/// What a reply link that names a path says before the daemon is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinkPath {
+    pub directory: bool,
+    pub in_workspace: bool,
+    /// Whether the path is on the displayed host.
+    pub same_host: bool,
+}
+
+/// The path a reply link names, or `None` for a link that is no path.
+pub(crate) fn describe_timeline_link(
+    state: &State,
+    server_id: Option<&str>,
+    target: &str,
+    cwd: Option<&std::path::Path>,
+) -> Option<LinkPath> {
+    let (path, lines) = file_links::file_link_location(target)?;
+    let link = timeline_link(state, server_id, path, lines, cwd, false, true);
+    let local = link.same_host && (!state.live_mode || state.row_actions.local);
+    let probed = |path: &std::path::PathBuf| is_directory_probe(state, path);
+    Some(LinkPath {
+        directory: is_explicit_directory(&link.path)
+            || link.relative.as_deref() == Some(".")
+            || local && link.resolved.as_ref().is_some_and(probed),
+        in_workspace: link.relative.is_some(),
+        same_host: link.same_host,
+    })
+}
+
+/// Runs an action of a reply link's menu on the path that the link leads to.
+pub(crate) fn run_timeline_link(
+    state: &mut State,
+    server_id: Option<&str>,
+    target: &str,
+    cwd: Option<&std::path::Path>,
+    action: LinkAction,
+) {
+    let inline_code = file_links::is_inline_code_path_target(target);
+    if let Some((path, lines)) = file_links::file_link_location(target) {
+        let mut link = timeline_link(state, server_id, path, lines, cwd, inline_code, true);
+        link.action = action;
+        begin_timeline_link(state, link);
+    }
 }
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
@@ -2056,7 +2158,8 @@ pub(crate) fn open_timeline_file_at(
     path: String,
     cwd: Option<&std::path::Path>,
 ) {
-    open_timeline_path(state, None, path, None, cwd, false, false);
+    let link = timeline_link(state, None, path, None, cwd, false, false);
+    begin_timeline_link(state, link);
 }
 
 /// Whether the path names a directory by its spelling (upstream `normalizeInlinePathTarget`).
@@ -2116,6 +2219,7 @@ struct TimelineLink {
     inline_code: bool,
     /// A reply link opens paths outside the workspace in the file tab (upstream `openInlineFile`).
     outside_file_tab: bool,
+    action: LinkAction,
 }
 
 enum PendingTimelineLinkStage {
@@ -2134,16 +2238,15 @@ fn next_link_generation(state: &mut State) -> u64 {
     state.next_timeline_link_generation
 }
 
-fn open_timeline_path(
-    state: &mut State,
+fn timeline_link(
+    state: &State,
     server_id: Option<&str>,
     path: String,
     lines: Option<(u64, u64)>,
     cwd: Option<&std::path::Path>,
     inline_code: bool,
     outside_file_tab: bool,
-) {
-    state.pending_timeline_link = None;
+) -> TimelineLink {
     let host = server_id
         .map(str::trim)
         .filter(|host| !host.is_empty())
@@ -2168,7 +2271,7 @@ fn open_timeline_path(
     } else {
         None
     };
-    let link = TimelineLink {
+    TimelineLink {
         workspace_id: workspace
             .as_ref()
             .map(|(id, _)| id.clone())
@@ -2184,24 +2287,74 @@ fn open_timeline_path(
         same_host,
         inline_code,
         outside_file_tab,
+        action: LinkAction::Open,
+    }
+}
+
+fn finish_timeline_directory(state: &mut State, link: &TimelineLink) {
+    if !link.action.opens() {
+        run_link_action(state, link, None, true);
+        return;
+    }
+    open_directory_link(
+        state,
+        &link.path,
+        link.resolved.as_deref(),
+        link.relative.as_deref(),
+        link.same_host,
+    );
+}
+
+/// Runs a menu action that does not open the path here. `found` is the file the daemon matched.
+fn run_link_action(state: &mut State, link: &TimelineLink, found: Option<&str>, directory: bool) {
+    let (resolved, relative) = match found {
+        Some(found) => {
+            let resolved = file_links::resolve_path(link.base.as_deref(), found);
+            let relative = link
+                .workspace_root
+                .as_deref()
+                .filter(|_| link.same_host)
+                .zip(resolved.as_deref())
+                .and_then(|(root, path)| file_links::relative_to(root, path));
+            (resolved, relative)
+        }
+        None => (link.resolved.clone(), link.relative.clone()),
     };
-    begin_timeline_link(state, link);
+    // Only this machine's home can be spelled out.
+    let home = link.path.trim().starts_with('~') && !state.row_actions.local;
+    let absolute = resolved
+        .filter(|_| !home)
+        .map_or_else(|| link.path.trim().to_owned(), |p| p.display().to_string());
+    match link.action {
+        LinkAction::Open | LinkAction::Side => {}
+        LinkAction::Reveal => {
+            if let Some(relative) = relative {
+                state.reveal_explorer_entry(&relative, directory);
+            }
+        }
+        LinkAction::Finder => open_file_in(state, Some("finder".into()), absolute, None),
+        LinkAction::DefaultApp => state.explorer_open_default_app(&absolute),
+        LinkAction::Download => state.explorer_download(relative.as_deref().unwrap_or(&absolute)),
+        LinkAction::CopyPath => state.link_copy = Some(absolute),
+        LinkAction::CopyRelative => state.link_copy = relative,
+    }
+}
+
+/// Copies what a link's menu asked for, once the path is known.
+pub(crate) fn drain_link_copy(state: &mut State, tx: &mut Tx) {
+    if let Some(text) = state.link_copy.take() {
+        tx.copy(text);
+        let message = tr(state.settings.lang(), "コピーしました");
+        crate::sidebar_archive::toast(state, message);
+    }
 }
 
 fn begin_timeline_link(state: &mut State, link: TimelineLink) {
-    let open_directory = |state: &mut State, link: &TimelineLink| {
-        open_directory_link(
-            state,
-            &link.path,
-            link.resolved.as_deref(),
-            link.relative.as_deref(),
-            link.same_host,
-        );
-    };
+    state.pending_timeline_link = None;
     if is_explicit_directory(&link.path)
         || (link.lines.is_none() && link.same_host && link.relative.as_deref() == Some("."))
     {
-        open_directory(state, &link);
+        finish_timeline_directory(state, &link);
         return;
     }
     if link.lines.is_none() {
@@ -2212,7 +2365,7 @@ fn begin_timeline_link(state: &mut State, link: TimelineLink) {
                 .as_deref()
                 .is_some_and(|target| is_directory_probe(state, target))
             {
-                open_directory(state, &link);
+                finish_timeline_directory(state, &link);
                 return;
             }
         } else if let Some((cwd, probe_path)) = link.directory_probe_target(state) {
@@ -2343,6 +2496,7 @@ fn finish_timeline_file(state: &mut State, link: TimelineLink) {
     let local_probe = link.same_host && (!state.live_mode || state.row_actions.local);
     if local_probe
         && link.same_host
+        && link.action.opens()
         && let Some(resolved) = link.resolved.as_deref()
         && file_links::unreadable_for_file_tab(resolved, crate::bridge::MAX_DISPLAY_BYTES)
     {
@@ -2455,13 +2609,7 @@ pub(crate) fn finish_link_directory_probe(
         return true;
     }
     if is_directory {
-        open_directory_link(
-            state,
-            &link.path,
-            link.resolved.as_deref(),
-            link.relative.as_deref(),
-            link.same_host,
-        );
+        finish_timeline_directory(state, &link);
     } else {
         finish_timeline_file(state, link);
     }
@@ -2523,6 +2671,11 @@ fn join_workspace_path(root: &str, child: &str) -> String {
 }
 
 fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path: Option<&str>) {
+    if !link.action.opens() {
+        run_link_action(state, link, resolved_path, false);
+        return;
+    }
+    let beside = link.action == LinkAction::Side;
     if !link.same_host {
         let Some(server_id) = link.server_id.as_deref() else {
             return;
@@ -2552,7 +2705,7 @@ fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path
                 .and_then(|(root, resolved)| file_links::relative_to(root, resolved))
         });
         if let Some(relative) = relative.flatten().filter(|relative| relative != ".") {
-            state.open_file_tab_from_link(&relative, link.lines);
+            state.open_linked_file(&relative, link.lines, beside);
         } else {
             open_file_external(state, path.to_owned(), link.cwd.as_deref());
         }
@@ -2564,16 +2717,21 @@ fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path
         .flatten()
         .filter(|relative| *relative != ".")
     {
-        state.open_file_tab_from_link(relative, link.lines);
+        state.open_linked_file(relative, link.lines, beside);
         return;
     }
-    if link.outside_file_tab
-        && link.same_host
-        && state.selected_workspace().is_some()
-        && is_outside_workspace_path(&link.path)
-    {
-        state.open_file_tab_from_link(link.path.trim(), link.lines);
-        return;
+    if link.outside_file_tab && link.same_host && state.selected_workspace().is_some() {
+        // A relative path that leaves the workspace is read where it leads.
+        let outside = if is_outside_workspace_path(&link.path) {
+            Some(link.path.trim().to_owned())
+        } else {
+            let resolved = link.resolved.as_deref().filter(|path| path.is_absolute());
+            resolved.map(|path| path.display().to_string())
+        };
+        if let Some(path) = outside {
+            state.open_linked_file(&path, link.lines, beside);
+            return;
+        }
     }
     open_file_external(state, link.path.clone(), link.cwd.as_deref());
 }
@@ -2701,6 +2859,16 @@ fn open_directory_link(
 /// the app cannot show, and the explorer's explicit external action.
 pub(crate) fn open_file_external(state: &mut State, path: String, cwd: Option<&std::path::Path>) {
     let editor_id = preferred_editor(state).map(|editor| editor.id.clone());
+    open_file_in(state, editor_id, path, cwd);
+}
+
+/// Opens a path in the given editor. Finder shows where it is.
+fn open_file_in(
+    state: &mut State,
+    editor_id: Option<String>,
+    path: String,
+    cwd: Option<&std::path::Path>,
+) {
     let workspace = cwd
         .and_then(std::path::Path::to_str)
         .or_else(|| state.selected_workspace().map(|w| w.path.as_str()));

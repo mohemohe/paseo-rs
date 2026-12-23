@@ -260,8 +260,11 @@ pub(crate) fn session_content(
         .gap(12.0)
         .items_center()
         .children(child.map(|child| child_header(state, child, session, t)));
-    if child.is_some() {
-        return pane.child(scroll);
+    if let Some(child) = child {
+        let nested = super::tracks::nested(state, (&agent.id, &child.id), pane_id, t, layer);
+        return pane
+            .child(scroll)
+            .children(nested.map(|pill| super::content_width(row()).child(pill)));
     }
     if interactive && matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
         pane.push_child(history_error(
@@ -1536,6 +1539,7 @@ fn assistant_message(
             let link_host = server.map(str::to_owned);
             let link_cwd = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
             let link_help_cwd = link_cwd.clone();
+            let (menu_host, menu_cwd) = (link_host.clone(), link_cwd.clone());
             let resolve = images.resolver(reply_id, server, cwd, state);
             let markdown = Markdown::new(body.to_string())
                 .images(resolve)
@@ -1551,6 +1555,9 @@ fn assistant_message(
                         url,
                         link_cwd.as_deref(),
                     );
+                })
+                .on_link_secondary(move |state: &mut State, url: &str, point, _: &mut Tx| {
+                    crate::link_menu::open(state, menu_host.clone(), url, menu_cwd.clone(), point);
                 })
                 .link_help(move |target| {
                     file_links::file_link_help_at(

@@ -296,6 +296,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 ) {
                     state.apply_explorer(&workspace, &path, generation, result);
                 }
+                sidebar_actions::drain_link_copy(state, tx);
             }
             BridgeEvent::Attention(payload) => crate::notifications::deliver(state, &payload),
             BridgeEvent::TerminalAttention(payload) => {
@@ -1489,6 +1490,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if !sidebar_actions::finish_link_suggestions(state, &request_id, &entries) {
                     crate::completion::files_loaded(state, &request_id, entries);
                 }
+                sidebar_actions::drain_link_copy(state, tx);
             }
             BridgeEvent::ListCommands {
                 request_id,

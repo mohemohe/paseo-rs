@@ -103,6 +103,15 @@ fn download_uses_basename_and_respects_cancellation() {
     };
     assert_eq!(path, "src/test.txt");
     assert_eq!(destination, std::path::Path::new("copy.txt"));
+
+    // Outside the workspace the daemon reads from the filesystem root, or from home.
+    for (outside, root) in [("/tmp/report.csv", "/"), ("~/report.csv", "~")] {
+        state.explorer_download_with(outside, |_| Some("copy.csv".into()));
+        let BridgeCommand::ExplorerDownload { cwd, path, .. } = rx.try_recv().unwrap() else {
+            panic!("expected download")
+        };
+        assert_eq!((cwd.as_str(), path.as_str()), (root, outside));
+    }
 }
 
 #[test]
@@ -1373,4 +1382,48 @@ fn opening_to_the_side_takes_an_open_tab_along() {
     };
     assert_eq!((left, &right[..]), (&main, &[file, diff.clone()][..]));
     assert_eq!(s.active_slot(), Some(diff));
+}
+
+#[test]
+fn revealing_a_file_scrolls_to_its_row() {
+    let mut state = State::default();
+    crate::scenes::explorer_files(&mut state);
+    let entries = (0..100).map(|n| entry(&format!("src/{n:03}.rs"), Kind::File, 0, ""));
+    state
+        .explorer_model_mut()
+        .listings
+        .insert("src".into(), Listing::Loaded(entries.collect()));
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    for path in ["src/090.rs", "src/002.rs"] {
+        rt.update(|state, _| state.reveal_explorer_entry(path, false));
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.state.explorer_model().unwrap().reveal.is_none());
+        let key = format!("explorer-row-{path}");
+        let elements = rt.elements();
+        let row = elements.iter().find(|e| e.key.as_ref() == Some(&key));
+        let [_, y, _, h] = row.unwrap().rect;
+        assert!(y > 0. && y + h <= 800., "{path} at {y}");
+    }
+}
+
+#[test]
+fn revealing_a_file_reads_its_folders_again() {
+    let (mut state, rx) = fixture();
+    let m = state.explorer_model_mut();
+    m.listings.insert(ROOT.into(), root());
+    m.listings.insert("src".into(), Listing::Loaded(vec![]));
+    rx.try_iter().for_each(drop);
+    state.reveal_explorer_entry("src/deep/new.rs", false);
+    let mut listed: Vec<_> = rx
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::ExplorerList { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(listed, [ROOT, "src", "src/deep"]);
 }

@@ -23,6 +23,8 @@ pub(crate) struct Features {
     provider: bool,
     background: bool,
     pub timeline: bool,
+    /// Children name the subagent that started them.
+    nesting: bool,
     pub stop: bool,
     pub detach: bool,
 }
@@ -38,6 +40,15 @@ struct Parent {
     /// Finished provider children archived from the list. The provider keeps their record.
     dismissed: HashSet<String>,
     archive: Option<ArchiveFinished>,
+}
+
+impl Parent {
+    /// A child that runs again comes back to the list it was archived from.
+    fn show_running(&mut self, row: &ProviderSubagentDescriptor) {
+        if row.status == ProviderSubagentStatus::Running {
+            self.dismissed.remove(&row.id);
+        }
+    }
 }
 
 /// A bulk archive of finished subagents (upstream `ArchiveFinishedStatus`).
@@ -191,6 +202,13 @@ impl State {
             {
                 self.open_menu = None;
             }
+            Some(ShellMenu::NestedSubagents(pane))
+                if !self.shown_child(pane).is_some_and(|(parent, id)| {
+                    self.nested_rows(&parent, &id).next().is_some()
+                }) =>
+            {
+                self.open_menu = None;
+            }
             Some(ShellMenu::Tasks) if self.agent_tasks().is_empty() => self.open_menu = None,
             Some(ShellMenu::Heartbeats) if self.agent_heartbeats().is_empty() => {
                 self.open_menu = None;
@@ -234,17 +252,7 @@ impl State {
         else {
             return vec![];
         };
-        let providers = self
-            .tracks
-            .parents
-            .get(&parent.id)
-            .into_iter()
-            .flat_map(|p| {
-                p.providers
-                    .iter()
-                    .filter(|row| !p.dismissed.contains(&row.id))
-            })
-            .map(|row| provider_row(self.settings.lang(), row));
+        let providers = self.provider_rows(&parent.id, None);
         let local = self
             .visible_workspaces()
             .flat_map(|w| w.agents.iter().map(move |a| (w, a)))
@@ -269,6 +277,41 @@ impl State {
                 },
             });
         providers.chain(local).collect()
+    }
+
+    /// The provider children that `owner` started, or the agent itself. A daemon that does not
+    /// tell them apart lists them all under the agent.
+    fn provider_rows(&self, parent: &str, owner: Option<&str>) -> impl Iterator<Item = ChildRow> {
+        let nesting = self.tracks.features.nesting;
+        self.tracks
+            .parents
+            .get(parent)
+            .into_iter()
+            .flat_map(|p| {
+                p.providers
+                    .iter()
+                    .filter(|row| !p.dismissed.contains(&row.id))
+            })
+            .filter(move |row| !nesting || row.parent_subagent_id.as_deref() == owner)
+            .map(|row| provider_row(self.settings.lang(), row))
+    }
+
+    /// The children of a provider subagent (upstream `providerParentSubagentId`).
+    pub(crate) fn nested_rows(&self, parent: &str, id: &str) -> impl Iterator<Item = ChildRow> {
+        self.provider_rows(parent, Some(id))
+            .filter(|_| self.tracks.features.nesting)
+    }
+
+    /// Takes the finished children of a provider subagent off its list.
+    pub(crate) fn archive_nested_children(&mut self, parent: &str, id: &str) {
+        let finished: Vec<_> = self
+            .nested_rows(parent, id)
+            .filter(|row| row.finished)
+            .map(|row| row.id)
+            .collect();
+        let entry = self.tracks.parents.entry(parent.to_owned()).or_default();
+        entry.dismissed.extend(finished);
+        self.reconcile_track_menu();
     }
 
     /// The model, effort and mode a child runs with, after the workspace it runs in when that is
@@ -521,6 +564,18 @@ impl State {
         }
     }
 
+    /// Opens a child of a provider subagent beside that subagent's own tab.
+    pub(crate) fn open_nested_child(&mut self, parent: &str, id: &str) {
+        self.open_menu = None;
+        let (workspace, opener) = (self.selected_workspace.clone(), self.active_slot());
+        let tab = WorkspaceTab::ProviderSubagent {
+            parent: parent.into(),
+            id: id.into(),
+        };
+        open_workspace_tab(self, tab);
+        self.remember_parent_tab(&workspace, opener);
+    }
+
     /// Opens an agent in whichever workspace lists it.
     pub(crate) fn open_listed_agent(&mut self, id: &str) {
         let workspace = self
@@ -542,6 +597,15 @@ impl State {
         let rows = &self.tracks.parents.get(parent)?.providers;
         let row = rows.iter().find(|row| row.id == id)?;
         Some(provider_row(self.settings.lang(), row))
+    }
+
+    /// The parent and id of the provider child that a pane shows.
+    fn shown_child(&self, pane: Option<u64>) -> Option<(String, String)> {
+        let layout = self.selected_workspace_layout()?;
+        let (pane, _) = layout
+            .panes()
+            .find(|(shown, _)| shown.id == pane.unwrap_or(layout.focused_pane_id))?;
+        child_key(pane.selected.as_ref()?)
     }
 
     /// The provider children whose tabs show.
@@ -712,6 +776,7 @@ impl State {
                 stop,
                 detach,
                 projected,
+                nesting,
             } => {
                 self.tracks.features = Features {
                     provider,
@@ -719,25 +784,23 @@ impl State {
                     detach,
                     stop: background && stop,
                     timeline: provider && projected,
+                    nesting: provider && nesting,
                 };
                 self.refresh_tracks();
             }
             TrackEvent::Providers { parent, rows } => {
-                self.tracks
-                    .parents
-                    .entry(parent.clone())
-                    .or_default()
-                    .providers = rows;
+                let entry = self.tracks.parents.entry(parent.clone()).or_default();
+                for row in &rows {
+                    entry.show_running(row);
+                }
+                entry.providers = rows;
                 self.update_children(&parent);
             }
             TrackEvent::Upsert(row) => {
                 let parent = row.parent_agent_id.clone();
-                let rows = &mut self
-                    .tracks
-                    .parents
-                    .entry(row.parent_agent_id.clone())
-                    .or_default()
-                    .providers;
+                let entry = self.tracks.parents.entry(parent.clone()).or_default();
+                entry.show_running(&row);
+                let rows = &mut entry.providers;
                 if let Some(old) = rows.iter_mut().find(|r| r.id == row.id) {
                     *old = row;
                 } else {

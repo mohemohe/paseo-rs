@@ -536,6 +536,8 @@ pub enum ShellMenu {
     ComposerFeatures,
     /// The active agent's child sessions.
     Subagents,
+    /// The children of the provider subagent that a pane shows.
+    NestedSubagents(Option<u64>),
     /// The active agent's running background tasks.
     BackgroundWork,
     /// The active agent's task list.
@@ -2501,6 +2503,10 @@ pub struct State {
     /// A reply link waiting on a daemon directory probe or suffix lookup.
     pub(crate) pending_timeline_link: Option<crate::sidebar_actions::PendingTimelineLink>,
     pub(crate) next_timeline_link_generation: u64,
+    /// The menu open on a reply link.
+    pub(crate) link_menu: Option<crate::link_menu::LinkMenu>,
+    /// What a link's menu puts on the clipboard, once its path is known.
+    pub(crate) link_copy: Option<String>,
     pub(crate) supports_rewind: bool,
     pub(crate) pending_rewinds: BTreeMap<String, rewind::PendingRewind>,
     /// Completions that raced the first page or the agent directory.
@@ -2978,6 +2984,8 @@ impl Default for State {
             pending_fork: None,
             pending_timeline_link: None,
             next_timeline_link_generation: 1 << 40,
+            link_menu: None,
+            link_copy: None,
             supports_rewind: false,
             pending_rewinds: BTreeMap::new(),
             pending_metrics: Default::default(),
@@ -4375,6 +4383,7 @@ impl State {
             // Another workspace's tab with the same identity must not become active, and a
             // menu of the workspace that went away must not reopen with the next one.
             self.pending_timeline_link = None;
+            self.link_menu = None;
             self.active_tab = ActiveTab::Agent;
             self.compose.pending_selection = None;
             self.open_menu = None;
@@ -4485,6 +4494,7 @@ impl State {
     pub(crate) fn close_remote_agent(&mut self) {
         if self.remote_agent.take().is_some() {
             self.pending_timeline_link = None;
+            self.link_menu = None;
             self.send_unwatch_remote_agent();
             self.remote_agent_refresh_pending = false;
             self.sync_composer_owner();
@@ -6984,6 +6994,7 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
         state.remember_workspace_tab();
         state.compose.pending_selection = None;
         state.pending_timeline_link = None;
+        state.link_menu = None;
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
         state.restore_workspace_tab();
@@ -7037,6 +7048,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         state.layout.explicit = true;
         if state.selected_workspace != workspace_id {
             state.pending_timeline_link = None;
+            state.link_menu = None;
         }
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
@@ -8063,6 +8075,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         .unwrap_or(state.projects_loaded);
     let requested = target.clone().unwrap_or_default();
     state.pending_timeline_link = None;
+    state.link_menu = None;
     state.active_host = target.clone();
     state.close_remote_agent();
     reset_displayed_host(state);
@@ -8172,6 +8185,7 @@ pub(crate) fn finish_host_switch(
 fn reset_displayed_host(state: &mut State) {
     state.fail_remote_agent_request();
     state.pending_timeline_link = None;
+    state.link_menu = None;
     state.pending_host_workspace = None;
     state.replace_live_workspaces(Vec::new());
     state.directory_loaded = false;

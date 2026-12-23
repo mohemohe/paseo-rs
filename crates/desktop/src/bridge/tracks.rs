@@ -34,6 +34,7 @@ pub enum TrackEvent {
         stop: bool,
         detach: bool,
         projected: bool,
+        nesting: bool,
     },
     Providers {
         parent: String,
@@ -93,6 +94,7 @@ pub(super) fn features(client: &DaemonClient) -> TrackEvent {
         background: supports(client, "agentBackgroundWork"),
         stop: supports(client, "agentBackgroundWorkStop"),
         projected: supports(client, "projectedSubagentTimeline"),
+        nesting: supports(client, "providerSubagentNesting"),
     }
 }
 
