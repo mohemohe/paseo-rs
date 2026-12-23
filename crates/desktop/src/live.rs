@@ -642,6 +642,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            BridgeEvent::HostProjectInspected {
+                server_id,
+                project_id,
+                result,
+            } => state.apply_project_check(&server_id, &project_id, result),
             BridgeEvent::HostProjectChanged {
                 server_id,
                 project_id,

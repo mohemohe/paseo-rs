@@ -119,6 +119,8 @@ struct Plan {
     checking: BTreeSet<String>,
     error: Option<String>,
     show_spinner_at: Option<Instant>,
+    /// The batch this asks about again. While its undo is offered, the archives join it.
+    joins: Option<String>,
 }
 
 impl Plan {
@@ -132,6 +134,7 @@ impl Plan {
             checking: BTreeSet::new(),
             error: None,
             show_spinner_at: Some(Instant::now() + CHECK_DELAY),
+            joins: None,
         }
     }
 
@@ -193,6 +196,8 @@ impl Snapshot {
 
 #[derive(Debug, Default)]
 struct Batch {
+    /// The prefix of the plan that started it.
+    id: String,
     pending: BTreeSet<String>,
     hidden: BTreeMap<String, Snapshot>,
     errors: Vec<String>,
@@ -500,16 +505,35 @@ fn commit(state: &mut State) {
         );
         return;
     }
-    let mut batch = Batch {
-        pending: plan
-            .targets
-            .iter()
-            .map(|target| target.id.clone())
-            .collect(),
+    let pending: BTreeSet<_> = plan
+        .targets
+        .iter()
+        .map(|target| target.id.clone())
+        .collect();
+    let offered = state
+        .archive
+        .toast
+        .as_ref()
+        .is_some_and(|toast| Instant::now() < toast.expires);
+    let joined = plan
+        .joins
+        .as_ref()
+        .filter(|_| offered)
+        .and_then(|id| {
+            let batches = &state.archive.batches;
+            batches
+                .iter()
+                .position(|batch| &batch.id == id && batch.owns_toast && batch.undoable)
+        })
+        .map(|index| state.archive.batches.remove(index));
+    let mut batch = joined.unwrap_or_else(|| Batch {
+        id: plan.prefix.clone(),
         owns_toast: true,
         undoable: state.row_actions.undo,
         ..Batch::default()
-    };
+    });
+    batch.errors.clear();
+    batch.pending.extend(pending);
     redirect(state, &batch.pending);
     state.files.retain(|(id, _), file| {
         if !batch.pending.contains(id) {
@@ -542,7 +566,7 @@ fn commit(state: &mut State) {
     }
     dismiss(state);
     state.archive.toast = Some(Toast {
-        message: archived_message(state.settings.lang(), batch.pending.len()),
+        message: archived_message(state.settings.lang(), batch.hidden.len()),
         expires: Instant::now() + UNDO_WINDOW,
     });
     state.archive.batches.push(batch);
@@ -650,6 +674,7 @@ fn archived(state: &mut State, id: &str, answer: Answer) {
         }
     };
     let done = batch.pending.is_empty();
+    let batch_id = batch.id.clone();
     let blocked = if done {
         std::mem::take(&mut batch.blocked)
     } else {
@@ -689,13 +714,18 @@ fn archived(state: &mut State, id: &str, answer: Answer) {
         .archive
         .batches
         .retain(|b| !b.pending.is_empty() || b.undoable);
-    ask_again(state, blocked);
+    ask_again(state, blocked, batch_id);
 }
 
 /// Shows the host's new warnings for the rows it refused to archive. The rows are back.
-fn ask_again(state: &mut State, blocked: BTreeMap<String, Vec<WorkspaceArchiveWarning>>) {
+fn ask_again(
+    state: &mut State,
+    blocked: BTreeMap<String, Vec<WorkspaceArchiveWarning>>,
+    batch: String,
+) {
     let lang = state.settings.lang();
     let mut plan = Plan::new(lang);
+    plan.joins = Some(batch);
     plan.show_spinner_at = None;
     for (id, warnings) in &blocked {
         if let Some(row) = state.workspaces.iter().find(|row| &row.id == id) {
@@ -1384,6 +1414,19 @@ mod tests {
         );
         commit(&mut state);
         assert_eq!(actions(&rx), [archive("ws-paseo", true)]);
+        // It joins the first archive, so one undo restores both.
+        assert_eq!(
+            state.archive.toast.as_ref().unwrap().message,
+            "2件のワークスペースをアーカイブしました"
+        );
+        archived(&mut state, "ws-paseo", Answer::Archived);
+        assert!(undo(&mut state));
+        assert_eq!(
+            actions(&rx),
+            ["ws-paseo", "ws-plugins"].map(|id| WorkspaceAction::Undo {
+                workspace_id: id.into()
+            })
+        );
     }
 
     #[test]

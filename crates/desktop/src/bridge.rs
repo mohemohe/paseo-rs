@@ -838,6 +838,11 @@ pub enum BridgeCommand {
         project_id: String,
         custom_name: Option<String>,
     },
+    /// What removing a project would lose, asked before the confirmation.
+    HostProjectInspect {
+        server_id: String,
+        project_id: String,
+    },
     HostProjectRemove {
         server_id: String,
         project_id: String,
@@ -1474,6 +1479,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::FetchHostDevices { .. } => formatter.write_str("FetchHostDevices"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
             Self::HostProjectRename { .. } => formatter.write_str("HostProjectRename"),
+            Self::HostProjectInspect { .. } => formatter.write_str("HostProjectInspect"),
             Self::HostProjectRemove { .. } => formatter.write_str("HostProjectRemove"),
             Self::HostProjectConfigRead { .. } => formatter.write_str("HostProjectConfigRead"),
             Self::HostProjectConfigWrite { .. } => formatter.write_str("HostProjectConfigWrite"),
@@ -2935,6 +2941,12 @@ pub enum BridgeEvent {
     DaemonUpdate {
         server_id: String,
         result: Result<String, String>,
+    },
+    /// The warnings of the project's workspaces, by name.
+    HostProjectInspected {
+        server_id: String,
+        project_id: String,
+        result: Result<Vec<(String, Vec<paseo_protocol::WorkspaceArchiveWarning>)>, String>,
     },
     HostProjectChanged {
         server_id: String,
@@ -6220,6 +6232,7 @@ fn drain_disconnected_commands(
                 command @ (BridgeCommand::RestartDaemon { .. }
                 | BridgeCommand::UpdateDaemon { .. }
                 | BridgeCommand::HostProjectRename { .. }
+                | BridgeCommand::HostProjectInspect { .. }
                 | BridgeCommand::HostProjectRemove { .. }
                 | BridgeCommand::HostProjectConfigRead { .. }
                 | BridgeCommand::HostProjectConfigWrite { .. }
@@ -6273,6 +6286,14 @@ fn drain_disconnected_commands(
                     } => BridgeEvent::HostDevices {
                         server_id,
                         part: crate::state::DevicePart::Changed(enabled, Err(message)),
+                    },
+                    BridgeCommand::HostProjectInspect {
+                        server_id,
+                        project_id,
+                    } => BridgeEvent::HostProjectInspected {
+                        server_id,
+                        project_id,
+                        result: Err(message),
                     },
                     BridgeCommand::HostProjectRename {
                         server_id,
@@ -6913,6 +6934,17 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             }
             .await;
             BridgeEvent::HostDaemonConfig { server_id, result }
+        }
+        BridgeCommand::HostProjectInspect {
+            server_id,
+            project_id,
+        } => {
+            let result = host_projects::inspect(connector, &server_id, &project_id).await;
+            BridgeEvent::HostProjectInspected {
+                server_id,
+                project_id,
+                result,
+            }
         }
         command @ (BridgeCommand::HostProjectRename { .. }
         | BridgeCommand::HostProjectRemove { .. }
@@ -8827,7 +8859,7 @@ async fn run_connected(
                                     emit(events, waker, BridgeEvent::DaemonRestart { server_id, result });
                                 }
                                 Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
-                                    | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
+                                    | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectInspect { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
                                     | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }

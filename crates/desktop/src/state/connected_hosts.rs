@@ -53,6 +53,8 @@ pub(crate) struct ProjectEditor {
     pub original_name: String,
     pub name: TextEdit,
     pub pending: bool,
+    /// The host is checking what a removal would lose.
+    pub checking_remove: bool,
     pub confirm_remove: bool,
     /// What the host said the removal would lose. Confirming again forces it.
     pub remove_warnings: String,

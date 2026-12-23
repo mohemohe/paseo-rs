@@ -247,6 +247,20 @@ async fn project_actions_update_the_sidebar_and_preserve_the_directory() {
     wait_icon(false);
     assert_eq!(action(ProjectAction::GetIcon), None);
 
+    // The settings check the project's workspaces first. Nothing would be lost here.
+    send(BridgeCommand::HostProjectInspect {
+        server_id: std::fs::read_to_string(home.path().join("server-id"))
+            .unwrap()
+            .trim()
+            .to_owned(),
+        project_id: project_id.clone(),
+    });
+    let checked = wait_for(&bridge, |event| match event {
+        BridgeEvent::HostProjectInspected { result, .. } => Some(result),
+        _ => None,
+    });
+    assert_eq!(checked, Ok(Vec::new()));
+
     let (reply, result) = ProjectReply::channel();
     send(BridgeCommand::RemoveProject {
         project_id,

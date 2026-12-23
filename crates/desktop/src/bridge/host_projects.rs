@@ -1,6 +1,9 @@
 use super::*;
 use crate::state::host_remote_data::{STALE_PROJECT_CONFIG, UNEXPECTED};
-use paseo_protocol::{ProjectConfigError, ProjectConfigResult, RequiredNullable};
+use paseo_protocol::{
+    PageLimit, ProjectConfigError, ProjectConfigResult, RequiredNullable, WorkspaceDirectoryFilter,
+    WorkspacePageRequest,
+};
 
 fn config_error(lang: Lang, error: ProjectConfigError) -> String {
     tr(
@@ -137,6 +140,84 @@ pub(super) async fn run(connector: &ComposerConnector, command: BridgeCommand) -
         removed: remove,
         result,
     }
+}
+
+/// Checks every workspace a removal would archive. The settings may show a host whose
+/// workspaces the sidebar does not list, so they are read here.
+pub(super) async fn inspect(
+    connector: &ComposerConnector,
+    server_id: &str,
+    project_id: &str,
+) -> Result<Vec<(String, Vec<paseo_protocol::WorkspaceArchiveWarning>)>, String> {
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    let mut names = BTreeMap::new();
+    let mut cursor = None;
+    loop {
+        let id = new_request_id();
+        let request =
+            SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
+                include_background: client.supports_background_workspaces().then_some(true),
+                request_id: id.clone(),
+                filter: Some(WorkspaceDirectoryFilter {
+                    project_id: Some(project_id.to_owned()),
+                    ..Default::default()
+                }),
+                sort: None,
+                page: Some(WorkspacePageRequest {
+                    limit: PageLimit::new(200).map_err(|e| e.to_string())?,
+                    cursor: cursor.clone(),
+                }),
+                subscribe: None,
+                sync: None,
+            }));
+        let response = client
+            .request(request, &id)
+            .await
+            .map_err(|e| connected_host_error(lang, e))?;
+        let SessionOutboundMessage::FetchWorkspacesResponse { payload } = response else {
+            return Err(tr(lang, UNEXPECTED).into());
+        };
+        names.extend(
+            payload
+                .entries
+                .into_iter()
+                .filter(|row| row.project_id == project_id && row.archiving_at.is_none())
+                .map(|row| (row.id, row.name)),
+        );
+        let next = payload
+            .page_info
+            .next_cursor
+            .into_option()
+            .and_then(|next| paseo_protocol::NonEmptyString::new(next).ok());
+        if !payload.page_info.has_more || next.is_none() || next == cursor {
+            break;
+        }
+        cursor = next;
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id = new_request_id();
+    let ids = names.keys().cloned().collect();
+    let action = WorkspaceAction::Inspect {
+        key: String::new(),
+        workspace_ids: ids,
+    };
+    let response = client
+        .request(action.request(&id), &id)
+        .await
+        .map_err(|e| connected_host_error(lang, e))?;
+    let BridgeEvent::WorkspaceAction(WorkspaceActionEvent::Inspected { result, .. }) =
+        action.finish(Ok(&response), lang)
+    else {
+        return Err(tr(lang, UNEXPECTED).into());
+    };
+    Ok(result?
+        .into_iter()
+        .filter(|(_, warnings)| !warnings.is_empty())
+        .map(|(id, warnings)| (names.get(&id).cloned().unwrap_or(id), warnings))
+        .collect())
 }
 
 // Remote settings have no sidebar subscription. Read the effective image after a write.

@@ -828,7 +828,7 @@ pub struct WorkspaceSort {
     pub direction: SortDirection,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceDirectoryFilter {
     #[serde(

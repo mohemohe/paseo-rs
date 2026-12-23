@@ -155,6 +155,33 @@ impl State {
         }
     }
 
+    pub(crate) fn apply_project_check(
+        &mut self,
+        server: &str,
+        id: &str,
+        result: Result<Vec<(String, Vec<paseo_protocol::WorkspaceArchiveWarning>)>, String>,
+    ) {
+        let lang = self.settings.lang();
+        let current = self.settings_target_server_id() == Some(server);
+        let d = &mut self.remote_settings.project;
+        if !current || d.id != id || !std::mem::take(&mut d.checking_remove) {
+            return;
+        }
+        d.pending = false;
+        match result {
+            Ok(workspaces) => {
+                d.remove_warnings = archive_warnings::list(
+                    lang,
+                    workspaces
+                        .iter()
+                        .map(|(name, warnings)| (name.as_str(), warnings.as_slice())),
+                );
+                d.confirm_remove = true;
+            }
+            Err(error) => d.error = Some(error),
+        }
+    }
+
     pub(crate) fn apply_project_config(
         &mut self,
         server: &str,
@@ -217,6 +244,27 @@ fn read_config(s: &mut State) {
     d.config = None;
     d.config_pending = sent;
     d.config_error = (!sent).then(|| "ホストが利用できません".into());
+}
+
+/// Asks before removing the project. A host that checks archives answers first.
+fn ask_remove(s: &mut State) {
+    if !s.settings_supports("workspaceArchiveWarnings") {
+        s.remote_settings.project.confirm_remove = true;
+        return;
+    }
+    let Some(server_id) = s.settings_target_server_id().map(str::to_owned) else {
+        return;
+    };
+    let project_id = s.remote_settings.project.id.clone();
+    let command = BridgeCommand::HostProjectInspect {
+        server_id,
+        project_id,
+    };
+    let sent = send_host_command(s, command);
+    let d = &mut s.remote_settings.project;
+    d.pending = sent;
+    d.checking_remove = sent;
+    d.error = (!sent).then(|| "ホストが利用できません".into());
 }
 
 fn change_project(s: &mut State, remove: bool) {
@@ -821,7 +869,7 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
                 "project-remove",
                 "プロジェクトを削除",
                 !d.pending,
-                |s| s.remote_settings.project.confirm_remove = true,
+                ask_remove,
             ));
         }
     }
@@ -1344,6 +1392,38 @@ mod tests {
         rt.update(|s, _| s.apply_project_change("manager", "app", true, Ok(())));
         rt.frame(0.);
         assert!(rt.find("project-name").is_none());
+
+        // A host that checks archives is asked before the question.
+        rt.click("project-edit-app");
+        rx.try_recv().unwrap();
+        rt.click("project-remove");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectInspect {
+                server_id: "manager".into(),
+                project_id: "app".into(),
+            }
+        );
+        rt.frame(0.);
+        assert!(rt.find("project-confirm").is_none());
+        let warnings = vec![paseo_protocol::WorkspaceArchiveWarning {
+            message: "Agent runs".into(),
+            ..Default::default()
+        }];
+        rt.update(|s, _| {
+            s.apply_project_check("manager", "app", Ok(vec![("main".into(), warnings)]))
+        });
+        rt.frame(0.);
+        assert!(rt.elements().iter().any(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("main: Agent runs"))
+        }));
+        rt.click("project-confirm");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectRemove { force: true, .. }
+        ));
     }
 
     #[test]
