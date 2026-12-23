@@ -396,6 +396,7 @@ impl State {
             return ExplorerTab::Changes;
         }
         if self.selected_pull_request().is_some()
+            && !self.pull_request_in_main()
             && self
                 .explorer_model()
                 .is_some_and(|m| m.pull_request_selected)
@@ -528,6 +529,30 @@ impl State {
         } else {
             self.notify_plugin_workspace();
         }
+    }
+
+    /// Whether a pane beside the explorer has the pull request; it is never in both.
+    pub(crate) fn pull_request_in_main(&self) -> bool {
+        let tab = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
+        self.selected_workspace_layout()
+            .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(&tab)))
+    }
+
+    /// Shows the pull request where the user wants it, or where it already is (upstream
+    /// `openWorkspacePullRequest`). A narrow window has room for the explorer only.
+    pub(crate) fn open_pull_request(&mut self, narrow: bool) {
+        let wanted =
+            self.settings.pull_request_location == crate::preferences::PullRequestLocation::Main;
+        if !self.pull_request_in_main() && (narrow || !wanted) {
+            return self.select_explorer_tab(ExplorerTab::PullRequest);
+        }
+        if self.explorer_tab() == ExplorerTab::PullRequest {
+            self.select_explorer_tab(ExplorerTab::Files);
+        }
+        if narrow && self.explorer_open {
+            self.toggle_explorer();
+        }
+        open_workspace_tab(self, WorkspaceTab::PullRequest);
     }
 
     pub(crate) fn select_explorer_tab(&mut self, tab: ExplorerTab) {

@@ -11,7 +11,7 @@ use super::{ScrollBarExt, icon_button};
 use crate::State;
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
-use crate::pull_request::{self as timeline, Entry, Thread};
+use crate::pull_request::{self as timeline, Entry, Section, Thread};
 use crate::sidebar_actions;
 use crate::sidebar_model::{CheckKind, PrCheck, PrPipeline, PrReview, PrState, PullRequestHint};
 use crate::state::GitAction;
@@ -26,6 +26,93 @@ pub(super) fn glyph(pull_request: &PullRequestHint, t: &Theme) -> (&'static Icon
         PrState::Merged => (&icons::GIT_MERGE, t.status_merged),
         PrState::Closed => (&icons::GIT_PULL_REQUEST_CLOSED, t.status_danger),
     }
+}
+
+/// The pull request as a tab of its own (upstream `panels/pull-request/content.tsx`).
+pub(super) fn tab(state: &State, t: &Theme) -> El {
+    if let Some(pull_request) = state.selected_pull_request() {
+        return panel(state, pull_request, t);
+    }
+    let lang = state.settings.lang();
+    col()
+        .key("pull-request-empty-state")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .center()
+        .gap(8.0)
+        .padding(24.0)
+        .child(
+            text(tr(lang, "プルリクエストはまだありません"))
+                .font(type_scale::base())
+                .color(t.foreground),
+        )
+        .child(
+            muted(
+                tr(
+                    lang,
+                    "このチェックアウトのプルリクエストを作成すると、ここに詳細が表示されます。",
+                ),
+                t,
+            )
+            .wrap(),
+        )
+}
+
+/// The line that folds a section (upstream `SectionHeader`), without its summary.
+fn section_header(
+    state: &State,
+    section: Section,
+    title: &'static str,
+    detail: &str,
+    t: &Theme,
+) -> El {
+    let open = is_open(state, section);
+    row()
+        .key(format!("pr-pane-section-{section:?}"))
+        .role("button")
+        .label(if detail.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}. {detail}")
+        })
+        .focusable(true)
+        .expanded(open)
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .hover_fill(t.surface_hover)
+        .child(chevron(open, t))
+        .child(
+            col()
+                .shrink()
+                .child(
+                    text(title)
+                        .font(type_scale::base())
+                        .color(t.foreground)
+                        .truncate(),
+                )
+                .children((!detail.is_empty()).then(|| muted(detail, t).truncate())),
+        )
+        .child(spacer())
+        .on_press(move |s: &mut State| s.toggle_pull_request_section(section))
+}
+
+fn is_open(state: &State, section: Section) -> bool {
+    state
+        .pull_request_pane()
+        .is_none_or(|pane| !pane.folded_sections.contains(&section))
+}
+
+fn count_pill(key: String, count: usize, glyph: &'static Icon, color: Color, t: &Theme) -> El {
+    row()
+        .key(key)
+        .gap(4.0)
+        .center_y()
+        .child(icon(glyph, 12.0).color(color))
+        .child(muted(&count.to_string(), t))
 }
 
 pub(super) fn panel(state: &State, pull_request: &PullRequestHint, t: &Theme) -> El {
@@ -177,19 +264,25 @@ fn checks(state: &State, checks: &[PrCheck], t: &Theme) -> El {
     } else {
         "すべてのチェックに合格しました"
     };
+    // Folded, only this still says how many failed.
+    let detail: Vec<_> = groups
+        .iter()
+        .map(|(kind, group)| trf(lang, check_look(*kind, t).2, &[&group.len().to_string()]))
+        .collect();
     let mut section = col()
         .key("pr-pane-checks")
         .w_full()
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .child(
-            text(tr(lang, headline))
-                .px(12.0)
-                .pt(12.0)
-                .font(type_scale::base())
-                .color(t.foreground)
-                .w_full()
-                .wrap(),
-        );
+        .child(section_header(
+            state,
+            Section::Checks,
+            tr(lang, headline),
+            &detail.join(", "),
+            t,
+        ));
+    if !is_open(state, Section::Checks) {
+        return section;
+    }
     for (kind, group) in groups {
         let (glyph, color, label) = check_look(kind, t);
         let label = trf(lang, label, &[&group.len().to_string()]);
@@ -243,18 +336,7 @@ fn pipeline(state: &State, summary: &PrPipeline, t: &Theme) -> El {
         let (glyph, color, _) = check_look(CheckKind::of_job(status, allow_failure), t);
         icon(glyph, 14.0).color(color)
     };
-    let mut header = row()
-        .w_full()
-        .px(12.0)
-        .pt(12.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(tr(lang, "パイプライン"))
-                .font(type_scale::base())
-                .color(t.foreground),
-        )
-        .child(spacer());
+    let mut header = section_header(state, Section::Checks, tr(lang, "パイプライン"), "", t);
     let mut counted = false;
     for kind in CheckKind::ORDER {
         let count = stages
@@ -267,17 +349,19 @@ fn pipeline(state: &State, summary: &PrPipeline, t: &Theme) -> El {
         }
         counted = true;
         let (glyph, color, _) = check_look(kind, t);
-        header.push_child(
-            row()
-                .key(format!("pr-pane-pipeline-{kind:?}"))
-                .gap(4.0)
-                .center_y()
-                .child(icon(glyph, 12.0).color(color))
-                .child(muted(&count.to_string(), t)),
-        );
+        let key = format!("pr-pane-pipeline-{kind:?}");
+        header.push_child(count_pill(key, count, glyph, color, t));
     }
     if !counted {
         header.push_child(glyph(&summary.status, false));
+    }
+    let section = col()
+        .key("pr-pane-pipeline")
+        .w_full()
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(header);
+    if !is_open(state, Section::Checks) {
+        return section;
     }
     let name = format!("Pipeline #{}", summary.id);
     let mut line = row()
@@ -296,12 +380,8 @@ fn pipeline(state: &State, summary: &PrPipeline, t: &Theme) -> El {
             .child(icon(&icons::EXTERNAL_LINK, 12.0).color(t.foreground_muted));
         line = linked(line, name, url, t);
     }
-    let mut section = col()
-        .key("pr-pane-pipeline")
-        .w_full()
+    let mut section = section
         .pb(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .child(header)
         .child(line)
         .children(message.map(|message| muted(tr(lang, message), t).px(12.0).py(6.0)));
     for stage in stages {
@@ -397,7 +477,7 @@ fn check_row(
         line.push_child(muted(workflow, t).shrink().truncate());
     }
     line.push_child(spacer());
-    if check.failed && state.explorer_chat_target() {
+    if check.failed && state.pull_request_chat().is_some() {
         let adding = state
             .pull_request_pane()
             .is_some_and(|pane| pane.adding(check));
@@ -467,13 +547,7 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
     let section = col()
         .key("pr-pane-activity")
         .w_full()
-        .gap(8.0)
-        .px(12.0)
-        .py(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
-    let title = text(tr(lang, "アクティビティ"))
-        .font(type_scale::base())
-        .color(t.foreground);
     let (message, items) = match &pane.timeline {
         None if pane.loading() => (Some(tr(lang, "読み込み中...")), &[][..]),
         None => return None,
@@ -490,25 +564,60 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
         }
     };
     let entries = timeline::entries(items);
-    let attach = state.explorer_chat_target();
-    let mut header = row().w_full().center_y().child(title).child(spacer());
-    if attach && !entries.is_empty() {
-        header.push_child(
+    let attach = state.pull_request_chat().is_some();
+    let mut header = section_header(state, Section::Activity, tr(lang, "アクティビティ"), "", t);
+    let count = |wanted: fn(&Item) -> bool| items.iter().filter(|item| wanted(item)).count();
+    let counts = [
+        (
+            "approved",
+            count(|item| reviewed(item, ReviewState::Approved)),
+            &icons::CIRCLE_CHECK,
+            t.status_success,
+        ),
+        (
+            "changes",
+            count(|item| reviewed(item, ReviewState::ChangesRequested)),
+            &icons::CIRCLE_X,
+            t.status_danger,
+        ),
+        (
+            "comments",
+            count(|item| item.kind == Kind::Comment || reviewed(item, ReviewState::Commented)),
+            icons::named("MessageSquare"),
+            t.foreground_muted,
+        ),
+    ];
+    for (name, count, glyph, color) in counts {
+        if count > 0 {
+            let key = format!("pr-pane-activity-{name}");
+            header.push_child(count_pill(key, count, glyph, color, t));
+        }
+    }
+    let section = section.child(header);
+    if !is_open(state, Section::Activity) {
+        return Some(section);
+    }
+    let add_all = (attach && !entries.is_empty()).then(|| {
+        row().w_full().justify_end().child(
             chat_button(
                 "pr-pane-add-all".into(),
                 tr(lang, "すべてチャットに追加"),
                 t,
             )
             .on_press(|s: &mut State| s.add_activity_to_chat(None)),
-        );
-    }
+        )
+    });
     let message = message.or_else(|| {
         entries
             .is_empty()
             .then(|| tr(lang, "まだアクティビティはありません"))
     });
-    let mut section = section
-        .child(header)
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .px(12.0)
+        .pb(12.0)
+        .children(add_all)
         .children(message.map(|message| muted(message, t).w_full().wrap()));
     let look = Look {
         state,
@@ -519,7 +628,7 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
     };
     for entry in &entries {
         let folded = pane.is_folded(number, entry);
-        section.push_child(match entry {
+        body.push_child(match entry {
             Entry::Single(item) => look.comment(item, folded),
             Entry::Thread(thread) => look.thread(thread, folded),
             Entry::Review(review, threads) => {
@@ -534,7 +643,11 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
             }
         });
     }
-    Some(section)
+    Some(section.child(body))
+}
+
+fn reviewed(item: &Item, state: ReviewState) -> bool {
+    item.kind == Kind::Review && timeline::review_state(item) == state
 }
 
 /// What every card of the timeline is drawn with.
@@ -659,7 +772,7 @@ impl Look<'_> {
             .compose
             .frame_images
             .resolver(0, None, "", self.state);
-        let markdown = Markdown::new(timeline::markdown_pictures(body))
+        let markdown = Markdown::new(crate::markdown_html::to_markdown(body).into_owned())
             // Upstream shows a comment with `destinations="https"`.
             .images(move |source| {
                 let allowed = source.trim().starts_with("https://");

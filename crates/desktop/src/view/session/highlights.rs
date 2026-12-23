@@ -117,7 +117,9 @@ pub(crate) fn count(body: &str, role: AgentTimelineSearchRole, query: &str) -> u
     let needle = needle(query);
     match role {
         AgentTimelineSearchRole::User => ranges(body, &needle).len(),
-        AgentTimelineSearchRole::Assistant => markdown_ranges(body, &needle).len(),
+        AgentTimelineSearchRole::Assistant => {
+            markdown_ranges(&crate::markdown_html::to_markdown(body), &needle).len()
+        }
     }
 }
 

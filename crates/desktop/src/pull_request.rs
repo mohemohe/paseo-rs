@@ -1,6 +1,6 @@
 //! What the explorer's pull request tab loads and hands to a chat: the reviews and comments of
 //! the pull request, and the logs of its failed checks (upstream `git/pull-request-panel`).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use paseo_protocol::{
@@ -15,7 +15,7 @@ use crate::composer;
 use crate::explorer::ExplorerTab;
 use crate::i18n::{Lang, tr, trf};
 use crate::sidebar_model::{CheckKind, PrCheck, PrPipeline, PullRequestHint};
-use crate::state::{ComposerDraftKey, Page};
+use crate::state::{ComposerDraftKey, Page, WorkspaceTab, WorkspaceTabSlot};
 
 /// One workspace's pull request tab.
 #[derive(Debug, Default)]
@@ -29,6 +29,8 @@ pub(crate) struct Pane {
     folded: BTreeMap<(Option<u64>, String), bool>,
     /// Check groups the user folded.
     pub(crate) folded_checks: Vec<CheckKind>,
+    /// Whole sections the user folded.
+    pub(crate) folded_sections: BTreeSet<Section>,
     /// The jobs of the GitLab pipeline last shown.
     jobs: Option<Jobs>,
     /// Failed checks on their way to a chat, by request.
@@ -54,6 +56,14 @@ struct PendingCheck {
     composer: ComposerDraftKey,
     pull_request: PullRequestHint,
     check: PrCheck,
+}
+
+/// The two sections below the header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Section {
+    /// The checks, or the pipeline in their place.
+    Checks,
+    Activity,
 }
 
 impl Pane {
@@ -246,92 +256,6 @@ pub(crate) fn can_add(item: &Item) -> bool {
         || (item.kind == Kind::Review && review_state(item) == ReviewState::ChangesRequested)
 }
 
-/// `body` with its HTML pictures as Markdown ones, which is how GitHub writes a pasted
-/// screenshot (the `img` part of upstream `normalizeMarkdownHtml`).
-pub(crate) fn markdown_pictures(body: &str) -> String {
-    use pulldown_cmark::{Event, Parser, Tag};
-    if !body.contains('<') {
-        return body.to_owned();
-    }
-    let mut converted = String::new();
-    let mut copied = 0;
-    for (event, range) in Parser::new(body).into_offset_iter() {
-        let block = match event {
-            Event::Start(Tag::HtmlBlock) => true,
-            Event::InlineHtml(_) => false,
-            _ => continue,
-        };
-        // A picture among other tags needs its own paragraph to be read as Markdown.
-        let apart = if block && !starts_picture(&body[range.clone()]) {
-            "\n\n"
-        } else {
-            ""
-        };
-        let mut at = range.start;
-        while let Some(found) = body[at..range.end].find('<') {
-            at += found;
-            let tag = &body[at..range.end];
-            if tag.starts_with("<!--") {
-                at += tag.find("-->").unwrap_or(tag.len());
-                continue;
-            }
-            let (source, alt, length) = match picture(tag) {
-                Some(picture) if starts_picture(tag) => picture,
-                _ => {
-                    at += 1;
-                    continue;
-                }
-            };
-            converted.push_str(&body[copied..at]);
-            let source = source.replace('<', "%3C").replace('>', "%3E");
-            let alt = alt.replace('[', "\\[").replace(']', "\\]");
-            converted.push_str(&format!("{apart}![{alt}](<{source}>){apart}"));
-            at += length;
-            copied = at;
-        }
-    }
-    converted.push_str(&body[copied..]);
-    converted
-}
-
-fn starts_picture(tag: &str) -> bool {
-    tag.get(..4)
-        .is_some_and(|name| name.eq_ignore_ascii_case("<img"))
-        && tag[4..].starts_with(|next: char| next.is_ascii_whitespace())
-}
-
-/// The source, the alternative text and the length of the `<img …>` that `tag` starts with.
-fn picture(tag: &str) -> Option<(&str, &str, usize)> {
-    let (mut source, mut alt) = (None, "");
-    let mut rest = tag.get(4..)?;
-    loop {
-        rest = rest.trim_start_matches(|next: char| next.is_ascii_whitespace() || next == '/');
-        if let Some(after) = rest.strip_prefix('>') {
-            return Some((source?, alt, tag.len() - after.len()));
-        }
-        let end = rest.find(|next: char| next.is_ascii_whitespace() || "=/>".contains(next))?;
-        let name = &rest[..end];
-        rest = rest[end..].trim_start();
-        let Some(value) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let value = value.trim_start();
-        let quote = value.chars().next().filter(|quote| "\"'".contains(*quote));
-        let value = &value[quote.map_or(0, char::len_utf8)..];
-        let end = value.find(|next: char| match quote {
-            Some(quote) => next == quote,
-            None => next.is_ascii_whitespace() || next == '>',
-        })?;
-        rest = &value[end + quote.map_or(0, char::len_utf8)..];
-        let value = value[..end].trim();
-        if name.eq_ignore_ascii_case("src") && !value.is_empty() && !value.contains('\n') {
-            source = Some(value);
-        } else if name.eq_ignore_ascii_case("alt") {
-            alt = value;
-        }
-    }
-}
-
 /// How a forge names itself, a pull request and its number.
 pub(crate) fn forge_words(url: &str) -> (&'static str, &'static str, &'static str, char) {
     if url.contains("/merge_requests/") {
@@ -502,6 +426,25 @@ impl State {
         self.explorer_model().map(|m| &m.pull_request)
     }
 
+    /// The chat that gets what the pane adds: the open one, or under another tab the last one
+    /// used.
+    pub(crate) fn pull_request_chat(&self) -> Option<ComposerDraftKey> {
+        if self.explorer_chat_target() {
+            return self.selected_composer_key();
+        }
+        self.last_chat()
+            .and_then(|slot| match slot {
+                WorkspaceTabSlot::Agent(id) => {
+                    Some(ComposerDraftKey::new(&self.selected_workspace, id))
+                }
+                WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }) => {
+                    Some(ComposerDraftKey::draft_tab(&self.selected_workspace, *id))
+                }
+                _ => None,
+            })
+            .or_else(|| self.selected_composer_key())
+    }
+
     fn pull_request_pane_mut(&mut self) -> &mut Pane {
         &mut self.explorer_model_mut().pull_request
     }
@@ -543,11 +486,16 @@ impl State {
     }
 
     fn visible_pull_request(&self) -> Option<&PullRequestHint> {
+        let tab = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
         let visible = self.live_mode
             && self.page == Page::Workspace
             && self.is_connected()
-            && self.explorer_open
-            && self.explorer_tab() == ExplorerTab::PullRequest;
+            && ((self.explorer_open && self.explorer_tab() == ExplorerTab::PullRequest)
+                || self.selected_workspace_layout().is_some_and(|layout| {
+                    layout
+                        .panes()
+                        .any(|(pane, _)| pane.selected.as_ref() == Some(&tab))
+                }));
         self.selected_pull_request().filter(|_| visible)
     }
 
@@ -664,10 +612,7 @@ impl State {
 
     /// Adds a failed check to the open chat, with its log if the forge has one.
     pub(crate) fn add_check_to_chat(&mut self, check: &PrCheck) {
-        let Some(composer) = self
-            .selected_composer_key()
-            .filter(|_| self.explorer_chat_target())
-        else {
+        let Some(composer) = self.pull_request_chat() else {
             return;
         };
         let Some(pull_request) = self.selected_pull_request().cloned() else {
@@ -707,10 +652,7 @@ impl State {
 
     /// Adds one entry of the timeline to the open chat, or everything that is not resolved.
     pub(crate) fn add_activity_to_chat(&mut self, only: Option<&str>) {
-        let Some(key) = self
-            .selected_composer_key()
-            .filter(|_| self.explorer_chat_target())
-        else {
+        let Some(key) = self.pull_request_chat() else {
             return;
         };
         let now = now_millis();
@@ -755,6 +697,13 @@ impl State {
         let number = self.selected_pull_request().and_then(|pr| pr.number);
         let pane = self.pull_request_pane_mut();
         pane.folded.insert((number, entry), folded);
+    }
+
+    pub(crate) fn toggle_pull_request_section(&mut self, section: Section) {
+        let folded = &mut self.pull_request_pane_mut().folded_sections;
+        if !folded.remove(&section) {
+            folded.insert(section);
+        }
     }
 
     pub(crate) fn toggle_check_group(&mut self, kind: CheckKind) {

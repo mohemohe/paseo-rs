@@ -146,7 +146,7 @@ fn normalize(sizes: &mut [f64]) {
 }
 
 impl SplitNode {
-    fn leaves(&self) -> impl Iterator<Item = &Pane> {
+    pub(super) fn leaves(&self) -> impl Iterator<Item = &Pane> {
         let mut stack = vec![self];
         std::iter::from_fn(move || {
             while let Some(node) = stack.pop() {

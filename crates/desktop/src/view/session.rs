@@ -1505,7 +1505,8 @@ fn assistant_message(
             let (ink, hover) = (t.foreground_muted, t.interaction_highlight);
             let reply = entry.id.clone();
             // Source highlights give linked and unlinked code the same rounded chip.
-            let chips: Vec<_> = file_links::inline_code_ranges(&entry.body)
+            let body = crate::markdown_html::to_markdown(&entry.body);
+            let chips: Vec<_> = file_links::inline_code_ranges(&body)
                 .into_iter()
                 .enumerate()
                 .map(|(index, range)| {
@@ -1523,9 +1524,9 @@ fn assistant_message(
             let link_cwd = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
             let link_help_cwd = link_cwd.clone();
             let resolve = images.resolver(reply_id, server, cwd, state);
-            let markdown = Markdown::new(entry.body.clone())
+            let markdown = Markdown::new(body.to_string())
                 .images(resolve)
-                .highlights(highlights::assistant(&entry.body, query, active, t, chips))
+                .highlights(highlights::assistant(&body, query, active, t, chips))
                 .streaming(streaming)
                 .hard_breaks(true)
                 .selectable(true)
@@ -1555,7 +1556,7 @@ fn assistant_message(
                     &entry.id,
                 ));
             let markdown = markdown::frames(markdown, reply_id, controls, lang, *t);
-            let markdown = render_reply(markdown, t, &kit, (&entry.body, query, active));
+            let markdown = render_reply(markdown, t, &kit, (&body, query, active));
             col()
                 .role("article")
                 .label(format!("{} message", entry.title))

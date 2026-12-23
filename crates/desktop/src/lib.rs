@@ -40,6 +40,7 @@ mod import_session_view;
 pub mod internal_link;
 mod live;
 mod locale_time;
+mod markdown_html;
 mod model_browser;
 mod notifications;
 mod plugin_bundle_cache;

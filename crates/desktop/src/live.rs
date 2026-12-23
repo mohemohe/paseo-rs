@@ -217,6 +217,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         return changed | sidebar_actions::poll_history(state, tx);
     }
     state.sync_explorer_page();
+    changed |= state.add_found_pull_request();
     changed |= crate::import_session::poll(state, tx);
     state.poll_composer_draft(tx);
     changed |= composer::drain_picked_files(state);

@@ -404,6 +404,7 @@ pub enum WorkspaceTab {
         agent_id: String,
     },
     WorkingDiff,
+    PullRequest,
     File {
         path: String,
     },
@@ -441,6 +442,7 @@ impl WorkspaceTab {
             Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
             Self::Terminal { terminal_id } => format!("tab-terminal-{terminal_id}"),
             Self::WorkingDiff => "tab-working-diff".into(),
+            Self::PullRequest => "tab-pull-request".into(),
             Self::Setup => "tab-setup".into(),
             Self::File { path } => format!("tab-file-{path}"),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
@@ -2355,6 +2357,8 @@ pub struct State {
     pub(crate) browser_webview_available: bool,
     pub(crate) browser_window_visible: bool,
     pub(crate) browser_overlay_visible: Cell<bool>,
+    /// Whether the last frame had no room for the explorer beside the panes; `None` before one.
+    pub(crate) narrow_window: Cell<Option<bool>>,
     browser_automation: crate::browser_automation::AutomationRunner,
     pub(crate) browser_ipc_inbox: Vec<(String, String)>,
     pub(crate) browser_page_loads: Vec<(String, String)>,
@@ -2847,6 +2851,7 @@ impl Default for State {
             browser_webview_available: false,
             browser_window_visible: true,
             browser_overlay_visible: Cell::new(false),
+            narrow_window: Cell::new(None),
             browser_automation: Default::default(),
             browser_ipc_inbox: Vec::new(),
             browser_page_loads: Vec::new(),

@@ -114,7 +114,9 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             icon(glyph, 16.).color(t.foreground),
             ExplorerTab::PullRequest,
         );
-        button = button.label(tr(lang, "プルリクエストの詳細"));
+        button = button
+            .label(tr(lang, "プルリクエストの詳細"))
+            .on_press(move |s: &mut State| s.open_pull_request(overlay));
         tabs.push_child(button);
         if current == ExplorerTab::PullRequest {
             body = body.child(super::pull_request::panel(s, pull_request, t));

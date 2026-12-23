@@ -669,6 +669,7 @@ setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dar
 setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
 setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
 setting_enum!(ServiceUrlBehavior, Ask, Ask => "ask", InApp => "in-app", External => "external");
+setting_enum!(PullRequestLocation, Explorer, Main => "main", Explorer => "explorer");
 setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
 setting_enum!(pub(crate) TurnDisplayMode, CollapseTurns,
     CollapseTurns => "collapseTurns", All => "full", CollapseToolCalls => "collapseToolCalls");
@@ -942,6 +943,7 @@ pub struct AppSettings {
     pub syntax_theme: SyntaxThemeId,
     pub send_shortcut: SendShortcut,
     pub service_url_behavior: ServiceUrlBehavior,
+    pub pull_request_location: PullRequestLocation,
     pub send_behavior: SendBehavior,
     pub(crate) turn_display_mode: TurnDisplayMode,
     pub chat_outline_enabled: bool,
@@ -989,6 +991,7 @@ impl AppSettings {
             syntax_theme: SyntaxThemeId::parse(&v["syntaxTheme"]),
             send_shortcut: SendShortcut::parse(&v["sendShortcut"]),
             service_url_behavior: ServiceUrlBehavior::parse(&v["serviceUrlBehavior"]),
+            pull_request_location: PullRequestLocation::parse(&v["pullRequestOpenLocation"]),
             send_behavior: SendBehavior::parse(&v["sendBehavior"]),
             turn_display_mode: TurnDisplayMode::parse(&v["chatDisplay"]),
             chat_outline_enabled: v["chatOutlineEnabled"].as_bool().unwrap_or(true),
@@ -1026,6 +1029,7 @@ impl AppSettings {
             "syntaxTheme": self.syntax_theme.as_str(),
             "sendShortcut": self.send_shortcut.as_str(),
             "serviceUrlBehavior": self.service_url_behavior.as_str(),
+            "pullRequestOpenLocation": self.pull_request_location.as_str(),
             "sendBehavior": self.send_behavior.as_str(),
             "chatDisplay": self.turn_display_mode.as_str(),
             "chatOutlineEnabled": self.chat_outline_enabled,
@@ -1559,6 +1563,24 @@ mod tests {
         assert_eq!(s.usage.display_as, UsageDisplay::Remaining);
         assert_eq!(s.usage.pins, None);
     }
+    #[test]
+    fn pull_request_location_round_trip() {
+        use PullRequestLocation::*;
+        let mut store = PreferenceStore::in_memory();
+        for (choice, key) in [(Main, "main"), (Explorer, "explorer")] {
+            let mut settings = store.app_settings();
+            assert_eq!(settings.pull_request_location, Explorer);
+            settings.pull_request_location = choice;
+            store.set_app_settings(&settings);
+            assert_eq!(
+                store.get(APP_SETTINGS_KEY).unwrap()["pullRequestOpenLocation"],
+                key
+            );
+            assert_eq!(store.app_settings().pull_request_location, choice);
+            store.set(APP_SETTINGS_KEY, json!({}));
+        }
+    }
+
     #[test]
     fn service_url_behavior_round_trip() {
         use ServiceUrlBehavior::*;

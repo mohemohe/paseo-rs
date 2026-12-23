@@ -1,5 +1,7 @@
 use super::*;
-use crate::preferences::{SendBehavior, SendShortcut, ServiceUrlBehavior, TurnDisplayMode};
+use crate::preferences::{
+    PullRequestLocation, SendBehavior, SendShortcut, ServiceUrlBehavior, TurnDisplayMode,
+};
 use crate::state::update_settings;
 
 pub(super) fn segments<T: Copy + Eq + 'static, const N: usize>(
@@ -152,6 +154,25 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         t,
         |state| update_settings(state, |s| s.chat_outline_enabled = !s.chat_outline_enabled),
     );
+    let pull_request_label = tr(
+        lang,
+        "エクスプローラーサイドバーのプルリクエストをクリックしたとき",
+    );
+    let pull_requests = segments(
+        "settings-pull-request-location",
+        pull_request_label,
+        s.pull_request_location,
+        [
+            (PullRequestLocation::Main, "main", tr(lang, "メインパネル")),
+            (
+                PullRequestLocation::Explorer,
+                "explorer",
+                tr(lang, "エクスプローラーサイドバー"),
+            ),
+        ],
+        |state, value| update_settings(state, |s| s.pull_request_location = value),
+        t,
+    );
     let service_label = tr(lang, "スクリプトのサービスURLをクリックしたとき");
     let service_urls = segments(
         "settings-service-url",
@@ -209,7 +230,10 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         )
         .child(section("settings-open-location", tr(lang, "開く場所"), t).child(card(
             "settings-open-location-card",
-            vec![setting_row(service_label, None, Some(service_urls), t)],
+            vec![
+                setting_row(pull_request_label, None, Some(pull_requests), t),
+                setting_row(service_label, None, Some(service_urls), t),
+            ],
             t,
         )))
 }
@@ -223,7 +247,7 @@ mod tests {
         let mut state = State::default();
         state.settings.send_behavior = SendBehavior::Queue;
         state.settings.send_shortcut = SendShortcut::Enter;
-        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        let mut rt = Runtime::new(state, crate::view, (1280., 1000.), Env::new(true, 1.));
         rt.frame(0.);
         rt.click("sidebar-settings");
         for slug in ["shortcuts", "notifications", "about", "chat"] {
@@ -243,6 +267,11 @@ mod tests {
         assert_eq!(
             rt.state.prefs.app_settings().service_url_behavior,
             ServiceUrlBehavior::InApp
+        );
+        rt.click("settings-pull-request-location-main");
+        assert_eq!(
+            rt.state.prefs.app_settings().pull_request_location,
+            PullRequestLocation::Main
         );
         rt.click("settings-chat-outline");
         assert!(!rt.state.settings.chat_outline_enabled);

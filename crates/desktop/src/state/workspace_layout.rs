@@ -1,6 +1,7 @@
 //! Workspace navigation and the durable subset of the desktop tab strip.
 use super::*;
 use crate::browser::{BrowserState, DEFAULT_PROFILE, normalize_profile};
+use crate::preferences::PullRequestLocation;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -15,6 +16,10 @@ pub(super) struct Layout {
     /// Each unfocused pane's last toolbar density, keyed by workspace and pane id.
     pane_toolbar_density: BTreeMap<(String, u64), composer::Density>,
     focus: Option<bool>,
+    /// The saved workspaces whose pull request was found before.
+    pull_requests: BTreeSet<String>,
+    /// The chats each workspace showed, the last one at the end.
+    chats: BTreeMap<String, Vec<WorkspaceTabSlot>>,
     pending_path: Option<PathBuf>,
     store: Option<Store>,
 }
@@ -32,6 +37,8 @@ struct Document<T = WorkspaceLayout<Tabs>> {
     workspaces: BTreeMap<String, T>,
     last_workspace: Option<Selection>,
     focus_mode: bool,
+    #[serde(default)]
+    pull_requests: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +60,9 @@ struct Tabs {
 enum TabId {
     WorkingDiff {
         working_diff: (),
+    },
+    PullRequest {
+        pull_request: (),
     },
     File {
         path: String,
@@ -91,6 +101,13 @@ impl State {
     }
 }
 
+fn is_chat(slot: &WorkspaceTabSlot) -> bool {
+    matches!(
+        slot,
+        WorkspaceTabSlot::Agent(_) | WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { .. })
+    )
+}
+
 impl TabId {
     fn from_slot(
         slot: &WorkspaceTabSlot,
@@ -99,6 +116,9 @@ impl TabId {
         match slot {
             WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff) => {
                 Some(Self::WorkingDiff { working_diff: () })
+            }
+            WorkspaceTabSlot::Other(WorkspaceTab::PullRequest) => {
+                Some(Self::PullRequest { pull_request: () })
             }
             WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => {
                 Some(Self::File { path: path.clone() })
@@ -139,6 +159,7 @@ impl TabId {
                 WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.clone() })
             }
             Self::WorkingDiff { .. } => WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff),
+            Self::PullRequest { .. } => WorkspaceTabSlot::Other(WorkspaceTab::PullRequest),
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
             Self::Browser { browser_id, .. } => WorkspaceTabSlot::Other(WorkspaceTab::Browser {
@@ -188,6 +209,7 @@ impl Document {
                                 .collect(),
                             last_workspace: old.last_workspace,
                             focus_mode: old.focus_mode,
+                            pull_requests: old.pull_requests,
                         };
                     }
                     match result {
@@ -204,6 +226,7 @@ impl Document {
             workspaces: BTreeMap::new(),
             last_workspace: None,
             focus_mode: false,
+            pull_requests: BTreeSet::new(),
         }
     }
 
@@ -274,6 +297,7 @@ impl State {
             let saved = Document::load(&path);
             // A shortcut used while connecting takes precedence over the saved mode.
             self.layout.focus.get_or_insert(saved.focus_mode);
+            self.layout.pull_requests.clone_from(&saved.pull_requests);
             self.layout.store = Some(Store {
                 path,
                 server: server.to_owned(),
@@ -460,6 +484,50 @@ impl State {
         !self.layout.explicit
     }
 
+    /// Adds a tab for the selected workspace's pull request the first time it is found, without
+    /// selecting it (upstream `autoOpenWorkspacePullRequest`). The explorer always has its own.
+    pub(crate) fn add_found_pull_request(&mut self) -> bool {
+        let Some(store) = self.layout.store.as_ref().filter(|store| store.restored) else {
+            return false;
+        };
+        let Some(narrow) = self.narrow_window.get() else {
+            return false;
+        };
+        // A narrow window has the explorer only, and nowhere to show it while that is closed.
+        if self.page != Page::Workspace
+            || (narrow && !self.explorer_open)
+            || self.selected_pull_request().is_none()
+        {
+            return false;
+        }
+        let key = format!("{}:{}", store.server, self.selected_workspace);
+        if self.layout.pull_requests.contains(&key) {
+            return false;
+        }
+        let add = !narrow
+            && self.settings.pull_request_location == PullRequestLocation::Main
+            && self.explorer_tab() != crate::explorer::ExplorerTab::PullRequest
+            && !self.pull_request_in_main();
+        if add {
+            let pane = self
+                .workspace_tabs
+                .get_mut(&self.selected_workspace)
+                .and_then(|layout| {
+                    let id = layout.panes().next()?.0.id;
+                    layout.pane_mut(id)
+                });
+            // As the only tab it would replace the draft that shows without one: wait for a tab.
+            let Some(pane) = pane.filter(|pane| !pane.slots.is_empty()) else {
+                return false;
+            };
+            let slot = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
+            pane.slots.push(slot);
+        }
+        self.layout.pull_requests.insert(key);
+        self.layout.dirty = true;
+        add
+    }
+
     pub(crate) fn set_browser_profile(&mut self, id: &str, slug: &str) {
         let Some(browser) = self.browsers.get_mut(id) else {
             return;
@@ -501,6 +569,11 @@ impl State {
             let server = &store.server;
             let prefix = format!("{server}:");
             doc.workspaces.retain(|key, _| !key.starts_with(&prefix));
+            doc.pull_requests.clone_from(&self.layout.pull_requests);
+            doc.pull_requests.retain(|key| {
+                key.strip_prefix(&prefix)
+                    .is_none_or(|id| self.workspaces.iter().any(|ws| ws.id == id))
+            });
             for ws in &self.workspaces {
                 let Some(layout) = self.workspace_tabs.get(&ws.id) else {
                     continue;
@@ -562,8 +635,32 @@ impl State {
         }
     }
 
+    /// The chat of the selected workspace that was used last. One that shows comes first: opening
+    /// a tab of another pane passes over the chat that pane had.
+    pub(crate) fn last_chat(&self) -> Option<&WorkspaceTabSlot> {
+        let layout = self.selected_workspace_layout()?;
+        let used = self.layout.chats.get(&self.selected_workspace);
+        let used = || used.into_iter().flatten().rev();
+        let shown = || {
+            let root = self.maximized_pane().unwrap_or(&layout.root);
+            root.leaves().filter_map(|pane| pane.selected.as_ref())
+        };
+        used()
+            .find(|chat| shown().any(|slot| slot == *chat))
+            .or_else(|| shown().find(|slot| is_chat(slot)))
+            .or_else(|| {
+                used().find(|chat| layout.panes().any(|(pane, _)| pane.slots.contains(chat)))
+            })
+    }
+
     pub(super) fn remember_workspace_tab(&mut self) {
         let slot = self.active_slot();
+        if let Some(chat) = slot.as_ref().filter(|slot| is_chat(slot)) {
+            let chats = &mut self.layout.chats;
+            let chats = chats.entry(self.selected_workspace.clone()).or_default();
+            chats.retain(|used| used != chat);
+            chats.push(chat.clone());
+        }
         for (id, browser) in &mut self.browsers {
             if !matches!(&slot, Some(WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id })) if browser_id == id)
             {
@@ -942,6 +1039,85 @@ mod tests {
         assert!(restored.close_active_tab());
         restored.flush_layout();
         assert!(!restart().browsers.contains_key(&browser_id));
+    }
+
+    #[test]
+    fn a_found_pull_request_gets_one_tab_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = |location| {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            s.settings.pull_request_location = location;
+            s.narrow_window.set(Some(false));
+            let mut rows = s.workspaces.clone();
+            rows.iter_mut().for_each(|ws| ws.pull_request = None);
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let find = |s: &mut State| {
+            let mut rows = s.workspaces.clone();
+            rows.iter_mut()
+                .for_each(|ws| ws.pull_request = Some(crate::state::mock_pull_request(12)));
+            s.replace_live_workspaces(rows);
+            s.add_found_pull_request();
+        };
+        let tab = WorkspaceTab::PullRequest;
+        let mut s = restart(PullRequestLocation::Main);
+        // The width is unknown before the first frame.
+        s.narrow_window.set(None);
+        find(&mut s);
+        assert!(!s.pull_request_in_main());
+        let active = s.active_tab.clone();
+        // Nor in a narrow window without the explorer.
+        s.narrow_window.set(Some(true));
+        s.explorer_open = false;
+        find(&mut s);
+        assert!(!s.pull_request_in_main());
+        s.narrow_window.set(Some(false));
+        // Nor as the only tab, which would replace the draft of a workspace without agents.
+        let id = s.selected_workspace.clone();
+        let layout = s.workspace_tabs.remove(&id).unwrap();
+        s.workspaces
+            .iter_mut()
+            .for_each(|ws| ws.pull_request = Some(crate::state::mock_pull_request(12)));
+        assert!(!s.add_found_pull_request());
+        s.workspace_tabs.insert(id, layout);
+        assert!(s.add_found_pull_request());
+        find(&mut s);
+        assert!(s.pull_request_in_main());
+        assert_eq!(s.active_tab, active);
+        s.flush_layout();
+
+        let mut s = restart(PullRequestLocation::Main);
+        find(&mut s);
+        assert!(s.pull_request_in_main());
+        close_workspace_tab(&mut s, &tab);
+        find(&mut s);
+        assert!(!s.pull_request_in_main());
+        s.flush_layout();
+        let mut s = restart(PullRequestLocation::Main);
+        find(&mut s);
+        assert!(!s.pull_request_in_main());
+
+        // The explorer has its tab already, and that counts as found.
+        for narrow in [false, true] {
+            fs::remove_file(&path).unwrap();
+            let mut s = restart(if narrow {
+                PullRequestLocation::Main
+            } else {
+                PullRequestLocation::Explorer
+            });
+            s.explorer_open = true;
+            s.narrow_window.set(Some(narrow));
+            find(&mut s);
+            s.settings.pull_request_location = PullRequestLocation::Main;
+            s.narrow_window.set(Some(false));
+            find(&mut s);
+            assert!(!s.pull_request_in_main());
+            s.flush_layout();
+        }
     }
 
     #[test]

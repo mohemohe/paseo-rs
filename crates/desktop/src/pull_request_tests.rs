@@ -1,6 +1,6 @@
 use super::*;
 use crate::composer::AttachmentKind;
-use crate::state::{ConnectionStatus, ServerInfoView};
+use crate::state::{ActiveTab, ConnectionStatus, ServerInfoView};
 use serde_json::json;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -346,25 +346,108 @@ fn a_gitlab_pipeline_replaces_the_checks_and_reloads_while_it_runs() {
 }
 
 #[test]
-fn html_pictures_of_a_comment_become_markdown() {
-    for (body, expected) in [
-        ("plain ![a](https://x/a.png)", "plain ![a](https://x/a.png)"),
-        (
-            "<img width=\"800\" alt=\"a [b]\" src=\"https://x/a.png?b=1&amp;c=2\" />",
-            "![a \\[b\\]](<https://x/a.png?b=1&amp;c=2>)",
-        ),
-        (
-            "See <IMG src='https://x/a.png'> here",
-            "See ![](<https://x/a.png>) here",
-        ),
-        (
-            "<details>\n<img src=https://x/a.png>\n</details>",
-            "<details>\n\n\n![](<https://x/a.png>)\n\n\n</details>",
-        ),
-        ("`<img src=\"a\">`", "`<img src=\"a\">`"),
-        ("<!-- <img src=\"a\"> -->", "<!-- <img src=\"a\"> -->"),
-        ("<img alt=\"none\">", "<img alt=\"none\">"),
+fn sections_fold_and_count_what_they_hold() {
+    let (mut state, received) = fixture();
+    let (_, request) = reads(&received).remove(0);
+    answer(&mut state, request, Ok(timeline()));
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 1600.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("pr-pane-activity-approved").is_none());
+    assert!(rt.find("pr-pane-activity-changes").is_some());
+    assert!(rt.find("pr-pane-activity-comments").is_some());
+    for (header, inside) in [
+        ("pr-pane-section-Checks", "pr-pane-check-Failure-0"),
+        ("pr-pane-section-Activity", "pr-activity-R1"),
     ] {
-        assert_eq!(markdown_pictures(body), expected);
+        assert!(rt.find(inside).is_some());
+        rt.click(header);
+        rt.frame(0.1);
+        assert!(rt.find(inside).is_none());
+        assert!(rt.find(header).is_some());
+        rt.click(header);
+        rt.frame(0.2);
+        assert!(rt.find(inside).is_some());
     }
+}
+
+#[test]
+fn the_pull_request_opens_where_the_setting_says() {
+    let (mut state, received) = fixture();
+    state.select_explorer_tab(ExplorerTab::Files);
+    state.settings.pull_request_location = crate::preferences::PullRequestLocation::Main;
+    let (_, request) = reads(&received).remove(0);
+    answer(&mut state, request, Ok(timeline()));
+    let chat = state.selected_composer_key().unwrap();
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 1600.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    rt.click("explorer-tab-pull-request");
+    rt.frame(0.1);
+    let tab = WorkspaceTab::PullRequest;
+    assert_eq!(rt.state.active_tab, ActiveTab::Other(tab.clone()));
+    assert_eq!(rt.state.explorer_tab(), ExplorerTab::Files);
+    assert!(rt.find("pr-pane-root").is_some());
+
+    // What it adds goes to the chat it was opened over.
+    rt.click("pr-activity-add-C1");
+    assert_eq!(rt.state.selected_composer_key().unwrap(), chat);
+    assert_eq!(attached(&rt.state).len(), 1);
+
+    crate::state::open_workspace_tab(&mut rt.state, WorkspaceTab::NewAgent { id: 7 });
+    let draft = rt.state.selected_composer_key().unwrap();
+    crate::state::open_workspace_tab(&mut rt.state, tab.clone());
+    assert_ne!(draft, chat);
+    assert_eq!(rt.state.pull_request_chat(), Some(draft));
+
+    // A narrow window and another setting find the tab where it is.
+    rt.state.settings.pull_request_location = Default::default();
+    rt.state.active_tab = ActiveTab::Agent;
+    rt.click("explorer-tab-pull-request");
+    assert_eq!(rt.state.active_tab, ActiveTab::Other(tab.clone()));
+    crate::state::close_workspace_tab(&mut rt.state, &tab);
+    rt.state.open_pull_request(true);
+    assert_eq!(rt.state.explorer_tab(), ExplorerTab::PullRequest);
+
+    // Without a pull request the tab says so.
+    rt.state.settings.pull_request_location = crate::preferences::PullRequestLocation::Main;
+    rt.state.open_pull_request(false);
+    let id = rt.state.selected_workspace.clone();
+    let mut rows = rt.state.workspaces.clone();
+    rows.iter_mut().find(|ws| ws.id == id).unwrap().pull_request = None;
+    rt.state.workspaces = rows;
+    rt.frame(0.3);
+    assert!(rt.find("pull-request-empty-state").is_some());
+}
+
+#[test]
+fn beside_several_chats_the_last_one_used_gets_the_comment() {
+    let (mut state, _received) = fixture();
+    let draft = |id| ActiveTab::Other(WorkspaceTab::NewAgent { id });
+    let mut panes = Vec::new();
+    for tab in [
+        WorkspaceTab::NewAgent { id: 7 },
+        WorkspaceTab::NewAgent { id: 8 },
+        WorkspaceTab::PullRequest,
+    ] {
+        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        crate::state::open_workspace_tab(&mut state, tab);
+        panes.push(state.selected_workspace_layout().unwrap().focused_pane_id);
+    }
+    for (pane, id) in [(panes[1], 8), (panes[0], 7), (panes[1], 8)] {
+        state.focus_pane(pane);
+        assert_eq!(state.active_tab, draft(id));
+        let chat = state.selected_composer_key();
+        state.focus_pane(panes[2]);
+        assert_eq!(state.pull_request_chat(), chat);
+    }
+
+    // Opening the tab passes over the chat it lies on.
+    crate::state::open_workspace_tab(&mut state, WorkspaceTab::NewAgent { id: 9 });
+    state.focus_pane(panes[1]);
+    let chat = state.selected_composer_key();
+    state.open_pull_request(false);
+    assert_eq!(
+        state.active_tab,
+        ActiveTab::Other(WorkspaceTab::PullRequest)
+    );
+    assert_eq!(state.pull_request_chat(), chat);
 }

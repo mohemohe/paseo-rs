@@ -80,6 +80,7 @@ pub(super) fn main_pane(
         ));
     };
     let overlay = chrome.window_width < 600.0;
+    state.narrow_window.set(Some(overlay));
     if show_tabs
         && state.explorer_open
         && overlay
@@ -393,6 +394,7 @@ impl WorkspaceView<'_> {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
             }
             WorkspaceTab::WorkingDiff => super::diff::panel(state, t, kit, layer),
+            WorkspaceTab::PullRequest => super::pull_request::tab(state, t),
             WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, id),
             WorkspaceTab::Browser { browser_id } => {
                 browser_tab(state, browser_id, t, kit, id, layer)
@@ -2247,6 +2249,16 @@ fn other_tab(
         WorkspaceTab::WorkingDiff => (
             tr(lang, "変更").into(),
             TabGlyph::Static(&icons::GIT_BRANCH),
+        ),
+        WorkspaceTab::PullRequest => (
+            state
+                .selected_pull_request()
+                .and_then(|pull_request| pull_request.number)
+                .map_or_else(
+                    || tr(lang, "プルリクエストの詳細").to_owned(),
+                    |number| number.to_string(),
+                ),
+            TabGlyph::Static(&icons::GIT_PULL_REQUEST),
         ),
         WorkspaceTab::Setup => (
             tr(lang, "セットアップ").into(),
