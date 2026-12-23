@@ -50,6 +50,28 @@ fn spec(
     }
 }
 
+/// The reply of the running turn, joined the way the timeline joins its chunks.
+macro_rules! reply {
+    ($session:expr) => {{
+        let mut reply = String::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), $session.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                AgentStreamEvent::Timeline { item, .. } => {
+                    if let AgentTimelineItem::AssistantMessage { text, .. } = *item {
+                        reply.push_str(&text);
+                    }
+                }
+                AgentStreamEvent::TurnCompleted { .. } => break reply,
+                _ => {}
+            }
+        }
+    }};
+}
+
 fn mcp_servers() -> BTreeMap<String, Value> {
     BTreeMap::from([
         (
@@ -93,7 +115,9 @@ for line in sys.stdin:
     elif method == "turn/start":
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "turn-1"}}})
         send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr-1", "turn": {"id": "turn-1"}}})
-        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "msg-1", "delta": "hello from codex"}})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "msg-1", "delta": "hello "}})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "msg-1", "delta": "from codex"}})
+        send({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "msg-1", "text": "hello from codex."}}})
         send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}}})
 "#,
     );
@@ -115,29 +139,8 @@ for line in sys.stdin:
         .await
         .unwrap();
 
-    let mut saw_text = false;
-    let mut saw_done = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !(saw_text && saw_done) {
-        if let Ok(Some(ev)) =
-            tokio::time::timeout(Duration::from_secs(2), session.next_event()).await
-        {
-            match ev {
-                AgentStreamEvent::Timeline { item, .. } => {
-                    if let AgentTimelineItem::AssistantMessage { text, .. } = *item
-                        && text.contains("hello from codex")
-                    {
-                        saw_text = true;
-                    }
-                }
-                AgentStreamEvent::TurnCompleted { .. } => saw_done = true,
-                _ => {}
-            }
-        }
-    }
+    assert_eq!(reply!(session), "hello from codex.");
     session.close().await.unwrap();
-    assert!(saw_text, "expected codex assistant message");
-    assert!(saw_done, "expected codex turn completed");
 }
 
 #[tokio::test]
@@ -222,7 +225,8 @@ for line in sys.stdin:
             "models": {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "Model 1"}]}
         }})
     elif method == "session/prompt":
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello from acp"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello "}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "from acp"}}}})
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 "#,
     );
@@ -255,29 +259,8 @@ for line in sys.stdin:
         .await
         .unwrap();
 
-    let mut saw_text = false;
-    let mut saw_done = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !(saw_text && saw_done) {
-        if let Ok(Some(ev)) =
-            tokio::time::timeout(Duration::from_secs(2), session.next_event()).await
-        {
-            match ev {
-                AgentStreamEvent::Timeline { item, .. } => {
-                    if let AgentTimelineItem::AssistantMessage { text, .. } = *item
-                        && text.contains("hello from acp")
-                    {
-                        saw_text = true;
-                    }
-                }
-                AgentStreamEvent::TurnCompleted { .. } => saw_done = true,
-                _ => {}
-            }
-        }
-    }
+    assert_eq!(reply!(session), "hello from acp");
     session.close().await.unwrap();
-    assert!(saw_text, "expected acp assistant message");
-    assert!(saw_done, "expected acp turn completed");
 }
 
 #[tokio::test]
@@ -505,7 +488,8 @@ for line in sys.stdin:
     elif mtype == "prompt":
         send({"id": rid, "type": "response", "command": "prompt", "success": True, "data": {}})
         send({"type": "agent_start"})
-        send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "hello from jsonl"}})
+        send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "hello "}})
+        send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "from jsonl."}})
         send({"type": "agent_end"})
 "#,
     );
@@ -515,52 +499,16 @@ for line in sys.stdin:
     pi.send_prompt(ClaudePromptInput::Text("hi".into()))
         .await
         .unwrap();
-    let mut saw_text = false;
-    let mut saw_done = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !(saw_text && saw_done) {
-        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), pi.next_event()).await {
-            match ev {
-                AgentStreamEvent::Timeline { item, .. } => {
-                    if let AgentTimelineItem::AssistantMessage { text, .. } = *item
-                        && text.contains("hello from jsonl")
-                    {
-                        saw_text = true;
-                    }
-                }
-                AgentStreamEvent::TurnCompleted { .. } => saw_done = true,
-                _ => {}
-            }
-        }
-    }
+    assert_eq!(reply!(pi), "hello from jsonl.");
     pi.close().await.unwrap();
-    assert!(saw_text && saw_done);
 
     let omp_spec = spec("omp", ProviderKind::Omp, script, &["--omp"], dir.path());
     let mut omp = OmpAgentSession::start(omp_spec).await.unwrap();
     omp.send_prompt(ClaudePromptInput::Text("hi".into()))
         .await
         .unwrap();
-    let mut saw_text = false;
-    let mut saw_done = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !(saw_text && saw_done) {
-        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), omp.next_event()).await {
-            match ev {
-                AgentStreamEvent::Timeline { item, .. } => {
-                    if let AgentTimelineItem::AssistantMessage { text, .. } = *item
-                        && text.contains("hello from jsonl")
-                    {
-                        saw_text = true;
-                    }
-                }
-                AgentStreamEvent::TurnCompleted { .. } => saw_done = true,
-                _ => {}
-            }
-        }
-    }
+    assert_eq!(reply!(omp), "hello from jsonl.");
     omp.close().await.unwrap();
-    assert!(saw_text && saw_done);
 }
 
 #[tokio::test]
@@ -591,7 +539,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "mt-1"}}})
         send({"jsonrpc": "2.0", "method": "turn/started", "params": {"sessionId": "muse-1", "turn": {"id": "mt-1"}}})
         send({"jsonrpc": "2.0", "method": "item/updated", "params": {"item": {"itemId": "mi-1", "kind": "agentMessage", "text": ""}}})
-        send({"jsonrpc": "2.0", "method": "item/delta", "params": {"itemId": "mi-1", "field": "text", "delta": "hello from muse"}})
+        send({"jsonrpc": "2.0", "method": "item/delta", "params": {"itemId": "mi-1", "field": "text", "delta": "hello "}})
+        send({"jsonrpc": "2.0", "method": "item/delta", "params": {"itemId": "mi-1", "field": "text", "delta": "from muse"}})
+        send({"jsonrpc": "2.0", "method": "item/updated", "params": {"item": {"itemId": "mi-1", "kind": "agentMessage", "text": "hello from muse."}}})
         send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"sessionId": "muse-1", "turn": {"id": "mt-1", "status": "completed"}}})
 "#,
     );
@@ -603,29 +553,8 @@ for line in sys.stdin:
         .await
         .unwrap();
 
-    let mut saw_text = false;
-    let mut saw_done = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !(saw_text && saw_done) {
-        if let Ok(Some(ev)) =
-            tokio::time::timeout(Duration::from_secs(2), session.next_event()).await
-        {
-            match ev {
-                AgentStreamEvent::Timeline { item, .. } => {
-                    if let AgentTimelineItem::AssistantMessage { text, .. } = *item
-                        && text.contains("hello from muse")
-                    {
-                        saw_text = true;
-                    }
-                }
-                AgentStreamEvent::TurnCompleted { .. } => saw_done = true,
-                _ => {}
-            }
-        }
-    }
+    assert_eq!(reply!(session), "hello from muse.");
     session.close().await.unwrap();
-    assert!(saw_text, "expected muse assistant message");
-    assert!(saw_done, "expected muse turn completed");
 }
 
 /// Codex keeps the terminals of finished commands, and an idle stop would end them.

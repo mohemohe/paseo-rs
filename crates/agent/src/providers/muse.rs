@@ -19,14 +19,15 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    assistant_message, compaction_item, default_provider_capabilities, drain_into_buffer,
-    extract_prompt_parts, map_tool_detail, mode_changed, new_id, permission_event,
-    permission_is_allow, permission_updated_input, reasoning_item, timeline_event, todo_item,
-    tool_call_item, turn_canceled, turn_completed, turn_failed, turn_started,
+    compaction_item, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
+    map_tool_detail, mode_changed, new_id, permission_event, permission_is_allow,
+    permission_updated_input, reasoning_item, timeline_event, todo_item, tool_call_item,
+    turn_canceled, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::MUSE_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+use super::stream::{StreamedText, assistant_chunk};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,6 +48,7 @@ struct MuseSharedState {
     thinking_option_id: Option<String>,
     mode_id: String,
     items: HashMap<String, Value>,
+    texts: StreamedText,
     pending_requests: HashMap<String, PendingMuseRequest>,
     system_prompt_pending: bool,
     system_prompt: Option<String>,
@@ -133,6 +135,7 @@ impl MuseAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             mode_id,
             items: HashMap::new(),
+            texts: StreamedText::default(),
             pending_requests: HashMap::new(),
             system_prompt_pending: spec.resume_session_id.is_none()
                 && spec.system_prompt.as_deref().is_some_and(|s| !s.is_empty()),
@@ -696,9 +699,7 @@ fn handle_muse_notification(
                 .unwrap_or_else(|e| e.into_inner())
                 .items
                 .insert(item_id.to_owned(), item.clone());
-            if let Some(mapped) = map_muse_item(item) {
-                let _ = tx.send(timeline_event(provider, mapped));
-            }
+            send_muse_item(provider, item, shared, tx);
         }
         "item/delta" => {
             let Some(item_id) = params.get("itemId").and_then(Value::as_str) else {
@@ -749,9 +750,7 @@ fn handle_muse_notification(
                 }
                 item.clone()
             };
-            if let Some(mapped) = map_muse_item(&updated) {
-                let _ = tx.send(timeline_event(provider, mapped));
-            }
+            send_muse_item(provider, &updated, shared, tx);
         }
         "todo/updated" => {
             if let Some(items) = params.get("items").and_then(Value::as_array) {
@@ -781,6 +780,29 @@ fn handle_muse_notification(
     }
 }
 
+/// Muse reports whole items, and the timeline takes only the text that is new.
+fn send_muse_item(
+    provider: &str,
+    item: &Value,
+    shared: &Mutex<MuseSharedState>,
+    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) {
+    let Some(mut mapped) = map_muse_item(item) else {
+        return;
+    };
+    if let AgentTimelineItem::AssistantMessage { text, .. }
+    | AgentTimelineItem::Reasoning { text } = &mut mapped
+    {
+        let id = item["itemId"].as_str().unwrap_or_default();
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        *text = st.texts.advance(id, text).unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+    }
+    let _ = tx.send(timeline_event(provider, mapped));
+}
+
 fn map_muse_item(item: &Value) -> Option<AgentTimelineItem> {
     let id = item
         .get("itemId")
@@ -788,12 +810,10 @@ fn map_muse_item(item: &Value) -> Option<AgentTimelineItem> {
         .map(str::to_owned);
     let kind = item.get("kind").and_then(Value::as_str)?;
     match kind {
-        "agentMessage" => Some(assistant_message(
-            item.get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-        )),
+        "agentMessage" => {
+            let text = item["text"].as_str().unwrap_or_default();
+            Some(assistant_chunk(text.to_owned(), id))
+        }
         "reasoning" => {
             let text = item
                 .get("summary")

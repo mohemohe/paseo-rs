@@ -17,6 +17,7 @@ use super::super::common::{
     tool_call_item,
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
+use super::super::stream::tool_result_text;
 use super::super::turn_metrics::ReplayedTurns;
 use super::*;
 use crate::provider_image::{Image, MAX_BYTES};
@@ -618,15 +619,7 @@ impl Replay<'_> {
                 let output = if blocks.is_empty() {
                     content_text(content, "\n")
                 } else {
-                    let texts: Vec<&str> = blocks
-                        .iter()
-                        .filter_map(|block| match block["type"].as_str()? {
-                            "text" => block["text"].as_str(),
-                            "image" => Some("[image]"),
-                            _ => None,
-                        })
-                        .collect();
-                    texts.join("\n")
+                    tool_result_text(blocks)
                 };
                 self.finish_call(id, name, output, message["isError"] == true);
                 for block in blocks {

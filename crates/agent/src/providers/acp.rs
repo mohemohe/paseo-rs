@@ -32,6 +32,7 @@ use super::manifest::{
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+use super::stream::{assistant_chunk, merge_update};
 
 pub(super) mod import;
 
@@ -65,10 +66,11 @@ struct AcpSharedState {
     commands: Vec<AgentSlashCommand>,
     pending_permissions: HashMap<String, PendingAcpPermission>,
     config_options: Vec<Value>,
+    /// The whole reply of the turn.
     assistant_text: String,
-    assistant_item_id: Option<String>,
-    reasoning_text: String,
-    reasoning_item_id: Option<String>,
+    /// Names the current message of an agent that does not.
+    message_id: Option<String>,
+    tool_calls: HashMap<String, Value>,
 }
 
 /// Live ACP agent session.
@@ -227,9 +229,8 @@ impl AcpAgentSession {
             pending_permissions: HashMap::new(),
             config_options,
             assistant_text: String::new(),
-            assistant_item_id: None,
-            reasoning_text: String::new(),
-            reasoning_item_id: None,
+            message_id: None,
+            tool_calls: HashMap::new(),
         }));
 
         let rpc_bg = rpc.clone();
@@ -403,9 +404,7 @@ impl AcpAgentSession {
                 session_id: Some(session_id.clone()),
             };
             st.assistant_text.clear();
-            st.assistant_item_id = None;
-            st.reasoning_text.clear();
-            st.reasoning_item_id = None;
+            st.message_id = None;
         }
         let _ = self
             .events_tx
@@ -1147,6 +1146,12 @@ fn handle_session_update(
         .get("sessionUpdate")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if matches!(
+        kind,
+        "user_message_chunk" | "agent_thought_chunk" | "tool_call" | "plan"
+    ) {
+        shared.lock().unwrap_or_else(|e| e.into_inner()).message_id = None;
+    }
     match kind {
         "agent_message_chunk" => {
             let chunk = update
@@ -1156,13 +1161,19 @@ fn handle_session_update(
             if chunk.is_empty() {
                 return;
             }
-            let text = {
+            let message_id = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = st.assistant_item_id.get_or_insert_with(new_id);
                 st.assistant_text.push_str(chunk);
-                st.assistant_text.clone()
+                match update["messageId"].as_str().filter(|id| !id.is_empty()) {
+                    Some(id) => {
+                        st.message_id = None;
+                        id.to_owned()
+                    }
+                    None => st.message_id.get_or_insert_with(new_id).clone(),
+                }
             };
-            let _ = tx.send(timeline_event(provider, assistant_message(text)));
+            let item = assistant_chunk(chunk.to_owned(), Some(message_id));
+            let _ = tx.send(timeline_event(provider, item));
         }
         "agent_thought_chunk" => {
             let chunk = update
@@ -1172,16 +1183,24 @@ fn handle_session_update(
             if chunk.is_empty() {
                 return;
             }
-            let text = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = st.reasoning_item_id.get_or_insert_with(new_id);
-                st.reasoning_text.push_str(chunk);
-                st.reasoning_text.clone()
-            };
-            let _ = tx.send(timeline_event(provider, reasoning_item(text)));
+            let _ = tx.send(timeline_event(provider, reasoning_item(chunk.to_owned())));
         }
         "tool_call" | "tool_call_update" => {
-            if let Some(item) = tool_item(flavor, update) {
+            let id = update["toolCallId"].as_str().unwrap_or("tool");
+            // Updates carry only the fields that changed.
+            let call = {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let call = st
+                    .tool_calls
+                    .entry(id.to_owned())
+                    .or_insert_with(|| json!({}));
+                if kind == "tool_call" {
+                    *call = json!({});
+                }
+                merge_update(call, update);
+                call.clone()
+            };
+            if let Some(item) = tool_item(flavor, &call) {
                 let _ = tx.send(timeline_event(provider, item));
             }
         }

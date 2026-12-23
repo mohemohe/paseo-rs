@@ -13,6 +13,7 @@ pub mod pi;
 pub mod plugin;
 pub mod session;
 pub mod stdio_rpc;
+mod stream;
 mod turn_metrics;
 
 pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};

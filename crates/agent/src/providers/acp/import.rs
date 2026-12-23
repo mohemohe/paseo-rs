@@ -350,11 +350,7 @@ impl Conversation {
             .tools
             .remove(id)
             .unwrap_or_else(|| (self.rows.len(), json!({})));
-        if let (Some(merged), Some(update)) = (merged.as_object_mut(), update.as_object()) {
-            for (key, value) in update.iter().filter(|(_, value)| !value.is_null()) {
-                merged.insert(key.clone(), value.clone());
-            }
-        }
+        merge_update(&mut merged, update);
         let Some(item) = tool_item(self.flavor, &merged) else {
             return;
         };

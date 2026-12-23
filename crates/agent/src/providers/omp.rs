@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, PermissionRequestKind, SlashCommandKind, ToolCallStatus,
+    AgentSlashCommand, AgentStreamEvent, PermissionRequestKind, SlashCommandKind,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -19,14 +19,14 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    STOP_PROBE_TIMEOUT, assistant_message, default_provider_capabilities, drain_into_buffer,
-    extract_prompt_parts, map_tool_detail, new_id, permission_event, permission_is_allow,
-    permission_updated_input, reasoning_item, timeline_event, tool_call_item, turn_completed,
-    turn_started,
+    STOP_PROBE_TIMEOUT, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
+    new_id, permission_event, permission_is_allow, permission_updated_input, timeline_event,
+    turn_completed, turn_started,
 };
 use super::manifest::OMP_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
+use super::stream::ReplyStream;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -39,10 +39,7 @@ struct OmpSharedState {
     thinking_option_id: Option<String>,
     commands: Vec<AgentSlashCommand>,
     pending_ui: HashMap<String, String>,
-    assistant_text: String,
-    assistant_item_id: Option<String>,
-    reasoning_text: String,
-    reasoning_item_id: Option<String>,
+    replies: ReplyStream,
     active_turn_id: Option<String>,
 }
 
@@ -127,10 +124,7 @@ impl OmpAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             commands,
             pending_ui: HashMap::new(),
-            assistant_text: String::new(),
-            assistant_item_id: None,
-            reasoning_text: String::new(),
-            reasoning_item_id: None,
+            replies: ReplyStream::default(),
             active_turn_id: None,
         }));
 
@@ -238,10 +232,7 @@ impl OmpAgentSession {
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id = Some(turn_id.clone());
-            st.assistant_text.clear();
-            st.assistant_item_id = None;
-            st.reasoning_text.clear();
-            st.reasoning_item_id = None;
+            st.replies.reset();
             st.process_state = ClaudeProcessState::InTurn {
                 session_id: st.session_id.clone(),
             };
@@ -636,6 +627,14 @@ fn handle_omp_event(
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
 ) {
     let event_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    let items = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replies
+        .items(ev);
+    for item in items {
+        let _ = tx.send(timeline_event(provider, item));
+    }
     match event_type {
         "agent_start" | "turn_start" => {
             let turn_id = {
@@ -649,63 +648,6 @@ fn handle_omp_event(
             if event_type == "agent_start" {
                 let _ = tx.send(turn_started(provider, Some(turn_id)));
             }
-        }
-        "message_update" => {
-            let sub = ev.get("assistantMessageEvent").unwrap_or(&Value::Null);
-            let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("");
-            let delta = sub.get("delta").and_then(Value::as_str).unwrap_or("");
-            if delta.is_empty() {
-                return;
-            }
-            match sub_type {
-                "text_delta" => {
-                    let text = {
-                        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = st.assistant_item_id.get_or_insert_with(new_id);
-                        st.assistant_text.push_str(delta);
-                        st.assistant_text.clone()
-                    };
-                    let _ = tx.send(timeline_event(provider, assistant_message(text)));
-                }
-                "thinking_delta" => {
-                    let text = {
-                        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = st.reasoning_item_id.get_or_insert_with(new_id);
-                        st.reasoning_text.push_str(delta);
-                        st.reasoning_text.clone()
-                    };
-                    let _ = tx.send(timeline_event(provider, reasoning_item(text)));
-                }
-                _ => {}
-            }
-        }
-        "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
-            let call_id = ev
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or("tool");
-            let name = ev.get("toolName").and_then(Value::as_str).unwrap_or("tool");
-            let args = ev.get("args").cloned().unwrap_or_else(|| json!({}));
-            let is_error = ev.get("isError").and_then(Value::as_bool).unwrap_or(false);
-            let status = match event_type {
-                "tool_execution_end" if is_error => ToolCallStatus::Failed,
-                "tool_execution_end" => ToolCallStatus::Completed,
-                _ => ToolCallStatus::Running,
-            };
-            let output = ev
-                .get("result")
-                .or_else(|| ev.get("partialResult"))
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Null => None,
-                    other => Some(other.to_string()),
-                });
-            let error = is_error.then(|| output.clone()).flatten();
-            let detail = map_tool_detail(name, &args, output.as_deref());
-            let _ = tx.send(timeline_event(
-                provider,
-                tool_call_item(call_id.to_owned(), name.to_owned(), status, detail, error),
-            ));
         }
         "extension_ui_request" => {
             let ui_id = ev

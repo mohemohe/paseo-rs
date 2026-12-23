@@ -51,6 +51,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": message["id"], **({"error": error} if error else {"result": result})})
     if method == "turn/start":
         send({"jsonrpc": "2.0", "method": "turn/started", "params": {"turn": {"id": "turn"}}})
+        for delta in ["Hel", "lo"]:
+            send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "a2", "delta": delta}})
+        send({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "a2", "text": "Hello"}}})
         send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}})
 "#;
 
@@ -176,6 +179,13 @@ async fn codex_session_imports_with_its_history_and_resumes_after_a_restart() {
             client = Client::connect(&daemon, None).await;
         }
         prompt(&mut client, id).await;
+        if resumes == 1 {
+            let page = client
+                .request(timeline.clone(), "fetch_agent_timeline_response")
+                .await;
+            let reply = &page["entries"].as_array().unwrap().last().unwrap()["item"];
+            assert_eq!(reply["text"], "Hello", "{page}");
+        }
         let resumed = requests(home.path(), "thread/resume");
         assert_eq!(resumed.len(), before + resumes);
         assert_eq!(resumed.last().unwrap()["threadId"], THREAD);

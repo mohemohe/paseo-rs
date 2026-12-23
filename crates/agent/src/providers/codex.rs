@@ -27,6 +27,7 @@ use super::common::{
 use super::manifest::CODEX_MODES;
 use super::session::{ObservedAccountUsage, ProviderCatalogData, ProviderLaunchSpec};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+use super::stream::{StreamedText, assistant_chunk};
 
 pub(super) mod import;
 mod rate_limit_usage;
@@ -55,8 +56,7 @@ struct CodexSharedState {
     /// `None` leaves the thread's own collaboration mode alone.
     plan_mode: Option<bool>,
     pending_permissions: HashMap<String, PendingCodexRequest>,
-    item_texts: HashMap<String, String>,
-    reasoning_texts: HashMap<String, String>,
+    texts: StreamedText,
 }
 
 /// Live Codex app-server agent session.
@@ -179,8 +179,7 @@ impl CodexAgentSession {
             service_tier,
             plan_mode,
             pending_permissions: HashMap::new(),
-            item_texts: HashMap::new(),
-            reasoning_texts: HashMap::new(),
+            texts: StreamedText::default(),
         }));
 
         let shared_bg = shared.clone();
@@ -903,11 +902,19 @@ fn handle_codex_notification(
             }
             let text = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = st.item_texts.entry(item_id.to_owned()).or_default();
-                entry.push_str(delta);
-                entry.clone()
+                let started = !st.texts.sent(item_id).trim().is_empty();
+                st.texts.push(item_id, delta);
+                if started {
+                    Some(delta.to_owned())
+                } else {
+                    // Blank text cannot start a row, so it goes out with the first words.
+                    Some(st.texts.sent(item_id).to_owned()).filter(|text| !text.trim().is_empty())
+                }
             };
-            let _ = tx.send(timeline_event(provider, assistant_message(text)));
+            if let Some(text) = text {
+                let item = assistant_chunk(text, Some(item_id.to_owned()));
+                let _ = tx.send(timeline_event(provider, item));
+            }
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
             let item_id = params
@@ -918,18 +925,18 @@ fn handle_codex_notification(
             if delta.is_empty() {
                 return;
             }
-            let text = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = st.reasoning_texts.entry(item_id.to_owned()).or_default();
-                entry.push_str(delta);
-                entry.clone()
-            };
-            let _ = tx.send(timeline_event(provider, reasoning_item(text)));
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .texts
+                .push(item_id, delta);
+            let _ = tx.send(timeline_event(provider, reasoning_item(delta.to_owned())));
         }
         "item/started" | "item/completed" => {
             let completed = method == "item/completed";
             if let Some(item) = params.get("item")
                 && let Some(mapped) = map_codex_item(item, completed)
+                && let Some(mapped) = unsent_part(item, mapped, completed, shared)
             {
                 let _ = tx.send(timeline_event(provider, mapped));
             }
@@ -955,6 +962,40 @@ fn handle_codex_notification(
     }
 }
 
+/// What a reported item adds to the timeline. Text arrives as deltas, so a finished item adds
+/// only what they left out.
+fn unsent_part(
+    item: &Value,
+    mut mapped: AgentTimelineItem,
+    completed: bool,
+    shared: &Mutex<CodexSharedState>,
+) -> Option<AgentTimelineItem> {
+    let is_reply = matches!(mapped, AgentTimelineItem::AssistantMessage { .. });
+    if let AgentTimelineItem::AssistantMessage { text, .. }
+    | AgentTimelineItem::Reasoning { text } = &mut mapped
+    {
+        if !completed {
+            return None;
+        }
+        let id = item["id"].as_str().unwrap_or_default();
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if st.texts.sent(id).trim().is_empty() {
+            st.texts.remove(id);
+        }
+        match st.texts.advance(id, text) {
+            Some(rest) => *text = rest,
+            // The finished thought joins its parts with line breaks that the deltas lack.
+            None if !is_reply => text.clear(),
+            None => {}
+        }
+        st.texts.remove(id);
+        if text.is_empty() {
+            return None;
+        }
+    }
+    Some(mapped)
+}
+
 fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
     let id = item.get("id").and_then(Value::as_str).map(str::to_owned);
     let kind = item.get("type").and_then(Value::as_str)?;
@@ -970,7 +1011,7 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
     match kind {
         "agentMessage" => {
             let text = item.get("text").and_then(Value::as_str)?.to_owned();
-            Some(assistant_message(text))
+            Some(assistant_chunk(text, id))
         }
         "reasoning" => {
             let text = ["summary", "content"].into_iter().find_map(|key| {

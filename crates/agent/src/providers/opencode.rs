@@ -1,6 +1,6 @@
 //! OpenCode HTTP + SSE backend (supporting both v1 and v2 APIs).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -24,13 +24,14 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    STOP_PROBE_TIMEOUT, assistant_message, base64_encode, default_provider_capabilities,
-    drain_into_buffer, extract_prompt_parts, is_paseo_mcp, map_tool_detail, mode_changed, new_id,
-    permission_event, permission_is_allow, reasoning_item, timeline_event, todo_item,
-    tool_call_item, turn_completed, turn_failed, turn_started,
+    STOP_PROBE_TIMEOUT, base64_encode, default_provider_capabilities, drain_into_buffer,
+    extract_prompt_parts, is_paseo_mcp, map_tool_detail, mode_changed, new_id, permission_event,
+    permission_is_allow, reasoning_item, timeline_event, todo_item, tool_call_item, turn_completed,
+    turn_failed, turn_started,
 };
 use super::manifest::{OPENCODE_MODES, apply_merged_env};
 use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::stream::{StreamedText, assistant_chunk};
 
 pub(super) mod import;
 
@@ -453,7 +454,12 @@ struct OpenCodeSharedState {
     thinking_option_id: Option<String>,
     system_prompt: Option<String>,
     active_turn_id: Option<String>,
-    parts_text: HashMap<String, String>,
+    /// The text sent for each unfinished part.
+    texts: StreamedText,
+    /// Finished text parts, which OpenCode can report again.
+    closed_parts: HashSet<String>,
+    reasoning_parts: HashSet<String>,
+    user_messages: HashSet<String>,
 }
 
 /// Live OpenCode HTTP + SSE agent session.
@@ -520,7 +526,10 @@ impl OpenCodeAgentSession {
             thinking_option_id: spec.thinking_option_id.clone(),
             system_prompt: spec.system_prompt.clone(),
             active_turn_id: None,
-            parts_text: HashMap::new(),
+            texts: StreamedText::default(),
+            closed_parts: HashSet::new(),
+            reasoning_parts: HashSet::new(),
+            user_messages: HashSet::new(),
         }));
 
         let target_sse = target.clone();
@@ -1070,7 +1079,7 @@ fn part_event(provider: &str, part: &Value) -> Option<AgentStreamEvent> {
             .map(str::to_owned)
     };
     let item = match part["type"].as_str()? {
-        "text" => assistant_message(text()?),
+        "text" => assistant_chunk(text()?, part["messageID"].as_str().map(str::to_owned)),
         "reasoning" => reasoning_item(text()?),
         "tool" if is_todo_write(part) => {
             let state = &part["state"];
@@ -1155,18 +1164,37 @@ fn handle_opencode_event(
             if is_todo_write(part) {
                 return;
             }
-            if part["type"] == "text"
-                && let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
-            {
-                let part_id = part["id"].as_str().unwrap_or("part");
-                shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .parts_text
-                    .insert(part_id.to_owned(), text.to_owned());
+            let mut part = part.clone();
+            if matches!(part["type"].as_str(), Some("text" | "reasoning")) {
+                let part_id = part["id"].as_str().unwrap_or("part").to_owned();
+                let message_id = part["messageID"].as_str().unwrap_or_default();
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if part["type"] == "reasoning" {
+                    st.reasoning_parts.insert(part_id.clone());
+                }
+                // The deltas already showed the text, except for what they left out.
+                if st.user_messages.contains(message_id)
+                    || part["time"]["end"].is_null()
+                    || !st.closed_parts.insert(part_id.clone())
+                {
+                    return;
+                }
+                let text = part["text"].as_str().unwrap_or_default();
+                let rest = st.texts.advance(&part_id, text).unwrap_or_default();
+                st.texts.remove(&part_id);
+                part["text"] = Value::String(rest);
             }
-            if let Some(event) = part_event(provider, part) {
+            if let Some(event) = part_event(provider, &part) {
                 let _ = tx.send(event);
+            }
+        }
+        "message.updated" => {
+            let info = &props["info"];
+            if info["role"] == "user"
+                && let Some(id) = info["id"].as_str()
+            {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.user_messages.insert(id.to_owned());
             }
         }
         "todo.updated" => {
@@ -1180,15 +1208,25 @@ fn handle_opencode_event(
                 .and_then(Value::as_str)
                 .unwrap_or("part");
             let delta = props.get("delta").and_then(Value::as_str).unwrap_or("");
-            if !delta.is_empty() {
-                let text = {
-                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    let entry = st.parts_text.entry(part_id.to_owned()).or_default();
-                    entry.push_str(delta);
-                    entry.clone()
-                };
-                let _ = tx.send(timeline_event(provider, assistant_message(text)));
+            let field = props["field"].as_str().unwrap_or("text");
+            let message_id = props["messageID"].as_str();
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let reasoning = field == "reasoning" || st.reasoning_parts.contains(part_id);
+            if delta.is_empty()
+                || !(reasoning || field == "text")
+                || st.closed_parts.contains(part_id)
+                || message_id.is_some_and(|id| st.user_messages.contains(id))
+            {
+                return;
             }
+            st.texts.push(part_id, delta);
+            let item = if reasoning {
+                reasoning_item(delta.to_owned())
+            } else {
+                let message_id = message_id.unwrap_or(part_id).to_owned();
+                assistant_chunk(delta.to_owned(), Some(message_id))
+            };
+            let _ = tx.send(timeline_event(provider, item));
         }
         "session.idle" => {
             let turn_id = {
@@ -1257,4 +1295,72 @@ fn url_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_adds_only_new_text_and_never_the_prompt() {
+        let shared = Arc::new(Mutex::new(OpenCodeSharedState {
+            process_state: ClaudeProcessState::Ready { session_id: None },
+            session_id: None,
+            model: None,
+            mode_id: None,
+            thinking_option_id: None,
+            system_prompt: None,
+            active_turn_id: None,
+            texts: StreamedText::default(),
+            closed_parts: HashSet::new(),
+            reasoning_parts: HashSet::new(),
+            user_messages: HashSet::new(),
+        }));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let part = |id: &str, message: &str, kind: &str, text: &str, end: Value| {
+            json!({"type": "message.part.updated", "properties": {"part": {
+                "id": id, "messageID": message, "sessionID": "s", "type": kind, "text": text,
+                "time": {"start": 1, "end": end},
+            }}})
+        };
+        let delta = |id: &str, text: &str| {
+            json!({"type": "message.part.delta", "properties": {
+                "sessionID": "s", "messageID": "m2", "partID": id, "field": "text", "delta": text,
+            }})
+        };
+        let message = |id: &str, role: &str| {
+            json!({"type": "message.updated", "properties": {
+                "info": {"id": id, "role": role, "sessionID": "s"},
+            }})
+        };
+        for event in [
+            message("m1", "user"),
+            part("p1", "m1", "text", "Say hello", json!(2)),
+            message("m2", "assistant"),
+            part("p2", "m2", "reasoning", "", Value::Null),
+            delta("p2", "Hm"),
+            part("p2", "m2", "reasoning", "Hm", json!(2)),
+            part("p3", "m2", "text", "", Value::Null),
+            delta("p3", "Hel"),
+            delta("p3", "lo"),
+            part("p3", "m2", "text", "Hello.", json!(2)),
+            part("p3", "m2", "text", "Hello.", json!(2)),
+        ] {
+            handle_opencode_event("opencode", "s", &event, &shared, &tx);
+        }
+        let mut items = Vec::new();
+        while let Ok(AgentStreamEvent::Timeline { item, .. }) = rx.try_recv() {
+            items.push(*item);
+        }
+        let chunk = |text: &str| assistant_chunk(text.into(), Some("m2".into()));
+        assert_eq!(
+            items,
+            [
+                reasoning_item("Hm".into()),
+                chunk("Hel"),
+                chunk("lo"),
+                chunk(".")
+            ]
+        );
+    }
 }
