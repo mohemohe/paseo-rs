@@ -39,6 +39,11 @@ impl WorkspaceService {
         let _guard = self.inner.operation_lock.lock().await;
         let inner = self.inner.clone();
         let descriptor = spawn_blocking(move || {
+            if paseo_core::managed_workspace::scope(&inner.paseo_home, &cwd).is_some() {
+                return Err(std::io::Error::other(
+                    "Cannot add a Paseo-managed workspace directory as a project",
+                ));
+            }
             let checkout = GitClient {
                 runner: SystemProcessRunner,
             }
@@ -325,9 +330,10 @@ pub(super) fn find_workspace_for_directory(
         });
     if let Some(workspace) = &existing
         && workspace.archived_at.as_option().is_some()
+        && workspace.project_id.is_some()
         && inner
             .projects
-            .get(&workspace.project_id)
+            .of_workspace(workspace)
             .map_err(|e| e.to_string())?
             .is_none_or(|project| project.archived_at.as_option().is_some())
     {

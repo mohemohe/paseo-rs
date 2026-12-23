@@ -113,8 +113,7 @@ fn workspace_entity(
     root_bucket: StatusBucket,
     parent_agent: Value,
 ) -> Value {
-    // A workspace without a project has blank project fields.
-    let project = (!workspace.project_id.is_empty()).then_some(workspace);
+    let project = (!workspace.project_id.is_null()).then_some(workspace);
     let status = serde_json::to_value(workspace.status).unwrap_or_default();
     // Upstream `deriveEffectiveWorkspaceStatus`: the daemon's status unless it is done.
     let indicator = match StatusBucket::from_wire(status.as_str().unwrap_or_default()) {
@@ -126,7 +125,7 @@ fn workspace_entity(
     json!({
         "ref": ["workspace", host, workspace.id],
         "hostId": host,
-        "project": project.map(|workspace| ["project", host, &workspace.project_id]),
+        "project": project.map(|workspace| ["project", host, workspace.project_id.or_empty()]),
         "pinnedAt": workspace.pinned_at.as_value(),
         "labels": workspace.labels.as_deref().unwrap_or_default(),
         "background": workspace.background.unwrap_or(false),
@@ -145,7 +144,7 @@ fn workspace_entity(
         "projectDisplayName": project.map(|workspace| &workspace.project_display_name),
         "projectRootPath": project.map(|workspace| &workspace.project_root_path),
         "directory": workspace.workspace_directory,
-        "projectKind": project.map(|workspace| workspace.project_kind),
+        "projectKind": project.map(|workspace| &workspace.project_kind),
         "kind": workspace.workspace_kind,
         "name": workspace.name,
         "title": workspace.title.as_value(),

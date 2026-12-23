@@ -289,7 +289,7 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
                                 .truncate(),
                         )
                         .child(
-                            text(ws.project_name.clone())
+                            text(ws.project_name.or_empty().to_owned())
                                 .font(type_scale::sm())
                                 .color(t.foreground_muted)
                                 .shrink()

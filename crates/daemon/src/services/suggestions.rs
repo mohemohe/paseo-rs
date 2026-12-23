@@ -361,6 +361,7 @@ fn ignored_paths(root: &Path, cancelled: &AtomicBool) -> Option<IgnoredPaths> {
             "--exclude-standard",
             "-z",
         ]);
+    paseo_core::bounded_command::stop_git_discovery(&mut command);
     let paths = Arc::new(load_ignored_paths(root, cancelled, command));
     if !cancelled.load(Ordering::Relaxed) {
         IGNORED

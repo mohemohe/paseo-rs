@@ -73,8 +73,8 @@ impl SharedRegistries {
     pub(crate) fn new(paseo_home: &std::path::Path) -> Self {
         let paths = RegistryPaths::new(paseo_home);
         Self {
-            projects: ProjectRegistry::new(paths.projects_file),
-            workspaces: WorkspaceRegistry::new(paths.workspaces_file),
+            projects: ProjectRegistry::new(&paths.projects_file),
+            workspaces: paths.workspace_registry(),
         }
     }
 }

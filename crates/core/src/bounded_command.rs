@@ -66,6 +66,16 @@ pub fn run_bounded_discarding_output(
     run_bounded(command, None, timeout, Stdio::null).map(|output| output.status)
 }
 
+/// Keeps a git command run in a managed workspace directory out of the repositories around it.
+pub fn stop_git_discovery(command: &mut Command) {
+    if let Some(ceiling) = command
+        .get_current_dir()
+        .and_then(crate::managed_workspace::git_ceiling)
+    {
+        command.env("GIT_CEILING_DIRECTORIES", ceiling);
+    }
+}
+
 #[cfg(unix)]
 fn run_bounded(
     command: &mut Command,
@@ -73,6 +83,7 @@ fn run_bounded(
     timeout: Duration,
     output: fn() -> Stdio,
 ) -> io::Result<BoundedOutput> {
+    stop_git_discovery(command);
     let deadline = Instant::now() + timeout;
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
@@ -155,6 +166,7 @@ fn run_bounded(
     timeout: Duration,
     output: fn() -> Stdio,
 ) -> io::Result<BoundedOutput> {
+    stop_git_discovery(command);
     let deadline = Instant::now() + timeout;
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = configure_background_command(command)

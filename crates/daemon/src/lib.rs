@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod integrations;
+mod projectless;
 mod router;
 mod services;
 mod transport;

@@ -42,12 +42,12 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         tool(
             "create_workspace",
             "Create workspace",
-            "Create a workspace using an existing local checkout or a new Paseo-managed worktree.",
+            "Create a workspace using an existing local checkout, a new Paseo-managed worktree, or a standalone Paseo-managed directory without a project.",
             json!({
                 "serverId":server,
-                "isolation":{"type":"string","enum":["local","worktree"]},
-                "path":{"type":"string","description":"Local directory or source checkout. Defaults to your current workspace. Local isolation adopts an existing directory and never creates one."},
-                "projectId":{"type":"string","description":"Existing project id to own the workspace."},
+                "isolation":{"type":"string","enum":["local","worktree","managed"]},
+                "path":{"type":"string","description":"Local directory or source checkout. Defaults to your current workspace. Local isolation adopts an existing directory and never creates one. Forbidden for managed isolation."},
+                "projectId":{"type":"string","description":"Existing project id to own the workspace. Forbidden for managed isolation."},
                 "title":{"type":"string","minLength":1},
                 "background":{"type":"boolean","description":"Hide the workspace from the UI. Inherits your visibility when omitted. Omit unless the user asks for a specific value."},
                 "mode":{"type":"string","enum":["branch-off","checkout-branch","checkout-pr"],"description":"Worktree creation mode. Defaults to branch-off."},
@@ -152,6 +152,8 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
 fn isolation(row: &WorkspaceDescriptor) -> &'static str {
     if row.workspace_kind == WorkspaceKind::Worktree {
         "worktree"
+    } else if row.project_id.is_null() {
+        "managed"
     } else {
         "local"
     }
@@ -224,6 +226,16 @@ fn nonempty<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
         .transpose()
 }
 
+const WORKTREE_OPTIONS: &[&str] = &[
+    "mode",
+    "worktreeSlug",
+    "branchName",
+    "baseBranch",
+    "branch",
+    "prNumber",
+    "forge",
+];
+
 fn create_request(
     scope: &ToolScope,
     args: &Value,
@@ -238,18 +250,7 @@ fn create_request(
     };
     let source = match args["isolation"].as_str() {
         Some("local") => {
-            reject(
-                &[
-                    "mode",
-                    "worktreeSlug",
-                    "branchName",
-                    "baseBranch",
-                    "branch",
-                    "prNumber",
-                    "forge",
-                ],
-                "local isolation",
-            )?;
+            reject(WORKTREE_OPTIONS, "local isolation")?;
             WorkspaceCreateSource::Directory {
                 path: scope.resolve_cwd(path.as_deref())?,
                 project_id,
@@ -311,7 +312,16 @@ fn create_request(
                 worktree_slug: nonempty(args, "worktreeSlug")?.map(str::to_owned),
             }
         }
-        _ => return Err("isolation must be local or worktree".into()),
+        Some("managed") => {
+            for key in ["path", "projectId"] {
+                if args.get(key).is_some() {
+                    return Err(format!("{key} cannot be set when isolation is managed"));
+                }
+            }
+            reject(WORKTREE_OPTIONS, "managed isolation")?;
+            WorkspaceCreateSource::ManagedDirectory {}
+        }
+        _ => return Err("isolation must be local, worktree or managed".into()),
     };
     Ok(WorkspaceCreateRequestPayload {
         request_id: uuid::Uuid::new_v4().to_string(),

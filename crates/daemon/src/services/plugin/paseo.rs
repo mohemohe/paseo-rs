@@ -712,6 +712,7 @@ fn route_hello(scope_id: &str, app_version: Option<String>) -> WSInboundMessage 
         "workspace_setup_observation",
         "workspace_waiting_status",
         paseo_protocol::WORKSPACE_ARCHIVE_WARNINGS_CAPABILITY,
+        paseo_protocol::PROJECTLESS_WORKSPACES_CAPABILITY,
     ] {
         extra.insert(key.to_owned(), Value::Bool(true));
     }
@@ -3011,6 +3012,7 @@ fn plugin_session_context(
         reasoning_merge_enum: true,
         workspace_waiting_status: true,
         workspace_archive_warnings: true,
+        projectless_workspaces: true,
         ..Default::default()
     });
     let mut server_info = services.server_info().clone();

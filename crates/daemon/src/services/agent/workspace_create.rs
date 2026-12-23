@@ -54,11 +54,16 @@ impl AgentService {
             WorkspaceCreateSource::Worktree { cwd, .. } => cwd
                 .as_ref()
                 .filter(|cwd| !cwd.is_empty())
-                .unwrap_or(&workspace.project_root_path),
+                .or(workspace.project_root_path.as_option())
+                .unwrap_or(&workspace.workspace_directory),
+            WorkspaceCreateSource::ManagedDirectory {} => &workspace.workspace_directory,
         };
         let mut fields = agent.fields;
         let resolved = crate::services::workspace::resolve_directory_path;
-        if !Path::new(&resolved(&fields.config.cwd)).starts_with(resolved(root)) {
+        // Only the daemon knows the directory it just made.
+        let named = !matches!(source, WorkspaceCreateSource::ManagedDirectory {})
+            || !fields.config.cwd.trim().is_empty();
+        if named && !Path::new(&resolved(&fields.config.cwd)).starts_with(resolved(root)) {
             return Err("Agent directory must be inside the workspace source".to_owned());
         }
         // resolveCreateAgentIntent selects the registered cwd for explicit workspaceId.

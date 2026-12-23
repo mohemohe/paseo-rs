@@ -118,7 +118,7 @@ impl Fixture {
 
     fn record(&self, id: &Value) -> Value {
         let records: Vec<Value> = serde_json::from_slice(
-            &fs::read(self.home.path().join("projects/workspaces.json")).unwrap(),
+            &fs::read(self.home.path().join("projects/workspaces.v2.json")).unwrap(),
         )
         .unwrap();
         records

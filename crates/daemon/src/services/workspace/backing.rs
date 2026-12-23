@@ -17,6 +17,7 @@ use crate::services::git::{
 };
 use paseo_core::agent_storage::AgentStorage;
 use paseo_core::bounded_command::run_bounded_capturing_output;
+use paseo_core::managed_workspace;
 use paseo_core::paths::normalize_path_for_identity;
 use paseo_core::registry::{RegistryRecord, WorkspaceKind, WorkspaceRecord, WorkspaceRegistry};
 use paseo_core::workspace_provisioning::{
@@ -860,6 +861,79 @@ fn remove_with_retries(root: &Path, remove: fn(&Path) -> io::Result<()>) -> io::
     result
 }
 
+/// The directory archiving a workspace without a project deletes. None when Paseo does not own
+/// it, or a workspace outside `removing` still uses it.
+pub(super) fn managed_root<'a>(
+    paseo_home: &Path,
+    workspaces: &WorkspaceRegistry,
+    workspace: &'a WorkspaceRecord,
+    removing: &[String],
+) -> io::Result<Option<&'a Path>> {
+    let Some(root) = managed_workspace::owned_root(paseo_home, &workspace.cwd)
+        .filter(|_| workspace.is_paseo_owned_directory)
+    else {
+        return Ok(None);
+    };
+    let identity = normalize_path_for_identity(&workspace.cwd);
+    let used = workspaces.list_active()?.iter().any(|record| {
+        record.workspace_id != workspace.workspace_id
+            && !removing.contains(&record.workspace_id)
+            && record.references_checkout(Path::new(&identity))
+    });
+    Ok((!used).then_some(root))
+}
+
+/// Upstream `recreateManagedWorkspaceRoot`.
+pub(super) fn recreate_managed(paseo_home: &Path, workspace: &WorkspaceRecord) -> io::Result<()> {
+    let root = managed_workspace::owned_root(paseo_home, &workspace.cwd).ok_or_else(|| {
+        io::Error::other(format!(
+            "Not a Paseo managed workspace directory: {}",
+            workspace.cwd
+        ))
+    })?;
+    fs::create_dir_all(root)
+}
+
+/// Upstream `ManagedDirectoryBacking.dispose`. Without `force` only an empty directory goes.
+fn remove_managed(
+    paseo_home: &Path,
+    workspaces: &WorkspaceRegistry,
+    workspace: &WorkspaceRecord,
+    force: bool,
+) -> Option<(bool, Option<ArchiveWorkspaceDirectoryLeftBehind>)> {
+    let removed = (|| {
+        let root = managed_workspace::owned_root(paseo_home, &workspace.cwd)
+            .ok_or_else(|| io::Error::other("Not a Paseo managed workspace directory."))?;
+        let Some(_reservation) = workspaces
+            .reserve_checkout_removal(Path::new(&normalize_path_for_identity(&workspace.cwd)))?
+        else {
+            return Ok(false);
+        };
+        let removal = if force {
+            remove_with_retries(root, |root| fs::remove_dir_all(root))
+        } else {
+            fs::remove_dir(root)
+        };
+        match removal {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                Err(io::Error::other("The workspace folder is not empty."))
+            }
+            result => result.map(|()| true),
+        }
+    })();
+    Some(match removed {
+        Ok(removed) => (removed, None),
+        Err(error) => (
+            false,
+            Some(ArchiveWorkspaceDirectoryLeftBehind {
+                path: workspace.cwd.clone(),
+                reason: error.to_string(),
+            }),
+        ),
+    })
+}
+
 /// None denotes cancellation before the point of no return. A failed cleanup
 /// still leaves the workspace archived, with a reason for the retained checkout.
 pub(super) fn remove_if_unreferenced(
@@ -873,6 +947,9 @@ pub(super) fn remove_if_unreferenced(
 ) -> Option<(bool, Option<ArchiveWorkspaceDirectoryLeftBehind>)> {
     if canceled.load(Ordering::Acquire) {
         return None;
+    }
+    if workspace.is_paseo_owned_directory {
+        return remove_managed(paseo_home, workspaces, workspace, force);
     }
     if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
         return Some((false, None));
@@ -924,7 +1001,7 @@ mod tests {
         )?;
         git(repo.path(), &["worktree", "add", "-b", "topic", &cwd])?;
         let mut workspace = create_workspace_record(
-            "project".into(),
+            "project".to_owned(),
             cwd.clone(),
             WorkspaceKind::Worktree,
             "topic".into(),

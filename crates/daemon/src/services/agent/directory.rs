@@ -22,7 +22,8 @@ struct DirectoryRow {
     work: AgentWork,
     usage: Option<paseo_protocol::AgentUsage>,
     match_class: MatchClass,
-    project: paseo_protocol::ProjectPlacement,
+    /// None for an agent of a workspace without a project.
+    project: Option<paseo_protocol::ProjectPlacement>,
 }
 
 impl DirectoryRow {
@@ -39,7 +40,7 @@ impl DirectoryRow {
         work::apply(&mut agent, &self.work);
         AgentDirectoryResponseEntry {
             agent,
-            project: self.project,
+            project: self.project.into(),
             search_score: None,
             search_matches: None,
             sync_seq: None,
@@ -598,14 +599,15 @@ pub(super) async fn list(
     let mut snapshot_updated_at = HashMap::new();
     let metadata = if let Some((cursor, mut collection)) = collection {
         for entry in &entries {
-            let background = entry
+            let workspace = entry
                 .agent
                 .workspace_id
                 .as_ref()
-                .and_then(|id| directory.workspaces.get(id))
-                .is_some_and(|workspace| workspace.background);
+                .and_then(|id| directory.workspaces.get(id));
+            let background = workspace.is_some_and(|workspace| workspace.background);
+            let names = workspace.map_or(["", ""], workspace_names);
             if filter
-                .matches(&entry.agent, &entry.project, background)
+                .matches(&entry.agent, entry.project.as_option(), names, background)
                 .is_some()
             {
                 snapshot_updated_at.insert(entry.agent.id.clone(), entry.agent.updated_at.clone());
@@ -742,7 +744,8 @@ impl DirectoryFilter {
     fn matches(
         &self,
         agent: &AgentSnapshot,
-        project: &paseo_protocol::ProjectPlacement,
+        project: Option<&paseo_protocol::ProjectPlacement>,
+        names: [&str; 2],
         background_workspace: bool,
     ) -> Option<MatchClass> {
         if agent.internal == Some(true)
@@ -761,7 +764,8 @@ impl DirectoryFilter {
                 .as_ref()
                 .is_some_and(|cwd| !path_matches_cwd_filter(cwd, &agent.cwd))
             || (!self.statuses.is_empty() && !self.statuses.contains(&agent.status))
-            || (!self.project_keys.is_empty() && !self.project_keys.contains(&project.project_key))
+            || (!self.project_keys.is_empty()
+                && !project.is_some_and(|project| self.project_keys.contains(&project.project_key)))
             || self
                 .attention
                 .is_some_and(|required| agent.requires_attention.unwrap_or_default() != required)
@@ -796,17 +800,14 @@ impl DirectoryFilter {
         } else {
             format!("{}/{model}", agent.provider)
         };
+        let [workspace_name, branch, project_name] = placement_fields(project, names);
         query.match_fields([
             agent.title.as_option().map_or("", String::as_str),
             &agent.id,
             &agent.cwd,
-            project.workspace_name.as_value().map_or("", String::as_str),
-            project
-                .checkout
-                .current_branch
-                .as_option()
-                .map_or("", String::as_str),
-            &project.project_name,
+            workspace_name,
+            branch,
+            project_name,
             &agent.provider,
             model,
             &qualified,
@@ -817,10 +818,38 @@ impl DirectoryFilter {
 pub(super) fn subscriber_accepts(
     filter: &DirectoryFilter,
     agent: &AgentSnapshot,
-    placement: Option<&(paseo_protocol::ProjectPlacement, bool)>,
+    placement: Option<&WorkspacePlacement>,
 ) -> bool {
-    placement
-        .is_some_and(|(project, background)| filter.matches(agent, project, *background).is_some())
+    placement.is_some_and(|placement| {
+        filter
+            .matches(
+                agent,
+                placement.project.as_ref(),
+                [&placement.workspace_name, &placement.branch],
+                placement.background,
+            )
+            .is_some()
+    })
+}
+
+/// The workspace name, branch and project name a search reads.
+/// Without a project the first two are the workspace's own `names`.
+fn placement_fields<'a>(
+    project: Option<&'a paseo_protocol::ProjectPlacement>,
+    names: [&'a str; 2],
+) -> [&'a str; 3] {
+    let Some(project) = project else {
+        return [names[0], names[1], ""];
+    };
+    [
+        project.workspace_name.as_value().map_or("", String::as_str),
+        project
+            .checkout
+            .current_branch
+            .as_option()
+            .map_or("", String::as_str),
+        &project.project_name,
+    ]
 }
 
 fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
@@ -846,18 +875,16 @@ impl HistorySearch {
     fn matches(
         &self,
         agent: &AgentSnapshot,
-        project: &paseo_protocol::ProjectPlacement,
+        project: Option<&paseo_protocol::ProjectPlacement>,
+        names: [&str; 2],
         scoped: bool,
     ) -> bool {
+        let [workspace_name, branch, project_name] = placement_fields(project, names);
         let fields = [
             agent.title.as_option().map_or("", String::as_str),
-            project.workspace_name.as_value().map_or("", String::as_str),
-            project
-                .checkout
-                .current_branch
-                .as_option()
-                .map_or("", String::as_str),
-            &project.project_name,
+            workspace_name,
+            branch,
+            project_name,
         ];
         let fields = if scoped { &fields[..1] } else { &fields[..] };
         self.0.iter().all(|(token, query)| {
@@ -923,10 +950,12 @@ fn history_placement(
 ) -> paseo_protocol::ProjectPlacement {
     let cwd = workspace.map_or(&record.cwd, |ws| &ws.cwd);
     paseo_protocol::ProjectPlacement {
-        project_key: workspace.map_or_else(|| cwd.clone(), |ws| ws.project_id.clone()),
+        project_key: workspace
+            .and_then(|ws| ws.project_id.clone())
+            .unwrap_or_else(|| cwd.clone()),
         project_name: paseo_core::paths::last_path_segment(cwd),
         workspace_name: workspace.map_or(OptionalNullable::Null, |ws| {
-            OptionalNullable::Value(ws.title.clone().unwrap_or_else(|| ws.display_name.clone()))
+            OptionalNullable::Value(workspace_name(ws).to_owned())
         }),
         checkout: workspace.map(workspace_checkout).unwrap_or_else(|| {
             paseo_protocol::ProjectCheckoutLite {
@@ -955,7 +984,9 @@ fn directory_rows(
                 .workspace_id
                 .as_ref()
                 .and_then(|id| directory.workspaces.get(id));
-            let project = workspace.and_then(|ws| directory.projects.get(&ws.project_id));
+            let project = workspace
+                .and_then(|ws| ws.project_id.as_ref())
+                .and_then(|id| directory.projects.get(id));
             let project = match (workspace, project) {
                 (Some(ws), Some(project)) => {
                     if active
@@ -965,19 +996,35 @@ fn directory_rows(
                     {
                         return None;
                     }
-                    project_placement(ws, project)
+                    Some(project_placement(ws, project))
                 }
-                _ if filter.history.is_some() => history_placement(record, workspace),
+                (Some(ws), None) if ws.project_id.is_none() => {
+                    if active
+                        && (record.archived_at.as_option().is_some()
+                            || ws.archived_at.as_option().is_some())
+                    {
+                        return None;
+                    }
+                    None
+                }
+                _ if filter.history.is_some() => Some(history_placement(record, workspace)),
                 _ => return None,
             };
             let snapshot = snapshot_from_record(record);
+            let names = workspace.map_or(["", ""], workspace_names);
             let match_class = filter.matches(
                 &snapshot,
-                &project,
+                project.as_ref(),
+                names,
                 workspace.is_some_and(|ws| ws.background),
             )?;
             if let Some(search) = &filter.history
-                && !search.matches(&snapshot, &project, filter.workspace_id.is_some())
+                && !search.matches(
+                    &snapshot,
+                    project.as_ref(),
+                    names,
+                    filter.workspace_id.is_some(),
+                )
             {
                 return None;
             }
@@ -1041,7 +1088,7 @@ mod tests {
         project.project_id = "key".into();
         project.display_name = "orchard".into();
         let mut workspace = create_workspace_record(
-            "key".into(),
+            "key".to_owned(),
             "/other".into(),
             WorkspaceKind::LocalCheckout,
             "garden".into(),
@@ -1415,6 +1462,22 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_without_a_project_is_found_by_its_name() {
+        let mut data = fixture();
+        let workspace = data.workspaces.get_mut("ws").unwrap();
+        workspace.project_id = None;
+        workspace.title = Some("Sort invoices".into());
+        workspace.branch = Some("trunk".into());
+        let mut history = filter(json!({}));
+        for (search, expected) in [("invoices", 1), ("trunk", 1), ("rosetta", 0)] {
+            history.history = Some(HistorySearch::new(search));
+            let rows = directory_rows(&data, &history, false);
+            assert_eq!(rows.len(), expected, "{search}");
+            assert!(rows.iter().all(|row| row.project.is_none()));
+        }
+    }
+
+    #[test]
     fn active_requires_an_unarchived_project_workspace_and_agent() {
         let f = filter(json!({"includeArchived":true}));
         for level in 0..3 {
@@ -1435,10 +1498,15 @@ mod tests {
     #[test]
     fn thinking_projection_and_updates_respect_runtime_property_presence() {
         let mut data = fixture();
-        let placement = (
-            project_placement(&data.workspaces["ws"], &data.projects["key"]),
-            false,
-        );
+        let placement = WorkspacePlacement {
+            project: Some(project_placement(
+                &data.workspaces["ws"],
+                &data.projects["key"],
+            )),
+            workspace_name: String::new(),
+            branch: String::new(),
+            background: false,
+        };
         let record = &mut data.records[0];
         for (runtime, expected) in [
             (json!({}), Some("low")),
@@ -1492,7 +1560,16 @@ mod tests {
                         agent.internal = Some(internal);
                         agent.background = Some(background);
                         assert_eq!(
-                            subscriber_accepts(&f, &agent, Some(&(project.clone(), workspace))),
+                            subscriber_accepts(
+                                &f,
+                                &agent,
+                                Some(&WorkspacePlacement {
+                                    project: Some(project.clone()),
+                                    workspace_name: String::new(),
+                                    branch: String::new(),
+                                    background: workspace,
+                                })
+                            ),
                             expected
                         );
                     }

@@ -867,6 +867,7 @@ async fn plugin_agent_messages(
         reasoning_merge_enum: true,
         workspace_waiting_status: true,
         workspace_archive_warnings: true,
+        projectless_workspaces: true,
         ..Default::default()
     });
     agent.handle(&ctx, request).await;

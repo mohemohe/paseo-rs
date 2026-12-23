@@ -230,7 +230,7 @@ fn rewind_creation_receipt_to_workspace_ready(home: &TempDir) {
 }
 
 fn mark_committed_workspace_record(home: &TempDir) {
-    let path = home.path().join("projects").join("workspaces.json");
+    let path = home.path().join("projects").join("workspaces.v2.json");
     let text = fs::read_to_string(&path).expect("workspace registry should be readable");
     let mut records: Value = serde_json::from_str(&text).expect("workspace registry JSON");
     records[0]["title"] = json!("sentinel committed title");
@@ -248,9 +248,9 @@ async fn shutdown_cleanly(handle: DaemonHandle) {
 }
 
 fn read_workspaces_file(home: &TempDir) -> Value {
-    let path = home.path().join("projects").join("workspaces.json");
-    let text = fs::read_to_string(&path).expect("workspaces.json should exist");
-    serde_json::from_str(&text).expect("workspaces.json should be valid JSON")
+    let path = home.path().join("projects").join("workspaces.v2.json");
+    let text = fs::read_to_string(&path).expect("workspaces.v2.json should exist");
+    serde_json::from_str(&text).expect("workspaces.v2.json should be valid JSON")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -632,7 +632,7 @@ async fn workspace_ready_receipt_retry_after_restart_reuses_workspace_without_re
     shutdown_cleanly(handle).await;
     rewind_creation_receipt_to_workspace_ready(&home);
     mark_committed_workspace_record(&home);
-    let registry_path = home.path().join("projects").join("workspaces.json");
+    let registry_path = home.path().join("projects").join("workspaces.v2.json");
     let registry_before = fs::read_to_string(&registry_path).expect("workspace registry");
 
     let handle = start_test_daemon(&home).await;
@@ -845,7 +845,7 @@ async fn malformed_workspace_registry_surfaces_error_and_stays_untouched() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     let registry_dir = home.path().join("projects");
     fs::create_dir_all(&registry_dir).expect("registry directory");
-    let registry_file = registry_dir.join("workspaces.json");
+    let registry_file = registry_dir.join("workspaces.v2.json");
     let malformed = "{ not valid json!!!";
     fs::write(&registry_file, malformed).expect("seed malformed registry");
 
@@ -1098,7 +1098,7 @@ fn directory_fixture() -> TempDir {
         "archivedAt": null
     })).collect();
     fs::write(
-        projects.join("workspaces.json"),
+        projects.join("workspaces.v2.json"),
         serde_json::to_vec(&rows).unwrap(),
     )
     .unwrap();

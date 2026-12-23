@@ -172,6 +172,11 @@ pub(crate) fn branch_label(name: &str) -> &str {
 }
 
 impl NewWorkspaceForm {
+    /// The host makes a directory for the workspace.
+    pub(crate) fn has_no_project(&self) -> bool {
+        self.project.id.is_empty() && self.project.checkout.is_empty()
+    }
+
     pub(crate) fn resolved_ref(&self) -> Option<String> {
         self.worktree
             .selected_ref
@@ -193,6 +198,9 @@ impl NewWorkspaceForm {
     }
 
     pub(crate) fn into_source(self) -> WorkspaceCreateSource {
+        if self.has_no_project() {
+            return WorkspaceCreateSource::ManagedDirectory {};
+        }
         let ref_name = self
             .resolved_ref()
             .and_then(|name| NonEmptyString::new(name).ok());
@@ -728,7 +736,30 @@ fn open_agent_draft(
         config.cwd
     };
     let source_is_git = config.project.as_ref().map(|project| project.is_git);
+    // A fork of an agent without a project gets a directory of its own.
+    let no_project = config.project.is_none()
+        && workspace.project_id.is_empty()
+        && workspace.project_root_path.is_empty()
+        && crate::sidebar_actions::supports_no_project(state);
+    let cwd = if new_workspace && no_project {
+        String::new()
+    } else {
+        cwd
+    };
     let form = new_workspace.then(|| {
+        if no_project {
+            return NewWorkspaceForm {
+                project: ForkProject {
+                    id: String::new(),
+                    name: String::new(),
+                    checkout: String::new(),
+                    is_git: false,
+                    branch: None,
+                },
+                isolation: WorkspaceIsolation::Directory,
+                worktree: WorktreeChoices::default(),
+            };
+        }
         let mut project = config.project.unwrap_or_else(|| ForkProject {
             id: workspace.project_id.clone(),
             name: workspace.project_name.clone(),
@@ -880,11 +911,18 @@ fn request_default_base(state: &mut State, key: &ComposerDraftKey) {
     );
 }
 
+/// An empty `id` chooses no project.
 pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str) {
-    let Some(project) = state.projects.iter().find(|p| p.id == id) else {
+    let none = crate::sidebar_actions::no_project();
+    let project = if id.is_empty() {
+        Some(&none)
+    } else {
+        state.projects.iter().find(|p| p.id == id)
+    };
+    let Some(project) = project else {
         return;
     };
-    let is_git = project_is_git(state, id);
+    let is_git = !project.non_git && project_is_git(state, id);
     let Some(setup) = state
         .compose
         .drafts
@@ -896,7 +934,12 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     let Some(form) = setup.new_workspace.as_mut() else {
         return;
     };
-    if form.project.id == id || state.compose.creating.contains_key(key) {
+    let chosen = if id.is_empty() {
+        form.has_no_project()
+    } else {
+        form.project.id == id
+    };
+    if chosen || state.compose.creating.contains_key(key) {
         return;
     }
     setup.cwd.clone_from(&project.root_path);
@@ -2077,6 +2120,7 @@ pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
             .and_then(|d| d.fork.as_deref())
         {
             Some(setup) => match &setup.new_workspace {
+                Some(form) if form.has_no_project() => return None,
                 Some(form) => (&form.project.checkout, Some(form.project.is_git)),
                 None => (&setup.cwd, setup.source_is_git),
             },

@@ -645,8 +645,12 @@ impl WorkspaceService {
             .remove(id);
         let current = self.record(id, true).await?;
         if current.archived_at.as_option().is_some() {
-            self.publish_removals(&[current.workspace_id], &current.project_id, false)
-                .await;
+            self.publish_removals(
+                &[current.workspace_id],
+                current.project_id.as_deref(),
+                false,
+            )
+            .await;
         } else {
             // A failed shutdown must not leave a visible workspace's agents archived.
             if result.is_err() {
@@ -720,7 +724,7 @@ impl WorkspaceService {
             // Registry removal is idempotent. Even with no project record,
             // upstream still archives any active workspaces matching the ID.
             let mut records = inner.workspaces.list_active()?;
-            records.retain(|record| record.project_id == key);
+            records.retain(|record| record.project_id.as_ref() == Some(&key));
             Ok::<_, std::io::Error>(records)
         })
         .await
@@ -764,7 +768,7 @@ impl WorkspaceService {
                 started.remove(id);
             }
         }
-        self.publish_removals(&archived, project_id, matches!(result, Ok(true)))
+        self.publish_removals(&archived, Some(project_id), matches!(result, Ok(true)))
             .await;
         // A partially failed unregister leaves the project and remaining
         // workspaces visible. Clear their transient archiving indicators.
@@ -801,7 +805,7 @@ impl WorkspaceService {
                 return removal;
             }
         };
-        records.retain(|record| record.project_id == project_id);
+        records.retain(|record| record.project_id.as_deref() == Some(project_id));
         // A nested workspace goes before the one that contains it.
         records
             .sort_by_key(|record| std::cmp::Reverse(Path::new(&record.cwd).components().count()));
@@ -946,7 +950,12 @@ impl WorkspaceService {
         })
     }
 
-    async fn publish_removals(&self, ids: &[String], project_id: &str, project_removed: bool) {
+    async fn publish_removals(
+        &self,
+        ids: &[String],
+        project_id: Option<&str>,
+        project_removed: bool,
+    ) {
         let _guard = self.inner.publication_lock.lock().await;
         {
             let mut history = self
@@ -974,9 +983,9 @@ impl WorkspaceService {
             None
         } else {
             let inner = Arc::clone(&self.inner);
-            let key = project_id.to_owned();
+            let key = project_id.map(str::to_owned);
             tokio::task::spawn_blocking(move || {
-                let project = inner.projects.get(&key).ok()??;
+                let project = inner.projects.get(&key?).ok()??;
                 let active = inner.workspaces.list_active().ok()?;
                 empty_projects_from_records(&inner.paseo_home, &active, &[project], false)
                     .pop()
@@ -1001,6 +1010,7 @@ impl WorkspaceService {
                     .map(|(id, seq)| (id.clone(), Some(seq)))
                     .collect();
                 if project_removed
+                    && let Some(project_id) = project_id
                     && subscriber.visible_empty_projects.remove(project_id)
                     && visible.is_empty()
                 {
@@ -1010,7 +1020,9 @@ impl WorkspaceService {
                 if visible.is_empty() {
                     continue;
                 }
-                if empty_project.is_some() {
+                if empty_project.is_some()
+                    && let Some(project_id) = project_id
+                {
                     subscriber
                         .visible_empty_projects
                         .insert(project_id.to_owned());
@@ -1028,7 +1040,7 @@ impl WorkspaceService {
                     subscription_id: Some(subscription_id.clone()),
                     id,
                     empty_project: empty_project.clone(),
-                    removed_project_id: project_removed.then(|| project_id.to_owned()),
+                    removed_project_id: project_id.filter(|_| project_removed).map(str::to_owned),
                     generation: None,
                     seq,
                 })
@@ -1053,24 +1065,34 @@ impl WorkspaceService {
             recreated = tokio::task::spawn_blocking(move || {
                 let project = inner
                     .projects
-                    .get(&workspace.project_id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Unknown project: {}", workspace.project_id))?;
+                    .of_workspace(&workspace)
+                    .map_err(|e| e.to_string())?;
+                if let Some(id) = &workspace.project_id
+                    && project.is_none()
+                {
+                    return Err(format!("Unknown project: {id}"));
+                }
+                if workspace.is_paseo_owned_directory && !Path::new(&workspace.cwd).is_dir() {
+                    backing::recreate_managed(&inner.paseo_home, &workspace)
+                        .map_err(|e| e.to_string())?;
+                }
+                let root = project.as_ref().map_or(&workspace.cwd, |p| &p.root_path);
                 let checkout =
                     if action == ArchiveAction::Recover || !Path::new(&workspace.cwd).is_dir() {
                         backing::recover(
                             &inner.paseo_home,
                             &inner.workspaces,
                             &workspace,
-                            &project.root_path,
+                            root,
                             action == ArchiveAction::Recover,
                         )
                     } else {
-                        backing::restore(&inner.paseo_home, &workspace, &project.root_path)
-                            .map(|_| None)
+                        backing::restore(&inner.paseo_home, &workspace, root).map(|_| None)
                     }
                     .map_err(|e| e.to_string())?;
-                if project.archived_at.as_option().is_some() {
+                if let Some(project) = &project
+                    && project.archived_at.as_option().is_some()
+                {
                     inner
                         .projects
                         .update_with(&project.project_id, |current| {

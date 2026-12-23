@@ -237,8 +237,9 @@ fn git_move(root: &Path, from: &str, to: &str) -> io::Result<bool> {
         command
             .current_dir(root)
             .env_remove("GIT_LITERAL_PATHSPECS")
-            .args(args)
-            .output()
+            .args(args);
+        paseo_core::bounded_command::stop_git_discovery(&mut command);
+        command.output()
     };
     let probe = match run(&["rev-parse", "--is-inside-work-tree"]) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),

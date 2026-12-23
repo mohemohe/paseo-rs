@@ -34,8 +34,8 @@ pub fn command() -> Command {
                 .arg(
                     Arg::new("isolation")
                         .long("isolation")
-                        .value_name("local|worktree")
-                        .help("Workspace isolation (default: local)")
+                        .value_name("local|worktree|managed")
+                        .help("Workspace isolation (default: managed without a path, project, or worktree options, else local)")
                         .num_args(1)
                         .action(ArgAction::Set),
                 )
@@ -446,16 +446,6 @@ pub(crate) fn resolve_caller_path(input: &str, target: &DaemonTarget) -> String 
 }
 
 async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    let isolation = matches
-        .get_one::<String>("isolation")
-        .map(String::as_str)
-        .unwrap_or("local");
-    if isolation != "local" && isolation != "worktree" {
-        return Err(CliError::new(
-            "INVALID_OPTIONS",
-            format!("Unknown isolation mode: {isolation}"),
-        ));
-    }
     let worktree_flags = WorktreeFlags::from_matches(matches, "mode");
 
     let positional = matches.get_one::<String>("path").map(String::as_str);
@@ -467,6 +457,23 @@ async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<()
         ));
     }
     let project_id = matches.get_one::<String>("project").cloned();
+    let isolation = match matches.get_one::<String>("isolation").map(String::as_str) {
+        Some(isolation @ ("local" | "worktree" | "managed")) => isolation,
+        Some(isolation) => {
+            return Err(CliError::new(
+                "INVALID_OPTIONS",
+                format!("Unknown isolation mode: {isolation}"),
+            ));
+        }
+        None if positional.is_none()
+            && option_path.is_none()
+            && project_id.is_none()
+            && !worktree_flags.any_present() =>
+        {
+            "managed"
+        }
+        None => "local",
+    };
     let target = select_daemon_target(global, false)?;
     let caller_path = positional
         .or(option_path)
@@ -488,8 +495,24 @@ async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<()
                 "Worktree options require --isolation worktree",
             ));
         }
-        let path = caller_path.unwrap_or_else(|| resolve_path_string(&expand_user_path(".")));
-        WorkspaceCreateSource::Directory { path, project_id }
+        if isolation == "managed" {
+            if let Some(option) = [
+                ("path", caller_path.is_some()),
+                ("project", project_id.is_some()),
+            ]
+            .iter()
+            .find_map(|(name, given)| given.then_some(name))
+            {
+                return Err(CliError::new(
+                    "WORKSPACE_CREATE_FAILED",
+                    format!("--{option} cannot be set with --isolation managed"),
+                ));
+            }
+            WorkspaceCreateSource::ManagedDirectory {}
+        } else {
+            let path = caller_path.unwrap_or_else(|| resolve_path_string(&expand_user_path(".")));
+            WorkspaceCreateSource::Directory { path, project_id }
+        }
     };
 
     let background = if matches.get_flag("background") {
@@ -615,10 +638,16 @@ impl WorkspaceRow {
     fn from_descriptor(workspace: &WorkspaceDescriptor) -> Self {
         Self {
             workspace_id: workspace.id.clone(),
-            project: workspace.project_display_name.clone(),
+            project: workspace
+                .project_display_name
+                .as_option()
+                .cloned()
+                .unwrap_or_else(|| "No project".to_owned()),
             name: workspace.name.clone(),
             isolation: if workspace.workspace_kind == WorkspaceKind::Worktree {
                 "worktree".to_owned()
+            } else if workspace.project_id.is_null() {
+                "managed".to_owned()
             } else {
                 "local".to_owned()
             },

@@ -1107,8 +1107,8 @@ async fn pin_set_persists_pinned_at_and_pushes_an_upsert() {
         pinned_at.as_str()
     );
     let stored: Value = serde_json::from_str(
-        &fs::read_to_string(home.path().join("projects").join("workspaces.json"))
-            .expect("workspaces.json"),
+        &fs::read_to_string(home.path().join("projects").join("workspaces.v2.json"))
+            .expect("workspaces.v2.json"),
     )
     .expect("json");
     assert!(
@@ -1750,7 +1750,7 @@ mod merge_archive {
         let reply = wait_for_response(&mut client, "checkout.refresh.response", "merge").await;
         assert_eq!(reply["success"], true, "{reply}");
         let record = || {
-            let data = fs::read(home.path().join("projects/workspaces.json")).unwrap();
+            let data = fs::read(home.path().join("projects/workspaces.v2.json")).unwrap();
             serde_json::from_slice::<Value>(&data).unwrap()[0].clone()
         };
         if matches!(case, Case::Clean | Case::Dirty | Case::WrongHead) {

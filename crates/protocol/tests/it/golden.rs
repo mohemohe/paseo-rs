@@ -1594,7 +1594,7 @@ fn fetch_agents_response_skips_entry_with_unknown_status_and_additional_malforme
 #[test]
 fn fetch_agents_response_rejects_malformed_entry_without_unknown_status() {
     let mut frame = fixture_value("fetch_agents_response_mixed_unknown_status.json");
-    frame["message"]["payload"]["entries"][0]["project"] = Value::Null;
+    frame["message"]["payload"]["entries"][0]["project"] = Value::Bool(true);
     assert!(read_ws_outbound(&frame.to_string()).is_err());
 }
 

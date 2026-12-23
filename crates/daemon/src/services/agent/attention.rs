@@ -280,11 +280,13 @@ async fn recipients(
 ) -> BTreeMap<u64, Recipient> {
     // Connection ids follow accept order, so equal activity times have a stable winner.
     let mut recipients = BTreeMap::new();
+    let hidden = hidden_from_older_clients(inner, &record.id).await;
     let legacy = {
         let state = inner.state.lock().await;
         for (&id, source) in &state.delivery_connections {
             if !source.owned_subscriptions()
                 || !source.has_any_permission(WORKSPACE_READ_OR_HUB_EXECUTE)
+                || (hidden && source.hides_projectless())
             {
                 continue;
             }
@@ -300,6 +302,7 @@ async fn recipients(
             .filter(|s| {
                 !s.source.owned_subscriptions()
                     && s.source.has_any_permission(WORKSPACE_READ_OR_HUB_EXECUTE)
+                    && !(hidden && s.source.hides_projectless())
             })
             .map(|s| (s.source.clone(), s.filter.clone()))
             .collect::<Vec<_>>()
@@ -313,7 +316,7 @@ async fn recipients(
             if subscriber_accepts(
                 &filter,
                 &snapshot,
-                placement.as_ref().map(|(project, _)| project),
+                placement.as_ref().map(|(placement, _)| placement),
             ) {
                 recipients.insert(
                     source.connection_id(),

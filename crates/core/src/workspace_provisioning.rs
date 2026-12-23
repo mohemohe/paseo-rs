@@ -50,9 +50,9 @@ pub trait ProcessRunner: Send + Sync {
     ) -> io::Result<Output> {
         let mut command = Command::new(program);
         crate::bounded_command::configure_background_command(&mut command);
+        command.args(args).current_dir(cwd);
+        crate::bounded_command::stop_git_discovery(&mut command);
         let mut child = command
-            .args(args)
-            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -102,7 +102,9 @@ impl ProcessRunner for SystemProcessRunner {
     fn run(&self, program: &str, args: &[&str], cwd: &Path) -> io::Result<Output> {
         let mut command = Command::new(program);
         crate::bounded_command::configure_background_command(&mut command);
-        command.args(args).current_dir(cwd).output()
+        command.args(args).current_dir(cwd);
+        crate::bounded_command::stop_git_discovery(&mut command);
+        command.output()
     }
 }
 

@@ -1169,9 +1169,14 @@ fn project_picker(
     let lang = state.settings.lang();
     let project = &form.project;
     let open = state.open_menu == Some(ShellMenu::WorkspaceProject);
+    let no_project = tr(lang, "プロジェクトなし");
     let trigger = picker_trigger(
         "new-workspace-project",
-        format!("{}  {}", project.name, project.checkout),
+        if form.has_no_project() {
+            no_project.to_owned()
+        } else {
+            format!("{}  {}", project.name, project.checkout)
+        },
         &icons::FOLDER,
         open,
         locked,
@@ -1184,6 +1189,18 @@ fn project_picker(
         .trigger(trigger)
         .open(open)
         .min_width(320.0);
+    if crate::sidebar_actions::supports_no_project(state) {
+        let key = key.clone();
+        menu = menu.item(
+            MenuItem::new(no_project)
+                .key("new-workspace-no-project")
+                .checked(form.has_no_project())
+                .on_select(move |s: &mut State| {
+                    composer::choose_project(s, &key, "");
+                    set_open_menu(s, None);
+                }),
+        );
+    }
     for p in &state.projects {
         let id = p.id.clone();
         let key = key.clone();

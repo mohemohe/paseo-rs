@@ -223,7 +223,7 @@ fn read(path: impl AsRef<Path>) -> Value {
 }
 
 fn registry(home: &Path) -> Value {
-    read(home.join("projects/workspaces.json"))
+    read(home.join("projects/workspaces.v2.json"))
 }
 
 #[tokio::test]
@@ -1256,7 +1256,7 @@ async fn archive_retry_finishes_interrupted_agent_teardown_before_removal() {
     records[0]["archivedAt"] = json!(stamp);
     records[0]["head"] = json!(git(root, &["symbolic-ref", "HEAD"]));
     fs::write(
-        home.path().join("projects/workspaces.json"),
+        home.path().join("projects/workspaces.v2.json"),
         records.to_string(),
     )
     .unwrap();

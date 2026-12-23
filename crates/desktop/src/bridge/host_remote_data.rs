@@ -400,9 +400,10 @@ fn workspace_from_descriptor(
         project_name: facts.project_name,
         forge: workspace.forge.clone(),
         forge_host: workspace.forge_web.as_ref().map(|web| web.host.clone()),
-        git_project: workspace.project_kind == paseo_protocol::workspace::ProjectKind::Git,
-        project_id: workspace.project_id.clone(),
-        project_root_path: workspace.project_root_path.clone(),
+        git_project: workspace.project_kind.as_option()
+            == Some(&paseo_protocol::workspace::ProjectKind::Git),
+        project_id: workspace.project_id.or_empty().to_owned(),
+        project_root_path: workspace.project_root_path.or_empty().to_owned(),
         path: workspace.workspace_directory.clone(),
         title: facts.title,
         branch: facts.branch,
@@ -592,7 +593,7 @@ async fn projects(
     let mut counts = HashMap::new();
     for workspace in workspaces {
         *counts
-            .entry(workspace.project_id.as_str())
+            .entry(workspace.project_id.or_empty())
             .or_insert(0usize) += 1;
     }
     Ok(project_infos(

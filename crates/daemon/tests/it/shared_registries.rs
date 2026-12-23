@@ -218,7 +218,7 @@ async fn create_agent(
 }
 
 fn workspace_records(home: &TempDir) -> Vec<Value> {
-    let path = home.path().join("projects").join("workspaces.json");
+    let path = home.path().join("projects").join("workspaces.v2.json");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "workspace registry should exist at {}: {error}",

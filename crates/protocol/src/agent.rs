@@ -4131,7 +4131,8 @@ impl<'de> Deserialize<'de> for AgentSearchMatch {
 #[serde(rename_all = "camelCase")]
 pub struct AgentDirectoryResponseEntry {
     pub agent: AgentSnapshot,
-    pub project: crate::workspace::ProjectPlacement,
+    /// Null for an agent of a workspace without a project.
+    pub project: RequiredNullable<crate::workspace::ProjectPlacement>,
     #[serde(
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull",

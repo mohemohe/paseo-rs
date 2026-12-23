@@ -551,7 +551,7 @@ mod tests {
         let state = service.inner.labels.state.as_ref().unwrap();
         for id in ["a", "b"] {
             let mut record = create_workspace_record(
-                "p".into(),
+                "p".to_owned(),
                 "/repo".into(),
                 WorkspaceKind::Directory,
                 id.into(),

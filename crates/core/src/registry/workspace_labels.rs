@@ -410,7 +410,7 @@ mod tests {
     fn seed(root: &Path) -> WorkspaceRegistry {
         let registry = WorkspaceRegistry::new(root.join("workspaces.json"));
         let mut record = create_workspace_record(
-            "p".into(),
+            "p".to_owned(),
             "/repo".into(),
             WorkspaceKind::Directory,
             "repo".into(),

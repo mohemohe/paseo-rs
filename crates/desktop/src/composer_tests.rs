@@ -593,6 +593,76 @@ fn workspace_picker_search_and_checkout_use_the_new_project() {
 }
 
 #[test]
+fn workspace_form_starts_without_a_project() {
+    let (mut state, received) = live_state();
+    crate::sidebar_actions::new_workspace(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("new-workspace-project");
+    // A host that cannot make one does not offer it.
+    assert!(rt.find("new-workspace-no-project").is_none());
+    rt.update(|state, _| {
+        state
+            .server_info
+            .get_or_insert_default()
+            .features
+            .insert(paseo_protocol::PROJECTLESS_WORKSPACES_FEATURE.into());
+    });
+    rt.frame(0.016);
+    rt.click("new-workspace-no-project");
+    assert!(rt.find("new-workspace-worktree").is_none());
+    drain(&received);
+    rt.update(|state, tx| {
+        state.selected_composer_mut().replace_text("start");
+        submit(state, tx);
+    });
+    let (request, setup) = received
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::CreateForkAgent(request, setup) => Some((request, setup)),
+            _ => None,
+        })
+        .unwrap();
+    // The host fills in the directory it makes.
+    assert_eq!(request.cwd, "");
+    assert_eq!(
+        serde_json::to_value(setup.new_workspace.unwrap().into_source()).unwrap(),
+        serde_json::json!({"kind":"managed_directory"})
+    );
+    assert!(rt.state.compose.creating.contains_key(&key));
+}
+
+#[test]
+fn a_fork_without_a_project_gets_its_own_directory() {
+    let (mut state, _received) = live_state();
+    state
+        .server_info
+        .get_or_insert_default()
+        .features
+        .insert(paseo_protocol::PROJECTLESS_WORKSPACES_FEATURE.into());
+    let source = state.selected_workspace.clone();
+    let workspace = state
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == source)
+        .unwrap();
+    workspace.project_id.clear();
+    workspace.project_root_path.clear();
+    let mut config = mock_agent_config("high", false, false);
+    config.cwd = "/home/workspaces/wks_source".to_owned();
+    config.project = None;
+    open_fork_draft(&mut state, &source, config, fork_history(), true);
+    let key = state.selected_composer_key().unwrap();
+    let setup = state.compose.drafts[&key].fork.as_deref().unwrap();
+    assert_eq!(setup.cwd, "");
+    assert_eq!(
+        serde_json::to_value(setup.new_workspace.clone().unwrap().into_source()).unwrap(),
+        serde_json::json!({"kind":"managed_directory"})
+    );
+}
+
+#[test]
 fn workspace_form_sources_and_branch_validation() {
     let (mut state, received) = live_state();
     crate::sidebar_actions::new_workspace(&mut state);

@@ -15,6 +15,18 @@ pub type JsonObject = BTreeMap<String, Value>;
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct RequiredNullable<T>(pub Option<T>);
 
+impl From<&str> for RequiredNullable<String> {
+    fn from(value: &str) -> Self {
+        Self(Some(value.to_owned()))
+    }
+}
+
+impl RequiredNullable<String> {
+    pub fn or_empty(&self) -> &str {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
 impl<T> RequiredNullable<T> {
     pub const fn null() -> Self {
         Self(None)

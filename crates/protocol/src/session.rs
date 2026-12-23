@@ -114,6 +114,9 @@ pub const WORKSPACE_ARCHIVE_LIST_FEATURE: &str = "workspaceArchiveList";
 pub const WORKSPACE_ARCHIVE_UNDO_FEATURE: &str = "workspaceArchiveUndo";
 pub const WORKSPACE_ARCHIVE_WARNINGS_FEATURE: &str = "workspaceArchiveWarnings";
 /// A client with this handles an archive that is refused with warnings.
+pub const PROJECTLESS_WORKSPACES_FEATURE: &str = "projectlessWorkspaces";
+/// Hosts omit workspaces without a project from clients that do not advertise this.
+pub const PROJECTLESS_WORKSPACES_CAPABILITY: &str = "projectless_workspaces";
 pub const WORKSPACE_ARCHIVE_WARNINGS_CAPABILITY: &str = "workspace_archive_warnings";
 pub const AGENT_FORK_CONTEXT_FEATURE: &str = "agentForkContext";
 pub const AGENT_FORK_CONTEXT_CURSOR_FEATURE: &str = "agentForkContextCursor";
@@ -3682,6 +3685,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | WORKSPACE_ARCHIVE_LIST_FEATURE
             | WORKSPACE_ARCHIVE_UNDO_FEATURE
             | WORKSPACE_ARCHIVE_WARNINGS_FEATURE
+            | PROJECTLESS_WORKSPACES_FEATURE
             | "workspaceFileEditing"
             | "fileByteWrites"
             | "providerUsageList"

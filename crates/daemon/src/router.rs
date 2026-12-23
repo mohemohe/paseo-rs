@@ -224,9 +224,15 @@ pub(crate) struct OutboundSender {
     close_queued: Arc<AtomicBool>,
     // Host IDs are unique even when a legacy response ID is reused.
     owner: Option<(std::sync::Weak<SubscriptionRegistry>, String)>,
+    hides_projectless: Arc<AtomicBool>,
 }
 
 impl OutboundSender {
+    /// Whether this client cannot show a workspace without a project.
+    pub(crate) fn hides_projectless(&self) -> bool {
+        self.hides_projectless.load(Ordering::Relaxed)
+    }
+
     pub(crate) async fn send_server_info(
         &self,
         text: String,
@@ -236,9 +242,12 @@ impl OutboundSender {
             .await
     }
 
-    pub(crate) async fn send_session(&self, message: SessionOutboundMessage) -> bool {
+    pub(crate) async fn send_session(&self, mut message: SessionOutboundMessage) -> bool {
         if *self.cancellation.borrow() {
             return false;
+        }
+        if self.hides_projectless() {
+            crate::projectless::hide(&mut message);
         }
         let outbound = WSOutboundMessage::Session { message };
         let text = encode_ws_outbound(&outbound).expect("protocol outbound values serialize");
@@ -422,6 +431,7 @@ pub(crate) fn outbound_channel(
             frames: OutboundQueue::Counted(frames),
             cancellation,
             owner: None,
+            hides_projectless: Arc::default(),
             close_queued: Arc::new(AtomicBool::new(false)),
         },
         receiver,
@@ -457,6 +467,7 @@ pub(crate) fn outbound_connection_channel_with_physical_limit(
             },
             cancellation,
             owner: None,
+            hides_projectless: Arc::default(),
             close_queued: Arc::new(AtomicBool::new(false)),
         },
         OutboundConnectionReceiver {
@@ -616,6 +627,7 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) terminal_chunked_replay: bool,
     pub(crate) workspace_waiting_status: bool,
     pub(crate) workspace_archive_warnings: bool,
+    pub(crate) projectless_workspaces: bool,
 }
 
 impl DeliveryCapabilities {
@@ -757,7 +769,15 @@ impl SessionContext {
 
     /// Records the hello capabilities that shape delivery for this source.
     pub(crate) fn set_delivery_capabilities(&self, capabilities: DeliveryCapabilities) {
+        self.outbound
+            .hides_projectless
+            .store(!capabilities.projectless_workspaces, Ordering::Relaxed);
         let _ = self.delivery_capabilities.set(capabilities);
+    }
+
+    /// Whether this client cannot show a workspace without a project.
+    pub(crate) fn hides_projectless(&self) -> bool {
+        self.outbound.hides_projectless()
     }
 
     pub(crate) fn supports_background_agents(&self) -> bool {

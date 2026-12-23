@@ -87,8 +87,8 @@ pub struct ArchivedWorkspaceAgent {
 #[serde(rename_all = "camelCase")]
 pub struct ArchivedWorkspacePayload {
     pub workspace_id: String,
-    pub project_id: String,
-    pub project_name: String,
+    pub project_id: RequiredNullable<String>,
+    pub project_name: RequiredNullable<String>,
     pub name: String,
     pub branch: RequiredNullable<String>,
     pub archived_at: String,

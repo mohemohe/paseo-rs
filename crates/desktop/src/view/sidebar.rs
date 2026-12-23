@@ -861,13 +861,30 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, top: f32, layer: &mut Vec
                     Header::Status(bucket) => bucket.header(lang),
                     _ => ("no-project", tr(lang, "プロジェクトなし")),
                 };
-                list.push_child(section_header(
+                let header = section_header(
                     state,
                     &format!("sidebar-status-{key}"),
                     title,
                     Section::Status(key),
                     t,
-                ));
+                );
+                if key == "no-project" && sidebar_actions::supports_no_project(state) {
+                    let add = icon_button(
+                        "sidebar-no-project-new-workspace",
+                        &icons::PLUS,
+                        tr(lang, "新しいワークスペース"),
+                        24.0,
+                        15.0,
+                        t.foreground_muted,
+                        t,
+                    )
+                    .on_press(|state: &mut State| {
+                        new_workspace_in(state, sidebar_actions::no_project())
+                    });
+                    list.push_child(row().w_full().center_y().child(header.grow(1.)).child(add));
+                } else {
+                    list.push_child(header);
+                }
                 push_group_rows(
                     &mut list,
                     &cx,
@@ -957,6 +974,12 @@ fn recently_archived(state: &State, t: &Theme) -> Option<El> {
         .disabled(pending.is_some())
         .group_opacity(0., 1.)
         .on_press(restore.clone());
+        let project_name = ws
+            .project_name
+            .as_option()
+            .map_or(tr(lang, "プロジェクトなし"), String::as_str)
+            .to_owned();
+        let label_text = format!("{}, {project_name}", ws.name);
         let titles = col()
             .grow(1.)
             .shrink()
@@ -968,7 +991,7 @@ fn recently_archived(state: &State, t: &Theme) -> Option<El> {
                     .truncate(),
             )
             .child(
-                text(ws.project_name.clone())
+                text(project_name)
                     .font(type_scale::sm())
                     .color(t.foreground_muted)
                     .truncate(),
@@ -977,7 +1000,7 @@ fn recently_archived(state: &State, t: &Theme) -> Option<El> {
             row()
                 .key(format!("sidebar-archived-{}", ws.workspace_id))
                 .role("button")
-                .label(format!("{}, {}", ws.name, ws.project_name))
+                .label(label_text)
                 .help(label)
                 .focusable(true)
                 .disabled(pending.is_some())

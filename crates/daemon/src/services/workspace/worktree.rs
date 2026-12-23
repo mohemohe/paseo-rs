@@ -1173,6 +1173,12 @@ fn prepare_source_project(
     let existing = if let Some(id) = project_id {
         Some(active_project(projects, id)?)
     } else {
+        let managed = |cwd| paseo_core::managed_workspace::scope(home, cwd).is_some();
+        if managed(source_cwd) || managed(repo_root) {
+            return Err(WorktreeError::unknown(
+                "Cannot create a worktree from a projectless managed workspace directory",
+            ));
+        }
         let active = workspaces.list_active().map_err(map_create_error)?;
         let source = active
             .iter()
@@ -1183,9 +1189,12 @@ fn prepare_source_project(
                     .find(|workspace| are_equivalent_paths(&workspace.cwd, repo_root))
             });
         match source {
-            Some(workspace) => projects
-                .get(&workspace.project_id)
-                .map_err(map_create_error)?,
+            Some(workspace) if workspace.project_id.is_none() => {
+                return Err(WorktreeError::unknown(
+                    "Cannot create a worktree from a projectless workspace without an explicit projectId",
+                ));
+            }
+            Some(workspace) => projects.of_workspace(workspace).map_err(map_create_error)?,
             None => None,
         }
     };

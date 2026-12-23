@@ -26,6 +26,7 @@ pub mod home;
 pub mod http_url;
 pub mod listeners;
 pub mod machine_kind;
+pub mod managed_workspace;
 pub mod paseo_config;
 pub mod paths;
 pub mod pid_lock;

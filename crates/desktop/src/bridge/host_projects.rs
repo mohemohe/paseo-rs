@@ -182,7 +182,7 @@ pub(super) async fn inspect(
             payload
                 .entries
                 .into_iter()
-                .filter(|row| row.project_id == project_id && row.archiving_at.is_none())
+                .filter(|row| row.project_id.or_empty() == project_id && row.archiving_at.is_none())
                 .map(|row| (row.id, row.name)),
         );
         let next = payload

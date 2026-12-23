@@ -350,7 +350,10 @@ async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<String> {
             .filter(|workspace| {
                 workspace.archived_at.as_option().is_none()
                     && workspace.kind != RecordWorkspaceKind::Directory
-                    && !archived_projects.contains(&workspace.project_id)
+                    && workspace
+                        .project_id
+                        .as_ref()
+                        .is_none_or(|id| !archived_projects.contains(id))
             })
             .map(|workspace| workspace.cwd)
             .collect::<BTreeSet<String>>()
@@ -431,11 +434,7 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) -> bool {
                     && workspace.cwd == owned_cwd
             })
             .filter_map(|workspace| {
-                let project = registries
-                    .projects
-                    .get(&workspace.project_id)
-                    .ok()
-                    .flatten();
+                let project = registries.projects.of_workspace(workspace).ok().flatten();
                 if project
                     .as_ref()
                     .is_some_and(|project| project.archived_at.as_option().is_some())

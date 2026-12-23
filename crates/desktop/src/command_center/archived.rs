@@ -256,7 +256,7 @@ fn listed(state: &State, ws: &ArchivedWorkspacePayload) -> ArchivedWorkspace {
     ArchivedWorkspace {
         id: ws.workspace_id.clone(),
         title: ws.name.clone(),
-        subtitle: [Some(&ws.project_name), branch]
+        subtitle: [ws.project_name.as_option(), branch]
             .into_iter()
             .flatten()
             .filter(|part| !part.is_empty())
@@ -269,7 +269,7 @@ fn listed(state: &State, ws: &ArchivedWorkspacePayload) -> ArchivedWorkspace {
                 archive: Some(ArchiveMetadata {
                     at: ws.archived_at.clone(),
                     name: Some(ws.name.clone()),
-                    project: ws.project_name.clone(),
+                    project: ws.project_name.or_empty().to_owned(),
                     branch: branch.cloned(),
                 }),
                 has_workspace_placement: true,

@@ -3814,7 +3814,7 @@ impl DirectoryState {
         self.projects.rows.remove(id);
         let before = self.workspaces.len();
         self.workspaces
-            .retain(|_, workspace| workspace.project_id != id);
+            .retain(|_, workspace| workspace.project_id.or_empty() != id);
         self.workspaces.len() != before
     }
 
@@ -14080,7 +14080,7 @@ fn process_session_message(
                         agent.id.clone(),
                         BridgeAgentRecord {
                             snapshot: agent,
-                            project: Some(entry.project),
+                            project: entry.project.0,
                         },
                     )
                 })
@@ -14493,11 +14493,10 @@ fn publish_headers(directory: &mut DirectoryState, waker: &BridgeWaker) {
             })
             .collect();
         for w in directory.workspaces.values() {
-            if w.project_custom_icon_revision.as_value().is_some() {
-                headers
-                    .revisions
-                    .entry(w.project_id.clone())
-                    .or_insert((None, true));
+            if let Some(id) = w.project_id.as_option()
+                && w.project_custom_icon_revision.as_value().is_some()
+            {
+                headers.revisions.entry(id.clone()).or_insert((None, true));
             }
         }
         reply.clone().send(headers.clone());
@@ -14647,9 +14646,10 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                     .get(&workspace.workspace_directory)
                     .and_then(|c| c.forge_host.clone())
                     .or_else(|| workspace.forge_web.as_ref().map(|web| web.host.clone())),
-                git_project: workspace.project_kind == paseo_protocol::workspace::ProjectKind::Git,
-                project_id: workspace.project_id.clone(),
-                project_root_path: workspace.project_root_path.clone(),
+                git_project: workspace.project_kind.as_option()
+                    == Some(&paseo_protocol::workspace::ProjectKind::Git),
+                project_id: workspace.project_id.or_empty().to_owned(),
+                project_root_path: workspace.project_root_path.or_empty().to_owned(),
                 path: workspace.workspace_directory.clone(),
                 title: facts.title,
                 branch: facts.branch,
@@ -18087,7 +18087,9 @@ mod sidebar_projection_tests {
             .expect("libesim stays listed");
         assert_eq!(renamed.name, "libesim");
         assert_eq!(
-            directory.workspaces["ws_libesim_317"].project_display_name,
+            directory.workspaces["ws_libesim_317"]
+                .project_display_name
+                .or_empty(),
             "libesim"
         );
 

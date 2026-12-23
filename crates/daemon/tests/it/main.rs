@@ -94,6 +94,7 @@ mod pr_checkout;
 mod project_add;
 mod project_config;
 mod project_manage;
+mod projectless_workspaces;
 mod provider_image;
 mod provider_import;
 mod provider_installation;

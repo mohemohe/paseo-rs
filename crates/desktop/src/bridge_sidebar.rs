@@ -478,7 +478,8 @@ impl SidebarRequests {
         let selected = workspace
             .filter(|ws| {
                 ws.workspace_kind != paseo_protocol::workspace::WorkspaceKind::Directory
-                    || ws.project_kind == paseo_protocol::workspace::ProjectKind::Git
+                    || ws.project_kind.as_option()
+                        == Some(&paseo_protocol::workspace::ProjectKind::Git)
             })
             .map(|ws| (ws.id.clone(), ws.workspace_directory.clone()));
         if selected != self.selected_checkout {
@@ -1285,15 +1286,17 @@ pub(crate) fn project_infos<'a>(
         }
     }
     for workspace in workspaces {
-        if seen.insert(workspace.project_id.as_str()) {
+        if let Some(id) = workspace.project_id.as_option()
+            && seen.insert(id)
+        {
             projects.push((
                 ProjectInfo {
-                    id: workspace.project_id.clone(),
+                    id: id.clone(),
                     name: custom_or(
                         &workspace.project_custom_name,
-                        &workspace.project_display_name,
+                        workspace.project_display_name.or_empty(),
                     ),
-                    root_path: workspace.project_root_path.clone(),
+                    root_path: workspace.project_root_path.or_empty().to_owned(),
                     view_key: String::new(),
                     non_git: false,
                 },
@@ -1586,7 +1589,7 @@ impl SidebarPrs {
         let observed: BTreeSet<_> = workspaces
             .values()
             .filter(|ws| {
-                ws.project_kind == paseo_protocol::workspace::ProjectKind::Git
+                ws.project_kind.as_option() == Some(&paseo_protocol::workspace::ProjectKind::Git)
                     || ws.workspace_kind != paseo_protocol::workspace::WorkspaceKind::Directory
             })
             .map(|ws| ws.workspace_directory.as_str())
@@ -1900,7 +1903,7 @@ pub(crate) fn descriptor_facts(workspace: &WorkspaceDescriptor) -> DescriptorFac
             .as_value()
             .filter(|name| !name.trim().is_empty())
             .cloned()
-            .unwrap_or_else(|| workspace.project_display_name.clone()),
+            .unwrap_or_else(|| workspace.project_display_name.or_empty().to_owned()),
         title: workspace
             .title
             .as_value()
@@ -1972,16 +1975,20 @@ pub(crate) fn history_entries(
         .iter()
         .map(|entry| {
             let agent = &entry.agent;
+            let project = entry.project.as_option();
             HistoryEntry {
                 archive: agent.archived_at.as_value().map(|at| {
                     crate::command_center::ArchiveMetadata {
                         at: at.clone(),
-                        name: entry.project.workspace_name.as_value().cloned(),
-                        project: entry.project.project_name.clone(),
-                        branch: entry.project.checkout.current_branch.as_option().cloned(),
+                        name: project.and_then(|p| p.workspace_name.as_value().cloned()),
+                        project: project.map(|p| p.project_name.clone()).unwrap_or_default(),
+                        branch: project
+                            .and_then(|p| p.checkout.current_branch.as_option().cloned()),
                     }
                 }),
-                has_workspace_placement: entry.project.workspace_name.as_value().is_some(),
+                // Without a project, the entry has no placement to name its workspace.
+                has_workspace_placement: project
+                    .is_none_or(|p| p.workspace_name.as_value().is_some()),
                 agent_id: agent.id.clone(),
                 workspace_id: agent.workspace_id.clone(),
                 title: agent
@@ -3189,7 +3196,7 @@ mod tests {
         .unwrap();
         let mut workspace: WorkspaceDescriptor =
             serde_json::from_str(&fixture("workspace_descriptor.json")).unwrap();
-        workspace.project_id = "p3".to_owned();
+        workspace.project_id = "p3".into();
         let infos = project_infos("srv_1", &projects, [&workspace]);
         let keys: Vec<_> = infos.iter().map(|info| info.view_key.as_str()).collect();
         assert_eq!(

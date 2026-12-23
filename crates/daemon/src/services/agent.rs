@@ -2580,7 +2580,11 @@ impl AgentService {
         };
         let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
         let placement = match placement_for_record(inner, &record).await {
-            Ok(placement) => placement.map(|((project, _), _)| project),
+            Ok(Some((placement, _))) if placement.project.is_none() && ctx.hides_projectless() => {
+                send_fetch_agent_response(ctx, request_id, None, None, None).await;
+                return;
+            }
+            Ok(placement) => placement.and_then(|(placement, _)| placement.project),
             Err(error) => {
                 ctx.send_rpc_error(
                     request_id,
@@ -5992,24 +5996,30 @@ async fn resolve_workspace_for_create(
         }
         let checkout = observe_checkout(Path::new(&cwd), &inner.paseo_home);
         let now = iso8601_utc_now();
-        let project = get_or_create_active_project(
-            &inner.projects,
-            paseo_core::registry::ProjectAllocationInput {
-                root_path: cwd.clone(),
-                kind: if checkout.is_git {
-                    paseo_core::registry::ProjectKind::Git
-                } else {
-                    paseo_core::registry::ProjectKind::NonGit
+        let managed = paseo_core::managed_workspace::scope(&inner.paseo_home, &cwd);
+        let project_id = if managed.is_some() {
+            None
+        } else {
+            let project = get_or_create_active_project(
+                &inner.projects,
+                paseo_core::registry::ProjectAllocationInput {
+                    root_path: cwd.clone(),
+                    kind: if checkout.is_git {
+                        paseo_core::registry::ProjectKind::Git
+                    } else {
+                        paseo_core::registry::ProjectKind::NonGit
+                    },
+                    display_name: paseo_core::paths::last_path_segment(&cwd),
+                    project_key: None,
+                    timestamp: now.clone(),
                 },
-                display_name: paseo_core::paths::last_path_segment(&cwd),
-                project_key: None,
-                timestamp: now.clone(),
-            },
-        )
-        .map_err(io_error_message)?;
+            )
+            .map_err(io_error_message)?;
+            Some(project.project_id)
+        };
         let placement = initial_checkout_workspace_placement(&cwd, &checkout);
         let mut workspace = create_workspace_record(
-            project.project_id,
+            project_id,
             cwd.clone(),
             placement.kind,
             placement.display_name,
@@ -6020,6 +6030,8 @@ async fn resolve_workspace_for_create(
         workspace.base_branch = placement.base_branch;
         workspace.is_paseo_owned_worktree = placement.is_paseo_owned_worktree;
         workspace.main_repo_root = placement.main_repo_root;
+        workspace.is_paseo_owned_directory =
+            managed == Some(paseo_core::managed_workspace::Scope::Root);
         workspace.title = title.and_then(|title| {
             let title = title.trim().to_owned();
             (!title.is_empty()).then_some(title)
@@ -7103,8 +7115,49 @@ async fn load_agent_records(
         .map_err(|error| format!("agent storage task failed: {error}"))?
 }
 
+/// Where an agent runs, as directory filters read it.
+struct WorkspacePlacement {
+    /// `None` in a workspace without a project.
+    project: Option<paseo_protocol::ProjectPlacement>,
+    workspace_name: String,
+    branch: String,
+    background: bool,
+}
+
 // The ordinary subscription also receives updates for archived placements.
-type AgentPlacement = ((paseo_protocol::ProjectPlacement, bool), bool);
+type AgentPlacement = (WorkspacePlacement, bool);
+
+/// Whether clients that cannot show a workspace without a project must not hear about this
+/// agent. Reads nothing while no such client is connected.
+async fn hidden_from_older_clients(inner: &AgentServiceInner, agent_id: &str) -> bool {
+    let older_connected = {
+        let state = inner.state.lock().await;
+        let older = OutboundSender::hides_projectless;
+        state
+            .delivery_connections
+            .values()
+            .any(SessionContext::hides_projectless)
+            || state
+                .agent_event_connections
+                .values()
+                .any(|connection| older(&connection.outbound))
+            || state.observers.values().any(|o| older(&o.outbound))
+            || state.subscribers.values().any(|s| older(&s.outbound))
+    };
+    if !older_connected {
+        return false;
+    }
+    let (storage, workspaces) = (inner.storage.clone(), inner.workspaces.clone());
+    let agent_id = agent_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let workspace_id = storage.get(&agent_id).ok()??.workspace_id?;
+        Some(workspaces.get(&workspace_id).ok()??.project_id.is_none())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
 
 async fn placement_for_record(
     inner: Arc<AgentServiceInner>,
@@ -7121,20 +7174,24 @@ async fn placement_for_record(
         else {
             return Ok(None);
         };
-        let Some(project) = inner
+        let project = inner
             .projects
-            .get(&workspace.project_id)
-            .map_err(io_error_message)?
-        else {
+            .of_workspace(&workspace)
+            .map_err(io_error_message)?;
+        if workspace.project_id.is_some() && project.is_none() {
             return Ok(None);
-        };
+        }
         Ok(Some((
-            (
-                project_placement(&workspace, &project),
-                workspace.background,
-            ),
+            WorkspacePlacement {
+                project: project
+                    .as_ref()
+                    .map(|project| project_placement(&workspace, project)),
+                workspace_name: workspace_name(&workspace).to_owned(),
+                branch: workspace.branch.clone().unwrap_or_default(),
+                background: workspace.background,
+            },
             workspace.archived_at.as_option().is_none()
-                && project.archived_at.as_option().is_none(),
+                && project.is_none_or(|project| project.archived_at.as_option().is_none()),
         )))
     })
     .await
@@ -7186,14 +7243,21 @@ fn project_placement(
             .custom_name
             .clone()
             .unwrap_or_else(|| project.display_name.clone()),
-        workspace_name: OptionalNullable::Value(
-            workspace
-                .title
-                .clone()
-                .unwrap_or_else(|| workspace.display_name.clone()),
-        ),
+        workspace_name: OptionalNullable::Value(workspace_name(workspace).to_owned()),
         checkout,
     }
+}
+
+fn workspace_name(workspace: &WorkspaceRecord) -> &str {
+    workspace.title.as_ref().unwrap_or(&workspace.display_name)
+}
+
+/// The name and branch a search reads.
+fn workspace_names(workspace: &WorkspaceRecord) -> [&str; 2] {
+    [
+        workspace_name(workspace),
+        workspace.branch.as_deref().unwrap_or_default(),
+    ]
 }
 
 struct IdentifierResolution {
@@ -9460,12 +9524,15 @@ async fn deliver_agent_permission_event(
         }
         _ => return,
     };
+    let hidden = hidden_from_older_clients(&inner, agent_id).await;
     let (owned, implicit) = {
         let state = inner.state.lock().await;
         let mut delivered = HashSet::new();
         let mut owned = Vec::new();
         for (connection_id, ctx) in &state.delivery_connections {
-            if !agent_permission_event_allowed(agent_permission_event_access(ctx), &message) {
+            if !agent_permission_event_allowed(agent_permission_event_access(ctx), &message)
+                || (hidden && ctx.hides_projectless())
+            {
                 continue;
             }
             let subscriptions = ctx.event_deliveries(category);
@@ -9477,7 +9544,9 @@ async fn deliver_agent_permission_event(
                 owned.push((sender, ctx.owned_frame_tag(&response_id)));
             }
         }
-        let implicit = agent_permission_event_recipients(&state, agent_id, &message, &delivered);
+        let mut implicit =
+            agent_permission_event_recipients(&state, agent_id, &message, &delivered);
+        implicit.retain(|outbound| !(hidden && outbound.hides_projectless()));
         (owned, implicit)
     };
     for (outbound, subscription_id) in owned {
@@ -10565,10 +10634,10 @@ async fn broadcast_directory_update(
         }) && placement.is_some_and(|(_, active)| *active);
         let placement = placement.map(|(placement, _)| placement);
         let sequence = match (current, placement) {
-            (Some(agent), Some((project, _))) if active => {
+            (Some(agent), Some(WorkspacePlacement { project, .. })) if active => {
                 agents.replace(&AgentDirectoryResponseEntry {
                     agent: agent.clone(),
-                    project: project.clone(),
+                    project: project.clone().into(),
                     search_score: None,
                     search_matches: None,
                     sync_seq: None,
@@ -10605,12 +10674,14 @@ async fn broadcast_directory_update(
             let payload = if let Some(snapshot) = current
                 && (generation.is_none() || active)
                 && subscriber_accepts(&subscriber.filter, snapshot, placement)
+                && !(subscriber.updates.hides_projectless()
+                    && placement.is_some_and(|placement| placement.project.is_none()))
             {
                 AgentUpdatePayload::Upsert {
                     subscription_id: Some(subscriber.response_id.clone()),
                     agent: Box::new(snapshot.clone()),
-                    project: match placement {
-                        Some((project, _)) => OptionalNullable::Value(project.clone()),
+                    project: match placement.and_then(|placement| placement.project.as_ref()) {
+                        Some(project) => OptionalNullable::Value(project.clone()),
                         None => OptionalNullable::Null,
                     },
                     generation,
@@ -13563,7 +13634,7 @@ mod tests {
             .list_all()
             .expect("list workspaces")
             .into_iter()
-            .find(|workspace| workspace.project_id == project.project_id)
+            .find(|workspace| workspace.project_id.as_ref() == Some(&project.project_id))
         {
             Some(workspace) => workspace.workspace_id,
             None => {

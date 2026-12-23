@@ -260,13 +260,16 @@ pub(super) async fn deliver(inner: &AgentServiceInner, id: &str, message: Sessio
         }
         _ => return,
     };
+    let hidden = hidden_from_older_clients(inner, id).await;
     let mut deliveries = Vec::new();
     let state = inner.state.lock().await;
     if state.live.get(id).is_some_and(|live| live.internal) {
         return;
     }
     for ctx in state.delivery_connections.values() {
-        if !ctx.has_any_permission(&[paseo_protocol::DaemonPermission::WorkspaceRead]) {
+        if !ctx.has_any_permission(&[paseo_protocol::DaemonPermission::WorkspaceRead])
+            || (hidden && ctx.hides_projectless())
+        {
             continue;
         }
         for (sender, response_id) in ctx.event_deliveries(category) {

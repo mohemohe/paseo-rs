@@ -33,7 +33,7 @@ pub(crate) struct Target<'a> {
 }
 
 struct Allocation {
-    project_id: String,
+    project_id: Option<String>,
     previous: Option<ProjectRecord>,
 }
 
@@ -70,13 +70,14 @@ pub(crate) async fn resolve<'a>(
                     .map_err(|e| e.to_string())?
                     .filter(|w| requested.is_none() || w.archived_at.as_option().is_none())
                     .ok_or_else(|| format!("Workspace not found: {id}"))?;
-                let project_id = &workspace.project_id;
-                inner
-                    .projects
-                    .get(project_id)
-                    .map_err(|e| e.to_string())?
-                    .filter(|p| p.archived_at.as_option().is_none())
-                    .ok_or_else(|| format!("Project not found: {project_id}"))?;
+                if let Some(project_id) = &workspace.project_id {
+                    inner
+                        .projects
+                        .get(project_id)
+                        .map_err(|e| e.to_string())?
+                        .filter(|p| p.archived_at.as_option().is_none())
+                        .ok_or_else(|| format!("Project not found: {project_id}"))?;
+                }
                 if normalize_path_for_identity(&workspace.cwd) != normalize_path_for_identity(&cwd)
                 {
                     return Err(format!("Import cwd does not match workspace: {id}"));
@@ -128,7 +129,7 @@ pub(crate) async fn resolve<'a>(
             let (workspace, _) = provision_directory_workspace(
                 &inner,
                 &cwd,
-                existing.as_ref().map(|w| w.project_id.as_str()),
+                existing.as_ref().and_then(|w| w.project_id.as_deref()),
                 None,
                 None,
                 WorkspaceInheritance {
@@ -142,7 +143,7 @@ pub(crate) async fn resolve<'a>(
             let allocation = Allocation {
                 previous: projects
                     .into_iter()
-                    .find(|p| p.project_id == workspace.project_id),
+                    .find(|p| Some(&p.project_id) == workspace.project_id.as_ref()),
                 project_id: workspace.project_id,
             };
             Ok((id, cwd, creation, Some(allocation), None, Vec::new()))
@@ -251,11 +252,14 @@ impl Target<'_> {
 impl Allocation {
     fn rollback(self, inner: &WorkspaceServiceInner, id: &str) -> io::Result<()> {
         inner.workspaces.remove(id)?;
+        let Some(project_id) = &self.project_id else {
+            return Ok(());
+        };
         if inner
             .workspaces
             .list_active()?
             .iter()
-            .any(|w| w.project_id == self.project_id)
+            .any(|w| w.project_id.as_ref() == Some(project_id))
         {
             return Ok(());
         }
@@ -264,7 +268,7 @@ impl Allocation {
                 inner.projects.upsert(previous)?
             }
             None => {
-                inner.projects.remove(&self.project_id)?;
+                inner.projects.remove(project_id)?;
             }
             _ => {}
         }
@@ -402,7 +406,7 @@ mod tests {
         let workspaces = WorkspaceRegistry::new(home.path().join("workspaces.json"));
         let stamp = iso8601_utc_now();
         let mut workspace = create_workspace_record(
-            "project".into(),
+            "project".to_owned(),
             "/repo".into(),
             WorkspaceKind::Directory,
             "repo".into(),

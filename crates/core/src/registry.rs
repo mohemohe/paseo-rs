@@ -90,6 +90,11 @@ fn optional_nonempty_string<'de, D: Deserializer<'de>>(
     Ok(value)
 }
 
+/// Unlike a plain `Option`, the field must be present.
+fn nullable_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceRecord {
@@ -100,7 +105,9 @@ pub struct WorkspaceRecord {
     )]
     pub parent_workspace_id: Option<String>,
     pub workspace_id: String,
-    pub project_id: String,
+    /// Null for a workspace without a project, which lives in a directory of its own.
+    #[serde(deserialize_with = "nullable_string")]
+    pub project_id: Option<String>,
     pub cwd: String,
     pub kind: WorkspaceKind,
     pub display_name: String,
@@ -120,6 +127,9 @@ pub struct WorkspaceRecord {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub is_paseo_owned_worktree: bool,
+    /// Paseo created `cwd` under `<PASEO_HOME>/workspaces`, and an archive disposes of it.
+    #[serde(default)]
+    pub is_paseo_owned_directory: bool,
     #[serde(default)]
     pub main_repo_root: Option<String>,
     #[serde(
@@ -254,6 +264,8 @@ impl<T> Default for Cache<T> {
 /// concurrently is preserved rather than overwritten.
 pub struct FileBackedRegistry<T> {
     path: PathBuf,
+    /// Copied to `path` while that does not exist.
+    legacy: Option<PathBuf>,
     state: Arc<Mutex<Cache<T>>>,
 }
 
@@ -261,6 +273,7 @@ impl<T> Clone for FileBackedRegistry<T> {
     fn clone(&self) -> Self {
         Self {
             path: self.path.clone(),
+            legacy: self.legacy.clone(),
             state: self.state.clone(),
         }
     }
@@ -282,8 +295,15 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            legacy: None,
             state: Arc::new(Mutex::new(Cache::default())),
         }
+    }
+
+    /// Starts from the records of `legacy` while `path` does not exist.
+    pub fn migrating_from(mut self, legacy: impl Into<PathBuf>) -> Self {
+        self.legacy = Some(legacy.into());
+        self
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -291,7 +311,7 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
     }
 
     pub fn exists_on_disk(&self) -> bool {
-        self.path.exists()
+        self.path.exists() || self.legacy.as_ref().is_some_and(|path| path.exists())
     }
 
     fn lock(&self) -> MutexGuard<'_, Cache<T>> {
@@ -303,20 +323,33 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
         if state.loaded {
             return Ok(());
         }
-        let Some(bytes) = read_disk_baseline(&self.path)? else {
-            state.loaded = true;
-            return Ok(());
-        };
-        let text = std::str::from_utf8(&bytes).map_err(|error| {
+        if let Some(bytes) = read_disk_baseline(&self.path)? {
+            let (order, records) = Self::parse(&self.path, &bytes)?;
+            state.baseline = Some(bytes);
+            state.order = order;
+            state.records = records;
+        } else if let Some(legacy) = &self.legacy
+            && let Some(bytes) = read_disk_baseline(legacy)?
+        {
+            let (order, records) = Self::parse(legacy, &bytes)?;
+            self.persist_staged(&mut state, order, records)?;
+        }
+        state.loaded = true;
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse(path: &Path, bytes: &[u8]) -> io::Result<(Vec<String>, HashMap<String, T>)> {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
             io_invalid(format!(
                 "invalid registry UTF-8 in {}: {error}",
-                self.path.display()
+                path.display()
             ))
         })?;
         let values: Vec<Value> = serde_json::from_str(text).map_err(|error| {
             io_invalid(format!(
                 "invalid registry JSON in {}: {error}",
-                self.path.display()
+                path.display()
             ))
         })?;
         let mut order = Vec::new();
@@ -325,7 +358,7 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
             let record: T = serde_json::from_value(value).map_err(|error| {
                 io_invalid(format!(
                     "invalid registry record in {}: {error}",
-                    self.path.display()
+                    path.display()
                 ))
             })?;
             record.validate().map_err(io_invalid)?;
@@ -335,11 +368,7 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
             }
             records.insert(id, record);
         }
-        state.baseline = Some(bytes);
-        state.order = order;
-        state.records = records;
-        state.loaded = true;
-        Ok(())
+        Ok((order, records))
     }
 
     fn ensure(&self) -> io::Result<()> {
@@ -570,6 +599,9 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
 pub struct RegistryPaths {
     pub projects_file: PathBuf,
     pub workspaces_file: PathBuf,
+    /// What daemons before upstream 0.22 use. They drop the whole file over a record without a
+    /// project, so it is copied to `workspaces_file` once and never read or written again.
+    pub legacy_workspaces_file: PathBuf,
 }
 
 impl RegistryPaths {
@@ -577,13 +609,20 @@ impl RegistryPaths {
         let root = paseo_home.into().join("projects");
         Self {
             projects_file: root.join("projects.json"),
-            workspaces_file: root.join("workspaces.json"),
+            workspaces_file: root.join("workspaces.v2.json"),
+            legacy_workspaces_file: root.join("workspaces.json"),
         }
     }
 }
 
 pub type ProjectRegistry = FileBackedRegistry<ProjectRecord>;
 pub type WorkspaceRegistry = FileBackedRegistry<WorkspaceRecord>;
+
+impl RegistryPaths {
+    pub fn workspace_registry(self) -> WorkspaceRegistry {
+        WorkspaceRegistry::new(self.workspaces_file).migrating_from(self.legacy_workspaces_file)
+    }
+}
 
 /// Keep new workspace and agent registrations out of a checkout during Git
 /// removal without holding the registry mutex while running Git.
@@ -595,6 +634,16 @@ pub struct CheckoutRemoval<'a> {
 impl Drop for CheckoutRemoval<'_> {
     fn drop(&mut self) {
         self.registry.lock().removing.remove(&self.root);
+    }
+}
+
+impl ProjectRegistry {
+    /// None as well for a workspace without a project.
+    pub fn of_workspace(&self, workspace: &WorkspaceRecord) -> io::Result<Option<ProjectRecord>> {
+        match &workspace.project_id {
+            Some(id) => self.get(id),
+            None => Ok(None),
+        }
     }
 }
 
@@ -872,7 +921,7 @@ pub fn get_or_create_active_project(
 }
 
 pub fn create_workspace_record(
-    project_id: String,
+    project_id: impl Into<Option<String>>,
     cwd: String,
     kind: WorkspaceKind,
     display_name: String,
@@ -881,7 +930,7 @@ pub fn create_workspace_record(
     WorkspaceRecord {
         parent_workspace_id: None,
         workspace_id: generate_workspace_id(),
-        project_id,
+        project_id: project_id.into(),
         cwd,
         kind,
         display_name,
@@ -891,6 +940,7 @@ pub fn create_workspace_record(
         worktree_root: None,
         base_branch: None,
         is_paseo_owned_worktree: false,
+        is_paseo_owned_directory: false,
         main_repo_root: None,
         worktree_manager_plugin_id: None,
         created_at: now.clone(),
@@ -916,7 +966,7 @@ mod tests {
 
     fn workspace() -> WorkspaceRecord {
         create_workspace_record(
-            "prj_0123456789abcdef".into(),
+            "prj_0123456789abcdef".to_owned(),
             "/repo".into(),
             WorkspaceKind::Directory,
             "repo".into(),

@@ -269,7 +269,22 @@ pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
         .or_else(|| groups.projects.first().map(|group| group.project()))
 }
 
+/// What the New workspace form takes to start without a project.
+pub(crate) fn no_project() -> ProjectInfo {
+    ProjectInfo {
+        non_git: true,
+        ..ProjectInfo::default()
+    }
+}
+
+pub(crate) fn supports_no_project(state: &State) -> bool {
+    state.host_supports(paseo_protocol::PROJECTLESS_WORKSPACES_FEATURE)
+}
+
 fn project_of(workspace: &Workspace) -> ProjectInfo {
+    if workspace.project_id.is_empty() && workspace.project_root_path.is_empty() {
+        return no_project();
+    }
     ProjectInfo {
         id: sidebar_model::project_key(workspace),
         name: workspace.project_name.clone(),
@@ -288,6 +303,9 @@ fn project_of(workspace: &Workspace) -> ProjectInfo {
 pub(crate) fn new_workspace(state: &mut State) {
     match current_project(state) {
         Some(project) => new_workspace_in(state, project),
+        None if supports_no_project(state) && state.initial_project.is_none() => {
+            new_workspace_in(state, no_project());
+        }
         None => add_project(state),
     }
 }

@@ -117,6 +117,7 @@ async fn ls_across_directories_with_filters_and_archive() {
             "background",
             "backgroundWork",
             "labels",
+            "waitingOn",
             "workspaceId"
         ])
     );

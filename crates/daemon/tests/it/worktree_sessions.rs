@@ -321,7 +321,7 @@ async fn worktree_workspace_hosts_claude_session_in_worktree() {
     );
 
     let workspace_id = workspace["id"].as_str().expect("workspace id").to_owned();
-    let registry = read_registry(home.path(), "workspaces.json");
+    let registry = read_registry(home.path(), "workspaces.v2.json");
     let record = registry
         .iter()
         .find(|record| record["workspaceId"] == json!(workspace_id))
@@ -430,7 +430,7 @@ async fn agent_worktree_target_creates_worktree_and_starts_claude_in_it() {
         .expect("agent id")
         .to_owned();
 
-    let workspaces = read_registry(home.path(), "workspaces.json");
+    let workspaces = read_registry(home.path(), "workspaces.v2.json");
     let workspace = workspaces
         .iter()
         .find(|record| record["cwd"] == json!(expected))
@@ -478,7 +478,7 @@ async fn worktree_source_outside_git_leaves_no_worktree_or_registry_entry() {
         Some("unknown")
     );
     assert!(worktrees_under(home.path()).is_empty());
-    assert!(read_registry(home.path(), "workspaces.json").is_empty());
+    assert!(read_registry(home.path(), "workspaces.v2.json").is_empty());
     assert!(read_registry(home.path(), "projects.json").is_empty());
 
     shutdown_cleanly(handle).await;
@@ -509,7 +509,7 @@ async fn unknown_checkout_branch_rolls_back_without_registry_entry() {
         "checking out a missing branch should fail: {response}"
     );
     assert!(worktrees_under(home.path()).is_empty());
-    assert!(read_registry(home.path(), "workspaces.json").is_empty());
+    assert!(read_registry(home.path(), "workspaces.v2.json").is_empty());
     assert_eq!(
         git(repo.path(), &["worktree", "list", "--porcelain"])
             .lines()
@@ -565,7 +565,7 @@ async fn failed_agent_launch_removes_created_worktree() {
         1,
         "the removed worktree should be unregistered from git"
     );
-    let workspaces = read_registry(home.path(), "workspaces.json");
+    let workspaces = read_registry(home.path(), "workspaces.v2.json");
     assert!(
         workspaces
             .iter()
@@ -613,7 +613,7 @@ async fn change_request_sources_report_missing_github_cli() {
     let created = receive_response(&mut client, "agent.create.response", "create-pr-agent").await;
     assert_eq!(created["payload"]["error"], expected, "{created}");
     assert!(worktrees_under(home.path()).is_empty());
-    assert!(read_registry(home.path(), "workspaces.json").is_empty());
+    assert!(read_registry(home.path(), "workspaces.v2.json").is_empty());
 
     shutdown_cleanly(handle).await;
 }
@@ -803,7 +803,7 @@ async fn requester_disconnect_does_not_strand_worktree_agent_creation() {
         Path::new(&expected).is_dir(),
         "the agent keeps its worktree"
     );
-    let workspaces = read_registry(home.path(), "workspaces.json");
+    let workspaces = read_registry(home.path(), "workspaces.v2.json");
     assert!(
         workspaces
             .iter()

@@ -114,28 +114,30 @@ pub(crate) fn describe_workspace_record(
     } else {
         None
     };
-    let project_kind = project
-        .map(|record| map_project_kind(record.kind))
-        .unwrap_or(ProjectKind::NonGit);
+    let project_id = workspace.project_id.as_ref();
     let labels = workspace.labels.clone().filter(|labels| !labels.is_empty());
     WorkspaceDescriptor {
         parent_workspace_id: workspace.parent_workspace_id.clone(),
         id: workspace.workspace_id.clone(),
-        project_id: workspace.project_id.clone(),
+        project_id: project_id.cloned().into(),
         project_display_name: project
             .map(resolve_project_display_name)
-            .unwrap_or_else(|| workspace.project_id.clone()),
+            .or(project_id.cloned())
+            .into(),
         project_custom_name: optional_nullable(project.and_then(|p| p.custom_name.clone())),
         project_custom_icon_revision: optional_nullable(
             project.and_then(|p| p.custom_icon_revision.clone()),
         ),
         project_root_path: project
             .map(|p| p.root_path.clone())
-            .unwrap_or_else(|| workspace.cwd.clone()),
+            .or(project_id.map(|_| workspace.cwd.clone()))
+            .into(),
         workspace_directory: workspace.cwd.clone(),
         setup_status: optional_nullable(setup_status),
         worktree_slug,
-        project_kind,
+        project_kind: project_id
+            .map(|_| project.map_or(ProjectKind::NonGit, |p| map_project_kind(p.kind)))
+            .into(),
         workspace_kind: map_workspace_kind(workspace.kind),
         name: resolve_workspace_display_name(workspace),
         title: optional_nullable(workspace.title.clone()),

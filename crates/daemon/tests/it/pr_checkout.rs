@@ -204,7 +204,7 @@ echo '{mr}'
         assert_eq!(meta["untrustedSource"], expected);
         let id = &reply["workspace"]["id"];
         let records: Vec<Value> = serde_json::from_slice(
-            &fs::read(self.root.path().join("home/projects/workspaces.json")).unwrap(),
+            &fs::read(self.root.path().join("home/projects/workspaces.v2.json")).unwrap(),
         )
         .unwrap();
         let record = records.iter().find(|r| r["workspaceId"] == *id).unwrap();
@@ -467,7 +467,8 @@ async fn fork_checkout_blocks_automation_until_approved_after_restart() {
     assert!(path.join("setup-marker").exists());
     assert!(metadata(path).get("untrustedSource").is_none());
     let records: Vec<Value> =
-        serde_json::from_slice(&fs::read(home.join("projects/workspaces.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(home.join("projects/workspaces.v2.json")).unwrap())
+            .unwrap();
     let record = records.iter().find(|r| r["workspaceId"] == *id).unwrap();
     assert!(record.get("untrustedSource").is_none());
     daemon.shutdown().await.unwrap();
@@ -680,7 +681,7 @@ async fn ordinary_checkout_and_branch_off_inherit_fork_block() {
         assert_eq!(reply["setupSkippedReason"], fork["setupSkippedReason"]);
         let id = &reply["workspace"]["id"];
         let records: Vec<Value> = serde_json::from_slice(
-            &fs::read(f.root.path().join("home/projects/workspaces.json")).unwrap(),
+            &fs::read(f.root.path().join("home/projects/workspaces.v2.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -783,7 +784,7 @@ async fn approval_shares_one_run_with_active_blocked_siblings() {
 
     // Seed multiple registry records pointing at the same durable fork checkout.
     let home = f.root.path().join("home");
-    let file = home.join("projects/workspaces.json");
+    let file = home.join("projects/workspaces.v2.json");
     let mut records: Vec<Value> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     let mut sibling = records
         .iter()

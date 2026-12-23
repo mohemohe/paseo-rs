@@ -120,7 +120,7 @@ async fn registered_checkout_remains_owned_after_root_change() {
         )
         .await;
     let records: Vec<Value> =
-        serde_json::from_slice(&fs::read(home.path().join("projects/workspaces.json")).unwrap())
+        serde_json::from_slice(&fs::read(home.path().join("projects/workspaces.v2.json")).unwrap())
             .unwrap();
     let record = records
         .iter()
@@ -164,7 +164,7 @@ async fn worktree_scope_archives_both_workspaces_sharing_the_checkout() {
     assert_eq!(reply["removedDirectory"], true, "{reply}");
     assert!(!path.exists());
     let records: Vec<Value> =
-        serde_json::from_slice(&fs::read(home.path().join("projects/workspaces.json")).unwrap())
+        serde_json::from_slice(&fs::read(home.path().join("projects/workspaces.v2.json")).unwrap())
             .unwrap();
     assert_eq!(records.len(), 2);
     assert!(

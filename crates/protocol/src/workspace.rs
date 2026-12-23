@@ -262,13 +262,14 @@ pub struct WorkspaceDescriptor {
     )]
     pub parent_workspace_id: Option<String>,
     pub id: String,
-    pub project_id: String,
-    pub project_display_name: String,
+    /// Null for a workspace without a project, along with the other project fields.
+    pub project_id: RequiredNullable<String>,
+    pub project_display_name: RequiredNullable<String>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub project_custom_name: OptionalNullable<String>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub project_custom_icon_revision: OptionalNullable<String>,
-    pub project_root_path: String,
+    pub project_root_path: RequiredNullable<String>,
     pub workspace_directory: String,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub setup_status: OptionalNullable<String>,
@@ -278,7 +279,7 @@ pub struct WorkspaceDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub worktree_slug: Option<String>,
-    pub project_kind: ProjectKind,
+    pub project_kind: RequiredNullable<ProjectKind>,
     pub workspace_kind: WorkspaceKind,
     pub name: String,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
@@ -387,20 +388,20 @@ struct WorkspaceDescriptorWire {
     #[serde(default, deserialize_with = "opt")]
     parent_workspace_id: Option<String>,
     id: String,
-    project_id: String,
-    project_display_name: String,
+    project_id: RequiredNullable<String>,
+    project_display_name: RequiredNullable<String>,
     #[serde(default)]
     project_custom_name: OptionalNullable<String>,
     #[serde(default)]
     project_custom_icon_revision: OptionalNullable<String>,
-    project_root_path: String,
+    project_root_path: RequiredNullable<String>,
     #[serde(default, deserialize_with = "opt")]
     workspace_directory: Option<String>,
     #[serde(default)]
     setup_status: OptionalNullable<String>,
     #[serde(default, deserialize_with = "opt")]
     worktree_slug: Option<String>,
-    project_kind: ProjectKind,
+    project_kind: RequiredNullable<ProjectKind>,
     workspace_kind: WorkspaceKind,
     name: String,
     #[serde(default)]
@@ -458,7 +459,8 @@ impl<'de> Deserialize<'de> for WorkspaceDescriptor {
         let w = WorkspaceDescriptorWire::deserialize(deserializer)?;
         let workspace_directory = w
             .workspace_directory
-            .unwrap_or_else(|| w.project_root_path.clone());
+            .or_else(|| w.project_root_path.0.clone())
+            .unwrap_or_default();
         Ok(Self {
             parent_workspace_id: w.parent_workspace_id,
             id: w.id,
@@ -551,6 +553,9 @@ pub enum WorkspaceCreateSource {
         )]
         project_id: Option<String>,
     },
+    /// The daemon creates `<PASEO_HOME>/workspaces/<workspaceId>` for it.
+    #[serde(rename = "managed_directory")]
+    ManagedDirectory {},
     #[serde(rename = "worktree")]
     Worktree {
         #[serde(

@@ -1152,7 +1152,10 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
         "the separate client identity should be stored in the temporary home"
     );
     assert!(
-        home_path.join("projects").join("workspaces.json").is_file(),
+        home_path
+            .join("projects")
+            .join("workspaces.v2.json")
+            .is_file(),
         "workspace state should be persisted in the temporary home"
     );
     assert!(

@@ -40,21 +40,17 @@ impl DirectoryState {
         for workspace in self
             .workspaces
             .values_mut()
-            .filter(|w| w.project_id == project.project_id)
+            .filter(|w| w.project_id.as_option() == Some(&project.project_id))
         {
-            workspace
-                .project_display_name
-                .clone_from(&project.project_display_name);
+            workspace.project_display_name = Some(project.project_display_name.clone()).into();
             workspace
                 .project_custom_name
                 .clone_from(&project.project_custom_name);
             workspace
                 .project_custom_icon_revision
                 .clone_from(&project.project_custom_icon_revision);
-            workspace
-                .project_root_path
-                .clone_from(&project.project_root_path);
-            workspace.project_kind = project.project_kind;
+            workspace.project_root_path = Some(project.project_root_path.clone()).into();
+            workspace.project_kind = Some(project.project_kind).into();
             changed = true;
         }
         self.projects

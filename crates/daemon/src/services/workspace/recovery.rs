@@ -41,18 +41,26 @@ impl WorkspaceService {
             );
         }
         let projects = self.inner.projects.clone();
-        let project_id = record.project_id.clone();
-        let cwd = record.cwd.clone();
-        let source = record.main_repo_root.clone();
-        let Ok(Some((existing, has_source))) = tokio::task::spawn_blocking(move || {
-            let project = projects.get(&project_id).ok()??;
-            let existing = Path::new(&cwd).is_dir();
-            Some((
-                existing,
-                existing || Path::new(source.as_deref().unwrap_or(&project.root_path)).is_dir(),
-            ))
-        })
-        .await
+        let workspace = record.clone();
+        let home = self.inner.paseo_home.clone();
+        let Ok(Some((existing, recreatable, has_source))) =
+            tokio::task::spawn_blocking(move || {
+                let project = projects.of_workspace(&workspace).ok()?;
+                if workspace.project_id.is_some() && project.is_none() {
+                    return None;
+                }
+                let source = workspace
+                    .main_repo_root
+                    .or(project.map(|project| project.root_path));
+                Some((
+                    Path::new(&workspace.cwd).is_dir(),
+                    workspace.is_paseo_owned_directory
+                        && paseo_core::managed_workspace::owned_root(&home, &workspace.cwd)
+                            .is_some(),
+                    source.is_some_and(|source| Path::new(&source).is_dir()),
+                ))
+            })
+            .await
         else {
             return unavailable(
                 "project_not_found",
@@ -61,6 +69,8 @@ impl WorkspaceService {
         };
         let action = if existing {
             "unarchive"
+        } else if recreatable {
+            "recreate_directory"
         } else {
             if record.kind != WorkspaceKind::Worktree {
                 return unavailable(
@@ -172,8 +182,12 @@ fn list_archives(
         let Some(at) = ws.archived_at.as_option() else {
             continue;
         };
-        let Some(project) = projects.get(&ws.project_id) else {
-            continue;
+        let project = match &ws.project_id {
+            Some(id) => match projects.get(id) {
+                Some(name) => Some(name.clone()),
+                None => continue,
+            },
+            None => None,
         };
         if (ws.background && !request.include_background.unwrap_or(false))
             || request
@@ -222,7 +236,7 @@ fn list_archives(
         let name = resolve_workspace_display_name(&ws);
         let fields = [
             name.as_str(),
-            project.as_str(),
+            project.as_deref().unwrap_or_default(),
             ws.branch.as_deref().unwrap_or_default(),
         ];
         let remaining: Vec<_> = query
@@ -262,8 +276,8 @@ fn list_archives(
         }
         result.workspaces.push(ArchivedWorkspacePayload {
             workspace_id: ws.workspace_id,
-            project_id: ws.project_id,
-            project_name: project.clone(),
+            project_id: ws.project_id.into(),
+            project_name: project.into(),
             name,
             branch: ws.branch.into(),
             archived_at,

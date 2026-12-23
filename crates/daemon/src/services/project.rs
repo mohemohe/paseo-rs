@@ -70,7 +70,10 @@ impl WorkspaceService {
             return;
         };
         let publisher = self.update_publisher();
-        for workspace in workspaces.into_iter().filter(|ws| ws.project_id == id) {
+        for workspace in workspaces
+            .into_iter()
+            .filter(|ws| ws.project_id.as_ref() == Some(&id))
+        {
             publisher
                 .publish_agent_status(&workspace.workspace_id)
                 .await;

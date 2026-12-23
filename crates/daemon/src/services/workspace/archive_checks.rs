@@ -93,6 +93,19 @@ impl WorkspaceService {
                     .unwrap_or_else(|error| vec![check_failed(error)]);
                 let mut checked = HashSet::new();
                 for record in &records {
+                    match backing::managed_root(
+                        &inner.paseo_home,
+                        &inner.workspaces,
+                        record,
+                        &removing,
+                    ) {
+                        Ok(Some(root)) => match directory_entries(root) {
+                            Ok(warning) => warnings.extend(warning),
+                            Err(error) => warnings.push(check_failed(error)),
+                        },
+                        Ok(None) => {}
+                        Err(error) => warnings.push(check_failed(error)),
+                    }
                     match backing::disposable_root(
                         &inner.paseo_home,
                         &inner.workspaces,
@@ -172,6 +185,24 @@ fn running_agents(
         message,
         json!({"count": count}),
     )])
+}
+
+/// Upstream `ManagedDirectoryBacking.inspectDisposal`.
+fn directory_entries(root: &Path) -> io::Result<Option<WorkspaceArchiveWarning>> {
+    let entries = match std::fs::read_dir(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?.count(),
+    };
+    let items = match entries {
+        0 => return Ok(None),
+        1 => "1 item".to_owned(),
+        _ => format!("{entries} items"),
+    };
+    Ok(Some(warning(
+        "directory.not_empty",
+        format!("This workspace's folder contains {items} that will be permanently deleted."),
+        json!({"entries": entries}),
+    )))
 }
 
 /// Upstream `inspectWorktreeUncommittedChanges`.

@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use paseo_core::agent_storage::AgentStorage;
 use paseo_core::get_pid_lock_info;
+use paseo_core::managed_workspace;
 use paseo_core::registry::{
     CheckoutPlacementInput, ProjectAllocationInput, ProjectRecord, ProjectRegistry,
     WorkspaceRecord, WorkspaceRegistry, apply_metadata_patch, create_workspace_record,
@@ -830,7 +831,9 @@ async fn broadcast_created(
     ctx: &SessionContext,
     descriptor: &WorkspaceDescriptor,
 ) {
-    announce_project(inner, &descriptor.project_id).await;
+    if let Some(id) = descriptor.project_id.as_option() {
+        announce_project(inner, id).await;
+    }
     let creator_has_subscription =
         fan_out_upsert(inner, descriptor, Some(ctx.connection_id())).await;
     if !creator_has_subscription && descriptor.background != Some(true) {
@@ -927,9 +930,9 @@ async fn fan_out_upsert(
         for (id, visible) in visibility {
             if let Some(subscriber) = guard.get_mut(&id) {
                 if visible {
-                    subscriber
-                        .visible_empty_projects
-                        .remove(&descriptor.project_id);
+                    if let Some(id) = descriptor.project_id.as_option() {
+                        subscriber.visible_empty_projects.remove(id);
+                    }
                     subscriber.delivered.insert(descriptor.id.clone());
                 } else {
                     subscriber.delivered.remove(&descriptor.id);
@@ -1103,7 +1106,9 @@ impl WorkspaceUpdatePublisher {
             if let Some(ctx) = creator {
                 broadcast_created(&self.inner, ctx, &descriptor).await;
             } else {
-                announce_project(&self.inner, &descriptor.project_id).await;
+                if let Some(id) = descriptor.project_id.as_option() {
+                    announce_project(&self.inner, id).await;
+                }
                 fan_out_upsert(&self.inner, &descriptor, None).await;
             }
         }
@@ -1120,7 +1125,7 @@ impl WorkspaceUpdatePublisher {
             if workspace.archived_at.as_option().is_some() {
                 return Ok(None);
             }
-            let project = inner.projects.get(&workspace.project_id)?;
+            let project = inner.projects.of_workspace(&workspace)?;
             if project
                 .as_ref()
                 .is_some_and(|p| p.archived_at.as_option().is_some())
@@ -1148,6 +1153,8 @@ async fn release_failed_subscription(ctx: &SessionContext, subscription_id: Opti
         release().await;
     }
 }
+
+const MANAGED_WORKSPACE_NAME: &str = "New workspace";
 
 fn validate_create_request(payload: &WorkspaceCreateRequestPayload) -> Option<CreateError> {
     if payload.internal == Some(true) {
@@ -1221,7 +1228,9 @@ impl<'a> WorkspaceFilter<'a> {
     // A visible row has no match class when the request has no search text.
     fn evaluate(&self, row: &WorkspaceDescriptor) -> Option<Option<MatchClass>> {
         if (row.background == Some(true) && !self.include_background && self.exact_id != row.id)
-            || self.project_id.is_some_and(|id| id != row.project_id)
+            || self
+                .project_id
+                .is_some_and(|id| row.project_id.as_option().map(String::as_str) != Some(id))
             || self
                 .cwd
                 .as_deref()
@@ -1243,18 +1252,14 @@ impl<'a> WorkspaceFilter<'a> {
                 }
             }
         }
-        let fields = [
-            &row.name,
-            &row.project_display_name,
-            &row.project_id,
-            &row.workspace_directory,
-            &row.id,
-        ]
-        .into_iter()
-        .chain(row.title.as_value())
-        .chain(row.branch.as_value())
-        .chain(row.labels.iter().flatten())
-        .chain(&metadata);
+        let fields = [&row.name, &row.workspace_directory, &row.id]
+            .into_iter()
+            .chain(row.project_display_name.as_option())
+            .chain(row.project_id.as_option())
+            .chain(row.title.as_value())
+            .chain(row.branch.as_value())
+            .chain(row.labels.iter().flatten())
+            .chain(&metadata);
         query.match_fields(fields.map(String::as_str)).map(Some)
     }
 }
@@ -1680,7 +1685,7 @@ fn run_create_flow_with_pr(
     let payload = &*payload;
     let directory_cwd = match &payload.source {
         WorkspaceCreateSource::Directory { path, .. } => Some(resolve_directory_path(path)),
-        WorkspaceCreateSource::Worktree { .. } => None,
+        WorkspaceCreateSource::Worktree { .. } | WorkspaceCreateSource::ManagedDirectory {} => None,
     };
     if provision_error.is_none()
         && let Some(cwd) = &directory_cwd
@@ -1708,6 +1713,17 @@ fn run_create_flow_with_pr(
                     &workspace_id,
                 )
                 .map(|records| (records, publication))
+            }
+            (None, WorkspaceCreateSource::ManagedDirectory {}, _) => {
+                let publication = inner.operation_lock.clone().blocking_lock_owned();
+                provision_managed_workspace(
+                    inner,
+                    workspace_title(payload).as_deref(),
+                    payload.metadata.as_ref(),
+                    inheritance,
+                    &workspace_id,
+                )
+                .map(|record| ((record, None), publication))
             }
             _ => {
                 let request =
@@ -1928,6 +1944,64 @@ fn normalize_lexically(path: &Path) -> String {
     output.to_string_lossy().into_owned()
 }
 
+/// Upstream `createWorkspaceForManagedDirectory`: a workspace without a project, in a
+/// directory made for it.
+fn provision_managed_workspace(
+    inner: &WorkspaceServiceInner,
+    title: Option<&str>,
+    metadata: Option<&paseo_protocol::EntityMetadata>,
+    inheritance: WorkspaceInheritance,
+    workspace_id: &str,
+) -> Result<WorkspaceRecord, CreateError> {
+    let failed = |error: std::io::Error| CreateError::internal(error.to_string());
+    let cwd = managed_workspace::directory(&inner.paseo_home, workspace_id).map_err(failed)?;
+    let existed = cwd.is_dir();
+    std::fs::create_dir_all(&cwd).map_err(failed)?;
+    let mut record = create_workspace_record(
+        None,
+        cwd.to_string_lossy().into_owned(),
+        paseo_core::registry::WorkspaceKind::Directory,
+        MANAGED_WORKSPACE_NAME.to_owned(),
+        iso8601_utc_now(),
+    );
+    record.is_paseo_owned_directory = true;
+    let registered = register_workspace(inner, record, title, metadata, inheritance, workspace_id);
+    if registered.is_err() && !existed {
+        let _ = std::fs::remove_dir(&cwd);
+    }
+    registered
+}
+
+/// Fills in what a creation asked for, whatever the workspace is made of.
+fn register_workspace(
+    inner: &WorkspaceServiceInner,
+    mut record: WorkspaceRecord,
+    title: Option<&str>,
+    metadata: Option<&paseo_protocol::EntityMetadata>,
+    inheritance: WorkspaceInheritance,
+    workspace_id: &str,
+) -> Result<WorkspaceRecord, CreateError> {
+    record.workspace_id = workspace_id.to_owned();
+    record.title = title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    record.background = inheritance.background;
+    record.parent_workspace_id = inheritance.parent;
+    if let Some(metadata) = metadata {
+        let patch: paseo_core::registry::JsonObject = metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        apply_metadata_patch(&mut record.metadata, patch);
+    }
+    inner.workspaces.upsert(record.clone()).map_err(|error| {
+        CreateError::internal(format!("failed to update workspace registry: {error}"))
+    })?;
+    lifecycle::emit_workspace(&inner.paseo_home, "workspace.create.after", &record);
+    Ok(record)
+}
+
 fn provision_directory_workspace(
     inner: &WorkspaceServiceInner,
     cwd: &str,
@@ -1943,9 +2017,14 @@ fn provision_directory_workspace(
     };
     let checkout = git.checkout(path).ok();
     let is_git = checkout.is_some();
-    let is_paseo_owned = checkout.as_ref().is_some_and(|checkout| {
-        super::is_paseo_owned_worktree_path(&checkout.root_path, &inner.paseo_home)
-    });
+    let managed = project_id
+        .is_none()
+        .then(|| managed_workspace::scope(&inner.paseo_home, cwd))
+        .flatten();
+    let is_paseo_owned = managed.is_none()
+        && checkout.as_ref().is_some_and(|checkout| {
+            super::is_paseo_owned_worktree_path(&checkout.root_path, &inner.paseo_home)
+        });
 
     let placement_input = CheckoutPlacementInput {
         is_git,
@@ -1956,7 +2035,8 @@ fn provision_directory_workspace(
         is_paseo_owned_worktree: is_paseo_owned,
         main_repo_root: checkout
             .as_ref()
-            .and_then(|checkout| checkout.main_repo_root.clone()),
+            .and_then(|checkout| checkout.main_repo_root.clone())
+            .filter(|_| managed.is_none()),
     };
     let placement = initial_checkout_workspace_placement(cwd, &placement_input);
     let now = iso8601_utc_now();
@@ -1974,15 +2054,18 @@ fn provision_directory_workspace(
         .as_deref()
         .filter(|_| inheritance.inherit_worktree_project && is_paseo_owned);
     let project = match (project_id, inherited_root) {
-        (None, Some(root)) => worktree::resolve_source_project(
-            &inner.paseo_home,
-            &inner.projects,
-            &inner.workspaces,
-            None,
-            cwd,
-            root,
-        )
-        .map_err(|error| CreateError::internal(error.message))?,
+        (None, _) if managed.is_some() => None,
+        (None, Some(root)) => Some(
+            worktree::resolve_source_project(
+                &inner.paseo_home,
+                &inner.projects,
+                &inner.workspaces,
+                None,
+                cwd,
+                root,
+            )
+            .map_err(|error| CreateError::internal(error.message))?,
+        ),
         (Some(project_id), _) => {
             let existing = inner.projects.get(project_id).map_err(|error| {
                 CreateError::internal(format!("failed to read project registry: {error}"))
@@ -1999,53 +2082,51 @@ fn provision_directory_workspace(
                     "project_not_found",
                 ));
             }
-            refresh_project_kind(inner, project, project_kind, project_key.clone(), &now)?
+            Some(refresh_project_kind(
+                inner,
+                project,
+                project_kind,
+                project_key.clone(),
+                &now,
+            )?)
         }
-        (None, None) => get_or_create_active_project(
-            &inner.projects,
-            ProjectAllocationInput {
-                root_path: cwd.to_owned(),
-                kind: project_kind,
-                display_name: paseo_core::paths::last_path_segment(cwd),
-                project_key,
-                timestamp: now.clone(),
-            },
-        )
-        .map_err(|error| {
-            CreateError::internal(format!("failed to update project registry: {error}"))
-        })?,
+        (None, None) => Some(
+            get_or_create_active_project(
+                &inner.projects,
+                ProjectAllocationInput {
+                    root_path: cwd.to_owned(),
+                    kind: project_kind,
+                    display_name: paseo_core::paths::last_path_segment(cwd),
+                    project_key,
+                    timestamp: now.clone(),
+                },
+            )
+            .map_err(|error| {
+                CreateError::internal(format!("failed to update project registry: {error}"))
+            })?,
+        ),
     };
 
-    let trimmed_title = title.map(str::trim).filter(|value| !value.is_empty());
+    let is_managed_root = managed == Some(managed_workspace::Scope::Root);
     let mut record = create_workspace_record(
-        project.project_id.clone(),
+        project.as_ref().map(|project| project.project_id.clone()),
         placement.cwd.clone(),
         placement.kind,
-        placement.display_name.clone(),
+        if is_managed_root && !is_git {
+            MANAGED_WORKSPACE_NAME.to_owned()
+        } else {
+            placement.display_name.clone()
+        },
         now,
     );
-    record.workspace_id = workspace_id.to_owned();
+    record.is_paseo_owned_directory = is_managed_root;
     record.branch = placement.branch.clone();
     record.worktree_root = placement.worktree_root.clone();
     record.base_branch = placement.base_branch.clone();
     record.is_paseo_owned_worktree = placement.is_paseo_owned_worktree;
     record.main_repo_root = placement.main_repo_root.clone();
-    record.title = trimmed_title.map(str::to_owned);
-    record.background = inheritance.background;
-    record.parent_workspace_id = inheritance.parent;
-    if let Some(metadata) = metadata {
-        let patch: paseo_core::registry::JsonObject = metadata
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        apply_metadata_patch(&mut record.metadata, patch);
-    }
-
-    inner.workspaces.upsert(record.clone()).map_err(|error| {
-        CreateError::internal(format!("failed to update workspace registry: {error}"))
-    })?;
-    lifecycle::emit_workspace(&inner.paseo_home, "workspace.create.after", &record);
-    Ok((record, Some(project)))
+    let record = register_workspace(inner, record, title, metadata, inheritance, workspace_id)?;
+    Ok((record, project))
 }
 
 fn refresh_project_kind(
@@ -2235,7 +2316,10 @@ fn list_workspaces_blocking(
         .iter()
         .filter(|workspace| {
             workspace.archived_at.as_option().is_none()
-                && !archived_projects.contains(workspace.project_id.as_str())
+                && workspace
+                    .project_id
+                    .as_deref()
+                    .is_none_or(|id| !archived_projects.contains(id))
         })
         .collect();
 
@@ -2250,7 +2334,10 @@ fn list_workspaces_blocking(
             ListingError::internal(format!("failed to read agent storage: {error}"))
         })?;
     for workspace in &active {
-        let project = projects_by_id.get(workspace.project_id.as_str()).copied();
+        let project = workspace
+            .project_id
+            .as_deref()
+            .and_then(|id| projects_by_id.get(id).copied());
         let mut descriptor = inner.describe_active(workspace, project, &activity);
         if let Some(snapshot) = inner.git.cached(&workspace.cwd) {
             apply_git_snapshot(&mut descriptor, &snapshot);
@@ -2280,7 +2367,13 @@ fn list_workspaces_blocking(
             status_priority: Value::from(status_priority(descriptor.status)),
             activity_at: Value::from(recency),
             name: Value::from(descriptor.name.to_lowercase()),
-            project_id: Value::from(descriptor.project_id.to_lowercase()),
+            project_id: Value::from(
+                descriptor
+                    .project_id
+                    .as_option()
+                    .map(|id| id.to_lowercase())
+                    .unwrap_or_default(),
+            ),
         });
         entries.push(descriptor);
     }
@@ -2480,7 +2573,7 @@ fn empty_projects_from_records(
             workspace.archived_at.as_option().is_none()
                 && (include_background || !workspace.background)
         })
-        .map(|workspace| workspace.project_id.as_str())
+        .filter_map(|workspace| workspace.project_id.as_deref())
         .collect();
     projects
         .iter()

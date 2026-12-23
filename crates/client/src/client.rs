@@ -3739,6 +3739,7 @@ fn default_capabilities(identity: &ClientIdentity, codecs: &[String]) -> HelloCa
         "workspace_setup_observation",
         "workspace_waiting_status",
         WORKSPACE_ARCHIVE_WARNINGS_CAPABILITY,
+        paseo_protocol::PROJECTLESS_WORKSPACES_CAPABILITY,
     ] {
         extra.insert(key.to_owned(), Value::Bool(true));
     }

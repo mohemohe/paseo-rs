@@ -461,7 +461,7 @@ fn registry_normalizes_defaults_and_archive_timestamps_on_write() {
     let temp = tempfile::tempdir().unwrap();
     let registry = FileBackedRegistry::<WorkspaceRecord>::new(temp.path().join("workspaces.json"));
     let record = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/repo".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "repo".into(),
@@ -554,7 +554,7 @@ fn workspace_metadata_patch_replaces_and_deletes_without_placeholder_api() {
     let temp = tempfile::tempdir().unwrap();
     let registry = FileBackedRegistry::<WorkspaceRecord>::new(temp.path().join("workspaces.json"));
     let record = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/repo".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "repo".into(),
@@ -603,7 +603,7 @@ fn failed_agent_and_registry_writes_do_not_corrupt_memory_or_files() {
     fs::write(&blocked, "file").unwrap();
     let registry = FileBackedRegistry::<WorkspaceRecord>::new(blocked.join("workspaces.json"));
     let workspace = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/repo".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "repo".into(),
@@ -622,7 +622,7 @@ fn malformed_registry_is_not_silently_overwritten() {
     let registry = FileBackedRegistry::<WorkspaceRecord>::new(&path);
     assert!(registry.list_all().is_err());
     let workspace = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/repo".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "repo".into(),
@@ -650,7 +650,7 @@ fn registry_rejects_file_changed_after_load_without_writing() {
     fs::write(&path, &changed).unwrap();
 
     let workspace = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/other".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "other".into(),
@@ -686,7 +686,7 @@ fn registry_rejects_file_malformed_after_load_without_writing() {
     let malformed = b"[{\"workspaceId\":";
     fs::write(&path, malformed).unwrap();
     let workspace = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/other".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "other".into(),
@@ -712,7 +712,7 @@ fn registry_allows_external_rewrite_with_identical_bytes() {
     fs::remove_file(&path).unwrap();
     fs::write(&path, original).unwrap();
     let workspace = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/other".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "other".into(),
@@ -739,7 +739,7 @@ fn registry_rejects_file_created_after_missing_baseline_without_writing() {
 
     fs::write(&path, b"[]").unwrap();
     let workspace = create_workspace_record(
-        "prj_0123456789abcdef".into(),
+        "prj_0123456789abcdef".to_owned(),
         "/repo".into(),
         paseo_core::registry::WorkspaceKind::Directory,
         "repo".into(),
@@ -1290,7 +1290,7 @@ fn archive_and_unarchive_transitions_are_atomic_across_threads() {
         let registry =
             FileBackedRegistry::<WorkspaceRecord>::new(temp.path().join("workspaces.json"));
         let record = create_workspace_record(
-            "prj_0123456789abcdef".into(),
+            "prj_0123456789abcdef".to_owned(),
             "/repo".into(),
             paseo_core::registry::WorkspaceKind::Directory,
             "repo".into(),
