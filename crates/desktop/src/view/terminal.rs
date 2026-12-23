@@ -15,6 +15,9 @@ use crate::theme::{self, Theme, metrics as theme_metrics, type_scale};
 /// Inset of the grid inside the pane (upstream's terminal container padding).
 const PADDING: f32 = 8.0;
 
+/// The line under a link the pointer is on.
+const LINK_UNDERLINE: f32 = 1.0;
+
 /// The width and height of one cell in the code font.
 pub(crate) fn cell_size() -> (f32, f32) {
     let style = type_scale::code();
@@ -102,6 +105,25 @@ pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
                     }
                 }
             }
+            if let Some(link) = &view.links.hovered {
+                let (rows, _) = view.screen.size();
+                for row in 0..rows {
+                    let line = view.screen.line_at(row);
+                    for &(_, from, to) in link.spans.iter().filter(|span| span.0 == line) {
+                        screen = screen.child(
+                            el().key(format!("{}-link-{row}", view_key(terminal_id)))
+                                .absolute(
+                                    PADDING + f32::from(from) * cell_w,
+                                    PADDING + f32::from(row + 1) * cell_h - LINK_UNDERLINE,
+                                )
+                                .w(f32::from(to - from) * cell_w)
+                                .h(LINK_UNDERLINE)
+                                .fill(palette.foreground),
+                        );
+                    }
+                }
+                screen = screen.cursor(rune::Cursor::Pointer);
+            }
             if let Some(selection) = &view.selection {
                 for (row, from, to) in view.screen.selection_cells(selection) {
                     screen = screen.child(
@@ -162,6 +184,7 @@ pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
     let drag_id = terminal_id.to_owned();
     let hover_id = terminal_id.to_owned();
     let focus_id = terminal_id.to_owned();
+    let leave_id = terminal_id.to_owned();
     screen
         .key(view_key(terminal_id))
         .grow(1.0)
@@ -211,6 +234,11 @@ pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
             terminal::press(state, &drag_id, press, metrics());
             // The selection follows the pointer at once.
             tx.instant();
+        })
+        .on_hover_change(move |state: &mut State, inside, _tx| {
+            if !inside {
+                crate::terminal_links::point(state, &leave_id, None);
+            }
         })
         .on_pointer_move_local(move |state: &mut State, pointer, tx| {
             if !pointer.pressing {

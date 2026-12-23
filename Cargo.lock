@@ -4846,6 +4846,7 @@ dependencies = [
  "pulldown-cmark",
  "qrcode",
  "rcgen",
+ "regex",
  "rfd",
  "rune",
  "rune-kit",

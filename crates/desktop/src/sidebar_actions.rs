@@ -2658,7 +2658,7 @@ pub(crate) fn finish_link_suggestions(
     true
 }
 
-fn join_workspace_path(root: &str, child: &str) -> String {
+pub(crate) fn join_workspace_path(root: &str, child: &str) -> String {
     let root = root.replace('\\', "/");
     let root = root.trim_end_matches('/').to_owned();
     let child = child.replace('\\', "/");

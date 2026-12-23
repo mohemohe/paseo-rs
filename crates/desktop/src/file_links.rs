@@ -218,6 +218,56 @@ pub(crate) fn inline_code_target(code: &str) -> Option<String> {
     is_path(code).then(|| raw_path_target(INLINE_CODE_PATH_SCHEME, code))
 }
 
+/// The link target of a path found as written, with its line suffix.
+pub(crate) fn inline_path_target(path: &str, suffix: &str) -> String {
+    raw_path_target(INLINE_CODE_PATH_SCHEME, &format!("{path}{suffix}"))
+}
+
+/// How a path printed in a terminal is known to be a file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TerminalPath {
+    /// It says where it is.
+    Direct(String),
+    /// The host looks for it under the workspace, by this path or its end.
+    Lookup(String),
+}
+
+/// Upstream `classifyForResolution` for a terminal's path, without its line suffix or fragment.
+pub(crate) fn terminal_path(path: &str, root: &str) -> Option<TerminalPath> {
+    if let Some(rest) = path.strip_prefix("file://") {
+        let decoded = percent_decode(rest);
+        let local = decoded
+            .strip_prefix('/')
+            .filter(|rest| is_windows_absolute_path(rest))
+            .unwrap_or(&decoded);
+        return is_absolute_link_path(local).then(|| TerminalPath::Direct(local.to_owned()));
+    }
+    if path.starts_with("//") || path.contains("://") || path.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if is_absolute_link_path(path) || path.starts_with("~/") || path.starts_with("~\\") {
+        return Some(TerminalPath::Direct(path.to_owned()));
+    }
+    let normalized = normalize_token(path)?;
+    if normalized.contains(['?', ':']) || !is_plausible_local_path(&normalized) {
+        return None;
+    }
+    if root.trim().is_empty() {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            segment => segments.push(segment),
+        }
+    }
+    (!segments.is_empty()).then(|| TerminalPath::Lookup(segments.join("/")))
+}
+
 /// Source ranges let Rune paint the same highlight on plain code, auto-linked
 /// paths and explicit link labels, without rewriting the text or link targets.
 pub(crate) fn inline_code_ranges(src: &str) -> Vec<Range<usize>> {
@@ -814,7 +864,7 @@ pub(crate) fn relative_path_to_workspace(
     relative_to(workspace_root, &resolved)
 }
 
-fn line_range(suffix: &str) -> Option<(u64, u64)> {
+pub(crate) fn line_range(suffix: &str) -> Option<(u64, u64)> {
     let range = suffix.strip_prefix([':', 'L', 'l'])?;
     let line = |part: &str| {
         let mut numbers = part.split([':', 'C', 'c']);

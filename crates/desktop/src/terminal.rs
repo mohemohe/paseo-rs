@@ -4,7 +4,7 @@
 //! `screens/workspace/terminals/use-workspace-terminals.ts`,
 //! `@getpaseo/protocol/terminal-key-input.ts` and `terminal-profiles.ts`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU16;
 
 use paseo_client::TerminalStreamEvent;
@@ -21,6 +21,7 @@ use crate::state::{
     ActiveTab, State, WorkspaceTab, WorkspaceTabSlot, displayed_host_id,
     finish_workspace_tab_close, open_workspace_tab,
 };
+use crate::terminal_links::{self, Hovered, Hyperlink, Hyperlinks, Links, LogicalLine, Target};
 
 /// Lines of history kept by the emulator (upstream restores up to as many).
 const SCROLLBACK_LINES: usize = 10_000;
@@ -54,6 +55,7 @@ pub(crate) fn focused(tx: &Tx) -> bool {
 #[derive(Default)]
 struct ScreenCallbacks {
     evicted: usize,
+    hyperlinks: Hyperlinks,
 }
 
 impl vt100::Callbacks for ScreenCallbacks {
@@ -61,6 +63,31 @@ impl vt100::Callbacks for ScreenCallbacks {
         if !alternate_screen {
             self.evicted = self.evicted.saturating_add(1);
         }
+    }
+
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        let Some(url) = terminal_links::osc8_url(params) else {
+            return;
+        };
+        let (row, col) = screen.cursor_position();
+        let at = Point {
+            line: self.evicted + screen.scrollback_len() + usize::from(row),
+            col,
+        };
+        if let Some((start, url)) = self.hyperlinks.open.take()
+            && start < at
+        {
+            let text = text_between(screen, self.evicted, start, at);
+            if !text.trim().is_empty() {
+                self.hyperlinks.push(Hyperlink {
+                    start,
+                    end: at,
+                    url,
+                    text,
+                });
+            }
+        }
+        self.hyperlinks.open = url.map(|url| (at, url));
     }
 }
 
@@ -253,48 +280,93 @@ impl Screen {
 
     /// The cells of absolute `line`, read by scrolling the view there and back.
     fn read_line(&mut self, line: usize) -> Line {
-        let (rows, cols) = self.size();
         let evicted = self.evicted();
-        let Some(rel_line) = line.checked_sub(evicted) else {
-            return Line {
-                cells: vec![LineCell::default(); usize::from(cols)],
-                wrapped: false,
-            };
-        };
+        read_line(self.parser.screen_mut(), evicted, line)
+    }
+
+    /// The soft-wrapped line that absolute `line` is part of, followed `reach` cells each way
+    /// (upstream `getWindowedLineContent`).
+    pub(crate) fn logical_line(&mut self, line: usize, reach: usize) -> LogicalLine {
+        let mut rows = VecDeque::from([(line, self.read_line(line))]);
+        let mut before = 0;
+        while let Some(previous) = rows.front().and_then(|(first, _)| first.checked_sub(1)) {
+            if previous < self.evicted() || before >= reach {
+                break;
+            }
+            let row = self.read_line(previous);
+            if !row.wrapped {
+                break;
+            }
+            before += row.cells.len();
+            rows.push_front((previous, row));
+        }
+        let mut after = 0;
+        while let Some((last, row)) = rows.back() {
+            let next = last + 1;
+            if !row.wrapped || next >= self.line_count() || after >= reach {
+                break;
+            }
+            let row = self.read_line(next);
+            after += row.cells.len();
+            rows.push_back((next, row));
+        }
+        let mut joined = LogicalLine::default();
+        for (index, (line, row)) in rows.iter().enumerate() {
+            // A wide character that did not fit leaves the row's last cell empty.
+            let pushed_down = rows
+                .get(index + 1)
+                .is_some_and(|(_, next)| next.cells.first().is_some_and(|cell| cell.wide));
+            for (col, cell) in row.cells.iter().enumerate() {
+                if cell.continuation
+                    || (pushed_down && cell.text.is_empty() && col + 1 == row.cells.len())
+                {
+                    continue;
+                }
+                let col = u16::try_from(col).unwrap_or(u16::MAX);
+                let end = col.saturating_add(if cell.wide { 2 } else { 1 });
+                let text = if cell.text.is_empty() {
+                    " "
+                } else {
+                    &cell.text
+                };
+                joined.text.push_str(text);
+                joined.cells.resize(joined.text.len(), (*line, col, end));
+            }
+        }
+        joined.text.truncate(joined.text.trim_end().len());
+        joined
+    }
+
+    /// The OSC 8 hyperlink at `at`. One whose text was overwritten since is gone.
+    pub(crate) fn hyperlink_at(&mut self, at: Point) -> Option<Hovered> {
+        let cols = self.size().1;
+        let evicted = self.evicted();
+        let known: Vec<(Point, Point, String, String)> = self
+            .parser
+            .callbacks()
+            .hyperlinks
+            .links
+            .iter()
+            .rev()
+            .filter(|link| link.start <= at && at < link.end)
+            .map(|link| (link.start, link.end, link.text.clone(), link.url.clone()))
+            .collect();
         let screen = self.parser.screen_mut();
-        let offset = screen.scrollback();
-        let history = screen.scrollback_len();
-        let row = if rel_line < history {
-            screen.set_scrollback(history - rel_line);
-            Some(0)
-        } else {
-            screen.set_scrollback(0);
-            u16::try_from(rel_line - history)
-                .ok()
-                .filter(|row| *row < rows)
-        };
-        let line = match row {
-            Some(row) => Line {
-                cells: (0..cols)
-                    .map(|col| {
-                        screen
-                            .cell(row, col)
-                            .map_or_else(LineCell::default, |cell| LineCell {
-                                text: cell.contents().to_owned(),
-                                wide: cell.is_wide(),
-                                continuation: cell.is_wide_continuation(),
-                            })
-                    })
-                    .collect(),
-                wrapped: screen.row_wrapped(row),
-            },
-            None => Line {
-                cells: vec![LineCell::default(); usize::from(cols)],
-                wrapped: false,
-            },
-        };
-        screen.set_scrollback(offset);
-        line
+        let (start, end, _, url) = known
+            .into_iter()
+            .find(|(start, end, text, _)| text_between(screen, evicted, *start, *end) == *text)?;
+        let spans = (start.line..=end.line)
+            .map(|line| {
+                let from = if line == start.line { start.col } else { 0 };
+                let to = if line == end.line { end.col } else { cols };
+                (line, from, to)
+            })
+            .filter(|(_, from, to)| from < to)
+            .collect();
+        Some(Hovered {
+            spans,
+            target: Target::Web(url),
+        })
     }
 
     /// The span a press selects in `unit` at visible `row`: the boundary nearest the pointer
@@ -545,6 +617,73 @@ impl Screen {
     }
 }
 
+/// The cells of absolute `line`, read by scrolling the view there and back.
+fn read_line(screen: &mut vt100::Screen, evicted: usize, line: usize) -> Line {
+    let (rows, cols) = screen.size();
+    let blank = || Line {
+        cells: vec![LineCell::default(); usize::from(cols.get())],
+        wrapped: false,
+    };
+    let Some(rel_line) = line.checked_sub(evicted) else {
+        return blank();
+    };
+    let offset = screen.scrollback();
+    let history = screen.scrollback_len();
+    let row = if rel_line < history {
+        screen.set_scrollback(history - rel_line);
+        Some(0)
+    } else {
+        screen.set_scrollback(0);
+        u16::try_from(rel_line - history)
+            .ok()
+            .filter(|row| *row < rows.get())
+    };
+    let line = row.map_or_else(blank, |row| Line {
+        cells: (0..cols.get())
+            .map(|col| {
+                screen
+                    .cell(row, col)
+                    .map_or_else(LineCell::default, |cell| LineCell {
+                        text: cell.contents().to_owned(),
+                        wide: cell.is_wide(),
+                        continuation: cell.is_wide_continuation(),
+                    })
+            })
+            .collect(),
+        wrapped: screen.row_wrapped(row),
+    });
+    screen.set_scrollback(offset);
+    line
+}
+
+/// The text of the cells from `start` up to `end`, rows run together.
+fn text_between(screen: &mut vt100::Screen, evicted: usize, start: Point, end: Point) -> String {
+    let mut text = String::new();
+    for line in start.line..=end.line {
+        let cells = read_line(screen, evicted, line).cells;
+        let from = if line == start.line {
+            usize::from(start.col)
+        } else {
+            0
+        };
+        let to = if line == end.line {
+            usize::from(end.col)
+        } else {
+            cells.len()
+        };
+        for cell in cells.iter().take(to).skip(from) {
+            if !cell.continuation {
+                text.push_str(if cell.text.is_empty() {
+                    " "
+                } else {
+                    &cell.text
+                });
+            }
+        }
+    }
+    text
+}
+
 /// One row's cells, for selections.
 struct Line {
     cells: Vec<LineCell>,
@@ -662,6 +801,15 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
+    /// The visible (row, column) at a point, or `None` beside the grid.
+    pub(crate) fn text_cell_at(&self, at: [f32; 2], size: (u16, u16)) -> Option<(u16, u16)> {
+        let inside = |at: f32, cells: u16, cell: f32| {
+            (self.padding..self.padding + f32::from(cells) * cell).contains(&at)
+        };
+        (inside(at[0], size.1, self.cell.0) && inside(at[1], size.0, self.cell.1))
+            .then(|| self.cell_at(at, size))
+    }
+
     /// The cell (row, col) under a point in the view's own points, clamped to the grid.
     pub(crate) fn cell_at(&self, [x, y]: [f32; 2], (rows, cols): (u16, u16)) -> (u16, u16) {
         let index = |v: f32, cell: f32, count: u16| {
@@ -1244,6 +1392,8 @@ pub(crate) struct View {
     /// The pointer is over the scroll bar's thumb, or holds the bar: the thumb widens.
     pub bar_hover: bool,
     pub bar_held: bool,
+    /// The links under the pointer.
+    pub links: Links,
 }
 
 impl View {
@@ -1261,6 +1411,7 @@ impl View {
             preedit: None,
             bar_hover: false,
             bar_held: false,
+            links: Links::default(),
         }
     }
 }
@@ -1526,7 +1677,7 @@ fn scroll_to_active_match(state: &mut State) {
 }
 
 /// The selected workspace's (server_id, id, directory) when its terminals can be reached.
-fn terminal_workspace(state: &State) -> Option<(Option<String>, String, String)> {
+pub(crate) fn terminal_workspace(state: &State) -> Option<(Option<String>, String, String)> {
     let workspace = state.selected_workspace()?;
     if workspace.path.trim().is_empty() {
         return None;
@@ -1892,6 +2043,9 @@ pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics:
         ctrl: press.mods.ctrl,
     };
     let mut data = None;
+    let text_cell = metrics.text_cell_at(press.at, size);
+    // As in xterm.js, a program that asked for the mouse does not keep a click off a link.
+    let mut link_click = None;
     match press.phase {
         rune::Phase::Down => {
             view.drag_outside = None;
@@ -1958,13 +2112,27 @@ pub(crate) fn press(state: &mut State, terminal_id: &str, press: Press, metrics:
             } else if view.selection.is_some_and(|s| s.is_empty()) {
                 view.selection = None;
             }
+            link_click = Some(button == MouseButton::Left && view.selection.is_none());
         }
     }
     send_report(state, terminal_id, data);
+    match (press.phase, link_click) {
+        (rune::Phase::Down, _) if button == MouseButton::Left && press.clicks <= 1 => {
+            terminal_links::press(state, terminal_id, text_cell);
+        }
+        (_, Some(true)) => {
+            let beside = press.mods.cmd || press.mods.ctrl || press.mods.logo;
+            terminal_links::release(state, terminal_id, text_cell, beside);
+        }
+        (rune::Phase::Down, _) | (_, Some(false)) => {
+            terminal_links::cancel_press(state, terminal_id);
+        }
+        _ => {}
+    }
 }
 
-/// The pointer moving over a focused terminal view with no button held: reported once per
-/// cell while the program asked for all motion.
+/// The pointer moving over a terminal view with no button held: links under it show, and a
+/// focused terminal's program is told once per cell while it asked for all motion.
 pub(crate) fn hover(
     state: &mut State,
     terminal_id: &str,
@@ -1972,6 +2140,10 @@ pub(crate) fn hover(
     mods: rune::Mods,
     metrics: Metrics,
 ) {
+    if let Some(view) = state.terminals.views.get(terminal_id) {
+        let cell = metrics.text_cell_at(at, view.screen.size());
+        terminal_links::point(state, terminal_id, cell);
+    }
     if state.terminals.keyboard.as_deref() != Some(terminal_id) {
         return;
     }
@@ -2060,6 +2232,8 @@ pub(crate) fn wheel(
         return true;
     }
     view.screen.scroll(lines as isize);
+    let cell = metrics.text_cell_at(at, view.screen.size());
+    terminal_links::point(state, terminal_id, cell);
     true
 }
 
@@ -2256,13 +2430,18 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
         }
         TerminalEvent::Stream { terminal_id, event } => {
             let mut should_refresh_find = false;
+            let mut pointed = false;
             if let Some(view) = state.terminals.views.get_mut(&terminal_id) {
                 if matches!(event, TerminalStreamEvent::ReplayBegin(_)) {
                     view.selection = None;
                 }
                 view.screen.apply(event);
+                pointed = view.links.pointer.is_some();
                 should_refresh_find = state.terminals.find.open_for(&terminal_id)
                     && !state.terminals.find.input.text.trim().is_empty();
+            }
+            if pointed {
+                terminal_links::refresh(state, &terminal_id);
             }
             if should_refresh_find {
                 refresh_find(state, false);
@@ -3195,6 +3374,151 @@ mod tests {
             selected_text(&mut rt.state, "term-1").as_deref(),
             Some("line")
         );
+    }
+
+    /// The pointer resting on cell (row, col).
+    fn point_at(rt: &mut rune::Runtime<State>, row: u16, col: u16) -> (f32, f32) {
+        let (x, y) = cell_point(rt, row, col);
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        (x, y)
+    }
+
+    fn hovered(rt: &rune::Runtime<State>) -> Option<Hovered> {
+        rt.state.terminals.views["term-1"].links.hovered.clone()
+    }
+
+    fn lookup(
+        rx: &std::sync::mpsc::Receiver<BridgeCommand>,
+    ) -> Vec<paseo_protocol::DirectorySuggestionsRequest> {
+        rx.try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::DirectorySuggestions(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn answer(rt: &mut rune::Runtime<State>, request_id: &str, path: Option<&str>) {
+        let entries: Vec<paseo_protocol::DirectorySuggestionEntry> = path
+            .map(|path| serde_json::from_value(json!({"path": path, "kind": "file"})).unwrap())
+            .into_iter()
+            .collect();
+        let request_id = request_id.to_owned();
+        rt.update(move |state, _| {
+            assert!(terminal_links::finish_lookup(state, &request_id, &entries));
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn web_links_underline_under_the_pointer() {
+        let (mut rt, _rx) = streaming(runtime(State::default()));
+        output(&mut rt, b"see https://example.com/docs. ok");
+        assert!(hovered(&rt).is_none());
+        point_at(&mut rt, 0, 6);
+        let link = hovered(&rt).unwrap();
+        assert_eq!(link.target, Target::Web("https://example.com/docs".into()));
+        assert_eq!(link.spans, [(0, 4, 28)]);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer);
+        let underlined = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("terminal-view-term-1-link-0") && !e.exiting)
+        };
+        assert!(underlined(&rt));
+        // Beside the link, and once its text is gone, nothing links.
+        point_at(&mut rt, 0, 30);
+        assert!(hovered(&rt).is_none() && !underlined(&rt));
+        point_at(&mut rt, 0, 6);
+        assert!(hovered(&rt).is_some());
+        output(&mut rt, b"\x1b[2J\x1b[H");
+        assert!(hovered(&rt).is_none());
+    }
+
+    #[test]
+    fn a_long_web_address_links_whole_from_its_first_row() {
+        let (mut rt, _rx) = streaming(runtime(State::default()));
+        let url = format!("https://example.com/?sig={}", "a".repeat(1_500));
+        output(&mut rt, url.as_bytes());
+        point_at(&mut rt, 0, 3);
+        assert_eq!(hovered(&rt).unwrap().target, Target::Web(url));
+    }
+
+    #[test]
+    fn hyperlinks_hold_while_their_text_is_there() {
+        let (mut rt, _rx) = streaming(runtime(State::default()));
+        output(
+            &mut rt,
+            b"a \x1b]8;id=1;https://example.com/a;b\x1b\\docs\x1b]8;;\x1b\\ b \x1b]8;;file:///x\x07x\x1b]8;;\x07",
+        );
+        point_at(&mut rt, 0, 3);
+        let link = hovered(&rt).unwrap();
+        assert_eq!(link.target, Target::Web("https://example.com/a;b".into()));
+        assert_eq!(link.spans, [(0, 2, 6)]);
+        point_at(&mut rt, 0, 9);
+        assert!(hovered(&rt).is_none(), "only web addresses link");
+        point_at(&mut rt, 0, 3);
+        output(&mut rt, b"\rover it");
+        assert!(hovered(&rt).is_none());
+    }
+
+    #[test]
+    fn paths_link_once_the_host_finds_them_and_open_on_a_click() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        let (_, _, root) = terminal_workspace(&rt.state).unwrap();
+        output(&mut rt, b"error: src/main.rs:12:3 and nope/gone.rs");
+        point_at(&mut rt, 0, 9);
+        let asked = lookup(&rx);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].query, "src/main.rs");
+        assert_eq!(asked[0].cwd.as_deref(), Some(root.as_str()));
+        assert!(hovered(&rt).is_none(), "not a link until the host answers");
+        point_at(&mut rt, 0, 10);
+        assert!(lookup(&rx).is_empty(), "asked once");
+        answer(&mut rt, &asked[0].request_id, Some("app/src/main.rs"));
+        let link = hovered(&rt).unwrap();
+        assert_eq!(link.spans, [(0, 7, 23)]);
+        assert_eq!(
+            link.target,
+            Target::File(format!("paseo-path:{root}/app/src/main.rs:12"))
+        );
+        // A path the host does not have never links.
+        point_at(&mut rt, 0, 30);
+        let gone = lookup(&rx);
+        assert_eq!(gone[0].query, "nope/gone.rs");
+        answer(&mut rt, &gone[0].request_id, None);
+        assert!(hovered(&rt).is_none());
+        // A drag over the link selects; a click opens it.
+        let (x, y) = cell_point(&rt, 0, 9);
+        let (to, _) = cell_point(&rt, 0, 14);
+        rt.pointer_down(x, y);
+        rt.pointer_move(to, y);
+        rt.pointer_up(to, y);
+        rt.frame(1.0 / 60.0);
+        assert!(selected_text(&mut rt.state, "term-1").is_some());
+        assert!(focused_view(&rt));
+        rt.frame(2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(&rt.state.active_tab, ActiveTab::Other(WorkspaceTab::File { path, .. }) if path.ends_with("app/src/main.rs")),
+            "{:?}",
+            rt.state.active_tab
+        );
+    }
+
+    #[test]
+    fn a_wrapped_path_is_one_link() {
+        let mut screen = Screen::new((4, 10));
+        screen.apply(TerminalStreamEvent::Output(
+            b"at src/lib/long_name.rs:7 x".to_vec(),
+        ));
+        let line = screen.logical_line(1, 500);
+        assert_eq!(line.text, "at src/lib/long_name.rs:7 x");
+        assert_eq!(line.cells[3], (0, 3, 4));
+        assert_eq!(line.cells[10], (1, 0, 1));
     }
 
     #[test]

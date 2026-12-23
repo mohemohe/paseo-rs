@@ -1487,7 +1487,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 request_id,
                 entries,
             } => {
-                if !sidebar_actions::finish_link_suggestions(state, &request_id, &entries) {
+                if !crate::terminal_links::finish_lookup(state, &request_id, &entries)
+                    && !sidebar_actions::finish_link_suggestions(state, &request_id, &entries)
+                {
                     crate::completion::files_loaded(state, &request_id, entries);
                 }
                 sidebar_actions::drain_link_copy(state, tx);

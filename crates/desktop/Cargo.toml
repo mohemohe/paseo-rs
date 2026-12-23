@@ -21,6 +21,7 @@ paseo-plugin-ui = { version = "0.1.0", path = "../plugin-ui" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
 pulldown-cmark = { workspace = true }
 qrcode = { workspace = true }
+regex = { workspace = true }
 rune = { workspace = true, default-features = true }
 rune-kit = { workspace = true }
 rustls = { workspace = true }
