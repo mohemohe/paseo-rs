@@ -3308,28 +3308,19 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
 /// validation failed for ...") when its correlated response fails validation.
 /// A frame that cannot be correlated at all (invalid JSON, no envelope or
 /// session message type, or a response-shaped message without a request id) is
-/// only traced or logged upstream and the request runs into its timeout. This
-/// client reads one connection serially with a single request in flight, so
-/// such a frame fails the pending request immediately with a protocol error
-/// instead of surfacing later as a timeout. Queue events for the session reader and
-/// skip responses to other requests.
+/// skipped as upstream does: it may answer another caller, and the pending
+/// request still ends with its own response or timeout. Queue events for the
+/// session reader and skip responses to other requests.
 fn classify_response_frame(
     text: &str,
     request_id: &str,
     read: OutboundRead,
 ) -> Result<ResponseFrame, ClientError> {
     // Same normalization as the protocol readers: upstream can send lone surrogate escapes.
-    let value = paseo_protocol::json::parse_wire_json(text).map_err(|error| {
-        ClientError::protocol(format!(
-            "daemon sent a malformed frame (invalid JSON) while request {request_id} was pending: {error}"
-        ))
-    })?;
-    let Some(envelope_type) = value.get("type").and_then(Value::as_str) else {
-        return Err(ClientError::protocol(format!(
-            "daemon sent a malformed frame without an envelope type while request {request_id} was pending"
-        )));
+    let Ok(value) = paseo_protocol::json::parse_wire_json(text) else {
+        return Ok(ResponseFrame::Unrelated);
     };
-    if envelope_type != "session" {
+    if value.get("type").and_then(Value::as_str) != Some("session") {
         return Ok(ResponseFrame::Unrelated);
     }
     let message = value.get("message");
@@ -3337,9 +3328,7 @@ fn classify_response_frame(
         .and_then(|message| message.get("type"))
         .and_then(Value::as_str)
     else {
-        return Err(ClientError::protocol(format!(
-            "daemon sent a malformed session frame without a message type while request {request_id} was pending"
-        )));
+        return Ok(ResponseFrame::Unrelated);
     };
     let frame_request_id = message
         .and_then(|message| message.get("payload"))
@@ -3394,14 +3383,6 @@ fn classify_response_frame(
                 _ => ResponseFrame::Unrelated,
             })
         }
-        Some(Value::String(_)) => Ok(ResponseFrame::Unrelated),
-        _ if is_response_message_type(message_type) => match decoded {
-            Ok(_) => Ok(ResponseFrame::Unrelated),
-            Err(error) => Err(ClientError::protocol(format!(
-                "daemon sent an invalid {message_type} frame without a request id while request {request_id} was pending: {}",
-                error.message
-            ))),
-        },
         _ => Ok(ResponseFrame::Unrelated),
     }
 }
@@ -4220,33 +4201,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_json_frame_fails_the_pending_request_with_a_protocol_error() {
-        assert_protocol_error("{not json", "malformed frame (invalid JSON)").await;
-    }
-
-    #[tokio::test]
-    async fn frames_without_envelope_or_message_type_fail_the_pending_request() {
-        assert_protocol_error(r#"{"message":{"type":"pong"}}"#, "without an envelope type").await;
-        assert_protocol_error(r#"[1,2,3]"#, "without an envelope type").await;
-        assert_protocol_error(
+    async fn frames_that_name_no_request_leave_the_pending_request_waiting() {
+        for frame in [
+            "{not json",
+            "[1,2,3]",
+            r#"{"message":{"type":"pong"}}"#,
             r#"{"type":"session","message":{"payload":{"requestId":"req-1"}}}"#,
-            "without a message type",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn invalid_response_without_request_id_fails_the_pending_request() {
-        assert_protocol_error(
             r#"{"type":"session","message":{"type":"fetch_agents_response","payload":{"entries":[]}}}"#,
-            "invalid fetch_agents_response frame without a request id",
-        )
-        .await;
-        assert_protocol_error(
             r#"{"type":"session","message":{"type":"rpc_error","payload":{"requestId":7,"error":"x"}}}"#,
-            "invalid rpc_error frame without a request id",
-        )
-        .await;
+        ] {
+            let result = request_with_frames(vec![frame.to_owned(), pong(REQUEST_ID)]).await;
+            assert!(
+                matches!(result, Ok(SessionOutboundMessage::Pong { .. })),
+                "{frame}: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]

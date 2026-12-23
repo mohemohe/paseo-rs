@@ -268,7 +268,7 @@ Errors are printed to stderr as `Error [CODE]: message`, or as an `error` object
 - `DAEMON_REQUEST_TIMEOUT`: the daemon did not answer a request in time.
 - `DAEMON_CONNECTION_LOST` occurs after two consecutive silent probes while waiting. The CLI pings after 10 seconds and again 10 seconds after each probe finishes, with a 15-second deadline per probe. Any incoming frame counts as activity.
 - `WAIT_FAILED` covers wait RPC errors, RPC deadline expiry, and heartbeat expiry after `agent wait` connects. Target selection and initial connection failures keep their original codes, such as `TARGET_AMBIGUOUS` and `DAEMON_UNREACHABLE`. Validation errors and `AGENT_NOT_FOUND` also keep their own codes.
-- `DAEMON_PROTOCOL_ERROR`: the daemon sent a frame the client cannot use (an unexpected reload response, invalid JSON, no envelope or message type, a response without a request id that does not decode, or a response to this request that does not decode, reported as `Response validation failed for <type>: ...`). The request fails at once instead of timing out.
+- `DAEMON_PROTOCOL_ERROR`: the daemon sent an unexpected reload response or a response to this request that does not decode, reported as `Response validation failed for <type>: ...`. The request fails at once instead of timing out. Frames that name no request, such as invalid JSON, are skipped.
 - `INVALID_TIMEOUT` means a start or stop timeout is not a positive, finite number of seconds.
 - `LOCAL_OPERATION` requires a local target for run, start or config. `INVALID_OPTIONS` rejects `stop --force` with an endpoint.
 - `ALREADY_RUNNING` means another daemon owns the home when `daemon run` starts. `daemon start` reports an existing daemon as a success.
