@@ -600,9 +600,34 @@ pub struct ClaudeCommandSpec {
     pub env: BTreeMap<String, String>,
     /// Configured MCP server names, used to read Claude's `mcp__<server>__<tool>` names.
     pub mcp_server_names: Vec<String>,
+    /// An absolute executable and its arguments that start `program`, or nothing.
+    pub wrap: Vec<String>,
 }
 
 impl ClaudeCommandSpec {
+    /// Adds instructions after the ones the command already appends.
+    pub fn append_system_prompt(&mut self, prompt: &str) {
+        const FLAG: &str = "--append-system-prompt";
+        let last = self.args.iter().rposition(|arg| {
+            arg == FLAG
+                || arg
+                    .strip_prefix(FLAG)
+                    .is_some_and(|rest| rest.starts_with('='))
+        });
+        let value = match last {
+            Some(index) if self.args[index] == FLAG => self.args.get_mut(index + 1),
+            Some(index) => self.args.get_mut(index),
+            None => None,
+        };
+        match value {
+            Some(value) => {
+                value.push_str("\n\n");
+                value.push_str(prompt);
+            }
+            None => push_extra_arg(&mut self.args, FLAG, prompt),
+        }
+    }
+
     pub(crate) fn selected_session(&self) -> Option<String> {
         self.args.iter().enumerate().find_map(|(i, arg)| {
             let (flag, value) = arg
@@ -759,6 +784,7 @@ impl ClaudeCliLauncher {
             cwd: options.cwd.clone(),
             env,
             mcp_server_names: options.mcp_server_names.clone(),
+            wrap: Vec::new(),
         })
     }
 

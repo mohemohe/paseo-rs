@@ -39,6 +39,7 @@ use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 pub(crate) use workspace_actions::{contribute_status, workspace_statuses, workspace_work};
 
 use super::SharedRegistries;
+use super::paseo_tools::plugin_tools::PluginLaunch;
 use super::plugin::lifecycle;
 use super::schedule::service::ScheduleService;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -51,7 +52,8 @@ use std::sync::{Arc, PoisonError, Weak};
 use futures_util::future::BoxFuture;
 use paseo_agent::providers::{
     ProviderKind, ProviderLaunchSpec, ProviderModelOverride, ProviderOverrideInput,
-    ProviderSession, ResolvedProviderConfig, locate_executable, resolve_provider_registry,
+    ProviderSession, ResolvedProviderConfig, launch_wrap_unsupported, locate_executable,
+    resolve_provider_registry,
 };
 use paseo_agent::{
     ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
@@ -1204,6 +1206,7 @@ impl AgentService {
             native_handle: None,
             disallowed_tools: Vec::new(),
             tool_policy: None,
+            launch_wrap: Vec::new(),
         };
         let mut commands = paseo_agent::providers::list_plugin_commands(spec, connection).await?;
         let mut names = HashSet::new();
@@ -6738,6 +6741,48 @@ async fn start_non_claude_for_record(
     if !provider.enabled {
         return Err(format!("Provider '{}' is disabled", record.provider));
     }
+    let reason = if resume_session_id.is_some() {
+        "resume"
+    } else {
+        "create"
+    };
+    let mut options: BTreeMap<String, Value> = provider.options.clone().into_iter().collect();
+    if let Some(cfg_opts) = record
+        .config
+        .as_option()
+        .and_then(|config| config.provider_options.as_option())
+    {
+        options.extend(cfg_opts.clone());
+    }
+    let opened = paseo_mcp::open(inner, record, reason, provider.kind, &options).await?;
+    let started = launch_non_claude(
+        inner,
+        record,
+        provider,
+        resume_session_id,
+        native_handle,
+        options,
+        opened,
+    )
+    .await;
+    if started.is_err() {
+        paseo_mcp::launch_failed(inner, &record.id).await;
+    }
+    started
+}
+
+async fn launch_non_claude(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    provider: ResolvedProviderConfig,
+    resume_session_id: Option<String>,
+    native_handle: Option<Value>,
+    options: BTreeMap<String, Value>,
+    opened: PluginLaunch,
+) -> Result<ProviderSession, String> {
+    if !opened.launch.wrap.is_empty() && !provider.launch_wrap {
+        return Err(launch_wrap_unsupported(&provider.id));
+    }
     let config = record.config.as_option();
     // A plugin provider's own environment is part of the launch its connection gets.
     let plugin = provider.kind == ProviderKind::Plugin;
@@ -6746,9 +6791,8 @@ async fn start_non_claude_for_record(
     } else {
         provider.env.clone()
     };
-    if let Some(launch_env) = &record.launch_env {
-        env.extend(launch_env.clone());
-    }
+    env.extend(opened.launch.env.clone());
+    env.extend(paseo_mcp::identity_env(record));
     let executable = if plugin {
         PathBuf::new()
     } else {
@@ -6762,6 +6806,7 @@ async fn start_non_claude_for_record(
             .and_then(|c| c.system_prompt.as_option())
             .map(String::as_str),
         inner.append_system_prompt().await.as_deref(),
+        opened.system_prompt().as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -6769,25 +6814,17 @@ async fn start_non_claude_for_record(
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join("\n\n");
-    let mut options: BTreeMap<String, Value> = provider.options.clone().into_iter().collect();
-    if let Some(cfg_opts) = config.and_then(|c| c.provider_options.as_option()) {
-        options.extend(cfg_opts.clone());
-    }
     let mut mcp_servers: BTreeMap<String, Value> =
         paseo_mcp::configured_servers(record).into_iter().collect();
+    let plugin_servers: Vec<_> = opened
+        .mcp_servers(|name| mcp_servers.contains_key(name))?
+        .collect();
+    mcp_servers.extend(plugin_servers);
     if !mcp_servers.is_empty() && provider.kind == ProviderKind::Muse {
         return Err(format!(
             "MCP servers are not supported for {} yet",
             provider.label
         ));
-    }
-    if let Some(mcp) = inner.paseo_mcp.get() {
-        let reason = if resume_session_id.is_some() {
-            "resume"
-        } else {
-            "create"
-        };
-        mcp.plugin_tools.open(record, reason).await?;
     }
     if let Some(mcp) = inner.paseo_mcp.get()
         && mcp
@@ -6838,6 +6875,7 @@ async fn start_non_claude_for_record(
         tool_policy: config
             .and_then(|config| config.tool_policy.as_option())
             .and_then(preapproved_mcp_tools),
+        launch_wrap: opened.launch.wrap,
     };
     if plugin {
         let connection = connect_plugin_provider(inner, &provider).await?;

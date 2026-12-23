@@ -20,6 +20,41 @@ pub(crate) struct AgentOpenRequest {
     pub background: bool,
     pub labels: BTreeMap<String, String>,
     pub metadata: Map<String, Value>,
+    pub capabilities: SessionCapabilities,
+    #[serde(flatten)]
+    pub launch: AgentLaunch,
+}
+
+/// What the session applies of the things a plugin returns.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionCapabilities {
+    pub tools: bool,
+    pub disabled_tools: Vec<String>,
+    pub append_system_prompt: bool,
+    pub mcp_servers: bool,
+}
+
+/// The parts of a launch that each plugin passes on to the next.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentLaunch {
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub append_system_prompt: Vec<String>,
+    /// An absolute executable and its arguments that start the agent, or nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrap: Vec<String>,
+}
+
+/// What one plugin returned for a session.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentOpening {
+    pub tools: Vec<AgentToolDescriptor>,
+    pub mcp_servers: BTreeMap<String, Value>,
+    #[serde(flatten)]
+    pub launch: AgentLaunch,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -48,7 +83,7 @@ pub(crate) struct AgentToolDescriptor {
 pub(crate) struct PluginAgentTools {
     pub plugin_id: String,
     pub instance: u64,
-    pub tools: Vec<AgentToolDescriptor>,
+    pub opening: AgentOpening,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -106,18 +141,18 @@ impl PluginService {
         plugin_id: &str,
         instance: u64,
         request: &AgentOpenRequest,
-    ) -> Result<Vec<AgentToolDescriptor>, String> {
-        #[derive(Deserialize)]
-        struct OpenResult {
-            tools: Vec<AgentToolDescriptor>,
-        }
+    ) -> Result<AgentOpening, String> {
         let value = self
             .runtime
             .invoke_agent(plugin_id, instance, AgentCall::Open, json!(request))
             .await?;
-        serde_json::from_value::<OpenResult>(value)
-            .map(|reply| reply.tools)
-            .map_err(|e| e.to_string())
+        let opening: AgentOpening = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if let Some(program) = opening.launch.wrap.first()
+            && !std::path::Path::new(program).is_absolute()
+        {
+            return Err("wrap executable must be an absolute path".into());
+        }
+        Ok(opening)
     }
 
     pub(crate) async fn call_agent_tool(

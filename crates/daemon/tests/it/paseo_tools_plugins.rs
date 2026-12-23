@@ -26,12 +26,21 @@ export default function contribute(server) {
                 };
             }
         });
-        const collision = defineAgentTool({ ...echo, name: "list_agents" });
-        return { ...request, tools: [...request.tools, echo, collision] };
+        return { ...request, tools: [...request.tools, echo] };
     });
     return () => {};
 }
 "#;
+
+/// `SOURCE` with further tools of the given names.
+fn with_tools(names: &str) -> String {
+    SOURCE.replace(
+        "request.tools, echo]",
+        &format!(
+            r#"request.tools, echo, ...{names}.map(name => defineAgentTool({{ ...echo, name }}))]"#
+        ),
+    )
+}
 
 async fn installed() -> Fixture {
     let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true}))).await;
@@ -84,30 +93,9 @@ async fn http_lists_echo(f: &Fixture, query: &str) -> bool {
 
 #[tokio::test]
 async fn launch_discovery_execution_and_http_scope() {
-    let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true}))).await;
-    let source = SOURCE.replace(
-        "echo, collision]",
-        r#"echo, collision,
-        ...["list_terminals", "create_terminal", "kill_terminal", "capture_terminal",
-            "send_terminal_keys", "speak"].map(name => defineAgentTool({ ...echo, name }))]"#,
-    );
-    install(&mut f, "agent-test", &source).await;
+    let mut f = installed().await;
     let id = f.create_agent().await;
     let tools = f.tools_list_for(&id);
-    assert!(!tools.iter().any(|tool| tool["name"] == "speak"));
-    for builtin in [
-        "list_terminals",
-        "create_terminal",
-        "kill_terminal",
-        "capture_terminal",
-        "send_terminal_keys",
-    ] {
-        assert_eq!(
-            tools.iter().filter(|t| t["name"] == builtin).count(),
-            1,
-            "{builtin} should appear once as built-in"
-        );
-    }
     assert_eq!(
         tools.last().unwrap(),
         &json!({
@@ -163,8 +151,26 @@ async fn launch_discovery_execution_and_http_scope() {
 }
 
 #[tokio::test]
+async fn a_tool_named_like_a_paseo_tool_fails_the_launch() {
+    let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true}))).await;
+    install(&mut f, "agent-test", &with_tools(r#"["speak"]"#)).await;
+    let request = json!({"type":"agent.create.request",
+        "config":{"provider":"claude","cwd":f.cwd.path()}});
+    let reply = f.client.request(request, "agent.create.response").await;
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Agent tool speak from plugin agent-test collides with Paseo tool speak"),
+        "{reply}"
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn refresh_keeps_siblings_of_reserved_tools() {
-    let mut f = installed().await;
+    let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true}))).await;
+    install(&mut f, "agent-test", &with_tools(r#"["list_agents"]"#)).await;
     let id = f.id.clone();
     let names = f.relist_tools(&id).await;
     assert!(names.iter().any(|name| name == "echo_note"));
@@ -195,7 +201,7 @@ async fn live_reopen_reports_refresh() {
 #[tokio::test]
 async fn refresh_and_policy() {
     let mut f = Fixture::new(Some(json!({"version":1,"pluginsEnabled":true}))).await;
-    install(&mut f, "agent-test", &SOURCE.replace(", collision]", "]")).await;
+    install(&mut f, "agent-test", SOURCE).await;
     let id = f.id.clone();
     assert!(!f.tools_list_names().iter().any(|t| t == "echo_note"));
     let echo = f.call_tool(&id, "echo_note", json!({"note":"hello"})).await;
@@ -242,9 +248,7 @@ async fn refresh_and_policy() {
 async fn refresh_keeps_live_owner() {
     let mut f = installed().await;
     let id = f.create_agent().await;
-    let other = SOURCE
-        .replace("list_agents", "extra_note")
-        .replace("note=", "other=");
+    let other = with_tools(r#"["extra_note"]"#).replace("note=", "other=");
     install(&mut f, "aaa-test", &other).await;
     let names = f.relist_tools(&id).await;
     assert!(names.iter().any(|name| name == "extra_note"));
@@ -260,7 +264,7 @@ async fn first_plugin_after_empty_launch() {
     }))).await;
     let id = f.id.clone();
     assert!(f.tools_list_names().is_empty());
-    install(&mut f, "agent-test", &SOURCE.replace(", collision]", "]")).await;
+    install(&mut f, "agent-test", SOURCE).await;
     assert_eq!(f.relist_tools(&id).await, ["echo_note"]);
     f.shutdown().await;
 }

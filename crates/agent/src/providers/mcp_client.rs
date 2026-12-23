@@ -36,6 +36,8 @@ pub(super) struct McpServer {
     pub cwd: PathBuf,
     /// What a stdio server's own `env` overlays.
     pub env: BTreeMap<String, String>,
+    /// What a stdio server starts behind, like its agent.
+    pub wrap: Vec<String>,
     pub client_name: &'static str,
 }
 
@@ -201,6 +203,8 @@ impl Client {
                     name => name.to_owned(),
                 };
                 let executable = super::manifest::locate_executable(&command, &env)?;
+                let (executable, args) =
+                    super::session::wrapped_command(&server.wrap, executable, &args);
                 let (rpc, mut incoming) =
                     JsonRpcProcess::spawn(&server.name, &executable, &args, &server.cwd, &env)?;
                 let rpc = Arc::new(rpc);

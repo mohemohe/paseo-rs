@@ -530,9 +530,14 @@ impl ClaudeAgentSession {
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
-        let mut command = Command::new(&spec.program);
+        let (program, args) = crate::providers::session::wrapped_command(
+            &spec.wrap,
+            spec.program.clone(),
+            &spec.args,
+        );
+        let mut command = Command::new(&program);
         command
-            .args(&spec.args)
+            .args(&args)
             .current_dir(&spec.cwd)
             .envs(crate::login_shell::child_env())
             .envs(&spec.env)
@@ -542,7 +547,7 @@ impl ClaudeAgentSession {
             .kill_on_drop(true);
         let mut child =
             spawn_child_serialized(&mut command).map_err(|error| ClaudeError::SpawnFailed {
-                program: spec.program.display().to_string(),
+                program: program.display().to_string(),
                 kind: error.kind(),
                 message: error.to_string(),
             })?;
@@ -2742,6 +2747,7 @@ mod tests {
             cwd: std::env::current_dir().unwrap(),
             env: Default::default(),
             mcp_server_names: Vec::new(),
+            wrap: Vec::new(),
         };
         let servers = serde_json::json!({
             "paseo": {"type":"http", "headers":{"Authorization":"Bearer test-only"}}

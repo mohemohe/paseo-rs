@@ -1,11 +1,12 @@
 use super::{ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope};
 use crate::services::plugin::{
-    AgentOpenRequest, AgentToolResult, PluginAgentTools, PluginHookAgent, PluginService,
+    AgentLaunch, AgentOpenRequest, AgentOpening, AgentToolResult, PluginAgentTools,
+    PluginHookAgent, PluginService, SessionCapabilities,
 };
 use paseo_core::agent_storage::StoredAgentRecord;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, LazyLock, Weak},
 };
 use tokio::sync::Mutex;
@@ -24,7 +25,68 @@ struct Session {
     tools: Vec<Arc<PluginTool>>,
 }
 
-fn facts(record: &StoredAgentRecord, reason: &'static str) -> AgentOpenRequest {
+/// How to launch an agent once the plugins saw it.
+#[derive(Default)]
+pub(in crate::services) struct PluginLaunch {
+    pub launch: AgentLaunch,
+    /// The servers of the plugins, with the plugin each came from.
+    servers: BTreeMap<String, (String, Value)>,
+}
+
+impl PluginLaunch {
+    pub(in crate::services) fn without_plugins(record: &StoredAgentRecord) -> Self {
+        Self {
+            launch: AgentLaunch {
+                env: record.launch_env.clone().unwrap_or_default(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The plugins' MCP servers, for an agent created with the servers `saved` names.
+    pub(in crate::services) fn mcp_servers(
+        &self,
+        saved: impl Fn(&str) -> bool,
+    ) -> Result<impl Iterator<Item = (String, Value)>, String> {
+        for (name, (plugin_id, _)) in &self.servers {
+            let owner = if saved(name) {
+                "agent saved configuration"
+            } else if name == "paseo" {
+                "Paseo internal MCP server"
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "MCP server '{name}' from plugin {plugin_id} collides with {owner}"
+            ));
+        }
+        Ok(self
+            .servers
+            .iter()
+            .map(|(name, (_, server))| (name.clone(), server.clone())))
+    }
+
+    /// The plugins' instructions as one text.
+    pub(in crate::services) fn system_prompt(&self) -> Option<String> {
+        let prompt = self
+            .launch
+            .append_system_prompt
+            .iter()
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (!prompt.is_empty()).then_some(prompt)
+    }
+}
+
+fn facts(
+    record: &StoredAgentRecord,
+    reason: &'static str,
+    capabilities: SessionCapabilities,
+    launch: AgentLaunch,
+) -> AgentOpenRequest {
     AgentOpenRequest {
         agent_id: record.id.clone(),
         workspace_id: record.workspace_id.clone(),
@@ -36,6 +98,8 @@ fn facts(record: &StoredAgentRecord, reason: &'static str) -> AgentOpenRequest {
         background: record.background.unwrap_or_default(),
         labels: record.labels.clone(),
         metadata: record.metadata.clone(),
+        capabilities,
+        launch,
     }
 }
 
@@ -49,39 +113,53 @@ impl Session {
     ) -> Result<(), String> {
         let mut old = std::mem::take(&mut self.attachments);
         let mut replayed = HashSet::new();
+        let mut request = self.facts.clone();
         for (plugin_id, instance) in providers {
             if let Some(i) = old
                 .iter()
                 .position(|p| p.plugin_id == plugin_id && p.instance == instance)
             {
-                self.attachments.push(old.swap_remove(i));
+                let kept = old.swap_remove(i);
+                request.launch = kept.opening.launch.clone();
+                self.attachments.push(kept);
                 continue;
             }
             if self.facts.reason == "refresh" {
                 replayed.insert(self.attachments.len());
             }
             let opened = service
-                .open_agent_tools(&plugin_id, instance, &self.facts)
+                .open_agent_tools(&plugin_id, instance, &request)
                 .await
                 .map_err(|error| format!("Plugin {plugin_id} agent.open.before failed: {error}"));
-            let tools = match opened {
+            let opening = match opened {
                 Err(error) if keep_going => {
                     eprintln!("{error}");
-                    Vec::new()
+                    AgentOpening {
+                        launch: request.launch.clone(),
+                        ..Default::default()
+                    }
                 }
                 opened => opened?,
             };
+            request.launch = opening.launch.clone();
             // Remember even empty or failed opens until the instance changes.
             self.attachments.push(PluginAgentTools {
                 plugin_id,
                 instance,
-                tools,
+                opening,
             });
         }
         if !replayed.is_empty() {
             self.drop_colliding_tools(&replayed);
         }
-        self.tools = merge(&self.attachments);
+        let (tools, collisions) = merge(&self.attachments);
+        if !keep_going && let Some(collision) = collisions.first() {
+            return Err(collision.clone());
+        }
+        for collision in collisions {
+            eprintln!("{collision}");
+        }
+        self.tools = tools;
         Ok(())
     }
 
@@ -95,7 +173,7 @@ impl Session {
         let mut retained = HashMap::new();
         let mut taken = HashSet::new();
         for (i, plugin) in self.attachments.iter().enumerate() {
-            for tool in &plugin.tools {
+            for tool in &plugin.opening.tools {
                 if owners.get(tool.name.as_str()).copied() == Some(plugin.plugin_id.as_str()) {
                     retained.insert(tool.name.clone(), plugin.plugin_id.clone());
                 }
@@ -108,7 +186,7 @@ impl Session {
             if !replayed.contains(&i) {
                 continue;
             }
-            plugin.tools.retain(|tool| {
+            plugin.opening.tools.retain(|tool| {
                 let conflict = RESERVED.contains(tool.name.as_str())
                     || taken.contains(&tool.name)
                     || retained
@@ -122,8 +200,33 @@ impl Session {
                 }
                 !conflict
             });
-            taken.extend(plugin.tools.iter().map(|tool| tool.name.clone()));
+            taken.extend(plugin.opening.tools.iter().map(|tool| tool.name.clone()));
         }
+    }
+
+    /// What the opened plugins ask of the provider launch.
+    fn launch(&self) -> Result<PluginLaunch, String> {
+        let mut servers = BTreeMap::<String, (String, Value)>::new();
+        for PluginAgentTools {
+            plugin_id, opening, ..
+        } in &self.attachments
+        {
+            for (name, server) in &opening.mcp_servers {
+                if let Some((owner, _)) = servers.get(name) {
+                    return Err(format!(
+                        "Plugin {plugin_id} agent.open.before failed: MCP server {name} from plugin {plugin_id} collides with plugin {owner}"
+                    ));
+                }
+                servers.insert(name.clone(), (plugin_id.clone(), server.clone()));
+            }
+        }
+        let last = self.attachments.last();
+        Ok(PluginLaunch {
+            launch: last
+                .map_or(&self.facts.launch, |last| &last.opening.launch)
+                .clone(),
+            servers,
+        })
     }
 }
 
@@ -139,9 +242,11 @@ impl Registry {
         &self,
         record: &StoredAgentRecord,
         reason: &'static str,
-    ) -> Result<bool, String> {
+        capabilities: SessionCapabilities,
+    ) -> Result<PluginLaunch, String> {
+        let base = PluginLaunch::without_plugins(record);
         let Some(service) = self.service.upgrade() else {
-            return Ok(false);
+            return Ok(base);
         };
         service.required_plugins_ready().await?;
         let slot = self
@@ -153,21 +258,25 @@ impl Registry {
             .clone();
         let mut guard = slot.lock().await;
         let mut session = Session {
-            facts: facts(record, reason),
+            facts: facts(record, reason, capabilities, base.launch),
             attachments: vec![],
             tools: vec![],
         };
         let opened = session
             .sync(&service, service.agent_tool_providers(), false)
-            .await;
-        if let Err(error) = opened {
-            drop(guard);
-            self.detach(&record.id).await;
-            return Err(error);
+            .await
+            .and_then(|()| session.launch());
+        match opened {
+            Ok(launch) => {
+                *guard = Some(session);
+                Ok(launch)
+            }
+            Err(error) => {
+                drop(guard);
+                self.detach(&record.id).await;
+                Err(error)
+            }
         }
-        let attached = !session.tools.is_empty();
-        *guard = Some(session);
-        Ok(attached)
     }
 
     pub(in crate::services) async fn detach(&self, id: &str) {
@@ -200,7 +309,12 @@ impl Registry {
             .eq(providers.iter().map(|(id, n)| (id, *n)))
         {
             if let Ok(Some(record)) = ctx.agent().ok()?.tool_record(id).await {
-                session.facts = facts(&record, "refresh");
+                let AgentOpenRequest {
+                    capabilities,
+                    launch,
+                    ..
+                } = session.facts.clone();
+                session.facts = facts(&record, "refresh", capabilities, launch);
             } else {
                 session.facts.reason = "refresh";
             }
@@ -226,22 +340,25 @@ static RESERVED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
         .collect()
 });
 
-fn merge(attachments: &[PluginAgentTools]) -> Vec<Arc<PluginTool>> {
+/// The tools to offer, and why the others are not.
+fn merge(attachments: &[PluginAgentTools]) -> (Vec<Arc<PluginTool>>, Vec<String>) {
     let mut plugins = Vec::new();
-    let mut seen = HashSet::new();
+    let mut collisions = Vec::new();
+    let mut seen = HashMap::new();
     for plugin in attachments {
         let plugin_id = &plugin.plugin_id;
-        for tool in plugin.tools.iter().cloned() {
+        for tool in plugin.opening.tools.iter().cloned() {
             let name = tool.name;
             if RESERVED.contains(name.as_str()) {
-                eprintln!(
+                collisions.push(format!(
                     "Agent tool {name} from plugin {plugin_id} collides with Paseo tool {name}"
-                );
-            } else if !seen.insert(name.clone()) {
-                eprintln!(
-                    "Agent tool {name} from plugin {plugin_id} collides with another plugin tool"
-                );
+                ));
+            } else if let Some(owner) = seen.get(&name) {
+                collisions.push(format!(
+                    "Agent tool {name} from plugin {plugin_id} collides with plugin {owner}"
+                ));
             } else {
+                seen.insert(name.clone(), plugin_id);
                 plugins.push(Arc::new(PluginTool {
                     definition: ToolDefinition {
                         name,
@@ -257,7 +374,7 @@ fn merge(attachments: &[PluginAgentTools]) -> Vec<Arc<PluginTool>> {
             }
         }
     }
-    plugins
+    (plugins, collisions)
 }
 
 pub(super) async fn catalog(

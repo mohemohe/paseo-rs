@@ -45,7 +45,8 @@ mod agent_tools;
 mod archive_checks;
 #[allow(unused_imports)]
 pub(crate) use agent_tools::{
-    AgentOpenRequest, AgentToolDescriptor, AgentToolResult, PluginAgentTools, PluginHookAgent,
+    AgentLaunch, AgentOpenRequest, AgentOpening, AgentToolDescriptor, AgentToolResult,
+    PluginAgentTools, PluginHookAgent, SessionCapabilities,
 };
 pub(crate) mod lifecycle;
 mod managed_source;

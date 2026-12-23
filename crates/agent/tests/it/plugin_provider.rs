@@ -49,6 +49,7 @@ fn spec() -> ProviderLaunchSpec {
         native_handle: None,
         disallowed_tools: Vec::new(),
         tool_policy: None,
+        launch_wrap: Vec::new(),
     }
 }
 
@@ -381,6 +382,41 @@ async fn reopen(provider: &mut Provider, messages: &[&str]) -> (Value, Value) {
         json!({"type": "session.ready", "requestId": opening["requestId"]}),
     );
     (session, opening)
+}
+
+#[tokio::test]
+async fn a_launch_wrap_needs_a_provider_that_applies_it() {
+    for supported in [false, true] {
+        let (inputs_tx, inputs) = mpsc::unbounded_channel();
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let mut provider = Provider { inputs, events };
+        let connection = PluginConnection {
+            capabilities: supported
+                .then(|| "session.launch_wrap".to_owned())
+                .into_iter()
+                .collect(),
+            inputs: inputs_tx,
+            events: events_rx,
+        };
+        let spec = ProviderLaunchSpec {
+            launch_wrap: vec!["/bin/box".to_owned(), "-x".to_owned()],
+            ..spec()
+        };
+        let start = tokio::spawn(PluginAgentSession::start(spec, connection));
+        if supported {
+            let opening = provider.next().await;
+            assert_eq!(opening["config"]["wrap"], json!(["/bin/box", "-x"]));
+            start.abort();
+        } else {
+            let Err(error) = start.await.unwrap() else {
+                panic!("the wrap was dropped");
+            };
+            assert_eq!(
+                error,
+                "Provider 'example' cannot run a session behind a launch wrap"
+            );
+        }
+    }
 }
 
 #[tokio::test]

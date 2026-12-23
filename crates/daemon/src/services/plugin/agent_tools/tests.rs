@@ -114,6 +114,8 @@ async fn exercise_service(runtime: PluginRuntimeController) {
         background: true,
         labels: Default::default(),
         metadata: Default::default(),
+        capabilities: Default::default(),
+        launch: Default::default(),
     };
     assert!(
         service
@@ -126,7 +128,8 @@ async fn exercise_service(runtime: PluginRuntimeController) {
     let tools = service
         .open_agent_tools(ID, instance, &request)
         .await
-        .unwrap();
+        .unwrap()
+        .tools;
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "note");
     assert_eq!(tools[0].title.as_deref(), Some("Note"));

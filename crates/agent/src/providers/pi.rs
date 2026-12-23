@@ -24,7 +24,7 @@ use super::common::{
     turn_completed, turn_started,
 };
 use super::extension_file::ExtensionFile;
-use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
 
@@ -71,8 +71,9 @@ struct PiProcess {
 impl PiProcess {
     async fn start(spec: &ProviderLaunchSpec, args: &[String]) -> Result<Self, String> {
         let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
+        let (executable, args) = wrapped_command(&spec.launch_wrap, executable, args);
         let (rpc, incoming) =
-            JsonlRpcProcess::spawn(&spec.provider_id, &executable, args, &spec.cwd, &spec.env)?;
+            JsonlRpcProcess::spawn(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)?;
         let state = rpc
             .request(json!({ "type": "get_state" }), RPC_TIMEOUT)
             .await
@@ -223,7 +224,7 @@ fn adapter_hint(spec: &ProviderLaunchSpec) -> String {
         .iter()
         .filter(|(key, _)| !session.contains(&key.as_str()))
         .collect();
-    json!([spec.executable, spec.args, spec.cwd, env]).to_string()
+    json!([spec.executable, spec.args, spec.cwd, env, spec.launch_wrap]).to_string()
 }
 
 /// Upstream `resolvePiAgentDir`.

@@ -48,6 +48,28 @@ pub struct ProviderLaunchSpec {
     pub disallowed_tools: Vec<String>,
     /// The MCP tools approved in advance, for a plugin provider that can take them.
     pub tool_policy: Option<Value>,
+    /// An absolute executable and its arguments that start the provider, or nothing.
+    pub launch_wrap: Vec<String>,
+}
+
+/// Upstream `LaunchWrapUnsupportedError`. Running without the wrap would drop a sandbox.
+pub fn launch_wrap_unsupported(provider_id: &str) -> String {
+    format!("Provider '{provider_id}' cannot run a session behind a launch wrap")
+}
+
+/// The command that starts `executable` behind `wrap`.
+pub(crate) fn wrapped_command(
+    wrap: &[String],
+    executable: PathBuf,
+    args: &[String],
+) -> (PathBuf, Vec<String>) {
+    match wrap {
+        [] => (executable, args.to_vec()),
+        [program, wrap_args @ ..] => {
+            let command = [executable.to_string_lossy().into_owned()];
+            (PathBuf::from(program), [wrap_args, &command, args].concat())
+        }
+    }
 }
 
 /// Discovered models and modes for a provider.

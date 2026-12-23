@@ -25,7 +25,9 @@ use super::common::{
     tool_call_item, turn_canceled, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::CODEX_MODES;
-use super::session::{ObservedAccountUsage, ProviderCatalogData, ProviderLaunchSpec};
+use super::session::{
+    ObservedAccountUsage, ProviderCatalogData, ProviderLaunchSpec, wrapped_command,
+};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{StreamedText, assistant_chunk};
 
@@ -75,14 +77,10 @@ pub struct CodexAgentSession {
 impl CodexAgentSession {
     pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
         let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
-        let (rpc, mut incoming_rx) = spawn_and_initialize(
-            &spec.provider_id,
-            &executable,
-            &spec.args,
-            &spec.cwd,
-            &spec.env,
-        )
-        .await?;
+        let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &spec.args);
+        let (rpc, mut incoming_rx) =
+            spawn_and_initialize(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)
+                .await?;
         let rpc = Arc::new(rpc);
 
         let mode_id = spec.mode_id.clone().or_else(|| {
@@ -103,6 +101,8 @@ impl CodexAgentSession {
 
         let custom = CustomModelProvider::new(&spec.provider_id, &spec.label, &spec.env);
 
+        let instructions = developer_instructions(&rpc, &spec).await;
+
         let response = if let Some(thread_id) = spec.resume_session_id.as_deref() {
             let mut params = json!({
                 "threadId": thread_id,
@@ -110,6 +110,9 @@ impl CodexAgentSession {
                 "persistExtendedHistory": true,
             });
             apply_mode(&mut params, mode_id.as_deref());
+            if let Some(instructions) = instructions {
+                params["developerInstructions"] = Value::String(instructions);
+            }
             if let Some(model) = &spec.model {
                 params["model"] = Value::String(model.clone());
             }
@@ -139,8 +142,8 @@ impl CodexAgentSession {
             if let Some(model) = &spec.model {
                 params["model"] = Value::String(model.clone());
             }
-            if let Some(sys) = spec.system_prompt.as_deref().filter(|s| !s.is_empty()) {
-                params["developerInstructions"] = Value::String(sys.to_owned());
+            if let Some(instructions) = instructions {
+                params["developerInstructions"] = Value::String(instructions);
             }
             if let Some(tier) = &service_tier {
                 params["serviceTier"] = Value::String(tier.clone());
@@ -754,6 +757,25 @@ async fn saved_model_provider(rpc: &JsonRpcProcess, thread_id: &str) -> Option<S
     let response = rpc.request("thread/read", params, CONTROL_TIMEOUT).await;
     let provider = response.ok()?["thread"]["modelProvider"].take();
     provider.as_str().map(str::to_owned)
+}
+
+/// Upstream `threadDeveloperInstructions`. Codex uses a thread's instructions in place of the ones
+/// in its config, so these carry the configured ones ahead of them.
+async fn developer_instructions(rpc: &JsonRpcProcess, spec: &ProviderLaunchSpec) -> Option<String> {
+    let own = spec.system_prompt.as_deref().map(str::trim);
+    let own = own.filter(|prompt| !prompt.is_empty())?;
+    let params = json!({ "cwd": spec.cwd.to_string_lossy() });
+    let config = rpc.request("config/read", params, CONTROL_TIMEOUT).await;
+    let config = config.unwrap_or_default();
+    let configured = config
+        .pointer("/config/developer_instructions")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty());
+    Some(match configured {
+        Some(configured) => format!("{configured}\n\n{own}"),
+        None => own.to_owned(),
+    })
 }
 
 fn apply_mode(params: &mut Value, mode_id: Option<&str>) {

@@ -180,20 +180,61 @@
     }
   };
 
+  // What an agent.open.before handler may change. What it leaves out stays as it was, and the first
+  // handler that selects a wrap owns it, so a later one cannot silently drop a sandbox.
+  function nextOpen(previous, result) {
+    const hook = "agent.open.before";
+    const changeable = ["env", "tools", "mcpServers", "appendSystemPrompt", "wrap"];
+    const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+    const strings = (value) => Array.isArray(value) && value.every((item) => typeof item === "string");
+    const same = (a, b) => {
+      if (a === b) return true;
+      if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+      if (Array.isArray(a) !== Array.isArray(b)) return false;
+      const keys = (value) => Object.keys(value).filter((key) => value[key] !== undefined);
+      return keys(a).length === keys(b).length && keys(a).every((key) => same(a[key], b[key]));
+    };
+    if (!record(result)) throw new Error("Invalid " + hook + " request");
+    const { env, tools, mcpServers, appendSystemPrompt, wrap } = result;
+    const valid = {
+      env: record(env) && strings(Object.values(env)),
+      tools: Array.isArray(tools),
+      mcpServers: record(mcpServers) && Object.values(mcpServers).every(record),
+      appendSystemPrompt: appendSystemPrompt === undefined || strings(appendSystemPrompt),
+      wrap: wrap === undefined || (strings(wrap) && wrap.length > 0),
+    };
+    const invalid = changeable.find((field) => !valid[field]);
+    if (invalid) throw new Error("Invalid " + hook + " request (" + invalid + ")");
+    for (const field of Object.keys(previous)) {
+      if (changeable.includes(field)) continue;
+      if (result[field] === undefined && ["background", "metadata", "capabilities"].includes(field)) continue;
+      if (!same(previous[field], result[field]))
+        throw new Error(
+          hook + " hooks can only change env, tools, mcpServers, appendSystemPrompt, and wrap");
+    }
+    if (previous.wrap !== undefined && wrap !== undefined && !same(previous.wrap, wrap))
+      throw new Error(hook + " hooks cannot change a wrap an earlier hook selected");
+    return {
+      ...previous,
+      env,
+      tools,
+      mcpServers,
+      appendSystemPrompt: appendSystemPrompt ?? previous.appendSystemPrompt,
+      wrap: previous.wrap ?? wrap,
+    };
+  }
+
   async function openAgent(input, context) {
-    let request = { ...input, env: {}, mcpServers: {}, tools: [] };
+    let request = { ...input, env: input.env ?? {}, mcpServers: {}, tools: [] };
     for (const handler of hooks.get(open) ?? []) {
       context.signal.throwIfAborted();
       // Clone the wire fields independently so executable tools survive the chain.
       const { tools, ...fields } = request;
       const result = await handler({ request: { ...clone(fields), tools: [...tools] } }, context);
       if (result === undefined) continue;
-      if (!Array.isArray(result?.tools))
-        throw new Error("Invalid agent.open.before request");
-      request = result;
+      request = nextOpen(request, result);
     }
     context.signal.throwIfAborted();
-    // This port applies only tools, ignoring env, mcpServers, appendSystemPrompt and wrap.
     const definitions = new Map();
     const tools = [];
     if (input.purpose !== "history") {
@@ -207,7 +248,8 @@
       }
     }
     agentTools.set(input.agentId, definitions);
-    return { tools };
+    const { env, mcpServers, appendSystemPrompt, wrap } = request;
+    return clone({ tools, env, mcpServers, appendSystemPrompt, wrap });
   }
 
   async function callAgentTool({ agent, name, input }, { paseo, signal }) {

@@ -25,7 +25,7 @@ use super::common::{
 };
 use super::extension_file::ExtensionFile;
 use super::manifest::OMP_MODES;
-use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::ReplyStream;
 
@@ -98,6 +98,7 @@ impl OmpAgentSession {
             args.extend(["--extension".to_owned(), file.path()]);
         }
 
+        let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &args);
         let (rpc, mut incoming_rx) =
             JsonlRpcProcess::spawn(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)?;
         let rpc = Arc::new(rpc);

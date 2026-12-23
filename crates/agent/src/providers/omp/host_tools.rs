@@ -45,6 +45,7 @@ impl HostTools {
                     config: config.clone(),
                     cwd: spec.cwd.clone(),
                     env: spec.env.clone(),
+                    wrap: spec.launch_wrap.clone(),
                     client_name: "paseo-omp-mcp",
                 };
                 let own = is_paseo_mcp(config);

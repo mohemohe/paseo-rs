@@ -27,7 +27,7 @@ use super::common::{
     turn_completed, turn_failed, turn_started,
 };
 use super::import::{ImportListOptions, ImportableSession, ImportedSession};
-use super::session::ProviderLaunchSpec;
+use super::session::{ProviderLaunchSpec, launch_wrap_unsupported};
 
 /// The provider protocol version Paseo speaks.
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
@@ -41,6 +41,7 @@ pub const PLUGIN_CAPABILITIES: &[&str] = &[
     "session.can_stop_runtime",
     "session.archive",
     "session.configure",
+    "session.launch_wrap",
     "session.list",
     "session.metrics",
     "session.persistence",
@@ -597,6 +598,16 @@ impl PluginAgentSession {
             .map(|id| decode_persistence(&spec.provider_id, id))
             .transpose()?;
         let mut config = session_config(&spec, persist);
+        if !spec.launch_wrap.is_empty() {
+            if !connection
+                .capabilities
+                .iter()
+                .any(|capability| capability == "session.launch_wrap")
+            {
+                return Err(launch_wrap_unsupported(&spec.provider_id));
+            }
+            config["wrap"] = json!(spec.launch_wrap);
+        }
         // Only a hint: the daemon enforces the policy itself.
         if let Some(policy) = spec.tool_policy
             && connection

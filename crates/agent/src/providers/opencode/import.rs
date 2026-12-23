@@ -24,7 +24,7 @@ impl Server {
     /// `None` for OpenCode 2, whose session API differs.
     async fn open(provider: &ResolvedProviderConfig, cwd: &Path) -> Result<Option<Self>, String> {
         let (target, version, child) =
-            resolve_server(&provider.id, &provider.command, &provider.env, cwd).await?;
+            resolve_server(&provider.id, &provider.command, &provider.env, cwd, &[]).await?;
         let server = Self { target, child };
         if version == OpenCodeApiVersion::V2 {
             server.close().await;

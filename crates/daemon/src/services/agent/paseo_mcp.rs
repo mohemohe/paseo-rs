@@ -1,11 +1,14 @@
 use super::{AgentService, AgentServiceInner, ClaudeAgentSession, StoredAgentRecord};
+use crate::services::paseo_tools::plugin_tools::PluginLaunch;
 use crate::services::paseo_tools::{
     ToolCaller, ToolContext, ToolScope,
     mcp::{McpServerInfo, handle_mcp_message},
 };
+use crate::services::plugin::SessionCapabilities;
+use paseo_agent::providers::ProviderKind;
 use paseo_agent::{ClaudeCommandSpec, ClaudeError, SdkMcpHandler};
 use serde_json::{Map, Value};
-use std::{pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, pin::Pin, sync::Arc};
 
 impl AgentService {
     pub(crate) async fn tool_record(&self, id: &str) -> Result<Option<StoredAgentRecord>, String> {
@@ -17,6 +20,68 @@ impl AgentService {
     }
 }
 
+/// Lets the plugins see an agent before it launches. The caller closes the plugins' side again
+/// when the launch fails.
+pub(super) async fn open(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    reason: &'static str,
+    kind: ProviderKind,
+    options: &BTreeMap<String, Value>,
+) -> Result<PluginLaunch, String> {
+    let Some(mcp) = inner.paseo_mcp.get() else {
+        return Ok(PluginLaunch::without_plugins(record));
+    };
+    let disabled = mcp.config().paseo_catalog(&agent_scope(record)).await.1;
+    // Without MCP an ACP agent gets no tools either.
+    let refuses_mcp = options.get("supportsMcpServers") == Some(&Value::Bool(false));
+    let capabilities = SessionCapabilities {
+        tools: disabled.is_some()
+            && record.internal != Some(true)
+            && kind != ProviderKind::Muse
+            && !refuses_mcp,
+        disabled_tools: disabled.unwrap_or_default(),
+        append_system_prompt: !matches!(kind, ProviderKind::Copilot | ProviderKind::GenericAcp),
+        mcp_servers: !matches!(kind, ProviderKind::Pi | ProviderKind::Muse) && !refuses_mcp,
+    };
+    mcp.plugin_tools.open(record, reason, capabilities).await
+}
+
+/// Drops what the plugins attached to an agent whose launch failed.
+pub(super) async fn launch_failed(inner: &AgentServiceInner, agent_id: &str) {
+    if let Some(mcp) = inner.paseo_mcp.get() {
+        mcp.plugin_tools.detach(agent_id).await;
+    }
+}
+
+/// Upstream `agentIdentityEnv`, how the `paseo` CLI inside an agent knows whose it is.
+pub(super) fn identity_env(record: &StoredAgentRecord) -> impl Iterator<Item = (String, String)> {
+    [
+        ("PASEO_AGENT_ID", Some(&record.id)),
+        ("PASEO_AGENT_CWD", Some(&record.cwd)),
+        ("PASEO_WORKSPACE_ID", record.workspace_id.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_owned(), value?.clone())))
+}
+
+fn agent_scope(record: &StoredAgentRecord) -> ToolScope {
+    ToolScope::Agent(ToolCaller {
+        agent_id: record.id.clone(),
+        cwd: record.cwd.clone(),
+        provider_id: record.provider.clone(),
+        workspace_id: record.workspace_id.clone(),
+    })
+}
+
+fn plugin_error(message: String) -> ClaudeError {
+    ClaudeError::Io {
+        operation: "open plugin tools",
+        kind: std::io::ErrorKind::Other,
+        message,
+    }
+}
+
 pub(super) async fn start(
     inner: &AgentServiceInner,
     spec: ClaudeCommandSpec,
@@ -24,6 +89,54 @@ pub(super) async fn start(
     reason: &'static str,
     version: Option<&str>,
 ) -> Result<ClaudeAgentSession, ClaudeError> {
+    let opened = open(
+        inner,
+        record,
+        reason,
+        ProviderKind::Claude,
+        &BTreeMap::new(),
+    )
+    .await
+    .map_err(plugin_error)?;
+    let started = launch(inner, spec, record, version, opened).await;
+    if started.is_err() {
+        launch_failed(inner, &record.id).await;
+    }
+    started
+}
+
+async fn launch(
+    inner: &AgentServiceInner,
+    mut spec: ClaudeCommandSpec,
+    record: &StoredAgentRecord,
+    version: Option<&str>,
+    opened: PluginLaunch,
+) -> Result<ClaudeAgentSession, ClaudeError> {
+    let dropped: Vec<_> = record
+        .launch_env
+        .iter()
+        .flat_map(|env| env.keys())
+        .filter(|name| !opened.launch.env.contains_key(*name))
+        .collect();
+    if !dropped.is_empty() {
+        // The provider's own value was behind the one the plugins dropped.
+        let provider = super::claude_provider_for(inner, &record.provider)
+            .await
+            .map_err(plugin_error)?;
+        let configured = provider.env.unwrap_or_default();
+        for name in dropped {
+            match configured.get(name) {
+                Some(value) => spec.env.insert(name.clone(), value.clone()),
+                None => spec.env.remove(name),
+            };
+        }
+    }
+    spec.env.extend(opened.launch.env.clone());
+    spec.env.extend(identity_env(record));
+    if let Some(prompt) = opened.system_prompt() {
+        spec.append_system_prompt(&prompt);
+    }
+    spec.wrap = opened.launch.wrap.clone();
     // Like upstream, allow wrappers that report no version.
     let takes_servers = version
         .and_then(paseo_agent::parse_claude_code_version)
@@ -31,6 +144,13 @@ pub(super) async fn start(
     let mut servers = configured_servers(record);
     // The user's own server of this name replaces the built-in one, even where it is skipped.
     let own_paseo = servers.contains_key(SDK_SERVER_INFO.name);
+    let plugin_servers: Vec<_> = opened
+        .mcp_servers(|name| servers.contains_key(name))
+        .map_err(plugin_error)?
+        .collect();
+    spec.mcp_server_names
+        .extend(plugin_servers.iter().map(|(name, _)| name.clone()));
+    servers.extend(plugin_servers);
     let mut warning = None;
     if !takes_servers && !servers.is_empty() {
         warning = Some(skipped_servers_warning(&servers, version));
@@ -43,38 +163,24 @@ pub(super) async fn start(
         servers.clear();
     }
     let mut handler: Option<Arc<dyn SdkMcpHandler>> = None;
-    if let Some(mcp) = inner.paseo_mcp.get() {
-        mcp.plugin_tools
-            .open(record, reason)
+    if !own_paseo
+        && let Some(mcp) = inner.paseo_mcp.get()
+        && mcp
+            .config()
+            .offers_paseo_mcp(&record.id, &record.provider)
             .await
-            .map_err(|message| ClaudeError::Io {
-                operation: "open plugin tools",
-                kind: std::io::ErrorKind::Other,
-                message,
-            })?;
-        if !own_paseo
-            && mcp
-                .config()
-                .offers_paseo_mcp(&record.id, &record.provider)
-                .await
+    {
+        let password = &mcp.config().password;
+        if password.configured()
+            && takes_servers
+            && let Some(Value::Object(paseo)) = password.runtime_mcp_servers(&record.id)
         {
-            let password = &mcp.config().password;
-            if password.configured()
-                && takes_servers
-                && let Some(Value::Object(paseo)) = password.runtime_mcp_servers(&record.id)
-            {
-                servers.extend(paseo);
-            } else {
-                handler = Some(Arc::new(Paseo {
-                    ctx: mcp.clone(),
-                    scope: ToolScope::Agent(ToolCaller {
-                        agent_id: record.id.clone(),
-                        cwd: record.cwd.clone(),
-                        provider_id: record.provider.clone(),
-                        workspace_id: record.workspace_id.clone(),
-                    }),
-                }));
-            }
+            servers.extend(paseo);
+        } else {
+            handler = Some(Arc::new(Paseo {
+                ctx: mcp.clone(),
+                scope: agent_scope(record),
+            }));
         }
     }
     let servers = (!servers.is_empty()).then_some(Value::Object(servers));

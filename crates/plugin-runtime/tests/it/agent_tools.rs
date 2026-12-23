@@ -61,7 +61,7 @@ fn call(id: &str, note: &str) -> Value {
 }
 
 fn descriptors() -> Value {
-    json!({"tools":[{
+    json!({"env":{}, "mcpServers":{}, "tools":[{
         "name":"append_note", "title":"Append", "description":"Append a note",
         "inputSchema":{
             "$schema":"http://json-schema.org/draft-07/schema#",
@@ -118,7 +118,10 @@ fn attachments_are_replaced_per_agent() {
     let missing = json!({"isError":true,"text":"Agent tool not attached: append_note"});
     open(request("a", "one"));
     open(request("b", "two"));
-    assert_eq!(open(request("a", "empty")), json!({"tools":[]}));
+    assert_eq!(
+        open(request("a", "empty")),
+        json!({"env":{},"mcpServers":{},"tools":[]})
+    );
     assert_eq!(execute("a"), missing);
     assert_eq!(execute("b")["structuredContent"]["opened"], "two");
     open(request("a", "three"));
@@ -128,7 +131,7 @@ fn attachments_are_replaced_per_agent() {
     assert_eq!(execute("a"), missing);
     let mut history = request("b", "four");
     history["purpose"] = json!("history");
-    assert_eq!(open(history), json!({"tools":[]}));
+    assert_eq!(open(history), json!({"env":{},"mcpServers":{},"tools":[]}));
     assert_eq!(execute("b"), missing);
 }
 

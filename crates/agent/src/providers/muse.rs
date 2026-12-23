@@ -25,7 +25,7 @@ use super::common::{
     turn_canceled, turn_completed, turn_failed, turn_started,
 };
 use super::manifest::MUSE_MODES;
-use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{StreamedText, assistant_chunk};
 
@@ -73,6 +73,7 @@ impl MuseAgentSession {
         if !args.iter().any(|a| a == "serve") {
             args.push("serve".to_owned());
         }
+        let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &args);
         let (rpc, mut incoming_rx) =
             JsonRpcProcess::spawn(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)?;
         let rpc = Arc::new(rpc);

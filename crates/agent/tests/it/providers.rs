@@ -48,6 +48,7 @@ fn spec(
         mcp_servers: BTreeMap::new(),
         disallowed_tools: Vec::new(),
         tool_policy: None,
+        launch_wrap: Vec::new(),
     }
 }
 

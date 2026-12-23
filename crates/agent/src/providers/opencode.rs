@@ -30,7 +30,7 @@ use super::common::{
     turn_failed, turn_started,
 };
 use super::manifest::{OPENCODE_MODES, apply_merged_env};
-use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stream::{StreamedText, assistant_chunk};
 
 pub(super) mod import;
@@ -282,6 +282,7 @@ async fn resolve_server(
     command: &[String],
     env: &BTreeMap<String, String>,
     cwd: &std::path::Path,
+    wrap: &[String],
 ) -> Result<(HttpTarget, OpenCodeApiVersion, Option<Child>), String> {
     let password = env
         .get("OPENCODE_SERVER_PASSWORD")
@@ -294,6 +295,11 @@ async fn resolve_server(
         .or_else(|| std::env::var("OPENCODE_SERVER_URL").ok())
         .filter(|u| !u.trim().is_empty())
     {
+        if !wrap.is_empty() {
+            return Err(format!(
+                "Provider '{provider_id}' cannot run a session behind a launch wrap: OPENCODE_SERVER_URL names a server that is already running"
+            ));
+        }
         let target = HttpTarget::from_url(url.trim(), password.as_deref())?;
         let api_version = detect_api_version_from_server(&target).await;
         return Ok((target, api_version, None));
@@ -317,6 +323,7 @@ async fn resolve_server(
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     drop(listener);
 
+    let (executable, args) = wrapped_command(wrap, executable, args);
     let mut cmd = Command::new(&executable);
     crate::process::configure_background_command(&mut cmd);
     cmd.args(args)
@@ -481,8 +488,14 @@ impl OpenCodeAgentSession {
     pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
         let mut command = vec![spec.executable.to_string_lossy().into_owned()];
         command.extend(spec.args.clone());
-        let (target, api_version, child) =
-            resolve_server(&spec.provider_id, &command, &spec.env, &spec.cwd).await?;
+        let (target, api_version, child) = resolve_server(
+            &spec.provider_id,
+            &command,
+            &spec.env,
+            &spec.cwd,
+            &spec.launch_wrap,
+        )
+        .await?;
         register_mcp_servers(&target, api_version, child.is_some(), &spec).await?;
 
         let session_id = if let Some(resume_id) = spec.resume_session_id.as_deref() {
@@ -868,7 +881,8 @@ pub async fn discover_opencode_catalog(
     env: &BTreeMap<String, String>,
 ) -> Result<ProviderCatalogData, String> {
     let cwd = std::env::temp_dir();
-    let (target, api_version, mut child) = resolve_server(provider_id, command, env, &cwd).await?;
+    let (target, api_version, mut child) =
+        resolve_server(provider_id, command, env, &cwd, &[]).await?;
     let result = async {
         match api_version {
             OpenCodeApiVersion::V2 => {

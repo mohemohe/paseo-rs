@@ -30,7 +30,7 @@ use super::manifest::{
     ANTIGRAVITY_MODES, COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID, COPILOT_AUTOPILOT_MODE_ID,
     COPILOT_MODES,
 };
-use super::session::{ProviderCatalogData, ProviderLaunchSpec};
+use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{assistant_chunk, merge_update};
 
@@ -92,13 +92,9 @@ pub struct AcpAgentSession {
 impl AcpAgentSession {
     pub async fn start(spec: ProviderLaunchSpec, flavor: AcpFlavor) -> Result<Self, String> {
         let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
-        let (rpc, mut incoming_rx) = JsonRpcProcess::spawn(
-            &spec.provider_id,
-            &executable,
-            &spec.args,
-            &spec.cwd,
-            &spec.env,
-        )?;
+        let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &spec.args);
+        let (rpc, mut incoming_rx) =
+            JsonRpcProcess::spawn(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)?;
         let rpc = Arc::new(rpc);
 
         let init_result = rpc
