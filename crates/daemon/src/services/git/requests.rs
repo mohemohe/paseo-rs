@@ -22,7 +22,7 @@ use paseo_protocol::{
     SubscribeCheckoutDiffResponsePayload,
 };
 
-use super::watch::CheckoutWatch;
+use super::watch::{CheckoutWatch, DIFF_DEBOUNCE};
 use super::{ForgePollClaim, GIT_SNAPSHOT_TTL, GitRuntimeService, branch, diff, mutation};
 use crate::router::SessionContext;
 use crate::services::workspace::WorkspaceUpdatePublisher;
@@ -291,7 +291,7 @@ impl GitRuntimeService {
         let compare = request.compare;
         // Observe before reading so changes during bootstrap remain pending.
         let wake = Arc::new(tokio::sync::Notify::new());
-        let watch = CheckoutWatch::start(self, &cwd, wake.clone()).await;
+        let watch = CheckoutWatch::start(self, &cwd, wake.clone(), DIFF_DEBOUNCE).await;
         let mut previous = self.diff_snapshot(cwd.clone(), compare.clone()).await;
         let response = SubscribeCheckoutDiffResponsePayload {
             subscription_id: subscription_id.clone(),

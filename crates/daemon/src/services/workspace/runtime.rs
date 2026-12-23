@@ -25,7 +25,7 @@ use tokio::time::{Instant, sleep_until};
 use super::describe::apply_git_snapshot;
 use super::{WorkspaceService, WorkspaceServiceInner, fan_out_upsert, project_descriptor};
 use crate::router::{SessionContext, iso8601_utc_now};
-use crate::services::git::watch::CheckoutWatch;
+use crate::services::git::watch::{CheckoutWatch, OBSERVER_DEBOUNCE};
 use crate::services::git::{GIT_SNAPSHOT_TTL, GitRuntimeService};
 
 /// How long a request waits for git reads of checkouts it describes before
@@ -305,7 +305,7 @@ async fn observe_once(
             // Install before checking to cover writes during registration.
             let watch = match watch {
                 Some(watch) => Some(watch),
-                None => CheckoutWatch::start(&git, &cwd, changed).await,
+                None => CheckoutWatch::start(&git, &cwd, changed, OBSERVER_DEBOUNCE).await,
             };
             if dirty {
                 // A nested ref can move without changing the quick fingerprint.

@@ -109,6 +109,7 @@ fn snapshot_keeps_matching_lines_with_their_context() {
         &files,
         "/repo",
         mode,
+        Some("origin/main"),
     );
     let context = |old: Option<u64>, new: Option<u64>, kind: &str, content: &str| serde_json::json!({"oldLineNumber":old,"newLineNumber":new,"type":kind,"content":content});
     let target = context(Some(25), None, "remove", "    serve(3000);");
@@ -119,7 +120,7 @@ fn snapshot_keeps_matching_lines_with_their_context() {
             "mimeType":"application/paseo-review",
             "cwd":"/repo",
             "mode":"uncommitted",
-            "baseRef":null,
+            "baseRef":"origin/main",
             "comments":[{
                 "filePath":"src/main.rs","side":"old","lineNumber":25,"body":"why?",
                 "context":{
@@ -135,7 +136,10 @@ fn snapshot_keeps_matching_lines_with_their_context() {
             }],
         })
     );
-    assert_eq!(snapshot(&[comment(old, 900)], &files, "/repo", mode), None);
+    assert_eq!(
+        snapshot(&[comment(old, 900)], &files, "/repo", mode, None),
+        None
+    );
 }
 
 #[test]
@@ -318,6 +322,95 @@ fn a_changed_review_returns_and_a_changed_comparison_drops_it() {
         state.sync_composer_owner();
     });
     assert_eq!(rt.state.compose.attachments.get(&key), None);
+}
+
+#[test]
+fn each_base_branch_has_its_own_comments() {
+    let (mut rt, rx) = runtime();
+    rt.update(|state, _| {
+        let server = state.server_info.as_mut().unwrap();
+        server.features.insert("diffSubscription".into());
+        state.select_diff_comparison(CheckoutDiffMode::Base);
+    });
+    let rebase = |rt: &mut Runtime, base: &str| {
+        rt.update(|state, _| {
+            let id = state.selected_workspace.clone();
+            let ws = state.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+            ws.git.get_or_insert_default().comparison_base_ref =
+                OptionalNullable::Value(base.into());
+            state.sync_composer_owner();
+        });
+    };
+    let requested = || {
+        rx.try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::ExplorerChanges { base_ref, .. } => Some(base_ref),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(requested(), [None]);
+    // What was written before the base branch was known moves under it.
+    let baseless = rt.state.review_key().unwrap();
+    rt.state.start_review_comment(Target {
+        file_path: "src/main.rs".into(),
+        side: ReviewCommentSide::New,
+        line_number: 24,
+    });
+    rt.state.review_input().text = "early".into();
+    rt.state.save_review_comment();
+    rebase(&mut rt, "origin/main");
+    assert_eq!(requested(), [Some("origin/main".into())]);
+    assert_eq!(bodies(&rt.state), ["early"]);
+    assert!(!rt.state.reviews.drafts.contains_key(&baseless));
+    rebase(&mut rt, "origin/main");
+    assert!(requested().is_empty());
+
+    let key = rt.state.review_key().unwrap();
+    rt.state.start_review_comment(Target {
+        file_path: "src/main.rs".into(),
+        side: ReviewCommentSide::New,
+        line_number: 25,
+    });
+    rt.state.review_input().text = "why?".into();
+    rt.state.save_review_comment();
+    assert_eq!(bodies(&rt.state), ["early", "why?"]);
+    rebase(&mut rt, "origin/next");
+    assert_eq!(requested(), [Some("origin/next".into())]);
+    assert_eq!(rt.state.explorer_model().unwrap().changes, None);
+    assert!(bodies(&rt.state).is_empty());
+    assert_ne!(rt.state.review_key().unwrap(), key);
+    // A diff nobody looks at is dropped with its base branch too.
+    rt.update(|state, _| {
+        state.explorer_model_mut().changes = Some(Ok(vec![]));
+        state.page = crate::state::Page::History;
+    });
+    rebase(&mut rt, "origin/main");
+    assert_eq!(rt.state.explorer_model().unwrap().changes, None);
+    assert_eq!(bodies(&rt.state), ["early", "why?"]);
+    rt.update(|state, _| state.page = crate::state::Page::Workspace);
+
+    // A checkout without a base says so instead of asking for a diff.
+    rx.try_iter().for_each(drop);
+    rt.update(|state, _| {
+        let id = state.selected_workspace.clone();
+        let ws = state.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+        ws.git.get_or_insert_default().comparison_base_ref = OptionalNullable::Null;
+        state.sync_composer_owner();
+        state.sync_composer_owner();
+    });
+    let commands: Vec<_> = rx.try_iter().collect();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [BridgeCommand::ExplorerChangesUnsubscribe { .. }]
+        ),
+        "{commands:?}"
+    );
+    let changes = |state: &State| state.explorer_model().unwrap().changes.clone();
+    assert!(matches!(changes(&rt.state), Some(Err(_))));
+    rt.update(|state, _| state.select_diff_comparison(CheckoutDiffMode::Uncommitted));
+    assert_eq!(requested(), [None]);
 }
 
 #[test]

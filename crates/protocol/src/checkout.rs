@@ -489,6 +489,80 @@ pub struct UnsubscribeCheckoutDiffRequestPayload {
     pub subscription_id: String,
 }
 
+/// One side of a comparison (upstream `DiffEndpointSchema`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DiffEndpoint {
+    Rev { rev: String },
+    Index,
+    Worktree,
+    Empty,
+}
+
+/// The order is the wire order of [`crate::binary_frames::DiffFrame::End`] errors.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DiffErrorCode {
+    NotGitRepo,
+    RefNotFound,
+    InvalidCompare,
+    TooManySubscriptions,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffError {
+    pub code: DiffErrorCode,
+    pub message: String,
+}
+
+/// `diff.subscribe.request`: revisions arrive as [`crate::binary_frames::DiffFrame`]s on the
+/// slot of the response.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSubscribeRequestPayload {
+    pub request_id: String,
+    pub cwd: String,
+    pub base: DiffEndpoint,
+    pub head: DiffEndpoint,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub merge_base: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_whitespace: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub highlight: Option<bool>,
+}
+
+/// `diff.unsubscribe.request`: has no response.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffUnsubscribeRequestPayload {
+    pub subscription_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSubscribeResponsePayload {
+    pub request_id: String,
+    /// Empty when the request failed.
+    pub subscription_id: String,
+    pub slot: u8,
+    pub error: RequiredNullable<DiffError>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckoutSwitchBranchSource {

@@ -320,6 +320,7 @@ async fn explorer_round_trip() {
             workspace: "test".into(),
             cwd: repo.path().to_string_lossy().into_owned(),
             mode: paseo_protocol::CheckoutDiffMode::Uncommitted,
+            base_ref: None,
             ignore_whitespace: false,
             generation: 100,
         },
@@ -365,6 +366,39 @@ async fn explorer_round_trip() {
         );
         break;
     }
+
+    // A base branch that is missing is an error, not a diff against another one. The
+    // subscription stays and shows the diff once the branch exists.
+    bridge
+        .commands
+        .send(Command::ExplorerChanges {
+            workspace: "test".into(),
+            cwd: repo.path().to_string_lossy().into_owned(),
+            mode: paseo_protocol::CheckoutDiffMode::All,
+            base_ref: Some("base".into()),
+            ignore_whitespace: false,
+            generation: 200,
+        })
+        .unwrap();
+    let next_base_diff = || {
+        loop {
+            if let BridgeEvent::Explorer {
+                generation: 200,
+                result,
+                ..
+            } = next()
+            {
+                break result;
+            }
+        }
+    };
+    assert_eq!(next_base_diff().unwrap_err(), "Revision not found: base");
+    git(&["branch", "base"]);
+    let ExplorerReply::Changes { files, .. } = next_base_diff().unwrap() else {
+        panic!("expected changes since the base branch")
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "new.txt");
     assert!(bridge.shutdown(Duration::from_secs(4)));
     tokio::time::timeout(TIMEOUT, daemon.shutdown())
         .await

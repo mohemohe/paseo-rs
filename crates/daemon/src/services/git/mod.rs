@@ -21,6 +21,7 @@ pub(crate) mod change_request;
 pub(crate) mod checkout_target;
 mod commit_message;
 mod diff;
+mod diff_stream;
 pub(crate) mod forge;
 mod gitea;
 mod github_batch;
@@ -48,6 +49,7 @@ use paseo_protocol::{
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
+pub(crate) use self::diff_stream::DiffSlots;
 use self::forge::{ForgeAuthState, ForgeSnapshot, ForgeTarget, GhCli, forge_target};
 use self::snapshot::{GitFacts, UpstreamStatus, collect_git_facts};
 use super::events::EventSources;

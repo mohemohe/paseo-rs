@@ -306,6 +306,7 @@ impl SharedDaemonConnection {
             plugin_subscriptions: Default::default(),
             plugin_sequence: 0,
             pending_events: Default::default(),
+            diff_streams: Default::default(),
             server_info: self.inner.server_info.clone(),
             request_timeout: self.inner.request_timeout,
             unrecognized_frames: 0,

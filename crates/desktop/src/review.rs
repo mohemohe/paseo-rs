@@ -145,6 +145,7 @@ fn snapshot(
     files: &[ParsedDiffFile],
     cwd: &str,
     mode: CheckoutDiffMode,
+    base_ref: Option<&str>,
 ) -> Option<AgentAttachment> {
     let comments: Vec<_> = comments
         .iter()
@@ -182,8 +183,9 @@ fn snapshot(
             CheckoutDiffMode::Base => ReviewMode::Base,
             CheckoutDiffMode::All => ReviewMode::All,
         },
-        // The daemon picks the base branch; the diff does not name it.
-        base_ref: OptionalNullable::Null,
+        base_ref: base_ref.map_or(OptionalNullable::Null, |base| {
+            OptionalNullable::Value(base.to_owned())
+        }),
         comments,
     })
 }
@@ -287,6 +289,10 @@ pub(crate) fn feedback_finished(state: &mut State, send_id: u64, accepted: bool)
 impl State {
     /// Upstream `buildReviewDraftKey`: each comparison of a workspace has its own comments.
     fn review_key(&self) -> Option<String> {
+        self.review_key_for(self.diff_base_ref().unwrap_or_default())
+    }
+
+    fn review_key_for(&self, base: &str) -> Option<String> {
         self.selected_workspace()?;
         let server = self.server_info.as_ref().map_or("", |s| &s.server_id);
         let mode = match self.diff_comparison() {
@@ -295,10 +301,27 @@ impl State {
             CheckoutDiffMode::All => "all",
         };
         Some(format!(
-            "review:server={server}:workspace={}:mode={mode}:base=:ignoreWhitespace={}",
+            "review:server={server}:workspace={}:mode={mode}:base={base}:ignoreWhitespace={}",
             self.selected_workspace,
             self.prefs.hides_whitespace()
         ))
+    }
+
+    /// Moves what was written before the base branch was known under that branch.
+    fn adopt_baseless_review(&mut self) {
+        let (Some(old), Some(key)) = (self.review_key_for(""), self.review_key()) else {
+            return;
+        };
+        if old == key {
+            return;
+        }
+        if let Some(editor) = self.reviews.editors.remove(&old) {
+            self.reviews.editors.entry(key.clone()).or_insert(editor);
+        }
+        if let Some(comments) = self.reviews.drafts.remove(&old) {
+            self.reviews.drafts.entry(key).or_default().extend(comments);
+            self.prefs.save_review_drafts(&self.reviews.drafts);
+        }
     }
 
     /// The comments on the diff shown now.
@@ -436,12 +459,19 @@ impl State {
             return None;
         };
         let cwd = &self.selected_workspace()?.path;
-        snapshot(comments, files, cwd, self.diff_comparison())
+        snapshot(
+            comments,
+            files,
+            cwd,
+            self.diff_comparison(),
+            self.diff_base_ref(),
+        )
     }
 
     /// Keeps the selected workspace's composers carrying its comments (upstream
     /// `usePublishWorkingDiffAttachment`).
     pub(crate) fn sync_review(&mut self) {
+        self.adopt_baseless_review();
         let Some(key) = self.review_key() else {
             return;
         };

@@ -117,12 +117,22 @@ pub(crate) struct GitFacts {
 /// Runs read-only git commands in one checkout.
 pub(crate) struct GitCli {
     cwd: PathBuf,
+    /// Read instead of the checkout's own index.
+    index: Option<PathBuf>,
 }
 
 impl GitCli {
     pub(crate) fn new(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
+            index: None,
+        }
+    }
+
+    pub(super) fn with_index(&self, index: &Path) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            index: Some(index.to_path_buf()),
         }
     }
 
@@ -131,12 +141,24 @@ impl GitCli {
     }
 
     pub(crate) fn run(&self, args: &[&str]) -> Option<CommandOutput> {
+        self.run_with_input(args, None)
+    }
+
+    pub(super) fn run_with_input(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Option<CommandOutput> {
+        let mut envs = READ_ONLY_GIT_ENV.to_vec();
+        if let Some(index) = &self.index {
+            envs.push(("GIT_INDEX_FILE", index.to_str()?));
+        }
         run_bounded(
             Path::new("git"),
             args,
             &self.cwd,
-            &READ_ONLY_GIT_ENV,
-            None,
+            &envs,
+            input,
             GIT_READ_TIMEOUT,
         )
         .ok()
@@ -1066,14 +1088,21 @@ fn count_untracked_additions(git: &GitCli) -> u64 {
         .sum()
 }
 
+/// Whether the start of a file looks binary, without reading the rest.
+pub(super) fn starts_binary(path: &Path) -> std::io::Result<bool> {
+    let mut sniff = Vec::new();
+    fs::File::open(path)?
+        .take(UNTRACKED_BINARY_SNIFF_BYTES as u64)
+        .read_to_end(&mut sniff)?;
+    Ok(is_likely_binary(&sniff))
+}
+
 fn count_file_lines(path: &Path) -> Option<u64> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > PER_FILE_DIFF_MAX_BYTES {
         return None;
     }
-    let mut sniff = vec![0_u8; UNTRACKED_BINARY_SNIFF_BYTES];
-    let read = fs::File::open(path).ok()?.read(&mut sniff).ok()?;
-    if is_likely_binary(&sniff[..read]) {
+    if starts_binary(path).ok()? {
         return None;
     }
     let bytes = fs::read(path).ok()?;

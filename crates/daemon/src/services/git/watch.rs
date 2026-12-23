@@ -11,7 +11,10 @@ use tokio::time::Instant;
 
 use super::GitRuntimeService;
 
-const DEBOUNCE: Duration = Duration::from_secs(1);
+/// Quiet time before the background observer reads a changed checkout again.
+pub(crate) const OBSERVER_DEBOUNCE: Duration = Duration::from_secs(1);
+/// Upstream `DiffSubscriptions.invalidate`.
+pub(super) const DIFF_DEBOUNCE: Duration = Duration::from_millis(150);
 
 const MAX_DIFF_DEBOUNCE: Duration = Duration::from_secs(3);
 
@@ -30,6 +33,7 @@ impl CheckoutWatch {
         git: &GitRuntimeService,
         cwd: &str,
         wake: Arc<Notify>,
+        debounce: Duration,
     ) -> Option<Self> {
         let snapshot = match git.cached(cwd) {
             Some(snapshot) => snapshot,
@@ -39,7 +43,7 @@ impl CheckoutWatch {
         let root = PathBuf::from(&facts.repo_root);
         let (git_dir, common_dir) = facts.git_dirs.clone()?;
         tokio::task::spawn_blocking(move || {
-            Self::install(&root, git_dir, common_dir, wake)
+            Self::install(&root, git_dir, common_dir, wake, debounce)
                 .inspect_err(|err| debug_failure(&root, err))
                 .ok()
         })
@@ -53,6 +57,7 @@ impl CheckoutWatch {
         git_dir: PathBuf,
         common_dir: PathBuf,
         wake: Arc<Notify>,
+        debounce: Duration,
     ) -> notify::Result<Self> {
         let mut paths = vec![PathOp::watch_recursive(root)];
         // A normal .git is already covered by the root. Linked worktrees
@@ -90,11 +95,11 @@ impl CheckoutWatch {
                 let mut change = callback_pending.lock().expect("watch deadline poisoned");
                 let now = Instant::now();
                 if let Some(change) = change.as_mut() {
-                    change.deadline = now + DEBOUNCE;
+                    change.deadline = now + debounce;
                 } else {
                     *change = Some(PendingChange {
                         first: now,
-                        deadline: now + DEBOUNCE,
+                        deadline: now + debounce,
                     });
                     drop(change);
                     wake.notify_one();

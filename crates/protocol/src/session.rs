@@ -1802,6 +1802,10 @@ pub enum SessionInboundMessage {
     SubscribeCheckoutDiffRequest(Box<SubscribeCheckoutDiffRequestPayload>),
     #[serde(rename = "unsubscribe_checkout_diff_request")]
     UnsubscribeCheckoutDiffRequest(Box<UnsubscribeCheckoutDiffRequestPayload>),
+    #[serde(rename = "diff.subscribe.request")]
+    DiffSubscribe(Box<DiffSubscribeRequestPayload>),
+    #[serde(rename = "diff.unsubscribe.request")]
+    DiffUnsubscribe(Box<DiffUnsubscribeRequestPayload>),
     #[serde(rename = "checkout_pull_request")]
     CheckoutPull { cwd: String, request_id: String },
     #[serde(rename = "checkout_push_request")]
@@ -2618,6 +2622,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout_diff_update")]
     CheckoutDiffUpdate {
         payload: Box<CheckoutDiffSubscriptionPayload>,
+    },
+    #[serde(rename = "diff.subscribe.response")]
+    DiffSubscribeResponse {
+        payload: Box<DiffSubscribeResponsePayload>,
     },
     #[serde(rename = "checkout_pull_response")]
     CheckoutPullResponse {
@@ -5443,6 +5451,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout.diff.get.request"
                         | "subscribe_checkout_diff_request"
                         | "unsubscribe_checkout_diff_request"
+                        | "diff.subscribe.request"
+                        | "diff.unsubscribe.request"
                         | "checkout_pull_request"
                         | "checkout_push_request"
                         | "set_agent_mode_request"
@@ -5722,6 +5732,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout.diff.get.response"
                     | "subscribe_checkout_diff_response"
                     | "checkout_diff_update"
+                    | "diff.subscribe.response"
                     | "checkout_pull_response"
                     | "checkout_push_response"
                     | "agent.skills.get_status.response"
@@ -6052,7 +6063,9 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => Some(&payload.request_id),
-        SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => None,
+        SessionInboundMessage::DiffSubscribe(payload) => Some(&payload.request_id),
+        SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
+        | SessionInboundMessage::DiffUnsubscribe(_) => None,
         SessionInboundMessage::CheckoutPrCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutPrMerge(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),

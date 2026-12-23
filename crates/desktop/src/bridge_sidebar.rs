@@ -156,6 +156,7 @@ pub(crate) struct CheckoutFacts {
     ahead_of_base: u64,
     behind_of_base: u64,
     base_ref: Option<String>,
+    comparison_base_ref: OptionalNullable<String>,
     on_base: bool,
     can_merge_locally: bool,
     has_remote: bool,
@@ -231,6 +232,7 @@ impl CheckoutFacts {
                 .as_option()
                 .map_or(0, |ab| count(ab.behind)),
             base_ref: base_ref.cloned(),
+            comparison_base_ref: status.comparison_base_ref.clone(),
             on_base,
             can_merge_locally,
             has_remote: status.has_remote,
@@ -255,6 +257,8 @@ impl CheckoutFacts {
             git.ahead_of_base = self.ahead_of_base;
             git.behind_of_base = self.behind_of_base;
             git.base_ref.clone_from(&self.base_ref);
+            git.comparison_base_ref
+                .clone_from(&self.comparison_base_ref);
             git.on_base = self.on_base;
             git.can_merge_locally = self.can_merge_locally;
             git.has_remote = self.has_remote;

@@ -2,14 +2,16 @@
 //! patches in the same order, so paths never need to be parsed from headers.
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use paseo_protocol::{
-    CheckoutDiffCompare, CheckoutDiffMode, DiffFileStatus, DiffHunk, DiffLine, DiffLineType,
-    ParsedDiffFile,
+    CheckoutDiffCompare, CheckoutDiffMode, DiffEndpoint, DiffError, DiffErrorCode, DiffFileStatus,
+    DiffHunk, DiffLine, DiffLineType, DiffSubscribeRequestPayload, ParsedDiffFile,
 };
 
-use super::snapshot::{GitCli, GitFacts, branch_name_from_ref, resolve_best_comparison_base_ref};
+use super::snapshot::{
+    GitCli, GitFacts, branch_name_from_ref, resolve_best_comparison_base_ref, starts_binary,
+};
 
 const TOTAL_LIMIT: usize = 2 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = {
@@ -24,7 +26,7 @@ const FILE_LIMIT: usize = 1024 * 1024;
 fn read(git: &GitCli, args: &[&str]) -> Result<String, String> {
     let output = git
         .run(args)
-        .ok_or_else(|| format!("Failed to run git {}", args[0]))?;
+        .ok_or_else(|| format!("Failed to run git {}", args.join(" ")))?;
     if !output.success {
         return Err(output.stderr.trim().to_owned());
     }
@@ -117,7 +119,7 @@ fn collect_files(
             if git.stdout(&["rev-parse", "--verify", "HEAD"]).is_some() {
                 "HEAD".to_owned()
             } else {
-                read(git, &["hash-object", "-t", "tree", "--stdin"])?
+                empty_tree(git)?
             }
         }
         CheckoutDiffMode::Base | CheckoutDiffMode::All => {
@@ -134,7 +136,229 @@ fn collect_files(
                 .unwrap_or(reference)
         }
     };
+    let mut revisions = vec![base.trim_end()];
+    if compare.mode == CheckoutDiffMode::Base {
+        revisions.push("HEAD");
+    }
+    read_files(
+        git,
+        &revisions,
+        compare.mode != CheckoutDiffMode::Base,
+        compare.ignore_whitespace == Some(true),
+        snapshot,
+    )
+}
+
+fn empty_tree(git: &GitCli) -> Result<String, String> {
+    read(git, &["hash-object", "-t", "tree", "--stdin"]).map(|id| id.trim_end().to_owned())
+}
+
+/// What a `diff.subscribe.request` compares, as Git sees it now.
+#[derive(Debug, PartialEq)]
+pub(super) struct Comparison {
+    pub(super) base_sha: String,
+    pub(super) head_sha: String,
+    pub(super) merge_base_sha: String,
+    pub(super) files: Vec<ParsedDiffFile>,
+}
+
+fn diff_error(code: DiffErrorCode, message: impl Into<String>) -> DiffError {
+    DiffError {
+        code,
+        message: message.into(),
+    }
+}
+
+/// Upstream `validateCompare`.
+pub(super) fn validate(request: &DiffSubscribeRequestPayload) -> Result<(), DiffError> {
+    let message = match (&request.base, &request.head) {
+        (_, DiffEndpoint::Empty) => "The head cannot be empty",
+        (DiffEndpoint::Worktree, _) => "The working tree cannot be the base",
+        (DiffEndpoint::Index, head) if *head != DiffEndpoint::Worktree => {
+            "An index base requires a working tree head"
+        }
+        (base, _)
+            if request.merge_base == Some(true) && !matches!(base, DiffEndpoint::Rev { .. }) =>
+        {
+            "Merge base requires a revision base"
+        }
+        _ => return Ok(()),
+    };
+    Err(diff_error(DiffErrorCode::InvalidCompare, message))
+}
+
+/// Upstream `worktreeRoot`.
+pub(super) fn worktree_root(cwd: &str) -> Result<PathBuf, DiffError> {
+    GitCli::new(Path::new(cwd))
+        .stdout(&["rev-parse", "--show-toplevel"])
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| diff_error(DiffErrorCode::NotGitRepo, "Not a git repository"))
+}
+
+/// Upstream `listComparison`, with the hunks of every file.
+pub(super) fn compare(
+    root: &Path,
+    request: &DiffSubscribeRequestPayload,
+) -> Result<Comparison, DiffError> {
+    let git = GitCli::new(root);
+    let unknown = |message: String| diff_error(DiffErrorCode::Unknown, message);
+    let empty = empty_tree(&git).map_err(unknown)?;
+    let resolve = |endpoint: &DiffEndpoint| {
+        let reference = match endpoint {
+            DiffEndpoint::Empty => return Ok(empty.clone()),
+            DiffEndpoint::Index => return Ok(index_tree(&git).unwrap_or_default()),
+            DiffEndpoint::Rev { rev } => rev.as_str(),
+            DiffEndpoint::Worktree => "HEAD",
+        };
+        let commit = format!("{reference}^{{commit}}");
+        if let Some(sha) = git.stdout(&["rev-parse", "--verify", "--end-of-options", &commit]) {
+            return Ok(sha);
+        }
+        // An unborn branch can already have staged files.
+        if reference == "HEAD" && git.stdout(&["rev-parse", "--verify", "HEAD"]).is_none() {
+            return Ok(empty.clone());
+        }
+        Err(diff_error(
+            DiffErrorCode::RefNotFound,
+            format!("Revision not found: {reference}"),
+        ))
+    };
+    let base_sha = resolve(&request.base)?;
+    let head_sha = resolve(&request.head)?;
+    let mut merge_base_sha = String::new();
+    let mut from = base_sha.clone();
+    if request.merge_base == Some(true) {
+        let head = match request.head {
+            DiffEndpoint::Index => resolve(&DiffEndpoint::Worktree)?,
+            _ => head_sha.clone(),
+        };
+        if head == empty {
+            from.clone_from(&empty);
+        } else if base_sha != empty
+            && let Some(merge_base) = git.stdout(&["merge-base", &base_sha, &head])
+            && !merge_base.is_empty()
+        {
+            from.clone_from(&merge_base);
+            merge_base_sha = merge_base;
+        }
+    }
+    let revisions = match (&request.base, &request.head) {
+        (DiffEndpoint::Index, _) => vec![],
+        (_, DiffEndpoint::Index) => vec!["--cached", from.as_str()],
+        (_, DiffEndpoint::Rev { .. }) => vec![from.as_str(), head_sha.as_str()],
+        _ => vec![from.as_str()],
+    };
+    let files = read_files(
+        &git,
+        &revisions,
+        request.head == DiffEndpoint::Worktree,
+        request.ignore_whitespace == Some(true),
+        true,
+    )
+    .map_err(unknown)?;
+    Ok(Comparison {
+        base_sha,
+        head_sha,
+        merge_base_sha,
+        files,
+    })
+}
+
+/// A copy of the checkout's index that Git may rewrite (upstream `snapshotComparisonIndex`).
+struct PrivateIndex(PathBuf);
+
+impl PrivateIndex {
+    fn new(git: &GitCli) -> Result<Self, String> {
+        let source = read(git, &["rev-parse", "--git-path", "index"])?;
+        let source = git.cwd().join(source.trim_end_matches('\n'));
+        let copy = Self(std::env::temp_dir().join(format!("paseo-index-{}", uuid::Uuid::new_v4())));
+        // Git trusts a file's stat only when its entry is older than the index, so the copy must
+        // not look newer than the source.
+        let modified = match fs::metadata(&source).and_then(|source| source.modified()) {
+            Ok(modified) => modified,
+            // Nothing was ever staged.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(copy),
+            Err(err) => return Err(err.to_string()),
+        };
+        let second = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        fs::copy(&source, &copy.0)
+            .and_then(|_| fs::File::options().write(true).open(&copy.0))
+            .and_then(|file| {
+                file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(second))
+            })
+            .map_err(|err| err.to_string())?;
+        Ok(copy)
+    }
+
+    /// Upstream `prepareAllChangesIndex`: a file the base has but the index dropped is compared
+    /// with the base, not listed as deleted and untracked. `None` without such a file.
+    fn with_untracked(
+        git: &GitCli,
+        base: &str,
+        untracked: &[&str],
+    ) -> Result<Option<Self>, String> {
+        let mut entries = String::new();
+        for paths in untracked.chunks(500) {
+            let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", "--", base];
+            args.extend(paths);
+            entries.push_str(&read(git, &args)?);
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let index = Self::new(git)?;
+        let output = git
+            .with_index(&index.0)
+            .run_with_input(
+                &["update-index", "-z", "--index-info"],
+                Some(entries.as_bytes()),
+            )
+            .ok_or("Failed to run git update-index")?;
+        if !output.success {
+            return Err(output.stderr.trim().to_owned());
+        }
+        Ok(Some(index))
+    }
+}
+
+impl Drop for PrivateIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The tree the index would commit, `None` while it has conflicts.
+fn index_tree(git: &GitCli) -> Option<String> {
+    let index = PrivateIndex::new(git).ok()?;
+    git.with_index(&index.0).stdout(&["write-tree"])
+}
+
+const UNTRACKED: [&str; 4] = ["ls-files", "-z", "--others", "--exclude-standard"];
+
+fn read_files(
+    git: &GitCli,
+    revisions: &[&str],
+    with_untracked: bool,
+    ignore_whitespace: bool,
+    snapshot: bool,
+) -> Result<Vec<ParsedDiffFile>, String> {
+    let index = match revisions {
+        [base] if with_untracked => {
+            let untracked = read(git, &UNTRACKED)?;
+            let untracked: Vec<_> = untracked.split_terminator('\0').collect();
+            PrivateIndex::with_untracked(git, base, &untracked)?
+        }
+        _ => None,
+    };
+    let private = index.as_ref().map(|index| git.with_index(&index.0));
+    let git = private.as_ref().unwrap_or(git);
     let mut args = vec![
+        // The parser needs the marker of blank context lines, whatever the user configured.
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -147,18 +371,15 @@ fn collect_files(
     if snapshot {
         args.extend(["--src-prefix=a/", "--dst-prefix=b/"]);
     }
-    if compare.ignore_whitespace == Some(true) {
+    if ignore_whitespace {
         args.push("-w");
     }
-    args.push(base.trim_end());
-    if compare.mode == CheckoutDiffMode::Base {
-        args.push("HEAD");
-    }
+    args.extend(revisions);
     args.push("--");
     let output = read(git, &args)?;
     let mut entries = parse(&output)?;
-    if compare.mode != CheckoutDiffMode::Base {
-        let paths = read(git, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    if with_untracked {
+        let paths = read(git, &UNTRACKED)?;
         for path in paths.split_terminator('\0') {
             entries.push((new_file(path), None));
         }
@@ -310,7 +531,18 @@ fn parse(output: &str) -> Result<Vec<(ParsedDiffFile, Option<&str>)>, String> {
         if rest.is_empty() {
             return Err(INVALID.into());
         }
-        let len = rest.find("\ndiff --git ").map_or(rest.len(), |n| n + 1);
+        let next = |from: usize| {
+            rest[from..]
+                .find("\ndiff --git ")
+                .map_or(rest.len(), |n| from + n + 1)
+        };
+        let mut len = next(0);
+        // A file that changed its type is one record with a deletion and an addition.
+        if rest[..len].contains("\ndeleted file mode ")
+            && rest.lines().next() == rest[len..].lines().next()
+        {
+            len = next(len);
+        }
         let section = &rest[..len];
         section_start += len;
         let status = if added == "-" {
@@ -320,11 +552,13 @@ fn parse(output: &str) -> Result<Vec<(ParsedDiffFile, Option<&str>)>, String> {
         } else {
             DiffFileStatus::Ok
         };
+        let is_new = section.contains("\nnew file mode ");
+        let is_deleted = section.contains("\ndeleted file mode ");
         let file = ParsedDiffFile {
             path: path.to_owned(),
             old_path,
-            is_new: section.contains("\nnew file mode "),
-            is_deleted: section.contains("\ndeleted file mode "),
+            is_new: is_new && !is_deleted,
+            is_deleted: is_deleted && !is_new,
             additions: added.parse().unwrap_or_default(),
             deletions: removed.parse().unwrap_or_default(),
             status: Some(status),
@@ -364,10 +598,14 @@ fn hunk(header: &str) -> Option<DiffHunk> {
 
 fn hunks(section: &str) -> Vec<DiffHunk> {
     let mut hunks = Vec::new();
+    let mut in_hunk = false;
     for text in section.lines() {
-        if let Some(header) = hunk(text) {
+        if text.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if let Some(header) = hunk(text) {
             hunks.push(header);
-        } else if let Some(current) = hunks.last_mut() {
+            in_hunk = true;
+        } else if let Some(current) = hunks.last_mut().filter(|_| in_hunk) {
             let kind = match text.as_bytes().first() {
                 Some(b'+') => DiffLineType::Add,
                 Some(b'-') => DiffLineType::Remove,
@@ -542,7 +780,11 @@ fn untracked(
     } else if !metadata.is_file() {
         return Ok(false);
     } else if metadata.len() > FILE_LIMIT as u64 {
-        file.status = Some(DiffFileStatus::TooLarge);
+        file.status = Some(if starts_binary(&full)? {
+            DiffFileStatus::Binary
+        } else {
+            DiffFileStatus::TooLarge
+        });
         return Ok(true);
     } else {
         fs::read(full)?
@@ -590,6 +832,111 @@ mod tests {
         quote_path: true,
         abbrev: 7,
     };
+
+    #[test]
+    fn a_file_dropped_from_the_index_is_compared_with_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "diff.suppressBlankEmpty", "true"]);
+        fs::write(dir.path().join("a.txt"), "one\n\ntwo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        git(&["checkout", "-qb", "work"]);
+        git(&["rm", "-q", "a.txt"]);
+        git(&["commit", "-qm", "drop"]);
+        fs::write(dir.path().join("a.txt"), "one\n\nthree\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "new\n").unwrap();
+        let request = DiffSubscribeRequestPayload {
+            request_id: "r".into(),
+            cwd: String::new(),
+            base: DiffEndpoint::Rev { rev: "main".into() },
+            head: DiffEndpoint::Worktree,
+            merge_base: Some(true),
+            ignore_whitespace: None,
+            highlight: None,
+        };
+        let index = fs::read(dir.path().join(".git/index")).unwrap();
+        let comparison = compare(dir.path(), &request).unwrap();
+        assert_eq!(comparison.merge_base_sha, comparison.base_sha);
+        let files: Vec<_> = comparison
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.is_new, file.is_deleted))
+            .collect();
+        assert_eq!(files, [("a.txt", false, false), ("b.txt", true, false)]);
+        let lines: Vec<_> = comparison.files[0].hunks[0].lines[1..]
+            .iter()
+            .map(|line| line.content.as_str())
+            .collect();
+        assert_eq!(lines, ["one", "", "two", "three"]);
+        assert_eq!(fs::read(dir.path().join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn a_changed_file_type_keeps_both_sides_apart_from_the_next_file() {
+        let output = "1\t1\tlink\x001\t0\tnext\0\0\
+diff --git a/link b/link\ndeleted file mode 120000\nindex 1..0\n--- a/link\n+++ /dev/null\n\
+@@ -1 +0,0 @@\n-target\n\\ No newline at end of file\n\
+diff --git a/link b/link\nnew file mode 100644\nindex 0..2\n--- /dev/null\n+++ b/link\n\
+@@ -0,0 +1 @@\n+text\n\
+diff --git a/next b/next\nindex 3..4 100644\n--- a/next\n+++ b/next\n\
+@@ -1,0 +2 @@\n+more\n";
+        let files = parse(output).unwrap();
+        let shown: Vec<_> = files
+            .iter()
+            .map(|(file, section)| {
+                let lines: Vec<_> = hunks(section.unwrap())
+                    .into_iter()
+                    .flat_map(|hunk| hunk.lines.into_iter().skip(1))
+                    .map(|line| line.content)
+                    .collect();
+                (file.path.as_str(), file.is_new, file.is_deleted, lines)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "link",
+                    false,
+                    false,
+                    vec!["target".to_owned(), "text".to_owned()]
+                ),
+                ("next", false, false, vec!["more".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_large_untracked_binary_is_not_a_large_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, start, status) in [
+            (
+                "a.png",
+                &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+                DiffFileStatus::Binary,
+            ),
+            ("a.log", b"text", DiffFileStatus::TooLarge),
+        ] {
+            let mut content = start.to_vec();
+            content.resize(FILE_LIMIT + 1, b'x');
+            fs::write(dir.path().join(name), content).unwrap();
+            let mut file = new_file(name);
+            assert!(untracked(&GitCli::new(dir.path()), &mut file, None).unwrap());
+            assert_eq!(file.status, Some(status), "{name}");
+        }
+    }
 
     #[test]
     fn untracked_budget_without_git() {

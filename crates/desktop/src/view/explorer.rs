@@ -494,7 +494,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
         .min_h(0.)
         .w_full()
         .scroll(ScrollSpec::default());
-    let too_large = s.explorer_model().is_some_and(|m| m.diff_too_large);
+    let too_large = s.explorer_model().is_some_and(|m| m.nothing_fits());
     if too_large {
         list.push_child(
             text(tr(lang, "この差分は大きすぎるためプレビューできません"))

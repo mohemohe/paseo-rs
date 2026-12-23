@@ -650,6 +650,8 @@ pub enum BridgeCommand {
         workspace: String,
         cwd: String,
         mode: paseo_protocol::CheckoutDiffMode,
+        /// The base branch, on a host that takes one. Otherwise the host picks it.
+        base_ref: Option<String>,
         ignore_whitespace: bool,
         generation: u64,
     },
@@ -2493,15 +2495,33 @@ impl DiffSubscriptions {
         client: &mut DaemonClient,
         workspace: &str,
         cwd: &str,
-        compare: paseo_protocol::CheckoutDiffCompare,
+        mut compare: paseo_protocol::CheckoutDiffCompare,
         generation: u64,
     ) -> Result<ExplorerReply, String> {
         self.unsubscribe(client, workspace).await;
+        if !client.supports_diff_subscription() {
+            compare.base_ref = None;
+        }
         let requested = (!client.owned_subscriptions()).then(new_request_id);
-        if let Ok(payload) = client
+        let streamed = client.streams_checkout_diff(&compare);
+        let subscribed = client
             .subscribe_checkout_diff(cwd, compare.clone(), requested)
-            .await
-        {
+            .await;
+        if streamed {
+            let payload = subscribed.map_err(|err| err.to_string())?;
+            // A failed revision keeps its subscription, which recovers with the checkout.
+            if !payload.subscription_id.is_empty() {
+                self.0.insert(
+                    workspace.to_owned(),
+                    DiffSubscription {
+                        wire_id: payload.subscription_id,
+                        generation,
+                    },
+                );
+            }
+            return changes_snapshot(true, payload.files, payload.diff_too_large, payload.error.0);
+        }
+        if let Ok(payload) = subscribed {
             if payload.error.0.is_none() {
                 self.0.insert(
                     workspace.to_owned(),
@@ -2518,7 +2538,8 @@ impl DiffSubscriptions {
                 .await;
         }
 
-        // Older daemons may only support a one-shot diff.
+        // Older daemons may only support a one-shot diff, against the checkout's own base.
+        compare.base_ref = None;
         let id = new_request_id();
         let request = paseo_client::checkout_diff_get_request(&id, cwd, compare);
         let SessionOutboundMessage::CheckoutDiffGetResponse { payload } = client
@@ -11473,6 +11494,7 @@ async fn control_loop(
                     workspace,
                     cwd,
                     mode,
+                    base_ref,
                     ignore_whitespace,
                     generation,
                 } = &*command
@@ -11484,8 +11506,7 @@ async fn control_loop(
                             cwd,
                             paseo_protocol::CheckoutDiffCompare {
                                 mode: *mode,
-                                // The daemon compares with the checkout's own base branch.
-                                base_ref: None,
+                                base_ref: base_ref.clone(),
                                 ignore_whitespace: ignore_whitespace.then_some(true),
                             },
                             *generation,

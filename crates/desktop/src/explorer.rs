@@ -9,7 +9,7 @@ use crate::{
         ActiveTab, ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab,
     },
 };
-use paseo_protocol::CheckoutDiffMode;
+use paseo_protocol::{CheckoutDiffMode, OptionalNullable};
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -97,6 +97,9 @@ struct ExplorerSheet {
     temporary: bool,
 }
 
+const NO_BASE: &str =
+    "比較元のブランチがありません。「未コミット」を選ぶと保留中の変更を表示できます。";
+
 #[derive(Debug)]
 pub(crate) struct Model {
     sheet: Option<ExplorerSheet>,
@@ -104,6 +107,8 @@ pub(crate) struct Model {
     pull_request_selected: bool,
     pub(crate) pull_request: crate::pull_request::Pane,
     changes_request: Option<u64>,
+    /// The base branch that request named.
+    changes_base: OptionalNullable<String>,
     changes_fallback: bool,
     pub(crate) diff_too_large: bool,
     /// What the Changes tab compares, and whether its menu is open.
@@ -140,6 +145,7 @@ impl Default for Model {
             pull_request_selected: false,
             pull_request: Default::default(),
             changes_request: None,
+            changes_base: OptionalNullable::Missing,
             changes_fallback: false,
             diff_too_large: false,
             comparison: CheckoutDiffMode::All,
@@ -203,6 +209,11 @@ impl Model {
                 workspace: workspace.into(),
             });
         }
+    }
+
+    /// Whether the diff was too large to list at all. Single files say so themselves.
+    pub(crate) fn nothing_fits(&self) -> bool {
+        self.diff_too_large && matches!(&self.changes, Some(Ok(files)) if files.is_empty())
     }
 
     pub(crate) fn filtering(&self) -> bool {
@@ -764,6 +775,31 @@ impl State {
         chosen
     }
 
+    /// The checkout's base branch, as its diff and review name it (upstream `useWorkingDiff`).
+    pub(crate) fn diff_base_ref(&self) -> Option<&str> {
+        let git = self.selected_workspace()?.git.as_ref()?;
+        let base = if self.host_supports("diffSubscription") {
+            git.comparison_base_ref.as_value().map(String::as_str)
+        } else {
+            git.base_ref.as_deref()
+        };
+        base.map(str::trim).filter(|base| !base.is_empty())
+    }
+
+    /// The base branch a diff request names, null when the checkout has none to compare with.
+    /// The host picks its own when it is an older one or the status is not known yet.
+    fn requested_base_ref(&self) -> OptionalNullable<String> {
+        if !self.host_supports("diffSubscription")
+            || self.diff_comparison() == CheckoutDiffMode::Uncommitted
+        {
+            return OptionalNullable::Missing;
+        }
+        self.selected_workspace()
+            .and_then(|workspace| workspace.git.as_ref())
+            .map(|git| git.comparison_base_ref.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn select_diff_comparison(&mut self, comparison: CheckoutDiffMode) {
         let m = self.explorer_model_mut();
         m.comparison_open = None;
@@ -871,6 +907,17 @@ impl State {
                 model.stop_changes(id, self.bridge_commands.as_ref());
             }
         }
+        // Comments are kept per base branch; lines compared with another one must not stand in,
+        // even while no pane shows them.
+        let base = self.requested_base_ref();
+        if let Some(m) = self.explorers.get_mut(&self.selected_workspace)
+            && m.changes_base != base
+        {
+            m.changes_request = None;
+            m.changes_base = base;
+            m.changes = None;
+            m.diff_too_large = false;
+        }
         if needed
             && self
                 .explorer_model()
@@ -891,14 +938,27 @@ impl State {
         let generation = self.explorer_generation;
         let workspace = self.selected_workspace.clone();
         let mode = self.diff_comparison();
+        let base_ref = self.requested_base_ref();
         let ignore_whitespace = self.prefs.hides_whitespace();
         let m = self.explorer_model_mut();
         m.changes_request = Some(generation);
+        m.changes_base.clone_from(&base_ref);
         m.changes_fallback = false;
+        if base_ref.is_null() {
+            // Upstream `checkoutDiffComparisonError`.
+            m.diff_too_large = false;
+            m.changes = Some(Err(NO_BASE.into()));
+            if let Some(tx) = &self.bridge_commands {
+                let _ = tx.send(BridgeCommand::ExplorerChangesUnsubscribe { workspace });
+            }
+            self.sync_review();
+            return;
+        }
         let command = BridgeCommand::ExplorerChanges {
             workspace: workspace.clone(),
             cwd,
             mode,
+            base_ref: base_ref.into_option(),
             ignore_whitespace,
             generation,
         };

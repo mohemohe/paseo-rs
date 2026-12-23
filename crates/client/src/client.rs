@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
+mod diffs;
 mod file_bytes;
 pub use file_bytes::FileBytes;
 mod shared;
@@ -22,7 +23,7 @@ use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
 use paseo_protocol::HelloAuth;
-use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame};
+use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame, diff_frame_slot};
 use paseo_protocol::frame_transport::{
     FrameDecoder, FrameEncoder, FrameTransportConfig, LogicalMessage, WireFrame,
     select_frame_codec, supported_frame_codecs,
@@ -405,6 +406,7 @@ impl DaemonClient {
         Ok(*payload)
     }
 
+    /// The subscription ID is empty when the host refused a `diff.subscribe`.
     /// Pass `None` for a host-assigned ID. Subsequent full snapshots arrive as
     /// [`SessionOutboundMessage::CheckoutDiffUpdate`] via [`Self::next_session_message`].
     pub async fn subscribe_checkout_diff(
@@ -413,6 +415,9 @@ impl DaemonClient {
         compare: paseo_protocol::CheckoutDiffCompare,
         subscription_id: Option<String>,
     ) -> Result<paseo_protocol::SubscribeCheckoutDiffResponsePayload, ClientError> {
+        if let Some(payload) = self.subscribe_diff_stream(cwd, &compare).await? {
+            return Ok(payload);
+        }
         let request_id = new_request_id();
         let message =
             crate::subscribe_checkout_diff_request(&request_id, cwd, compare, subscription_id);
@@ -424,17 +429,6 @@ impl DaemonClient {
             ));
         };
         Ok(*payload)
-    }
-
-    pub async fn unsubscribe_checkout_diff(
-        &mut self,
-        subscription_id: &str,
-    ) -> Result<(), ClientError> {
-        if self.owned_subscriptions() {
-            return self.release_subscription(subscription_id).await;
-        }
-        self.send(crate::unsubscribe_checkout_diff_request(subscription_id))
-            .await
     }
 
     pub async fn fs_file_subscribe(
@@ -926,6 +920,10 @@ impl DaemonClient {
         if self.queue_terminal_frame(bytes) {
             return Ok(None);
         }
+        if let Some(slot) = diff_frame_slot(bytes) {
+            self.receive_diff_frame(slot, bytes);
+            return Ok(None);
+        }
         match decode_plugin_frame(bytes) {
             Ok(PluginFrame::Output {
                 request_id,
@@ -984,6 +982,8 @@ pub struct DaemonClient {
     plugin_subscriptions: BTreeMap<String, SharedPluginQueue>,
     plugin_sequence: u64,
     pending_events: VecDeque<SessionOutboundMessage>,
+    /// This client's `diff.subscribe` subscriptions by slot.
+    diff_streams: BTreeMap<u8, diffs::DiffStream>,
     server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
     unrecognized_frames: u64,
@@ -1203,6 +1203,7 @@ impl DaemonClient {
                                 server_info: *payload,
                                 request_timeout,
                                 pending_events: VecDeque::new(),
+                                diff_streams: BTreeMap::new(),
                                 plugin_subscriptions: BTreeMap::new(),
                                 plugin_sequence: 0,
                                 unrecognized_frames: 0,

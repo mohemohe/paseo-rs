@@ -198,6 +198,9 @@ pub struct GitSummary {
     pub behind_of_base: u64,
     /// Exact ref from checkout status, with the legacy display ref as fallback.
     pub base_ref: Option<String>,
+    /// The revision the host compares the checkout with (`comparisonBaseRef`); null when the
+    /// checkout has none, missing until its status is known.
+    pub comparison_base_ref: paseo_protocol::OptionalNullable<String>,
     pub on_base: bool,
     pub can_merge_locally: bool,
     /// The checkout has an origin remote (`remoteUrl`).

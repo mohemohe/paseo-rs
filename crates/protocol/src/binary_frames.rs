@@ -1,8 +1,10 @@
 //! Plugin RPC frames. IDs and payloads borrow the received WebSocket message.
-//! Terminal stream frames live in [`terminal`].
+//! Terminal stream frames live in [`terminal`] and diff revisions in [`diff`].
 use serde::{Deserialize, Serialize};
 
+pub mod diff;
 pub mod terminal;
+pub use diff::*;
 pub use terminal::*;
 
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 100 * 1024 * 1024;

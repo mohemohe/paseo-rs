@@ -681,6 +681,7 @@ pub(crate) struct SessionContext {
     delivery_capabilities: Arc<OnceLock<DeliveryCapabilities>>,
     owned_streams: Arc<Mutex<OwnedStreams>>,
     terminal_streams: Arc<Mutex<crate::services::terminal::TerminalStreams>>,
+    diff_slots: crate::services::git::DiffSlots,
 }
 
 impl SessionContext {
@@ -705,6 +706,7 @@ impl SessionContext {
             delivery_capabilities: Arc::new(OnceLock::new()),
             owned_streams: Arc::new(Mutex::new(OwnedStreams::default())),
             terminal_streams: Arc::default(),
+            diff_slots: Default::default(),
         }
     }
 
@@ -713,6 +715,11 @@ impl SessionContext {
         &self,
     ) -> &Arc<Mutex<crate::services::terminal::TerminalStreams>> {
         &self.terminal_streams
+    }
+
+    /// This connection's diff revision slots.
+    pub(crate) fn diff_slots(&self) -> &crate::services::git::DiffSlots {
+        &self.diff_slots
     }
 
     pub(crate) fn set_auth_method(&self, method: crate::services::password::AuthMethod) {
@@ -1444,6 +1451,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutDiffGet(_)
         | SessionInboundMessage::SubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
+        | SessionInboundMessage::DiffSubscribe(_)
+        | SessionInboundMessage::DiffUnsubscribe(_)
         | SessionInboundMessage::StashList(_)
         | SessionInboundMessage::CheckoutStatus { .. }
         | SessionInboundMessage::CheckoutForgeGetCheckDetails(_)
@@ -1727,6 +1736,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => {
             "unsubscribe_checkout_diff_request"
         }
+        SessionInboundMessage::DiffSubscribe(_) => "diff.subscribe.request",
+        SessionInboundMessage::DiffUnsubscribe(_) => "diff.unsubscribe.request",
         SessionInboundMessage::CheckoutPull { .. } => "checkout_pull_request",
         SessionInboundMessage::CheckoutPush { .. } => "checkout_push_request",
         SessionInboundMessage::SetAgentMode(_) => "set_agent_mode_request",
@@ -2882,6 +2893,12 @@ fn request_handler(
             services.workspace.git().subscribe_diff(&ctx, *payload).await;
         }
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(payload) => {
+            services.workspace.git().unsubscribe_diff(&ctx, &payload.subscription_id).await;
+        }
+        SessionInboundMessage::DiffSubscribe(payload) => {
+            services.workspace.git().stream_diff(&ctx, *payload).await;
+        }
+        SessionInboundMessage::DiffUnsubscribe(payload) => {
             services.workspace.git().unsubscribe_diff(&ctx, &payload.subscription_id).await;
         }
         SessionInboundMessage::StashSave(payload) => {

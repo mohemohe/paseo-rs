@@ -52,6 +52,21 @@ fn legacy_checkout_diff_subscription_requests_roundtrip() {
             json!({"type":"unsubscribe_checkout_diff_request","subscriptionId":"diff"}),
             None,
         ),
+        (
+            json!({"type":"diff.subscribe.request","requestId":"r3","cwd":"/repo",
+                "base":{"kind":"rev","rev":"main"},"head":{"kind":"worktree"},
+                "mergeBase":true,"ignoreWhitespace":false,"highlight":false}),
+            Some("r3"),
+        ),
+        (
+            json!({"type":"diff.subscribe.request","requestId":"r4","cwd":"/repo",
+                "base":{"kind":"empty"},"head":{"kind":"index"}}),
+            Some("r4"),
+        ),
+        (
+            json!({"type":"diff.unsubscribe.request","subscriptionId":"diff"}),
+            None,
+        ),
     ] {
         let frame = json!({"type":"session","message":message});
         let decoded = decode_ws_inbound(&frame.to_string()).unwrap();
@@ -69,6 +84,13 @@ fn legacy_checkout_diff_subscription_requests_roundtrip() {
 #[test]
 fn legacy_checkout_diff_subscription_snapshots_roundtrip() {
     for message in [
+        json!({"type":"diff.subscribe.response","payload":{
+            "requestId":"r3","subscriptionId":"diff","slot":255,"error":null
+        }}),
+        json!({"type":"diff.subscribe.response","payload":{
+            "requestId":"r3","subscriptionId":"","slot":0,
+            "error":{"code":"NOT_GIT_REPO","message":"Not a git repository"}
+        }}),
         json!({"type":"subscribe_checkout_diff_response","payload":{
             "subscriptionId":"diff","cwd":"/repo","files":[],"error":null,"requestId":"r1"
         }}),

@@ -1627,6 +1627,7 @@ static EN: &[(&str, &str)] = &[
     ("正常な更新はまだありません", "No successful update"),
     ("残り", "Remaining"),
     ("残り {0}", "{0} remaining"),
+    ("比較元のブランチがありません。「未コミット」を選ぶと保留中の変更を表示できます。", "Comparison base is unavailable. Select Uncommitted to view pending changes."),
     ("注記付きで通過", "Passed with notes"),
     ("添付 {0} 件", "Attachments: {0}"),
     ("添付ファイル", "Attachments"),

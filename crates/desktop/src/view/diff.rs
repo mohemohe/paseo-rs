@@ -96,7 +96,7 @@ fn document_body(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El 
     let Some(model) = state.explorer_model() else {
         return document.child(message(tr(lang, "変更を読み込み中..."), t));
     };
-    if model.diff_too_large {
+    if model.nothing_fits() {
         document.push_child(message(
             tr(lang, "この差分は大きすぎるためプレビューできません"),
             t,
