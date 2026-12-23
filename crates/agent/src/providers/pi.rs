@@ -714,16 +714,23 @@ pub async fn discover_pi_catalog(
         JsonlRpcProcess::spawn(provider_id, &executable, &args, &cwd, env)?;
     let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
 
-    let res = rpc
-        .request(json!({ "type": "get_available_models" }), RPC_TIMEOUT)
-        .await
-        .map_err(|e| e.message);
+    let listed = async {
+        let models = rpc
+            .request(json!({ "type": "get_available_models" }), RPC_TIMEOUT)
+            .await?;
+        // A fresh session starts on the model Pi resolves from its own settings.
+        let state = rpc
+            .request(json!({ "type": "get_state" }), RPC_TIMEOUT)
+            .await?;
+        Ok((models, state))
+    }
+    .await;
 
     rpc.close().await;
     drain.abort();
 
-    let data = res?;
-    let models = parse_pi_models(provider_id, &data);
+    let (data, state) = listed.map_err(|e: super::stdio_rpc::JsonRpcError| e.message)?;
+    let models = parse_pi_models(provider_id, &data, state.get("model"));
     Ok(ProviderCatalogData {
         models,
         modes: Vec::new(),
@@ -737,7 +744,12 @@ fn has_mode_flag(args: &[String]) -> bool {
         .any(|a| a == "--mode" || a.starts_with("--mode="))
 }
 
-fn parse_pi_models(provider_id: &str, data: &Value) -> Vec<AgentModelDefinition> {
+/// `configured` is the model that new sessions start on.
+fn parse_pi_models(
+    provider_id: &str,
+    data: &Value,
+    configured: Option<&Value>,
+) -> Vec<AgentModelDefinition> {
     let items = data
         .get("models")
         .and_then(Value::as_array)
@@ -780,7 +792,11 @@ fn parse_pi_models(provider_id: &str, data: &Value) -> Vec<AgentModelDefinition>
                 is_selectable: None,
                 label,
                 description: None,
-                is_default: None,
+                is_default: configured
+                    .is_some_and(|model| {
+                        model["id"] == m["id"] && model["provider"] == m["provider"]
+                    })
+                    .then_some(true),
                 metadata: None,
                 context_window_max_tokens: m.get("contextWindow").and_then(Value::as_u64),
                 thinking_options,

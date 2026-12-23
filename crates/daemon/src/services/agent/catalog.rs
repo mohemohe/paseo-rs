@@ -21,6 +21,7 @@ use paseo_protocol::{
 };
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
+use super::provider_snapshot::{CatalogRequest, Need, PluginEntry};
 use crate::services::provider_installation::{PluginInstallation, ProviderCommand};
 
 const CLAUDE_PROVIDER: &str = "claude";
@@ -538,12 +539,15 @@ impl CatalogTarget {
     ) -> Result<ProviderSnapshotEntry, String> {
         let registry = provider_registry(inner).await?;
         let Some(resolved) = registry.into_iter().find(|p| p.id == provider) else {
-            let entries =
-                super::plugin_provider_entries(inner, self.cwd.as_deref(), fetched_at, |known| {
-                    known == provider
-                })
-                .await;
-            if let Some(entry) = entries.into_iter().next() {
+            let entries = super::plugin_provider_entries(
+                inner,
+                self.cwd.as_deref(),
+                fetched_at,
+                Need::now(),
+                |known| known == provider,
+            )
+            .await;
+            if let Some(PluginEntry { entry, .. }) = entries.into_iter().next() {
                 if entry.enabled == Some(false) {
                     return Err(format!("Provider {provider} is disabled"));
                 }
@@ -556,7 +560,9 @@ impl CatalogTarget {
             }
             return Err(format!("Unknown provider: {provider}"));
         };
-        let entry = self.entry_for(inner, &resolved, fetched_at, true).await;
+        let entry = self
+            .entry_for(inner, &resolved, fetched_at, true, Need::now())
+            .await;
         if entry.enabled == Some(false) {
             return Err(format!("Provider {provider} is disabled"));
         }
@@ -575,6 +581,7 @@ impl CatalogTarget {
         resolved: &ResolvedProviderConfig,
         fetched_at: &str,
         force_version: bool,
+        need: Need,
     ) -> ProviderSnapshotEntry {
         if resolved.kind == ProviderKind::Claude {
             let mut entry = self
@@ -648,72 +655,70 @@ impl CatalogTarget {
             return entry;
         }
 
-        let has_override_models = !resolved.models.is_empty();
         let Some(program) = resolved.program() else {
             entry.status = ProviderStatus::Error;
             entry.error = Some("Empty provider command".to_owned());
             return entry;
         };
-        if let Err(_err) = locate_executable(Path::new(program), &resolved.env) {
+        let Ok(executable) = locate_executable(Path::new(program), &resolved.env) else {
             entry.status = ProviderStatus::Unavailable;
             return entry;
-        }
+        };
 
         let cwd_path = self.cwd.as_deref().map(Path::new);
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            paseo_agent::providers::discover_provider_catalog(resolved, cwd_path),
-        )
-        .await
-        {
-            Ok(Ok(catalog)) => {
-                let models = paseo_agent::providers::merge_provider_models(
-                    &resolved.id,
-                    &resolved.models,
-                    &resolved.additional_models,
-                    catalog.models,
-                );
+        let discover = async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                paseo_agent::providers::discover_provider_catalog(resolved, cwd_path),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "Timed out discovering catalog for '{}'",
+                    resolved.id
+                ))
+            })
+        };
+        let listed = if paseo_agent::providers::lists_models_on_demand(resolved.kind) {
+            let key = serde_json::json!([
+                "acp:global/1",
+                executable,
+                resolved.args(),
+                resolved.env,
+                resolved.options
+            ]);
+            let request = CatalogRequest {
+                home: &inner.paseo_home,
+                provider: &resolved.id,
+                key: key.to_string(),
+                on_demand: true,
+                executable: Some(&executable),
+                need,
+            };
+            inner
+                .snapshots
+                .catalogs()
+                .list(request, discover)
+                .await
+                .map(|listed| {
+                    entry.fetched_at = Some(listed.fetched_at);
+                    listed.catalog
+                })
+        } else {
+            discover.await
+        };
+        match listed {
+            Ok(catalog) => {
                 entry.status = ProviderStatus::Ready;
-                entry.models = Some(models);
-                if !catalog.modes.is_empty() {
-                    entry.modes = Some(catalog.modes);
-                }
-                if let Some(dm) = catalog.default_mode_id {
-                    entry.default_mode_id = OptionalNullable::Value(dm);
-                }
+                super::add_catalog(&mut entry, resolved, catalog);
             }
-            Ok(Err(error)) => {
-                if has_override_models {
-                    let models = paseo_agent::providers::merge_provider_models(
-                        &resolved.id,
-                        &resolved.models,
-                        &resolved.additional_models,
-                        Vec::new(),
-                    );
-                    entry.status = ProviderStatus::Ready;
-                    entry.models = Some(models);
-                } else {
-                    entry.status = ProviderStatus::Error;
-                    entry.error = Some(error);
-                }
+            Err(_) if !resolved.models.is_empty() => {
+                entry.status = ProviderStatus::Ready;
+                super::add_catalog(&mut entry, resolved, Default::default());
             }
-            Err(_) => {
-                if has_override_models {
-                    let models = paseo_agent::providers::merge_provider_models(
-                        &resolved.id,
-                        &resolved.models,
-                        &resolved.additional_models,
-                        Vec::new(),
-                    );
-                    entry.status = ProviderStatus::Ready;
-                    entry.models = Some(models);
-                } else {
-                    entry.status = ProviderStatus::Error;
-                    entry.error = Some(format!(
-                        "Timed out discovering catalog for '{}'",
-                        resolved.id
-                    ));
-                }
+            Err(error) => {
+                entry.status = ProviderStatus::Error;
+                entry.error = Some(error);
             }
         }
         entry
@@ -883,18 +888,26 @@ impl AgentService {
 
     pub(crate) async fn provider_entries(&self) -> Vec<ProviderSnapshotEntry> {
         let Ok(registry) = provider_registry(&self.inner).await else {
-            return super::plugin_provider_entries(&self.inner, None, &iso8601_utc_now(), |_| true)
-                .await;
+            return self.plugin_entries().await;
         };
         let target = CatalogTarget::resolve(None);
         let fetched_at = iso8601_utc_now();
         let inner = &self.inner;
         let futures = registry
             .iter()
-            .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false));
+            .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false, Need::now()));
         let mut entries = futures_util::future::join_all(futures).await;
-        entries.extend(super::plugin_provider_entries(inner, None, &fetched_at, |_| true).await);
+        entries.extend(self.plugin_entries().await);
         entries
+    }
+
+    async fn plugin_entries(&self) -> Vec<ProviderSnapshotEntry> {
+        let fetched_at = iso8601_utc_now();
+        super::plugin_provider_entries(&self.inner, None, &fetched_at, Need::now(), |_| true)
+            .await
+            .into_iter()
+            .map(|listed| listed.entry)
+            .collect()
     }
 
     pub(crate) async fn provider_catalog(

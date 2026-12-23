@@ -349,9 +349,17 @@ impl Process {
         }
     }
 
-    pub(super) fn providers(&self) -> Vec<PluginProviderMetadata> {
+    /// The providers with the process generation that registered them.
+    pub(super) fn providers(&self) -> Vec<(u64, PluginProviderMetadata)> {
         match &*self.phase.borrow() {
-            Phase::Ready { providers, .. } => providers.clone(),
+            Phase::Ready {
+                generation,
+                providers,
+                ..
+            } => providers
+                .iter()
+                .map(|provider| (*generation, provider.clone()))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -441,6 +449,29 @@ impl Process {
             None,
         )
         .await
+    }
+
+    pub(super) async fn provider_catalog_key(
+        &self,
+        id: &str,
+        provider_id: &str,
+        options: Value,
+        timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        let provider_id = provider_id.to_owned();
+        self.provider_command(
+            id,
+            "provider.catalog_key",
+            move |request_id| PluginHostCommand::ProviderCatalogKey {
+                request_id,
+                provider_id,
+                options,
+            },
+            timeout,
+            None,
+        )
+        .await
+        .map(|key| key.as_str().map(str::to_owned))
     }
 
     pub(super) async fn provider_catalog(

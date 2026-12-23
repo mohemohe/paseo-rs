@@ -45,6 +45,7 @@ pub(super) struct Probe {
     restart: bool,
     /// Whether a failure leaves the models that were listed before.
     background: bool,
+    need: Need,
 }
 
 impl State {
@@ -77,18 +78,19 @@ impl State {
 
     /// What a request for the workspace still has to read.
     pub(super) fn unread(&self, cwd: &str) -> Vec<Probe> {
-        self.workspace_probes(cwd, |_, own| {
+        self.workspace_probes(cwd, None, |_, own| {
             own.is_none_or(|own| {
                 own.entry.status != ProviderStatus::Ready && own.checked.elapsed() >= RETRY_AFTER
             })
-            .then_some((false, true))
+            .then_some((false, true, false))
         })
     }
 
     fn workspace_probes(
         &self,
         cwd: &str,
-        wanted: impl Fn(&str, Option<&Record>) -> Option<(bool, bool)>,
+        started: Option<Instant>,
+        wanted: impl Fn(&str, Option<&Record>) -> Option<(bool, bool, bool)>,
     ) -> Vec<Probe> {
         let own = self.workspaces.get(cwd);
         self.by_workspace
@@ -98,32 +100,35 @@ impl State {
                 global.is_some_and(|global| self.by_workspace(id, global))
             })
             .filter_map(|id| {
-                let (restart, background) = wanted(id, own.and_then(|own| own.get(id)))?;
+                let (restart, background, force) = wanted(id, own.and_then(|own| own.get(id)))?;
                 Some(Probe {
                     cwd: cwd.to_owned(),
                     provider: id.clone(),
                     restart,
                     background,
+                    need: started.map_or_else(Need::known, |started| Need::refresh(started, force)),
                 })
             })
             .collect()
     }
 
-    /// What to read again after the host-wide catalogue was refreshed. `requested` is the
-    /// workspace that a manual refresh is for, `changed` the providers with new settings.
+    /// What to read again after the host-wide catalogue was refreshed, which `started` then.
+    /// `requested` is the workspace that a manual refresh is for, `changed` the providers with new
+    /// settings.
     pub(super) fn refreshed_workspaces(
         &self,
         reason: Refresh,
+        started: Instant,
         requested: Option<&str>,
         changed: &BTreeSet<String>,
         wanted: impl Fn(&str) -> bool,
     ) -> Vec<Probe> {
         let mut probes = Vec::new();
         for cwd in self.targets.iter().flatten() {
-            probes.extend(self.workspace_probes(cwd, |id, own| {
+            probes.extend(self.workspace_probes(cwd, Some(started), |id, own| {
                 let on_demand = self.by_workspace.get(id) == Some(&true);
                 if changed.contains(id) {
-                    return Some((true, false));
+                    return Some((true, false, false));
                 }
                 let again = match reason {
                     Refresh::Manual => wanted(id) && requested.is_none_or(|path| path == cwd),
@@ -133,8 +138,8 @@ impl State {
                     }
                     Refresh::Warm | Refresh::Config => false,
                 };
-                let manual = reason == Refresh::Manual;
-                (again || own.is_none()).then_some((manual && again, !(manual && again)))
+                let asked = again && reason == Refresh::Manual;
+                (again || own.is_none()).then_some((asked, !asked, asked))
             }));
         }
         probes
@@ -155,6 +160,27 @@ impl State {
             }
         }
         missing
+    }
+
+    /// Gives the workspaces with the same models what was listed for one of them, and returns
+    /// whether that changed any.
+    pub(super) fn share(&mut self, listed: &Record) -> bool {
+        if listed.shared.is_none() {
+            return false;
+        }
+        let provider = &listed.entry.provider;
+        let others = self
+            .workspaces
+            .values_mut()
+            .filter_map(|own| own.get_mut(provider));
+        let mut changed = false;
+        for other in others.chain(self.records.get_mut(provider)) {
+            if other.shared == listed.shared && !other.outlives(listed) {
+                *other = listed.clone();
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn forget_workspace(&mut self, cwd: &str) {
@@ -200,30 +226,31 @@ impl AgentService {
         started
     }
 
-    async fn workspace_entry(&self, probe: &Probe) -> Option<ProviderSnapshotEntry> {
+    async fn workspace_entry(&self, probe: &Probe) -> Option<PluginEntry> {
         let fetched_at = iso8601_utc_now();
         let (registry, _) = super::super::all_providers(&self.inner).await.ok()?;
         if let Some(resolved) = registry.iter().find(|known| known.id == probe.provider) {
             let target = CatalogTarget::resolve(Some(&probe.cwd));
-            return Some(
-                target
-                    .entry_for(&self.inner, resolved, &fetched_at, false)
-                    .await,
-            );
+            let entry = target
+                .entry_for(&self.inner, resolved, &fetched_at, false, probe.need)
+                .await;
+            return Some(PluginEntry {
+                entry,
+                shared: None,
+            });
         }
-        super::super::plugin_provider_entries(&self.inner, Some(&probe.cwd), &fetched_at, |id| {
-            id == probe.provider
-        })
+        super::super::plugin_provider_entries(
+            &self.inner,
+            Some(&probe.cwd),
+            &fetched_at,
+            probe.need,
+            |id| id == probe.provider,
+        )
         .await
         .pop()
     }
 
-    async fn keep_workspace_entry(
-        &self,
-        probe: &Probe,
-        run: u64,
-        entry: Option<ProviderSnapshotEntry>,
-    ) {
+    async fn keep_workspace_entry(&self, probe: &Probe, run: u64, listed: Option<PluginEntry>) {
         let manager = &self.inner.snapshots;
         let mut state = manager.state.lock().await;
         {
@@ -235,10 +262,10 @@ impl AgentService {
             probes.running.remove(&key);
         }
         let target = Some(probe.cwd.clone());
-        let Some(entry) = entry.filter(|_| state.targets.contains(&target)) else {
+        let Some(listed) = listed.filter(|_| state.targets.contains(&target)) else {
             return;
         };
-        let record = Record::new(entry);
+        let record = Record::listed(listed);
         let own = state.workspaces.entry(probe.cwd.clone()).or_default();
         if probe.background
             && let Some(old) = own.get_mut(&probe.provider)
@@ -247,9 +274,13 @@ impl AgentService {
             old.checked = Instant::now();
             return;
         }
-        own.insert(probe.provider.clone(), record);
-        let snapshot = SnapshotSet::from_state(&state, target);
+        own.insert(probe.provider.clone(), record.clone());
+        let updates = if state.share(&record) {
+            state.snapshots()
+        } else {
+            Vec::from_iter(SnapshotSet::from_state(&state, target))
+        };
         drop(state);
-        manager.publish(snapshot.into_iter().collect()).await;
+        manager.publish(updates).await;
     }
 }

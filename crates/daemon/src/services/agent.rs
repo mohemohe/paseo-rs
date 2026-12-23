@@ -6426,7 +6426,7 @@ pub(super) fn read_provider_registry(
 
 fn plugin_provider_metadata(
     inner: &AgentServiceInner,
-) -> Vec<(String, paseo_plugin_runtime::PluginProviderMetadata)> {
+) -> Vec<(String, u64, paseo_plugin_runtime::PluginProviderMetadata)> {
     inner
         .plugin
         .get()
@@ -6562,44 +6562,101 @@ async fn plugin_provider_entries(
     inner: &AgentServiceInner,
     cwd: Option<&str>,
     fetched_at: &str,
+    need: provider_snapshot::Need,
     wanted: impl Fn(&str) -> bool,
-) -> Vec<paseo_protocol::ProviderSnapshotEntry> {
+) -> Vec<provider_snapshot::PluginEntry> {
     let Some(plugin) = inner.plugin.get().and_then(std::sync::Weak::upgrade) else {
         return Vec::new();
     };
     let plugin = &plugin;
-    let probes = plugin_providers(inner)
-        .await
-        .unwrap_or_default()
+    let providers = plugin_providers(inner).await.unwrap_or_default();
+    let catalogs = inner.snapshots.catalogs();
+    let replaced = catalogs.replaced(
+        providers
+            .iter()
+            .map(|provider| (provider.config.id.as_str(), provider.generation)),
+    );
+    catalogs.forget(&inner.paseo_home, &replaced).await;
+    let probes = providers
         .into_iter()
         .filter(|provider| wanted(&provider.config.id))
         .map(|provider| async move {
             let (mut entry, launch) =
                 plugin_provider_availability(plugin, &provider, fetched_at).await;
-            if entry.status != paseo_protocol::ProviderStatus::Ready {
-                return entry;
-            }
-            let mut options = match cwd {
-                Some(cwd) => json!({"scope": "workspace", "cwd": cwd}),
-                None => json!({"scope": "global"}),
-            };
-            if let Some(launch) = launch {
-                options["launch"] = launch;
-            }
-            match plugin
-                .provider_catalog(&provider.plugin_id, &provider.config.id, options)
-                .await
-            {
-                Ok(catalog) => add_plugin_catalog(&mut entry, &provider.config, &catalog),
-                Err(error) => {
-                    entry.status = paseo_protocol::ProviderStatus::Error;
-                    entry.error = Some(error);
+            let mut shared = None;
+            if entry.status == paseo_protocol::ProviderStatus::Ready {
+                let listed = list_plugin_catalog(inner, plugin, &provider, cwd, launch, need).await;
+                match listed {
+                    Ok((listed, key)) => {
+                        add_catalog(&mut entry, &provider.config, listed.catalog);
+                        entry.fetched_at = Some(listed.fetched_at);
+                        shared = key;
+                    }
+                    Err(error) => {
+                        entry.status = paseo_protocol::ProviderStatus::Error;
+                        entry.error = Some(error);
+                    }
                 }
             }
-            entry
+            provider_snapshot::PluginEntry { entry, shared }
         })
         .collect::<Vec<_>>();
     futures_util::future::join_all(probes).await
+}
+
+/// What a plugin's provider lists for a workspace, with the key that other workspaces with the
+/// same models share.
+async fn list_plugin_catalog(
+    inner: &AgentServiceInner,
+    plugin: &super::plugin::PluginService,
+    provider: &PluginProvider,
+    cwd: Option<&str>,
+    launch: Option<Value>,
+    need: provider_snapshot::Need,
+) -> Result<(provider_snapshot::ListedCatalog, Option<String>), String> {
+    let config = &provider.config;
+    let mut options = match cwd {
+        Some(cwd) => json!({"scope": "workspace", "cwd": cwd}),
+        None => json!({"scope": "global"}),
+    };
+    options["force"] = json!(need.force());
+    let executable = launch
+        .as_ref()
+        .and_then(|launch| launch["command"].as_str())
+        .map(PathBuf::from);
+    if let Some(launch) = launch {
+        options["launch"] = launch;
+    }
+    let shared = if provider.metadata.has_catalog_cache_key {
+        plugin
+            .provider_catalog_key(&provider.plugin_id, &config.id, options.clone())
+            .await?
+    } else {
+        None
+    };
+    let key = match &shared {
+        Some(key) => json!(["provider", key, config.options]),
+        None => json!(["target", cwd, config.command, config.env, config.options]),
+    };
+    let request = provider_snapshot::CatalogRequest {
+        home: &inner.paseo_home,
+        provider: &config.id,
+        key: key.to_string(),
+        on_demand: provider.metadata.catalog_refresh.as_deref() == Some("on_demand"),
+        executable: executable.as_deref(),
+        need,
+    };
+    let listed = inner
+        .snapshots
+        .catalogs()
+        .list(request, async {
+            plugin
+                .provider_catalog(&provider.plugin_id, &config.id, options)
+                .await
+                .map(|catalog| plugin_catalog(&config.id, &catalog))
+        })
+        .await?;
+    Ok((listed, shared))
 }
 
 /// The same entries without asking the providers for their models.
@@ -6618,36 +6675,47 @@ async fn plugin_provider_availabilities(
     entries
 }
 
-fn add_plugin_catalog(
-    entry: &mut paseo_protocol::ProviderSnapshotEntry,
-    config: &ResolvedProviderConfig,
-    catalog: &Value,
-) {
+fn plugin_catalog(provider: &str, catalog: &Value) -> paseo_agent::providers::ProviderCatalogData {
     let models = catalog
         .get("models")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|model| plugin_model_from_value(&config.id, model, catalog))
-        .collect::<Vec<_>>();
-    entry.models = Some(paseo_agent::providers::merge_provider_models(
-        &config.id,
-        &config.models,
-        &config.additional_models,
-        models,
-    ));
+        .filter_map(|model| plugin_model_from_value(provider, model, catalog))
+        .collect();
     let modes = catalog
         .get("modes")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(plugin_mode_from_value)
-        .collect::<Vec<_>>();
-    if !modes.is_empty() {
-        entry.modes = Some(modes);
+        .collect();
+    let default_mode = catalog.get("defaultMode").and_then(Value::as_str);
+    paseo_agent::providers::ProviderCatalogData {
+        models,
+        modes,
+        default_mode_id: default_mode.map(str::to_owned),
+        error: None,
     }
-    if let Some(default_mode) = catalog.get("defaultMode").and_then(Value::as_str) {
-        entry.default_mode_id = OptionalNullable::Value(default_mode.to_owned());
+}
+
+/// Adds what a provider listed to its entry, with the models that the settings change.
+fn add_catalog(
+    entry: &mut paseo_protocol::ProviderSnapshotEntry,
+    config: &ResolvedProviderConfig,
+    catalog: paseo_agent::providers::ProviderCatalogData,
+) {
+    entry.models = Some(paseo_agent::providers::merge_provider_models(
+        &config.id,
+        &config.models,
+        &config.additional_models,
+        catalog.models,
+    ));
+    if !catalog.modes.is_empty() {
+        entry.modes = Some(catalog.modes);
+    }
+    if let Some(default_mode) = catalog.default_mode_id {
+        entry.default_mode_id = OptionalNullable::Value(default_mode);
     }
 }
 
@@ -6713,6 +6781,8 @@ async fn plugin_provider_availability(
 /// A plugin's provider that agents can use, with what `agents.providers` changes about it.
 struct PluginProvider {
     plugin_id: String,
+    /// The plugin process that registered it.
+    generation: u64,
     metadata: paseo_plugin_runtime::PluginProviderMetadata,
     config: ResolvedProviderConfig,
 }
@@ -6734,7 +6804,7 @@ async fn all_providers(
         let mut seen = HashSet::new();
         let plugins: Vec<_> = registered
             .into_iter()
-            .filter(|(_, provider)| {
+            .filter(|(_, _, provider)| {
                 let configured = overrides.get(&provider.id);
                 let builtin = registry.iter().any(|known| {
                     known.id == provider.id && known.source == "builtin" && !replaceable(known.kind)
@@ -6744,9 +6814,10 @@ async fn all_providers(
                     && (configured.is_some() || provider.requires_configuration != Some(true))
                     && seen.insert(provider.id.clone())
             })
-            .map(|(plugin_id, metadata)| PluginProvider {
+            .map(|(plugin_id, generation, metadata)| PluginProvider {
                 config: plugin_provider_config(&metadata, overrides.get(&metadata.id)),
                 plugin_id,
+                generation,
                 metadata,
             })
             .collect();

@@ -1011,3 +1011,95 @@ async fn a_plugin_tells_of_the_installation_and_updates_its_provider() {
     drop(client);
     daemon.shutdown().await.unwrap();
 }
+
+fn model_ids(entry: &Value) -> Vec<&str> {
+    assert_eq!(entry["status"], "ready", "{entry}");
+    let models = entry["models"].as_array().unwrap();
+    models.iter().map(|m| m["id"].as_str().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_on_demand_catalog_outlives_the_daemon_until_its_program_changes() {
+    let f = Fixture::new(true);
+    let listed = || f.requests("session/new").len();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let first = entry(&mut client, &f.cwd).await;
+    assert_eq!(model_ids(&first), ["small", "large"]);
+    // The host and every workspace share one catalogue.
+    let other = f.home.path().join("acp-example");
+    assert_eq!(entry(&mut client, &other).await["models"], first["models"]);
+    assert_eq!(listed(), 1);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let again = entry(&mut client, &f.cwd).await;
+    assert_eq!(again["models"], first["models"]);
+    assert_eq!(again["modes"], first["modes"]);
+    assert_eq!(again["fetchedAt"], first["fetchedAt"]);
+    assert_eq!(listed(), 1);
+    client
+        .request(
+            json!({"type": "refresh_providers_snapshot_request", "cwd": f.cwd}),
+            "refresh_providers_snapshot_response",
+        )
+        .await;
+    assert_eq!(listed(), 2);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    let agent = f.home.path().join("fake-acp");
+    let source = fs::read_to_string(&agent).unwrap();
+    fs::write(
+        &agent,
+        source.replace(r#""value": "large""#, r#""value": "huge""#),
+    )
+    .unwrap();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let updated = entry(&mut client, &f.cwd).await;
+    assert_eq!(model_ids(&updated), ["small", "huge"]);
+    assert_eq!(listed(), 3);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_share_the_models_of_their_catalog_key() {
+    let f = Fixture::new(true);
+    let source = PLUGIN
+        .replace("runAcpProvider({", "{ ...runAcpProvider({")
+        .replace(
+            "  }));",
+            "  }), getCatalogCacheKey: async (options) =>
+    options.cwd?.endsWith(\"other\") ? \"other\" : \"common\" });",
+        );
+    fs::write(f.home.path().join("acp-example/index.server.ts"), source).unwrap();
+    // Lists another model in the directory with its own key.
+    let agent = f.home.path().join("fake-acp");
+    let source = fs::read_to_string(&agent).unwrap().replace(
+        r#"        result = {"sessionId": session, **state}"#,
+        r#"        if params["cwd"].endswith("other"):
+            state["configOptions"][0]["options"][1]["value"] = "local"
+        result = {"sessionId": session, **state}"#,
+    );
+    fs::write(&agent, source).unwrap();
+    let other = f.home.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let common = entry(&mut client, &f.cwd).await;
+    assert_eq!(model_ids(&common), ["small", "large"]);
+    let own = entry(&mut client, &other).await;
+    assert_eq!(model_ids(&own), ["small", "local"]);
+    assert_eq!(f.requests("session/new").len(), 2);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

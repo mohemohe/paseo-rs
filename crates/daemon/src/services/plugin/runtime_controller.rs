@@ -867,7 +867,8 @@ impl PluginRuntimeController {
         entries
     }
 
-    pub(crate) fn plugin_providers(&self) -> Vec<(String, PluginProviderMetadata)> {
+    /// The providers with their plugin and the process generation that registered them.
+    pub(crate) fn plugin_providers(&self) -> Vec<(String, u64, PluginProviderMetadata)> {
         let states = self
             .states
             .lock()
@@ -881,7 +882,9 @@ impl PluginRuntimeController {
                             process
                                 .providers()
                                 .into_iter()
-                                .map(|provider| (plugin_id.clone(), provider))
+                                .map(|(generation, provider)| {
+                                    (plugin_id.clone(), generation, provider)
+                                })
                                 .collect::<Vec<_>>(),
                         ),
                         _ => None,
@@ -891,7 +894,7 @@ impl PluginRuntimeController {
             })
             .flatten()
             .collect::<Vec<_>>();
-        entries.sort_by(|(left_plugin, left), (right_plugin, right)| {
+        entries.sort_by(|(left_plugin, _, left), (right_plugin, _, right)| {
             (left_plugin, &left.id).cmp(&(right_plugin, &right.id))
         });
         entries
@@ -987,6 +990,18 @@ impl PluginRuntimeController {
         let process = self.provider_process(plugin_id)?;
         process
             .provider_status(plugin_id, provider_id, request, self.rpc_timeout)
+            .await
+    }
+
+    pub(crate) async fn provider_catalog_key(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        options: Value,
+    ) -> Result<Option<String>, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .provider_catalog_key(plugin_id, provider_id, options, self.rpc_timeout)
             .await
     }
 

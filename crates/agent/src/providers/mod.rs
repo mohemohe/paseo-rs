@@ -66,6 +66,15 @@ pub fn lists_models_by_workspace(kind: ProviderKind) -> bool {
     )
 }
 
+/// Whether the models are only listed when they are unknown or someone asks for them, because that
+/// starts an agent (upstream `catalogRefresh: "on_demand"`).
+pub fn lists_models_on_demand(kind: ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::Copilot | ProviderKind::Antigravity | ProviderKind::GenericAcp
+    )
+}
+
 /// Where a catalogue is listed: the workspace, or a directory without settings of its own.
 fn catalog_directory(cwd: Option<&std::path::Path>) -> std::path::PathBuf {
     cwd.filter(|cwd| cwd.is_dir())

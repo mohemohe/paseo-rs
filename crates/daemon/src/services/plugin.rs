@@ -177,7 +177,7 @@ impl PluginService {
         self.runtime.attach_services(services);
     }
 
-    pub(crate) fn provider_registrations(&self) -> Vec<(String, PluginProviderMetadata)> {
+    pub(crate) fn provider_registrations(&self) -> Vec<(String, u64, PluginProviderMetadata)> {
         self.runtime.plugin_providers()
     }
 
@@ -220,6 +220,18 @@ impl PluginService {
     ) -> Result<Value, String> {
         self.runtime
             .provider_status(plugin_id, provider_id, request)
+            .await
+    }
+
+    /// Workspaces for which a provider returns the same key share its models and modes.
+    pub(crate) async fn provider_catalog_key(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        options: Value,
+    ) -> Result<Option<String>, String> {
+        self.runtime
+            .provider_catalog_key(plugin_id, provider_id, options)
             .await
     }
 

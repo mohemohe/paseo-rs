@@ -14,7 +14,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+mod catalogs;
 mod workspaces;
+
+pub(super) use catalogs::{CatalogRequest, Catalogs, ListedCatalog, Need};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
@@ -24,6 +27,7 @@ pub(super) struct SnapshotManager {
     events: OnceLock<Arc<EventSources>>,
     refresh: Mutex<()>,
     probes: workspaces::WorkspaceProbes,
+    catalogs: Catalogs,
     wake: Arc<Notify>,
     worker: OnceLock<tokio::task::AbortHandle>,
 }
@@ -39,12 +43,21 @@ struct State {
     by_workspace: BTreeMap<String, bool>,
     /// What those listed, by workspace and provider.
     workspaces: BTreeMap<String, BTreeMap<String, Record>>,
+    /// The process of the plugin that contributes each provider.
+    generations: BTreeMap<String, u64>,
     started: Option<Instant>,
+}
+
+/// What a plugin's provider lists. Workspaces with the same `shared` key have the same models.
+pub(super) struct PluginEntry {
+    pub(super) entry: ProviderSnapshotEntry,
+    pub(super) shared: Option<String>,
 }
 
 #[derive(Clone)]
 struct Record {
     entry: ProviderSnapshotEntry,
+    shared: Option<String>,
     content_hash: String,
     checked: Instant,
 }
@@ -218,6 +231,10 @@ impl State {
 }
 
 impl SnapshotManager {
+    pub(super) fn catalogs(&self) -> &Catalogs {
+        &self.catalogs
+    }
+
     async fn publish(&self, updates: Vec<SnapshotSet>) {
         if let Some(events) = self.events.get() {
             for update in updates {
@@ -272,14 +289,18 @@ impl Record {
         entry.fetched_at = fetched;
         Self {
             entry,
+            shared: None,
             content_hash,
             checked: Instant::now(),
         }
     }
-}
 
-fn lists_nothing(entry: &ProviderSnapshotEntry) -> bool {
-    entry.models.as_ref().is_none_or(Vec::is_empty) && entry.modes.is_none()
+    fn listed(listed: PluginEntry) -> Self {
+        Self {
+            shared: listed.shared,
+            ..Self::new(listed.entry)
+        }
+    }
 }
 
 fn initial_record_for(resolved: &ResolvedProviderConfig) -> Record {
@@ -396,6 +417,7 @@ impl AgentService {
     ) {
         let manager = &self.inner.snapshots;
         let refreshing = manager.refresh.lock().await;
+        let started = Instant::now();
         let mut state = manager.state.lock().await;
         let workspace = requested.as_ref().and_then(|target| target.cwd.clone());
         if let Some(target) = requested {
@@ -480,20 +502,21 @@ impl AgentService {
         let new_map = overrides.clone().unwrap_or_default();
 
         // Remove deleted providers from the cached records.
+        let removed: BTreeSet<String> = state
+            .records
+            .keys()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
+            .collect();
         state.records.retain(|id, _| active_ids.contains(id));
         state.by_workspace = registry
             .iter()
             .filter(|resolved| paseo_agent::providers::lists_models_by_workspace(resolved.kind))
             .map(|resolved| (resolved.id.clone(), false))
-            .chain(
-                plugins
-                    .iter()
-                    .filter(|plugin| !plugin.metadata.has_catalog_cache_key)
-                    .map(|plugin| {
-                        let refresh = plugin.metadata.catalog_refresh.as_deref();
-                        (plugin.config.id.clone(), refresh == Some("on_demand"))
-                    }),
-            )
+            .chain(plugins.iter().map(|plugin| {
+                let refresh = plugin.metadata.catalog_refresh.as_deref();
+                (plugin.config.id.clone(), refresh == Some("on_demand"))
+            }))
             .collect();
         let mut changed_ids = BTreeSet::new();
         if changed {
@@ -504,6 +527,18 @@ impl AgentService {
                     .cloned(),
             );
         }
+        // Another version of a plugin can list other models.
+        let generations: BTreeMap<String, u64> = plugins
+            .iter()
+            .map(|plugin| (plugin.config.id.clone(), plugin.generation))
+            .collect();
+        for (id, generation) in &generations {
+            let before = state.generations.get(id);
+            if before.is_some_and(|before| before != generation) {
+                changed_ids.insert(id.clone());
+            }
+        }
+        state.generations = generations;
         for own in state.workspaces.values_mut() {
             own.retain(|id, _| active_ids.contains(id) && !changed_ids.contains(id));
         }
@@ -547,14 +582,25 @@ impl AgentService {
         // asks for a refresh.
         let mut kept = BTreeSet::new();
         if !changed && matches!(reason, Refresh::Background | Refresh::Warm) {
-            for plugin in &plugins {
-                if plugin.metadata.catalog_refresh.as_deref() == Some("on_demand")
-                    && let Some(record) = state.records.get_mut(&plugin.config.id)
+            let on_demand = registry
+                .iter()
+                .filter(|known| paseo_agent::providers::lists_models_on_demand(known.kind))
+                .map(|known| &known.id)
+                .chain(
+                    plugins
+                        .iter()
+                        .filter(|plugin| {
+                            plugin.metadata.catalog_refresh.as_deref() == Some("on_demand")
+                        })
+                        .map(|plugin| &plugin.config.id),
+                );
+            for id in on_demand {
+                if !changed_ids.contains(id)
+                    && let Some(record) = state.records.get_mut(id)
                     && record.entry.status == ProviderStatus::Ready
-                    && !lists_nothing(&record.entry)
                 {
                     record.checked = Instant::now();
-                    kept.insert(plugin.config.id.clone());
+                    kept.insert(id.clone());
                 }
             }
         }
@@ -564,6 +610,10 @@ impl AgentService {
         drop(state);
 
         manager.publish(initial_publish).await;
+        manager
+            .catalogs
+            .forget(&self.inner.paseo_home, &removed)
+            .await;
         let missing = State::missing_workspaces(&known.unwrap_or_default()).await;
         if changed || reason != Refresh::Warm {
             self.invalidate_provider_caches().await;
@@ -572,16 +622,18 @@ impl AgentService {
         let fetched_at = iso8601_utc_now();
         let target = CatalogTarget::resolve(None);
         let inner = &self.inner;
-        let mut probed = futures_util::future::join_all(
-            to_probe
-                .iter()
-                .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false)),
-        )
-        .await;
+        let need = Need::refresh(started, reason == Refresh::Manual);
+        let probed = to_probe
+            .iter()
+            .filter(|resolved| !kept.contains(&resolved.id))
+            .map(|resolved| target.entry_for(inner, resolved, &fetched_at, false, need));
+        let probed = futures_util::future::join_all(probed).await;
+        let mut probed: Vec<Record> = probed.into_iter().map(Record::new).collect();
         let wanted = |provider: &str| {
             !kept.contains(provider) && filter_set.as_ref().is_none_or(|ids| ids.contains(provider))
         };
-        probed.extend(super::plugin_provider_entries(inner, None, &fetched_at, wanted).await);
+        let listed = super::plugin_provider_entries(inner, None, &fetched_at, need, wanted).await;
+        probed.extend(listed.into_iter().map(Record::listed));
 
         let background = !changed && reason != Refresh::Manual;
         let claude_incomplete = background
@@ -605,8 +657,7 @@ impl AgentService {
         }
         let had_records = !state.records.is_empty();
         let mut any_changed = invalidated;
-        for entry in probed {
-            let record = Record::new(entry);
+        for record in probed {
             let id = record.entry.provider.clone();
             let incomplete = id == "claude" && claude_incomplete;
             if background
@@ -618,12 +669,14 @@ impl AgentService {
                 continue;
             }
             any_changed = true;
-            state.records.insert(id, record);
+            state.records.insert(id, record.clone());
+            state.share(&record);
         }
 
         let wanted = |provider: &str| filter_set.as_ref().is_none_or(|ids| ids.contains(provider));
         let probes = self.probe_workspaces(state.refreshed_workspaces(
             reason,
+            started,
             workspace.as_deref(),
             &changed_ids,
             wanted,

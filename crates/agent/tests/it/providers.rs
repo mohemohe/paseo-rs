@@ -1627,3 +1627,28 @@ for line in sys.stdin:
         .unwrap();
     assert!(error.contains("0.121.0"), "{error}");
 }
+
+#[tokio::test]
+async fn pi_catalog_marks_the_model_that_new_sessions_start_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-pi",
+        r#"#!/usr/bin/env python3
+import json, sys
+models = [{"provider": p, "id": "same", "name": p} for p in ("one", "two")]
+for line in sys.stdin:
+    msg = json.loads(line)
+    data = {"get_state": {"sessionId": "pi-1", "model": models[1]}, "get_available_models": {"models": models}}
+    print(json.dumps({"id": msg["id"], "type": "response", "command": msg["type"], "success": True,
+                      "data": data[msg["type"]]}), flush=True)
+"#,
+    );
+    let command = [script.to_string_lossy().into_owned()];
+    let env = BTreeMap::new();
+    let catalog =
+        paseo_agent::providers::discover_pi_catalog("pi", &command, &env, Some(dir.path())).await;
+    let models = catalog.unwrap().models;
+    let models: Vec<_> = models.iter().map(|m| (&*m.id, m.is_default)).collect();
+    assert_eq!(models, [("one/same", None), ("two/same", Some(true))]);
+}
