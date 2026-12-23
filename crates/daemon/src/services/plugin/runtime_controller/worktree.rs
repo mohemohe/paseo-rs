@@ -28,12 +28,26 @@ pub(in crate::services::plugin) fn register(home: &Path, runtime: &Arc<PluginRun
     homes.insert(home.into(), Arc::downgrade(runtime));
 }
 
-pub(crate) fn worktree_plugins(home: &Path) -> Option<Arc<PluginRuntimeController>> {
-    let runtime = HOMES
+fn controller(home: &Path) -> Option<Arc<PluginRuntimeController>> {
+    HOMES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(home)?
-        .upgrade()?;
+        .upgrade()
+}
+
+/// The plugins for a new worktree, once every restarting required plugin is back.
+pub(crate) fn worktree_create_plugins(
+    home: &Path,
+) -> Result<Option<Arc<PluginRuntimeController>>, String> {
+    if let Some(runtime) = controller(home) {
+        runtime.required.ready_blocking()?;
+    }
+    Ok(worktree_plugins(home))
+}
+
+pub(crate) fn worktree_plugins(home: &Path) -> Option<Arc<PluginRuntimeController>> {
+    let runtime = controller(home)?;
     runtime
         .supports(|caps| {
             caps.hooks

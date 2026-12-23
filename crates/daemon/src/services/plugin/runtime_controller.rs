@@ -27,6 +27,7 @@ use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 use crate::services::usage::plugin_sources::PluginUsageSource;
 
 mod agent_tools;
+mod required;
 pub(super) mod worktree;
 pub(super) use worktree::WorktreeCall;
 
@@ -225,6 +226,7 @@ pub(crate) struct PluginRuntimeController {
     inflight_starts: InFlightStartTracker,
     /// Receives the ID and reason of each running plugin that exits on its own.
     exits: mpsc::UnboundedSender<(String, String)>,
+    pub(super) required: required::RequiredPlugins,
 }
 
 impl Default for PluginRuntimeController {
@@ -264,6 +266,7 @@ impl PluginRuntimeController {
             rpc_timeout: PLUGIN_RPC_TIMEOUT,
             inflight_starts: InFlightStartTracker::default(),
             exits,
+            required: Default::default(),
         }
     }
 

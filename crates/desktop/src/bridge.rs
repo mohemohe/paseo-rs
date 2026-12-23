@@ -37,10 +37,10 @@ use paseo_protocol::{
     PluginCatalogEntry, PluginCatalogGetRequestPayload, PluginIdRequestPayload,
     PluginListItem as DaemonPluginListItem, PluginListRequestPayload,
     PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload,
-    PluginRpcInvokeRequestPayload, PluginSourceIdentity, PluginStatus as DaemonPluginStatus,
-    ProjectPlacement, ProjectUpdatePayload, ProviderOptions, SessionEventSubscription,
-    SessionInboundMessage, SessionOutboundMessage, SubscribeRequest, TextAttachment,
-    TimelineFreshness, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
+    PluginRpcInvokeRequestPayload, PluginSetRequiredRequestPayload, PluginSourceIdentity,
+    PluginStatus as DaemonPluginStatus, ProjectPlacement, ProjectUpdatePayload, ProviderOptions,
+    SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage, SubscribeRequest,
+    TextAttachment, TimelineFreshness, ToolCallDetail, ToolCallStatus, WorkspaceUpdateKind,
 };
 use paseo_protocol::{
     AgentSlashCommand, DirectorySuggestionEntry, DirectorySuggestionsRequest, ListCommandsRequest,
@@ -954,6 +954,11 @@ pub enum BridgeCommand {
     ReloadPlugin {
         plugin_id: String,
     },
+    /// Mark one installed plugin as required, or no longer required.
+    SetPluginRequired {
+        plugin_id: String,
+        required: bool,
+    },
     /// Read the bounded recent log tail for a selected plugin.
     FetchPluginLogs {
         plugin_id: String,
@@ -1293,6 +1298,14 @@ impl std::fmt::Debug for BridgeCommand {
             Self::ReloadPlugin { plugin_id } => formatter
                 .debug_struct("ReloadPlugin")
                 .field("plugin_id", plugin_id)
+                .finish(),
+            Self::SetPluginRequired {
+                plugin_id,
+                required,
+            } => formatter
+                .debug_struct("SetPluginRequired")
+                .field("plugin_id", plugin_id)
+                .field("required", required)
                 .finish(),
             Self::FetchPluginLogs { plugin_id } => formatter
                 .debug_struct("FetchPluginLogs")
@@ -4896,6 +4909,10 @@ pub(crate) enum ControlCommand {
     ReloadPlugin {
         plugin_id: String,
     },
+    SetPluginRequired {
+        plugin_id: String,
+        required: bool,
+    },
     FetchPluginLogs {
         plugin_id: String,
     },
@@ -5164,13 +5181,15 @@ impl InitialPluginSync {
 enum LoopExit {
     Shutdown,
     Disconnected(String),
-    RestartOwned,
+    Owned(OwnedDaemonRequest),
     SwitchHost,
 }
 
 enum ConnectFailureKind {
     Unreachable,
     Startup,
+    /// The daemon this process ran stopped itself.
+    Stopped,
     Protocol,
 }
 
@@ -5214,6 +5233,9 @@ impl ConnectFailure {
             }
             ConnectFailureKind::Startup => {
                 trf(lang, "デーモンの起動に失敗しました: {0}", &[&self.message])
+            }
+            ConnectFailureKind::Stopped => {
+                trf(lang, "デーモンが停止しました: {0}", &[&self.message])
             }
             ConnectFailureKind::Protocol => {
                 trf(lang, "デーモンのプロトコルエラー: {0}", &[&self.message])
@@ -5370,15 +5392,37 @@ struct DaemonLifecycle {
     owned: Option<Box<dyn OwnedDaemon>>,
     restart_listen: Option<String>,
     suppress_start_until: Option<time::Instant>,
+    /// Why the owned daemon stopped itself. Like upstream's supervisor, it is not started again.
+    stopped: Option<String>,
+}
+
+/// What the owned daemon asks of this process.
+enum OwnedDaemonRequest {
+    Restart,
+    Stopped(String),
 }
 
 impl DaemonLifecycle {
-    async fn restart_requested(&self) {
+    async fn owned_request(&self) -> OwnedDaemonRequest {
         match &self.owned {
-            Some(handle) => {
-                handle.wait_restart_request().await;
-            }
+            Some(handle) => tokio::select! {
+                biased;
+                reason = handle.wait_fatal() => OwnedDaemonRequest::Stopped(reason),
+                () = handle.wait_restart_request() => OwnedDaemonRequest::Restart,
+            },
             None => std::future::pending().await,
+        }
+    }
+
+    async fn handle(&mut self, request: OwnedDaemonRequest) {
+        match request {
+            OwnedDaemonRequest::Restart => self.prepare_restart().await,
+            OwnedDaemonRequest::Stopped(reason) => {
+                if let Some(handle) = self.owned.take() {
+                    let _ = handle.shutdown().await;
+                }
+                self.stopped = Some(reason);
+            }
         }
     }
 
@@ -5564,15 +5608,17 @@ async fn run_bridge(
         emit(&events, &waker, BridgeEvent::QueueSupported(false));
         match exit {
             LoopExit::Shutdown => break,
-            LoopExit::RestartOwned => {
-                emit(
-                    &events,
-                    &waker,
-                    BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
-                        reason: tr(lang.get(), "再起動中...").into(),
-                    }),
-                );
-                cache.daemon.prepare_restart().await;
+            LoopExit::Owned(request) => {
+                if matches!(request, OwnedDaemonRequest::Restart) {
+                    emit(
+                        &events,
+                        &waker,
+                        BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
+                            reason: tr(lang.get(), "再起動中...").into(),
+                        }),
+                    );
+                }
+                cache.daemon.handle(request).await;
                 continue;
             }
             LoopExit::SwitchHost => {
@@ -6383,6 +6429,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::EnablePlugin { .. })
             | Ok(BridgeCommand::DisablePlugin { .. })
             | Ok(BridgeCommand::ReloadPlugin { .. })
+            | Ok(BridgeCommand::SetPluginRequired { .. })
             | Ok(BridgeCommand::FetchPluginLogs { .. })
             | Ok(BridgeCommand::PluginCompact(_))
             | Ok(BridgeCommand::PluginNavigation { .. })
@@ -6424,8 +6471,8 @@ async fn wait_backoff(
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     loop {
         tokio::select! {
-            _ = cache.daemon.restart_requested() => {
-                cache.daemon.prepare_restart().await;
+            request = cache.daemon.owned_request() => {
+                cache.daemon.handle(request).await;
                 return false;
             }
             _ = &mut deadline => return false,
@@ -6517,9 +6564,19 @@ async fn resolve_endpoint(
     let home = options.home.clone();
     match published_listen(lang, home.clone()).await {
         // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
-        Ok(Some(listen)) => return Ok((listen, true)),
+        Ok(Some(listen)) => {
+            daemon.stopped = None;
+            return Ok((listen, true));
+        }
         Ok(None) => {}
         Err(message) => return Err(ConnectFailure::unreachable(message)),
+    }
+
+    if let Some(reason) = &daemon.stopped {
+        return Err(ConnectFailure {
+            kind: ConnectFailureKind::Stopped,
+            message: reason.clone(),
+        });
     }
 
     if !options.auto_start_daemon
@@ -7694,7 +7751,7 @@ async fn run_connected(
                         };
                         permit.send(ControlCommand::ArchiveAgents(archive_batches.pop_front().unwrap()));
                     }
-                    _ = cache.daemon.restart_requested() => break 'connected LoopExit::RestartOwned,
+                    request = cache.daemon.owned_request() => break 'connected LoopExit::Owned(request),
                     Some(event) = manager_event_rx.recv(), if routed => {
                         match event {
                             ManagerEvent::PluginNotification(payload) => {
@@ -9095,6 +9152,16 @@ async fn run_connected(
                                         waker,
                                     );
                                 }
+                                Ok(BridgeCommand::SetPluginRequired { plugin_id, required }) => {
+                                    queue_plugin_control_command(
+                                        lang.get(),
+                                        &control_commands,
+                                        ControlCommand::SetPluginRequired { plugin_id, required },
+                                        "プラグインの設定変更要求を送信できませんでした",
+                                        events,
+                                        waker,
+                                    );
+                                }
                                 Ok(BridgeCommand::FetchPluginLogs { plugin_id }) => {
                                     queue_plugin_control_command(
                                         lang.get(),
@@ -10181,6 +10248,17 @@ fn queue_plugin_control_command(
                 message: full.to_owned(),
             },
         },
+        ControlCommand::SetPluginRequired {
+            plugin_id,
+            required,
+        } => BridgeEvent::PluginActionFinished {
+            plugin_id: plugin_id.clone(),
+            action: required_action(*required),
+            outcome: PluginActionOutcome::Failed {
+                code: None,
+                message: full.to_owned(),
+            },
+        },
         ControlCommand::FetchPluginLogs { plugin_id } => BridgeEvent::PluginLogsFailed {
             plugin_id: plugin_id.clone(),
             code: None,
@@ -11063,6 +11141,14 @@ async fn plugin_control_client<'a>(
     }
 }
 
+fn required_action(required: bool) -> PluginActionKind {
+    if required {
+        PluginActionKind::Require
+    } else {
+        PluginActionKind::Unrequire
+    }
+}
+
 async fn plugin_action_events(
     client: Result<&mut DaemonClient, paseo_client::ClientError>,
     lang: &LangHandle,
@@ -11597,6 +11683,19 @@ async fn control_loop(
                     lang,
                     plugin_id,
                     PluginActionKind::Reload,
+                )
+                .await
+            }
+            ControlCommand::SetPluginRequired {
+                plugin_id,
+                required,
+            } => {
+                plugin_action_events(
+                    plugin_control_client(&mut client, &connector, routed, &mut plugin_manager)
+                        .await,
+                    lang,
+                    plugin_id,
+                    required_action(required),
                 )
                 .await
             }
@@ -12351,6 +12450,13 @@ async fn plugin_mutation_control_events(
         PluginActionKind::Enable => SessionInboundMessage::PluginEnable(payload()),
         PluginActionKind::Disable => SessionInboundMessage::PluginDisable(payload()),
         PluginActionKind::Reload => SessionInboundMessage::PluginReload(payload()),
+        PluginActionKind::Require | PluginActionKind::Unrequire => {
+            SessionInboundMessage::PluginSetRequired(Box::new(PluginSetRequiredRequestPayload {
+                request_id: request_id.clone(),
+                plugin_id: wire_plugin_id.clone(),
+                required: action == PluginActionKind::Require,
+            }))
+        }
     };
     let response = client.request(message, &request_id).await;
     let outcome = match response {
@@ -12372,6 +12478,12 @@ async fn plugin_mutation_control_events(
                     matches!(
                         &message,
                         SessionOutboundMessage::PluginReloadResponse { .. }
+                    )
+                }
+                PluginActionKind::Require | PluginActionKind::Unrequire => {
+                    matches!(
+                        &message,
+                        SessionOutboundMessage::PluginSetRequiredResponse { .. }
                     )
                 }
             };
@@ -12636,6 +12748,7 @@ fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
         description,
         path,
         enabled,
+        required,
         status,
         npm,
         installation,
@@ -12676,6 +12789,7 @@ fn plugin_installation(item: DaemonPluginListItem) -> PluginInstallation {
         version,
         source,
         enabled,
+        required: required == Some(true),
         status: match status {
             DaemonPluginStatus::Running => PluginStatus::Running,
             DaemonPluginStatus::Disabled => PluginStatus::Disabled,

@@ -44,7 +44,14 @@ pub(super) async fn start(
     }
     let mut handler: Option<Arc<dyn SdkMcpHandler>> = None;
     if let Some(mcp) = inner.paseo_mcp.get() {
-        mcp.plugin_tools.open(record, reason).await;
+        mcp.plugin_tools
+            .open(record, reason)
+            .await
+            .map_err(|message| ClaudeError::Io {
+                operation: "open plugin tools",
+                kind: std::io::ErrorKind::Other,
+                message,
+            })?;
         if !own_paseo
             && mcp
                 .config()

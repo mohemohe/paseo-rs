@@ -1482,6 +1482,18 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
             .shrink()
             .truncate(),
     );
+    if plugin.required {
+        name_line.push_child(
+            text(tr(lang, "必須"))
+                .key(format!("plugin-required-badge-{}", plugin.id))
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(t.surface3),
+        );
+    }
     if failed {
         name_line.push_child(
             text(if compatibility_error.is_some() {
@@ -1622,6 +1634,7 @@ fn operation_status(
                 PluginActionKind::Enable => tr(lang, "有効化中…"),
                 PluginActionKind::Disable => tr(lang, "無効化中…"),
                 PluginActionKind::Reload => tr(lang, "再読み込み中…"),
+                PluginActionKind::Require | PluginActionKind::Unrequire => tr(lang, "保存中…"),
             }
             .to_owned(),
             t.status_warning,
@@ -1631,6 +1644,8 @@ fn operation_status(
                 PluginActionKind::Enable => trf(lang, "{0} を有効にしました", &[name]),
                 PluginActionKind::Disable => trf(lang, "{0} を無効にしました", &[name]),
                 PluginActionKind::Reload => trf(lang, "{0} を再読み込みしました", &[name]),
+                PluginActionKind::Require => trf(lang, "{0} を必須に設定しました", &[name]),
+                PluginActionKind::Unrequire => trf(lang, "{0} の必須設定を解除しました", &[name]),
             },
             t.status_success,
         ),
@@ -1639,6 +1654,7 @@ fn operation_status(
                 PluginActionKind::Enable => tr(lang, "有効化"),
                 PluginActionKind::Disable => tr(lang, "無効化"),
                 PluginActionKind::Reload => tr(lang, "再読み込み"),
+                PluginActionKind::Require | PluginActionKind::Unrequire => tr(lang, "保存"),
             };
             (
                 match code {
@@ -1753,6 +1769,7 @@ fn listing_installation(entry: &PluginRegistryEntry, lang: Lang) -> PluginInstal
         version: String::new(),
         source: entry.source.clone(),
         enabled: false,
+        required: false,
         status: PluginStatus::Disabled,
         directory: String::new(),
         error: None,
@@ -1914,7 +1931,11 @@ fn listed_plugin_page(
             state.plugin_approval(&plugin.id),
             state.compose.plugin_media_images.version(9_100_000),
         ),
-        state.open_listing().and(state.plugin_error.clone()),
+        (
+            state.open_listing().and(state.plugin_error.clone()),
+            plugin.required,
+            state.manager_supports("pluginRequired"),
+        ),
     );
     let hero = rune::memo(format!("plugin-hero-{}", plugin.id), hero_version, || {
         col()
@@ -2332,6 +2353,11 @@ fn listed_plugin_hero(
     }
     if plugin.enabled && state.plugin_approval(&plugin.id) == Some(false) {
         hero.push_child(gallery::approval_row(state, plugin, t));
+    }
+    if state.open_listing().is_none()
+        && let Some(required) = gallery::required_row(state, plugin, t)
+    {
+        hero.push_child(required);
     }
     hero
 }
@@ -3954,6 +3980,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     if state.plugin_approval(&plugin.id).is_some() {
         details.push(gallery::approval_row(state, plugin, t));
     }
+    details.extend(gallery::required_row(state, plugin, t));
     if !plugin.version.is_empty() {
         details.push(setting_row(
             tr(lang, "バージョン"),

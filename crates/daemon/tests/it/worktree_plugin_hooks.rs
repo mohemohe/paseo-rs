@@ -702,3 +702,38 @@ async fn recovery_keeps_archive_on_manager_error_or_invalid_response() {
 async fn recovery_rolls_back_wrong_manager_head() {
     check_restore("wrong", false).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_worktree_waits_for_a_restarting_required_plugin() {
+    let (home, repo, daemon, mut client) = setup().await;
+    let reply = client
+        .request(
+            json!({"type":"plugin.set_required.request","pluginId":"worktree-test","required":true}),
+            "plugin.set_required.response",
+        )
+        .await;
+    assert_eq!(reply["plugin"]["required"], true, "{reply}");
+    // Starting takes long enough that the worktree request arrives without a running plugin.
+    let slow = SOURCE.replace(
+        "    const events = {};",
+        "    const events = {}, start = Date.now();\n    while (Date.now() - start < 1500);",
+    );
+    fs::write(home.path().join("source/index.server.ts"), slow).unwrap();
+    let mut other = Client::connect(&daemon, None).await;
+    let reload = tokio::spawn(async move {
+        other
+            .request(
+                json!({"type":"plugin.reload.request","pluginId":"worktree-test"}),
+                "plugin.reload.response",
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let reply = create(&mut client, repo.path(), "rename").await;
+    assert!(reply["error"].is_null(), "{reply}");
+    let path = Path::new(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
+    assert_eq!(git(path, &["branch", "--show-current"]), "renamed");
+    let reloaded = reload.await.unwrap();
+    assert_eq!(reloaded["plugin"]["status"], "running", "{reloaded}");
+    daemon.shutdown().await.unwrap();
+}

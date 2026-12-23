@@ -1187,6 +1187,8 @@ pub struct PluginInstallation {
     pub version: String,
     pub source: String,
     pub enabled: bool,
+    /// The daemon stops when this plugin fails.
+    pub required: bool,
     pub status: PluginStatus,
     pub directory: String,
     pub error: Option<String>,
@@ -1457,6 +1459,8 @@ pub enum PluginActionKind {
     Enable,
     Disable,
     Reload,
+    Require,
+    Unrequire,
 }
 
 impl PluginActionKind {
@@ -1465,6 +1469,9 @@ impl PluginActionKind {
             Self::Enable => tr(lang, "プラグインの有効化要求を送信できませんでした"),
             Self::Disable => tr(lang, "プラグインの無効化要求を送信できませんでした"),
             Self::Reload => tr(lang, "プラグインの再読み込み要求を送信できませんでした"),
+            Self::Require | Self::Unrequire => {
+                tr(lang, "プラグインの設定変更要求を送信できませんでした")
+            }
         }
     }
 }
@@ -2690,6 +2697,7 @@ impl Default for State {
                 version: "0.1.0".to_owned(),
                 source: "plugin-examples/local-plugin".to_owned(),
                 enabled: true,
+                required: false,
                 status: PluginStatus::Running,
                 directory: "plugin-examples/local-plugin".to_owned(),
                 error: None,
@@ -7516,6 +7524,12 @@ fn send_live_plugin_action(state: &mut State, plugin_id: &str, action: PluginAct
         PluginActionKind::Reload => BridgeCommand::ReloadPlugin {
             plugin_id: plugin_id_owned.clone(),
         },
+        PluginActionKind::Require | PluginActionKind::Unrequire => {
+            BridgeCommand::SetPluginRequired {
+                plugin_id: plugin_id_owned.clone(),
+                required: action == PluginActionKind::Require,
+            }
+        }
     };
     let sent = state
         .bridge_commands
@@ -7573,6 +7587,18 @@ pub(crate) fn toggle_plugin(state: &mut State, plugin_id: &str) {
                 plugin_id: plugin_id.to_owned(),
                 enabled,
             });
+    }
+}
+
+/// Marks the plugin as required, or no longer required.
+pub(crate) fn toggle_plugin_required(state: &mut State, plugin_id: &str) {
+    if let Some(plugin) = state.plugins.iter().find(|plugin| plugin.id == plugin_id) {
+        let action = if plugin.required {
+            PluginActionKind::Unrequire
+        } else {
+            PluginActionKind::Require
+        };
+        send_live_plugin_action(state, plugin_id, action);
     }
 }
 

@@ -537,6 +537,7 @@ pub(crate) fn settings_plugins_scene(state: &mut State) {
         version: "1.0.0".to_owned(),
         source: "plugins/scratch-notes".to_owned(),
         enabled: true,
+        required: false,
         status: PluginStatus::Failed,
         directory: "plugins/scratch-notes".to_owned(),
         error: Some("server entry failed to load: SyntaxError: Unexpected token (3:14)".to_owned()),

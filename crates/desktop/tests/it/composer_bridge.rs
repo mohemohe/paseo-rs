@@ -98,8 +98,11 @@ impl Fixture {
         let home = tempfile::tempdir().expect("temporary daemon home");
         let record_dir = home.path().join("fake-claude-record");
         std::fs::create_dir(&record_dir).expect("create record dir");
+        // Never start the provider CLIs installed on this machine.
+        let off = json!({"enabled": false});
         let config = json!({
-            "agents": {"providers": {"claude": {
+            "agents": {"providers": {"codex": off, "copilot": off, "opencode": off, "pi": off,
+                "antigravity": off, "muse": off, "claude": {
                 "command": [fake_claude.to_string_lossy()],
                 "env": {
                     "PASEO_FAKE_CLAUDE_RECORD_DIR": record_dir.to_string_lossy(),
@@ -343,6 +346,7 @@ impl Fixture {
     }
 }
 
+#[track_caller]
 fn wait_for_event(
     events: &Receiver<BridgeEvent>,
     predicate: impl Fn(&BridgeEvent) -> bool,
@@ -365,6 +369,7 @@ fn wait_for_event(
 }
 
 /// Polls `probe` (a recording of the fake) until it yields a value.
+#[track_caller]
 fn wait_until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + TEST_TIMEOUT;
     loop {

@@ -2428,6 +2428,7 @@ mod tests {
             version: "1".into(),
             source: "local".into(),
             enabled: true,
+            required: false,
             status: PluginStatus::Running,
             directory: String::new(),
             error: None,

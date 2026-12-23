@@ -128,10 +128,11 @@ impl Registry {
         &self,
         record: &StoredAgentRecord,
         reason: &'static str,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let Some(service) = self.service.upgrade() else {
-            return false;
+            return Ok(false);
         };
+        service.required_plugins_ready().await?;
         let slot = self
             .sessions
             .lock()
@@ -148,7 +149,7 @@ impl Registry {
         session.sync(&service, service.agent_tool_providers()).await;
         let attached = !session.tools.is_empty();
         *guard = Some(session);
-        attached
+        Ok(attached)
     }
 
     pub(in crate::services) async fn detach(&self, id: &str) {
@@ -158,6 +159,13 @@ impl Registry {
         }
         if let Some(service) = self.service.upgrade() {
             service.detach_agent_tools(id).await;
+        }
+    }
+
+    async fn ready(&self) -> Result<(), String> {
+        match self.service.upgrade() {
+            Some(service) => service.required_plugins_ready().await,
+            None => Ok(()),
         }
     }
 
@@ -236,13 +244,15 @@ fn merge(attachments: &[PluginAgentTools]) -> Vec<Arc<PluginTool>> {
 pub(super) async fn catalog(
     ctx: &ToolContext,
     scope: &ToolScope,
-) -> (Vec<ToolDefinition>, Vec<Arc<PluginTool>>) {
+) -> Result<(Vec<ToolDefinition>, Vec<Arc<PluginTool>>), String> {
     let mut plugins = match scope {
-        ToolScope::Agent(caller) => ctx
-            .plugin_tools
-            .refresh(ctx, &caller.agent_id)
-            .await
-            .unwrap_or_default(),
+        ToolScope::Agent(caller) => {
+            ctx.plugin_tools.ready().await?;
+            ctx.plugin_tools
+                .refresh(ctx, &caller.agent_id)
+                .await
+                .unwrap_or_default()
+        }
         _ => Vec::new(),
     };
     let (builtins, disabled) = ctx.config().paseo_catalog(scope).await;
@@ -251,7 +261,7 @@ pub(super) async fn catalog(
             .as_ref()
             .is_some_and(|names| !names.contains(&tool.definition.name))
     });
-    (builtins, plugins)
+    Ok((builtins, plugins))
 }
 
 impl PluginTool {

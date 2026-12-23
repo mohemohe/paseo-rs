@@ -428,7 +428,7 @@ fn prepare_worktree_workspace<'a>(
             default_path.display()
         )));
     }
-    let plugins = plugin::worktree_plugins(paseo_home);
+    let plugins = plugin::worktree_create_plugins(paseo_home).map_err(WorktreeError::unknown)?;
     let (created, auto_name) = if let Some(plugins) = &plugins {
         PluginCreation {
             workspaces,

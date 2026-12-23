@@ -42,6 +42,8 @@ pub trait OwnedDaemon: Send + Sync {
     fn restart_listen(&self) -> String;
     /// Resolves when the daemon asks to be restarted.
     fn wait_restart_request(&self) -> BoxFuture<'_, ()>;
+    /// Resolves with the reason when the daemon stops itself because it cannot go on.
+    fn wait_fatal(&self) -> BoxFuture<'_, String>;
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, Result<(), String>>;
 }
 

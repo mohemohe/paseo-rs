@@ -709,6 +709,35 @@ pub(super) fn approval_row(state: &State, plugin: &PluginInstallation, t: &Theme
     setting_row(tr(lang, title), None, Some(button), t)
 }
 
+/// Upstream's `Required` menu item: the daemon stops when this plugin fails.
+pub(super) fn required_row(state: &State, plugin: &PluginInstallation, t: &Theme) -> Option<El> {
+    if !state.live_mode || !state.manager_supports("pluginRequired") {
+        return None;
+    }
+    let lang = state.settings.lang();
+    let busy = state
+        .plugin_actions
+        .get(&plugin.id)
+        .is_some_and(PluginActionState::in_flight);
+    let disabled =
+        !can_manage(state) || busy || (!plugin.required && plugin.status != PluginStatus::Running);
+    let id = plugin.id.clone();
+    let toggle = super::switch(
+        format!("plugin-required-{id}"),
+        tr(lang, "必須"),
+        plugin.required,
+        disabled,
+        t,
+        move |s| crate::state::toggle_plugin_required(s, &id),
+    );
+    Some(setting_row(
+        tr(lang, "必須"),
+        Some(tr(lang, "このプラグインが失敗するとデーモンを停止").to_owned()),
+        Some(toggle),
+        t,
+    ))
+}
+
 pub(super) fn remove_button(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     let lang = state.settings.lang();
     let id = plugin.id.clone();

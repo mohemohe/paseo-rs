@@ -4632,6 +4632,7 @@ mod script_replay {
             version: version.to_owned(),
             source: "plugin-examples/local-plugin".to_owned(),
             enabled: true,
+            required: false,
             status: PluginStatus::Running,
             directory: "plugin-examples/local-plugin".to_owned(),
             error: None,
@@ -4649,6 +4650,7 @@ mod script_replay {
             version: "1.0.0".to_owned(),
             source: "plugins/scratch-notes".to_owned(),
             enabled: true,
+            required: false,
             status: PluginStatus::Running,
             directory: "plugins/scratch-notes".to_owned(),
             error: None,
@@ -5780,6 +5782,7 @@ fn approval_plugin(id: &str, title: &str) -> crate::state::PluginInstallation {
         version: "1.0.0".to_owned(),
         source: format!("plugins/{id}"),
         enabled: true,
+        required: false,
         status: crate::state::PluginStatus::Running,
         directory: format!("plugins/{id}"),
         error: None,
@@ -6185,6 +6188,7 @@ fn plugin_list_rows_show_configured_icons() {
         version: "0.1.0".into(),
         source: "directory · test".into(),
         enabled: true,
+        required: false,
         status: crate::state::PluginStatus::Running,
         directory: plugin_root.path().to_string_lossy().into_owned(),
         error: None,
@@ -8296,4 +8300,56 @@ fn discover_opens_an_uninstalled_listing_and_follows_its_installation() {
     rt.update(|state, _| crate::state::close_plugin_page(state));
     rt.frame(0.0);
     assert!(rt.find("plugin-discover").is_some());
+}
+
+#[test]
+fn the_required_switch_needs_a_running_plugin_and_a_supporting_daemon() {
+    let (mut state, received) = plugin_approval_live_state();
+    state.page = Page::Settings;
+    state.settings_section = crate::state::SettingsSection::Plugins;
+    let mut plugin = approval_plugin("guard", "Guard");
+    plugin.status = crate::state::PluginStatus::Failed;
+    state.replace_live_plugins(vec![plugin.clone()]);
+    let mut rt = runtime(state);
+    rt.update(|state, _| select_plugin(state, "guard"));
+    rt.frame(0.);
+    assert!(rt.find("plugin-required-guard").is_none());
+
+    rt.update(|state, _| {
+        let server = state.server_info.as_mut().unwrap();
+        server.features.insert("pluginRequired".into());
+    });
+    rt.frame(0.);
+    let set_required = || {
+        received.try_iter().find_map(|command| match command {
+            BridgeCommand::SetPluginRequired {
+                plugin_id,
+                required,
+            } => Some((plugin_id, required)),
+            _ => None,
+        })
+    };
+    rt.click("plugin-required-guard");
+    assert_eq!(set_required(), None, "a failed plugin cannot be required");
+
+    plugin.status = crate::state::PluginStatus::Running;
+    rt.update(|state, _| state.replace_live_plugins(vec![plugin.clone()]));
+    rt.frame(0.);
+    rt.click("plugin-required-guard");
+    assert_eq!(set_required(), Some(("guard".into(), true)));
+
+    // A required plugin can be released even after it failed.
+    plugin.required = true;
+    plugin.status = crate::state::PluginStatus::Failed;
+    rt.update(|state, _| {
+        state.finish_plugin_action(
+            "guard",
+            PluginActionKind::Require,
+            PluginActionOutcome::Succeeded,
+        );
+        state.replace_live_plugins(vec![plugin.clone()]);
+    });
+    rt.frame(0.);
+    rt.click("plugin-required-guard");
+    assert_eq!(set_required(), Some(("guard".into(), false)));
 }

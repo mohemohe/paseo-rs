@@ -44,6 +44,9 @@ pub(crate) async fn handle_mcp_message(
     };
     let id = id?;
     let params = &message["params"];
+    let failed = |message: String| {
+        Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":message}}))
+    };
     let mut result = match method {
         "server/discover" => json!({
             "supportedVersions":[MODERN_VERSION],
@@ -57,7 +60,10 @@ pub(crate) async fn handle_mcp_message(
         "notifications/initialized" => return None,
         "ping" => json!({}),
         "tools/list" => {
-            let (builtins, plugins) = plugin_tools::catalog(ctx, scope).await;
+            let (builtins, plugins) = match plugin_tools::catalog(ctx, scope).await {
+                Ok(catalog) => catalog,
+                Err(message) => return failed(message),
+            };
             let tools = builtins
                 .iter()
                 .map(|t| json!(t))
@@ -67,7 +73,10 @@ pub(crate) async fn handle_mcp_message(
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
-            let (tools, plugins) = plugin_tools::catalog(ctx, scope).await;
+            let (tools, plugins) = match plugin_tools::catalog(ctx, scope).await {
+                Ok(catalog) => catalog,
+                Err(message) => return failed(message),
+            };
             let args = params
                 .get("arguments")
                 .cloned()

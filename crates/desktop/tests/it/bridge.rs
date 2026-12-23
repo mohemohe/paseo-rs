@@ -480,3 +480,81 @@ async fn bridge_emits_updates_for_workspace_and_agent_created_by_another_client(
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bridge_reports_why_its_daemon_stopped_itself() {
+    let home = tempfile::tempdir().expect("temporary daemon home");
+    let plugin = home.path().join("source");
+    let server = plugin.join("index.server.ts");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("paseo-plugin.json"),
+        r#"{"id":"guard","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &server,
+        "export default function contribute() { return () => {}; }",
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "version": 1,
+            "daemon": {"listen": "0"},
+            "pluginsEnabled": true,
+            "plugins": {"guard": {"source": "directory", "path": plugin, "enabled": true}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bridge = spawn_test_bridge(&home, true);
+    let running = |event: &BridgeEvent, required: bool| {
+        matches!(event, BridgeEvent::PluginList { plugins } if plugins.iter().any(|plugin| {
+            plugin.required == required
+                && plugin.status == paseo_desktop::state::PluginStatus::Running
+        }))
+    };
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    // Plugins that are not required start in the background.
+    loop {
+        assert!(Instant::now() < deadline, "the plugin did not start");
+        bridge.commands.send(BridgeCommand::RefreshPlugins).unwrap();
+        let listed = wait_for_event(&bridge.events, |event| {
+            matches!(event, BridgeEvent::PluginList { .. })
+        });
+        if running(&listed, false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bridge
+        .commands
+        .send(BridgeCommand::SetPluginRequired {
+            plugin_id: "guard".into(),
+            required: true,
+        })
+        .unwrap();
+    wait_for_event(&bridge.events, |event| running(event, true));
+
+    std::fs::write(
+        &server,
+        "export default function contribute() { throw new Error('guard is broken'); }",
+    )
+    .unwrap();
+    bridge
+        .commands
+        .send(BridgeCommand::ReloadPlugin {
+            plugin_id: "guard".into(),
+        })
+        .unwrap();
+    // The reason stays on every later attempt: the daemon is not started again.
+    for _ in 0..3 {
+        wait_for_event(&bridge.events, |event| {
+            matches!(event, BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })
+                if reason.starts_with("デーモンが停止しました: Required plugin \"guard\"")
+                    && reason.contains("guard is broken"))
+        });
+    }
+    shutdown_bridge(&bridge);
+}

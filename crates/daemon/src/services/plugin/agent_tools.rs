@@ -96,6 +96,11 @@ impl PluginService {
         self.runtime.agent_instances(true)
     }
 
+    /// Upstream `waitForRequiredPluginsReady`: launches never skip a required plugin.
+    pub(crate) async fn required_plugins_ready(&self) -> Result<(), String> {
+        self.runtime.required.ready().await
+    }
+
     pub(crate) async fn open_agent_tools(
         &self,
         plugin_id: &str,

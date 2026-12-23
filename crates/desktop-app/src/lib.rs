@@ -83,6 +83,9 @@ impl OwnedDaemon for InProcessDaemon {
             self.0.wait_restart_request().await;
         })
     }
+    fn wait_fatal(&self) -> BoxFuture<'_, String> {
+        Box::pin(self.0.wait_fatal())
+    }
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async move { self.0.shutdown().await.map_err(|error| error.to_string()) })
     }
