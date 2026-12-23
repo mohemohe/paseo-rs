@@ -719,6 +719,14 @@ fn install_locale(context: &mut Context, locale: &str) -> boa_engine::JsResult<(
     Ok(())
 }
 
+/// npm packages ask React Native's `process` whether they are being developed.
+fn install_process(context: &mut Context) -> boa_engine::JsResult<()> {
+    context.eval(boa_engine::Source::from_bytes(
+        r#"globalThis.process ??= { env: { NODE_ENV: "production" } };"#,
+    ))?;
+    Ok(())
+}
+
 enum DispatchError {
     Unrecorded(PluginError),
     Recorded(PluginError),
@@ -769,6 +777,9 @@ impl ClientWorker {
             PluginError::invalid_bundle(format!("failed to install window.open: {error}"))
         })?;
         let locale = state.0.borrow().locale.clone();
+        install_process(&mut context).map_err(|error| {
+            PluginError::invalid_bundle(format!("client worker process: {error}"))
+        })?;
         install_locale(&mut context, &locale).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install date formatting: {error}"))
         })?;

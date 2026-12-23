@@ -17,7 +17,7 @@ The MVP vertical slice for macOS contains:
 - multi-provider support matching upstream Paseo defaults (`claude`, `codex`, `copilot`, `opencode`, `pi`, `omp` disabled by default, `antigravity`, `muse`), opt-in bundled ACP providers (`fx`, `goose`, `hermes`, `hoplite`), adding/removing catalog ACP providers via Settings → プロバイダー, and custom providers via `config.json` or `paseo-rs provider add` / `paseo-rs provider remove`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugins that register a provider or a usage source, or use Node.js built-ins or the Node-side SDK run in an embedded Node-compatible host. Plugin RPCs support subscriptions and binary results and events; the host API covers the upstream lifecycle hooks, settings, providers, usage sources, tunnel providers, React hooks and components, React Native primitives, React Query `useMutation`, AbortController/AbortSignal, and a broad Zod subset. `paseo-harness` and the upstream bundled server plugins compile and load.
 
-Not implemented: arbitrary npm packages, general CommonJS, computed dynamic imports, full React/React Native parity, relay/Hub/pairing, E2EE, daemon-side TLS, and Windows named pipes.
+Not implemented: computed dynamic imports, full React/React Native parity, relay/Hub/pairing, E2EE, daemon-side TLS, and Windows named pipes.
 
 ## Dependency pins
 

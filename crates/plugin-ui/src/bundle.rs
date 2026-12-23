@@ -1,5 +1,5 @@
 use crate::host::CLIENT_REQUIRE_HOSTS;
-use paseo_plugin_compiler::{CompiledPlugin, ContentHash, ModuleSpecifier};
+use paseo_plugin_compiler::{CompiledPlugin, ContentHash, ModuleSpecifier, emit_client_bundle};
 use paseo_plugin_runtime::{
     PluginError, RuntimeCompiledModule, RuntimeModuleGraph, RuntimeModuleSpecifier,
 };
@@ -47,6 +47,14 @@ impl ClientPluginBundle {
         let client = plugin.client.as_ref().ok_or_else(|| {
             PluginError::invalid_bundle("compiled plugin does not contain a client module graph")
         })?;
+        if client.uses_commonjs() || client.has_dependencies() {
+            let bundle = emit_client_bundle(client)
+                .map_err(|error| PluginError::invalid_bundle(error.to_string()))?;
+            return Ok(Self {
+                plugin_id: plugin.manifest.id.to_string(),
+                client: factory_graph(&bundle),
+            });
+        }
         let entry = match &client.entry {
             ModuleSpecifier::Local(path) => path.clone(),
             ModuleSpecifier::Host(specifier) => {

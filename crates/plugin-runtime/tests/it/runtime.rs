@@ -2758,3 +2758,144 @@ pub(super) fn plugin_host() -> std::path::PathBuf {
         .into()
 }
 mod lifecycle;
+
+/// Start the files as a plugin in the Node host and return what `method` answers.
+fn run_in_node_host(files: &[(&str, &str)], method: &str) -> Value {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("paseo-plugin.json"),
+        r#"{"id":"local-example","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    for (path, source) in files {
+        let path = directory.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let compiled = compile_directory(directory.path(), None).unwrap();
+    let bundle = RuntimePluginBundle::from_compiled(&compiled).unwrap();
+    assert!(bundle.requires_node);
+    let mut child = Command::new(plugin_host())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn plugin host process");
+    let mut stdin = child.stdin.take().unwrap();
+    write_host_command(
+        &mut stdin,
+        &PluginHostCommand::initialize("local-example", bundle),
+    );
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let ready = read_host_event(&mut stdout);
+    assert!(matches!(ready, PluginHostEvent::Ready { .. }), "{ready:?}");
+    write_host_command(
+        &mut stdin,
+        &PluginHostCommand::Invoke {
+            request_id: 1,
+            method: method.into(),
+            input: Some(json!({})),
+        },
+    );
+    let result = read_host_event(&mut stdout);
+    let PluginHostEvent::Result {
+        output: Some(output),
+        ..
+    } = result
+    else {
+        panic!("{result:?}");
+    };
+    write_host_command(&mut stdin, &PluginHostCommand::Shutdown { request_id: 2 });
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    output
+}
+
+#[test]
+fn node_host_runs_npm_packages_and_commonjs() {
+    let output = run_in_node_host(
+        &[
+            (
+                "index.server.ts",
+                r#"
+            import { defineRpc } from "@getpaseo/plugin";
+            import type { PluginServerContext } from "@getpaseo/plugin/server";
+            import { z } from "zod";
+            import { describe } from "describe";
+            const local = require("./server/local.cjs");
+            const rpc = defineRpc({ name: "describe", input: z.object({}), output: z.array(z.string()) });
+            export default function contribute(server: PluginServerContext) {
+              server.handle(rpc, async () => [describe(), local.name, typeof local.schema.parse]);
+              return () => {};
+            }
+            "#,
+            ),
+            (
+                "server/local.cjs",
+                r#"const { z } = require("zod"); exports.name = "local"; exports.schema = z.string();"#,
+            ),
+            (
+                "node_modules/describe/index.js",
+                r#"
+            let sqlite = "available";
+            try { require("node:not-a-module"); } catch { sqlite = "optional"; }
+            const { EventEmitter } = require("events");
+            exports.describe = () => `${sqlite} ${new EventEmitter().listenerCount("x")} ${Buffer.from("a").length}`;
+            "#,
+            ),
+        ],
+        "describe",
+    );
+    assert_eq!(output, json!(["optional 0 1", "local", "function"]));
+}
+
+#[test]
+fn node_host_loads_es_modules_on_demand() {
+    let entry = r#"
+        import { defineRpc } from "@getpaseo/plugin";
+        import os from "node:os";
+        import { z } from "zod";
+        const rpc = defineRpc({ name: "load", input: z.object({}), output: z.array(z.unknown()) });
+        export default function contribute(server) {
+          server.handle(rpc, async () => {
+            const [first, second] = await Promise.all([import("TARGET"), import("TARGET")]);
+            const path = await import("node:path");
+            return [first.version, first === second, typeof path.join, typeof os.EOL];
+          });
+          return () => {};
+        }
+    "#;
+    for (target, files) in [
+        (
+            "./server/lazy",
+            vec![
+                (
+                    "server/lazy.ts",
+                    r#"import data from "./data.json"; export const version = data.version;"#,
+                ),
+                ("server/data.json", r#"{"version":"1"}"#),
+            ],
+        ),
+        (
+            "lazy",
+            vec![
+                (
+                    "node_modules/lazy/index.mjs",
+                    r#"export { version } from "./package.json";"#,
+                ),
+                (
+                    "node_modules/lazy/package.json",
+                    r#"{"version":"1","exports":"./index.mjs"}"#,
+                ),
+            ],
+        ),
+    ] {
+        let entry = entry.replace("TARGET", target);
+        let mut files = files;
+        files.push(("index.server.ts", &entry));
+        assert_eq!(
+            run_in_node_host(&files, "load"),
+            json!(["1", true, "function", "string"]),
+            "{target}"
+        );
+    }
+}

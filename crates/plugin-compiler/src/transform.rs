@@ -3,21 +3,21 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingIdentifier, CallExpression, Declaration, ExportDeclaration, Expression,
-    IdentifierReference, ImportExpression, ObjectProperty, Program, Statement,
-    TSImportEqualsDeclaration, TSImportType, TSModuleReference,
+    BindingIdentifier, CallExpression, Declaration, Expression, IdentifierReference,
+    ImportExpression, ObjectProperty, Program, Statement, TSImportEqualsDeclaration, TSImportType,
+    TSModuleReference, TryStatement,
 };
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use oxc_codegen::Codegen;
 use oxc_diagnostics::{Diagnostics, Severity};
 use oxc_parser::Parser;
-use oxc_semantic::{IsGlobalReference, ReferenceId, Scoping, SemanticBuilder, SymbolId};
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_semantic::{IsGlobalReference, Scoping, SemanticBuilder, SymbolId};
+use oxc_span::{FileExtension, GetSpan, SourceType, Span};
 use oxc_transformer::{JsxRuntime, Module, TransformOptions, Transformer};
 
 use crate::types::{
     CompileDiagnostic, CompileError, ContentHash, DiagnosticPhase, DiagnosticSeverity,
-    InvalidEntryError, JSX_IMPORT_SOURCE, SourceSpan, UnsupportedModuleKind,
+    InvalidEntryError, JSX_IMPORT_SOURCE, ModuleFormat, SourceSpan, UnsupportedModuleKind,
 };
 
 #[derive(Clone, Debug)]
@@ -25,6 +25,23 @@ pub(crate) struct RequestedImport {
     pub specifier: String,
     pub span: SourceSpan,
     pub is_type: bool,
+}
+
+/// An import that remains in the transformed module.
+#[derive(Clone, Debug)]
+pub(crate) struct OutputImport {
+    pub specifier: String,
+    pub span: SourceSpan,
+    /// `import()` rather than a declaration.
+    pub dynamic: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RequiredModule {
+    pub specifier: String,
+    pub span: SourceSpan,
+    /// Inside `try`, so that the module can do without the package.
+    pub guarded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -39,7 +56,10 @@ pub(crate) struct TransformedModule {
     pub source: String,
     pub hash: ContentHash,
     pub requested_imports: Vec<RequestedImport>,
-    pub output_specifiers: Vec<(String, SourceSpan)>,
+    pub output_specifiers: Vec<OutputImport>,
+    pub required: Vec<RequiredModule>,
+    pub format: ModuleFormat,
+    pub uses_commonjs: bool,
     pub unsupported_syntax: Vec<UnsupportedSyntaxUse>,
     pub diagnostics: Vec<CompileDiagnostic>,
     pub has_default_export: bool,
@@ -49,18 +69,40 @@ pub(crate) fn transform_module(
     absolute_path: &Path,
     relative_path: &str,
     source: &str,
+    dependency: bool,
 ) -> Result<TransformedModule, CompileError> {
-    let source_type = SourceType::from_path(absolute_path)
-        .map_err(|error| {
-            CompileError::InvalidEntry(InvalidEntryError {
-                path: absolute_path.to_path_buf(),
-                reason: format!("unsupported module extension: {error}"),
-            })
-        })?
-        .with_module(true);
+    let source_type = SourceType::from_path(absolute_path).map_err(|error| {
+        CompileError::InvalidEntry(InvalidEntryError {
+            path: absolute_path.to_path_buf(),
+            reason: format!("unsupported module extension: {error}"),
+        })
+    })?;
 
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let parse = |source_type| Parser::new(&allocator, source, source_type).parse();
+    // Like esbuild, tell CommonJS from ES modules by syntax rather than by name.
+    let commonjs = !source_type.is_module()
+        && !source_type.is_typescript_definition()
+        && {
+            let parsed = parse(source_type.with_unambiguous(true));
+            !parsed.module_record.has_module_syntax || has_export_assignment(&parsed.program)
+        }
+        && {
+            // Only top-level await can make such a file an ES module. Report the
+            // errors of a broken one as for every other ES module.
+            let parsed = parse(source_type.with_commonjs(true));
+            let by_name = matches!(
+                source_type.extension(),
+                Some(FileExtension::Cjs | FileExtension::Cts)
+            );
+            !parsed.diagnostics.has_errors()
+                && (dependency || by_name || uses_commonjs(&parsed.program))
+        };
+    let parsed = parse(if commonjs {
+        source_type.with_commonjs(true)
+    } else {
+        source_type.with_module(true)
+    });
     let mut program = parsed.program;
     let module_record = parsed.module_record;
 
@@ -69,7 +111,11 @@ pub(crate) fn transform_module(
     if has_errors(&diagnostics) {
         return Err(CompileError::TransformDiagnostics(diagnostics));
     }
-    if let Some(diagnostic) = incompatible_jsx_pragma_diagnostic(&program, source, relative_path) {
+    // Packages ship compiled JSX that can still carry the pragma comment.
+    if !dependency
+        && let Some(diagnostic) =
+            incompatible_jsx_pragma_diagnostic(&program, source, relative_path)
+    {
         diagnostics.push(diagnostic);
         return Err(CompileError::TransformDiagnostics(diagnostics));
     }
@@ -105,9 +151,7 @@ pub(crate) fn transform_module(
 
     let scoping = semantic.semantic.into_scoping();
     let const_strings = collect_const_string_bindings(&program, &scoping);
-    let type_reclassifiable_targets = collect_type_reclassifiable_import_equals_targets(&program);
-    let mut pre_transform_scan =
-        ModuleSyntaxScan::new(&scoping, type_reclassifiable_targets, const_strings);
+    let mut pre_transform_scan = ModuleSyntaxScan::new(&scoping, const_strings);
     pre_transform_scan.visit_program(&program);
     requested_imports.extend(pre_transform_scan.dynamic);
     requested_imports.sort_by(|left, right| {
@@ -130,7 +174,11 @@ pub(crate) fn transform_module(
     options.jsx.import_source = Some(JSX_IMPORT_SOURCE.to_owned());
     options.jsx.development = false;
     options.jsx.refresh = None;
-    options.env.module = Module::Esm;
+    options.env.module = if has_typescript_commonjs_syntax(&program) {
+        Module::CommonJS
+    } else {
+        Module::Esm
+    };
 
     let transformed = Transformer::new(&allocator, absolute_path, &options)
         .build_with_scoping(scoping, &mut program);
@@ -159,13 +207,25 @@ pub(crate) fn transform_module(
     let output_scoping = output_semantic.semantic.into_scoping();
     let output_const_strings = collect_const_string_bindings(&program, &output_scoping);
 
-    let mut output_scan = ModuleSyntaxScan::new(&output_scoping, Vec::new(), output_const_strings);
+    let mut output_scan = ModuleSyntaxScan::new(&output_scoping, output_const_strings);
     output_scan.visit_program(&program);
     unsupported_syntax.extend(output_scan.uses);
     unsupported_syntax.sort_by_key(|usage| (usage.span.start, usage.span.end));
     unsupported_syntax.dedup_by(|left, right| {
         left.kind == right.kind && left.span == right.span && left.detail == right.detail
     });
+
+    if dependency {
+        // A package may import what it only learns at run time.
+        unsupported_syntax.retain(|usage| usage.kind != UnsupportedModuleKind::DynamicImport);
+    }
+    let format = if commonjs {
+        ModuleFormat::CommonJs
+    } else {
+        ModuleFormat::Esm
+    };
+    let uses_commonjs = output_scan.uses_commonjs;
+    let required = output_scan.requires;
 
     let has_default_export = has_default_export(&program);
     let output_specifiers = collect_output_specifiers(&program, output_scan.dynamic);
@@ -186,6 +246,7 @@ pub(crate) fn transform_module(
         };
         renamer.visit_program(&mut program);
     }
+    program.hashbang = None;
     let source = Codegen::new().build(&program).code;
     let hash = ContentHash::sha256(source.as_bytes());
 
@@ -194,6 +255,9 @@ pub(crate) fn transform_module(
         hash,
         requested_imports,
         output_specifiers,
+        required,
+        format,
+        uses_commonjs,
         unsupported_syntax,
         diagnostics,
         has_default_export,
@@ -453,34 +517,39 @@ fn has_default_export(program: &Program<'_>) -> bool {
 fn collect_output_specifiers(
     program: &Program<'_>,
     dynamic: Vec<RequestedImport>,
-) -> Vec<(String, SourceSpan)> {
+) -> Vec<OutputImport> {
+    let declared = |specifier: &str, at: Span| OutputImport {
+        specifier: specifier.to_owned(),
+        span: span(at),
+        dynamic: false,
+    };
     let mut specifiers = Vec::new();
     for statement in &program.body {
         match statement {
             Statement::ImportDeclaration(declaration) => {
                 if let Some(value) = declaration.source.value.as_str() {
-                    specifiers.push((value.to_owned(), span(declaration.source.span)));
+                    specifiers.push(declared(value, declaration.source.span));
                 }
             }
             Statement::ExportAllDeclaration(declaration) => {
                 if let Some(value) = declaration.source.value.as_str() {
-                    specifiers.push((value.to_owned(), span(declaration.source.span)));
+                    specifiers.push(declared(value, declaration.source.span));
                 }
             }
             Statement::ExportFromDeclaration(declaration) => {
                 if let Some(value) = declaration.source.value.as_str() {
-                    specifiers.push((value.to_owned(), span(declaration.source.span)));
+                    specifiers.push(declared(value, declaration.source.span));
                 }
             }
             _ => {}
         }
     }
-    specifiers.extend(
-        dynamic
-            .into_iter()
-            .map(|import| (import.specifier, import.span)),
-    );
-    specifiers.sort_by_key(|(_, span)| (span.start, span.end));
+    specifiers.extend(dynamic.into_iter().map(|import| OutputImport {
+        specifier: import.specifier,
+        span: import.span,
+        dynamic: true,
+    }));
+    specifiers.sort_by_key(|import| (import.span.start, import.span.end));
     specifiers
 }
 
@@ -499,51 +568,6 @@ impl<'a> Visit<'a> for InlineImportTypeScan {
             });
         }
         walk::walk_ts_import_type(self, import_type);
-    }
-}
-
-fn collect_type_reclassifiable_import_equals_targets(program: &Program<'_>) -> Vec<ReferenceId> {
-    let mut scan = TypeReclassifiableImportEqualsTargetScan::default();
-    scan.visit_program(program);
-    scan.targets
-}
-
-#[derive(Default)]
-struct TypeReclassifiableImportEqualsTargetScan {
-    targets: Vec<ReferenceId>,
-    exported_import_equals_depth: usize,
-}
-
-impl<'a> Visit<'a> for TypeReclassifiableImportEqualsTargetScan {
-    fn visit_export_declaration(&mut self, declaration: &ExportDeclaration<'a>) {
-        let is_exported_import_equals = matches!(
-            &declaration.declaration,
-            Declaration::TSImportEqualsDeclaration(_)
-        );
-        if is_exported_import_equals {
-            self.exported_import_equals_depth += 1;
-        }
-        walk::walk_export_declaration(self, declaration);
-        if is_exported_import_equals {
-            self.exported_import_equals_depth -= 1;
-        }
-    }
-
-    fn visit_ts_import_equals_declaration(&mut self, declaration: &TSImportEqualsDeclaration<'a>) {
-        if self.exported_import_equals_depth == 0 && declaration.import_kind.is_value() {
-            let target = match &declaration.module_reference {
-                TSModuleReference::IdentifierReference(identifier) => Some(identifier.as_ref()),
-                TSModuleReference::QualifiedName(qualified_name) => {
-                    qualified_name.left.get_identifier_reference()
-                }
-                TSModuleReference::ExternalModuleReference(_) => None,
-            };
-            if let Some(reference_id) = target.and_then(|identifier| identifier.reference_id.get())
-            {
-                self.targets.push(reference_id);
-            }
-        }
-        walk::walk_ts_import_equals_declaration(self, declaration);
     }
 }
 
@@ -605,38 +629,59 @@ fn collect_const_string_bindings(
 
 struct ModuleSyntaxScan<'scoping> {
     dynamic: Vec<RequestedImport>,
+    requires: Vec<RequiredModule>,
     uses: Vec<UnsupportedSyntaxUse>,
+    /// Whether `require`, `module` or `exports` is used without being declared.
+    uses_commonjs: bool,
+    try_depth: usize,
     scoping: &'scoping Scoping,
-    require_call_callees: Vec<ReferenceId>,
-    type_reclassifiable_import_equals_targets: Vec<ReferenceId>,
     const_strings: HashMap<SymbolId, String>,
 }
 
 impl<'scoping> ModuleSyntaxScan<'scoping> {
-    fn new(
-        scoping: &'scoping Scoping,
-        type_reclassifiable_import_equals_targets: Vec<ReferenceId>,
-        const_strings: HashMap<SymbolId, String>,
-    ) -> Self {
+    fn new(scoping: &'scoping Scoping, const_strings: HashMap<SymbolId, String>) -> Self {
         Self {
             dynamic: Vec::new(),
+            requires: Vec::new(),
             uses: Vec::new(),
+            uses_commonjs: false,
+            try_depth: 0,
             scoping,
-            require_call_callees: Vec::new(),
-            type_reclassifiable_import_equals_targets,
             const_strings,
         }
     }
 }
 
 pub(crate) fn dynamic_specifier<'a>(import: &'a ImportExpression<'_>) -> Option<&'a str> {
-    match &import.source {
+    literal_string(&import.source)
+}
+
+fn literal_string<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
+    match expression {
         Expression::StringLiteral(value) => value.value.as_str(),
         Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
             template.quasis.first()?.value.cooked.as_ref()?.as_str()
         }
         _ => None,
     }
+}
+
+/// The literal argument of a call to the CommonJS `require`.
+pub(crate) fn required_specifier<'a>(
+    call: &'a CallExpression<'_>,
+    scoping: &Scoping,
+) -> Option<(&'a str, Span)> {
+    let Expression::Identifier(identifier) = call.callee.get_inner_expression() else {
+        return None;
+    };
+    if !is_unresolved_global_runtime_reference(identifier, "require", scoping) {
+        return None;
+    }
+    let [argument] = call.arguments.as_slice() else {
+        return None;
+    };
+    let argument = argument.as_expression()?;
+    Some((literal_string(argument)?, argument.span()))
 }
 
 impl<'a> Visit<'a> for ModuleSyntaxScan<'_> {
@@ -670,82 +715,80 @@ impl<'a> Visit<'a> for ModuleSyntaxScan<'_> {
     }
 
     fn visit_call_expression(&mut self, expression: &CallExpression<'a>) {
-        if let Expression::Identifier(identifier) = expression.callee.get_inner_expression()
-            && is_unresolved_global_runtime_reference(identifier, "require", self.scoping)
-        {
-            if let Some(reference_id) = identifier.reference_id.get() {
-                self.require_call_callees.push(reference_id);
-            }
-            let generated_helper = expression
-                .common_js_require()
-                .and_then(|literal| literal.value.as_str())
-                .is_some_and(|specifier| specifier.starts_with("@oxc-project/runtime/helpers/"));
-            let (kind, detail) = if generated_helper {
-                (
-                    UnsupportedModuleKind::GeneratedHelper,
-                    "Oxc generated an unsupported runtime helper require()",
-                )
+        if let Some((specifier, argument)) = required_specifier(expression, self.scoping) {
+            if specifier.starts_with("@oxc-project/runtime/helpers/") {
+                self.uses.push(UnsupportedSyntaxUse {
+                    kind: UnsupportedModuleKind::GeneratedHelper,
+                    span: span(expression.span),
+                    detail: "Oxc generated an unsupported runtime helper require()".to_owned(),
+                });
             } else {
-                (
-                    UnsupportedModuleKind::CommonJs,
-                    "CommonJS require() is unsupported",
-                )
-            };
-            self.uses.push(UnsupportedSyntaxUse {
-                kind,
-                span: span(expression.span),
-                detail: detail.to_owned(),
-            });
+                self.requires.push(RequiredModule {
+                    specifier: specifier.to_owned(),
+                    span: span(argument),
+                    guarded: self.try_depth > 0,
+                });
+            }
         }
         walk::walk_call_expression(self, expression);
     }
 
-    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
-        let is_require_call_callee = identifier
-            .reference_id
-            .get()
-            .is_some_and(|reference_id| self.require_call_callees.contains(&reference_id));
-        let is_type_reclassifiable_import_equals_target =
-            identifier.reference_id.get().is_some_and(|reference_id| {
-                self.type_reclassifiable_import_equals_targets
-                    .contains(&reference_id)
-            });
-        if !is_require_call_callee
-            && !is_type_reclassifiable_import_equals_target
-            && let Some(detail) = unresolved_commonjs_reference_detail(identifier, self.scoping)
-        {
-            self.uses.push(UnsupportedSyntaxUse {
-                kind: UnsupportedModuleKind::CommonJs,
-                span: span(identifier.span),
-                detail: detail.to_owned(),
-            });
+    fn visit_try_statement(&mut self, statement: &TryStatement<'a>) {
+        self.try_depth += 1;
+        self.visit_block_statement(&statement.block);
+        self.try_depth -= 1;
+        if let Some(handler) = &statement.handler {
+            self.visit_catch_clause(handler);
         }
+        if let Some(finalizer) = &statement.finalizer {
+            self.visit_block_statement(finalizer);
+        }
+    }
+
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        self.uses_commonjs |= ["require", "module", "exports"]
+            .iter()
+            .any(|name| is_unresolved_global_runtime_reference(identifier, name, self.scoping));
         walk::walk_identifier_reference(self, identifier);
     }
 }
 
-fn unresolved_commonjs_reference_detail(
-    identifier: &IdentifierReference<'_>,
-    scoping: &Scoping,
-) -> Option<&'static str> {
-    let (name, detail) = match identifier.name.as_str() {
-        "module" => ("module", "CommonJS module reference is unsupported"),
-        "exports" => ("exports", "CommonJS exports reference is unsupported"),
-        "require" => ("require", "CommonJS require reference is unsupported"),
-        _ => return None,
+/// Whether a file without ES module syntax is a CommonJS module, rather than
+/// one that only has side effects.
+fn uses_commonjs(program: &Program<'_>) -> bool {
+    let scoping = SemanticBuilder::new_compiler()
+        .build(program)
+        .semantic
+        .into_scoping();
+    let mut scan = ModuleSyntaxScan::new(&scoping, HashMap::new());
+    scan.visit_program(program);
+    scan.uses_commonjs || has_typescript_commonjs_syntax(program)
+}
+
+fn has_export_assignment(program: &Program<'_>) -> bool {
+    program
+        .body
+        .iter()
+        .any(|statement| matches!(statement, Statement::TSExportAssignment(_)))
+}
+
+/// Whether the file uses TypeScript's own syntax for CommonJS modules.
+fn has_typescript_commonjs_syntax(program: &Program<'_>) -> bool {
+    let requires = |declaration: &TSImportEqualsDeclaration<'_>| {
+        matches!(
+            declaration.module_reference,
+            TSModuleReference::ExternalModuleReference(_)
+        )
     };
-    if !is_unresolved_global_runtime_reference(identifier, name, scoping) {
-        return None;
-    }
-    let is_assignment = identifier.reference_id.get().is_some_and(|reference_id| {
-        let flags = scoping.get_reference(reference_id).flags();
-        flags.is_write() || flags.is_member_write_target()
-    });
-    if is_assignment && matches!(name, "module" | "exports") {
-        Some("CommonJS exports assignment is unsupported")
-    } else {
-        Some(detail)
-    }
+    program.body.iter().any(|statement| match statement {
+        Statement::TSExportAssignment(_) => true,
+        Statement::TSImportEqualsDeclaration(declaration) => requires(declaration),
+        Statement::ExportDeclaration(export) => matches!(
+            &export.declaration,
+            Declaration::TSImportEqualsDeclaration(declaration) if requires(declaration)
+        ),
+        _ => false,
+    })
 }
 
 fn is_unresolved_global_runtime_reference(

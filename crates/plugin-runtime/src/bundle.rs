@@ -1,7 +1,10 @@
 use crate::{PluginError, PluginSchemaShape};
-use paseo_plugin_compiler::{CompiledPlugin, ModuleGraph, ModuleSpecifier};
+use paseo_plugin_compiler::{
+    CompiledPlugin, ContentHash, ModuleGraph, ModuleSpecifier, emit_server_bundle,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 /// Serializable mirror of the compiler's server module graph.
 ///
@@ -20,26 +23,99 @@ pub struct RuntimePluginBundle {
 
 impl RuntimePluginBundle {
     pub fn from_compiled(plugin: &CompiledPlugin) -> Result<Self, PluginError> {
-        let server = plugin
+        let compiled = plugin
             .server
             .as_ref()
             .ok_or(PluginError::MissingServerEntry)?;
-        let server = RuntimeModuleGraph::from_server_module_graph(server)?;
-        let requires_node = server.modules.values().any(|module| {
-            // Only the Node host answers usage and provider calls.
-            module.source.contains("registerUsageSource")
-                || module.source.contains("registerProvider")
-                || module.resolved_imports.values().any(|target| match target {
-                    RuntimeModuleSpecifier::Host(specifier) => is_node_host_specifier(specifier),
-                    RuntimeModuleSpecifier::Local(_) => false,
-                })
-        });
+        // Packages are written for Node and a bundler, in either module format.
+        let bundled = compiled.uses_commonjs() || compiled.has_dependencies();
+        let server = if bundled {
+            bundled_server_graph(compiled)?
+        } else {
+            RuntimeModuleGraph::from_server_module_graph(compiled)?
+        };
+        let requires_node = bundled
+            || server.modules.values().any(|module| {
+                // Only the Node host answers usage and provider calls.
+                module.source.contains("registerUsageSource")
+                    || module.source.contains("registerProvider")
+                    || module.resolved_imports.values().any(|target| match target {
+                        RuntimeModuleSpecifier::Host(specifier) => {
+                            is_node_host_specifier(specifier)
+                        }
+                        RuntimeModuleSpecifier::Local(_) => false,
+                    })
+            });
         Ok(Self {
             plugin_id: plugin.manifest.id.to_string(),
             server,
             requires_node,
         })
     }
+}
+
+/// One ES module that runs the graph's CommonJS bundle in the Node host.
+fn bundled_server_graph(graph: &ModuleGraph) -> Result<RuntimeModuleGraph, PluginError> {
+    let factory = emit_server_bundle(graph)
+        .map_err(|error| PluginError::invalid_bundle(error.to_string()))?;
+    let hosts: BTreeSet<&str> = graph
+        .modules
+        .values()
+        .flat_map(|module| &module.imports)
+        .filter_map(|import| match import {
+            // Node's own modules load on demand: one can be optional.
+            ModuleSpecifier::Host(host) if host.starts_with('@') || host == "zod" => {
+                Some(host.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let quote = |text: &str| serde_json::to_string(text).expect("strings serialize to JSON");
+    let mut source = String::from("import { createRequire } from \"node:module\";\n");
+    let mut cases = String::new();
+    for (index, host) in hosts.iter().enumerate() {
+        let host = quote(host);
+        writeln!(source, "import * as host{index} from {host};").unwrap();
+        writeln!(
+            cases,
+            "case {host}: return {{ ...host{index}, __esModule: true }};"
+        )
+        .unwrap();
+    }
+    write!(
+        source,
+        r#"const nodeRequire = createRequire(process.execPath);
+function runtimeRequire(name) {{
+    switch (name) {{
+        {cases}
+        default: return nodeRequire(name);
+    }}
+}}
+const exported = (0, eval)({})(runtimeRequire);
+export default exported !== null && typeof exported === "object" ? exported.default : undefined;"#,
+        quote(&factory)
+    )
+    .unwrap();
+    let resolved_imports = hosts
+        .into_iter()
+        .chain(["node:module"])
+        .map(|host| {
+            (
+                host.to_owned(),
+                RuntimeModuleSpecifier::Host(host.to_owned()),
+            )
+        })
+        .collect();
+    let entry = graph.entry.as_str().to_owned();
+    let module = RuntimeCompiledModule {
+        hash: ContentHash::sha256(source.as_bytes()).to_string(),
+        source,
+        resolved_imports,
+    };
+    Ok(RuntimeModuleGraph {
+        modules: BTreeMap::from([(entry.clone(), module)]),
+        entry,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

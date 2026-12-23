@@ -6,12 +6,13 @@ use std::{
 
 use crate::{
     manifest::read_manifest,
+    packages::{Packages, RequestKind, Resolved},
     transform::{RequestedImport, TransformedModule, transform_module},
     types::{
         BoundaryViolation, CompileError, CompiledModule, CompiledPlugin, ContentHash,
         InvalidEntryError, IoError, JSX_IMPORT_SOURCE, JSX_RUNTIME_SPECIFIER, MissingEntryError,
-        ModuleGraph, ModuleLocation, ModuleSpecifier, PluginId, PluginManifest, SourceSpan,
-        UnsupportedModule, UnsupportedModuleKind,
+        ModuleFormat, ModuleGraph, ModuleLocation, ModuleSpecifier, PluginId, PluginManifest,
+        SourceSpan, UnsupportedModule, UnsupportedModuleKind, is_dependency_key,
     },
 };
 
@@ -22,7 +23,7 @@ const SERVER_ENTRY_TSX: &str = "index.server.tsx";
 /// What an import without an extension may resolve to.
 const SUPPORTED_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx"];
 /// What only an import naming the extension resolves to.
-const EXPLICIT_EXTENSIONS: &[&str] = &["mts", "mjs", "cts"];
+const EXPLICIT_EXTENSIONS: &[&str] = &["mts", "mjs", "cts", "cjs"];
 const SHARED_HOSTS: &[&str] = &["@getpaseo/plugin", "zod"];
 const CLIENT_ONLY_HOSTS: &[&str] = &[
     "@getpaseo/plugin/client",
@@ -41,6 +42,8 @@ const SERVER_ONLY_HOSTS: &[&str] = &[
 ];
 const NODE_BARE_BUILTINS: &[&str] = &[
     "assert",
+    "assert/strict",
+    "async_hooks",
     "buffer",
     "child_process",
     "cluster",
@@ -50,34 +53,47 @@ const NODE_BARE_BUILTINS: &[&str] = &[
     "dgram",
     "diagnostics_channel",
     "dns",
+    "dns/promises",
     "domain",
     "events",
     "fs",
+    "fs/promises",
     "http",
     "http2",
     "https",
     "inspector",
+    "inspector/promises",
     "module",
     "net",
     "os",
     "path",
+    "path/posix",
+    "path/win32",
     "perf_hooks",
     "process",
     "punycode",
     "querystring",
     "readline",
+    "readline/promises",
     "repl",
     "sqlite",
     "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
     "string_decoder",
     "sys",
     "timers",
+    "timers/promises",
     "tls",
+    "trace_events",
     "tty",
     "url",
     "util",
+    "util/types",
     "v8",
     "vm",
+    "wasi",
     "worker_threads",
     "zlib",
 ];
@@ -227,8 +243,11 @@ fn compile_graph(
 ) -> Result<ModuleGraph, CompileError> {
     let mut compiler = GraphCompiler {
         root: root.to_path_buf(),
+        target: entry.location,
+        packages: Packages::new(entry.location),
+        paths: BTreeMap::new(),
+        pending: Vec::new(),
         modules: BTreeMap::new(),
-        visiting: BTreeSet::new(),
         diagnostics: Vec::new(),
         default_exports: BTreeSet::new(),
     };
@@ -252,8 +271,12 @@ fn compile_graph(
 
 struct GraphCompiler {
     root: PathBuf,
+    target: ModuleLocation,
+    packages: Packages,
+    /// The canonical file of every module key seen so far.
+    paths: BTreeMap<String, PathBuf>,
+    pending: Vec<String>,
     modules: BTreeMap<ModuleSpecifier, CompiledModule>,
-    visiting: BTreeSet<String>,
     diagnostics: Vec<crate::types::CompileDiagnostic>,
     default_exports: BTreeSet<String>,
 }
@@ -274,7 +297,16 @@ impl GraphCompiler {
                 ),
             }));
         }
-        self.compile_canonical(canonical_path, &key, false, false)?;
+        if matches!(extension_of(&key), Some("svg" | "json")) {
+            return Err(CompileError::InvalidEntry(InvalidEntryError {
+                path: canonical_path,
+                reason: "unsupported module extension: an entry point has to be code".to_owned(),
+            }));
+        }
+        self.paths.insert(key.clone(), canonical_path);
+        self.pending.push(key.clone());
+        self.compile_pending()?;
+        self.check_shared_dependencies()?;
         Ok(key)
     }
 
@@ -309,28 +341,25 @@ impl GraphCompiler {
         Ok((canonical_path, canonical_key))
     }
 
-    fn compile_local(&mut self, key: &str) -> Result<(), CompileError> {
-        let (canonical_path, canonical_key) = self.canonicalize_module(key)?;
-        self.compile_canonical(
-            canonical_path,
-            &canonical_key,
-            extension_of(key) == Some("svg"),
-            extension_of(key) == Some("json"),
-        )
+    fn compile_pending(&mut self) -> Result<(), CompileError> {
+        while let Some(key) = self.pending.pop() {
+            if !self
+                .modules
+                .contains_key(&ModuleSpecifier::Local(key.clone()))
+            {
+                let mut dependencies = self.compile_module(&key)?;
+                // Compile them in order, each with its own dependencies first.
+                dependencies.reverse();
+                self.pending.extend(dependencies);
+            }
+        }
+        Ok(())
     }
 
-    fn compile_canonical(
-        &mut self,
-        absolute_path: PathBuf,
-        key: &str,
-        allow_svg: bool,
-        allow_json: bool,
-    ) -> Result<(), CompileError> {
-        let local_specifier = ModuleSpecifier::Local(key.to_owned());
-        if self.modules.contains_key(&local_specifier) || !self.visiting.insert(key.to_owned()) {
-            return Ok(());
-        }
-
+    /// Compile one module and return the keys of what it depends on.
+    fn compile_module(&mut self, key: &str) -> Result<Vec<String>, CompileError> {
+        let dependency = location_for_key(key) == ModuleLocation::Dependency;
+        let absolute_path = self.paths[key].clone();
         let source = fs::read_to_string(&absolute_path).map_err(|error| {
             CompileError::Io(IoError {
                 path: absolute_path.clone(),
@@ -339,15 +368,13 @@ impl GraphCompiler {
                 message: error.to_string(),
             })
         })?;
-        let transformed = if allow_svg && extension_of(key) == Some("svg") {
-            svg_module(&source)
-        } else if allow_json && extension_of(key) == Some("json") {
-            json_module(&source, key)?
-        } else {
-            transform_module(&absolute_path, key, &source)?
+        let transformed = match extension_of(key) {
+            Some("svg") => svg_module(&source),
+            Some("json") => json_module(&source, key)?,
+            _ => transform_module(&absolute_path, key, &source, dependency)?,
         };
         self.diagnostics.extend(transformed.diagnostics);
-        if transformed.has_default_export {
+        if transformed.has_default_export || transformed.format == ModuleFormat::CommonJs {
             self.default_exports.insert(key.to_owned());
         }
 
@@ -355,9 +382,8 @@ impl GraphCompiler {
             return Err(CompileError::UnsupportedModule(UnsupportedModule {
                 importer: key.to_owned(),
                 specifier: match unsupported.kind {
-                    UnsupportedModuleKind::DynamicImport => "import()".to_owned(),
                     UnsupportedModuleKind::GeneratedHelper => "@oxc-project/runtime".to_owned(),
-                    _ => "CommonJS".to_owned(),
+                    _ => "import()".to_owned(),
                 },
                 span: Some(unsupported.span),
                 kind: unsupported.kind,
@@ -368,77 +394,240 @@ impl GraphCompiler {
             }));
         }
 
-        let importer_location = location_for_key(key);
         let mut validation_imports = BTreeSet::new();
-        let mut validation_local_dependencies = BTreeSet::new();
-        for import in &transformed.requested_imports {
-            match self.classify_authored_import(key, importer_location, import)? {
-                ClassifiedImport::Local(dependency) => {
-                    validation_local_dependencies.insert(dependency.clone());
-                    validation_imports.insert(ModuleSpecifier::Local(dependency));
+        let mut dependencies = BTreeSet::new();
+        // What a package imports only for its types is its own business.
+        let authored = transformed.requested_imports.iter().filter(|_| !dependency);
+        for import in authored {
+            match self.classify_authored_import(key, import)? {
+                ClassifiedImport::Local(local) => {
+                    dependencies.insert(local.clone());
+                    validation_imports.insert(ModuleSpecifier::Local(local));
                 }
                 ClassifiedImport::Host(specifier) => {
                     validation_imports.insert(ModuleSpecifier::Host(specifier));
                 }
+                ClassifiedImport::Unresolved(_) => {}
             }
         }
 
         let mut runtime_imports = BTreeSet::new();
         let mut resolved_imports = BTreeMap::new();
-        for (specifier, specifier_span) in &transformed.output_specifiers {
-            let classified =
-                self.classify_output_import(key, importer_location, specifier, *specifier_span)?;
-            let target = match classified {
-                ClassifiedImport::Local(dependency) => ModuleSpecifier::Local(dependency),
+        let mut resolved_requires = BTreeMap::new();
+        let imports = transformed.output_specifiers.iter().map(|import| {
+            // A package that loads another on demand may do without it.
+            let optional = dependency && import.dynamic;
+            (
+                &import.specifier,
+                import.span,
+                RequestKind::Import,
+                optional,
+            )
+        });
+        let requires = transformed.required.iter().map(|require| {
+            (
+                &require.specifier,
+                require.span,
+                RequestKind::Require,
+                require.guarded,
+            )
+        });
+        for (specifier, span, kind, guarded) in imports.chain(requires) {
+            let target = match self.classify_output_import(key, specifier, span, kind)? {
+                ClassifiedImport::Local(local) => {
+                    dependencies.insert(local.clone());
+                    ModuleSpecifier::Local(local)
+                }
                 ClassifiedImport::Host(specifier) => ModuleSpecifier::Host(specifier),
+                // An optional dependency: the module handles the failure.
+                ClassifiedImport::Unresolved(_) if guarded => continue,
+                ClassifiedImport::Unresolved(error) => {
+                    return Err(CompileError::UnsupportedModule(error));
+                }
             };
-            resolved_imports.insert(specifier.clone(), target.clone());
+            match kind {
+                RequestKind::Import => &mut resolved_imports,
+                RequestKind::Require => &mut resolved_requires,
+            }
+            .insert(specifier.clone(), target.clone());
             runtime_imports.insert(target);
         }
 
         self.modules.insert(
-            local_specifier,
+            ModuleSpecifier::Local(key.to_owned()),
             CompiledModule {
                 source: transformed.source,
                 imports: runtime_imports.into_iter().collect(),
                 validation_imports: validation_imports.into_iter().collect(),
                 resolved_imports,
+                resolved_requires,
+                format: transformed.format,
+                uses_commonjs: transformed.uses_commonjs,
+                node_esm: self.packages.is_node_esm(&absolute_path),
                 hash: transformed.hash,
             },
         );
+        Ok(dependencies.into_iter().collect())
+    }
 
-        for dependency in validation_local_dependencies {
-            self.compile_local(&dependency)?;
+    /// Where a module runs. A package runs wherever the bundle does.
+    fn runs_at(&self, key: &str) -> ModuleLocation {
+        match location_for_key(key) {
+            ModuleLocation::Dependency => self.target,
+            location => location,
         }
-        self.visiting.remove(key);
+    }
+
+    /// Everything that a shared module reaches has to run on both sides.
+    fn check_shared_dependencies(&self) -> Result<(), CompileError> {
+        let shared = |key: &str| location_for_key(key) == ModuleLocation::Shared;
+        let mut pending: Vec<&str> = self
+            .modules
+            .keys()
+            .map(ModuleSpecifier::as_str)
+            .filter(|key| shared(key))
+            .collect();
+        let mut visited = BTreeSet::new();
+        while let Some(key) = pending.pop() {
+            if !visited.insert(key) {
+                continue;
+            }
+            for import in &self.modules[&ModuleSpecifier::Local(key.to_owned())].imports {
+                match import {
+                    ModuleSpecifier::Local(local) => pending.push(local),
+                    // Shared modules themselves were checked when compiled.
+                    ModuleSpecifier::Host(host)
+                        if !shared(key)
+                            && host != JSX_RUNTIME_SPECIFIER
+                            && !host_allowed(ModuleLocation::Shared, host) =>
+                    {
+                        let kind = unsupported_host_kind(ModuleLocation::Shared, host);
+                        let span = SourceSpan { start: 0, end: 0 };
+                        return Err(CompileError::UnsupportedModule(self.unsupported(
+                            key,
+                            host,
+                            span,
+                            kind,
+                            "a package used by shared/ modules must work on both client and server",
+                        )));
+                    }
+                    ModuleSpecifier::Host(_) => {}
+                }
+            }
+        }
         Ok(())
     }
 
-    fn classify_authored_import(
-        &self,
+    /// Find a module by Node's rules: a package, or a file in one.
+    fn resolve_package(
+        &mut self,
         importer: &str,
-        importer_location: ModuleLocation,
+        specifier: &str,
+        span: SourceSpan,
+        kind: RequestKind,
+    ) -> Result<ClassifiedImport, CompileError> {
+        let importer_path = self.paths[importer].clone();
+        let importer_location = self.runs_at(importer);
+        let path = match self.packages.resolve(&importer_path, specifier, kind) {
+            Ok(Resolved::File(path)) => path,
+            Ok(Resolved::Builtin(builtin)) if host_allowed(importer_location, &builtin) => {
+                return Ok(ClassifiedImport::Host(builtin));
+            }
+            Ok(Resolved::Builtin(builtin)) => {
+                return Err(CompileError::UnsupportedModule(self.unsupported(
+                    importer,
+                    &builtin,
+                    span,
+                    UnsupportedModuleKind::NodeBuiltin,
+                    "Node builtin modules are available only to server modules",
+                )));
+            }
+            Err(reason) => {
+                let kind = if is_relative_specifier(specifier) {
+                    UnsupportedModuleKind::MissingRelative
+                } else {
+                    UnsupportedModuleKind::UnknownNpm
+                };
+                return Ok(ClassifiedImport::Unresolved(self.unsupported(
+                    importer,
+                    specifier,
+                    span,
+                    kind,
+                    &format!("module could not be resolved ({reason})"),
+                )));
+            }
+        };
+
+        let key = if path.starts_with(&self.root) {
+            let key = key_for_path(&self.root, &path).map_err(|reason| {
+                CompileError::InvalidEntry(InvalidEntryError {
+                    path: path.clone(),
+                    reason,
+                })
+            })?;
+            // A package can be a link back into the plugin.
+            boundary_check(
+                importer,
+                importer_location,
+                &key,
+                location_for_key(&key),
+                span,
+            )?;
+            key
+        } else if self.packages.share_linked_root(&importer_path, &path)
+            || (!is_relative_specifier(specifier)
+                && self.packages.link(&self.root, specifier, &path))
+        {
+            self.packages.linked_key(&path).ok_or_else(|| {
+                CompileError::InvalidEntry(InvalidEntryError {
+                    path: path.clone(),
+                    reason: "module path is not valid UTF-8".to_owned(),
+                })
+            })?
+        } else {
+            return Err(CompileError::BoundaryViolation(BoundaryViolation {
+                importer: importer.to_owned(),
+                imported: specifier.to_owned(),
+                importer_location,
+                imported_location: ModuleLocation::Invalid,
+                span: Some(span),
+                message: format!(
+                    "import {specifier:?} resolves outside the plugin root to {}; imported by {importer}",
+                    path.display()
+                ),
+            }));
+        };
+        if !extension_of(&key).is_some_and(is_supported_extension) {
+            return Err(CompileError::UnsupportedModule(self.unsupported(
+                importer,
+                specifier,
+                span,
+                UnsupportedModuleKind::UnsupportedExtension,
+                "only JavaScript, TypeScript, .json and .svg modules are supported",
+            )));
+        }
+        self.paths.insert(key.clone(), path);
+        Ok(ClassifiedImport::Local(key))
+    }
+
+    fn classify_authored_import(
+        &mut self,
+        importer: &str,
         import: &RequestedImport,
     ) -> Result<ClassifiedImport, CompileError> {
         // Upstream erases type-only protocol imports from plugin bundles.
         if import.is_type && import.specifier.starts_with("@getpaseo/protocol/") {
             return Ok(ClassifiedImport::Host(import.specifier.clone()));
         }
-        self.classify_import(
-            importer,
-            importer_location,
-            &import.specifier,
-            import.span,
-            false,
-        )
+        self.classify_import(importer, &import.specifier, import.span)
     }
 
     fn classify_output_import(
-        &self,
+        &mut self,
         importer: &str,
-        importer_location: ModuleLocation,
         specifier: &str,
         span: SourceSpan,
+        kind: RequestKind,
     ) -> Result<ClassifiedImport, CompileError> {
         if specifier.starts_with("@oxc-project/runtime/helpers/") {
             return Err(CompileError::UnsupportedModule(UnsupportedModule {
@@ -457,17 +646,28 @@ impl GraphCompiler {
         if specifier == JSX_IMPORT_SOURCE && is_oxc_generated_import_span(span) {
             return Ok(ClassifiedImport::Host(JSX_RUNTIME_SPECIFIER.to_owned()));
         }
-        self.classify_import(importer, importer_location, specifier, span, true)
+        if location_for_key(importer) == ModuleLocation::Dependency
+            && is_relative_specifier(specifier)
+        {
+            return self.resolve_package(importer, specifier, span, kind);
+        }
+        match self.classify_import(importer, specifier, span)? {
+            ClassifiedImport::Unresolved(_) => {
+                self.resolve_package(importer, specifier, span, kind)
+            }
+            classified => Ok(classified),
+        }
     }
 
+    /// Classify what does not take a package lookup, which is left unresolved:
+    /// an import can still turn out to be for types only.
     fn classify_import(
-        &self,
+        &mut self,
         importer: &str,
-        importer_location: ModuleLocation,
         specifier: &str,
         span: SourceSpan,
-        _output: bool,
     ) -> Result<ClassifiedImport, CompileError> {
+        let importer_location = self.runs_at(importer);
         if is_relative_specifier(specifier) {
             let dependency = self.resolve_relative(importer, importer_location, specifier, span)?;
             let canonical_location = location_for_key(&dependency);
@@ -496,20 +696,28 @@ impl GraphCompiler {
         }
 
         let kind = unsupported_host_kind(importer_location, specifier);
-        Err(CompileError::UnsupportedModule(self.unsupported(
+        let unsupported = self.unsupported(
             importer,
             specifier,
             span,
             kind,
             match kind {
-                UnsupportedModuleKind::NodeBuiltin => "Node builtin modules are unsupported in paseo-rs plugins",
-                UnsupportedModuleKind::HostPrivate => "this Paseo SDK module is private to the host",
+                UnsupportedModuleKind::NodeBuiltin => {
+                    "Node builtin modules are available only to server modules"
+                }
+                UnsupportedModuleKind::HostPrivate => {
+                    "this Paseo SDK module is private to the host"
+                }
                 UnsupportedModuleKind::UnknownSdk => "unknown Paseo SDK module",
                 UnsupportedModuleKind::ClientOnly => "client-only module cannot be imported here",
                 UnsupportedModuleKind::ServerOnly => "server-only module cannot be imported here",
-                _ => "only exact host modules used by the local-plugin fixture are supported; arbitrary npm packages are unsupported",
+                _ => "package could not be resolved",
             },
-        )))
+        );
+        if kind == UnsupportedModuleKind::UnknownNpm {
+            return Ok(ClassifiedImport::Unresolved(unsupported));
+        }
+        Err(CompileError::UnsupportedModule(unsupported))
     }
 
     fn unsupported(
@@ -533,7 +741,7 @@ impl GraphCompiler {
     }
 
     fn resolve_relative(
-        &self,
+        &mut self,
         importer: &str,
         importer_location: ModuleLocation,
         specifier: &str,
@@ -573,13 +781,11 @@ impl GraphCompiler {
                 specifier,
                 span,
                 UnsupportedModuleKind::UnsupportedExtension,
-                "only .ts, .tsx, .js, .jsx, explicit .mts, .mjs, .cts, .svg and .json relative imports are supported",
+                "only .ts, .tsx, .js, .jsx, explicit .mts, .mjs, .cts, .cjs, .svg and .json relative imports are supported",
             ))
         };
         // "./notes.client" names no extension: it stands for "./notes.client.ts".
-        // "./old.cjs" is how TypeScript names "./old.cts".
-        let dotted_name = extension_of(&base)
-            .is_some_and(|extension| extension != "cjs" && unsupported(extension));
+        let dotted_name = extension_of(&base).is_some_and(unsupported);
         if dotted_name && self.root.join(&base).is_file() {
             return Err(unsupported_extension(self));
         }
@@ -648,6 +854,7 @@ impl GraphCompiler {
                 if extension_of(&key).is_some_and(unsupported) {
                     return Err(unsupported_extension(self));
                 }
+                self.paths.insert(key.clone(), canonical);
                 return Ok(key);
             }
         }
@@ -668,6 +875,14 @@ impl GraphCompiler {
 enum ClassifiedImport {
     Local(String),
     Host(String),
+    /// No such package, or none looked for yet.
+    Unresolved(UnsupportedModule),
+}
+
+fn is_supported_extension(extension: &str) -> bool {
+    SUPPORTED_EXTENSIONS.contains(&extension)
+        || EXPLICIT_EXTENSIONS.contains(&extension)
+        || matches!(extension, "json" | "svg")
 }
 
 fn is_oxc_generated_import_span(span: SourceSpan) -> bool {
@@ -689,6 +904,9 @@ fn svg_module(source: &str) -> TransformedModule {
         source,
         requested_imports: Vec::new(),
         output_specifiers: Vec::new(),
+        required: Vec::new(),
+        format: ModuleFormat::Data,
+        uses_commonjs: false,
         unsupported_syntax: Vec::new(),
         diagnostics: Vec::new(),
         has_default_export: true,
@@ -718,6 +936,9 @@ impl TransformedModuleFromJson {
             source: self.source,
             requested_imports: Vec::new(),
             output_specifiers: Vec::new(),
+            required: Vec::new(),
+            format: ModuleFormat::Data,
+            uses_commonjs: false,
             unsupported_syntax: Vec::new(),
             diagnostics: Vec::new(),
             has_default_export: true,
@@ -761,6 +982,9 @@ fn key_for_path(root: &Path, path: &Path) -> Result<String, String> {
 }
 
 fn location_for_key(key: &str) -> ModuleLocation {
+    if is_dependency_key(key) {
+        return ModuleLocation::Dependency;
+    }
     if key == CLIENT_ENTRY_TS || key == CLIENT_ENTRY_TSX {
         return ModuleLocation::Client;
     }
@@ -782,6 +1006,9 @@ fn boundary_check(
     dependency_location: ModuleLocation,
     span: SourceSpan,
 ) -> Result<(), CompileError> {
+    if dependency_location == ModuleLocation::Dependency {
+        return Ok(());
+    }
     let violation = dependency_location == ModuleLocation::Invalid
         || importer_location == ModuleLocation::Invalid
         || (importer_location == ModuleLocation::Shared
@@ -816,21 +1043,41 @@ fn host_allowed(location: ModuleLocation, specifier: &str) -> bool {
     match location {
         ModuleLocation::Shared => SHARED_HOSTS.contains(&specifier),
         ModuleLocation::Client => {
-            SHARED_HOSTS.contains(&specifier) || CLIENT_ONLY_HOSTS.contains(&specifier)
+            SHARED_HOSTS.contains(&specifier)
+                || CLIENT_ONLY_HOSTS.contains(&specifier)
+                || is_client_host_subpath(specifier)
         }
         ModuleLocation::Server => {
             SHARED_HOSTS.contains(&specifier)
                 || SERVER_ONLY_HOSTS.contains(&specifier)
                 || is_node_builtin(specifier)
         }
-        ModuleLocation::Invalid => false,
+        ModuleLocation::Dependency | ModuleLocation::Invalid => false,
     }
 }
 
+/// Upstream leaves these to the app, which refuses the ones it does not have.
+fn is_client_host_subpath(specifier: &str) -> bool {
+    ["react/", "react-native/", "@tanstack/react-query/"]
+        .iter()
+        .any(|package| specifier.starts_with(package))
+}
+
+/// `punycode/` with its slash is the npm package, not the builtin.
 fn is_node_builtin(specifier: &str) -> bool {
-    let without_scheme = specifier.strip_prefix("node:").unwrap_or(specifier);
-    let first_segment = without_scheme.split('/').next().unwrap_or(without_scheme);
-    NODE_BARE_BUILTINS.contains(&first_segment)
+    specifier.starts_with("node:") || NODE_BARE_BUILTINS.contains(&specifier)
+}
+
+/// Packages that need the app's React.
+fn is_client_package(specifier: &str) -> bool {
+    is_client_host_subpath(specifier)
+        || ["react-dom", "use-sync-external-store"]
+            .iter()
+            .any(|package| {
+                specifier
+                    .strip_prefix(package)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
 }
 
 fn unsupported_host_kind(location: ModuleLocation, specifier: &str) -> UnsupportedModuleKind {
@@ -856,7 +1103,9 @@ fn unsupported_host_kind(location: ModuleLocation, specifier: &str) -> Unsupport
     if SERVER_ONLY_HOSTS.contains(&specifier) {
         return UnsupportedModuleKind::ServerOnly;
     }
-    if CLIENT_ONLY_HOSTS.contains(&specifier) {
+    if CLIENT_ONLY_HOSTS.contains(&specifier)
+        || (location != ModuleLocation::Client && is_client_package(specifier))
+    {
         return UnsupportedModuleKind::ClientOnly;
     }
     UnsupportedModuleKind::UnknownNpm

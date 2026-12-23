@@ -1,4 +1,5 @@
 const __modules = Object.create(null);
+const __commonjs = Object.create(null);
 const __cache = Object.create(null);
 
 function __require(path) {
@@ -7,9 +8,10 @@ function __require(path) {
     if (__cache[path]) return __cache[path].exports;
     const mod = { exports: {} };
     __cache[path] = mod;
-    Object.defineProperty(mod.exports, "__esModule", { value: true });
+    const commonjs = __commonjs[path];
+    if (!commonjs) Object.defineProperty(mod.exports, "__esModule", { value: true });
     try {
-        init(mod, mod.exports, __require);
+        init.call(commonjs ? mod.exports : undefined, mod, mod.exports, __require, __require);
     } catch (error) {
         delete __cache[path];
         throw error;
@@ -29,12 +31,13 @@ function __reExport(target, source) {
     });
     return target;
 }
-function __toESM(mod) {
-    if (mod && mod.__esModule) return mod;
+function __toESM(mod, node) {
+    if (!node && mod && mod.__esModule) return mod;
     const ns = { default: mod };
-    return mod == null ? ns : __reExport(ns, mod);
+    return typeof mod === "object" && mod || typeof mod === "function" ? __reExport(ns, mod) : ns;
 }
 __require.export = __export;
 __require.star = __reExport;
 __require.esm = __toESM;
-__require.dynamic = path => Promise.resolve().then(() => __toESM(__require(path)));
+__require.dynamic = (path, node) =>
+    Promise.resolve().then(() => __toESM(__require(path), node));

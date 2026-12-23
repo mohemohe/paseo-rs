@@ -28,6 +28,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd
 boa_engine = "=0.22.0"
 oxc_allocator = "=0.161.0"
 oxc_parser = "=0.161.0"
+oxc_resolver = "=11.24.3"
 oxc_semantic = "=0.161.0"
 oxc_transformer = "=0.161.0"
 oxc_span = "=0.161.0"

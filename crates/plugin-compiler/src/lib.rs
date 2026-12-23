@@ -3,10 +3,11 @@
 //! This crate parses `paseo-plugin.json`, discovers supported client/server
 //! entries, recursively loads approved relative TypeScript/TSX/JSX modules,
 //! enforces fixture boundaries, transforms modules through Oxc, and preserves
-//! diagnostics. Client ESM graphs can be emitted as CommonJS catalog factories.
-//! The compiler never executes plugins. CommonJS source modules and arbitrary
-//! npm dependencies are unsupported; server modules may import Node built-ins
-//! and the Node-side `@getpaseo/plugin/server/*` SDK modules.
+//! diagnostics. Graphs can be emitted as CommonJS factories: the client's for
+//! the catalog, and the server's when it has packages or CommonJS modules.
+//! The compiler never executes plugins. It includes the npm packages installed
+//! for a plugin; server modules may also import Node built-ins and the
+//! Node-side `@getpaseo/plugin/server/*` SDK modules.
 //! Transformation failure diagnostics prevent executable output. All output is
 //! kept in memory; no Oxc or plugin cache is written into `PASEO_HOME`.
 #![forbid(unsafe_code)]
@@ -14,17 +15,19 @@
 mod bundle;
 mod graph;
 mod manifest;
+mod packages;
 mod transform;
 mod types;
 
-pub use bundle::emit_client_bundle;
+pub use bundle::{emit_client_bundle, emit_server_bundle};
 pub use transform::normalize_module_source_for_boa;
 pub use types::{
     BoundaryViolation, CompileDiagnostic, CompileError, CompiledModule, CompiledPlugin,
     ContentHash, DiagnosticPhase, DiagnosticSeverity, InvalidEntryError, InvalidPluginId, IoError,
     JSX_IMPORT_SOURCE, JSX_RUNTIME_SPECIFIER, ManifestError, ManifestErrorKind, MissingEntryError,
-    ModuleGraph, ModuleLocation, ModuleSpecifier, PluginId, PluginManifest, PluginMedia,
-    PluginRequirements, SemverRequirement, SourceSpan, UnsupportedModule, UnsupportedModuleKind,
+    ModuleFormat, ModuleGraph, ModuleLocation, ModuleSpecifier, PluginId, PluginManifest,
+    PluginMedia, PluginRequirements, SemverRequirement, SourceSpan, UnsupportedModule,
+    UnsupportedModuleKind,
 };
 
 use std::path::Path;

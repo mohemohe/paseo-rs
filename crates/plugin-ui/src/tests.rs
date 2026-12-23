@@ -3009,6 +3009,45 @@ fn dynamic_import_is_lazy_and_reuses_the_namespace() {
     );
 }
 
+#[test]
+fn client_plugins_use_npm_packages() {
+    use std::fs;
+    let directory = tempfile::tempdir().unwrap();
+    for (path, source) in [
+        (
+            "paseo-plugin.json",
+            r#"{"id":"packages","requirements":{"paseo":">=0.8.0"}}"#,
+        ),
+        (
+            "index.client.tsx",
+            r#"
+            import title from "titles";
+            export default function contribute(client) {
+              client.addWorkspacePanel({ id: "packages", title, Component() { return null; } });
+              return () => {};
+            }
+            "#,
+        ),
+        (
+            "node_modules/titles/index.js",
+            r#"
+            const React = require("react");
+            module.exports = process.env.NODE_ENV + ":" + typeof React.useState;
+            "#,
+        ),
+    ] {
+        let path = directory.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let compiled = compile_directory(directory.path(), None).unwrap();
+    let runtime = PluginUiRuntime::start(&compiled, FakeHost::default()).unwrap();
+    assert_eq!(
+        runtime.contributions().workspace_panels[0].title,
+        "production:function"
+    );
+}
+
 #[derive(Default)]
 struct StreamingHost {
     flood_on_subscribe: bool,

@@ -7,8 +7,9 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Declaration, ExportDefaultDeclarationKind, Expression, IdentifierReference,
-    ImportDeclarationSpecifier, ImportExpression, ObjectProperty, Statement, StringLiteral,
+    CallExpression, Declaration, ExportDefaultDeclarationKind, Expression, IdentifierReference,
+    ImportDeclarationSpecifier, ImportExpression, ImportMeta, ObjectProperty, Statement,
+    StringLiteral,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_codegen::Codegen;
@@ -18,17 +19,37 @@ use oxc_semantic::{Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_transformer::{TransformOptions, Transformer};
 
-use crate::transform::{convert_diagnostics, dynamic_specifier};
+use crate::transform::{convert_diagnostics, dynamic_specifier, required_specifier};
+use crate::types::is_dependency_key;
 use crate::{
     CompileError, CompiledModule, DiagnosticPhase, InvalidEntryError, JSX_IMPORT_SOURCE,
-    JSX_RUNTIME_SPECIFIER, ModuleGraph, ModuleSpecifier,
+    JSX_RUNTIME_SPECIFIER, ModuleFormat, ModuleGraph, ModuleSpecifier,
 };
 
 /// Emit the expression consumed by Paseo's factory(runtimeRequire) evaluator.
 pub fn emit_client_bundle(graph: &ModuleGraph) -> Result<String, CompileError> {
+    lower_script(graph.entry.as_str(), &emit_factory(graph)?)
+}
+
+/// Emit a server graph with packages or CommonJS modules as a `factory(require)` expression.
+/// It has to be evaluated as a script: CommonJS code can depend on sloppy mode.
+pub fn emit_server_bundle(graph: &ModuleGraph) -> Result<String, CompileError> {
+    let source = emit_factory(graph)?;
+    // As in the client bundle, this also catches top-level await.
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &source, SourceType::script()).parse();
+    check(
+        graph.entry.as_str(),
+        parsed.diagnostics,
+        DiagnosticPhase::Parse,
+    )?;
+    Ok(source)
+}
+
+fn emit_factory(graph: &ModuleGraph) -> Result<String, CompileError> {
     let entry = graph.entry.as_str();
     if graph.entry_module().is_none() {
-        return Err(invalid(entry, "missing client entry"));
+        return Err(invalid(entry, "missing entry module"));
     }
     let mut source = String::from(
         "(function(require) {\nconst module = { exports: {} };\nconst exports = module.exports;\n",
@@ -36,13 +57,17 @@ pub fn emit_client_bundle(graph: &ModuleGraph) -> Result<String, CompileError> {
     source.push_str(include_str!("client_factory.js"));
     for (key, module) in &graph.modules {
         let ModuleSpecifier::Local(path) = key else {
-            return Err(invalid(key.as_str(), "expected a local client module"));
+            return Err(invalid(key.as_str(), "expected a local module"));
         };
-        emit_module(&mut source, path, module)?;
+        match module.format {
+            ModuleFormat::Esm => emit_module(&mut source, path, module, graph)?,
+            ModuleFormat::CommonJs => emit_commonjs(&mut source, path, module, graph)?,
+            ModuleFormat::Data => emit_data(&mut source, path, module)?,
+        }
     }
     writeln!(source, "module.exports = __require({});", quote(entry)).unwrap();
     source.push_str("return module.exports;\n})");
-    lower_script(entry, &source)
+    Ok(source)
 }
 
 fn invalid(path: &str, reason: &str) -> CompileError {
@@ -169,9 +194,28 @@ fn quote(value: &str) -> String {
     serde_json::to_string(value).expect("strings serialize to JSON")
 }
 
+/// The module that an import loads, as an argument of `require`.
 fn resolve(module: &CompiledModule, specifier: &str) -> Option<String> {
     let target = module.resolved_imports.get(specifier)?;
-    let name = match target {
+    Some(quote(require_name(specifier, target)))
+}
+
+/// `, true` where Node would import `module.exports` as the default export.
+fn node_interop(module: &CompiledModule, specifier: &str, graph: &ModuleGraph) -> &'static str {
+    let commonjs = module
+        .resolved_imports
+        .get(specifier)
+        .and_then(|target| graph.modules.get(target))
+        .is_some_and(|target| target.format == ModuleFormat::CommonJs);
+    if commonjs && module.node_esm {
+        ", true"
+    } else {
+        ""
+    }
+}
+
+fn require_name<'a>(specifier: &str, target: &'a ModuleSpecifier) -> &'a str {
+    match target {
         // Oxc uses the package root for the createElement fallback when a key
         // follows a spread. React exports that function on the root module.
         ModuleSpecifier::Host(host) if host == JSX_RUNTIME_SPECIFIER => {
@@ -182,11 +226,92 @@ fn resolve(module: &CompiledModule, specifier: &str) -> Option<String> {
             }
         }
         _ => target.as_str(),
-    };
-    Some(quote(name))
+    }
 }
 
-fn emit_module(out: &mut String, path: &str, module: &CompiledModule) -> Result<(), CompileError> {
+fn emit_data(out: &mut String, path: &str, module: &CompiledModule) -> Result<(), CompileError> {
+    let value = module
+        .source
+        .strip_prefix("export default ")
+        .ok_or_else(|| invalid(path, "unexpected data module"))?;
+    let path = quote(path);
+    writeln!(
+        out,
+        "__commonjs[{path}] = true;\n__modules[{path}] = function(module) {{\nmodule.exports = {value}\n}};"
+    )
+    .unwrap();
+    Ok(())
+}
+
+fn emit_commonjs(
+    out: &mut String,
+    path: &str,
+    module: &CompiledModule,
+    graph: &ModuleGraph,
+) -> Result<(), CompileError> {
+    let allocator = Allocator::default();
+    let source = &module.source;
+    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
+    check(path, parsed.diagnostics, DiagnosticPhase::Parse)?;
+    let program = parsed.program;
+    let semantic = SemanticBuilder::new_compiler().build(&program);
+    check(path, semantic.diagnostics, DiagnosticPhase::Semantic)?;
+    let scoping = semantic.semantic.into_scoping();
+    // The module can declare its own `require` in some scope.
+    let mut require = String::from("__require");
+    while source.contains(&require) {
+        require.push('$');
+    }
+    let key = quote(path);
+    writeln!(
+        out,
+        "__commonjs[{key}] = true;\n__modules[{key}] = function(module, exports, require, {require}) {{"
+    )
+    .unwrap();
+    let mut references = References {
+        module,
+        graph,
+        dependency: is_dependency_key(path),
+        require: &require,
+        scoping: &scoping,
+        bindings: HashMap::new(),
+        edits: Vec::new(),
+        unresolved: false,
+    };
+    references.visit_program(&program);
+    finish_module(out, path, source, references)
+}
+
+/// Write the source with the collected edits applied, and close the function.
+fn finish_module(
+    out: &mut String,
+    path: &str,
+    source: &str,
+    mut references: References<'_>,
+) -> Result<(), CompileError> {
+    if references.unresolved {
+        return Err(invalid(path, "unresolved dynamic import"));
+    }
+    references
+        .edits
+        .sort_by_key(|(span, _)| (span.start, span.end));
+    let mut at = 0;
+    for (span, replacement) in references.edits {
+        out.push_str(&source[at..span.start as usize]);
+        out.push_str(&replacement);
+        at = span.end as usize;
+    }
+    out.push_str(&source[at..]);
+    out.push_str("\n};\n");
+    Ok(())
+}
+
+fn emit_module(
+    out: &mut String,
+    path: &str,
+    module: &CompiledModule,
+    graph: &ModuleGraph,
+) -> Result<(), CompileError> {
     let allocator = Allocator::default();
     let source = &module.source;
     let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
@@ -210,6 +335,8 @@ fn emit_module(out: &mut String, path: &str, module: &CompiledModule) -> Result<
     .unwrap();
     let mut references = References {
         module,
+        graph,
+        dependency: is_dependency_key(path),
         require: &require,
         scoping: &scoping,
         bindings: HashMap::new(),
@@ -228,13 +355,16 @@ fn emit_module(out: &mut String, path: &str, module: &CompiledModule) -> Result<
     };
     let mut loads = String::new();
     let mut dependency = |literal: &StringLiteral<'_>| {
-        let target = literal
-            .value
-            .as_str()
-            .and_then(|s| resolve(module, s))
-            .ok_or_else(|| invalid(path, "unresolved client import"))?;
+        let specifier = literal.value.as_str().unwrap_or_default();
+        let target =
+            resolve(module, specifier).ok_or_else(|| invalid(path, "unresolved import"))?;
+        let node = node_interop(module, specifier, graph);
         let name = format!("{prefix}dep{}", literal.span.start);
-        writeln!(loads, "const {name} = {require}.esm({require}({target}));").unwrap();
+        writeln!(
+            loads,
+            "const {name} = {require}.esm({require}({target}){node});"
+        )
+        .unwrap();
         Ok::<_, CompileError>(name)
     };
     let mut stars = String::new();
@@ -324,7 +454,7 @@ fn emit_module(out: &mut String, path: &str, module: &CompiledModule) -> Result<
         let value = references.bindings.get(
             &scoping
                 .get_root_binding(local.into())
-                .ok_or_else(|| invalid(path, "unbound client export"))?,
+                .ok_or_else(|| invalid(path, "unbound export"))?,
         );
         export(
             spec.exported.name().as_str(),
@@ -335,25 +465,14 @@ fn emit_module(out: &mut String, path: &str, module: &CompiledModule) -> Result<
     out.push_str(&loads);
     out.push_str(&stars);
     references.visit_program(&program);
-    if references.unresolved {
-        return Err(invalid(path, "unresolved client dynamic import"));
-    }
-    references
-        .edits
-        .sort_by_key(|(span, _)| (span.start, span.end));
-    let mut at = 0;
-    for (span, replacement) in references.edits {
-        out.push_str(&source[at..span.start as usize]);
-        out.push_str(&replacement);
-        at = span.end as usize;
-    }
-    out.push_str(&source[at..]);
-    out.push_str("\n};\n");
-    Ok(())
+    finish_module(out, path, source, references)
 }
 
 struct References<'a> {
     module: &'a CompiledModule,
+    graph: &'a ModuleGraph,
+    /// Whether the module belongs to a package.
+    dependency: bool,
     require: &'a str,
     scoping: &'a Scoping,
     bindings: HashMap<SymbolId, String>,
@@ -396,11 +515,41 @@ impl<'a> Visit<'a> for References<'_> {
     }
 
     fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
-        if let Some(path) = dynamic_specifier(import).and_then(|s| resolve(self.module, s)) {
-            self.edits
-                .push((import.span, format!("{}.dynamic({path})", self.require)));
+        let specifier = dynamic_specifier(import);
+        if let Some((specifier, path)) = specifier.and_then(|s| Some((s, resolve(self.module, s)?)))
+        {
+            let node = node_interop(self.module, specifier, self.graph);
+            self.edits.push((
+                import.span,
+                format!("{}.dynamic({path}{node})", self.require),
+            ));
+        } else if self.dependency {
+            // Whatever it names, only the host can have it.
+            self.edits.push((
+                Span::new(import.span.start, import.source.span().start),
+                format!("{}.dynamic(", self.require),
+            ));
+            walk::walk_import_expression(self, import);
         } else {
             self.unresolved = true;
         }
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Some((specifier, argument)) = required_specifier(call, self.scoping)
+            && let Some(target) = self.module.resolved_requires.get(specifier)
+        {
+            let name = quote(require_name(specifier, target));
+            self.edits
+                .push((call.callee.span(), self.require.to_owned()));
+            self.edits.push((argument, name));
+        } else {
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    // A bundle is one script without a URL. esbuild leaves an empty object too.
+    fn visit_import_meta(&mut self, meta: &ImportMeta) {
+        self.edits.push((meta.span, "({})".to_owned()));
     }
 }

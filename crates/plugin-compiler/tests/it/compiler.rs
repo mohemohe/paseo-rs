@@ -6,7 +6,7 @@ use std::{
 
 use paseo_plugin_compiler::{
     CompileError, ContentHash, DiagnosticPhase, DiagnosticSeverity, JSX_IMPORT_SOURCE,
-    JSX_RUNTIME_SPECIFIER, ManifestErrorKind, ModuleLocation, ModuleSpecifier,
+    JSX_RUNTIME_SPECIFIER, ManifestErrorKind, ModuleFormat, ModuleLocation, ModuleSpecifier,
     UnsupportedModuleKind, compile_directory,
 };
 
@@ -146,7 +146,7 @@ fn compiles_unchanged_local_plugin_fixture_deterministically() {
     }
 }
 
-fn write_plugin(files: &[(&str, &str)]) -> tempfile::TempDir {
+pub(crate) fn write_plugin(files: &[(&str, &str)]) -> tempfile::TempDir {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("plugin");
     fs::create_dir_all(&root).unwrap();
@@ -161,13 +161,13 @@ fn write_plugin(files: &[(&str, &str)]) -> tempfile::TempDir {
     temporary
 }
 
-fn write_file(root: &Path, path: &str, contents: &str) {
+pub(crate) fn write_file(root: &Path, path: &str, contents: &str) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
 }
 
-fn compile_test_plugin(
+pub(crate) fn compile_test_plugin(
     temporary: &tempfile::TempDir,
 ) -> Result<paseo_plugin_compiler::CompiledPlugin, CompileError> {
     compile_directory(&temporary.path().join("plugin"), None)
@@ -461,20 +461,7 @@ fn resolves_typescript_esm_javascript_specifiers_to_authored_ts_files() {
 }
 
 #[test]
-fn rejects_commonjs_and_computed_dynamic_import() {
-    let temporary = write_plugin(&[
-        (
-            "index.server.ts",
-            "const value = require('./server/value');\nexport { value };\n",
-        ),
-        ("server/value.ts", "export const value = 1;\n"),
-    ]);
-    let error = compile_test_plugin(&temporary).unwrap_err();
-    assert!(matches!(
-        error,
-        CompileError::UnsupportedModule(unsupported) if unsupported.kind == UnsupportedModuleKind::CommonJs
-    ));
-
+fn rejects_computed_dynamic_import() {
     let temporary = write_plugin(&[
         (
             "index.server.ts",
@@ -525,52 +512,6 @@ fn accepts_const_string_dynamic_import_but_rejects_mutable_binding() {
 }
 
 #[test]
-fn rejects_computed_commonjs_export_assignments() {
-    for assignment in [
-        "module.exports['value'] = 1;",
-        "module.exports[value] = 1;",
-        "module['exports'] = {};",
-        r#"module[("exports")] = {};"#,
-        "module['exports'].value = 1;",
-        r#"module[("exports")].value = 1;"#,
-        "module['exports']['value'] = 1;",
-        "module.exports.nested['value'] = 1;",
-        "exports['value'] = 1;",
-        "exports[value] = 1;",
-        "exports.nested.value = 1;",
-    ] {
-        let source = format!(
-            "export default function contribute() {{}}\nconst value = 'value';\n{assignment}\n"
-        );
-        let temporary = write_plugin(&[("index.server.ts", source.as_str())]);
-        let error = compile_test_plugin(&temporary).unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                CompileError::UnsupportedModule(unsupported)
-                    if unsupported.kind == UnsupportedModuleKind::CommonJs
-            ),
-            "{assignment} must produce a structured CommonJS error: {error}"
-        );
-    }
-}
-
-#[test]
-fn rejects_parenthesized_computed_module_exports_assignment() {
-    let temporary = write_plugin(&[(
-        "index.server.ts",
-        "export default function contribute() {}\nmodule[(\"exports\")] = contribute;\n",
-    )]);
-
-    let error = compile_test_plugin(&temporary).unwrap_err();
-    assert!(matches!(
-        error,
-        CompileError::UnsupportedModule(unsupported)
-            if unsupported.kind == UnsupportedModuleKind::CommonJs
-    ));
-}
-
-#[test]
 fn compiles_local_module_and_exports_bindings_as_esm() {
     for source in [
         "export default function contribute() {}\nconst exports: { value?: number } = {};\nexports['value'] = 1;\n",
@@ -606,73 +547,6 @@ fn compiles_imported_module_and_exports_bindings_as_esm() {
     let entry = server.entry_module().unwrap();
     assert!(entry.source.contains("export default"));
     assert!(!entry.source.contains("require("));
-}
-
-#[test]
-fn rejects_commonjs_references_whose_only_binding_is_erased() {
-    for (declaration, usage, expected_message) in [
-        (
-            "declare const module: { exports: unknown };",
-            "module.exports = {};",
-            "CommonJS exports assignment is unsupported",
-        ),
-        (
-            "declare const exports: Record<string, unknown>;",
-            "exports.value = 1;",
-            "CommonJS exports assignment is unsupported",
-        ),
-        (
-            "declare function require(specifier: string): unknown;",
-            "require('./shared/value');",
-            "CommonJS require() is unsupported",
-        ),
-    ] {
-        let source = format!("export default function contribute() {{}}\n{declaration}\n{usage}\n");
-        let temporary = write_plugin(&[("index.server.ts", source.as_str())]);
-        let error = compile_test_plugin(&temporary).unwrap_err();
-        let unsupported = match error {
-            CompileError::UnsupportedModule(unsupported) => unsupported,
-            error => panic!(
-                "erased declare-only binding must produce a structured CommonJS error: {error}"
-            ),
-        };
-        assert_eq!(unsupported.kind, UnsupportedModuleKind::CommonJs);
-        assert!(
-            unsupported.message.contains(expected_message),
-            "erased declare-only binding must retain the specialized diagnostic {expected_message:?}: {}",
-            unsupported.message
-        );
-    }
-}
-
-#[test]
-fn rejects_unresolved_commonjs_module_and_exports_runtime_references() {
-    for usage in [
-        "const read = module.exports;",
-        "const read = exports;",
-        "const read = exports.value;",
-        "Object.defineProperty(exports, 'value', { value: 1 });",
-        "Object.defineProperty(module.exports, 'value', { value: 1 });",
-        "exports.value();",
-        "module.exports.value();",
-        "exports.value = 1;",
-        "module.exports.value = 1;",
-        "exports.value += 1;",
-        "++module.exports.value;",
-        "delete exports.value;",
-    ] {
-        let source = format!("export default function contribute() {{}}\n{usage}\n");
-        let temporary = write_plugin(&[("index.server.ts", source.as_str())]);
-        let error = compile_test_plugin(&temporary).unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                CompileError::UnsupportedModule(unsupported)
-                    if unsupported.kind == UnsupportedModuleKind::CommonJs
-            ),
-            "unresolved runtime reference {usage} must produce a structured CommonJS error: {error}"
-        );
-    }
 }
 
 #[test]
@@ -746,77 +620,6 @@ fn compiles_type_only_import_equals_aliases_that_are_erased() {
 }
 
 #[test]
-fn rejects_runtime_import_equals_aliases_in_rebuilt_output() {
-    for source in [
-        "import Widget = module.Widget;\nconst runtime = Widget;\nexport default function contribute() {}\n",
-        "declare namespace module { export const Widget: unknown }\nimport Widget = module.Widget;\nconst runtime = Widget;\nexport default function contribute() {}\n",
-        "import ModuleEntity = module;\nconst runtime = ModuleEntity;\nexport default function contribute() {}\n",
-        "import Widget = module.Widget;\nexport { Widget };\nexport default function contribute() {}\n",
-        "export import Widget = module.Widget;\nexport default function contribute() {}\n",
-    ] {
-        let temporary = write_plugin(&[("index.server.ts", source)]);
-        let error = compile_test_plugin(&temporary).unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                CompileError::UnsupportedModule(unsupported)
-                    if unsupported.kind == UnsupportedModuleKind::CommonJs
-            ),
-            "retained runtime import-equals alias must produce a structured CommonJS error: {error}\n{source}"
-        );
-    }
-}
-
-#[test]
-fn rejects_commonjs_entity_use_outside_type_only_import_equals_target() {
-    let temporary = write_plugin(&[(
-        "index.server.ts",
-        "import Widget = module.Widget;\nexport default function contribute(widget: Widget): void {}\nconst runtime = module;\n",
-    )]);
-
-    let error = compile_test_plugin(&temporary).unwrap_err();
-    assert!(matches!(
-        error,
-        CompileError::UnsupportedModule(unsupported)
-            if unsupported.kind == UnsupportedModuleKind::CommonJs
-    ));
-}
-
-#[test]
-fn rejects_true_global_require_references() {
-    for (usage, expected_message) in [
-        (
-            "require('./shared/value');",
-            "CommonJS require() is unsupported",
-        ),
-        (
-            "(require)('./shared/value');",
-            "CommonJS require() is unsupported",
-        ),
-        (
-            "const loader = require;",
-            "CommonJS require reference is unsupported",
-        ),
-    ] {
-        let source = format!("export default function contribute() {{}}\n{usage}\n");
-        let temporary = write_plugin(&[("index.server.ts", source.as_str())]);
-        let error = compile_test_plugin(&temporary).unwrap_err();
-        let unsupported = match error {
-            CompileError::UnsupportedModule(unsupported) => unsupported,
-            error => {
-                panic!("true global require must produce a structured CommonJS error: {error}")
-            }
-        };
-        assert_eq!(unsupported.kind, UnsupportedModuleKind::CommonJs);
-        assert!(
-            unsupported.message.contains(expected_message),
-            "true global require must retain diagnostic {expected_message:?}: {}",
-            unsupported.message
-        );
-    }
-}
-
-#[test]
 fn compiles_jsx_local_exports_binding_with_updated_transform_scoping() {
     let temporary = write_plugin(&[(
         "index.client.tsx",
@@ -837,26 +640,28 @@ fn compiles_jsx_local_exports_binding_with_updated_transform_scoping() {
 }
 
 #[test]
-fn rejects_unresolved_module_and_exports_globals_in_nested_scopes() {
+fn detects_undeclared_commonjs_globals() {
     for assignment in [
+        "const value = require('./shared/value');",
+        "const loader = require;",
+        "const read = module.exports;",
+        "delete exports.value;",
+        "module['exports'].value = 1;",
         "exports['value'] = 1;",
         "exports.value = 1;",
-        "module['exports'].value = 1;",
         "module.exports.value = 1;",
     ] {
         let source = format!(
             "export default function contribute() {{}}\nfunction outer() {{\nfunction inner() {{\n{assignment}\n}}\n}}\n"
         );
-        let temporary = write_plugin(&[("index.server.ts", source.as_str())]);
-        let error = compile_test_plugin(&temporary).unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                CompileError::UnsupportedModule(unsupported)
-                    if unsupported.kind == UnsupportedModuleKind::CommonJs
-            ),
-            "nested unresolved global {assignment} must produce a structured CommonJS error: {error}"
-        );
+        let temporary = write_plugin(&[
+            ("index.server.ts", source.as_str()),
+            ("shared/value.ts", "export const value = 1;\n"),
+        ]);
+        let compiled = compile_test_plugin(&temporary).unwrap();
+        let server = compiled.server.as_ref().unwrap();
+        assert_eq!(server.entry_module().unwrap().format, ModuleFormat::Esm);
+        assert!(server.uses_commonjs(), "{assignment}");
     }
 }
 
@@ -1035,7 +840,7 @@ fn spread_then_key_jsx_create_element_fallback_targets_paseo_runtime() {
 fn rejects_authored_paseo_jsx_create_element_import() {
     let temporary = write_plugin(&[(
         "index.client.tsx",
-        "import { createElement } from '@paseo/plugin-jsx';\nexport default function Component() { return null; }\n",
+        "import { createElement } from '@paseo/plugin-jsx';\nexport default function Component() { return createElement('div'); }\n",
     )]);
 
     let error = compile_test_plugin(&temporary).unwrap_err();

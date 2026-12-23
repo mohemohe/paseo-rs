@@ -2,3 +2,4 @@
 mod test_paths;
 
 mod compiler;
+mod packages;

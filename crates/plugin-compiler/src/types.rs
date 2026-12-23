@@ -652,9 +652,27 @@ impl fmt::Display for ContentHash {
     }
 }
 
+/// What `CompiledModule::source` contains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleFormat {
+    Esm,
+    CommonJs,
+    /// JSON or text, as an ES module with only a default export.
+    Data,
+}
+
+/// Starts the keys of modules in packages that live outside the plugin.
+pub(crate) const LINKED_DEPENDENCY_PREFIX: &str = "@linked/";
+
+/// Whether a module key belongs to an npm package.
+pub(crate) fn is_dependency_key(key: &str) -> bool {
+    key.starts_with(LINKED_DEPENDENCY_PREFIX)
+        || key.split('/').any(|segment| segment == "node_modules")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledModule {
-    /// Transformed modern ESM JavaScript. No TypeScript syntax remains.
+    /// Transformed modern JavaScript. No TypeScript syntax remains.
     pub source: String,
     /// Runtime imports present in transformed output, deduplicated and sorted.
     /// Relative specifiers are resolved to canonical plugin-local keys.
@@ -666,6 +684,16 @@ pub struct CompiledModule {
     /// transformed output. Boa loaders need this mapping when symlinks or
     /// aliases make the emitted specifier differ from the canonical graph key.
     pub resolved_imports: BTreeMap<String, ModuleSpecifier>,
+    /// The same for `require()`, which a package can answer with another file.
+    /// An optional dependency that is not installed is absent.
+    pub resolved_requires: BTreeMap<String, ModuleSpecifier>,
+    pub format: ModuleFormat,
+    /// Whether the source uses `require`, `module` or `exports`, which no ES
+    /// module loader provides.
+    pub uses_commonjs: bool,
+    /// Whether Node loads the file as an ES module. The default import of a
+    /// CommonJS module is then always its `module.exports`.
+    pub node_esm: bool,
     /// SHA-256 of `source`, lowercase hex.
     pub hash: ContentHash,
 }
@@ -681,6 +709,20 @@ pub struct ModuleGraph {
 impl ModuleGraph {
     pub fn entry_module(&self) -> Option<&CompiledModule> {
         self.modules.get(&self.entry)
+    }
+
+    /// Whether an ES module loader cannot run the graph as it is.
+    pub fn uses_commonjs(&self) -> bool {
+        self.modules
+            .values()
+            .any(|module| module.uses_commonjs || module.format == ModuleFormat::CommonJs)
+    }
+
+    /// Whether the graph contains code of npm packages.
+    pub fn has_dependencies(&self) -> bool {
+        self.modules
+            .keys()
+            .any(|key| is_dependency_key(key.as_str()))
     }
 }
 
@@ -783,6 +825,8 @@ pub enum ModuleLocation {
     Client,
     Server,
     Shared,
+    /// Code of an npm package, which runs wherever its importer does.
+    Dependency,
     Invalid,
 }
 
@@ -799,7 +843,6 @@ pub struct BoundaryViolation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedModuleKind {
     DynamicImport,
-    CommonJs,
     NodeBuiltin,
     UnknownNpm,
     UnknownSdk,

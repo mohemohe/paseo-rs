@@ -2348,12 +2348,33 @@ function loadLocalModule(key) {
     identifier,
     importModuleDynamically: async (specifier, referencingModule) => {
       const referrerKey = moduleKeys.get(referencingModule);
-      return linkSpecifier(referrerKey, specifier);
+      return evaluatedModule(await linkSpecifier(referrerKey, specifier));
     },
   });
   moduleKeys.set(mod, key);
   moduleCache.set(key, mod);
   return mod;
+}
+
+function linkModule(specifier, referencingModule) {
+  return linkSpecifier(moduleKeys.get(referencingModule), specifier);
+}
+
+// `import()` expects a module that is ready to use. Several calls can ask for
+// the same one, and it cannot be linked twice.
+const dynamicModules = new WeakMap();
+
+function evaluatedModule(mod) {
+  let ready = dynamicModules.get(mod);
+  if (!ready) {
+    ready = (async () => {
+      if (mod.status === "unlinked") await mod.link(linkModule);
+      await mod.evaluate();
+      return mod;
+    })();
+    dynamicModules.set(mod, ready);
+  }
+  return ready;
 }
 
 async function linkSpecifier(referrerKey, specifier) {
@@ -2376,10 +2397,7 @@ async function linkSpecifier(referrerKey, specifier) {
 async function loadAndEvaluate() {
   const entryKey = bundle.server.entry;
   entryModule = loadLocalModule(entryKey);
-  await entryModule.link(async (specifier, referencingModule) => {
-    const referrerKey = moduleKeys.get(referencingModule);
-    return linkSpecifier(referrerKey, specifier);
-  });
+  await entryModule.link(linkModule);
   await entryModule.evaluate();
   return entryModule;
 }
