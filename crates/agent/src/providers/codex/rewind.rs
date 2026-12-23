@@ -12,13 +12,7 @@ const ROLLBACK_REMOVED: [u32; 3] = [0, 156, 0];
 /// Whether the server that names itself `user_agent` can drop turns from the end of a thread. One
 /// that names no version is taken for an older one.
 pub(super) fn has_rollback(user_agent: &str) -> bool {
-    let version = user_agent
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .find_map(|word| {
-            let mut parts = word.split('.').map(|part| part.parse().ok());
-            Some([parts.next()??, parts.next()??, parts.next()??])
-        });
-    version.is_none_or(|version: [u32; 3]| version < ROLLBACK_REMOVED)
+    commands::version(user_agent).is_none_or(|version| version < ROLLBACK_REMOVED)
 }
 
 /// What a fork needs again of the settings its thread was opened with.

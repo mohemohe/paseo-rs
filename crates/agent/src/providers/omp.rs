@@ -23,13 +23,13 @@ use crate::translator::ObservedUsageWindow;
 
 use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, default_provider_capabilities, drain_into_buffer,
-    extract_prompt_parts, new_id, timeline_event, turn_canceled, turn_failed, turn_started,
+    new_id, timeline_event, turn_canceled, turn_failed, turn_started,
 };
 use super::extension_file::ExtensionFile;
 use super::extension_ui::{self, Dialog};
 use super::live_turn::{
-    Prompt, STATS_INTERVAL, StatsReporter, StopSender, Stopped, TurnEnd, end_stopped, end_turn,
-    now_ms,
+    self, Prompt, STATS_INTERVAL, StatsReporter, StopSender, Stopped, TurnEnd, end_stopped,
+    end_turn, now_ms, prompt_command,
 };
 use super::manifest::OMP_MODES;
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
@@ -461,25 +461,7 @@ impl OmpAgentSession {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
-        let (text, images) = extract_prompt_parts(&input);
-        let mut cmd = json!({
-            "type": "prompt",
-            "message": text,
-        });
-        if !images.is_empty() {
-            cmd["images"] = Value::Array(
-                images
-                    .into_iter()
-                    .map(|(mime_type, data)| {
-                        json!({
-                            "type": "image",
-                            "mimeType": mime_type,
-                            "data": data,
-                        })
-                    })
-                    .collect(),
-            );
-        }
+        let (cmd, _) = prompt_command("prompt", &input);
         let turn_id = new_id();
         let request_id = self.rpc.next_request_id();
         {
@@ -521,16 +503,9 @@ impl OmpAgentSession {
         Ok(turn_id)
     }
 
-    pub async fn steer(&mut self, text: String) -> Result<(), ClaudeError> {
+    pub async fn steer(&mut self, input: &ClaudePromptInput) -> Result<String, ClaudeError> {
         lock(&self.shared).last_activity = Instant::now();
-        self.rpc
-            .request(json!({ "type": "steer", "message": text }), RPC_TIMEOUT)
-            .await
-            .map(|_| ())
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "steer",
-                reason: e.message,
-            })
+        live_turn::steer(&self.rpc, input, RPC_TIMEOUT).await
     }
 
     pub fn set_image_store(&mut self, store: ProviderImageStore) {

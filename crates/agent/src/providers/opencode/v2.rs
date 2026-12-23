@@ -665,20 +665,15 @@ impl OpenCodeV2Session {
         Ok(id)
     }
 
-    /// Commands and compaction are turns of their own, and the turn can end while the commands
-    /// are read.
-    pub async fn refuses_steer(&self, input: &ClaudePromptInput) -> bool {
-        let prepared = self.prepare(input).await;
-        !matches!(prepared, Prepared::Prompt(_)) || self.shared.state().turn.is_none()
-    }
-
-    /// Adds the prompt to the running turn, with the commands that `refuses_steer` read.
+    /// Adds the prompt to the running turn. Commands and compaction are turns of their own.
     pub async fn steer(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
-        let prepared = prompt::prepare(&input, &self.shared.state().commands);
-        let Prepared::Prompt(mut body) = prepared else {
-            return Err(unsupported("steer")(
-                "a command cannot join a running turn".to_owned(),
-            ));
+        let prepared = self.prepare(&input).await;
+        // The turn can end while the commands are read.
+        let running = self.shared.state().turn.is_some();
+        let (Prepared::Prompt(mut body), true) = (prepared, running) else {
+            return Err(ClaudeError::CannotSteer {
+                reason: "OpenCode runs this in a turn of its own".to_owned(),
+            });
         };
         body["delivery"] = json!("steer");
         let path = self.shared.path("/prompt");

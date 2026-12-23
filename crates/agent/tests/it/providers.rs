@@ -11,7 +11,9 @@ use paseo_agent::providers::{
     PiAgentSession, ProviderKind, ProviderLaunchSpec, ProviderOverrideInput, ProviderSession,
     StoredPrompt, archive_native_session, resolve_provider_registry,
 };
-use paseo_agent::{ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome, ProviderImageStore};
+use paseo_agent::{
+    ClaudeError, ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome, ProviderImageStore,
+};
 use paseo_protocol::{AgentRewindMode, AgentStreamEvent, AgentTimelineItem};
 use serde_json::{Value, json};
 
@@ -585,6 +587,145 @@ for line in sys.stdin:
         .unwrap();
 
     assert_eq!(reply!(session), "hello from muse.");
+    session.close().await.unwrap();
+}
+
+/// Skills, custom prompts, `/compact`, `/goal` and messages sent into a running turn.
+#[tokio::test]
+async fn codex_runs_commands_and_takes_prompts_into_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv:
+    print("codex-cli 0.156.0")
+    sys.exit()
+assert sys.argv[1:] == ["app-server", "--enable", "goals"], sys.argv
+
+def send(**frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+def turn(kind, id, thread="root", **more):
+    send(method="turn/" + kind, params={"threadId": thread, "turn": {"id": id, **more}})
+
+turns = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params, mid = msg.get("method"), msg.get("params", {}), msg.get("id")
+    if method in ("turn/start", "turn/steer", "thread/goal/set"):
+        with open("requests.jsonl", "a") as log:
+            log.write(json.dumps([method, params.get("input") or params]) + "\n")
+    if method == "thread/start":
+        send(id=mid, result={"thread": {"id": "root"}})
+    elif method == "skills/list":
+        send(id=mid, result={"data": [{"skills": [{"name": "docs", "description": "Docs", "path": "/s/docs"}]}]})
+    elif method in ("turn/start", "thread/compact/start", "thread/goal/set"):
+        turns += 1
+        id = "turn-%d" % turns
+        if method == "thread/goal/set":
+            # The goal starts to work before Codex answers.
+            turn("started", id)
+            send(id=mid, result={})
+        else:
+            send(id=mid, result={"turn": {"id": id}} if method == "turn/start" else {})
+            turn("started", id)
+        if method == "thread/compact/start":
+            send(method="item/completed", params={"threadId": "root", "item": {"type": "contextCompaction", "id": "c"}})
+        if "wait" in json.dumps(params):
+            turn("started", "other", "child")
+            turn("completed", "other", "child", status="completed")
+            continue
+        turn("completed", id, status="completed")
+    elif method == "turn/steer":
+        if "late" in json.dumps(params):
+            send(id=mid, error={"code": -32600, "message": "no active turn to steer"})
+        else:
+            send(id=mid, result={"turnId": params["expectedTurnId"]})
+    elif mid is not None:
+        send(id=mid, result={})
+"#,
+    );
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join("prompts")).unwrap();
+    fs::write(
+        home.join("prompts/fix.md"),
+        "---\ndescription: Fixes\n---\nFix $1 with $ARGUMENTS",
+    )
+    .unwrap();
+    let mut start = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    let home = home.to_string_lossy().into_owned();
+    start.env.insert("CODEX_HOME".to_owned(), home);
+    let mut session = ProviderSession::start_non_claude(start).await.unwrap();
+    let commands = session.take_command_updates().unwrap().recv().await;
+    let names: Vec<String> = commands.unwrap().into_iter().map(|own| own.name).collect();
+    assert_eq!(names, ["compact", "docs", "goal", "prompts:fix"]);
+    assert_eq!(session.list_commands().len(), 4);
+
+    async fn turn(session: &mut ProviderSession) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), session.next_event());
+            match event.await.unwrap().unwrap() {
+                AgentStreamEvent::TurnStarted { .. } => seen.push("started".to_owned()),
+                AgentStreamEvent::Timeline { item, .. } => match *item {
+                    AgentTimelineItem::AssistantMessage { text, .. } => seen.push(text),
+                    AgentTimelineItem::Compaction { .. } => seen.push("compacted".to_owned()),
+                    other => panic!("{other:?}"),
+                },
+                AgentStreamEvent::TurnCompleted { .. } => return seen,
+                _ => {}
+            }
+        }
+    }
+    let requests = || -> Vec<Value> {
+        let log = fs::read_to_string(dir.path().join("requests.jsonl")).unwrap();
+        log.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let text = |text: &str| ClaudePromptInput::Text(text.to_owned());
+    let skill = json!({"type": "skill", "name": "docs", "path": "/s/docs"});
+
+    session.send_prompt(text("/compact")).await.unwrap();
+    assert_eq!(turn(&mut session).await, ["started", "compacted"]);
+
+    session.send_prompt(text("read /docs")).await.unwrap();
+    turn(&mut session).await;
+    session
+        .send_prompt(text("/prompts:fix it /docs"))
+        .await
+        .unwrap();
+    turn(&mut session).await;
+    assert_eq!(
+        requests(),
+        [
+            json!(["turn/start", [skill, {"type": "text", "text": "read $docs"}]]),
+            json!(["turn/start", [skill, {"type": "text", "text": "Fix it with it $docs"}]]),
+        ]
+    );
+
+    // The answer to the command is over before the goal's own turn starts.
+    session.send_prompt(text("/goal ship")).await.unwrap();
+    assert_eq!(turn(&mut session).await, ["started", "Goal set: ship\n\n"]);
+    assert_eq!(turn(&mut session).await, ["started"]);
+    let goal = json!({"threadId": "root", "objective": "ship", "status": "active"});
+    assert_eq!(requests()[2], json!(["thread/goal/set", goal]));
+
+    session.send_prompt(text("wait")).await.unwrap();
+    session.steer("and this").await.unwrap();
+    let steered = json!([{"type": "text", "text": "and this"}]);
+    assert_eq!(requests()[4], json!(["turn/steer", steered]));
+    for refused in ["/compact", "/prompts:fix it", "use /docs", "late"] {
+        let error = session.steer(refused).await.unwrap_err();
+        assert!(
+            matches!(error, ClaudeError::CannotSteer { .. }),
+            "{refused}: {error}"
+        );
+    }
+    assert!(session.runs_beside_turn(&text("/goal clear")));
+    assert!(!session.can_stop_runtime(), "a subagent ended its own turn");
     session.close().await.unwrap();
 }
 

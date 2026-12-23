@@ -224,6 +224,10 @@ pub enum ClaudeError {
         feature: &'static str,
         reason: String,
     },
+    /// The prompt cannot join the running turn, and nothing was sent.
+    CannotSteer {
+        reason: String,
+    },
     InvalidState {
         expected: &'static str,
         actual: String,
@@ -336,6 +340,7 @@ impl Display for ClaudeError {
                     format!("; stderr: {stderr_tail}")
                 }
             ),
+            Self::CannotSteer { reason } => formatter.write_str(reason),
             Self::Unsupported { feature, reason } => {
                 write!(
                     formatter,

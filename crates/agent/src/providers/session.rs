@@ -358,15 +358,24 @@ impl ProviderSession {
         }
     }
 
-    /// Whether this prompt cannot join the running turn although the provider steers. It then
-    /// replaces the turn.
-    pub async fn refuses_steer(&self, input: &ClaudePromptInput) -> bool {
+    /// Whether the prompt is a command that Paseo runs itself instead of the provider.
+    pub fn is_own_command(&self, input: &ClaudePromptInput) -> bool {
         match self {
-            Self::OpenCode2(session) => session.refuses_steer(input).await,
+            Self::Codex(session) => session.is_own_command(input),
             _ => false,
         }
     }
 
+    /// Whether the prompt is a command that leaves the running turn alone.
+    pub fn runs_beside_turn(&self, input: &ClaudePromptInput) -> bool {
+        match self {
+            Self::Codex(session) => session.runs_beside_turn(input),
+            _ => false,
+        }
+    }
+
+    /// Adds the prompt to the running turn. After [`ClaudeError::CannotSteer`] it can replace
+    /// the turn instead.
     pub async fn steer(
         &mut self,
         input: impl Into<ClaudePromptInput>,
@@ -374,18 +383,9 @@ impl ProviderSession {
         let input = input.into();
         match self {
             Self::Claude { inner, .. } => inner.steer(input).await,
-            Self::Pi(s) => {
-                let (text, _) = super::common::extract_prompt_parts(&input);
-                s.steer(text)
-                    .await
-                    .map(|_| uuid::Uuid::new_v4().to_string())
-            }
-            Self::Omp(s) => {
-                let (text, _) = super::common::extract_prompt_parts(&input);
-                s.steer(text)
-                    .await
-                    .map(|_| uuid::Uuid::new_v4().to_string())
-            }
+            Self::Codex(s) => s.steer(input).await,
+            Self::Pi(s) => s.steer(&input).await,
+            Self::Omp(s) => s.steer(&input).await,
             Self::Muse(s) => {
                 let (text, _) = super::common::extract_prompt_parts(&input);
                 s.steer(text)
@@ -394,8 +394,7 @@ impl ProviderSession {
             }
             Self::Plugin(s) => s.steer(input).await,
             Self::OpenCode2(s) => s.steer(input).await,
-            _ => Err(ClaudeError::Unsupported {
-                feature: "steer",
+            Self::Acp(_) | Self::OpenCode(_) => Err(ClaudeError::CannotSteer {
                 reason: format!(
                     "Provider '{}' does not support steering",
                     self.provider_id()
@@ -419,6 +418,14 @@ impl ProviderSession {
             Self::Muse(s) => s.interrupt().await,
             Self::Plugin(s) => s.interrupt().await,
         }
+    }
+
+    /// Whether the session itself reports an answered permission request.
+    pub fn reports_answers(&self) -> bool {
+        matches!(
+            self,
+            Self::Claude { .. } | Self::OpenCode2(_) | Self::Plugin(_)
+        )
     }
 
     pub async fn respond_permission(
@@ -513,6 +520,7 @@ impl ProviderSession {
     /// The commands each time the provider replaces them, for a provider that reports it.
     pub fn take_command_updates(&mut self) -> Option<UnboundedReceiver<Vec<AgentSlashCommand>>> {
         match self {
+            Self::Codex(s) => s.take_command_updates(),
             Self::Plugin(s) => s.take_command_updates(),
             _ => None,
         }

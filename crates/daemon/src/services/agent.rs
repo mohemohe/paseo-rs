@@ -1,3 +1,4 @@
+mod approvals;
 mod attention;
 mod background;
 pub(crate) mod catalog;
@@ -1144,8 +1145,24 @@ impl AgentService {
         &self,
         request: &paseo_protocol::ListCommandsRequest,
     ) -> Result<Vec<paseo_protocol::AgentSlashCommand>, String> {
+        let stored = lookup_agent_record(&self.inner, &request.agent_id).await?;
+        let provider = stored.as_ref().map(|record| record.provider.clone());
+        let mut commands = self.known_commands(request, stored).await?;
+        if let Some(provider) = provider
+            && let Ok(Some(provider)) = resolve_provider(&self.inner, &provider).await
+            && provider.kind == ProviderKind::Codex
+        {
+            paseo_agent::providers::refresh_codex_prompts(&provider, &mut commands);
+        }
+        Ok(commands)
+    }
+
+    async fn known_commands(
+        &self,
+        request: &paseo_protocol::ListCommandsRequest,
+        stored: Option<StoredAgentRecord>,
+    ) -> Result<Vec<paseo_protocol::AgentSlashCommand>, String> {
         let id = &request.agent_id;
-        let stored = lookup_agent_record(&self.inner, id).await?;
         let cwd = if let Some(record) = stored.filter(|r| r.archived_at.as_option().is_none()) {
             if let Some(live) = self.inner.state.lock().await.live.get(id) {
                 return Ok(live.slash_commands.clone());
@@ -1167,7 +1184,7 @@ impl AgentService {
             PathBuf::from(record.cwd)
         } else if let Some(draft) = &request.draft_config {
             if draft.provider != "claude" {
-                return self.list_plugin_draft_commands(draft).await;
+                return self.list_draft_commands(draft).await;
             }
             PathBuf::from(expand_tilde(&draft.cwd))
         } else {
@@ -1184,20 +1201,26 @@ impl AgentService {
             .map_err(|e| e.to_string())
     }
 
-    /// The commands a plugin provider offers for the agent being composed. Without a model
-    /// there is nothing to open a session with, as upstream.
-    async fn list_plugin_draft_commands(
+    /// The commands Codex or a plugin provider offers for the agent being composed. Without a
+    /// model there is nothing to open a session with, as upstream.
+    async fn list_draft_commands(
         &self,
         draft: &paseo_protocol::ProviderDraftConfig,
     ) -> Result<Vec<paseo_protocol::AgentSlashCommand>, String> {
         let Some(provider) = resolve_provider(&self.inner, &draft.provider).await? else {
             return Ok(vec![]);
         };
-        if provider.kind != ProviderKind::Plugin || draft.model.is_none() {
+        if !matches!(provider.kind, ProviderKind::Plugin | ProviderKind::Codex)
+            || draft.model.is_none()
+        {
             return Ok(vec![]);
         }
         if !provider.enabled {
             return Err(format!("Provider '{}' is disabled", provider.id));
+        }
+        let cwd = PathBuf::from(expand_tilde(&draft.cwd));
+        if provider.kind == ProviderKind::Codex {
+            return paseo_agent::providers::list_codex_commands(&provider, &cwd).await;
         }
         let connection = connect_plugin_provider(&self.inner, &provider).await?;
         let spec = ProviderLaunchSpec {
@@ -1207,7 +1230,7 @@ impl AgentService {
             executable: PathBuf::new(),
             args: Vec::new(),
             env: BTreeMap::new(),
-            cwd: PathBuf::from(expand_tilde(&draft.cwd)),
+            cwd,
             model: draft.model.clone(),
             mode_id: draft.mode_id.clone().or(provider.default_mode_id),
             thinking_option_id: draft.thinking_option_id.clone(),
@@ -8063,6 +8086,10 @@ async fn process_session_event(
     if terminal || matches!(event, AgentStreamEvent::ThreadStarted { .. }) {
         note_session(&inner, agent_id, session).await;
     }
+    // The turn that replaced a stopped one can already wait for approvals of its own.
+    if terminal && !matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
+        approvals::drop_unanswered(&inner, agent_id, session).await;
+    }
     let mut settled = messaging::SettledTerminal::default();
     if terminal {
         rewind::record_message_ids(&inner, agent_id, session).await;
@@ -8597,22 +8624,23 @@ async fn handle_session_command(
                     .is_some_and(|request| {
                         request.kind == paseo_protocol::PermissionRequestKind::Plan
                     });
-            let result = match session.respond_permission(&request_id, response).await {
-                Ok(()) if approves_plan => config::sync_observed_mode(
-                    inner,
-                    agent_id,
-                    session.current_permission_mode_id(),
-                )
-                .await
-                .map(|_| ()),
-                Ok(()) => Ok(()),
-                Err(ClaudeError::Control(ClaudeControlError::Remote {
-                    error_code: Some(code),
-                    error,
-                    ..
-                })) if code == "question_answer_required" => Err(error),
-                Err(error) => Err(error.to_string()),
-            };
+            let result =
+                match approvals::answer(&inner, agent_id, session, &request_id, response).await {
+                    Ok(()) if approves_plan => config::sync_observed_mode(
+                        inner,
+                        agent_id,
+                        session.current_permission_mode_id(),
+                    )
+                    .await
+                    .map(|_| ()),
+                    Ok(()) => Ok(()),
+                    Err(ClaudeError::Control(ClaudeControlError::Remote {
+                        error_code: Some(code),
+                        error,
+                        ..
+                    })) if code == "question_answer_required" => Err(error),
+                    Err(error) => Err(error.to_string()),
+                };
             let _ = respond.send(result);
             None
         }
@@ -8784,28 +8812,28 @@ async fn dispatch_direct_prompt(
     config::apply_message_mode(&inner, agent_id, session, session_mode).await?;
     wait_for_dispatch_boundary(&mut before_dispatch).await?;
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-    if behavior == AgentActiveTurnBehavior::Steer
-        && in_turn
-        && session.refuses_steer(&prompt.to_claude()).await
-    {
-        behavior = AgentActiveTurnBehavior::Interrupt;
-    }
-    if !(behavior == AgentActiveTurnBehavior::Steer && in_turn) {
-        provider_switch::attach_handoff(&inner, agent_id, prompt).await;
-    }
-    let content = prompt.to_claude();
-    if behavior == AgentActiveTurnBehavior::Steer && in_turn {
+    let beside = in_turn && session.runs_beside_turn(&prompt.to_claude());
+    if beside || (in_turn && behavior == AgentActiveTurnBehavior::Steer) {
         let turn = steered_run_turn(&inner, agent_id).await;
-        return session
-            .steer(content)
-            .await
-            .map(|message_id| DispatchedDirectPrompt {
-                message_id,
-                steered_turn: turn,
-                disposition: DirectPromptDisposition::Steered,
-            })
-            .map_err(|error| error.to_string());
+        match session.steer(prompt.to_claude()).await {
+            Ok(message_id) => {
+                // A command beside the turn says nothing about what the turn waits for.
+                if !beside && prompt.is_from_user() {
+                    approvals::supersede(&inner, agent_id, session).await;
+                }
+                return Ok(DispatchedDirectPrompt {
+                    message_id,
+                    steered_turn: turn,
+                    disposition: DirectPromptDisposition::Steered,
+                });
+            }
+            // The prompt replaces the turn that it cannot join.
+            Err(ClaudeError::CannotSteer { .. }) => behavior = AgentActiveTurnBehavior::Interrupt,
+            Err(error) => return Err(error.to_string()),
+        }
     }
+    provider_switch::attach_handoff(&inner, agent_id, prompt).await;
+    let content = prompt.to_claude();
     let id = match behavior {
         AgentActiveTurnBehavior::Steer => {
             relaunch_session(&inner, agent_id, session, None).await?;
@@ -8852,6 +8880,7 @@ async fn relaunch_after_interrupt(
     agent_id: &str,
     session: &mut ProviderSession,
 ) -> Result<(), String> {
+    approvals::drop_unanswered(&inner, agent_id, session).await;
     if !config::restart_needed(&inner, agent_id).await {
         return Ok(());
     }
@@ -9884,6 +9913,48 @@ fn wire_status_name(status: AgentStatus) -> &'static str {
     }
 }
 
+/// The first queued command that need not wait for the turn to end (upstream delivery.ts
+/// `offerOutOfBand`).
+fn first_beside_turn(
+    items: &[PersistedQueuedMessage],
+    session: &ProviderSession,
+) -> Option<PersistedQueuedMessage> {
+    let waiting = items
+        .iter()
+        .filter(|item| item.state == QueuedMessageState::Queued && !item.held);
+    waiting
+        .take_while(|item| item.provider_switch.is_none())
+        .filter(|item| item.attachments.is_empty())
+        .find(|item| {
+            let text = paseo_agent::ClaudePromptInput::Text(item.text.lossy().to_owned());
+            session.runs_beside_turn(&text)
+        })
+        .cloned()
+}
+
+/// Leaves out what follows a command of the provider, or the command itself when something else
+/// goes first: in one prompt, the command would take the other messages as its arguments.
+/// Returns the IDs of the urgent messages left out.
+fn split_provider_command(
+    items: &mut Vec<PersistedQueuedMessage>,
+    session: &ProviderSession,
+) -> Vec<Utf16Text> {
+    let command = |item: &PersistedQueuedMessage| {
+        let text = paseo_agent::ClaudePromptInput::Text(item.text.lossy().to_owned());
+        session.is_own_command(&text)
+    };
+    let end = match items.iter().position(command) {
+        Some(0) => 1,
+        Some(index) => index,
+        None => return Vec::new(),
+    };
+    items
+        .drain(end..)
+        .filter(|item| item.urgency.is_some())
+        .map(|item| item.id)
+        .collect()
+}
+
 /// Upstream delivery.ts release: peers sweep through the last urgent row,
 /// leaving human-queued messages for idle delivery.
 fn queue_release(
@@ -10034,7 +10105,15 @@ async fn flush_agent_queue(
             Err(error) if ack.is_some() => return QueueFlushOutcome::DispatchFailed(error),
             Err(error) => return queue_storage_failure(inner, agent_id, Vec::new(), error).await,
         };
-        let (items, mut urgency, deferred) = queue_release(items, running);
+        let beside = running
+            .then(|| first_beside_turn(&items, session))
+            .flatten();
+        let is_beside = beside.is_some();
+        let (mut items, mut urgency, mut deferred) = match beside {
+            Some(item) => (vec![item], Some(QueuedMessageUrgency::Steer), Vec::new()),
+            None => queue_release(items, running),
+        };
+        deferred.extend(split_provider_command(&mut items, session));
         if items.is_empty() {
             return QueueFlushOutcome::Owned;
         }
@@ -10113,14 +10192,45 @@ async fn flush_agent_queue(
             }
             urgency = None;
         }
-        if urgency == Some(QueuedMessageUrgency::Steer)
-            && session
-                .refuses_steer(&prompt::combine(&mut submitted))
-                .await
-        {
-            urgency = Some(QueuedMessageUrgency::Interrupt);
+        let sent_now = {
+            let mut state = inner.state.lock().await;
+            state.peer_windows.take_sent_now(agent_id, &ids)
+        };
+        let mut publication = None;
+        let mut steered_turn = None;
+        let mut steered = None;
+        if let Some(wanted) = urgency {
+            let content = prompt::combine(&mut submitted);
+            if wanted == QueuedMessageUrgency::Steer || session.runs_beside_turn(&content) {
+                publication = queue_publication(&inner, agent_id).await;
+                steered_turn = steered_run_turn(&inner, agent_id).await;
+                urgency = Some(QueuedMessageUrgency::Steer);
+                match session.steer(content).await {
+                    // Only the user stops a turn for a message that cannot join it. Those of
+                    // agents wait for its end.
+                    Err(ClaudeError::CannotSteer { .. })
+                        if !sent_now && items.iter().all(|item| item.source.is_some()) =>
+                    {
+                        drop(publication);
+                        let waiting = async {
+                            defer_queue_urgency(&inner, agent_id, ids.clone()).await?;
+                            revert_agent_queue_dispatching(inner.clone(), agent_id, ids.clone())
+                                .await
+                        };
+                        if let Err(error) = waiting.await {
+                            return queue_storage_failure(inner, agent_id, ids, error).await;
+                        }
+                        return QueueFlushOutcome::Owned;
+                    }
+                    Err(ClaudeError::CannotSteer { .. }) => {
+                        urgency = Some(QueuedMessageUrgency::Interrupt);
+                        (publication, steered_turn) = (None, None);
+                    }
+                    sent => steered = Some(sent.map_err(|error| error.to_string())),
+                }
+            }
         }
-        if urgency != Some(QueuedMessageUrgency::Steer) {
+        if steered.is_none() {
             provider_switch::attach_handoff(&inner, agent_id, &mut submitted[0]).await;
         }
         let text = prompt::combine(&mut submitted);
@@ -10161,16 +10271,16 @@ async fn flush_agent_queue(
         // Keep history reads behind submission and persistence, but never behind
         // an interrupt or process restart.
         let stop_generation = current_queue_stop_generation(inner.clone(), agent_id).await;
-        let mut steered_turn = None;
         let result = if let Err(error) = ready {
             Err(error)
         } else {
-            let _publication = queue_publication(&inner, agent_id).await;
-            let result = if urgency == Some(QueuedMessageUrgency::Steer) {
-                steered_turn = steered_run_turn(&inner, agent_id).await;
-                session.steer(text).await.map_err(|error| error.to_string())
-            } else {
-                submit_turn(&inner, agent_id, session, text).await
+            let _publication = match publication {
+                Some(publication) => Some(publication),
+                None => queue_publication(&inner, agent_id).await,
+            };
+            let result = match steered {
+                Some(sent) => sent,
+                None => submit_turn(&inner, agent_id, session, text).await,
             };
             if let Ok(turn_id) = &result {
                 for prompt in &submitted {
@@ -10250,6 +10360,10 @@ async fn flush_agent_queue(
                     }
                     None => {
                         complete_queued_dispatch(inner.clone(), agent_id, batch).await;
+                        if is_beside {
+                            // The turn goes on, and so do the messages for it.
+                            continue 'prepare;
+                        }
                     }
                 }
                 QueueFlushOutcome::Owned

@@ -32,6 +32,8 @@ mod agent_reload;
 mod agent_resume;
 mod agent_rewind;
 mod agent_skills;
+#[cfg(unix)]
+mod agent_steer;
 mod agent_timeline_append;
 mod agent_turns;
 mod branch_queries;

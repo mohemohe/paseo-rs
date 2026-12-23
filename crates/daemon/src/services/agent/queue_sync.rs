@@ -457,8 +457,9 @@ impl AgentService {
                     &id,
                     move |store, recipient| store.promote(recipient, target, urgency),
                     |windows, result| {
-                        if matches!(result, PromoteStoreResult::Promoted { .. }) {
+                        if let PromoteStoreResult::Promoted { promoted, items } = result {
                             windows.cancel(&id);
+                            windows.send_now(&id, promoted, items);
                         }
                     },
                 )

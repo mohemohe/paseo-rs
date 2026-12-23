@@ -1,6 +1,7 @@
 //! Listing and reading sessions that a provider keeps outside Paseo (upstream
 //! `listImportableSessions` and `importSession`), for every provider but Claude.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
@@ -66,7 +67,12 @@ pub fn shared_session_store(provider: &ResolvedProviderConfig) -> Option<PathBuf
     if provider.kind != ProviderKind::Codex {
         return None;
     }
-    let env = |key| provider_env(&provider.env, key).filter(|value| !value.is_empty());
+    codex_home(&provider.env)
+}
+
+/// Where Codex keeps its sessions, prompts and settings.
+pub(super) fn codex_home(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let env = |key| provider_env(env, key).filter(|value| !value.is_empty());
     let home = env("CODEX_HOME").map(PathBuf::from).or_else(|| {
         let home = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
         Some(

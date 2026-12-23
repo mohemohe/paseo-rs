@@ -36,6 +36,7 @@ impl Client {
             &provider.id,
             &executable,
             provider.args(),
+            &[],
             cwd,
             &provider.env,
         )

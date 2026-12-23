@@ -11,7 +11,7 @@ use paseo_agent::providers::{
     ResolvedProviderConfig, discover_provider_catalog, list_importable_sessions,
     read_importable_session, resolve_provider_registry,
 };
-use paseo_agent::{ClaudePromptInput, ClaudeRewindOutcome};
+use paseo_agent::{ClaudeError, ClaudePromptInput, ClaudeRewindOutcome};
 use paseo_protocol::{
     AgentPermissionRequest, AgentPermissionResponse, AgentRewindMode, AgentStreamEvent,
     AgentTimelineItem,
@@ -472,13 +472,9 @@ async fn a_turn_ends_as_opencode_ended_it() {
         (&steered["text"], &steered["delivery"]),
         (&json!("and this"), &json!("steer"))
     );
-    for (text, refused) in [
-        ("and this", false),
-        ("/review it", true),
-        ("/compact", true),
-    ] {
-        let input = ClaudePromptInput::Text(text.to_owned());
-        assert_eq!(session.refuses_steer(&input).await, refused, "{text}");
+    for command in ["/review it", "/compact"] {
+        let refused = session.steer(command).await.unwrap_err();
+        assert!(matches!(refused, ClaudeError::CannotSteer { .. }));
     }
     session.interrupt(false).await.unwrap();
     assert!(session.can_stop_runtime(), "the turn is over");

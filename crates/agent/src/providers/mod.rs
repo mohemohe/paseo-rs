@@ -21,7 +21,9 @@ mod stream;
 mod turn_metrics;
 
 pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};
-pub use codex::{CodexAgentSession, discover_codex_catalog};
+pub use codex::{
+    CodexAgentSession, discover_codex_catalog, list_codex_commands, refresh_codex_prompts,
+};
 pub use import::{
     ImportListOptions, ImportableSession, ImportedSession, archive_native_session,
     list_importable_sessions, read_importable_session, session_import_needs_cli,

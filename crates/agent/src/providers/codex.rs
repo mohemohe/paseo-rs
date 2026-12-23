@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use paseo_protocol::{
@@ -21,23 +21,25 @@ use crate::session::ClaudeProcessState;
 
 use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, compaction_item, default_provider_capabilities,
-    drain_into_buffer, extract_prompt_parts, mode_changed, new_id, permission_event,
-    permission_is_allow, permission_updated_input, reasoning_item, timeline_event, todo_item,
-    tool_call_item, turn_canceled, turn_completed, turn_failed, turn_started,
+    drain_into_buffer, mode_changed, new_id, permission_event, permission_is_allow,
+    permission_updated_input, reasoning_item, timeline_event, todo_item, tool_call_item,
+    turn_canceled, turn_completed, turn_failed, turn_started,
 };
-use super::manifest::CODEX_MODES;
+use super::manifest::{CODEX_MODES, ResolvedProviderConfig};
 use super::session::{
     ObservedAccountUsage, ProviderCatalogData, ProviderLaunchSpec, wrapped_command,
 };
-use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{StreamedText, assistant_chunk};
 
+mod commands;
 pub(super) mod import;
 mod rate_limit_usage;
 mod rewind;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+const TURN_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_SQLITE_RETRIES: usize = 3;
 
 #[derive(Clone, Debug)]
@@ -50,6 +52,8 @@ struct CodexSharedState {
     process_state: ClaudeProcessState,
     thread_id: Option<String>,
     active_turn_id: Option<String>,
+    /// The turn that started last. A short one can be over before anyone looks.
+    started_turn_id: Option<String>,
     model: Option<String>,
     /// The model Codex opened the thread with, used while no model is chosen.
     thread_model: Option<String>,
@@ -62,6 +66,51 @@ struct CodexSharedState {
     pending_permissions: HashMap<String, PendingCodexRequest>,
     texts: StreamedText,
     images: Option<ProviderImageStore>,
+    commands: Vec<AgentSlashCommand>,
+}
+
+/// Where the skills and commands of a session come from.
+struct CommandSource {
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    goals: bool,
+    updates: mpsc::UnboundedSender<Vec<AgentSlashCommand>>,
+}
+
+impl CommandSource {
+    async fn skills(&self, rpc: &JsonRpcProcess) -> Option<Vec<commands::Skill>> {
+        let params = json!({ "cwds": [self.cwd.to_string_lossy()] });
+        let answer = rpc.request("skills/list", params, CONTROL_TIMEOUT).await;
+        answer.ok().map(|answer| commands::skills(&answer))
+    }
+
+    /// The skills come from Codex, the rest is known without it.
+    fn list(&self, skills: &[commands::Skill]) -> Vec<AgentSlashCommand> {
+        let mut all = commands::list(skills, self.goals);
+        commands::read_prompts(&mut all, self.home.as_deref());
+        all
+    }
+}
+
+/// Reads the skills without keeping the session open for it.
+fn refresh_commands(
+    source: &Arc<CommandSource>,
+    rpc: &Weak<JsonRpcProcess>,
+    shared: &Arc<Mutex<CodexSharedState>>,
+) {
+    let (source, rpc, shared) = (source.clone(), rpc.clone(), shared.clone());
+    tokio::spawn(async move {
+        let Some(rpc) = rpc.upgrade() else { return };
+        if let Some(skills) = source.skills(&rpc).await {
+            let all = source.list(&skills);
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commands
+                .clone_from(&all);
+            let _ = source.updates.send(all);
+        }
+    });
 }
 
 /// Live Codex app-server agent session.
@@ -78,16 +127,36 @@ pub struct CodexAgentSession {
     /// What a fork of the thread is opened with.
     fork: Value,
     has_rollback: bool,
+    commands: Arc<CommandSource>,
+    command_updates: Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>>,
+    /// Holds back what Codex reports while something else goes first.
+    reports: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CodexAgentSession {
     pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
         let executable = super::manifest::locate_executable(&spec.executable, &spec.env)?;
-        let (executable, args) = wrapped_command(&spec.launch_wrap, executable, &spec.args);
-        let (rpc, mut incoming_rx, user_agent) =
-            spawn_and_initialize(&spec.provider_id, &executable, &args, &spec.cwd, &spec.env)
-                .await?;
+        let args = cli_args(&spec.args);
+        let goals = has_goals(&executable, args, &spec.env).await;
+        let (executable, args) = wrapped_command(&spec.launch_wrap, executable, args);
+        let flags: &[&str] = if goals { &["--enable", "goals"] } else { &[] };
+        let (rpc, mut incoming_rx, user_agent) = spawn_and_initialize(
+            &spec.provider_id,
+            &executable,
+            &args,
+            flags,
+            &spec.cwd,
+            &spec.env,
+        )
+        .await?;
         let rpc = Arc::new(rpc);
+        let (updates, command_updates) = mpsc::unbounded_channel();
+        let commands = Arc::new(CommandSource {
+            cwd: spec.cwd.clone(),
+            home: super::import::codex_home(&spec.env),
+            goals,
+            updates,
+        });
 
         let mode_id = spec.mode_id.clone().or_else(|| {
             spec.resume_session_id
@@ -196,6 +265,7 @@ impl CodexAgentSession {
             },
             thread_id: Some(thread_id),
             active_turn_id: None,
+            started_turn_id: None,
             model: spec.model.clone(),
             thread_model: response["model"].as_str().map(str::to_owned),
             thinking_option_id: spec.thinking_option_id.clone(),
@@ -205,15 +275,23 @@ impl CodexAgentSession {
             pending_permissions: HashMap::new(),
             texts: StreamedText::default(),
             images: None,
+            commands: commands.list(&[]),
         }));
+        refresh_commands(&commands, &Arc::downgrade(&rpc), &shared);
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
         let provider_bg = spec.provider_id.clone();
         let (usage_tx, usage_rx) = mpsc::unbounded_channel();
+        let reports = Arc::new(tokio::sync::Mutex::new(()));
+        let (gate, source, weak_rpc) = (reports.clone(), commands.clone(), Arc::downgrade(&rpc));
         let bg_task = tokio::spawn(async move {
             while let Some(msg) = incoming_rx.recv().await {
+                let _turn = gate.lock().await;
                 match msg {
+                    JsonRpcIncoming::Notification { method, .. } if method == "skills/changed" => {
+                        refresh_commands(&source, &weak_rpc, &shared_bg);
+                    }
                     JsonRpcIncoming::Notification { method, params }
                         if method == "account/rateLimits/updated" =>
                     {
@@ -262,6 +340,9 @@ impl CodexAgentSession {
             },
             fork,
             has_rollback: rewind::has_rollback(&user_agent),
+            commands,
+            command_updates: Some(command_updates),
+            reports,
         })
     }
 
@@ -326,17 +407,14 @@ impl CodexAgentSession {
                 st.plan_mode,
             )
         };
-        let (text, images) = extract_prompt_parts(&input);
-        let mut items = Vec::new();
-        if !text.is_empty() {
-            items.push(json!({ "type": "text", "text": text }));
+        match commands::own_command(&input) {
+            Some(("compact", _)) => return self.compact(&thread_id).await,
+            Some(("goal", args)) if self.commands.goals => {
+                return Ok(self.answer_goal(&thread_id, args).await);
+            }
+            _ => {}
         }
-        for (mime_type, data) in images {
-            items.push(json!({
-                "type": "image",
-                "url": format!("data:{mime_type};base64,{data}"),
-            }));
-        }
+        let (items, _) = self.input_items(&input).await;
         let mut params = json!({ "threadId": thread_id, "input": items });
         if let Some(mode_id) = &mode_id {
             let (approval_policy, sandbox_type, approvals_reviewer) = map_codex_mode(mode_id);
@@ -368,7 +446,7 @@ impl CodexAgentSession {
 
         let res = self
             .rpc
-            .request("turn/start", params, Duration::from_secs(90))
+            .request("turn/start", params, TURN_TIMEOUT)
             .await
             .map_err(|e| ClaudeError::Unsupported {
                 feature: "turn/start",
@@ -387,6 +465,149 @@ impl CodexAgentSession {
             };
         }
         Ok(turn_id)
+    }
+
+    /// What Codex takes for the prompt, and whether that can only start a turn.
+    async fn input_items(&self, input: &ClaudePromptInput) -> (Vec<Value>, bool) {
+        let skills = async |input: &ClaudePromptInput| {
+            if !commands::may_name_skill(input) {
+                return Vec::new();
+            }
+            self.commands.skills(&self.rpc).await.unwrap_or_default()
+        };
+        if let Some((name, args)) = commands::command(input)
+            && let Some(home) = &self.commands.home
+            && let Some(file) = commands::prompt_file(home, name)
+            && let Ok(markdown) = tokio::fs::read_to_string(file).await
+        {
+            let skills = skills(&ClaudePromptInput::Text(args.to_owned())).await;
+            return (
+                commands::custom_prompt_items(&markdown, args, &skills),
+                true,
+            );
+        }
+        commands::input_items(input, &skills(input).await)
+    }
+
+    /// Codex compacts in a turn of its own.
+    async fn compact(&self, thread_id: &str) -> Result<String, ClaudeError> {
+        let refused = |reason: String| ClaudeError::Unsupported {
+            feature: "compact",
+            reason,
+        };
+        let state = || self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state().started_turn_id = None;
+        let params = json!({ "threadId": thread_id });
+        self.rpc
+            .request("thread/compact/start", params, TURN_TIMEOUT)
+            .await
+            .map_err(|error| refused(format!("Failed to compact context: {error}")))?;
+        let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
+        loop {
+            if let Some(turn) = state().started_turn_id.clone() {
+                return Ok(turn);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(refused("Codex did not start to compact".to_owned()));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Answers `/goal` in a turn without Codex. The goal runs turns of its own after it.
+    async fn answer_goal(&self, thread_id: &str, args: &str) -> String {
+        let _reports = self.reports.lock().await;
+        let text = self.set_goal(thread_id, args).await;
+        let turn = new_id();
+        for event in [
+            turn_started(&self.provider_id, Some(turn.clone())),
+            timeline_event(&self.provider_id, assistant_message(text)),
+            turn_completed(&self.provider_id, Some(turn.clone())),
+        ] {
+            let _ = self.events_tx.send(event);
+        }
+        turn
+    }
+
+    /// Changes the goal of the thread, and says what happened.
+    async fn set_goal(&self, thread_id: &str, args: &str) -> String {
+        let (method, params, done) = match commands::goal(args) {
+            commands::Goal::Usage => {
+                return "Usage: /goal <objective>|pause|resume|clear\n\n".to_owned();
+            }
+            commands::Goal::Set(objective) => (
+                "thread/goal/set",
+                json!({ "objective": objective, "status": "active" }),
+                format!("Goal set: {objective}"),
+            ),
+            commands::Goal::Pause => (
+                "thread/goal/set",
+                json!({ "status": "paused" }),
+                "Goal paused.".to_owned(),
+            ),
+            commands::Goal::Resume => (
+                "thread/goal/set",
+                json!({ "status": "active" }),
+                "Goal resumed.".to_owned(),
+            ),
+            commands::Goal::Clear => ("thread/goal/clear", json!({}), "Goal cleared.".to_owned()),
+        };
+        let mut params = params;
+        params["threadId"] = json!(thread_id);
+        let sent = self.rpc.request(method, params, CONTROL_TIMEOUT).await;
+        let text = sent.map_or_else(|error| format!("Failed to update goal: {error}"), |_| done);
+        format!("{text}\n\n")
+    }
+
+    /// Whether the prompt is a command that Paseo runs itself.
+    pub fn is_own_command(&self, input: &ClaudePromptInput) -> bool {
+        match commands::own_command(input) {
+            Some(("goal", _)) => self.commands.goals,
+            command => command.is_some(),
+        }
+    }
+
+    /// Whether the prompt is a command that leaves the running turn alone.
+    pub fn runs_beside_turn(&self, input: &ClaudePromptInput) -> bool {
+        self.commands.goals && matches!(commands::own_command(input), Some(("goal", _)))
+    }
+
+    /// Adds the prompt to the running turn. Codex reads skills only when a turn starts.
+    pub async fn steer(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        let cannot = |reason: &str| ClaudeError::CannotSteer {
+            reason: reason.to_owned(),
+        };
+        let (thread_id, turn_id) = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (st.thread_id.clone(), st.active_turn_id.clone())
+        };
+        let (Some(thread_id), Some(turn_id)) = (thread_id, turn_id) else {
+            return Err(cannot("Codex has no active turn"));
+        };
+        if self.runs_beside_turn(&input)
+            && let Some((_, args)) = commands::own_command(&input)
+        {
+            let text = self.set_goal(&thread_id, args).await;
+            let answer = timeline_event(&self.provider_id, assistant_message(text));
+            let _ = self.events_tx.send(answer);
+            return Ok(new_id());
+        }
+        let command = commands::own_command(&input);
+        let (items, starts_turn) = self.input_items(&input).await;
+        if starts_turn || matches!(command, Some(("compact", _))) {
+            return Err(cannot("Codex runs this command in a turn of its own"));
+        }
+        let params = json!({ "threadId": thread_id, "expectedTurnId": turn_id, "input": items });
+        match self.rpc.request("turn/steer", params, TURN_TIMEOUT).await {
+            Ok(_) => Ok(new_id()),
+            Err(error) if refuses_steer(&error) => Err(ClaudeError::CannotSteer {
+                reason: error.message,
+            }),
+            Err(error) => Err(ClaudeError::Unsupported {
+                feature: "turn/steer",
+                reason: error.message,
+            }),
+        }
     }
 
     pub fn set_image_store(&mut self, store: ProviderImageStore) {
@@ -491,7 +712,14 @@ impl CodexAgentSession {
     }
 
     pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
-        Vec::new()
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.commands.clone()
+    }
+
+    pub fn take_command_updates(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>> {
+        self.command_updates.take()
     }
 
     pub fn can_stop_runtime(&self) -> bool {
@@ -566,7 +794,7 @@ pub async fn discover_codex_catalog(
     let cwd = std::env::temp_dir();
 
     let (rpc, mut incoming_rx, _) =
-        spawn_and_initialize(provider_id, &executable, args, &cwd, env).await?;
+        spawn_and_initialize(provider_id, &executable, args, &[], &cwd, env).await?;
     let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
 
     let mut models = Vec::new();
@@ -617,11 +845,80 @@ pub async fn discover_codex_catalog(
     })
 }
 
+/// The commands a session in `cwd` would offer.
+pub async fn list_codex_commands(
+    provider: &ResolvedProviderConfig,
+    cwd: &std::path::Path,
+) -> Result<Vec<AgentSlashCommand>, String> {
+    let (id, env) = (&provider.id, &provider.env);
+    let program = provider
+        .program()
+        .ok_or_else(|| format!("Provider '{id}' has empty command"))?;
+    let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
+    let args = cli_args(provider.args());
+    let source = CommandSource {
+        cwd: cwd.to_owned(),
+        home: super::import::codex_home(env),
+        goals: has_goals(&executable, args, env).await,
+        updates: mpsc::unbounded_channel().0,
+    };
+    let (rpc, mut incoming, _) = spawn_and_initialize(id, &executable, args, &[], cwd, env).await?;
+    let drain = tokio::spawn(async move { while incoming.recv().await.is_some() {} });
+    let skills = source.skills(&rpc).await;
+    rpc.close().await;
+    drain.abort();
+    Ok(source.list(&skills.unwrap_or_default()))
+}
+
+/// Reads the custom prompts again, which Codex does not report when they change.
+pub fn refresh_codex_prompts(
+    provider: &ResolvedProviderConfig,
+    commands: &mut Vec<AgentSlashCommand>,
+) {
+    let home = super::import::codex_home(&provider.env);
+    commands::read_prompts(commands, home.as_deref());
+}
+
+/// A configured command names the CLI, with or without the subcommand.
+fn cli_args(args: &[String]) -> &[String] {
+    match args {
+        [cli @ .., last] if last == "app-server" => cli,
+        _ => args,
+    }
+}
+
+async fn has_goals(
+    executable: &std::path::Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> bool {
+    let version = super::manifest::probe_cli_version(executable, args, env).await;
+    version.is_ok_and(|version| commands::has_goals(&version))
+}
+
+/// Whether Codex turned the prompt down before it reached the turn (upstream
+/// `isDefinitiveCodexSteerRejection`).
+fn refuses_steer(error: &JsonRpcError) -> bool {
+    let kind = error.data.as_ref().map(|data| &data["codexErrorInfo"]);
+    let message = error.message.as_str();
+    match error.code {
+        Some(-32601) => true,
+        Some(-32600) => {
+            kind.is_some_and(|kind| kind["activeTurnNotSteerable"].is_object())
+                || message == "no active turn to steer"
+                || message.starts_with("expected active turn id `")
+                || message == "active turn uses a different output schema"
+        }
+        _ => false,
+    }
+}
+
 /// Starts an app-server. Its user agent names its version.
 async fn spawn_and_initialize(
     provider_id: &str,
     executable: &std::path::Path,
     args: &[String],
+    flags: &[&str],
     cwd: &std::path::Path,
     env: &BTreeMap<String, String>,
 ) -> Result<
@@ -632,11 +929,9 @@ async fn spawn_and_initialize(
     ),
     String,
 > {
-    // A configured command names the CLI, with or without the subcommand.
-    let mut args = args.to_vec();
-    if args.last().is_none_or(|arg| arg != "app-server") {
-        args.push("app-server".to_owned());
-    }
+    let mut args = cli_args(args).to_vec();
+    args.push("app-server".to_owned());
+    args.extend(flags.iter().map(|flag| (*flag).to_owned()));
     let mut last_err = String::new();
     for attempt in 1..=MAX_SQLITE_RETRIES {
         let (rpc, incoming_rx) = JsonRpcProcess::spawn(provider_id, executable, &args, cwd, env)?;
@@ -904,6 +1199,13 @@ fn handle_codex_notification(
     shared: &Arc<Mutex<CodexSharedState>>,
     tx: &mpsc::UnboundedSender<AgentStreamEvent>,
 ) {
+    // The threads of subagents report here too.
+    if let Some(thread) = params["threadId"].as_str() {
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if st.thread_id.as_deref().is_some_and(|own| own != thread) {
+            return;
+        }
+    }
     match method {
         "turn/started" => {
             let turn_id = params
@@ -914,6 +1216,7 @@ fn handle_codex_notification(
             {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                 st.active_turn_id.clone_from(&turn_id);
+                st.started_turn_id.clone_from(&turn_id);
                 st.process_state = ClaudeProcessState::InTurn {
                     session_id: st.thread_id.clone(),
                 };

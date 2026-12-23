@@ -10,10 +10,13 @@ use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 
 use super::common::{
-    assistant_message, timeline_event, turn_canceled, turn_completed, turn_failed,
+    assistant_message, extract_prompt_parts, new_id, timeline_event, turn_canceled, turn_completed,
+    turn_failed,
 };
 use super::stdio_rpc::JsonlRpcProcess;
 use super::turn_metrics::{Tokens, TurnMeter, session_metrics};
+use crate::error::ClaudeError;
+use crate::prompt::ClaudePromptInput;
 
 /// The clock of the events, in Unix milliseconds.
 pub(super) fn now_ms() -> f64 {
@@ -175,6 +178,44 @@ pub(super) fn is_slash_command(text: &str) -> bool {
                 .filter(|_| !rest.starts_with(char::is_whitespace))
         })
         .is_some_and(|name| !name.contains('/'))
+}
+
+/// The command that sends a prompt, and whether the prompt names a command.
+pub(super) fn prompt_command(kind: &str, input: &ClaudePromptInput) -> (Value, bool) {
+    let (text, images) = extract_prompt_parts(input);
+    let named = is_slash_command(&text);
+    let mut command = json!({ "type": kind, "message": text });
+    if !images.is_empty() {
+        let images = images.into_iter().map(
+            |(mime_type, data)| json!({ "type": "image", "mimeType": mime_type, "data": data }),
+        );
+        command["images"] = images.collect();
+    }
+    (command, named)
+}
+
+/// Adds a prompt to the running turn. Commands run in a turn of their own.
+pub(super) async fn steer(
+    rpc: &JsonlRpcProcess,
+    input: &ClaudePromptInput,
+    timeout: Duration,
+) -> Result<String, ClaudeError> {
+    let (command, named) = prompt_command("steer", input);
+    if named {
+        return Err(ClaudeError::CannotSteer {
+            reason: "Commands cannot join a running turn".to_owned(),
+        });
+    }
+    match rpc.request(command, timeout).await {
+        Ok(_) => Ok(new_id()),
+        Err(error) if error.message == "Unknown command: steer" => Err(ClaudeError::CannotSteer {
+            reason: error.message,
+        }),
+        Err(error) => Err(ClaudeError::Unsupported {
+            feature: "steer",
+            reason: error.message,
+        }),
+    }
 }
 
 /// The end of a turn whose messages are `messages`.

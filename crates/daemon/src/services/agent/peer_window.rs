@@ -8,6 +8,9 @@ pub(super) struct PeerWindows {
     quiet: Duration,
     maximum: Duration,
     active: HashMap<String, Window>,
+    /// The messages of each recipient that the user sent on with "Send now". They may replace a
+    /// turn that they cannot join, whoever wrote them.
+    sent_now: HashMap<String, HashSet<Utf16Text>>,
     closed: bool,
 }
 
@@ -23,6 +26,7 @@ impl Default for PeerWindows {
             quiet: Duration::from_secs(2),
             maximum: Duration::from_secs(10),
             active: HashMap::new(),
+            sent_now: HashMap::new(),
             closed: false,
         }
     }
@@ -69,6 +73,32 @@ impl PeerWindows {
                 self.cancel(id);
             }
         }
+    }
+
+    /// `queued` is everything the recipient still has. Other messages were withdrawn.
+    pub(super) fn send_now(
+        &mut self,
+        id: &str,
+        rows: &[PersistedQueuedMessage],
+        queued: &[PersistedQueuedMessage],
+    ) {
+        let sent = self.sent_now.entry(id.to_owned()).or_default();
+        sent.retain(|message| queued.iter().any(|row| row.id == *message));
+        sent.extend(rows.iter().map(|row| row.id.clone()));
+    }
+
+    /// Whether the user sent one of the messages on. The next dispatch does not ask again.
+    pub(super) fn take_sent_now(&mut self, id: &str, messages: &[Utf16Text]) -> bool {
+        let Some(sent) = self.sent_now.get_mut(id) else {
+            return false;
+        };
+        let known = sent.len();
+        sent.retain(|message| !messages.contains(message));
+        let taken = sent.len() < known;
+        if sent.is_empty() {
+            self.sent_now.remove(id);
+        }
+        taken
     }
 
     pub(super) fn cancel(&mut self, id: &str) {
