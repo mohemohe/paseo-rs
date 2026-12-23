@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use paseo_agent::providers::{
     AcpAgentSession, AcpFlavor, CodexAgentSession, MuseAgentSession, OmpAgentSession,
-    OpenCodeAgentSession, PiAgentSession, ProviderKind, ProviderLaunchSpec, ProviderOverrideInput,
+    PiAgentSession, ProviderKind, ProviderLaunchSpec, ProviderOverrideInput, ProviderSession,
     StoredPrompt, archive_native_session, resolve_provider_registry,
 };
 use paseo_agent::{ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome, ProviderImageStore};
-use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
+use paseo_protocol::{AgentRewindMode, AgentStreamEvent, AgentTimelineItem};
 use serde_json::{Value, json};
 
 fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -401,7 +401,7 @@ import json, os, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if "--version" in sys.argv:
-    print(os.environ.get("FAKE_OPENCODE_VERSION", "1.2.3"))
+    print("1.2.3")
     sys.exit()
 
 class Handler(BaseHTTPRequestHandler):
@@ -443,7 +443,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
     let mut servers = mcp_servers();
     // Paseo's own tools are not worth failing the agent for.
     servers.insert("paseo".to_owned(), paseo.clone());
-    let mut session = OpenCodeAgentSession::start(opencode(servers))
+    let mut session = ProviderSession::start_non_claude(opencode(servers))
         .await
         .unwrap();
     session.close().await.unwrap();
@@ -471,22 +471,20 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
         "broken".to_owned(),
         json!({"type": "stdio", "command": "x"}),
     )]);
-    let error = OpenCodeAgentSession::start(opencode(broken.clone())).await;
+    let error = ProviderSession::start_non_claude(opencode(broken.clone())).await;
     assert_eq!(
         error.err().unwrap(),
         "Failed to add OpenCode MCP server 'broken': refused"
     );
-    let mut shared = opencode(broken.clone());
+    let mut shared = opencode(broken);
     shared
         .env
         .insert("OPENCODE_SERVER_URL".into(), "http://127.0.0.1:1".into());
-    let error = OpenCodeAgentSession::start(shared).await.err().unwrap();
+    let error = ProviderSession::start_non_claude(shared)
+        .await
+        .err()
+        .unwrap();
     assert!(error.contains("shared server"), "{error}");
-    let mut v2 = opencode(broken);
-    v2.env
-        .insert("FAKE_OPENCODE_VERSION".into(), "2.0.0".into());
-    let error = OpenCodeAgentSession::start(v2).await.err().unwrap();
-    assert!(error.contains("OpenCode 2"), "{error}");
 }
 
 #[tokio::test]
@@ -646,6 +644,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_POST(self):
+        # Closing with the body unread resets the connection.
+        self.rfile.read(int(self.headers["Content-Length"]))
         self.answer({"id": "root"})
     def do_GET(self):
         url = urlparse(self.path)
@@ -662,7 +662,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
 "#,
     );
     let start = spec("opencode", ProviderKind::OpenCode, script, &[], dir.path());
-    let mut session = OpenCodeAgentSession::start(start).await.unwrap();
+    let mut session = ProviderSession::start_non_claude(start).await.unwrap();
     assert!(session.confirm_can_stop_runtime().await);
     for name in ["busy", "terminal"] {
         let file = dir.path().join(name);
@@ -1176,12 +1176,13 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
         &[],
         dir.path(),
     );
-    let mut session = OpenCodeAgentSession::start(s).await.unwrap();
+    let mut session = ProviderSession::start_non_claude(s).await.unwrap();
     assert!(session.capabilities().supports_rewind_both);
-    let prompts = session.stored_prompts().await.unwrap();
+    let prompts = session.stored_prompts().await.unwrap().unwrap();
     assert_eq!(prompts, stored(&[("m1", "one"), ("m3", "two"), ("m4", "")]));
-    assert_eq!(session.rewind("m3").await, at_target("ses_1"));
-    let prompts = session.stored_prompts().await.unwrap();
+    let rewound = session.rewind("m3", AgentRewindMode::Both).await;
+    assert_eq!(rewound, at_target("ses_1"));
+    let prompts = session.stored_prompts().await.unwrap().unwrap();
     assert_eq!(prompts, stored(&[("m1", "one")]));
     session.close().await.unwrap();
 

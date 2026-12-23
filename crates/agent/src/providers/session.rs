@@ -25,7 +25,8 @@ use super::common::rewrite_event_provider;
 use super::manifest::ProviderKind;
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
-use super::opencode::OpenCodeAgentSession;
+use super::opencode::v2::OpenCodeV2Session;
+use super::opencode::{OpenCodeAgentSession, Server as OpenCodeServer};
 use super::plugin::PluginAgentSession;
 
 /// Resolved launch specification for any non-Claude provider session.
@@ -129,6 +130,7 @@ pub enum ProviderSession {
     Codex(CodexAgentSession),
     Acp(AcpAgentSession),
     OpenCode(OpenCodeAgentSession),
+    OpenCode2(OpenCodeV2Session),
     Pi(PiAgentSession),
     Omp(OmpAgentSession),
     Muse(MuseAgentSession),
@@ -160,7 +162,14 @@ impl ProviderSession {
             ProviderKind::GenericAcp => Ok(Self::Acp(
                 AcpAgentSession::start(spec, AcpFlavor::Generic).await?,
             )),
-            ProviderKind::OpenCode => Ok(Self::OpenCode(OpenCodeAgentSession::start(spec).await?)),
+            ProviderKind::OpenCode => {
+                let server = OpenCodeServer::for_session(&spec).await?;
+                Ok(if server.is_v2() {
+                    Self::OpenCode2(OpenCodeV2Session::start(spec, server).await?)
+                } else {
+                    Self::OpenCode(OpenCodeAgentSession::start(spec, server).await?)
+                })
+            }
             ProviderKind::Pi => Ok(Self::Pi(PiAgentSession::start(spec).await?)),
             ProviderKind::Omp => Ok(Self::Omp(OmpAgentSession::start(spec).await?)),
             ProviderKind::Muse => Ok(Self::Muse(MuseAgentSession::start(spec).await?)),
@@ -178,6 +187,7 @@ impl ProviderSession {
             Self::Codex(s) => s.provider_id(),
             Self::Acp(s) => s.provider_id(),
             Self::OpenCode(s) => s.provider_id(),
+            Self::OpenCode2(s) => s.provider_id(),
             Self::Pi(s) => s.provider_id(),
             Self::Omp(s) => s.provider_id(),
             Self::Muse(s) => s.provider_id(),
@@ -209,6 +219,7 @@ impl ProviderSession {
             Self::Codex(s) => s.process_state(),
             Self::Acp(s) => s.process_state(),
             Self::OpenCode(s) => s.process_state(),
+            Self::OpenCode2(s) => s.process_state(),
             Self::Pi(s) => s.process_state(),
             Self::Omp(s) => s.process_state(),
             Self::Muse(s) => s.process_state(),
@@ -222,6 +233,7 @@ impl ProviderSession {
             Self::Codex(s) => s.session_id(),
             Self::Acp(s) => s.session_id(),
             Self::OpenCode(s) => s.session_id(),
+            Self::OpenCode2(s) => s.session_id(),
             Self::Pi(s) => s.session_id(),
             Self::Omp(s) => s.session_id(),
             Self::Muse(s) => s.session_id(),
@@ -255,6 +267,7 @@ impl ProviderSession {
             Self::Codex(s) => s.capabilities(),
             Self::Acp(s) => s.capabilities(),
             Self::OpenCode(s) => s.capabilities(),
+            Self::OpenCode2(s) => s.capabilities(),
             Self::Pi(s) => s.capabilities(),
             Self::Omp(s) => s.capabilities(),
             Self::Muse(s) => s.capabilities(),
@@ -268,6 +281,7 @@ impl ProviderSession {
             Self::Codex(s) => s.received_event_count(),
             Self::Acp(s) => s.received_event_count(),
             Self::OpenCode(s) => s.received_event_count(),
+            Self::OpenCode2(s) => s.received_event_count(),
             Self::Pi(s) => s.received_event_count(),
             Self::Omp(s) => s.received_event_count(),
             Self::Muse(s) => s.received_event_count(),
@@ -291,6 +305,7 @@ impl ProviderSession {
             Self::Codex(s) => s.try_next_event(),
             Self::Acp(s) => s.try_next_event(),
             Self::OpenCode(s) => s.try_next_event(),
+            Self::OpenCode2(s) => s.try_next_event(),
             Self::Pi(s) => s.try_next_event(),
             Self::Omp(s) => s.try_next_event(),
             Self::Muse(s) => s.try_next_event(),
@@ -314,6 +329,7 @@ impl ProviderSession {
             Self::Codex(s) => s.next_event().await,
             Self::Acp(s) => s.next_event().await,
             Self::OpenCode(s) => s.next_event().await,
+            Self::OpenCode2(s) => s.next_event().await,
             Self::Pi(s) => s.next_event().await,
             Self::Omp(s) => s.next_event().await,
             Self::Muse(s) => s.next_event().await,
@@ -327,6 +343,7 @@ impl ProviderSession {
             Self::Codex(s) => s.send_prompt(input).await,
             Self::Acp(s) => s.send_prompt(input).await,
             Self::OpenCode(s) => s.send_prompt(input).await,
+            Self::OpenCode2(s) => s.send_prompt(input).await,
             Self::Pi(s) => s.send_prompt(input).await,
             Self::Omp(s) => s.send_prompt(input).await,
             Self::Muse(s) => s.send_prompt(input).await,
@@ -338,6 +355,15 @@ impl ProviderSession {
         match self {
             Self::Claude { inner, .. } => inner.current_permission_mode_id(),
             _ => None,
+        }
+    }
+
+    /// Whether this prompt cannot join the running turn although the provider steers. It then
+    /// replaces the turn.
+    pub async fn refuses_steer(&self, input: &ClaudePromptInput) -> bool {
+        match self {
+            Self::OpenCode2(session) => session.refuses_steer(input).await,
+            _ => false,
         }
     }
 
@@ -367,6 +393,7 @@ impl ProviderSession {
                     .map(|_| uuid::Uuid::new_v4().to_string())
             }
             Self::Plugin(s) => s.steer(input).await,
+            Self::OpenCode2(s) => s.steer(input).await,
             _ => Err(ClaudeError::Unsupported {
                 feature: "steer",
                 reason: format!(
@@ -386,6 +413,7 @@ impl ProviderSession {
             Self::Codex(s) => s.interrupt().await,
             Self::Acp(s) => s.interrupt().await,
             Self::OpenCode(s) => s.interrupt().await,
+            Self::OpenCode2(s) => s.interrupt().await,
             Self::Pi(s) => s.interrupt().await,
             Self::Omp(s) => s.interrupt().await,
             Self::Muse(s) => s.interrupt().await,
@@ -403,6 +431,7 @@ impl ProviderSession {
             Self::Codex(s) => s.respond_permission(request_id, response).await,
             Self::Acp(s) => s.respond_permission(request_id, response).await,
             Self::OpenCode(s) => s.respond_permission(request_id, response).await,
+            Self::OpenCode2(s) => s.respond_permission(request_id, response).await,
             Self::Pi(s) => s.respond_permission(request_id, response).await,
             Self::Omp(s) => s.respond_permission(request_id, response).await,
             Self::Muse(s) => s.respond_permission(request_id, response).await,
@@ -419,6 +448,7 @@ impl ProviderSession {
             Self::Codex(s) => s.set_mode(mode_id).await,
             Self::Acp(s) => s.set_mode(mode_id).await,
             Self::OpenCode(s) => s.set_mode(mode_id).await,
+            Self::OpenCode2(s) => s.set_mode(mode_id).await,
             Self::Muse(s) => s.set_mode(mode_id).await,
             Self::Plugin(s) => s.set_mode(mode_id).await,
             Self::Omp(s) => s.set_mode(mode_id).await,
@@ -432,6 +462,7 @@ impl ProviderSession {
             Self::Codex(s) => s.set_model(model).await,
             Self::Acp(s) => s.set_model(model).await,
             Self::OpenCode(s) => s.set_model(model).await,
+            Self::OpenCode2(s) => s.set_model(model).await,
             Self::Pi(s) => s.set_model(model).await,
             Self::Omp(s) => s.set_model(model).await,
             Self::Muse(s) => s.set_model(model).await,
@@ -444,6 +475,7 @@ impl ProviderSession {
             Self::Codex(s) => s.set_thinking(thinking).await,
             Self::Acp(s) => s.set_thinking(thinking).await,
             Self::OpenCode(s) => s.set_thinking(thinking).await,
+            Self::OpenCode2(s) => s.set_thinking(thinking).await,
             Self::Pi(s) => s.set_thinking(thinking).await,
             Self::Omp(s) => s.set_thinking(thinking).await,
             Self::Muse(s) => s.set_thinking(thinking).await,
@@ -470,6 +502,7 @@ impl ProviderSession {
             Self::Codex(s) => s.list_commands(),
             Self::Acp(s) => s.list_commands(),
             Self::OpenCode(s) => s.list_commands(),
+            Self::OpenCode2(s) => s.list_commands(),
             Self::Pi(s) => s.list_commands(),
             Self::Omp(s) => s.list_commands(),
             Self::Muse(s) => s.list_commands(),
@@ -491,6 +524,7 @@ impl ProviderSession {
             Self::Codex(s) => s.can_stop_runtime(),
             Self::Acp(s) => s.can_stop_runtime(),
             Self::OpenCode(s) => s.can_stop_runtime(),
+            Self::OpenCode2(s) => s.can_stop_runtime(),
             Self::Pi(s) => s.can_stop_runtime(),
             Self::Omp(s) => s.can_stop_runtime(),
             Self::Muse(s) => s.can_stop_runtime(),
@@ -503,6 +537,7 @@ impl ProviderSession {
         match self {
             Self::Codex(s) => s.confirm_can_stop_runtime().await,
             Self::OpenCode(s) => s.confirm_can_stop_runtime().await,
+            Self::OpenCode2(s) => s.confirm_can_stop_runtime().await,
             Self::Pi(s) => s.confirm_can_stop_runtime().await,
             Self::Omp(s) => s.confirm_can_stop_runtime().await,
             Self::Plugin(s) => s.confirm_can_stop_runtime().await,
@@ -540,6 +575,7 @@ impl ProviderSession {
             Self::Claude { inner, .. } => inner.set_image_store(store),
             Self::Codex(s) => s.set_image_store(store),
             Self::OpenCode(s) => s.set_image_store(store),
+            Self::OpenCode2(s) => s.set_image_store(store),
             Self::Pi(s) => s.set_image_store(store),
             Self::Omp(s) => s.set_image_store(store),
             _ => {}
@@ -582,6 +618,10 @@ impl ProviderSession {
             Self::Pi(s) if mode == AgentRewindMode::Conversation => s.rewind(message_id).await,
             Self::Omp(s) if mode == AgentRewindMode::Conversation => s.rewind(message_id).await,
             Self::OpenCode(s) if mode == AgentRewindMode::Both => s.rewind(message_id).await,
+            Self::OpenCode2(s) if mode != AgentRewindMode::Files => {
+                let files = mode == AgentRewindMode::Both;
+                s.rewind(message_id, files).await
+            }
             _ => crate::rewind::ClaudeRewindOutcome::NotApplied(format!(
                 "Provider '{}' does not support rewind",
                 self.provider_id()
@@ -594,6 +634,7 @@ impl ProviderSession {
         Some(match self {
             Self::Codex(s) => s.stored_prompts().await,
             Self::OpenCode(s) => s.stored_prompts().await,
+            Self::OpenCode2(s) => s.stored_prompts().await,
             Self::Pi(s) => s.stored_prompts().await,
             Self::Omp(s) => s.stored_prompts().await,
             _ => return None,
@@ -627,6 +668,7 @@ impl ProviderSession {
             Self::Codex(s) => s.close().await,
             Self::Acp(s) => s.close().await,
             Self::OpenCode(s) => s.close().await,
+            Self::OpenCode2(s) => s.close().await,
             Self::Pi(s) => s.close().await,
             Self::Omp(s) => s.close().await,
             Self::Muse(s) => s.close().await,

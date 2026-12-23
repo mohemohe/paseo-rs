@@ -76,6 +76,19 @@ pub(crate) fn content_text(content: &Value, separator: &str) -> String {
     }
 }
 
+/// The row of a message that Pi, OMP or one of their extensions added.
+pub(crate) fn custom_message(message: &Value, text: String, call_id: String) -> AgentTimelineItem {
+    let name = message["customType"].as_str().map(str::trim);
+    let name = name.filter(|name| !name.is_empty());
+    let name = name.unwrap_or("custom-message").to_owned();
+    let detail = ToolCallDetail::PlainText {
+        label: None,
+        text: Some(text),
+        icon: None,
+    };
+    tool_call_item(call_id, name, ToolCallStatus::Completed, detail, None)
+}
+
 #[derive(Default)]
 struct ContentBlock {
     chunks: Vec<(bool, String)>,

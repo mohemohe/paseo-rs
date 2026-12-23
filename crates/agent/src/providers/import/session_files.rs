@@ -17,7 +17,8 @@ use super::super::common::{
     tool_call_item,
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
-use super::super::stream::{content_text, tool_result_text};
+use super::super::omp::custom;
+use super::super::stream::{content_text, custom_message, tool_result_text};
 use super::super::turn_metrics::ReplayedTurns;
 use super::*;
 use crate::provider_image::{Image, MAX_BYTES};
@@ -569,6 +570,7 @@ impl Images<'_> {
 
 struct Replay<'a> {
     provider: &'a str,
+    omp: bool,
     images: &'a Images<'a>,
     turns: ReplayedTurns,
     rows: Vec<SessionHistoryEntry>,
@@ -692,13 +694,16 @@ impl Replay<'_> {
                 self.push(tool_call_item(id, "bash".into(), status, detail, None));
             }
             "custom" if message["display"] != false => {
+                let id = format!("{}-custom-{}", self.provider, self.rows.len() + 1);
+                if self.omp {
+                    if let Some(item) = custom::read(message, id) {
+                        self.push(item);
+                    }
+                    return;
+                }
                 let text = content_text(content, "\n\n");
                 if !text.is_empty() {
-                    let name = message["customType"].as_str().unwrap_or("custom");
-                    let id = format!("{}-custom-{}", self.provider, self.rows.len() + 1);
-                    let detail = map_tool_detail(name, &Value::Null, Some(&text));
-                    let status = ToolCallStatus::Completed;
-                    self.push(tool_call_item(id, name.to_owned(), status, detail, None));
+                    self.push(custom_message(message, text, id));
                 }
             }
             _ => {}
@@ -714,6 +719,7 @@ fn history(
 ) -> Vec<SessionHistoryEntry> {
     let mut replay = Replay {
         provider,
+        omp,
         images,
         turns: ReplayedTurns::new(omp),
         rows: Vec::new(),

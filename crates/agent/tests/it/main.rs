@@ -7,6 +7,8 @@ mod discovery;
 mod fake_mcp;
 mod fake_upstream_shapes;
 mod login_shell;
+#[cfg(unix)]
+mod opencode_v2;
 mod plugin_provider;
 #[cfg(unix)]
 mod provider_import;

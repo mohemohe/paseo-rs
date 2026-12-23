@@ -8755,7 +8755,7 @@ async fn dispatch_direct_prompt(
     session_mode: Option<&str>,
     mut before_dispatch: Option<DispatchBoundary>,
 ) -> Result<DispatchedDirectPrompt, String> {
-    let DirectDelivery::Client(behavior) = delivery else {
+    let DirectDelivery::Client(mut behavior) = delivery else {
         // Check again inside the actor. Another send may have won admission.
         if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
             return Err(format!("Agent {agent_id} already has an active run"));
@@ -8784,6 +8784,12 @@ async fn dispatch_direct_prompt(
     config::apply_message_mode(&inner, agent_id, session, session_mode).await?;
     wait_for_dispatch_boundary(&mut before_dispatch).await?;
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    if behavior == AgentActiveTurnBehavior::Steer
+        && in_turn
+        && session.refuses_steer(&prompt.to_claude()).await
+    {
+        behavior = AgentActiveTurnBehavior::Interrupt;
+    }
     if !(behavior == AgentActiveTurnBehavior::Steer && in_turn) {
         provider_switch::attach_handoff(&inner, agent_id, prompt).await;
     }
@@ -10106,6 +10112,13 @@ async fn flush_agent_queue(
                 return QueueFlushOutcome::Owned;
             }
             urgency = None;
+        }
+        if urgency == Some(QueuedMessageUrgency::Steer)
+            && session
+                .refuses_steer(&prompt::combine(&mut submitted))
+                .await
+        {
+            urgency = Some(QueuedMessageUrgency::Interrupt);
         }
         if urgency != Some(QueuedMessageUrgency::Steer) {
             provider_switch::attach_handoff(&inner, agent_id, &mut submitted[0]).await;

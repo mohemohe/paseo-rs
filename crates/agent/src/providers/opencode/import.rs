@@ -15,35 +15,15 @@ use crate::provider_image::Image;
 const MIN_DIRECTORY_WINDOW: usize = 50;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
 
-struct Server {
-    target: HttpTarget,
-    child: Option<Child>,
+async fn open(provider: &ResolvedProviderConfig, cwd: &Path) -> Result<Server, String> {
+    Server::open(&provider.id, &provider.command, &provider.env, cwd, &[]).await
 }
 
-impl Server {
-    /// `None` for OpenCode 2, whose session API differs.
-    async fn open(provider: &ResolvedProviderConfig, cwd: &Path) -> Result<Option<Self>, String> {
-        let (target, version, child) =
-            resolve_server(&provider.id, &provider.command, &provider.env, cwd, &[]).await?;
-        let server = Self { target, child };
-        if version == OpenCodeApiVersion::V2 {
-            server.close().await;
-            return Ok(None);
-        }
-        Ok(Some(server))
-    }
-
-    async fn get(&self, path: &str) -> Result<Value, String> {
-        self.target
-            .request_json("GET", path, None, HISTORY_TIMEOUT)
-            .await
-    }
-
-    async fn close(self) {
-        if let Some(mut child) = self.child {
-            let _ = child.kill().await;
-        }
-    }
+async fn get(server: &Server, path: &str) -> Result<Value, String> {
+    let target = &server.target;
+    target
+        .request_json("GET", path, None, HISTORY_TIMEOUT)
+        .await
 }
 
 pub(crate) async fn list(
@@ -54,19 +34,22 @@ pub(crate) async fn list(
     let directory = cwd
         .filter(|path| path.is_dir())
         .map_or_else(std::env::temp_dir, Path::to_path_buf);
-    let Some(server) = Server::open(provider, &directory).await? else {
-        return Ok(Vec::new());
+    let window = scan_window(options, MIN_DIRECTORY_WINDOW);
+    let server = open(provider, &directory).await?;
+    let sessions = if server.is_v2() {
+        v2::history::sessions(&server, options.cwd.as_deref(), window).await
+    } else {
+        let mut path = format!("/experimental/session?archived=true&roots=true&limit={window}");
+        if let Some(cwd) = &options.cwd {
+            path.push_str(&format!("&directory={}", url_encode(cwd)));
+        }
+        get(&server, &path).await.map(|sessions| match sessions {
+            Value::Array(sessions) => sessions,
+            _ => Vec::new(),
+        })
     };
-    let mut path = format!(
-        "/experimental/session?archived=true&roots=true&limit={}",
-        scan_window(options, MIN_DIRECTORY_WINDOW)
-    );
-    if let Some(cwd) = &options.cwd {
-        path.push_str(&format!("&directory={}", url_encode(cwd)));
-    }
-    let sessions = server.get(&path).await;
     server.close().await;
-    let sessions =
+    let mut sessions =
         sessions.map_err(|error| format!("Failed to list OpenCode sessions: {error}"))?;
     let time = |session: &Value| {
         session["time"]["updated"]
@@ -74,14 +57,16 @@ pub(crate) async fn list(
             .or_else(|| session["time"]["created"].as_i64())
             .unwrap_or(0)
     };
-    let mut sessions: Vec<&Value> = sessions.as_array().into_iter().flatten().collect();
     sessions.sort_by_key(|session| std::cmp::Reverse(time(session)));
     Ok(sessions
-        .into_iter()
+        .iter()
         .filter_map(|session| {
+            let directory = session["directory"]
+                .as_str()
+                .or_else(|| session["location"]["directory"].as_str())?;
             Some(ImportableSession {
                 handle: session["id"].as_str()?.to_owned(),
-                cwd: session["directory"].as_str()?.to_owned(),
+                cwd: directory.to_owned(),
                 title: text(&session["title"]),
                 first_prompt_preview: None,
                 last_prompt_preview: None,
@@ -99,14 +84,18 @@ pub(crate) async fn read(
     cwd: &Path,
     images: Option<&ProviderImageStore>,
 ) -> Result<ImportedSession, String> {
-    let Some(server) = Server::open(provider, cwd).await? else {
-        return Err("Importing OpenCode 2 sessions is not supported".to_owned());
-    };
+    let server = open(provider, cwd).await?;
+    if server.is_v2() {
+        let imported = v2::history::read(&server, handle, cwd, images).await;
+        server.close().await;
+        return imported
+            .map_err(|error| format!("Failed to load OpenCode session {handle}: {error}"));
+    }
     let path = format!("/session/{}", url_encode(handle));
     let query = format!("?directory={}", url_encode(&cwd.to_string_lossy()));
     let result = async {
-        let session = server.get(&format!("{path}{query}")).await?;
-        let messages = server.get(&format!("{path}/message{query}")).await?;
+        let session = get(&server, &format!("{path}{query}")).await?;
+        let messages = get(&server, &format!("{path}/message{query}")).await?;
         Ok::<_, String>((session, messages))
     }
     .await;
@@ -170,9 +159,12 @@ pub(crate) async fn archive(
     cwd: &Path,
     archived: bool,
 ) -> Result<(), String> {
-    let Some(server) = Server::open(provider, cwd).await? else {
+    let server = open(provider, cwd).await?;
+    // OpenCode 2 has no archive of its own.
+    if server.is_v2() {
+        server.close().await;
         return Ok(());
-    };
+    }
     // Zero marks a session that is not archived.
     let at = if archived {
         super::super::live_turn::now_ms() as u64

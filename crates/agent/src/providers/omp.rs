@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, ProviderBackgroundTask, SlashCommandKind,
+    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, ProviderBackgroundTask,
+    SlashCommandKind,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -37,11 +38,12 @@ use super::stream::ReplyStream;
 use super::turn_metrics::TurnMeter;
 
 mod approval;
+pub(super) mod custom;
 mod form;
 mod host_tools;
 mod html;
 mod jobs;
-mod questions;
+pub(super) mod questions;
 #[cfg(all(test, unix))]
 mod tests;
 mod watch;
@@ -1169,6 +1171,15 @@ fn handle_omp_event(
             if let Some(answer) = handle_ui(provider, ev, &mut st, tx) {
                 let ui_id = ev["id"].as_str().unwrap_or_default();
                 return Handled::Answer(extension_ui::response(ui_id, answer));
+            }
+        }
+        "message_end" if ev["message"]["role"] == "custom" => {
+            let id = format!("omp-custom-{}", new_id());
+            // Paseo shows the prompt of the user itself.
+            if let Some(item) = custom::read(&ev["message"], id)
+                && !matches!(item, AgentTimelineItem::UserMessage { .. })
+            {
+                let _ = tx.send(timeline_event(provider, item));
             }
         }
         "message_end" if ev["message"]["role"] == "assistant" => {

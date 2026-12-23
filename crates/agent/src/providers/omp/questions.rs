@@ -220,7 +220,10 @@ impl Ask {
 }
 
 /// The picked labels, and what the user typed after them (upstream `splitMultiSelectAnswer`).
-pub(super) fn split_answer(answer: &str, labels: &[String]) -> (Vec<String>, Option<String>) {
+pub(in super::super) fn split_answer(
+    answer: &str,
+    labels: &[String],
+) -> (Vec<String>, Option<String>) {
     let mut rest = answer;
     let mut selected: Vec<String> = Vec::new();
     while !rest.is_empty() {

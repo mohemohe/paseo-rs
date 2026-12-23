@@ -340,6 +340,141 @@ fn measure(turn: Turn, ended_at: Option<f64>) -> Vec<AgentMetric> {
     rows
 }
 
+/// What OpenCode 2 counted, with its thoughts as output.
+pub(super) fn opencode_tokens(tokens: &Value) -> Option<Tokens> {
+    let count = |value: &Value| number(value);
+    Some([
+        count(&tokens["input"])?,
+        count(&tokens["output"])? + count(&tokens["reasoning"])?,
+        count(&tokens["cache"]["read"])?,
+        count(&tokens["cache"]["write"])?,
+    ])
+}
+
+/// The metrics of an OpenCode 2 session, from its own totals.
+pub(super) fn opencode_session_metrics(
+    info: &Value,
+    last_reply: Option<Tokens>,
+) -> Vec<AgentMetric> {
+    let tokens = opencode_tokens(&info["tokens"]);
+    let cost = number(&info["cost"]).filter(|cost| *cost > 0.0);
+    let mut rows = Vec::new();
+    rows.extend(tokens.and_then(|[input, output, ..]| tokens_metric(input, output)));
+    rows.extend(last_reply.and_then(|tokens| cache_metric("Cache (last reply)", tokens)));
+    rows.extend(cost.map(|cost| metric("Cost", format_cost(cost))));
+    rows
+}
+
+/// The metrics of the turns in the messages of OpenCode 2, by the message each turn ends with
+/// (upstream `opencode/v2/metrics.ts`). Without `all`, only those of the last turn, however it
+/// ended.
+pub(super) fn opencode_turns(messages: &[Value], all: bool) -> HashMap<String, Vec<AgentMetric>> {
+    // Newer sessions mark where a turn ended, so a prompt can belong to the turn it steered.
+    // In older ones the next prompt ends a turn.
+    let marked = messages.iter().any(|message| message["type"] == "idle");
+    let mut turns = Vec::new();
+    let mut open: Option<(&Value, Vec<&Value>)> = None;
+    for message in messages {
+        match message["type"].as_str() {
+            Some("user" | "synthetic") if !marked || open.is_none() => {
+                turns.extend(open.take().map(|turn| (turn, None)));
+                open = Some((message, Vec::new()));
+            }
+            Some("assistant") => {
+                if let Some((_, steps)) = &mut open {
+                    steps.push(message);
+                }
+            }
+            Some("idle") => turns.extend(open.take().map(|turn| (turn, Some(message)))),
+            _ => {}
+        }
+    }
+    turns.extend(open.map(|turn| (turn, None)));
+    let skipped = if all {
+        0
+    } else {
+        turns.len().saturating_sub(1)
+    };
+    turns
+        .into_iter()
+        .skip(skipped)
+        .filter(|(_, end)| !all || !marked || end.is_some_and(|end| end["outcome"] == "succeeded"))
+        .filter_map(|((prompt, steps), end)| {
+            let id = end.or(steps.last().copied())?["id"].as_str()?;
+            Some((id.to_owned(), opencode_turn(prompt, &steps)?))
+        })
+        .collect()
+}
+
+fn opencode_turn(prompt: &Value, steps: &[&Value]) -> Option<Vec<AgentMetric>> {
+    let last = steps.last()?;
+    let ended_at = number(&last["time"]["completed"]);
+    let mut turn = Turn {
+        started_at: number(&prompt["time"]["created"]),
+        ..Turn::default()
+    };
+    for step in steps {
+        let time = &step["time"];
+        let (created, completed) = (number(&time["created"])?, number(&time["completed"])?);
+        let mut runs = Vec::new();
+        let mut recorded = true;
+        let parts = step["content"].as_array().into_iter().flatten();
+        for part in parts.filter(|part| part["type"] == "tool") {
+            let ran = number(&part["time"]["ran"]);
+            // A call whose input was wrong never ran.
+            if ran.is_none() && part["state"]["status"] == "error" {
+                continue;
+            }
+            let run = ran.zip(number(&part["time"]["completed"]));
+            match run.filter(|(ran, ended)| created <= *ran && ran <= ended && *ended <= completed)
+            {
+                Some(run) => runs.push(run),
+                None => recorded = false,
+            }
+        }
+        let model = &step["model"];
+        let name = model["providerID"].as_str().zip(model["id"].as_str());
+        let name = name.map(|(provider, id)| match model["variant"].as_str() {
+            Some(variant) => format!("{provider}/{id} ({variant})"),
+            None => format!("{provider}/{id}"),
+        });
+        turn.steps.push(Step {
+            model: name,
+            tokens: opencode_tokens(&step["tokens"]),
+            cost: number(&step["cost"]),
+            duration: (recorded && completed >= created)
+                .then(|| completed - created - covered(runs.clone())),
+            ttft: number(&time["firstToken"])
+                .filter(|first| created < *first && *first <= completed)
+                .map(|first| first - created),
+            ended_at: Some(completed),
+        });
+        turn.unrecorded_tools |= !recorded;
+        turn.tool_runs.extend(runs);
+    }
+    let mut rows = measure(turn, ended_at);
+    if let Some(speed) = rows.iter_mut().find(|row| row.label == "Speed") {
+        speed.label = "Whole turn".to_owned();
+    }
+    if let Some(rate) = response_rate(last) {
+        rows.insert(1.min(rows.len()), metric("Response", rate));
+    }
+    Some(rows)
+}
+
+/// How fast the last reply came once it began, which a step that ran tools does not tell.
+fn response_rate(step: &Value) -> Option<String> {
+    let mut parts = step["content"].as_array().into_iter().flatten();
+    if !step["error"].is_null() || parts.any(|part| part["type"] == "tool") {
+        return None;
+    }
+    let [_, output, ..] = opencode_tokens(&step["tokens"])?;
+    let time = &step["time"];
+    let elapsed = number(&time["streamed"])? - number(&time["firstToken"])?;
+    let rate = (output / (elapsed / 1000.0)).round();
+    (elapsed > 0.0 && rate > 0.0 && rate <= MAX_TOKENS_PER_SECOND).then(|| format!("~{rate} tok/s"))
+}
+
 /// The time the runs cover, counting overlapping runs once.
 fn covered(mut runs: Vec<(f64, f64)>) -> f64 {
     runs.sort_by(|left, right| left.0.total_cmp(&right.0));
@@ -419,6 +554,47 @@ mod tests {
         assert!(!turns.end().is_empty());
         turns.observe(&reply(4, "aborted"));
         assert!(turns.end().is_empty());
+    }
+
+    #[test]
+    fn opencode_steps_leave_out_the_time_of_their_tools() {
+        let step = |id: &str, at: u64, content: Value| {
+            json!({"id": id, "type": "assistant", "model": {"providerID": "p", "id": "m", "variant": "high"},
+                "content": content, "cost": 0.01,
+                "time": {"created": at, "firstToken": at + 500, "streamed": at + 1500, "completed": at + 2000},
+                "tokens": {"input": 10, "output": 40, "reasoning": 10, "cache": {"read": 30, "write": 0}}})
+        };
+        let tool = json!([{"type": "tool", "state": {"status": "completed"},
+            "time": {"created": 1000, "ran": 2000, "completed": 3000}}]);
+        let messages = [
+            json!({"id": "u1", "type": "user", "time": {"created": 1000}}),
+            step("a1", 1000, tool),
+            json!({"id": "u2", "type": "user", "time": {"created": 2000}}),
+            step("a2", 3000, json!([{"type": "text"}])),
+            json!({"id": "i1", "type": "idle", "outcome": "succeeded"}),
+            json!({"id": "u3", "type": "user", "time": {"created": 6000}}),
+            step("a3", 6000, json!([])),
+            json!({"id": "i2", "type": "idle", "outcome": "interrupted"}),
+        ];
+        let mut turns = opencode_turns(&messages, true);
+        assert_eq!(
+            pairs(turns.remove("i1").unwrap()),
+            [
+                pair("Model", "p/m (high)"),
+                pair("Response", "~50 tok/s"),
+                pair("Whole turn", "~33 tok/s"),
+                pair("Elapsed", "4.0s"),
+                pair("Model time", "3.0s"),
+                pair("Tool time", "1.0s"),
+                pair("Average TTFT", "0.5s"),
+                pair("Steps", "2"),
+                pair("Tokens", "20 ↑ · 100 ↓"),
+                pair("Cache", "75%"),
+                pair("Cost", "$0.020"),
+            ]
+        );
+        assert!(turns.is_empty(), "the interrupted turn");
+        assert!(opencode_turns(&messages, false).contains_key("i2"));
     }
 
     #[test]

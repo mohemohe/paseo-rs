@@ -39,6 +39,7 @@ pub use manifest::{
 };
 pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};
+pub use opencode::v2::OpenCodeV2Session;
 pub use opencode::{OpenCodeAgentSession, discover_opencode_catalog};
 pub use pi::{PiAgentSession, discover_pi_catalog, pi_agent_dir};
 pub use plugin::{
@@ -93,7 +94,7 @@ pub async fn discover_provider_catalog(
             .await
         }
         ProviderKind::OpenCode => {
-            discover_opencode_catalog(&provider.id, &provider.command, &provider.env).await
+            discover_opencode_catalog(&provider.id, &provider.command, &provider.env, cwd).await
         }
         ProviderKind::Pi => {
             discover_pi_catalog(&provider.id, &provider.command, &provider.env).await

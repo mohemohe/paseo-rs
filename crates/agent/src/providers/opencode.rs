@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use paseo_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
@@ -36,6 +36,7 @@ use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrap
 use super::stream::{StreamedText, assistant_chunk};
 
 pub(super) mod import;
+pub(super) mod v2;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -127,6 +128,8 @@ impl HttpTarget {
             }
             if !payload.is_empty() {
                 req.push_str("Content-Type: application/json\r\n");
+            }
+            if method != "GET" {
                 req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
             }
             req.push_str("\r\n");
@@ -154,31 +157,10 @@ impl HttpTarget {
                 .and_then(|s| s.parse::<u16>().ok())
                 .ok_or_else(|| format!("Malformed HTTP status line: {}", status_line.trim()))?;
 
-            let mut content_length: Option<usize> = None;
-            let mut chunked = false;
-            loop {
-                let mut line = String::new();
-                let n = reader
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if n == 0 || line == "\r\n" || line == "\n" {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim();
-                    if key == "content-length" {
-                        content_length = val.parse::<usize>().ok();
-                    } else if key == "transfer-encoding"
-                        && val.to_ascii_lowercase().contains("chunked")
-                    {
-                        chunked = true;
-                    }
-                }
-            }
-
-            let body_bytes = if chunked {
+            let (content_length, chunked) = read_headers(&mut reader).await?;
+            let body_bytes = if status == 204 {
+                Vec::new()
+            } else if chunked {
                 read_chunked_body(&mut reader).await?
             } else if let Some(len) = content_length {
                 let mut buf = vec![0u8; len];
@@ -203,7 +185,7 @@ impl HttpTarget {
             .map_err(|_| format!("OpenCode HTTP {method} {path} timed out"))?
     }
 
-    async fn connect_sse(&self, path: &str) -> Result<BufReader<TcpStream>, String> {
+    async fn connect_sse(&self, path: &str) -> Result<EventStream, String> {
         let addr = format!("{}:{}", self.host, self.port);
         let full_path = format!("{}{path}", self.base_path);
         let mut stream = TcpStream::connect(&addr)
@@ -236,17 +218,94 @@ impl HttpTarget {
         if status >= 400 {
             return Err(format!("OpenCode SSE {path} returned HTTP {status}"));
         }
+        let (_, chunked) = read_headers(&mut reader).await?;
+        Ok(EventStream {
+            reader,
+            chunked,
+            left: 0,
+        })
+    }
+}
+
+/// The length of the body, and whether it comes in chunks.
+async fn read_headers<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<(Option<usize>, bool), String> {
+    let (mut length, mut chunked) = (None, false);
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await;
+        if read.map_err(|e| e.to_string())? == 0 || line.trim_end().is_empty() {
+            return Ok((length, chunked));
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().ok();
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.to_ascii_lowercase().contains("chunked");
+        }
+    }
+}
+
+/// The server-sent events of a response.
+struct EventStream<R = BufReader<TcpStream>> {
+    reader: R,
+    chunked: bool,
+    /// What is left of the current chunk.
+    left: usize,
+}
+
+impl<R: AsyncBufReadExt + Unpin> EventStream<R> {
+    /// The next line with its end, or `None` when the stream ended. A chunk can end anywhere.
+    async fn line(&mut self) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
         loop {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| e.to_string())?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
+            if self.chunked && self.left == 0 {
+                let mut size = String::new();
+                while size.trim().is_empty() {
+                    size.clear();
+                    if self.reader.read_line(&mut size).await.ok()? == 0 {
+                        return None;
+                    }
+                }
+                let size = size.split(';').next()?.trim();
+                self.left = usize::from_str_radix(size, 16).ok().filter(|n| *n > 0)?;
+            }
+            let buffer = self.reader.fill_buf().await.ok()?;
+            if buffer.is_empty() {
+                return None;
+            }
+            let within = if self.chunked { self.left } else { usize::MAX };
+            let buffer = &buffer[..buffer.len().min(within)];
+            let end = buffer.iter().position(|byte| *byte == b'\n');
+            let taken = end.map_or(buffer.len(), |end| end + 1);
+            line.extend_from_slice(&buffer[..taken]);
+            self.reader.consume(taken);
+            self.left = self.left.saturating_sub(taken);
+            if end.is_some() {
+                return Some(line);
             }
         }
-        Ok(reader)
+    }
+
+    /// The next event, or `None` when the stream ended or was quiet for `idle`.
+    async fn next(&mut self, idle: Duration) -> Option<Value> {
+        let mut data = String::new();
+        loop {
+            let line = tokio::time::timeout(idle, self.line()).await.ok()??;
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some(rest) = line.strip_prefix("data:") {
+                data.push_str(rest.trim_start());
+                data.push('\n');
+            } else if line.is_empty()
+                && let Ok(event) = serde_json::from_str(std::mem::take(&mut data).trim())
+            {
+                return Some(event);
+            }
+        }
     }
 }
 
@@ -279,84 +338,177 @@ async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result
     Ok(out)
 }
 
-async fn resolve_server(
-    provider_id: &str,
-    command: &[String],
-    env: &BTreeMap<String, String>,
-    cwd: &std::path::Path,
-    wrap: &[String],
-) -> Result<(HttpTarget, OpenCodeApiVersion, Option<Child>), String> {
-    let password = env
-        .get("OPENCODE_SERVER_PASSWORD")
-        .cloned()
-        .or_else(|| std::env::var("OPENCODE_SERVER_PASSWORD").ok());
+/// An OpenCode server, which only stops with the session when Paseo started it.
+pub(super) struct Server {
+    target: HttpTarget,
+    version: OpenCodeApiVersion,
+    child: Option<Child>,
+}
 
-    if let Some(url) = env
-        .get("OPENCODE_SERVER_URL")
-        .cloned()
-        .or_else(|| std::env::var("OPENCODE_SERVER_URL").ok())
-        .filter(|u| !u.trim().is_empty())
-    {
-        if !wrap.is_empty() {
-            return Err(format!(
-                "Provider '{provider_id}' cannot run a session behind a launch wrap: OPENCODE_SERVER_URL names a server that is already running"
-            ));
-        }
-        let target = HttpTarget::from_url(url.trim(), password.as_deref())?;
-        let api_version = detect_api_version_from_server(&target).await;
-        return Ok((target, api_version, None));
+/// The first of the variables that is set for the provider or the daemon.
+fn server_env(env: &BTreeMap<String, String>, keys: [&str; 2]) -> Option<String> {
+    let value = |key: &str| env.get(key).cloned().or_else(|| std::env::var(key).ok());
+    keys.into_iter()
+        .filter_map(value)
+        .find(|value| !value.trim().is_empty())
+}
+
+impl Server {
+    pub(super) async fn for_session(spec: &ProviderLaunchSpec) -> Result<Self, String> {
+        let mut command = vec![spec.executable.to_string_lossy().into_owned()];
+        command.extend(spec.args.clone());
+        let id = &spec.provider_id;
+        Self::open(id, &command, &spec.env, &spec.cwd, &spec.launch_wrap).await
     }
 
-    let program = command
-        .first()
-        .ok_or_else(|| format!("Provider '{provider_id}' has empty command"))?;
-    let args = command.get(1..).unwrap_or(&[]);
-    let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
-    let api_version = match super::manifest::probe_cli_version(&executable, args, env).await {
-        Ok(line) if line.contains(" 2.") || line.starts_with("2.") || line.starts_with("v2.") => {
-            OpenCodeApiVersion::V2
+    async fn open(
+        provider_id: &str,
+        command: &[String],
+        env: &BTreeMap<String, String>,
+        cwd: &std::path::Path,
+        wrap: &[String],
+    ) -> Result<Self, String> {
+        let password = server_env(
+            env,
+            ["PASEO_OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_PASSWORD"],
+        );
+        if let Some(url) = server_env(env, ["PASEO_OPENCODE_SERVER_URL", "OPENCODE_SERVER_URL"]) {
+            if !wrap.is_empty() {
+                return Err(format!(
+                    "Provider '{provider_id}' cannot run a session behind a launch wrap: OPENCODE_SERVER_URL names a server that is already running"
+                ));
+            }
+            let target = HttpTarget::from_url(url.trim(), password.as_deref())?;
+            let version = detect_api_version(&target).await?;
+            return Ok(Self {
+                target,
+                version,
+                child: None,
+            });
         }
-        _ => OpenCodeApiVersion::V1,
-    };
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("Failed to allocate OpenCode port: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    drop(listener);
+        let program = command
+            .first()
+            .ok_or_else(|| format!("Provider '{provider_id}' has empty command"))?;
+        let args = command.get(1..).unwrap_or(&[]);
+        let executable = super::manifest::locate_executable(&PathBuf::from(program), env)?;
+        let probed = super::manifest::probe_cli_version(&executable, args, env).await;
+        let version = match probed.ok().as_deref().and_then(version_numbers) {
+            Some(numbers) => api_version(numbers)?,
+            None => OpenCodeApiVersion::V1,
+        };
 
-    let (executable, args) = wrapped_command(wrap, executable, args);
-    let mut cmd = Command::new(&executable);
-    crate::process::configure_background_command(&mut cmd);
-    cmd.args(args)
-        .args([
-            "serve",
-            "--hostname",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-        ])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_merged_env(&mut cmd, env);
+        let password = match version {
+            OpenCodeApiVersion::V1 => password,
+            OpenCodeApiVersion::V2 => Some(new_id()),
+        };
+        let (executable, args) = wrapped_command(wrap, executable, args);
+        let mut attempts = 3;
+        let (port, child) = loop {
+            let port = free_port().map_err(|e| format!("Failed to allocate OpenCode port: {e}"))?;
+            let mut cmd = Command::new(&executable);
+            crate::process::configure_background_command(&mut cmd);
+            cmd.args(&args)
+                .args([
+                    "serve",
+                    "--hostname",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                ])
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                // Nothing reads them, and a full pipe would stop the server.
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            apply_merged_env(&mut cmd, env);
+            if version == OpenCodeApiVersion::V2
+                && let Some(password) = &password
+            {
+                cmd.env("OPENCODE_PASSWORD", password);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to spawn OpenCode serve: {e}"))?;
+            attempts -= 1;
+            match wait_for_port(&mut child, port).await? {
+                None => break (port, child),
+                // Something else may have taken the port.
+                Some(_) if attempts > 0 => {}
+                Some(status) => {
+                    return Err(format!("OpenCode serve exited early with {status}"));
+                }
+            }
+        };
+        let url = format!("http://127.0.0.1:{port}");
+        let target = HttpTarget::from_url(&url, password.as_deref())?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn OpenCode serve: {e}"))?;
-    let url = format!("http://127.0.0.1:{port}");
-    let target = HttpTarget::from_url(&url, password.as_deref())?;
+        Ok(Self {
+            target,
+            version,
+            child: Some(child),
+        })
+    }
 
-    // Wait until the server accepts TCP connections.
+    /// Whether the server speaks the API of OpenCode 2.
+    pub(super) fn is_v2(&self) -> bool {
+        self.version == OpenCodeApiVersion::V2
+    }
+
+    async fn close(self) {
+        stop(self.child).await;
+    }
+}
+
+async fn stop(child: Option<Child>) {
+    if let Some(mut child) = child {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+}
+
+/// The version in a line such as `2.0.10` or `opencode v2.0.10-beta`.
+fn version_numbers(line: &str) -> Option<[u32; 3]> {
+    line.split_whitespace().find_map(|word| {
+        let mut numbers = word.trim_start_matches('v').splitn(3, '.').map(|part| {
+            let digits = part.split(|c: char| !c.is_ascii_digit()).next()?;
+            digits.parse().ok()
+        });
+        Some([numbers.next()??, numbers.next()??, numbers.next()??])
+    })
+}
+
+/// Earlier releases of OpenCode 2 have another API.
+fn api_version(numbers: [u32; 3]) -> Result<OpenCodeApiVersion, String> {
+    match numbers {
+        [..2, ..] => Ok(OpenCodeApiVersion::V1),
+        numbers if numbers < [2, 0, 10] => {
+            let [major, minor, patch] = numbers;
+            Err(format!(
+                "OpenCode {major}.{minor}.{patch} is not supported. Update to OpenCode 2.0.10 or later."
+            ))
+        }
+        _ => Ok(OpenCodeApiVersion::V2),
+    }
+}
+/// A port that nothing uses. The socket never listens: a process that another task forks holds it
+/// until its program runs, and would take the connections that are meant for the server.
+fn free_port() -> std::io::Result<u16> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+    Ok(socket.local_addr()?.port())
+}
+
+/// Waits until the server accepts connections, or returns how it exited.
+async fn wait_for_port(child: &mut Child, port: u16) -> Result<Option<ExitStatus>, String> {
     let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("OpenCode serve exited early with {status}"));
+            return Ok(Some(status));
         }
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            break;
+            return Ok(None);
         }
         if tokio::time::Instant::now() >= deadline {
             let _ = child.kill().await;
@@ -364,45 +516,27 @@ async fn resolve_server(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-
-    Ok((target, api_version, Some(child)))
 }
 
-async fn detect_api_version_from_server(target: &HttpTarget) -> OpenCodeApiVersion {
-    if let Ok(info) = target
-        .request_json("GET", "/server/info", None, Duration::from_secs(5))
+async fn detect_api_version(target: &HttpTarget) -> Result<OpenCodeApiVersion, String> {
+    let info = target
+        .request_json("GET", "/api/info", None, Duration::from_secs(5))
         .await
-        && info
-            .get("version")
-            .and_then(Value::as_str)
-            .is_some_and(|v| v.starts_with("2.") || v.starts_with("v2."))
-    {
-        return OpenCodeApiVersion::V2;
-    }
-    OpenCodeApiVersion::V1
+        .unwrap_or_default();
+    let numbers = info["version"].as_str().and_then(version_numbers);
+    numbers.map_or(Ok(OpenCodeApiVersion::V1), api_version)
 }
 
 /// Upstream `configureMcpServers`. OpenCode offers a server to every session of the directory, so
 /// only an OpenCode server of the agent's own takes them.
-async fn register_mcp_servers(
-    target: &HttpTarget,
-    api_version: OpenCodeApiVersion,
-    own_server: bool,
-    spec: &ProviderLaunchSpec,
-) -> Result<(), String> {
+async fn register_mcp_servers(server: &Server, spec: &ProviderLaunchSpec) -> Result<(), String> {
+    let target = &server.target;
     let path = format!("/mcp?directory={}", url_encode(&spec.cwd.to_string_lossy()));
+    if server.child.is_none() {
+        return refuse_mcp_servers(spec);
+    }
     for (name, config) in &spec.mcp_servers {
         let paseo = is_paseo_mcp(config);
-        if api_version == OpenCodeApiVersion::V2 || !own_server {
-            if paseo {
-                continue;
-            }
-            return Err(if own_server {
-                "MCP servers are not supported for OpenCode 2 yet".to_owned()
-            } else {
-                "MCP servers cannot be added to the shared server in OPENCODE_SERVER_URL".to_owned()
-            });
-        }
         let body = json!({ "name": name, "config": opencode_mcp_config(config) });
         let error = match target
             .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
@@ -431,6 +565,14 @@ async fn register_mcp_servers(
         eprintln!("OpenCode did not accept Paseo's MCP server: {error}");
     }
     Ok(())
+}
+
+/// A server that others use too must not offer them the MCP servers of the agent.
+fn refuse_mcp_servers(spec: &ProviderLaunchSpec) -> Result<(), String> {
+    if spec.mcp_servers.values().all(is_paseo_mcp) {
+        return Ok(());
+    }
+    Err("MCP servers cannot be added to the shared server in OPENCODE_SERVER_URL".to_owned())
 }
 
 /// Upstream `toOpenCodeMcpConfig`.
@@ -477,7 +619,6 @@ pub struct OpenCodeAgentSession {
     provider_id: String,
     cwd: String,
     target: HttpTarget,
-    api_version: OpenCodeApiVersion,
     child: Mutex<Option<Child>>,
     shared: Arc<Mutex<OpenCodeSharedState>>,
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
@@ -488,18 +629,9 @@ pub struct OpenCodeAgentSession {
 }
 
 impl OpenCodeAgentSession {
-    pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
-        let mut command = vec![spec.executable.to_string_lossy().into_owned()];
-        command.extend(spec.args.clone());
-        let (target, api_version, child) = resolve_server(
-            &spec.provider_id,
-            &command,
-            &spec.env,
-            &spec.cwd,
-            &spec.launch_wrap,
-        )
-        .await?;
-        register_mcp_servers(&target, api_version, child.is_some(), &spec).await?;
+    pub(super) async fn start(spec: ProviderLaunchSpec, server: Server) -> Result<Self, String> {
+        register_mcp_servers(&server, &spec).await?;
+        let Server { target, child, .. } = server;
 
         let session_id = if let Some(resume_id) = spec.resume_session_id.as_deref() {
             target
@@ -508,25 +640,16 @@ impl OpenCodeAgentSession {
                 .map_err(|e| format!("OpenCode resume failed: {e}"))?;
             resume_id.to_owned()
         } else {
-            let body = match api_version {
-                OpenCodeApiVersion::V2 => json!({
-                    "location": { "directory": spec.cwd.to_string_lossy() },
-                    "agent": spec.mode_id.clone().unwrap_or_else(|| "build".to_owned()),
-                }),
-                OpenCodeApiVersion::V1 => json!({}),
-            };
             let path = format!(
                 "/session?directory={}",
                 url_encode(&spec.cwd.to_string_lossy())
             );
             let created = target
-                .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
+                .request_json("POST", &path, Some(&json!({})), HTTP_TIMEOUT)
                 .await
                 .map_err(|e| format!("OpenCode session create failed: {e}"))?;
-            created
-                .get("id")
-                .or_else(|| created.pointer("/data/id"))
-                .and_then(Value::as_str)
+            created["id"]
+                .as_str()
                 .map(str::to_owned)
                 .ok_or_else(|| "OpenCode session create response missing id".to_owned())?
         };
@@ -557,33 +680,11 @@ impl OpenCodeAgentSession {
         let cwd_enc = url_encode(&spec.cwd.to_string_lossy());
         let sse_task = tokio::spawn(async move {
             let sse_path = format!("/event?directory={cwd_enc}");
-            let Ok(mut reader) = target_sse.connect_sse(&sse_path).await else {
+            let Ok(mut events) = target_sse.connect_sse(&sse_path).await else {
                 return;
             };
-            let mut data_buf = String::new();
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                        if let Some(rest) = trimmed.strip_prefix("data:") {
-                            data_buf.push_str(rest.trim_start());
-                            data_buf.push('\n');
-                        } else if trimmed.is_empty() && !data_buf.is_empty() {
-                            let payload = std::mem::take(&mut data_buf);
-                            if let Ok(json_val) = serde_json::from_str::<Value>(payload.trim()) {
-                                handle_opencode_event(
-                                    &provider_sse,
-                                    &sid_sse,
-                                    &json_val,
-                                    &shared_sse,
-                                    &tx_sse,
-                                );
-                            }
-                        }
-                    }
-                }
+            while let Some(event) = events.next(Duration::MAX).await {
+                handle_opencode_event(&provider_sse, &sid_sse, &event, &shared_sse, &tx_sse);
             }
         });
 
@@ -591,7 +692,6 @@ impl OpenCodeAgentSession {
             provider_id: spec.provider_id,
             cwd: spec.cwd.to_string_lossy().into_owned(),
             target,
-            api_version,
             child: Mutex::new(child),
             shared,
             events_rx,
@@ -599,7 +699,7 @@ impl OpenCodeAgentSession {
             event_buf: VecDeque::new(),
             sse_task: Some(sse_task),
             capabilities: AgentCapabilityFlags {
-                supports_rewind_both: api_version == OpenCodeApiVersion::V1,
+                supports_rewind_both: true,
                 ..default_provider_capabilities()
             },
         })
@@ -708,10 +808,7 @@ impl OpenCodeAgentSession {
             .events_tx
             .send(turn_started(&self.provider_id, Some(turn_id.clone())));
 
-        let path = match self.api_version {
-            OpenCodeApiVersion::V2 => format!("/session/{session_id}/prompt"),
-            OpenCodeApiVersion::V1 => format!("/session/{session_id}/prompt_async"),
-        };
+        let path = format!("/session/{session_id}/prompt_async");
         if let Err(err) = self
             .target
             .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
@@ -738,10 +835,7 @@ impl OpenCodeAgentSession {
         let Some(session_id) = self.session_id() else {
             return Ok(ClaudeInterruptReceipt::default());
         };
-        let path = match self.api_version {
-            OpenCodeApiVersion::V2 => format!("/session/{session_id}/interrupt"),
-            OpenCodeApiVersion::V1 => format!("/session/{session_id}/abort"),
-        };
+        let path = format!("/session/{session_id}/abort");
         let _ = self
             .target
             .request_json("POST", &path, Some(&json!({})), Duration::from_secs(10))
@@ -763,16 +857,8 @@ impl OpenCodeAgentSession {
         } else {
             "reject"
         };
-        let (path, body) = match self.api_version {
-            OpenCodeApiVersion::V2 => (
-                format!("/permission/{request_id}/reply"),
-                json!({ "reply": reply }),
-            ),
-            OpenCodeApiVersion::V1 => (
-                format!("/session/{session_id}/permissions/{request_id}"),
-                json!({ "response": reply }),
-            ),
-        };
+        let path = format!("/session/{session_id}/permissions/{request_id}");
+        let body = json!({ "response": reply });
         self.target
             .request_json("POST", &path, Some(&body), HTTP_TIMEOUT)
             .await
@@ -819,11 +905,7 @@ impl OpenCodeAgentSession {
 
     /// Whether neither the session nor a subagent of it still works or keeps a terminal open.
     pub async fn confirm_can_stop_runtime(&self) -> bool {
-        // OpenCode 2 reports its work through other endpoints.
-        if !self.can_stop_runtime() || self.api_version == OpenCodeApiVersion::V2 {
-            return false;
-        }
-        self.family_is_idle().await.unwrap_or(false)
+        self.can_stop_runtime() && self.family_is_idle().await.unwrap_or(false)
     }
 
     /// `None` when the server does not answer as expected.
@@ -923,10 +1005,7 @@ impl OpenCodeAgentSession {
             task.abort();
         }
         let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        }
+        stop(child).await;
         Ok(())
     }
 
@@ -942,64 +1021,42 @@ pub async fn discover_opencode_catalog(
     provider_id: &str,
     command: &[String],
     env: &BTreeMap<String, String>,
+    cwd: Option<&std::path::Path>,
 ) -> Result<ProviderCatalogData, String> {
-    let cwd = std::env::temp_dir();
-    let (target, api_version, mut child) =
-        resolve_server(provider_id, command, env, &cwd, &[]).await?;
-    let result = async {
-        match api_version {
-            OpenCodeApiVersion::V2 => {
-                let models_res = target
-                    .request_json("GET", "/model", None, HTTP_TIMEOUT)
-                    .await?;
-                let agents_res = target
-                    .request_json("GET", "/agent", None, HTTP_TIMEOUT)
-                    .await
-                    .unwrap_or(Value::Null);
-                let models = parse_v2_models(provider_id, &models_res);
-                let modes = parse_agents_as_modes(&agents_res);
-                Ok::<ProviderCatalogData, String>(ProviderCatalogData {
-                    models,
-                    modes: if modes.is_empty() {
-                        OPENCODE_MODES.iter().map(|m| m.to_agent_mode()).collect()
-                    } else {
-                        modes
-                    },
-                    default_mode_id: None,
-                    error: None,
-                })
-            }
-            OpenCodeApiVersion::V1 => {
-                let providers_res = target
-                    .request_json("GET", "/provider", None, HTTP_TIMEOUT)
-                    .await?;
-                let agents_res = target
-                    .request_json("GET", "/agent", None, HTTP_TIMEOUT)
-                    .await
-                    .unwrap_or(Value::Null);
-                let models = parse_v1_models(provider_id, &providers_res);
-                let modes = parse_agents_as_modes(&agents_res);
-                Ok::<ProviderCatalogData, String>(ProviderCatalogData {
-                    models,
-                    modes: if modes.is_empty() {
-                        OPENCODE_MODES.iter().map(|m| m.to_agent_mode()).collect()
-                    } else {
-                        modes
-                    },
-                    default_mode_id: None,
-                    error: None,
-                })
-            }
-        }
-    }
-    .await;
+    // A workspace can have models and agents of its own.
+    let cwd = cwd
+        .filter(|cwd| cwd.is_dir())
+        .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+    let server = Server::open(provider_id, command, env, &cwd, &[]).await?;
+    let result = if server.is_v2() {
+        v2::catalog(provider_id, &server, &cwd).await
+    } else {
+        v1_catalog(provider_id, &server.target, &cwd).await
+    };
+    server.close().await;
+    let (models, modes) = result?;
+    let defaults = || OPENCODE_MODES.iter().map(|m| m.to_agent_mode()).collect();
+    Ok(ProviderCatalogData {
+        models,
+        modes: if modes.is_empty() { defaults() } else { modes },
+        default_mode_id: None,
+        error: None,
+    })
+}
 
-    if let Some(mut c) = child.take() {
-        let _ = c.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
-    }
-
-    result
+async fn v1_catalog(
+    provider_id: &str,
+    target: &HttpTarget,
+    cwd: &std::path::Path,
+) -> Result<(Vec<AgentModelDefinition>, Vec<AgentMode>), String> {
+    let query = format!("?directory={}", url_encode(&cwd.to_string_lossy()));
+    let get = async |path| {
+        let path = format!("{path}{query}");
+        target.request_json("GET", &path, None, HTTP_TIMEOUT).await
+    };
+    let models = parse_v1_models(provider_id, &get("/provider").await?);
+    let agents = get("/agent").await.unwrap_or_default();
+    Ok((models, parse_agents_as_modes(&agents)))
 }
 
 fn parse_v2_models(provider_id: &str, value: &Value) -> Vec<AgentModelDefinition> {

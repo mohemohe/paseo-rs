@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, SlashCommandKind, ToolCallDetail, ToolCallStatus,
+    AgentSlashCommand, AgentStreamEvent, SlashCommandKind,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -21,8 +21,7 @@ use crate::translator::ObservedUsageWindow;
 
 use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, default_provider_capabilities, drain_into_buffer,
-    extract_prompt_parts, new_id, timeline_event, tool_call_item, turn_canceled, turn_failed,
-    turn_started,
+    extract_prompt_parts, new_id, timeline_event, turn_canceled, turn_failed, turn_started,
 };
 use super::extension_file::ExtensionFile;
 use super::extension_ui::{self, Dialog};
@@ -32,7 +31,7 @@ use super::live_turn::{
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcError, JsonlRpcIncoming, JsonlRpcProcess};
-use super::stream::{ReplyStream, content_text};
+use super::stream::{ReplyStream, content_text, custom_message};
 use super::turn_metrics::TurnMeter;
 
 mod mcp;
@@ -960,20 +959,7 @@ fn handle_pi_event(
             let message = &ev["message"];
             let text = content_text(&message["content"], "\n\n");
             if !text.is_empty() {
-                let name = message["customType"].as_str().map(str::trim);
-                let name = name.filter(|name| !name.is_empty());
-                let detail = ToolCallDetail::PlainText {
-                    label: None,
-                    text: Some(text),
-                    icon: None,
-                };
-                let item = tool_call_item(
-                    format!("pi-custom-{}", new_id()),
-                    name.unwrap_or("custom-message").to_owned(),
-                    ToolCallStatus::Completed,
-                    detail,
-                    None,
-                );
+                let item = custom_message(message, text, format!("pi-custom-{}", new_id()));
                 let _ = tx.send(timeline_event(provider, item));
             }
         }
