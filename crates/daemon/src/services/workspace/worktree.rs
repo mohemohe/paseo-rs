@@ -1282,7 +1282,7 @@ impl SourceProject {
 const WORKTREE_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn run_git(cwd: &Path, args: &[&str]) -> io::Result<Output> {
-    crate::services::process::run_bounded_raw("git", args, cwd, WORKTREE_GIT_TIMEOUT)
+    crate::services::process::run_bounded_raw("git", args, cwd, None, WORKTREE_GIT_TIMEOUT)
 }
 
 pub(super) fn git_stdout(cwd: &Path, args: &[&str]) -> io::Result<String> {

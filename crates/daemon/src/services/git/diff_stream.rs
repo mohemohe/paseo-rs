@@ -233,6 +233,7 @@ impl GitRuntimeService {
             request.head,
             request.merge_base == Some(true),
             request.ignore_whitespace == Some(true),
+            request.highlight != Some(false),
         ])
         .to_string();
         let mut targets = self
@@ -406,6 +407,10 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         let other = git.diff_target(root.clone(), request(DiffEndpoint::Empty, None));
         assert!(!Arc::ptr_eq(&first, &other));
+        // Plain text is not the same as colored text.
+        let plain = git.diff_target(root.clone(), request(DiffEndpoint::Index, Some(false)));
+        assert!(!Arc::ptr_eq(&first, &plain));
+        drop(plain);
         // The last subscription to leave stops it.
         let gone = Arc::downgrade(&first);
         drop(first);

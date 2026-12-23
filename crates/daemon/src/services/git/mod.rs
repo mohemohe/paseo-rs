@@ -21,6 +21,7 @@ pub(crate) mod change_request;
 pub(crate) mod checkout_target;
 mod commit_message;
 mod diff;
+mod diff_highlight;
 mod diff_stream;
 pub(crate) mod forge;
 mod gitea;

@@ -9,6 +9,7 @@ use paseo_protocol::{
     DiffHunk, DiffLine, DiffLineType, DiffSubscribeRequestPayload, ParsedDiffFile,
 };
 
+use super::diff_highlight;
 use super::snapshot::{
     GitCli, GitFacts, branch_name_from_ref, resolve_best_comparison_base_ref, starts_binary,
 };
@@ -58,7 +59,12 @@ pub(super) fn get(
         &["rev-parse", "--show-toplevel"],
     )?;
     let git = GitCli::new(Path::new(root.trim_end_matches('\n')));
-    let files = collect_files(&git, &compare, snapshot_base, true)?;
+    let mut files = collect_files(&git, &compare, snapshot_base, true)?;
+    if fits_response(&files)? {
+        return Ok((files, None));
+    }
+    // The colors can take more room than the text.
+    diff_highlight::strip(&mut files);
     if fits_response(&files)? {
         Ok((files, None))
     } else {
@@ -140,13 +146,17 @@ fn collect_files(
     if compare.mode == CheckoutDiffMode::Base {
         revisions.push("HEAD");
     }
-    read_files(
+    let mut files = read_files(
         git,
         &revisions,
         compare.mode != CheckoutDiffMode::Base,
         compare.ignore_whitespace == Some(true),
         snapshot,
-    )
+    )?;
+    if snapshot {
+        diff_highlight::highlight(git, &mut files, revisions[0], revisions.get(1).copied());
+    }
+    Ok(files)
 }
 
 fn empty_tree(git: &GitCli) -> Result<String, String> {
@@ -207,7 +217,7 @@ pub(super) fn compare(
     let resolve = |endpoint: &DiffEndpoint| {
         let reference = match endpoint {
             DiffEndpoint::Empty => return Ok(empty.clone()),
-            DiffEndpoint::Index => return Ok(index_tree(&git).unwrap_or_default()),
+            DiffEndpoint::Index => return index_tree(&git).map_err(unknown),
             DiffEndpoint::Rev { rev } => rev.as_str(),
             DiffEndpoint::Worktree => "HEAD",
         };
@@ -249,7 +259,7 @@ pub(super) fn compare(
         (_, DiffEndpoint::Rev { .. }) => vec![from.as_str(), head_sha.as_str()],
         _ => vec![from.as_str()],
     };
-    let files = read_files(
+    let mut files = read_files(
         &git,
         &revisions,
         request.head == DiffEndpoint::Worktree,
@@ -257,6 +267,10 @@ pub(super) fn compare(
         true,
     )
     .map_err(unknown)?;
+    if request.highlight != Some(false) {
+        let head = (request.head != DiffEndpoint::Worktree).then_some(head_sha.as_str());
+        diff_highlight::highlight(&git, &mut files, &from, head);
+    }
     Ok(Comparison {
         base_sha,
         head_sha,
@@ -330,10 +344,10 @@ impl Drop for PrivateIndex {
     }
 }
 
-/// The tree the index would commit, `None` while it has conflicts.
-fn index_tree(git: &GitCli) -> Option<String> {
-    let index = PrivateIndex::new(git).ok()?;
-    git.with_index(&index.0).stdout(&["write-tree"])
+/// The tree the index would commit. It has none while there are conflicts.
+fn index_tree(git: &GitCli) -> Result<String, String> {
+    let index = PrivateIndex::new(git)?;
+    read(&git.with_index(&index.0), &["write-tree"]).map(|id| id.trim_end().to_owned())
 }
 
 const UNTRACKED: [&str; 4] = ["ls-files", "-z", "--others", "--exclude-standard"];
@@ -881,6 +895,98 @@ mod tests {
             .collect();
         assert_eq!(lines, ["one", "", "two", "three"]);
         assert_eq!(fs::read(dir.path().join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn lines_are_colored_as_in_the_whole_file_of_their_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let git = |args: &[&str]| assert!(run(args), "git {args:?}");
+        let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+        // The comment starts before the hunk, and ends in the new file only.
+        let filler = "x\n".repeat(8);
+        write("old.rs", &format!("/*\n{filler}fn a() {{}}\n{filler}*/\n"));
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        git(&["mv", "old.rs", "new.rs"]);
+        write(
+            "new.rs",
+            &format!("/**/\n{filler}fn b() {{}}\n{filler}*/\n"),
+        );
+        write("猫 é.rs", "fn c() {}\n");
+        let mut request = DiffSubscribeRequestPayload {
+            request_id: "r".into(),
+            cwd: String::new(),
+            base: DiffEndpoint::Rev { rev: "HEAD".into() },
+            head: DiffEndpoint::Worktree,
+            merge_base: None,
+            ignore_whitespace: None,
+            highlight: None,
+        };
+        let styles = |files: &[ParsedDiffFile]| -> Vec<_> {
+            files
+                .iter()
+                .flat_map(|file| &file.hunks)
+                .flat_map(|hunk| &hunk.lines)
+                .filter(|line| line.content.starts_with("fn "))
+                .map(|line| {
+                    let first = line.tokens.as_ref().map(|tokens| tokens[0].clone());
+                    first.map(|token| (token.text, token.style.0.unwrap_or_default()))
+                })
+                .collect()
+        };
+        let comment = Some(("fn a() {}".to_owned(), "comment".to_owned()));
+        let keyword = Some(("fn".to_owned(), "keyword".to_owned()));
+        let colored = [comment, keyword.clone(), keyword];
+        let files = compare(dir.path(), &request).unwrap().files;
+        assert_eq!(files[0].old_path.as_deref(), Some("old.rs"));
+        assert_eq!(styles(&files), colored);
+        request.highlight = Some(false);
+        let files = compare(dir.path(), &request).unwrap().files;
+        assert_eq!(styles(&files), [None, None, None]);
+        let older = CheckoutDiffCompare {
+            mode: CheckoutDiffMode::Uncommitted,
+            base_ref: None,
+            ignore_whitespace: None,
+        };
+        let cli = GitCli::new(dir.path());
+        let files = collect_files(&cli, &older, None, true).unwrap();
+        assert_eq!(styles(&files), colored);
+
+        // Two commits are read from Git alone.
+        git(&["add", "."]);
+        git(&["commit", "-qm", "second"]);
+        write("new.rs", "gone\n");
+        request.highlight = None;
+        request.base = DiffEndpoint::Rev {
+            rev: "HEAD~".into(),
+        };
+        request.head = DiffEndpoint::Rev { rev: "HEAD".into() };
+        let files = compare(dir.path(), &request).unwrap().files;
+        assert_eq!(styles(&files), colored);
+
+        // The index names no content while it has conflicts.
+        git(&["checkout", "-q", "-f", "-b", "side", "HEAD~"]);
+        write("old.rs", "side\n");
+        git(&["commit", "-qam", "side"]);
+        assert!(!run(&["merge", "-q", "main"]));
+        request.base = DiffEndpoint::Index;
+        request.head = DiffEndpoint::Worktree;
+        let error = compare(dir.path(), &request).unwrap_err();
+        assert_eq!(error.code, DiffErrorCode::Unknown);
+        assert!(error.message.contains("unmerged"), "{}", error.message);
     }
 
     #[test]

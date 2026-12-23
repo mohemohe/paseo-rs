@@ -24,6 +24,7 @@ license = "Apache-2.0"
 # Embed the browser tab as a native child webview on macOS.
 wry = { version = "0.58.2", features = ["devtools", "mac-proxy"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8", features = ["segmenter-dictionaries"] }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8", features = ["markdown", "mermaid", "math"] }
 boa_engine = "=0.22.0"
 oxc_allocator = "=0.161.0"

@@ -67,17 +67,18 @@ pub(crate) fn run_bounded<S: AsRef<OsStr>>(
     })
 }
 
-/// Runs `program` like [`run_bounded`] (no environment overrides, stdin
-/// closed) and returns its raw output.
+/// Runs `program` like [`run_bounded`] (no environment overrides) and returns
+/// its raw output.
 pub(crate) fn run_bounded_raw(
     program: &str,
     args: &[&str],
     cwd: &Path,
+    stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<Output> {
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd);
-    let output = run_bounded_capturing_output(&mut command, None, timeout)?;
+    let output = run_bounded_capturing_output(&mut command, stdin, timeout)?;
     Ok(Output {
         status: output.status,
         stdout: output.stdout,
@@ -93,7 +94,7 @@ pub(crate) struct BoundedProcessRunner {
 
 impl ProcessRunner for BoundedProcessRunner {
     fn run(&self, program: &str, args: &[&str], cwd: &Path) -> io::Result<Output> {
-        run_bounded_raw(program, args, cwd, self.timeout)
+        run_bounded_raw(program, args, cwd, None, self.timeout)
     }
 }
 

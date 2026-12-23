@@ -4882,6 +4882,7 @@ dependencies = [
  "pulldown-cmark",
  "rcgen",
  "regex",
+ "rune-highlights",
  "rustls",
  "rustls-pki-types",
  "serde",

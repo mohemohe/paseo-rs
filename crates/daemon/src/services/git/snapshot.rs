@@ -16,7 +16,7 @@ use paseo_core::workspace_provisioning::GitClient;
 use paseo_protocol::CheckoutBaseRefBranch;
 use paseo_protocol::RequiredNullable;
 
-use crate::services::process::{BoundedProcessRunner, CommandOutput, run_bounded};
+use crate::services::process::{BoundedProcessRunner, CommandOutput, run_bounded, run_bounded_raw};
 use crate::services::workspace::remote::parse_git_remote_location;
 use crate::services::workspace::worktree::{RefSnapshot, repository_default_base_ref};
 
@@ -164,6 +164,12 @@ impl GitCli {
             GIT_READ_TIMEOUT,
         )
         .ok()
+    }
+
+    /// Stdout of a successful command, as Git wrote it.
+    pub(super) fn bytes_with_input(&self, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+        let output = run_bounded_raw("git", args, &self.cwd, Some(input), GIT_READ_TIMEOUT).ok()?;
+        output.status.success().then_some(output.stdout)
     }
 
     /// Stdout of a successful command, trailing newline removed.
