@@ -681,17 +681,19 @@ impl OpenCodeAgentSession {
             images: None,
         }));
 
-        let target_sse = target.clone();
+        // The first prompt has to find the stream open, or its events are lost.
+        let sse_path = format!(
+            "/event?directory={}",
+            url_encode(&spec.cwd.to_string_lossy())
+        );
+        let mut events = tokio::time::timeout(HTTP_TIMEOUT, target.connect_sse(&sse_path))
+            .await
+            .map_err(|_| "OpenCode event stream timed out".to_owned())??;
         let shared_sse = shared.clone();
         let tx_sse = events_tx.clone();
         let provider_sse = spec.provider_id.clone();
         let sid_sse = session_id.clone();
-        let cwd_enc = url_encode(&spec.cwd.to_string_lossy());
         let sse_task = tokio::spawn(async move {
-            let sse_path = format!("/event?directory={cwd_enc}");
-            let Ok(mut events) = target_sse.connect_sse(&sse_path).await else {
-                return;
-            };
             while let Some(event) = events.next(Duration::MAX).await {
                 handle_opencode_event(&provider_sse, &sid_sse, &event, &shared_sse, &tx_sse);
             }
@@ -1025,10 +1027,8 @@ impl OpenCodeAgentSession {
         let prompts = messages.into_iter().filter_map(|message| {
             let info = &message["info"];
             let text = import::prompt_text(message);
-            let parts = message["parts"].as_array().into_iter().flatten();
-            // A prompt can be an image alone. OpenCode also adds messages of its own.
-            let written = !text.is_empty() || parts.into_iter().any(|part| part["type"] == "file");
-            (info["role"] == "user" && written).then_some(())?;
+            let sent = info["role"] == "user" && import::is_prompt(message, &text);
+            sent.then_some(())?;
             Some(StoredPrompt {
                 id: info["id"].as_str()?.to_owned(),
                 turn_id: None,

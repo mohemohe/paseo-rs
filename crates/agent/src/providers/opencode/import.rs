@@ -161,6 +161,13 @@ pub(super) fn prompt_text(message: &Value) -> String {
         .collect()
 }
 
+/// Whether the user sent the message. A prompt can be an image alone, and OpenCode adds messages
+/// of its own.
+pub(super) fn is_prompt(message: &Value, text: &str) -> bool {
+    let mut parts = message["parts"].as_array().into_iter().flatten();
+    !text.is_empty() || parts.any(|part| part["type"] == "file")
+}
+
 /// Moves the session in or out of OpenCode's own archive (upstream `setNativeSessionArchived`).
 pub(crate) async fn archive(
     provider: &ResolvedProviderConfig,
@@ -204,7 +211,7 @@ pub(super) fn history(
         let sent = timestamp(&info["time"]["created"]);
         if info["role"] == "user" {
             let prompt = prompt_text(message);
-            if !prompt.is_empty() {
+            if is_prompt(message, &prompt) {
                 let item = user_message(prompt, text(&info["id"]));
                 rows.push(SessionHistoryEntry::new(sent.clone(), item));
             }

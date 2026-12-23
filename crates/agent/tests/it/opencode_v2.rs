@@ -326,6 +326,8 @@ fn spec(dir: &Path) -> ProviderLaunchSpec {
         disallowed_tools: Vec::new(),
         tool_policy: None,
         launch_wrap: Vec::new(),
+        instruction_receipt: None,
+        plugin_instructions: false,
     }
 }
 

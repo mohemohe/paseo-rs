@@ -321,8 +321,11 @@ enum Mutation {
     Update(Option<String>, BTreeMap<String, String>),
     MarkUnread,
     Clear,
-    ClearAgent { live: bool },
-    Archive(String),
+    ClearAgent {
+        live: bool,
+    },
+    /// When, and the agent that asked for it.
+    Archive(String, Option<String>),
     Detach,
     Restore(String),
     RestoreBeforeWorkspaceActivation(String),
@@ -374,7 +377,7 @@ impl Mutation {
                 });
                 record.updated_at = next_updated_at(record);
             }
-            Self::Archive(stamp) if record.archived_at.as_option().is_none() => {
+            Self::Archive(stamp, _) if record.archived_at.as_option().is_none() => {
                 record.archived_at = StoredOptionalNullable::Value(stamp.clone());
                 if stamp > &record.updated_at {
                     record.updated_at.clone_from(stamp);
@@ -486,7 +489,7 @@ impl AgentService {
                 self.mutate_workspace_agent(
                     workspace_id,
                     &record.id,
-                    Mutation::Archive(archived_at.to_owned()),
+                    Mutation::Archive(archived_at.to_owned(), None),
                 )
                 .await?;
             }
@@ -600,7 +603,7 @@ impl AgentService {
         let inner = &self.inner;
         let storage = inner.storage.clone();
         let id = agent_id.to_owned();
-        let record = with_agent_database(inner.paseo_home.clone(), move |database| {
+        let (record, messages) = with_agent_database(inner.paseo_home.clone(), move |database| {
             let record = storage.get(&id).map_err(io_error_message)?;
             storage.begin_delete(&id);
             let result = (|| {
@@ -608,7 +611,7 @@ impl AgentService {
                 create_sqlite_timeline_backend(database)
                     .delete(&TimelineScope::root(id.clone()))
                     .map_err(|error| error.to_string())?;
-                create_sqlite_agent_message_queue_store(database)
+                let messages = create_sqlite_agent_message_queue_store(database)
                     .clear_recipient(&id)
                     .map_err(|error| error.to_string())?;
                 if record.is_some() {
@@ -616,7 +619,7 @@ impl AgentService {
                 } else {
                     storage.abandon_delete(&id);
                 }
-                Ok(record)
+                Ok((record, messages))
             })();
             if result.is_err() {
                 storage.abandon_delete(&id);
@@ -627,6 +630,7 @@ impl AgentService {
         let Some(record) = record else {
             return Ok(MutationOutcome::default());
         };
+        messaging::notify_undelivered(inner, &record, true, None, messages).await;
         note_agent_change(inner);
         broadcast_directory_update(inner, agent_id, None, None, None).await;
         if let Some(id) = record.workspace_id {
@@ -688,7 +692,7 @@ impl AgentService {
         // Disconnecting drops the join handle but must not interrupt teardown or publication.
         let service = self.clone();
         let id = agent_id.clone();
-        let result = tokio::spawn(async move { service.archive_tree(&id).await })
+        let result = tokio::spawn(async move { service.archive_tree(&id, None).await })
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result)
@@ -766,10 +770,14 @@ impl AgentService {
         .await;
     }
 
-    async fn archive_tree(&self, id: &str) -> Result<MutationOutcome, String> {
+    async fn archive_tree(
+        &self,
+        id: &str,
+        actor: Option<String>,
+    ) -> Result<MutationOutcome, String> {
         let stamp = iso8601_utc_now();
         let root = self
-            .mutate_agent(None, id, Mutation::Archive(stamp.clone()))
+            .mutate_agent(None, id, Mutation::Archive(stamp.clone(), actor.clone()))
             .await?;
         if !root.changed {
             return Ok(root);
@@ -796,7 +804,11 @@ impl AgentService {
                 {
                     self.mutate_agent(None, &child.id, Mutation::Detach).await?;
                 } else if self
-                    .mutate_agent(None, &child.id, Mutation::Archive(stamp.clone()))
+                    .mutate_agent(
+                        None,
+                        &child.id,
+                        Mutation::Archive(stamp.clone(), actor.clone()),
+                    )
                     .await?
                     .changed
                 {
@@ -807,8 +819,12 @@ impl AgentService {
         Ok(root)
     }
 
-    pub(crate) async fn archive_for_tool(&self, id: &str) -> Result<(), String> {
-        self.archive_tree(id)
+    pub(crate) async fn archive_for_tool(
+        &self,
+        id: &str,
+        actor: Option<String>,
+    ) -> Result<(), String> {
+        self.archive_tree(id, actor)
             .await?
             .archived_at
             .ok_or_else(|| format!("Agent {id} not found"))?;
@@ -904,8 +920,8 @@ impl AgentService {
         mutation: Mutation,
     ) -> Result<MutationOutcome, String> {
         let inner = &self.inner;
-        if matches!(mutation, Mutation::Archive(_) | Mutation::Delete) {
-            let archive = matches!(mutation, Mutation::Archive(_));
+        if matches!(mutation, Mutation::Archive(..) | Mutation::Delete) {
+            let archive = matches!(mutation, Mutation::Archive(..));
             let removed = inner
                 .state
                 .lock()
@@ -942,9 +958,16 @@ impl AgentService {
         let storage = inner.storage.clone();
         let agent_id = agent_id.to_owned();
         let defer_publication = matches!(mutation, Mutation::RestoreBeforeWorkspaceActivation(_));
-        let archive = matches!(mutation, Mutation::Archive(_));
+        let archive = matches!(mutation, Mutation::Archive(..));
+        let actor = match &mutation {
+            Mutation::Archive(_, actor) => actor.clone(),
+            _ => None,
+        };
         let publish_status = workspace_id.is_none()
-            && matches!(mutation, Mutation::Archive(_) | Mutation::ClearAgent { .. });
+            && matches!(
+                mutation,
+                Mutation::Archive(..) | Mutation::ClearAgent { .. }
+            );
         let workspace_id = workspace_id.map(str::to_owned);
         let (updated, outcome) = tokio::task::spawn_blocking(move || {
             let mut outcome = MutationOutcome::default();
@@ -971,8 +994,14 @@ impl AgentService {
                 let cleared = queue_sync::mutate(inner, &record.id, |store, recipient| {
                     store.clear_recipient(recipient)
                 });
-                if let Err(error) = cleared.await {
-                    tracing::warn!(%error, agent_id = %record.id, "Failed to clear the queue of an archived agent");
+                match cleared.await {
+                    Ok(messages) => {
+                        let actor = actor.as_deref();
+                        messaging::notify_undelivered(inner, &record, false, actor, messages).await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, agent_id = %record.id, "Failed to clear the queue of an archived agent");
+                    }
                 }
                 plugin_events::archived(inner, &record);
                 // Best effort: it only reports what failed.
@@ -1109,7 +1138,7 @@ mod tests {
         record.last_status = Status::Running;
         record.updated_at = FINISH.into();
         set_attention(&mut record, Some(Reason::Permission), FINISH);
-        assert!(Mutation::Archive(START.into()).apply(&mut record));
+        assert!(Mutation::Archive(START.into(), None).apply(&mut record));
         assert_eq!(record.last_status, Status::Idle);
         assert_eq!(record.updated_at, FINISH);
         assert_eq!(record.requires_attention, Some(false));

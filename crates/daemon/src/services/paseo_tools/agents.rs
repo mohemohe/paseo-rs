@@ -386,7 +386,12 @@ async fn run(ctx: &ToolContext, scope: &ToolScope, name: &str, args: Value) -> T
                 json!({"success":service.interrupt_agent(id).await?}),
             ));
         }
-        "archive_agent" => service.archive_for_tool(id).await?,
+        "archive_agent" => {
+            let actor = scope
+                .resolved_caller()?
+                .map(|caller| caller.agent_id.clone());
+            service.archive_for_tool(id, actor).await?;
+        }
         "kill_agent" => service.retire_for_tool(id).await?,
         "update_agent" | "set_agent_mode" => {
             let update: Update = if name == "set_agent_mode" {

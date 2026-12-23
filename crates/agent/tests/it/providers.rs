@@ -52,6 +52,8 @@ fn spec(
         disallowed_tools: Vec::new(),
         tool_policy: None,
         launch_wrap: Vec::new(),
+        instruction_receipt: None,
+        plugin_instructions: false,
     }
 }
 
@@ -1556,4 +1558,91 @@ async fn omp_reaches_mcp_servers_through_tools_that_paseo_runs() {
         drop(child.stdin.take());
         child.wait().unwrap();
     }
+}
+
+/// Codex keeps the instructions of a thread's start, so only a change is told.
+#[tokio::test]
+async fn codex_tells_a_resumed_thread_about_changed_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env python3
+import json, os, sys
+log = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "injected"), "a")
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, mid = msg.get("method"), msg.get("id")
+    if method == "thread/inject_items":
+        log.write(json.dumps(msg["params"]) + "\n")
+        log.flush()
+    if mid is not None:
+        result = {"userAgent": os.environ["AGENT"]} if method == "initialize" else {"thread": {"id": "root"}}
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+"#,
+    );
+    let injected = || -> Vec<Value> {
+        let log = std::fs::read_to_string(dir.path().join("injected")).unwrap_or_default();
+        log.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let open = async |agent: &str, prompt: &str, resumed: bool, receipt: Option<Value>| {
+        let mut start = spec(
+            "codex",
+            ProviderKind::Codex,
+            script.clone(),
+            &[],
+            dir.path(),
+        );
+        start.env.insert("AGENT".to_owned(), agent.to_owned());
+        start.system_prompt = Some(prompt.to_owned());
+        start.resume_session_id = resumed.then(|| "root".to_owned());
+        start.instruction_receipt = receipt;
+        let mut session = ProviderSession::start_non_claude(start).await?;
+        let receipt = session.instruction_receipt();
+        session.close().await.unwrap();
+        Ok::<_, String>(receipt)
+    };
+    let new = "codex/0.130.0";
+    let first = open(new, "Be brief", false, None).await.unwrap();
+    assert_eq!(first.as_ref().unwrap()["threadId"], "root");
+    let same = open(new, "Be brief", true, first.clone()).await.unwrap();
+    assert_eq!(same, first);
+    assert!(injected().is_empty());
+
+    let changed = open(new, "Be kind", true, first.clone()).await.unwrap();
+    assert_ne!(changed, first);
+    let told = injected();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["items"][0]["role"], "developer");
+    let text = told[0]["items"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(r#"{"version":1,"instructions":"Be kind"}"#),
+        "{text}"
+    );
+    // A thread from before receipts is told as well.
+    open(new, "Be kind", true, None).await.unwrap();
+    assert_eq!(injected().len(), 2);
+
+    let old = "codex/0.120.0";
+    let error = open(old, "Be brief", true, changed).await.unwrap_err();
+    assert!(error.to_string().contains("0.121.0"), "{error}");
+    open(old, "", true, None).await.unwrap_err();
+    open(old, "Be brief", false, None).await.unwrap();
+    assert_eq!(injected().len(), 2);
+    let mut start = spec(
+        "codex",
+        ProviderKind::Codex,
+        script.clone(),
+        &[],
+        dir.path(),
+    );
+    start.env.insert("AGENT".to_owned(), old.to_owned());
+    start.plugin_instructions = true;
+    let error = ProviderSession::start_non_claude(start)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.contains("0.121.0"), "{error}");
 }

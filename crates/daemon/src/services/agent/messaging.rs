@@ -943,6 +943,84 @@ pub(super) async fn notify(inner: &Arc<AgentServiceInner>, id: &str, notice: Not
     }
 }
 
+/// Tells other agents that their messages went with the queue of an agent that is gone (upstream
+/// `onQueuedMessageDropped`). `actor` removed the agent itself, so it knows.
+pub(super) async fn notify_undelivered(
+    inner: &Arc<AgentServiceInner>,
+    gone: &StoredAgentRecord,
+    deleted: bool,
+    actor: Option<&str>,
+    messages: Vec<PersistedQueuedMessage>,
+) {
+    let Some(ctx) = inner.paseo_mcp.get() else {
+        return;
+    };
+    let server = ctx.server_id();
+    let id = gone.id.as_str();
+    let title = gone.title.as_option().map(|title| title.trim());
+    let title = title.filter(|title| !title.is_empty()).unwrap_or(id);
+    let label = if title == id {
+        id.to_owned()
+    } else {
+        format!("{id} ({title})")
+    };
+    let reason = if deleted {
+        "was deleted"
+    } else {
+        "was archived"
+    };
+    for message in messages {
+        let Some(source) = message.source.as_ref().map(LosslessJson::lossy_value) else {
+            continue;
+        };
+        let elsewhere = source["serverId"]
+            .as_str()
+            .is_some_and(|host| !host.is_empty() && host != server);
+        let Some(sender) = source["agentId"].as_str().filter(|sender| {
+            source["kind"] == "agent-message"
+                && !elsewhere
+                && *sender != id
+                && Some(*sender) != actor
+        }) else {
+            continue;
+        };
+        let record = lookup_agent_record(inner, sender).await.ok().flatten();
+        if check_visible_agent(sender, record.as_ref(), None).is_err() {
+            continue;
+        }
+        let undelivered = message.id.lossy();
+        let input = EnqueueStoreInput {
+            id: format!("undelivered:{id}:{undelivered}").into(),
+            recipient_id: sender.to_owned(),
+            enqueued_at: iso8601_utc_now(),
+            text: format!(
+                "Agent {label} {reason} before your queued message ({undelivered}) was delivered.\n\nServer: {server}"
+            )
+            .into(),
+            source: Some(LosslessJson::from_value(json!({
+                "kind": "agent-notification", "agentId": id, "serverId": server, "title": title,
+                "event": AgentMessageEvent::Closed,
+            }))),
+            attachments: Vec::new(),
+            session_mode: None,
+            provider_switch: None,
+            unarchive: false,
+            clear_pending_permissions: false,
+            urgency: Some(QueuedMessageUrgency::Steer),
+            held: false,
+            fingerprint: Some(digest_json(&json!(["undelivered", id, undelivered])).into()),
+            insert_before_id: None,
+        };
+        match enqueue_row(inner.clone(), sender, input, false).await {
+            Ok((EnqueueStoreResult::Inserted { .. }, claim)) => resume_owned_queue(claim, None),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, agent_id = sender, "Failed to report an undelivered message");
+            }
+        }
+    }
+}
+
 /// Returns finish subscriptions bound to prompts the provider withdrew before starting.
 /// The withdrawn turns emit no terminal event of their own, so their watches are finished
 /// here with the same cancellation report and persistence path as a canceled settlement.

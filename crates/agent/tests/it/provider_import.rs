@@ -326,6 +326,7 @@ messages = [
         {"type": "tool", "id": "r", "callID": "e", "tool": "read", "state": {"status": "completed", "input": {}, "output": "",
             "attachments": [{"mime": "image/png", "url": "data:image/png;base64,aGk="}, {"mime": "text/plain", "url": "data:text/plain,x"}]}},
         {"type": "text", "text": "Done"}),
+    message("m2f", "user", {"type": "file", "mime": "image/png", "url": "data:image/png;base64,aGk="}),
     message("m3", "user", {"type": "compaction", "auto": True}),
     message("m3s", "assistant", {"type": "text", "text": "A summary"}),
     message("m4", "user", {"type": "text", "text": "Undone"}),
@@ -383,6 +384,7 @@ HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).
             row("tool_call", "completed", Some(day)),
             row("assistant_message", omitted, Some(day)),
             row("assistant_message", "Done", Some(day)),
+            row("user_message", "", Some(day)),
             row("compaction", "completed", Some(day)),
         ]
     );

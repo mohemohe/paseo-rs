@@ -53,6 +53,10 @@ pub struct ProviderLaunchSpec {
     pub tool_policy: Option<Value>,
     /// An absolute executable and its arguments that start the provider, or nothing.
     pub launch_wrap: Vec<String>,
+    /// What [`ProviderSession::instruction_receipt`] gave for the session to resume.
+    pub instruction_receipt: Option<Value>,
+    /// Whether `system_prompt` has instructions of plugins, which can change later.
+    pub plugin_instructions: bool,
 }
 
 /// Upstream `LaunchWrapUnsupportedError`. Running without the wrap would drop a sandbox.
@@ -246,6 +250,14 @@ impl ProviderSession {
         match self {
             Self::Pi(s) => s.native_handle(),
             Self::Omp(s) => s.native_handle(),
+            _ => None,
+        }
+    }
+
+    /// Which of Paseo's instructions the session was told last, to be kept for a resume.
+    pub fn instruction_receipt(&self) -> Option<Value> {
+        match self {
+            Self::Codex(s) => s.instruction_receipt(),
             _ => None,
         }
     }

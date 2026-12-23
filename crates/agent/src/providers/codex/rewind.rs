@@ -79,6 +79,10 @@ impl CodexAgentSession {
             Ok(forked) => forked,
             Err(error) => return ClaudeRewindOutcome::NotApplied(error),
         };
+        // The thread before goes on when its fork can not be told.
+        if let Err(error) = self.instructions.apply(&self.rpc, &thread_id).await {
+            return ClaudeRewindOutcome::NotApplied(error);
+        }
         let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         st.thread_id = Some(thread_id.clone());
         st.active_turn_id = None;

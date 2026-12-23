@@ -1242,6 +1242,8 @@ impl AgentService {
             disallowed_tools: Vec::new(),
             tool_policy: None,
             launch_wrap: Vec::new(),
+            instruction_receipt: None,
+            plugin_instructions: false,
         };
         let mut commands = paseo_agent::providers::list_plugin_commands(spec, connection).await?;
         let mut names = HashSet::new();
@@ -2474,10 +2476,7 @@ impl AgentService {
             start_non_claude_for_record(&inner, &record, None, None, "create").await?;
         let capabilities = session.capabilities();
         if let Some(session_id) = session.session_id() {
-            let mut handle = StoredHandle::new(resolved_provider.id.clone(), session_id);
-            if let Some(native) = session.native_handle() {
-                handle.native_handle = StoredOptionalNullable::Value(native);
-            }
+            let handle = session_handle(&resolved_provider.id, &session, session_id);
             record.persistence = StoredOptionalNullable::Value(handle);
         }
         record.last_status = if initial_prompt.is_empty() {
@@ -5170,6 +5169,26 @@ fn is_imported(record: &StoredAgentRecord) -> bool {
         .is_some_and(|metadata| metadata.contains_key(IMPORTED_KEY))
 }
 
+/// Which instructions a session was told last (upstream `paseoInstructionReceipt`).
+const INSTRUCTION_RECEIPT_KEY: &str = "paseoInstructionReceipt";
+
+fn stored_receipt(handle: &StoredHandle) -> Option<&Value> {
+    handle.metadata.as_ref()?.get(INSTRUCTION_RECEIPT_KEY)
+}
+
+/// What brings a session back later.
+fn session_handle(provider: &str, session: &ProviderSession, session_id: String) -> StoredHandle {
+    let mut handle = StoredHandle::new(provider, session_id);
+    if let Some(native) = session.native_handle() {
+        handle.native_handle = StoredOptionalNullable::Value(native);
+    }
+    if let Some(receipt) = session.instruction_receipt() {
+        let metadata = handle.metadata.get_or_insert_default();
+        metadata.insert(INSTRUCTION_RECEIPT_KEY.to_owned(), receipt);
+    }
+    handle
+}
+
 /// Starts a provider other than Claude for a stored agent, in `session_id` when it is given,
 /// and records the session it then runs. Plugins learn the `reason`.
 async fn resume_non_claude(
@@ -5206,16 +5225,17 @@ async fn resume_non_claude(
         result => result?,
     };
     if let Some(session_id) = session.session_id() {
-        let mut handle = StoredHandle::new(record.provider.clone(), session_id);
-        handle.metadata = metadata;
-        if let Some(native) = session.native_handle() {
-            handle.native_handle = StoredOptionalNullable::Value(native);
+        let mut handle = session_handle(&record.provider, &session, session_id);
+        if let Some(mut metadata) = metadata {
+            metadata.extend(handle.metadata.take().unwrap_or_default());
+            handle.metadata = Some(metadata);
         }
         let (storage, id) = (inner.storage.clone(), record.id.clone());
         tokio::task::spawn_blocking(move || {
             storage.update_with(&id, |record| {
                 let same = record.persistence.as_option().is_some_and(|stored| {
                     stored.session_id == handle.session_id
+                        && stored_receipt(stored) == stored_receipt(&handle)
                         && (handle.native_id().is_none()
                             || stored.native_id() == handle.native_id())
                 });
@@ -6987,6 +7007,16 @@ async fn launch_non_claude(
             mcp_servers.entry(name).or_insert(server);
         }
     }
+    let instruction_receipt = resume_session_id
+        .is_some()
+        .then(|| {
+            record
+                .persistence
+                .as_option()
+                .and_then(stored_receipt)
+                .cloned()
+        })
+        .flatten();
     let spec = ProviderLaunchSpec {
         provider_id: provider.id.clone(),
         label: provider.label.clone(),
@@ -7025,7 +7055,9 @@ async fn launch_non_claude(
         tool_policy: config
             .and_then(|config| config.tool_policy.as_option())
             .and_then(preapproved_mcp_tools),
+        plugin_instructions: opened.system_prompt().is_some(),
         launch_wrap: opened.launch.wrap,
+        instruction_receipt,
     };
     if plugin {
         let connection = connect_plugin_provider(inner, &provider).await?;

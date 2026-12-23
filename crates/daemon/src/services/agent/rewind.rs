@@ -439,10 +439,7 @@ async fn execute(
         session.provider_id()
     };
     let saved = !session_id.is_empty();
-    let mut handle = StoredHandle::new(handle_provider, session_id);
-    if let Some(native) = session.native_handle() {
-        handle.native_handle = StoredOptionalNullable::Value(native);
-    }
+    let mut handle = session_handle(handle_provider, session, session_id);
     // No transcript exists until the first turn. ThreadStarted replaces this
     // handle with a normal resumable handle once Claude launches.
     if session.is_claude()

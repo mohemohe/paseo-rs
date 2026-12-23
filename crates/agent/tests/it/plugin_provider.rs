@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use paseo_agent::providers::{
     PluginAgentSession, PluginConnection, PluginInput, ProviderKind, ProviderLaunchSpec,
+    read_plugin_session,
 };
 use paseo_agent::{ClaudeProcessState, ClaudePromptInput};
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem, ProviderSubagentStatus};
@@ -50,6 +51,8 @@ fn spec() -> ProviderLaunchSpec {
         disallowed_tools: Vec::new(),
         tool_policy: None,
         launch_wrap: Vec::new(),
+        instruction_receipt: None,
+        plugin_instructions: false,
     }
 }
 
@@ -520,4 +523,95 @@ async fn a_rewind_cuts_the_conversation_and_opens_its_session_again() {
     assert_eq!(agent.received_event_count(), 0);
     let turn = json!({"type": "turn", "turnId": "t3"});
     prompt(&mut agent, &mut provider, &reopened, "again", turn).await;
+}
+
+#[tokio::test]
+async fn an_import_keeps_the_metrics_and_subagents_of_the_replay() {
+    let (inputs_tx, inputs) = mpsc::unbounded_channel();
+    let (events, events_rx) = mpsc::unbounded_channel();
+    let mut provider = Provider { inputs, events };
+    let connection = PluginConnection {
+        capabilities: Vec::new(),
+        inputs: inputs_tx,
+        events: events_rx,
+    };
+    let mut start = spec();
+    start.resume_session_id = Some(r#"plugin:{"version":2,"data":"abc"}"#.to_owned());
+    let reading = tokio::spawn(read_plugin_session(start, connection));
+    let opening = provider.next().await;
+    assert_eq!(opening["history"], "replay", "{opening}");
+    let session = opening["sessionId"].clone();
+    let child = json!("child");
+    let at = "2026-12-01T00:00:00.000Z";
+    let item = |kind: &str, id: &str| {
+        json!({"type": "timeline.item", "timestamp": at,
+            "item": {"type": kind, "id": id, "text": id}})
+    };
+    provider.emit(
+        &session,
+        json!({"type": "session.opened", "requestId": opening["requestId"], "cwd": "/tmp",
+            "capabilities": ["prompt.message", "session.persistence"], "restoration": "core",
+            "persistence": {"version": 2, "data": "abc"}}),
+    );
+    for turn in ["one", "two"] {
+        let state = |state: &str| json!({"type": "session.turn", "turnId": turn, "state": state});
+        provider.emit(&session, state("started"));
+        provider.emit(&session, item("user_message", turn));
+        if turn == "one" {
+            provider.emit(
+                &child,
+                json!({"type": "session.opened", "parentSessionId": session, "title": "Explore",
+                    "toolCallId": "call", "capabilities": [], "restoration": "parent"}),
+            );
+            provider.emit(&child, item("assistant_message", "Found"));
+            provider.emit(
+                &child,
+                json!({"type": "session.turn", "turnId": "c", "state": "completed"}),
+            );
+        }
+        provider.emit(&session, item("assistant_message", &format!("{turn} done")));
+        let mut done = state("completed");
+        done["metrics"] = json!([{"label": "Cost", "value": turn}]);
+        provider.emit(&session, done);
+    }
+    provider.emit(
+        &session,
+        json!({"type": "session.ready", "requestId": opening["requestId"]}),
+    );
+    assert_eq!(provider.next().await["type"], "session.close");
+    provider.emit(&session, json!({"type": "session.closed"}));
+    let read = reading.await.unwrap().unwrap();
+
+    let rows: Vec<_> = read
+        .history
+        .iter()
+        .map(|row| {
+            let item = json!(row.item);
+            let cost = row.turn_metrics.first().map(|cost| cost.value.clone());
+            (item["text"].as_str().unwrap().to_owned(), cost)
+        })
+        .collect();
+    let row = |text: &str, cost: Option<&str>| (text.to_owned(), cost.map(str::to_owned));
+    assert_eq!(
+        rows,
+        [
+            row("one", None),
+            row("one done", Some("one")),
+            row("two", None),
+            row("two done", Some("two")),
+        ]
+    );
+    let children: Vec<_> = read.children.iter().map(|entry| &entry.event).collect();
+    assert!(
+        matches!(
+            children[..],
+            [
+                AgentStreamEvent::ProviderSubagentUpserted { .. },
+                AgentStreamEvent::ProviderSubagentTimeline { .. },
+                AgentStreamEvent::ProviderSubagentUpserted { subagent, .. },
+            ] if subagent.id == "child" && subagent.status == ProviderSubagentStatus::Completed
+        ),
+        "{children:?}"
+    );
+    assert_eq!(read.children[1].timestamp.as_deref(), Some(at));
 }

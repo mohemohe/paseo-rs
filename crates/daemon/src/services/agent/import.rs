@@ -233,6 +233,8 @@ async fn open_source(
             disallowed_tools: Vec::new(),
             tool_policy: None,
             launch_wrap: Vec::new(),
+            instruction_receipt: None,
+            plugin_instructions: false,
         };
         return read_plugin_session(spec, connection)
             .await

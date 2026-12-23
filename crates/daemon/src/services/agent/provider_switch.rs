@@ -642,10 +642,7 @@ async fn open_target(
         record.config = StoredOptionalNullable::Value(config);
         let session = start_non_claude_for_record(inner, &record, None, None, "create").await?;
         if let Some(session_id) = session.session_id() {
-            let mut handle = StoredHandle::new(provider.id.clone(), session_id);
-            if let Some(native) = session.native_handle() {
-                handle.native_handle = StoredOptionalNullable::Value(native);
-            }
+            let handle = session_handle(&provider.id, &session, session_id);
             record.persistence = StoredOptionalNullable::Value(handle);
         }
         let mut options: paseo_protocol::ProviderOptions =

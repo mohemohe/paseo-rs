@@ -988,6 +988,33 @@ async fn reports_watched_reply_before_queued_client_turn() {
 }
 
 #[tokio::test]
+async fn a_queued_message_of_an_archived_agent_goes_back_to_its_sender() {
+    let mut f = Fixture::new(None).await;
+    let id = scripted_target(&mut f, "interrupt").await;
+    for (prompt, behavior) in [("hold", "steer"), ("later", "queue")] {
+        let args = json!({"agentId":id,"prompt":prompt,"notifyOnFinish":false,
+            "activeTurnBehavior":behavior});
+        call(&mut f, "send_agent_prompt", args).await;
+        while fetch(&mut f, &id).await["status"] != "running" {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let archived = f
+        .client
+        .request(
+            json!({"type":"archive_agent_request","agentId":id}),
+            "agent_archived",
+        )
+        .await;
+    assert!(archived["archivedAt"].is_string());
+    let notices = reports(&mut f, "agent_closed", 1).await;
+    let text = notices[0]["detail"]["text"].as_str().unwrap();
+    let start = format!("Agent {id} (Worker) was archived before your queued message (");
+    assert!(text.contains(&start), "{text}");
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn archive_notifies_watching_caller() {
     let mut f = Fixture::new(None).await;
     let id = scripted_target(&mut f, "interrupt").await;

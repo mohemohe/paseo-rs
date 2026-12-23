@@ -8,19 +8,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use paseo_protocol::{
-    AgentCapabilityFlags, AgentMode, AgentOptionControl, AgentPermissionResponse, AgentRewindMode,
-    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, ProviderSessionConfig,
+    AgentCapabilityFlags, AgentMetric, AgentMode, AgentOptionControl, AgentPermissionResponse,
+    AgentRewindMode, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, ProviderSessionConfig,
     ProviderSubagentState, ProviderSubagentStatus, SlashCommandKind,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::SessionHistoryEntry;
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
 use crate::prompt::{ClaudePromptBlock, ClaudePromptInput};
 use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
+use crate::{ChildHistoryEntry, SessionHistoryEntry};
 
 use super::common::{
     default_provider_capabilities, drain_into_buffer, mode_changed, new_id, turn_canceled,
@@ -97,6 +97,9 @@ struct Child {
 struct Replay {
     items: Vec<(Value, Option<String>)>,
     positions: HashMap<String, usize>,
+    /// The metrics of each turn, by the number of items at its end.
+    metrics: Vec<(usize, Vec<AgentMetric>)>,
+    children: Vec<ChildHistoryEntry>,
 }
 
 struct Shared {
@@ -389,14 +392,18 @@ impl Shared {
             self.current_turn = None;
         }
         let error = &event["error"];
+        let metrics: Option<Vec<AgentMetric>> = serde_json::from_value(event["metrics"].clone())
+            .ok()
+            .flatten();
+        if let Some((replay, metrics)) = self.replay.as_mut().zip(metrics.clone()) {
+            replay.metrics.push((replay.items.len(), metrics));
+        }
         self.emit(match event["state"].as_str() {
             Some("completed") => AgentStreamEvent::TurnCompleted {
                 provider: self.provider.clone(),
                 turn_id: Some(turn_id),
                 usage: None,
-                metrics: serde_json::from_value(event["metrics"].clone())
-                    .ok()
-                    .flatten(),
+                metrics,
             },
             Some("canceled") => turn_canceled(
                 &self.provider,
@@ -461,14 +468,15 @@ impl Shared {
                 return;
             }
             self.children.insert(id.to_owned(), Child::default());
-            self.emit_child(ProviderSubagentState {
+            let opened = ProviderSubagentState {
                 parent_subagent_id: nested.then(|| parent.to_owned()),
                 title: text(&event["title"]),
                 description: text(&event["description"]),
                 tool_call_id: text(&event["toolCallId"]),
                 cwd: text(&event["cwd"]),
                 ..state(ProviderSubagentStatus::Running)
-            });
+            };
+            self.emit_child(opened, event);
             return;
         }
         let Some(child) = self.children.get_mut(id) else {
@@ -477,11 +485,14 @@ impl Shared {
         let status = match kind {
             "timeline.item" => {
                 match timeline_item(&mut child.texts, &event["item"]) {
-                    Ok(Some(item)) => self.emit(AgentStreamEvent::ProviderSubagentTimeline {
-                        provider: self.provider.clone(),
-                        subagent_id: id.to_owned(),
-                        item,
-                    }),
+                    Ok(Some(item)) => {
+                        let row = AgentStreamEvent::ProviderSubagentTimeline {
+                            provider: self.provider.clone(),
+                            subagent_id: id.to_owned(),
+                            item,
+                        };
+                        self.emit_about_child(row, event);
+                    }
                     Ok(None) => {}
                     Err(error) => self.report_invalid(kind, &error),
                 }
@@ -502,14 +513,25 @@ impl Shared {
             "session.runtime_failed" | "session.closed" => ProviderSubagentStatus::Failed,
             _ => return,
         };
-        self.emit_child(state(status));
+        self.emit_child(state(status), event);
     }
 
-    fn emit_child(&self, subagent: ProviderSubagentState) {
-        self.emit(AgentStreamEvent::ProviderSubagentUpserted {
+    fn emit_child(&mut self, subagent: ProviderSubagentState, source: &Value) {
+        let upsert = AgentStreamEvent::ProviderSubagentUpserted {
             provider: self.provider.clone(),
             subagent,
-        });
+        };
+        self.emit_about_child(upsert, source);
+    }
+
+    fn emit_about_child(&mut self, event: AgentStreamEvent, source: &Value) {
+        match &mut self.replay {
+            Some(replay) => replay.children.push(ChildHistoryEntry {
+                timestamp: text(&source["timestamp"]),
+                event,
+            }),
+            None => self.emit(event),
+        }
     }
 
     /// Ends the session: nothing it waits for will come any more.
@@ -1213,13 +1235,19 @@ impl Replay {
 
     fn history(self) -> Vec<SessionHistoryEntry> {
         let mut texts = Texts::new();
-        self.items
-            .into_iter()
-            .filter_map(|(item, timestamp)| {
-                let item = timeline_item(&mut texts, &item).ok().flatten()?;
-                Some(SessionHistoryEntry::new(timestamp, item))
-            })
-            .collect()
+        let mut metrics = self.metrics.into_iter().peekable();
+        let mut rows = Vec::new();
+        for (index, (item, timestamp)) in self.items.into_iter().enumerate() {
+            if let Ok(Some(item)) = timeline_item(&mut texts, &item) {
+                rows.push(SessionHistoryEntry::new(timestamp, item));
+            }
+            while let Some((_, metrics)) = metrics.next_if(|(end, _)| *end <= index + 1) {
+                if let Some(row) = rows.last_mut() {
+                    row.turn_metrics = metrics;
+                }
+            }
+        }
+        rows
     }
 }
 
@@ -1396,6 +1424,8 @@ pub async fn read_plugin_session(
     let mut session = PluginAgentSession::open(spec, connection, true, true).await?;
     let imported = {
         let mut shared = session.shared();
+        let replay = shared.replay.take().unwrap_or_default();
+        let children = replay.children.clone();
         shared
             .persistence
             .clone()
@@ -1407,8 +1437,8 @@ pub async fn read_plugin_session(
                 mode_id: text(&shared.config["mode"]),
                 thinking_option_id: text(&shared.config["thinkingOption"]),
                 provider_options: option_state(&shared.config).1.into_iter().collect(),
-                history: shared.replay.take().unwrap_or_default().history(),
-                children: Vec::new(),
+                history: replay.history(),
+                children,
             })
     };
     let _ = session.close().await;

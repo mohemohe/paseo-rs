@@ -19,6 +19,7 @@ use crate::prompt::ClaudePromptInput;
 use crate::session::ClaudeProcessState;
 use crate::{ChildHistoryEntry, ProviderImageStore};
 
+use self::instructions::Instructions;
 use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, compaction_item, default_provider_capabilities,
     drain_into_buffer, mode_changed, new_id, permission_event, permission_is_allow,
@@ -34,6 +35,7 @@ use super::stream::{StreamedText, assistant_chunk};
 
 mod commands;
 pub(super) mod import;
+mod instructions;
 mod rate_limit_usage;
 mod rewind;
 mod subagents;
@@ -154,6 +156,7 @@ pub struct CodexAgentSession {
     /// What a fork of the thread is opened with.
     fork: Value,
     has_rollback: bool,
+    instructions: Instructions,
     commands: Arc<CommandSource>,
     command_updates: Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>>,
     child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
@@ -205,6 +208,13 @@ impl CodexAgentSession {
         let custom = CustomModelProvider::new(&spec.provider_id, &spec.label, &spec.env);
 
         let instructions = developer_instructions(&rpc, &spec).await;
+        let mut snapshot = Instructions::new(&spec, &user_agent);
+        if spec.resume_session_id.is_none()
+            && let Err(error) = snapshot.check_new(&spec)
+        {
+            rpc.close().await;
+            return Err(error);
+        }
 
         let fork;
         let response = if let Some(thread_id) = spec.resume_session_id.as_deref() {
@@ -285,6 +295,12 @@ impl CodexAgentSession {
             .map(str::to_owned)
             .or_else(|| spec.resume_session_id.clone())
             .ok_or_else(|| "Codex thread response missing thread.id".to_owned())?;
+        if spec.resume_session_id.is_none() {
+            snapshot.started(&thread_id);
+        } else if let Err(error) = snapshot.apply(&rpc, &thread_id).await {
+            rpc.close().await;
+            return Err(error);
+        }
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Mutex::new(CodexSharedState {
@@ -384,11 +400,16 @@ impl CodexAgentSession {
             },
             fork,
             has_rollback: rewind::has_rollback(&user_agent),
+            instructions: snapshot,
             commands,
             command_updates: Some(command_updates),
             child_history,
             reports,
         })
+    }
+
+    pub(super) fn instruction_receipt(&self) -> Option<Value> {
+        self.instructions.receipt()
     }
 
     pub fn provider_id(&self) -> &str {
