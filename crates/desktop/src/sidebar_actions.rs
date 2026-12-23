@@ -1786,10 +1786,19 @@ pub(crate) fn preferred_editor(state: &State) -> Option<&crate::state::EditorTar
     .or_else(|| state.available_editors().next())
 }
 
-/// Opens the selected workspace's directory in the preferred editor. The desktop and its daemon
+/// Whether the workspace's files are on this machine (upstream `isLocalExecution`).
+pub(crate) fn can_open_in_editor(state: &State) -> bool {
+    !state.live_mode || state.row_actions.local
+}
+
+/// Opens the selected workspace's directory in the preferred editor, at the file whose tab is
+/// shown (upstream `planWorkspaceOpenTargets`). The desktop and its daemon
 /// share the machine, so it runs locally, as upstream's Electron main process does.
 pub(crate) fn open_in_editor(state: &mut State) {
     state.open_menu = None;
+    if !can_open_in_editor(state) {
+        return;
+    }
     let Some(path) = state
         .selected_workspace()
         .map(|workspace| workspace.path.clone())
@@ -1799,13 +1808,21 @@ pub(crate) fn open_in_editor(state: &mut State) {
     let Some(editor_id) = preferred_editor(state).map(|editor| editor.id.clone()) else {
         return;
     };
+    let file = state
+        .shown_file()
+        .map(|(file, line)| (file.to_owned(), line));
     if !state.live_mode {
         state
             .outgoing_actions
-            .push(MockOutgoingAction::OpenInEditorRequested { editor_id, path });
+            .push(MockOutgoingAction::OpenInEditorRequested {
+                editor_id,
+                path,
+                file,
+            });
         return;
     }
-    match editors::launch(state.settings.lang(), &editor_id, &path) {
+    let file = file.as_ref().map(|(file, line)| (file.as_str(), *line));
+    match editors::launch(state.settings.lang(), &editor_id, &path, file) {
         Ok(result) => state.pending_editors.push(result),
         Err(message) => show_editor_error(state, message),
     }
@@ -2332,7 +2349,9 @@ fn run_link_action(state: &mut State, link: &TimelineLink, found: Option<&str>, 
                 state.reveal_explorer_entry(&relative, directory);
             }
         }
-        LinkAction::Finder => open_file_in(state, Some("finder".into()), absolute, None),
+        LinkAction::Finder => {
+            open_file_in(state, Some(editors::FILE_MANAGER.0.into()), absolute, None)
+        }
         LinkAction::DefaultApp => state.explorer_open_default_app(&absolute),
         LinkAction::Download => state.explorer_download(relative.as_deref().unwrap_or(&absolute)),
         LinkAction::CopyPath => state.link_copy = Some(absolute),
@@ -2862,7 +2881,7 @@ pub(crate) fn open_file_external(state: &mut State, path: String, cwd: Option<&s
     open_file_in(state, editor_id, path, cwd);
 }
 
-/// Opens a path in the given editor. Finder shows where it is.
+/// Opens a path in the given editor. The file manager shows where it is.
 fn open_file_in(
     state: &mut State,
     editor_id: Option<String>,
@@ -2891,16 +2910,19 @@ fn open_file_in(
             });
         return;
     }
-    if let Err(message) = editors::open_file(
+    match editors::open_file(
         state.settings.lang(),
         editor_id.as_deref(),
         workspace,
         target,
     ) {
-        state.visible_error = Some(VisibleError {
-            title: tr(state.settings.lang(), "ファイルを開けませんでした").to_owned(),
-            message,
-        });
+        Ok(result) => state.pending_editors.push(result),
+        Err(message) => {
+            state.visible_error = Some(VisibleError {
+                title: tr(state.settings.lang(), "ファイルを開けませんでした").to_owned(),
+                message,
+            });
+        }
     }
 }
 

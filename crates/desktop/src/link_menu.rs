@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use rune::{El, PointerPress, el};
 use rune_kit::{Kit, MenuItem, context_menu};
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::sidebar_actions::{
     LinkAction, LinkPath, describe_timeline_link, drain_link_copy, open_agent_link,
     open_link_in_workspace, open_web_link, run_timeline_link,
@@ -175,7 +175,7 @@ pub(crate) fn menu(state: &State, kit: &Kit, layer: &mut Vec<El>) -> Option<El> 
                     ),
                     LinkAction::Finder => (
                         "finder",
-                        tr(lang, "Finderで表示").to_owned(),
+                        trf(lang, "{0}で表示", &[crate::editors::FILE_MANAGER.1]),
                         &icons::FOLDER_OPEN,
                     ),
                     LinkAction::DefaultApp => (

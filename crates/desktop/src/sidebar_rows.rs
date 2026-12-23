@@ -474,7 +474,7 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent, tx: &mut Tx
             actions.mark_unread = mark_unread;
             actions.undo = undo;
             actions.archive_warnings = archive_warnings;
-            actions.local = local && cfg!(target_os = "macos");
+            actions.local = local;
             crate::sidebar_project_menu::query_support(state, tx);
         }
         Catalog(labels) => sidebar_labels::catalog(state, labels),

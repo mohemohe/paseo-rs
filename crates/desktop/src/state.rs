@@ -1742,6 +1742,8 @@ pub enum MockOutgoingAction {
     OpenInEditorRequested {
         editor_id: String,
         path: String,
+        /// The file whose tab is shown and the line it was opened at.
+        file: Option<(String, Option<u64>)>,
     },
     HistoryRequested,
     /// A file path link in a reply, which the live app opens in the preferred editor.

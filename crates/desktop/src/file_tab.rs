@@ -206,6 +206,8 @@ pub(crate) struct Model {
     pub(crate) notice: Option<String>,
     /// A line range from a link, selected once the content arrives.
     pending_line: Option<(u64, u64)>,
+    /// The line of the link that opened the tab last, for the editor button.
+    opened_line: Option<u64>,
     /// Opened from a timeline link: a file the tab cannot display opens in the preferred editor.
     from_timeline_link: bool,
     unreadable: bool,
@@ -611,6 +613,7 @@ impl State {
             .get_mut(&(self.selected_workspace.clone(), path.into()))
         {
             file.from_timeline_link = timeline_link;
+            file.opened_line = line.map(|(start, _)| start);
             if !was_active {
                 // Rune discards a hidden tab's scroll state, so the last measurement is stale.
                 file.viewport.set(None);
@@ -914,6 +917,18 @@ impl State {
         } else {
             file.read(self.bridge_commands.as_ref(), false);
         }
+    }
+
+    /// The file whose tab is shown, with the line it was opened at.
+    pub(crate) fn shown_file(&self) -> Option<(&str, Option<u64>)> {
+        let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab else {
+            return None;
+        };
+        let line = self
+            .files
+            .get(&(self.selected_workspace.clone(), path.clone()))
+            .and_then(|file| file.opened_line);
+        Some((path, line))
     }
 
     fn active_file(&mut self) -> Option<(&mut Model, Commands<'_>)> {

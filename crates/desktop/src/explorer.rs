@@ -1284,14 +1284,12 @@ impl State {
         }
         let editor = crate::sidebar_actions::preferred_editor(self)?;
         let lang = self.settings.lang();
-        // The existing file launcher reveals in Finder for non-code targets.
-        Some(
-            if !directory && matches!(editor.id.as_str(), "finder" | "terminal") {
-                tr(lang, "Finderで表示").into()
-            } else {
-                trf(lang, "{0}で開く", &[&editor.label])
-            },
-        )
+        // The file launcher reveals in the file manager for non-code targets.
+        Some(if !directory && crate::editors::reveals_files(&editor.id) {
+            trf(lang, "{0}で表示", &[crate::editors::FILE_MANAGER.1])
+        } else {
+            trf(lang, "{0}で開く", &[&editor.label])
+        })
     }
 
     pub(crate) fn explorer_open_default_app(&mut self, path: &str) {
@@ -1307,24 +1305,15 @@ impl State {
                 });
             return;
         }
-        // Only this explicit action uses bare macOS open. Timeline links use
+        // Only this explicit action uses the default application. Timeline links use
         // open_file, which intentionally reveals files without a code editor.
         let (send, receive) = std::sync::mpsc::channel();
         let lang = self.settings.lang();
         let worker = std::thread::Builder::new()
             .name("paseo-desktop-open-default".into())
             .spawn(move || {
-                let result = crate::editors::resolve_file(lang, None, &path).and_then(|file| {
-                    let output = std::process::Command::new("open")
-                        .arg(file)
-                        .output()
-                        .map_err(|error| error.to_string())?;
-                    if output.status.success() {
-                        Ok(())
-                    } else {
-                        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-                    }
-                });
+                let result = crate::editors::resolve_file(lang, None, &path)
+                    .and_then(|file| crate::editors::open_default_app(&file));
                 let _ = send.send(result);
             });
         match worker {
@@ -1346,9 +1335,13 @@ impl State {
             crate::sidebar_actions::open_file_external(self, path, None);
         } else if !self.live_mode {
             self.outgoing_actions
-                .push(crate::state::MockOutgoingAction::OpenInEditorRequested { editor_id, path });
+                .push(crate::state::MockOutgoingAction::OpenInEditorRequested {
+                    editor_id,
+                    path,
+                    file: None,
+                });
         } else {
-            match crate::editors::launch(self.settings.lang(), &editor_id, &path) {
+            match crate::editors::launch(self.settings.lang(), &editor_id, &path, None) {
                 Ok(result) => self.pending_editors.push(result),
                 Err(error) => self.explorer_model_mut().error = Some(error),
             }

@@ -1946,6 +1946,26 @@ fn open_in_editor_uses_the_chosen_editor() {
         [MockOutgoingAction::OpenInEditorRequested {
             editor_id: "cursor".to_owned(),
             path: "/workspaces/awayuki-desktop".to_owned(),
+            file: None,
+        }]
+    );
+
+    // With a file tab shown, the button opens that file at the line it was opened at.
+    rt.state.outgoing_actions.clear();
+    rt.update(|state, _| state.open_linked_file("src/main.rs", Some((12, 14)), false));
+    rt.frame(0.016);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.label.as_deref() == Some("Cursorでmain.rsを開く"))
+    );
+    rt.click("workspace-open-in-editor-primary");
+    assert_eq!(
+        rt.state.outgoing_actions,
+        [MockOutgoingAction::OpenInEditorRequested {
+            editor_id: "cursor".to_owned(),
+            path: "/workspaces/awayuki-desktop".to_owned(),
+            file: Some(("src/main.rs".to_owned(), Some(12))),
         }]
     );
 }

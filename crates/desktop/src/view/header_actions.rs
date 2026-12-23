@@ -71,7 +71,7 @@ fn split_caret(key: &str, label: &str, open: bool, t: &Theme) -> El {
 /// Keep the code glyph while Rune decodes an application icon or if decoding fails.
 fn editor_icon(state: &State, editor: &EditorTarget, t: &Theme) -> El {
     let glyph = match editor.id.as_str() {
-        "finder" => &icons::FOLDER,
+        id if id == crate::editors::FILE_MANAGER.0 => &icons::FOLDER,
         "terminal" => &icons::SQUARE_TERMINAL,
         _ => {
             if let Some(image) = state
@@ -98,8 +98,17 @@ pub(super) fn open_in_editor_button(
     layer: &mut Vec<El>,
 ) -> Option<El> {
     let lang = state.settings.lang();
-    let preferred = preferred_editor(state)?;
-    let label = trf(lang, "{0}でワークスペースを開く", &[&preferred.label]);
+    let preferred =
+        preferred_editor(state).filter(|_| crate::sidebar_actions::can_open_in_editor(state))?;
+    let file = state.shown_file().map(|(path, _)| {
+        path.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(path)
+    });
+    let label = match file {
+        Some(name) => trf(lang, "{0}で{1}を開く", &[&preferred.label, name]),
+        None => trf(lang, "{0}でワークスペースを開く", &[&preferred.label]),
+    };
     let primary = el()
         .key("workspace-open-in-editor-primary")
         .role("button")
