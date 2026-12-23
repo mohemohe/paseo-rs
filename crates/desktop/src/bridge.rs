@@ -88,6 +88,7 @@ pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
 mod host_settings;
+mod plugin_entities;
 mod plugin_timelines;
 mod remote_agent_live;
 mod remote_heartbeat;
@@ -8082,6 +8083,9 @@ async fn run_connected(
                                     }
                                     continue 'connected;
                                 }
+                                // Streams are the bulk of the messages and leave the directory alone.
+                                let streamed =
+                                    matches!(message, SessionOutboundMessage::AgentStream { .. });
                                 if !process_session_message(&mut directory, &live, message, events, waker) {
                                     break 'connected LoopExit::Shutdown;
                                 }
@@ -8101,6 +8105,9 @@ async fn run_connected(
                                             .map(|(workspace, agent)| (agent.id.clone(), workspace))
                                             .collect(),
                                         workspace_ids: directory.workspaces.keys().cloned().collect(),
+                                        entities: (!streamed).then(|| {
+                                            plugin_entities::plugin_entities(&directory).into()
+                                        }),
                                     });
                                 }
                             }
@@ -18334,6 +18341,58 @@ mod sidebar_projection_tests {
         upsert_agent(&mut directory, agent, None);
         assert_eq!(directory_members(&directory).next().unwrap().0, "wks_b");
         assert!(plugin_agents(&directory).is_empty());
+    }
+
+    #[test]
+    fn plugin_entities_name_their_host_and_relations() {
+        let mut directory = shared_checkout_directory();
+        directory.server_id = "host".into();
+        directory
+            .workspaces
+            .get_mut("wks_b")
+            .unwrap()
+            .parent_workspace_id = Some("wks_a".into());
+        let mut agent = projection_agent();
+        agent.workspace_id = Some("wks_b".into());
+        agent.labels = BTreeMap::from([
+            ("paseo.parent-agent-id".into(), "boss".into()),
+            ("paseo.parent-server-id".into(), "remote".into()),
+        ]);
+        // An idle root touched later does not take the workspace over from one needing attention.
+        let mut idle = projection_agent();
+        idle.id = "idle".into();
+        idle.workspace_id = Some("wks_b".into());
+        idle.requires_attention = Some(false);
+        idle.attention_reason = paseo_protocol::OptionalNullable::Missing;
+        idle.attention_timestamp = paseo_protocol::OptionalNullable::Missing;
+        idle.active_turn = paseo_protocol::OptionalNullable::Missing;
+        idle.waiting_on = Some(0);
+        idle.background_work = None;
+        idle.updated_at = "2026-01-09T00:00:00.000Z".into();
+        let bucket = crate::sidebar_model::agent_bucket(&agent_session(Lang::Ja, &agent));
+        assert_ne!(bucket, crate::sidebar_model::StatusBucket::Done);
+        upsert_agent(&mut directory, agent, None);
+        upsert_agent(&mut directory, idle, None);
+        let entities = plugin_entities::plugin_entities(&directory);
+        let read = |text: &String| serde_json::from_str::<Value>(text).unwrap();
+        let agent = read(&entities.agents[0]);
+        assert_eq!(agent["ref"], json!(["agent", "host", "agt_1"]));
+        assert_eq!(agent["workspace"], json!(["workspace", "host", "wks_b"]));
+        assert_eq!(agent["parentAgent"], json!(["agent", "remote", "boss"]));
+        let workspaces: Vec<_> = entities.workspaces.iter().map(read).collect();
+        let workspace = workspaces.iter().find(|w| w["id"] == "wks_b").unwrap();
+        assert_eq!(
+            workspace["parentWorkspace"],
+            json!(["workspace", "host", "wks_a"])
+        );
+        assert_eq!(workspace["parentAgent"], json!(["agent", "remote", "boss"]));
+        assert_eq!(workspace["project"][0], "project");
+        assert_eq!(workspace["status"], "done");
+        assert_eq!(workspace["indicator"], bucket.wire());
+        assert_eq!(
+            workspace["indicatorLabel"],
+            bucket.label(directory.lang.get())
+        );
     }
 
     #[test]

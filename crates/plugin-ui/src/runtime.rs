@@ -102,6 +102,7 @@ pub(crate) enum WorkerCommand {
     },
     UnmountPanel(u64),
     SettingsChanged(String),
+    Entities(Arc<crate::PluginEntities>),
     SetLocale {
         locale: String,
         respond: Sender<()>,
@@ -406,6 +407,12 @@ impl PluginUiRuntime {
         self.send_control(WorkerCommand::SettingsChanged(settings_id.to_owned()))
     }
 
+    /// Publishes what `useWorkspaces`, `useAgents` and `useProjects` read. Components that read
+    /// it render again; their trees arrive as `PluginUiEvent::PanelRendered`.
+    pub fn set_entities(&self, entities: Arc<crate::PluginEntities>) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::Entities(entities))
+    }
+
     /// The app's language changed: labels, dates and `useTranslation` follow it. Mounted
     /// components show it when they render again.
     pub fn set_locale(&self, locale: &str) -> Result<(), PluginError> {
@@ -648,6 +655,10 @@ fn worker_main(
             }
             WorkerCommand::SettingsChanged(id) => {
                 worker.state.0.borrow_mut().settings_changed(&id);
+                worker.render_dirty_instances(false);
+            }
+            WorkerCommand::Entities(entities) => {
+                worker.state.0.borrow_mut().set_entities(entities);
                 worker.render_dirty_instances(false);
             }
             WorkerCommand::SetLocale { locale, respond } => {
@@ -1071,6 +1082,7 @@ impl ClientWorker {
                 .filter(|((id, _), _)| *id == instance_id)
                 .map(|((_, scope), slots)| (scope.clone(), slots.clone()))
                 .collect();
+            state.entity_readers.remove(&instance_id);
             state.rendering = Some(RenderingState {
                 instance_id,
                 scope: String::new(),

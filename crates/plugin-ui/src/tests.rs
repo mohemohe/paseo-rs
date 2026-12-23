@@ -5726,6 +5726,8 @@ fn icons_modals_and_pressables_accept_every_upstream_form() {
                     h(Icon, { icon: Glyph, size: 9, color: "red" }),
                     h(Modal, { visible: false }, h(Text, null, "hidden")),
                     h(Modal, { visible: true, onRequestClose() {} }, h(Text, null, "shown")),
+                    h(Pressable, { style: ({ pressed, hovered }) => [{ padding: hovered ? 2 : 1, borderColor: hovered && !pressed ? 'pink' : 'red' },
+                        hovered && { backgroundColor: 'green' }, pressed && { backgroundColor: 'blue' }] }),
                     h(Pressable, { disabled: true }, ({ pressed, disabled }) => h(Text, null, `${pressed} ${disabled}`)),
                     h(Text, null, [conflict instanceof Error, conflict.name, conflict.message,
                         new PluginFileDeletedError().message, useProject({}), useTerminal({})].join("|")));
@@ -5762,10 +5764,123 @@ fn icons_modals_and_pressables_accept_every_upstream_form() {
             json!({"name": "Settings", "size": 24, "color": "currentColor"}),
         ]
     );
+    let pressable = nodes(&tree).into_iter().find_map(|node| match node {
+        NeutralNode::Element {
+            component: HostComponentKind::Pressable,
+            props,
+            style,
+            ..
+        } => Some(json!([props, style])),
+        _ => None,
+    });
+    assert_eq!(
+        pressable.unwrap(),
+        json!([
+            {
+                "hoverStyle": {"backgroundColor": "green", "borderColor": "pink"},
+                "pressStyle": {"backgroundColor": "blue", "borderColor": "red"}
+            },
+            {"padding": 1, "borderColor": "red"}
+        ])
+    );
     let closes = nodes(&tree).into_iter().any(|node| {
         matches!(node, NeutralNode::Element { component: HostComponentKind::Modal, events, .. }
             if events.contains_key("onOpenChange"))
     });
     assert!(closes);
     runtime.shutdown().unwrap();
+}
+
+#[test]
+fn entity_hooks_read_the_published_directory() {
+    let runtime = start_synthetic(
+        r#"import { useAgent, useAgents, useHosts, useProject, useWorkspace, useWorkspaces } from "@getpaseo/plugin/client";
+        import { createElement, useRef } from "react";
+        export default function contribute(client) {
+            function Panel() {
+                const hosts = useHosts();
+                const refs = useWorkspaces({ where: (item) => !item.background, orderBy: ["name", "desc"] });
+                const groups = useAgents({ groupBy: (agent) => ({ key: agent.status, title: "S" }) });
+                const first = useWorkspace(refs[0], (item) => item.name);
+                const own = useWorkspace("workspace-1");
+                const agent = useAgent(groups[0]?.items[0] ?? "none", (item) => item.parentAgent?.id ?? "root");
+                const project = useProject(own?.project);
+                const previous = useRef(refs);
+                const kept = previous.current === refs;
+                previous.current = refs;
+                return createElement("View", null, [
+                    hosts.map((host) => `${host.label}:${host.status}`).join(),
+                    refs.map((ref) => ref.id).join(),
+                    groups.map((group) => `${group.key}/${group.title}=${group.items.length}`).join(),
+                    first, own?.name, agent, project?.displayName, `kept:${kept}`,
+                ].join(" | "));
+            }
+            client.addWorkspacePanel({
+                id: "entities", title: "Entities", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+    let mut input = input();
+    input.host_id = "host".into();
+    input.host_label = "Mac".into();
+    let shown = |tree: &NeutralUiTree| texts(tree).join("");
+    let tree = runtime.render_workspace_panel("entities", input).unwrap();
+    assert_eq!(
+        shown(&tree),
+        "Mac:online |  |  | Fixture workspace | Fixture workspace |  |  | kept:true"
+    );
+
+    let workspace = |id: &str, name: &str| {
+        json!({"ref":["workspace","host",id],"hostId":"host","id":id,"name":name,
+            "project":["project","host","p"],"background":id == "hidden"})
+        .to_string()
+    };
+    let agent = |id: &str, status: &str| {
+        json!({"ref":["agent","host",id],"hostId":"host","id":id,"status":status,
+            "parentAgent":["agent","host","parent"]})
+        .to_string()
+    };
+    let mut entities = crate::PluginEntities {
+        workspaces: vec![
+            workspace("workspace-1", "Alpha"),
+            workspace("workspace-2", "Beta"),
+            workspace("hidden", "Zed"),
+        ],
+        agents: vec![agent("a", "running"), agent("b", "running")],
+        projects: vec![
+            json!({"ref":["project","host","p"],"hostId":"host","displayName":"Repo"}).to_string(),
+        ],
+    };
+    runtime.drain_events();
+    let publish = |entities: &crate::PluginEntities| {
+        runtime.set_entities(Arc::new(entities.clone())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let tree = runtime
+                .drain_events()
+                .into_iter()
+                .find_map(|event| match event {
+                    PluginUiEvent::PanelRendered { tree, .. } => Some(tree),
+                    _ => None,
+                });
+            if let Some(tree) = tree {
+                return shown(&tree);
+            }
+            assert!(std::time::Instant::now() < deadline, "no render");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(
+        publish(&entities),
+        "Mac:online | workspace-2,workspace-1 | running/S=2 | Beta | Alpha | parent | Repo | kept:false"
+    );
+    // Another agent's news leaves the workspace list the plugin holds alone.
+    entities.agents[1] = agent("b", "idle");
+    assert_eq!(
+        publish(&entities),
+        "Mac:online | workspace-2,workspace-1 | running/S=1,idle/S=1 | Beta | Alpha | parent | Repo | kept:true"
+    );
+    runtime.shutdown().expect("shutdown");
 }

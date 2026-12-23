@@ -1575,6 +1575,23 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
     if component == HostComponentKind::Pressable {
         if pressable_disabled {
             element = element.disabled(true);
+        } else {
+            let color = |state: &str, name: &str| {
+                let value = props.get(state)?.get(name)?.clone();
+                style_color(&BTreeMap::from([(name.to_owned(), value)]), name)
+            };
+            if let Some(fill) = color("hoverStyle", "backgroundColor") {
+                element = element.hover_fill(fill);
+            }
+            if let Some(fill) = color("pressStyle", "backgroundColor") {
+                element = element.press_fill(fill);
+            }
+            if let Some(border) = color("hoverStyle", "borderColor") {
+                element = element.hover_border(border);
+            }
+            if let Some(border) = color("pressStyle", "borderColor") {
+                element = element.press_border(border);
+            }
         }
         if let Some(checked) = accessibility_state
             .and_then(|state| state.get("checked"))

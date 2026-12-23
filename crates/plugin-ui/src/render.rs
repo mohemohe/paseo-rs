@@ -731,12 +731,38 @@ fn neutralize_element(
         match name.as_str() {
             "children" => match value.as_callable() {
                 Some(render) if component == HostComponentKind::Pressable => {
-                    let state = resting_press_state(&props_object, context)?;
+                    let state = press_state(&props_object, &[], context)?;
                     children_values.push(render.call(&JsValue::undefined(), &[state], context)?);
                 }
                 _ => children_values.push(value),
             },
-            "style" => merge_style(&value, &props_object, context, &mut style, 0)?,
+            "style" => {
+                merge_style(&value, &props_object, context, &mut style, 0)?;
+                if component == HostComponentKind::Pressable
+                    && let Some(function) = value.as_callable()
+                {
+                    let states = [
+                        ("hoverStyle", ["hovered"].as_slice()),
+                        ("pressStyle", &["hovered", "pressed"]),
+                    ];
+                    let mut hovered = BTreeMap::new();
+                    for (name, active) in states {
+                        let state = press_state(&props_object, active, context)?;
+                        let value = function.call(&JsValue::undefined(), &[state], context)?;
+                        let mut colors = BTreeMap::new();
+                        merge_style(&value, &props_object, context, &mut colors, 0)?;
+                        colors.retain(|name, value| {
+                            matches!(name.as_str(), "backgroundColor" | "borderColor")
+                                // A pressed control is hovered too, so its own color must win.
+                                && (style.get(name) != Some(value) || hovered.contains_key(name))
+                        });
+                        if !colors.is_empty() {
+                            props.insert(name.to_owned(), serde_json::json!(colors));
+                        }
+                        hovered = colors;
+                    }
+                }
+            }
             "accessibilityRole" => {
                 accessibility_role = value.as_string().map(|value| value.to_std_string_escaped());
             }
@@ -968,15 +994,25 @@ fn register_event_handler(
     Ok(id)
 }
 
-/// What a `Pressable` passes to a function `style` or `children`. The tree is drawn once, so only
-/// the resting state is ever given.
-fn resting_press_state(props: &JsObject, context: &mut Context) -> Result<JsValue, JsError> {
+/// What a `Pressable` passes to a function `style` or `children`, with the `active` states on.
+/// The tree is drawn once: the host draws the colors a style has while hovered and pressed, and
+/// everything else is as it rests.
+fn press_state(
+    props: &JsObject,
+    active: &[&str],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     let disabled = props.get(js_string!("disabled"), context)?.to_boolean();
     let attribute = boa_engine::property::Attribute::all();
-    Ok(ObjectInitializer::new(context)
-        .property(js_string!("pressed"), false, attribute)
-        .property(js_string!("focused"), false, attribute)
-        .property(js_string!("hovered"), false, attribute)
+    let mut state = ObjectInitializer::new(context);
+    for name in ["pressed", "focused", "hovered"] {
+        state.property(
+            boa_engine::JsString::from(name),
+            active.contains(&name),
+            attribute,
+        );
+    }
+    Ok(state
         .property(js_string!("disabled"), disabled, attribute)
         .build()
         .into())
@@ -995,7 +1031,7 @@ fn merge_style(
         ));
     }
     if let Some(callable) = value.as_callable() {
-        let state = resting_press_state(props, context)?;
+        let state = press_state(props, &[], context)?;
         let resolved = callable.call(&JsValue::undefined(), &[state], context)?;
         return merge_style(&resolved, props, context, result, depth + 1);
     }

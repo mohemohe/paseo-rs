@@ -498,6 +498,15 @@ pub struct PluginAgent {
     pub project: Option<Value>,
 }
 
+/// The directory the entity hooks read: upstream's `PluginWorkspaceSnapshot` and its siblings,
+/// each as JSON text. Refs are written `[kind, hostId, id]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginEntities {
+    pub workspaces: Vec<String>,
+    pub agents: Vec<String>,
+    pub projects: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PluginAgentUpdate {

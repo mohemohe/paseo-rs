@@ -1,9 +1,11 @@
 //! Shared gallery toolbar, registry listings and plugin management actions.
 use super::*;
 use crate::bridge::BridgeCommand;
-use crate::state::{PluginTab, send_host_command};
+use crate::state::{
+    LISTING_PAGE, PluginBrowse, PluginBrowseMenu, PluginSort, PluginTab, send_host_command,
+};
 use crate::view::action_button;
-use rune_kit::{Dialog, Kit, SegmentedControl, TextInput};
+use rune_kit::{Dialog, Kit, Menu, MenuItem, Placement, SegmentedControl, TextInput};
 
 fn can_manage(state: &State) -> bool {
     state.live_mode && state.is_connected() && !state.plugin_busy
@@ -56,7 +58,10 @@ pub(super) fn controls(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>)
         .width(Some(220.0))
         .text_style(type_scale::base())
         .on_edit(|s: &mut State| &mut s.plugin_search)
-        .on_change(|s: &mut State, _| s.sync_settings_screen())
+        .on_change(|s: &mut State, _| {
+            s.plugin_browse.limit = LISTING_PAGE;
+            s.sync_settings_screen();
+        })
         .build(kit)
         .key("plugin-search")
         .grow(1.0)
@@ -480,7 +485,10 @@ fn featured(state: &State, entries: &[PluginRegistryEntry], t: &Theme) -> Option
         .iter()
         .filter_map(|entry| Some((entry.featured_rank?, entry)))
         .collect();
-    if featured.is_empty() || !state.plugin_search.text.trim().is_empty() {
+    if featured.is_empty()
+        || !state.plugin_search.text.trim().is_empty()
+        || state.plugin_browse.category.is_some()
+    {
         return None;
     }
     featured.sort_by_key(|(rank, _)| *rank);
@@ -564,7 +572,142 @@ fn featured_card(state: &State, entry: &PluginRegistryEntry, t: &Theme) -> El {
         .on_press(move |state: &mut State| crate::state::open_plugin_listing(state, &listing))
 }
 
-pub(super) fn discover(state: &State, t: &Theme) -> El {
+/// Upstream `FilterMenu`: the choices of one filter of the directory.
+fn filter_menu(
+    state: &State,
+    menu: PluginBrowseMenu,
+    title: &'static str,
+    choices: Vec<(String, PluginBrowse)>,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let slug = match menu {
+        PluginBrowseMenu::Category => "plugin-category-filter",
+        PluginBrowseMenu::Sort => "plugin-sort",
+    };
+    let shown = &state.plugin_browse;
+    let open = shown.menu == Some(menu);
+    let selected = |browse: &PluginBrowse| match menu {
+        PluginBrowseMenu::Category => browse.category == shown.category,
+        PluginBrowseMenu::Sort => browse.sort == shown.sort,
+    };
+    let current = choices.iter().find(|(_, browse)| selected(browse));
+    let current = current.map_or_else(
+        || shown.category.clone().unwrap_or_default(),
+        |(label, _)| label.clone(),
+    );
+    let trigger = row()
+        .key(slug)
+        .role("button")
+        .focusable(true)
+        .expanded(open)
+        .label(format!("{title}: {current}"))
+        .center_y()
+        .gap(8.0)
+        .px(12.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(t.surface2)
+        .hover_fill(t.surface_hover)
+        .child(text(current).font(type_scale::base()).color(t.foreground))
+        .child(icon(&icons::CHEVRON_DOWN, 16.0).color(t.foreground_muted))
+        .on_press(move |s: &mut State| s.plugin_browse.menu = (!open).then_some(menu));
+    let mut list = Menu::new(format!("{slug}-menu"))
+        .label(title)
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomStart)
+        .min_width(220.0);
+    for (index, (label, browse)) in choices.into_iter().enumerate() {
+        list = list.item(
+            MenuItem::new(label)
+                .key(format!("{slug}-{index}"))
+                .checked(selected(&browse))
+                .on_select(move |s: &mut State| s.plugin_browse = browse.clone()),
+        );
+    }
+    list.on_close(|s: &mut State| s.plugin_browse.menu = None)
+        .build(kit, layer)
+}
+
+fn filters(
+    state: &State,
+    entries: &[PluginRegistryEntry],
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let lang = state.settings.lang();
+    let shown = &state.plugin_browse;
+    let categories: std::collections::BTreeSet<_> =
+        entries.iter().flat_map(|entry| &entry.categories).collect();
+    let category = |label: &str, category: Option<String>| {
+        let browse = PluginBrowse {
+            category,
+            sort: shown.sort,
+            ..Default::default()
+        };
+        (label.to_owned(), browse)
+    };
+    let categories = std::iter::once(category(tr(lang, "すべてのカテゴリ"), None))
+        .chain(categories.into_iter().map(|c| category(c, Some(c.clone()))))
+        .collect();
+    let sorts = [
+        ("インストール数順", PluginSort::Popular),
+        ("最近の更新順", PluginSort::Recent),
+        ("名前順", PluginSort::Name),
+    ];
+    let sorts = sorts.map(|(label, sort)| {
+        let browse = PluginBrowse {
+            category: shown.category.clone(),
+            sort,
+            ..Default::default()
+        };
+        (tr(lang, label).to_owned(), browse)
+    });
+    let title = tr(lang, "カテゴリ");
+    let menu = PluginBrowseMenu::Category;
+    let category = filter_menu(state, menu, title, categories, t, kit, layer);
+    let title = tr(lang, "並び順");
+    let menu = PluginBrowseMenu::Sort;
+    let sort = filter_menu(state, menu, title, sorts.into(), t, kit, layer);
+    row()
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .child(category)
+        .child(sort)
+}
+
+/// Upstream `filterDirectory`.
+fn listed<'a>(state: &State, entries: &'a [PluginRegistryEntry]) -> Vec<&'a PluginRegistryEntry> {
+    let locale = crate::state::registry_locale(state.settings.lang());
+    let browse = &state.plugin_browse;
+    let category = browse.category.as_ref();
+    let mut listed: Vec<_> = entries
+        .iter()
+        .filter(|entry| category.is_none_or(|category| entry.categories.contains(category)))
+        .filter(|entry| {
+            state.matches_plugin_search(&[
+                &entry.id,
+                entry.localized_title(locale),
+                entry.localized_description(locale),
+                entry.author.as_deref().unwrap_or_default(),
+            ])
+        })
+        .collect();
+    match browse.sort {
+        PluginSort::Popular => {
+            listed.sort_by_key(|entry| std::cmp::Reverse(entry.installs.unwrap_or_default()));
+        }
+        PluginSort::Recent => listed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+        PluginSort::Name => listed.sort_by_cached_key(|entry| entry.title.to_lowercase()),
+    }
+    listed
+}
+
+pub(super) fn discover(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let locale = crate::state::registry_locale(lang);
     let mut content = col()
@@ -574,16 +717,24 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
         .w_full()
         .gap(16.0);
     let list = if let Some(entries) = &state.plugin_registry {
-        let rows: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                state.matches_plugin_search(&[
-                    &entry.id,
-                    entry.localized_title(locale),
-                    entry.localized_description(locale),
-                    entry.author.as_deref().unwrap_or_default(),
-                ])
-            })
+        let listed = listed(state, entries);
+        let limit = state.plugin_browse.limit;
+        let more = (listed.len() > limit).then(|| {
+            let label = tr(lang, "さらに表示");
+            let button = action_button(
+                "plugin-directory-more",
+                label,
+                label,
+                true,
+                t.surface3,
+                t.foreground,
+                |s, _| s.plugin_browse.limit += LISTING_PAGE,
+            );
+            row().w_full().justify_center().child(button)
+        });
+        let rows: Vec<_> = listed
+            .into_iter()
+            .take(limit)
             .map(|entry| {
                 let title = entry.localized_title(locale);
                 let listing = entry.id.clone();
@@ -636,9 +787,13 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
                 false,
             )
         } else {
-            card("plugin-registry", rows, t)
-                .role("list")
-                .label(tr(lang, "すべてのプラグイン"))
+            let category = state.plugin_browse.category.as_deref();
+            let list = card("plugin-registry", rows, t).role("list").label(
+                category
+                    .unwrap_or(tr(lang, "すべてのプラグイン"))
+                    .to_owned(),
+            );
+            col().w_full().gap(12.0).child(list).children(more)
         }
     } else if state
         .server_info
@@ -674,6 +829,9 @@ pub(super) fn discover(state: &State, t: &Theme) -> El {
         |s, _| s.install_plugin_from_folder(),
     ));
     let entries = state.plugin_registry.as_deref().unwrap_or_default();
+    if !entries.is_empty() {
+        content.push_child(filters(state, entries, t, kit, layer));
+    }
     content.children(featured(state, entries, t)).child(list)
 }
 

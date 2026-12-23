@@ -15,8 +15,8 @@ use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_ui::{
     AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillContribution,
     ComposerSurface, HostCallError, HostCompletion, NeutralNode, NeutralUiTree, PanelRenderInput,
-    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginUiEvent, PluginUiRuntime, RpcEventSink,
-    RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginEntities, PluginUiEvent,
+    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
@@ -163,6 +163,8 @@ pub(crate) enum PluginPanelCommand {
         panel_workspaces: BTreeMap<String, String>,
         agents: Vec<PluginAgent>,
         workspace_ids: BTreeSet<String>,
+        /// What the entity hooks read, unless this change cannot affect it.
+        entities: Option<Arc<PluginEntities>>,
     },
     CompactChanged(bool),
     NavigationChanged {
@@ -503,6 +505,7 @@ struct SupervisorState {
     catalog_stale: bool,
     panel_workspaces: BTreeMap<String, String>,
     agents: Vec<PluginAgent>,
+    entities: Arc<PluginEntities>,
     requested_rows: PluginRows,
     current_screen: Option<PluginScreenRoute>,
     compact: bool,
@@ -542,6 +545,7 @@ impl SupervisorState {
             catalog_stale: false,
             panel_workspaces: BTreeMap::new(),
             agents: Vec::new(),
+            entities: Arc::default(),
             requested_rows: PluginRows::new(),
             current_screen: None,
             compact: false,
@@ -652,7 +656,15 @@ impl SupervisorState {
                 agents,
                 panel_workspaces,
                 workspace_ids,
+                entities,
             } => {
+                if let Some(entities) = entities.filter(|entities| self.entities != *entities) {
+                    self.entities = entities;
+                    // Trees of components that read them arrive through `drain_runtime_events`.
+                    for runtime in self.entries.values().filter_map(|e| e.runtime.as_ref()) {
+                        let _ = runtime.set_entities(self.entities.clone());
+                    }
+                }
                 let changed = {
                     let mut current = lock(&self.workspace_ids);
                     let changed = *current != workspace_ids;
@@ -1084,6 +1096,7 @@ impl SupervisorState {
                 return;
             }
         };
+        let _ = runtime.set_entities(self.entities.clone());
         entry.host = Some(host);
         entry.runtime = Some(runtime);
         self.render_timeline(plugin_id, false);
@@ -2710,6 +2723,7 @@ mod tests {
         let directory = |ids: &[&str]| PluginPanelCommand::DirectoryChanged {
             agents: Vec::new(),
             panel_workspaces: BTreeMap::new(),
+            entities: None,
             workspace_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
         };
         state.process_command(directory(&["one", "quiet", "broken"]));

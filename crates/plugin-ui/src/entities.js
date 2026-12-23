@@ -1,0 +1,138 @@
+// The directory a plugin reads with `useWorkspaces`, `useAgent` and so on, after upstream's
+// `client-state.tsx`, `query.ts` and `refs.ts`.
+((useRef, revision, read, readHost) => {
+    const references = new Map();
+    const reference = ([kind, hostId, id]) => {
+        const key = JSON.stringify([hostId, id]);
+        const known = `${kind}:${key}`;
+        let ref = references.get(known);
+        if (!ref) references.set(known, ref = Object.freeze({ kind, key, hostId, id }));
+        return ref;
+    };
+    const freeze = (value) => {
+        if (value !== null && typeof value === "object" && !Object.isFrozen(value))
+            Object.values(Object.freeze(value)).forEach(freeze);
+        return value;
+    };
+    const REFERENCES = ["ref", "project", "workspace", "parentAgent", "parentWorkspace"];
+    const parse = (text) => {
+        const entity = JSON.parse(text);
+        for (const name of REFERENCES) if (entity[name]) entity[name] = reference(entity[name]);
+        return freeze(entity);
+    };
+    const sameSequence = (left, right) =>
+        left.length === right.length && left.every((item, index) => item === right[index]);
+
+    let seen;
+    const kinds = {};
+    /** The entities of `kind`; one the host did not change stays the same object. */
+    function list(kind) {
+        const now = revision(kind);
+        if (seen !== now) {
+            seen = now;
+            const texts = read();
+            for (const name of Object.keys(texts)) {
+                const old = kinds[name] ?? { byText: new Map(), items: Object.freeze([]) };
+                const byText = new Map(
+                    texts[name].map((text) => [text, old.byText.get(text) ?? parse(text)]));
+                const items = Object.freeze([...byText.values()]);
+                kinds[name] = {
+                    byText,
+                    items: sameSequence(old.items, items) ? old.items : items,
+                };
+            }
+        }
+        return kinds[kind]?.items ?? [];
+    }
+
+    /** `target` is a ref, or the id of an entity of this host. */
+    function find(kind, target) {
+        const id = typeof target === "string" ? target : target?.id;
+        const host = typeof target === "string" ? undefined : target?.hostId;
+        return list(kind).find((entity) =>
+            entity.ref.id === id && (host === undefined || entity.hostId === host)) ?? null;
+    }
+
+    const groupKeys = (value) => typeof value === "string" || "key" in value ? [value] : value;
+
+    function compareValues(left, right, direction) {
+        if (Object.is(left, right)) return 0;
+        if (left === null || left === undefined) return 1;
+        if (right === null || right === undefined) return -1;
+        if (typeof left === "number" && typeof right === "number")
+            return (left - right) * direction;
+        return String(left).localeCompare(String(right)) * direction;
+    }
+
+    function createCollectionQuery() {
+        let previousItems = Object.freeze([]);
+        let previousGroups = Object.freeze([]);
+        return (snapshots, query) => {
+            const items = snapshots.filter((item) =>
+                (!query.hosts || query.hosts.includes(item.hostId))
+                && (!query.where || query.where(item)));
+            const order = query.orderBy;
+            if (typeof order === "function") items.sort(order);
+            else if (order !== undefined) {
+                const field = typeof order === "object" ? order[0] : order;
+                const direction = typeof order === "object" && order[1] === "desc" ? -1 : 1;
+                items.sort((a, b) => compareValues(a[field], b[field], direction));
+            }
+            if (!query.groupBy) {
+                const refs = items.map((item) => item.ref);
+                if (!sameSequence(previousItems, refs)) previousItems = Object.freeze(refs);
+                return previousItems;
+            }
+            const groups = new Map();
+            for (const item of items) {
+                const seenKeys = new Set();
+                for (const value of groupKeys(query.groupBy(item))) {
+                    const { key, title = null, color = null } =
+                        typeof value === "string" ? { key: value } : value;
+                    if (seenKeys.has(key)) continue;
+                    seenKeys.add(key);
+                    if (!groups.has(key)) groups.set(key, { key, title, color, items: [] });
+                    groups.get(key).items.push(item.ref);
+                }
+            }
+            const old = new Map(previousGroups.map((group) => [group.key, group]));
+            const next = [...groups.values()].map((group) => {
+                const previous = old.get(group.key);
+                return previous && previous.title === group.title
+                    && previous.color === group.color && sameSequence(previous.items, group.items)
+                    ? previous
+                    : Object.freeze({ ...group, items: Object.freeze(group.items) });
+            });
+            if (!sameSequence(previousGroups, next)) previousGroups = Object.freeze(next);
+            return previousGroups;
+        };
+    }
+
+    const collection = (kind) => (query = {}) => {
+        const project = useRef(null);
+        project.current ??= createCollectionQuery();
+        return project.current(list(kind), query);
+    };
+    const outside = (message) => () => {
+        throw new Error(message);
+    };
+
+    let hosts = Object.freeze([]);
+    return {
+        find,
+        useWorkspaces: collection("workspaces"),
+        useAgents: collection("agents"),
+        useProjects: collection("projects"),
+        /** The one host this plugin runs for, which is connected while its components show. */
+        useHosts() {
+            const [serverId, label] = readHost();
+            if (hosts[0]?.serverId !== serverId || hosts[0]?.label !== label) {
+                hosts = Object.freeze(
+                    serverId ? [Object.freeze({ serverId, label, status: "online" })] : []);
+            }
+            return hosts;
+        },
+        useComposer: outside("useComposer must run inside a composer item"),
+        useNewWorkspace: outside("useNewWorkspace must run inside a New workspace item"),
+    };
+})

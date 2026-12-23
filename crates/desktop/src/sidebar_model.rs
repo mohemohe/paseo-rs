@@ -32,6 +32,18 @@ pub enum StatusBucket {
 }
 
 impl StatusBucket {
+    /// The spelling a workspace descriptor's `status` uses.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "needs_input",
+            Self::Failed => "failed",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Attention => "attention",
+            Self::Done => "done",
+        }
+    }
+
     /// Upstream `WORKSPACE_STATE_BUCKET_PRIORITY` (lower is more urgent).
     pub fn priority(self) -> u8 {
         match self {
@@ -354,26 +366,27 @@ pub fn agent_bucket(agent: &AgentSession) -> StatusBucket {
 }
 
 /// Upstream `deriveEffectiveWorkspaceStatus`: the daemon's status unless it is done, otherwise the
-/// bucket of the workspace's most recently active foreground root agent.
+/// bucket of the workspace's leading foreground root agent.
 pub fn effective_status(workspace: &Workspace) -> StatusBucket {
     if workspace.server_status != StatusBucket::Done {
         return workspace.server_status;
     }
-    latest_root(workspace).map_or(StatusBucket::Done, agent_bucket)
+    leading_root(workspace).map_or(StatusBucket::Done, agent_bucket)
 }
 
-pub(crate) fn latest_root(workspace: &Workspace) -> Option<&AgentSession> {
-    let mut latest: Option<(i64, &AgentSession)> = None;
-    for agent in &workspace.agents {
-        if agent.background || agent.subagent {
-            continue;
-        }
-        let at = iso_millis(&agent.activity_at).unwrap_or(i64::MIN);
-        if latest.is_none_or(|(latest_at, _)| at > latest_at) {
-            latest = Some((at, agent));
-        }
-    }
-    latest.map(|(_, agent)| agent)
+/// How an agent ranks among its workspace's roots (upstream `outranks`): the most urgent bucket
+/// first, then the latest to enter it.
+pub(crate) fn root_rank(agent: &AgentSession) -> (std::cmp::Reverse<u8>, i64) {
+    let urgency = std::cmp::Reverse(agent_bucket(agent).priority());
+    (urgency, iso_millis(&agent.activity_at).unwrap_or(i64::MIN))
+}
+
+/// The root agent whose state the workspace shows (upstream `buildWorkspaceAgentActivityIndex`).
+pub(crate) fn leading_root(workspace: &Workspace) -> Option<&AgentSession> {
+    let roots = workspace.agents.iter();
+    let roots = roots.filter(|agent| !agent.background && !agent.subagent);
+    // `max_by_key` keeps the last of equals; upstream keeps the first.
+    roots.rev().max_by_key(|agent| root_rank(agent))
 }
 
 /// A project known to the daemon, with or without workspaces (`emptyProjects`, `project.list`).

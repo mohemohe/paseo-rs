@@ -34,7 +34,7 @@ pub use types::{
     ComposerPillMenuEntry, ComposerSurface, ConsoleStream, HostCallError, HostCompletion,
     HostComponentKind, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout,
     PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
-    PluginClientHost, PluginComposerPillItem, PluginContributions, PluginIcon,
+    PluginClientHost, PluginComposerPillItem, PluginContributions, PluginEntities, PluginIcon,
     PluginLegacySidebarItem, PluginScreen, PluginSidebarHeaderItem, PluginUiDiagnostic,
     PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink,
     RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,

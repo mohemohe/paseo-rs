@@ -1001,7 +1001,7 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
 
     page.push_child(gallery::controls(state, t, kit, layer));
     if state.plugin_tab == crate::state::PluginTab::Discover {
-        return page.child(gallery::discover(state, t));
+        return page.child(gallery::discover(state, t, kit, layer));
     }
 
     let matching: Vec<&PluginInstallation> = state

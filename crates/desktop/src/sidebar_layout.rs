@@ -5,7 +5,7 @@ use crate::{
     sidebar_model::{
         GroupVisibility, ProjectGroup, ProjectInfo, SidebarGroups, StatusBucket,
         compare_created_desc, compare_names, effective_status, group_visibility,
-        groups_with_background, groups_with_background_for_host, iso_millis, latest_root,
+        groups_with_background, groups_with_background_for_host, iso_millis, leading_root,
         project_avatar_key, project_display_name, project_key, workspace_host,
     },
     state::{State, TimelineKind, Workspace},
@@ -290,7 +290,7 @@ fn activity_time(w: &Workspace) -> Option<i64> {
     w.activity_at
         .as_deref()
         .and_then(iso_millis)
-        .max(latest_root(w).and_then(|a| iso_millis(&a.activity_at)))
+        .max(leading_root(w).and_then(|a| iso_millis(&a.activity_at)))
         .or_else(|| w.created_at.as_deref().and_then(iso_millis))
 }
 

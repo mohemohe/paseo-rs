@@ -8239,6 +8239,67 @@ fn failed_queued_remote_send_after_leaving_the_view_restores_its_draft_and_attac
 }
 
 #[test]
+fn the_plugin_directory_is_sorted_filtered_and_paged() {
+    use crate::state::{ConnectionStatus, PluginRegistryEntry, PluginTab};
+
+    let mut state = State::default();
+    scenes::settings_plugins_scene(&mut state);
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    let entries = (0..60).map(|index| PluginRegistryEntry {
+        id: format!("p{index:02}"),
+        title: format!("Plugin {:02}", 59 - index),
+        installs: Some(index),
+        updated_at: Some(format!("2026-01-01T00:{:02}:00Z", (index + 30) % 60)),
+        categories: vec![if index < 3 { "Themes" } else { "Tools" }.into()],
+        featured_rank: (index == 5).then_some(0),
+        ..Default::default()
+    });
+    state.plugin_registry = Some(entries.collect());
+    state.set_plugin_tab(PluginTab::Discover);
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view,
+        (1280., 12_000.),
+        rune::Env::new(true, 1.),
+    );
+    let shown = |rt: &mut rune::Runtime<State>| {
+        rt.frame(0.0);
+        rt.frame(1.0);
+        let mut rows: Vec<_> = (0..60)
+            .filter_map(|index| {
+                let id = format!("p{index:02}");
+                Some((rt.find(&format!("plugin-listing-{id}"))?.1, id))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+    };
+    let rows = shown(&mut rt);
+    assert_eq!((rows.len(), rows[0].as_str()), (50, "p59"));
+    rt.click("plugin-directory-more");
+    assert_eq!(shown(&mut rt).len(), 60);
+    assert!(rt.find("plugin-directory-more").is_none());
+
+    // Another order starts at the first page again.
+    for (choice, first) in [(1, "p29"), (2, "p59"), (0, "p59")] {
+        rt.click("plugin-sort");
+        rt.frame(2.0);
+        rt.click(&format!("plugin-sort-{choice}"));
+        let rows = shown(&mut rt);
+        assert_eq!((rows.len(), rows[0].as_str()), (50, first));
+    }
+    assert!(rt.find("plugin-featured-p05").is_some());
+    rt.click("plugin-category-filter");
+    rt.frame(3.0);
+    rt.click("plugin-category-filter-1");
+    assert_eq!(shown(&mut rt), ["p02", "p01", "p00"]);
+    assert!(rt.find("plugin-featured-p05").is_none());
+}
+
+#[test]
 fn discover_opens_an_uninstalled_listing_and_follows_its_installation() {
     use crate::state::{ConnectionStatus, PluginPageTab, PluginRegistryEntry, PluginTab};
 

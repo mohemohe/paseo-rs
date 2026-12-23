@@ -280,7 +280,8 @@ pub(crate) enum HookSlot {
         layout: bool,
         pending: bool,
     },
-    Workspace {
+    /// What an entity hook such as `useWorkspace` last returned.
+    Entity {
         value: JsValue,
     },
     Mutation(MutationSlot),
@@ -364,6 +365,12 @@ pub(crate) struct PluginClientHostState {
     pub next_context_id: u64,
     pub next_instance_id: u64,
     pub client_paseo: Option<JsObject>,
+    /// The directory the host published last, and how many it has published.
+    pub entities: Arc<crate::PluginEntities>,
+    pub entities_revision: u64,
+    /// The mounted components that read it, and the kinds they read.
+    pub entity_readers: BTreeMap<u64, BTreeSet<&'static str>>,
+    pub find_entity: Option<JsFunction>,
     pub workspace_layouts: BTreeMap<String, JsObject>,
     /// Bumped per settings id when the daemon reports `plugin_settings_changed`.
     pub settings_generations: BTreeMap<String, u64>,
@@ -414,6 +421,10 @@ impl PluginClientHostState {
             next_context_id: 1,
             next_instance_id: 1,
             client_paseo: None,
+            entities: Arc::default(),
+            entities_revision: 0,
+            entity_readers: BTreeMap::new(),
+            find_entity: None,
             workspace_layouts: BTreeMap::new(),
             settings_generations: BTreeMap::new(),
         }
@@ -529,7 +540,21 @@ impl PluginClientHostState {
         self.mark_settings_dirty(id);
     }
 
+    pub fn set_entities(&mut self, entities: Arc<crate::PluginEntities>) {
+        let old = std::mem::replace(&mut self.entities, entities);
+        self.entities_revision += 1;
+        let changed = |kind: &&str| match *kind {
+            "workspaces" => old.workspaces != self.entities.workspaces,
+            "agents" => old.agents != self.entities.agents,
+            _ => old.projects != self.entities.projects,
+        };
+        let readers = self.entity_readers.iter();
+        let readers = readers.filter(|(_, kinds)| kinds.iter().any(changed));
+        self.dirty_instances.extend(readers.map(|(id, _)| *id));
+    }
+
     pub fn unmount_instance(&mut self, id: u64) {
+        self.entity_readers.remove(&id);
         self.dirty_instances.remove(&id);
         let _ = self.instances.remove(&id);
         self.composer_popovers.remove(&id);
@@ -561,6 +586,7 @@ impl PluginClientHostState {
         self.composer_pill_items.clear();
         self.composer_popovers.clear();
         self.instances.clear();
+        self.entity_readers.clear();
         self.hooks.clear();
         self.dirty_instances.clear();
         self.rendering = None;
@@ -2022,17 +2048,12 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useRpc", use_rpc as NativeCallback),
         ("useSubscription", use_subscription as NativeCallback),
         ("useAgent", use_agent),
-        ("useAgents", client_stub_hooks),
-        ("useWorkspaces", client_stub_hooks),
-        ("useProjects", client_stub_hooks),
         ("useTerminals", client_stub_hooks),
-        ("useProject", client_stub_hook),
+        ("useProject", use_project),
         ("useTerminal", client_stub_hook),
         ("useWorkspaceLayout", use_workspace_layout),
         ("usePaseo", use_paseo),
-        ("useComposer", client_stub_hook),
         ("useComposers", client_stub_hooks),
-        ("useNewWorkspace", client_stub_hook),
         ("useFileUrl", client_stub_hook),
         ("useFileText", client_stub_hook),
         ("useFileBytes", client_stub_hook),
@@ -2041,13 +2062,43 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useTabState", client_use_tab_state),
         ("useTranslation", use_translation),
         ("defineTranslations", define_translations),
-        ("useHosts", client_use_hosts),
         ("getPaseoClient", client_get_paseo_client),
         ("openExternalUrl", client_open_external_url),
     ] {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
         module.set_export(&JsString::from(name), function.into())?;
     }
+    let natives = [
+        use_ref as NativeCallback,
+        entities_revision,
+        read_entities,
+        read_host,
+    ]
+    .map(|native| {
+        NativeFunction::from_copy_closure(native)
+            .to_js_function(context.realm())
+            .into()
+    });
+    let entities = context
+        .eval(boa_engine::Source::from_bytes(include_str!("entities.js")))?
+        .as_callable()
+        .ok_or_else(|| type_error("invalid entity hooks"))?
+        .call(&JsValue::undefined(), &natives, context)?
+        .as_object()
+        .ok_or_else(|| type_error("invalid entity hooks"))?;
+    for name in [
+        "useWorkspaces",
+        "useAgents",
+        "useProjects",
+        "useHosts",
+        "useComposer",
+        "useNewWorkspace",
+    ] {
+        let hook = entities.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), hook)?;
+    }
+    let find = extract_function(&entities, "find", context)?;
+    HostStateHandle::get(context)?.0.borrow_mut().find_entity = Some(find);
     for (name, message) in [
         (
             "PluginWorkspaceUnavailableError",
@@ -5178,25 +5229,16 @@ fn use_workspace_layout(
 }
 
 fn use_agent(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let id = match args.first() {
-        Some(value) if value.is_string() => value.as_string().unwrap().to_std_string_escaped(),
-        Some(value) => value
-            .as_object()
-            .and_then(|object| object.get(js_string!("id"), context).ok())
-            .and_then(|id| id.as_string().map(|s| s.to_std_string_escaped()))
-            .ok_or_else(|| type_error("useAgent requires an agent id"))?,
-        None => return Err(type_error("useAgent requires an agent id")),
-    };
-    let selector = args
-        .get(1)
-        .and_then(|value| value.as_object())
-        .and_then(JsFunction::from_object);
+    let hook = next_hook(context)?;
+    let id = entity_id(args.first(), context)?
+        .ok_or_else(|| type_error("useAgent requires an agent id"))?;
+    let mut agent = find_entity("agents", args.first(), context)?;
     let input = render_input(context).unwrap_or_else(|| PanelRenderInput::new("", ""));
-    let matches = input.agent_id.as_deref() == Some(id.as_str());
-    let agent = if matches {
+    // The panel can be drawn before the host published its directory.
+    if agent.is_null() && input.agent_id.as_deref() == Some(id.as_str()) {
         let labels = JsObject::with_object_proto(context.intrinsics());
         let metadata = JsObject::with_object_proto(context.intrinsics());
-        let mut agent = ObjectInitializer::new(context);
+        let mut known = ObjectInitializer::new(context);
         for (name, value) in [
             ("id", JsString::from(id.as_str()).into()),
             (
@@ -5207,24 +5249,151 @@ fn use_agent(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             ("title", JsValue::null()),
             ("status", js_string!("idle").into()),
             ("model", JsValue::null()),
-            ("modeId", JsValue::null()),
+            ("currentModeId", JsValue::null()),
             ("thinkingOptionId", JsValue::null()),
             ("parentAgentId", JsValue::null()),
             ("background", JsValue::from(false)),
             ("labels", labels.into()),
             ("metadata", metadata.into()),
         ] {
-            agent.property(JsString::from(name), value, Attribute::all());
+            known.property(JsString::from(name), value, Attribute::all());
         }
-        agent.build().into()
-    } else {
-        JsValue::null()
-    };
-    if let Some(selector) = selector {
-        selector.call(&JsValue::undefined(), &[agent], context)
-    } else {
-        Ok(agent)
+        agent = known.build().into();
     }
+    select_entity(hook, agent, args, context)
+}
+
+fn use_project(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let hook = next_hook(context)?;
+    let project = find_entity("projects", args.first(), context)?;
+    select_entity(hook, project, args, context)
+}
+
+/// The id in a ref, or the string id older plugins pass.
+fn entity_id(target: Option<&JsValue>, context: &mut Context) -> JsResult<Option<String>> {
+    let id = match target {
+        Some(target) if target.is_object() => target
+            .as_object()
+            .expect("checked object")
+            .get(js_string!("id"), context)?,
+        Some(target) => target.clone(),
+        None => return Ok(None),
+    };
+    Ok(id.as_string().map(|id| id.to_std_string_escaped()))
+}
+
+/// The entity `target` names in the directory the host published, or null.
+fn find_entity(kind: &str, target: Option<&JsValue>, context: &mut Context) -> JsResult<JsValue> {
+    let find = HostStateHandle::get(context)?
+        .0
+        .borrow()
+        .find_entity
+        .clone();
+    let (Some(find), Some(target)) = (find, target) else {
+        return Ok(JsValue::null());
+    };
+    let kind = JsString::from(kind).into();
+    find.call(&JsValue::undefined(), &[kind, target.clone()], context)
+}
+
+/// `useWorkspace(ref, selector, equals)` over `entity`: the hook keeps what it returned while
+/// the new selection equals it.
+fn select_entity(
+    (instance_id, scope, index): (u64, String, usize),
+    entity: JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let function = |index: usize| {
+        args.get(index)
+            .and_then(JsValue::as_object)
+            .and_then(JsFunction::from_object)
+    };
+    let selected = match function(1) {
+        Some(selector) if !entity.is_null() => {
+            selector.call(&JsValue::undefined(), &[entity], context)?
+        }
+        _ => entity,
+    };
+    let state = HostStateHandle::get(context)?;
+    let previous = match state
+        .0
+        .borrow()
+        .hooks
+        .get(&hook_scope(instance_id, &scope))
+        .and_then(|slots| slots.get(index))
+    {
+        Some(HookSlot::Entity { value: old }) => Some(old.clone()),
+        _ => None,
+    };
+    if let Some(old) = previous {
+        let same = match function(2) {
+            Some(equals) => equals
+                .call(
+                    &JsValue::undefined(),
+                    &[old.clone(), selected.clone()],
+                    context,
+                )?
+                .to_boolean(),
+            None => shallow_equal(&old, &selected, context)?,
+        };
+        if same {
+            return Ok(old);
+        }
+    }
+    set_hook_slot(
+        &mut state.0.borrow_mut(),
+        instance_id,
+        &scope,
+        index,
+        HookSlot::Entity {
+            value: selected.clone(),
+        },
+    )?;
+    Ok(selected)
+}
+
+/// Which directory a hook reads the entities of a kind from. The component renders again when
+/// the host changes one of that kind.
+fn entities_revision(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let kind = args.first().and_then(JsValue::as_string);
+    let kind = kind.map(|kind| kind.to_std_string_escaped());
+    let kinds = ["workspaces", "agents", "projects"];
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    if let Some(id) = state.rendering.as_ref().map(|r| r.instance_id)
+        && let Some(kind) = kinds
+            .into_iter()
+            .find(|known| kind.as_deref() == Some(known))
+    {
+        state.entity_readers.entry(id).or_default().insert(kind);
+    }
+    Ok(JsValue::from(state.entities_revision as f64))
+}
+
+fn read_entities(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let entities = HostStateHandle::get(context)?.0.borrow().entities.clone();
+    let object = JsObject::with_object_proto(context.intrinsics());
+    for (kind, texts) in [
+        ("workspaces", &entities.workspaces),
+        ("agents", &entities.agents),
+        ("projects", &entities.projects),
+    ] {
+        let texts = texts
+            .iter()
+            .map(|text| JsValue::from(JsString::from(text.as_str())));
+        let texts = JsArray::from_iter(texts, context);
+        object.set(JsString::from(kind), texts, true, context)?;
+    }
+    Ok(object.into())
+}
+
+/// The id and label of the host this component shows.
+fn read_host(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let input =
+        render_input(context).ok_or_else(|| type_error("useHosts requires an active render"))?;
+    let host = [input.host_id, input.host_label].map(|text| JsString::from(text.as_str()).into());
+    Ok(JsArray::from_iter(host, context).into())
 }
 
 fn use_paseo(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -5239,10 +5408,6 @@ fn use_paseo(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVa
 
 fn client_play_audio(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
-}
-
-fn client_use_hosts(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsArray::new(context)?.into())
 }
 
 fn client_get_paseo_client(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -7901,84 +8066,29 @@ fn use_callback(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 }
 
 fn use_workspace(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let workspace_id = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let selector = args
-        .get(1)
-        .and_then(|value| value.as_object())
-        .and_then(JsFunction::from_object);
-    let (instance_id, scope, index) = next_hook(context)?;
-    let input = {
-        let state = HostStateHandle::get(context)?;
-        let state = state.0.borrow();
-        state
-            .rendering
-            .as_ref()
-            .map(|rendering| rendering.input.clone())
-            .ok_or_else(|| type_error("useWorkspace requires an active render"))?
-    };
-    let requested_workspace_id = if workspace_id.is_undefined() || workspace_id.is_null() {
-        None
-    } else {
-        Some(
-            workspace_id
-                .as_string()
-                .map(|value| value.to_std_string_escaped())
-                .ok_or_else(|| type_error("useWorkspace workspace id must be a string"))?,
-        )
-    };
-    let matches_workspace = requested_workspace_id
-        .as_deref()
-        .is_none_or(|workspace_id| workspace_id == input.workspace_id.as_str());
-    let selected = if input.workspace_id.is_empty() || !matches_workspace {
-        JsValue::null()
-    } else {
-        let mut workspace = ObjectInitializer::new(context);
-        workspace.property(
-            js_string!("id"),
-            JsString::from(input.workspace_id.as_str()),
-            Attribute::all(),
-        );
-        workspace.property(
-            js_string!("name"),
-            JsString::from(input.workspace_name.as_str()),
-            Attribute::all(),
-        );
-        let workspace: JsValue = workspace.build().into();
-        if let Some(selector) = selector {
-            selector.call(&JsValue::undefined(), &[workspace], context)?
-        } else {
-            workspace
-        }
-    };
-    let state = HostStateHandle::get(context)?;
-    let previous = {
-        let state = state.0.borrow();
-        match state
-            .hooks
-            .get(&hook_scope(instance_id, &scope))
-            .and_then(|slots| slots.get(index))
-        {
-            Some(HookSlot::Workspace { value: old }) => Some(old.clone()),
-            _ => None,
-        }
-    };
-    let reused = match previous {
-        Some(old) if shallow_equal(&old, &selected, context)? => Some(old),
-        _ => None,
-    };
-    if let Some(reused) = reused {
-        return Ok(reused);
+    let hook = next_hook(context)?;
+    let input = render_input(context)
+        .ok_or_else(|| type_error("useWorkspace requires an active render"))?;
+    let given = args.first().filter(|id| !id.is_null_or_undefined());
+    let requested = entity_id(given, context)?;
+    if given.is_some() && requested.is_none() {
+        return Err(type_error("useWorkspace requires a workspace ref or id"));
     }
-    set_hook_slot(
-        &mut state.0.borrow_mut(),
-        instance_id,
-        &scope,
-        index,
-        HookSlot::Workspace {
-            value: selected.clone(),
-        },
-    )?;
-    Ok(selected)
+    let shown = JsValue::from(JsString::from(input.workspace_id.as_str()));
+    let mut workspace = find_entity("workspaces", given.or(Some(&shown)), context)?;
+    // The panel can be drawn before the host published its directory.
+    if workspace.is_null()
+        && !input.workspace_id.is_empty()
+        && requested.is_none_or(|id| id == input.workspace_id)
+    {
+        let mut known = ObjectInitializer::new(context);
+        for (name, value) in [("id", &input.workspace_id), ("name", &input.workspace_name)] {
+            let value = JsString::from(value.as_str());
+            known.property(JsString::from(name), value, Attribute::all());
+        }
+        workspace = known.build().into();
+    }
+    select_entity(hook, workspace, args, context)
 }
 
 fn create_context(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

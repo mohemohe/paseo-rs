@@ -1272,6 +1272,45 @@ pub struct PluginListingTranslation {
     pub media: Option<Vec<String>>,
 }
 
+/// How many listings the directory shows before "show more" (upstream `LISTING_PAGE`).
+pub(crate) const LISTING_PAGE: usize = 50;
+
+/// What the plugin directory shows, and its open menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PluginBrowse {
+    /// `None` is every category.
+    pub(crate) category: Option<String>,
+    pub(crate) sort: PluginSort,
+    pub(crate) limit: usize,
+    pub(crate) menu: Option<PluginBrowseMenu>,
+}
+
+impl Default for PluginBrowse {
+    fn default() -> Self {
+        Self {
+            category: None,
+            sort: PluginSort::default(),
+            limit: LISTING_PAGE,
+            menu: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginBrowseMenu {
+    Category,
+    Sort,
+}
+
+/// Upstream `DirectorySort`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PluginSort {
+    #[default]
+    Popular,
+    Recent,
+    Name,
+}
+
 /// The registry locale tag for the app language, as used for listing translations.
 pub fn registry_locale(lang: Lang) -> &'static str {
     match lang {
@@ -2216,6 +2255,7 @@ pub struct State {
     /// Editing buffers and dropdown state owned by rendered plugin settings screens.
     pub(crate) plugin_text_inputs: BTreeMap<String, PluginTextInputState>,
     pub(crate) plugin_select_open: Option<String>,
+    pub(crate) plugin_browse: PluginBrowse,
     pub(crate) plugin_ui_revision: Cell<u64>,
     /// Sequential client-plugin execution consent prompts (upstream
     /// `PluginExecutionApprovals` queue).
@@ -2721,6 +2761,7 @@ impl Default for State {
             client_plugins: BTreeSet::new(),
             plugin_text_inputs: BTreeMap::new(),
             plugin_select_open: None,
+            plugin_browse: PluginBrowse::default(),
             plugin_ui_revision: Cell::new(0),
             plugin_approval_queue: Vec::new(),
             plugin_approval_next_id: 1,
