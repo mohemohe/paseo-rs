@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use rune::Tx;
 
 use super::install::{Installation, Staged};
+use super::pacing::{self, Pacing};
 use super::{AvailableUpdate, CHECK_INTERVAL, Download};
 use crate::live::WindowRole;
 use crate::preferences::UpdateMode;
@@ -59,6 +60,9 @@ pub(crate) struct AppUpdate {
     pub dismissed: Option<String>,
     /// When the next automatic check is due. Set only in the live app.
     pub next_check: Option<Instant>,
+    pub pacing: Pacing,
+    /// The last release seen in an unbroken line of paced ones since the downloaded one.
+    staged_head: Option<String>,
     check: Option<Receiver<CheckResult>>,
     work: Option<Receiver<Work>>,
     /// The download was not started by the user.
@@ -120,8 +124,11 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let now = Instant::now();
     if state.update.check.is_none() && state.update.next_check.is_some_and(|next| now >= next) {
         state.update.next_check = Some(now + CHECK_INTERVAL);
-        if state.settings.update_mode != UpdateMode::Off {
-            start_check(state);
+        if state.quit_guard.role == WindowRole::Primary {
+            check_if_due(state);
+        } else {
+            // Only the primary window asks, however many are open.
+            changed |= take_known(state);
         }
     }
     if state.update.work.is_some() {
@@ -139,6 +146,24 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
+fn check_if_due(state: &mut State) {
+    // A download that is not under way needs the check to start it.
+    let update = &state.update;
+    let unprepared = state.settings.update_mode == UpdateMode::Automatic
+        && update
+            .available
+            .as_ref()
+            .is_some_and(|update| update.install.is_some())
+        && matches!(update.stage, Stage::Available | Stage::Failed(_));
+    let due = unprepared
+        || update
+            .pacing
+            .check_is_due(crate::pull_request::now_millis());
+    if due && state.settings.update_mode != UpdateMode::Off {
+        start_check(state);
+    }
+}
+
 fn start_check(state: &mut State) {
     state.update.check = Some(spawn(|send| {
         let _ = send.send(super::check());
@@ -153,9 +178,56 @@ pub(crate) fn check_now(state: &mut State) {
     }
 }
 
-pub(crate) fn checked(state: &mut State, result: CheckResult) -> bool {
+fn shared(state: &State) -> std::sync::MutexGuard<'_, Option<AvailableUpdate>> {
+    let update = &state.quit_guard.update;
+    update
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Shows in a project window what the primary one found. A release that the user looked up in
+/// this window stays while the primary one waits for its turn in the rollout.
+fn take_known(state: &mut State) -> bool {
+    let Some(known) = shared(state).clone() else {
+        return false;
+    };
+    let known = Some(AvailableUpdate {
+        install: None,
+        ..known
+    });
+    let changed = state.update.available != known;
+    state.update.available = known;
+    changed
+}
+
+/// Leaves out a release that this app does not take by itself yet.
+fn admitted(state: &mut State, update: AvailableUpdate) -> Option<AvailableUpdate> {
+    let update_state = &mut state.update;
+    let known = update_state.available.as_ref();
+    if known.is_some_and(|known| known.version == update.version) {
+        return Some(update);
+    }
+    let rollout = update.rollout.as_ref();
+    if let (Stage::Ready(_), Some(head)) = (&update_state.stage, &update_state.staged_head)
+        && pacing::holds(head, &update.version, rollout)
+    {
+        update_state.staged_head = Some(update.version);
+        return update_state.available.clone();
+    }
+    let now = crate::pull_request::now_millis();
+    let admits = update_state.pacing.admits(&update.version, rollout, now);
+    admits.then_some(update)
+}
+
+pub(crate) fn checked(state: &mut State, mut result: CheckResult) -> bool {
     if state.update.status == CheckStatus::Checking {
         state.update.last_checked = Some(crate::pull_request::now_millis());
+    } else if let Ok(update) = &mut result {
+        state
+            .update
+            .pacing
+            .checked(crate::pull_request::now_millis());
+        *update = update.take().and_then(|update| admitted(state, update));
     }
     let status = match &result {
         Ok(Some(_)) => CheckStatus::NotChecked,
@@ -171,9 +243,9 @@ pub(crate) fn checked(state: &mut State, result: CheckResult) -> bool {
     let (Ok(mut available), false) = (result, state.update.stage == Stage::Installing) else {
         return changed;
     };
-    if state.quit_guard.role != WindowRole::Primary
-        && let Some(update) = &mut available
-    {
+    if state.quit_guard.role == WindowRole::Primary {
+        *shared(state) = available.clone();
+    } else if let Some(update) = &mut available {
         // One window per app installs the update.
         update.install = None;
     }
@@ -189,6 +261,7 @@ pub(crate) fn checked(state: &mut State, result: CheckResult) -> bool {
             state.update.work = None;
             state.update.install_when_ready = false;
             state.update.stage = Stage::Available;
+            state.update.staged_head = None;
         }
     }
     let waiting = matches!(state.update.stage, Stage::Available | Stage::Failed(_));
@@ -253,6 +326,7 @@ fn worked(state: &mut State, work: Work, tx: &mut Tx) -> bool {
     let stage = match work {
         Work::Progress(percent) => Stage::Downloading(percent),
         Work::Prepared(Ok(staged)) => {
+            state.update.staged_head = Some(staged.version().to_owned());
             state.update.stage = Stage::Ready(staged);
             if state.update.install_when_ready {
                 request_restart(state, tx);
@@ -346,7 +420,8 @@ fn restart(state: &mut State, tx: &mut Tx) {
 
 /// What is left of an update when the app quits.
 pub(crate) enum Unfinished {
-    Install(Staged),
+    /// The downloaded release and the last one seen since that leaves it.
+    Install(Staged, String),
     Installing(Receiver<Work>),
 }
 
@@ -354,7 +429,9 @@ pub(crate) enum Unfinished {
 pub(crate) fn unfinished(state: &mut State) -> Option<Unfinished> {
     match &state.update.stage {
         Stage::Ready(staged) if state.settings.update_mode == UpdateMode::Automatic => {
-            Some(Unfinished::Install(staged.clone()))
+            let head = state.update.staged_head.clone();
+            let head = head.unwrap_or_else(|| staged.version().to_owned());
+            Some(Unfinished::Install(staged.clone(), head))
         }
         Stage::Installing => state.update.work.take().map(Unfinished::Installing),
         _ => None,
@@ -365,8 +442,8 @@ impl Unfinished {
     /// Runs on a background thread while the app quits.
     pub(crate) fn finish(self) {
         match self {
-            Self::Install(staged) => {
-                if still_published(staged.version(), super::check)
+            Self::Install(staged, head) => {
+                if still_published(staged.version(), &head, super::check)
                     && let Err(error) = staged.install()
                 {
                     eprintln!("could not install the update: {error}");
@@ -377,19 +454,27 @@ impl Unfinished {
     }
 }
 
-/// Whether the feed still names the downloaded release: a withdrawn one is not installed.
-fn still_published(version: &str, check: impl FnOnce() -> CheckResult + Send + 'static) -> bool {
+/// Whether the feed still names the downloaded release or a paced one that follows it: a withdrawn
+/// one is not installed.
+fn still_published(
+    version: &str,
+    head: &str,
+    check: impl FnOnce() -> CheckResult + Send + 'static,
+) -> bool {
     let checked = spawn(|send| {
         let _ = send.send(check());
     })
     .recv_timeout(QUIT_CHECK_WAIT);
-    matches!(checked, Ok(Ok(Some(update))) if update.version == version)
+    matches!(checked, Ok(Ok(Some(update)))
+        if update.version == version
+            || pacing::holds(head, &update.version, update.rollout.as_ref()))
 }
 
 fn example(version: &str) -> AvailableUpdate {
     AvailableUpdate {
         version: version.to_owned(),
         url: super::RELEASES_URL.to_owned(),
+        rollout: None,
         install: Some((
             Installation::example(),
             Download {
@@ -414,6 +499,37 @@ mod tests {
 
     fn release(version: &str) -> CheckResult {
         Ok(Some(example(version)))
+    }
+
+    fn paced(version: &str) -> CheckResult {
+        let rollout = Some(pacing::Rollout {
+            hours: 18.,
+            published: None,
+        });
+        Ok(Some(AvailableUpdate {
+            rollout,
+            ..example(version)
+        }))
+    }
+
+    #[test]
+    fn a_downloaded_release_stays_until_it_is_not_the_one_before() {
+        let mut state = State::default();
+        checked(&mut state, paced("0.2.0"));
+        let mut rt = runtime(state);
+        work(&mut rt, Work::Prepared(Ok(Staged::example("0.2.0"))));
+        for next in ["0.2.1", "0.2.2"] {
+            assert!(!checked(&mut rt.state, paced(next)));
+            assert!(matches!(rt.state.update.stage, Stage::Ready(_)));
+        }
+        // A release was missed, which may have fixed the downloaded one.
+        assert!(checked(&mut rt.state, paced("0.2.4")));
+        assert_eq!(rt.state.update.stage, Stage::Downloading(0));
+        work(&mut rt, Work::Prepared(Ok(Staged::example("0.2.4"))));
+        // The user asked for the newest one.
+        check_now(&mut rt.state);
+        assert!(checked(&mut rt.state, paced("0.2.5")));
+        assert_eq!(rt.state.update.available.as_ref().unwrap().version, "0.2.5");
     }
 
     fn runtime(state: State) -> Runtime<State> {
@@ -545,6 +661,19 @@ mod tests {
         checked(&mut state, release("0.2.0"));
         assert_eq!(state.update.stage, Stage::Available);
         assert!(state.update.available.unwrap().install.is_none());
+
+        // A window opened later knows what the primary one found.
+        let mut primary = State::default();
+        checked(&mut primary, release("0.2.0"));
+        let mut project = State::default();
+        project.quit_guard = primary.quit_guard.project();
+        assert!(take_known(&mut project));
+        assert!(!take_known(&mut project));
+        let known = project.update.available.clone().unwrap();
+        assert_eq!((&*known.version, known.install), ("0.2.0", None));
+        checked(&mut primary, Ok(None));
+        assert!(!take_known(&mut project));
+        assert!(project.update.available.is_some());
     }
 
     #[test]
@@ -591,7 +720,7 @@ mod tests {
         state.update.stage = Stage::Ready(Staged::example("0.2.0"));
         assert!(matches!(
             unfinished(&mut state),
-            Some(Unfinished::Install(staged)) if staged.version() == "0.2.0"
+            Some(Unfinished::Install(staged, _)) if staged.version() == "0.2.0"
         ));
         state.settings.update_mode = UpdateMode::Notify;
         assert!(unfinished(&mut state).is_none());
@@ -608,10 +737,12 @@ mod tests {
 
     #[test]
     fn a_withdrawn_release_is_not_installed_on_quit() {
-        assert!(still_published("0.2.0", || release("0.2.0")));
-        assert!(!still_published("0.2.0", || release("0.2.1")));
-        assert!(!still_published("0.2.0", || Ok(None)));
-        assert!(!still_published("0.2.0", || Err("offline".into())));
+        let published = |check: fn() -> CheckResult| still_published("0.2.0", "0.2.0", check);
+        assert!(published(|| release("0.2.0")));
+        assert!(published(|| paced("0.2.1")));
+        assert!(!published(|| release("0.2.1")));
+        assert!(!published(|| Ok(None)));
+        assert!(!published(|| Err("offline".into())));
     }
 
     #[test]

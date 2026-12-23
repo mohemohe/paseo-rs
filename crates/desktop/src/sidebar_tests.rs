@@ -2067,6 +2067,7 @@ fn footer_buttons_open_usage_hosts_and_the_new_workspace_flow() {
 fn the_update_indicator_shows_the_new_release_and_opens_its_page() {
     let mut state = State::default();
     state.update.available = Some(crate::updates::AvailableUpdate {
+        rollout: None,
         version: "0.2.0".to_owned(),
         url: "https://github.com/mohemohe/paseo-rs/releases/tag/v0.2.0".to_owned(),
         install: None,

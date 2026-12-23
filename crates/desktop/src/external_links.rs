@@ -238,13 +238,11 @@ mod tests {
 
     #[test]
     fn every_window_follows_the_approvals() {
-        use crate::live::WindowRole;
         use crate::preferences::PreferenceStore;
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("storage.json");
-        let open = |role| PreferenceStore::load_for_window(path.clone(), role);
-        let mut main = open(WindowRole::Primary);
-        let mut project = open(WindowRole::Project);
+        let open = || PreferenceStore::load_for_window(path.clone());
+        let (mut main, mut project) = (open(), open());
         project.allow_external_protocol("vscode:");
         project.allow_external_protocol("mailto:");
         assert_eq!(main.external_protocols(), ["mailto:", "vscode:"]);

@@ -10,6 +10,7 @@
 pub(crate) mod flow;
 mod folder;
 mod install;
+pub(crate) mod pacing;
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -26,11 +27,11 @@ const FEED_PATH: &str = "/paseo-rs/update.json";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
-/// How often a running app asks GitHub Pages for a newer release.
+/// How often a running app looks whether it is time to ask GitHub Pages for a newer release.
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// A published release newer than the running build.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AvailableUpdate {
     /// The dotted version, without a leading `v`.
     pub version: String,
@@ -38,6 +39,8 @@ pub(crate) struct AvailableUpdate {
     pub url: String,
     /// The app to replace and what replaces it, if this build can update itself.
     pub install: Option<(Installation, Download)>,
+    /// Set while the release is meant to reach the apps gradually.
+    pub rollout: Option<pacing::Rollout>,
 }
 
 /// A file of a release.
@@ -65,6 +68,10 @@ struct Feed {
     url: Option<String>,
     #[serde(default)]
     tag: Option<String>,
+    #[serde(default, rename = "publishedAt")]
+    published_at: serde_json::Value,
+    #[serde(default, rename = "rolloutHours")]
+    rollout_hours: serde_json::Value,
 }
 
 /// Fetches the feed and returns the newer release, or `None` when this build is current.
@@ -135,7 +142,16 @@ fn parse_feed(
                 .map(|tag| format!("{RELEASES_URL}/tag/{tag}"))
         })
         .unwrap_or_else(|| RELEASES_URL.to_owned());
+    let hours = feed.rollout_hours.as_f64().filter(|hours| *hours > 0.);
+    let rollout = hours.map(|hours| pacing::Rollout {
+        hours,
+        published: feed
+            .published_at
+            .as_str()
+            .and_then(crate::sidebar_model::iso_millis),
+    });
     Ok(Some(AvailableUpdate {
+        rollout,
         version: latest.to_string(),
         url,
         install: installable(feed.assets).and_then(|download| Some((installation()?, download))),
@@ -381,6 +397,24 @@ mod tests {
             .expect("a newer release");
         assert_eq!(update.version, "0.2.0");
         assert_eq!(update.url, RELEASES_URL);
+    }
+
+    #[test]
+    fn a_release_is_paced_only_with_usable_rollout_hours() {
+        let rollout = |hours: serde_json::Value| {
+            let feed = serde_json::json!({
+                "version": "0.2.0",
+                "publishedAt": "2026-12-01T00:00:00Z",
+                "rolloutHours": hours,
+            });
+            let update = parse(feed.to_string().as_bytes(), "0.1.0").unwrap();
+            update.unwrap().rollout
+        };
+        let paced = rollout(serde_json::json!(18)).unwrap();
+        assert_eq!(paced.hours, 18.);
+        assert_eq!(paced.published, Some(1_796_083_200_000));
+        assert_eq!(rollout(serde_json::json!(0)), None);
+        assert_eq!(rollout(serde_json::json!("soon")), None);
     }
 
     #[test]

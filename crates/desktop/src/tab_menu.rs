@@ -486,6 +486,8 @@ fn save(s: &mut State, tx: &mut Tx) {
 pub(crate) struct QuitGuard {
     total: Arc<AtomicUsize>,
     local: usize,
+    /// The release that the primary window found, for the windows opened later.
+    pub(crate) update: Arc<std::sync::Mutex<Option<crate::updates::AvailableUpdate>>>,
     pub(crate) role: crate::live::WindowRole,
 }
 
@@ -494,6 +496,7 @@ impl QuitGuard {
         Self {
             total: self.total.clone(),
             local: 0,
+            update: self.update.clone(),
             role: crate::live::WindowRole::Project,
         }
     }

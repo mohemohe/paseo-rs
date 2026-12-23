@@ -35,8 +35,8 @@ fn load_window_stores(state: &mut State, home: &std::path::Path, role: WindowRol
         state.onboarding = crate::state::Onboarding::Hidden;
     }
     state.provider_cache =
-        PreferenceStore::load_for_window(home.join("desktop/provider-catalog.json"), role);
-    crate::state::apply_preference_store(state, PreferenceStore::load_for_window(path, role));
+        PreferenceStore::load_for_window(home.join("desktop/provider-catalog.json"));
+    crate::state::apply_preference_store(state, PreferenceStore::load_for_window(path));
     // Only the primary restores and saves tabs, panes and last_workspace.
     if role == WindowRole::Primary {
         state.set_layout_store_path(home.join("desktop-layout.json"));
@@ -83,9 +83,17 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.support.home = options.home.clone();
     let home = options.home.clone();
     state.editor_detection = Some(background(move || editors::detect_editors(&home)));
+    if role == WindowRole::Primary {
+        state.update.pacing = crate::updates::pacing::Pacing::open(
+            options.home.join("desktop/app-update-pacing.json"),
+            env!("CARGO_PKG_VERSION"),
+            crate::pull_request::now_millis(),
+        );
+    }
     // The first live poll starts the update check; headless tests never install this hook.
     state.update.next_check = Some(std::time::Instant::now());
     load_window_stores(state, &options.home, role);
+    state.prefs.set_waker(waker.clone());
     match bridge::spawn_for_window(options, waker, role, state.bridge_lang.clone()) {
         Ok(handle) => {
             state.bridge_commands = Some(handle.commands);
@@ -219,6 +227,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if !state.live_mode {
         return changed | sidebar_actions::poll_history(state, tx);
     }
+    changed |= crate::state::sync_preferences(state);
     state.sync_explorer_page();
     changed |= state.add_found_pull_request();
     changed |= crate::import_session::poll(state, tx);
@@ -1856,7 +1865,7 @@ mod host_tests {
     }
 
     #[test]
-    fn sidebar_project_window_cannot_overwrite_primary_files() {
+    fn every_window_saves_its_settings_and_only_the_primary_its_layout() {
         let home = tempfile::tempdir().unwrap();
         let path = PreferenceStore::default_path(home.path());
         let layout = home.path().join("desktop-layout.json");
@@ -1873,15 +1882,29 @@ mod host_tests {
         project.enter_live_mode();
         load_window_stores(&mut project, home.path(), WindowRole::Project);
         assert_eq!(project.sidebar_layout.width, 312.);
+        // Neither window undoes what the other one saves.
         primary.set_sidebar_width(401.);
-        project.set_sidebar_width(333.);
+        crate::state::update_settings(&mut project, |s| s.set_language("ja"));
+        assert!(crate::state::sync_preferences(&mut primary));
+        assert_eq!(primary.settings.language, "ja");
+        project.set_sidebar_sort(crate::sidebar_layout::Sort::Manual);
+        assert!(crate::state::sync_preferences(&mut primary));
+        assert_eq!(
+            primary.sidebar_layout.sort,
+            crate::sidebar_layout::Sort::Manual
+        );
+        crate::state::update_settings(&mut primary, |s| s.chat_outline_enabled = false);
+        assert!(crate::state::sync_preferences(&mut project));
+        assert_eq!(project.settings, primary.settings);
         project.connect_layout("host", "local");
         project.replace_live_workspaces(primary.workspaces.clone());
         assert_eq!(project.selected_workspace, "ws-plugins");
         crate::state::select_workspace(&mut project, "ws-paseo");
         project.flush_layout();
         assert_eq!(std::fs::read(layout).unwrap(), saved);
-        assert_eq!(PreferenceStore::load(path).sidebar_layout().width, 401.);
+        let saved = PreferenceStore::load(path);
+        assert_eq!(saved.sidebar_layout().width, 401.);
+        assert_eq!(saved.app_settings(), primary.settings);
     }
 
     #[test]

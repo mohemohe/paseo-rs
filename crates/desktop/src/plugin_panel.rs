@@ -242,7 +242,6 @@ impl PluginPanelSupervisor {
                 supervisor.server_id = server_id;
                 supervisor.settings = Arc::new(Mutex::new(PreferenceStore::load_for_window(
                     home.join("desktop/plugin-settings.json"),
-                    role,
                 )));
                 supervisor.run(command_receiver);
                 let _ = done.send(());
@@ -2181,7 +2180,9 @@ impl PluginClientHost for DesktopPluginHost {
     }
 
     fn read_device_settings(&self, id: &str) -> Result<Option<Value>, String> {
-        Ok(lock(&self.settings).get(&self.settings_key(id)).cloned())
+        let mut settings = lock(&self.settings);
+        settings.sync();
+        Ok(settings.get(&self.settings_key(id)).cloned())
     }
 
     fn write_device_settings(&self, id: &str, value: Value) -> Result<(), String> {

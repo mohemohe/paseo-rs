@@ -8677,6 +8677,34 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
     sync_theme(state);
 }
 
+/// Applies what another window changed in the preferences.
+pub(crate) fn sync_preferences(state: &mut State) -> bool {
+    use crate::preferences::{
+        APP_SETTINGS_KEY, REVIEW_DRAFTS_KEY, SIDEBAR_ORDER_KEY, SIDEBAR_VIEW_KEY,
+    };
+    let changed = state.prefs.sync();
+    if changed.contains(APP_SETTINGS_KEY) {
+        state.settings = state.prefs.app_settings();
+        state.bridge_lang.set(state.settings.lang());
+        state.appearance_drafts = AppearanceDrafts::from(&state.settings);
+        sync_theme(state);
+    }
+    if changed.contains(SIDEBAR_VIEW_KEY) {
+        // Each window keeps its own filters, width and closed sections.
+        let saved = state.prefs.sidebar_layout();
+        state.sidebar_layout.grouping = saved.grouping;
+        state.sidebar_layout.sort = saved.sort;
+        state.sidebar_layout.show_background = saved.show_background;
+    }
+    if changed.contains(SIDEBAR_ORDER_KEY) {
+        state.sidebar_order = state.prefs.sidebar_order();
+    }
+    if changed.contains(REVIEW_DRAFTS_KEY) {
+        state.reviews.drafts = state.prefs.review_drafts();
+    }
+    !changed.is_empty()
+}
+
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
     state.shortcut_capture = None;

@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod shared;
+
 const CHANGES_KEY: &str = "@paseo:changes-preferences";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -32,7 +34,7 @@ struct ChangesPreferences {
 
 const SHORTCUTS_KEY: &str = "@paseo:keyboard-shortcut-overrides";
 const DRAFTS_KEY: &str = "paseo-drafts";
-const REVIEW_DRAFTS_KEY: &str = "@paseo:review-draft-store";
+pub(crate) const REVIEW_DRAFTS_KEY: &str = "@paseo:review-draft-store";
 pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences";
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
 pub const ONBOARDING_KEY: &str = "@paseo:onboarding";
@@ -43,8 +45,8 @@ const PLUGIN_APPROVALS_KEY: &str = "@paseo:plugin-execution-approvals";
 const PLUGIN_APPROVAL_BYPASS_KEY: &str = "@paseo:plugin-execution-approval-bypass";
 const EXTERNAL_PROTOCOLS_KEY: &str = "@paseo:external-protocols";
 const PANEL_STATE_KEY: &str = "panel-state";
-const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
-const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
+pub(crate) const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
+pub(crate) const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
 const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed-sections";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -67,6 +69,8 @@ pub struct PreferenceStore {
     path: Option<PathBuf>,
     values: Map<String, Value>,
     corrupt: bool,
+    /// Set in the app, where several windows use the file. It replaces `path`.
+    shared: Option<shared::Link>,
 }
 
 impl PreferenceStore {
@@ -108,15 +112,40 @@ impl PreferenceStore {
     pub fn in_memory() -> Self {
         Self::default()
     }
-    // Each window loads a snapshot. A second whole-file writer could roll back
-    // unrelated edits, including drafts, made in the primary since startup.
-    pub(crate) fn load_for_window(path: PathBuf, role: crate::live::WindowRole) -> Self {
-        let mut store = Self::load(path);
-        if role == crate::live::WindowRole::Project {
-            store.path = None;
+    /// Every window writes only the keys it changes, and follows the others with `sync`.
+    pub(crate) fn load_for_window(path: PathBuf) -> Self {
+        let (link, values, corrupt) = shared::Link::open(&path, || {
+            let store = Self::load(path.clone());
+            (store.values, store.corrupt)
+        });
+        Self {
+            external_protocols_path: Some(path.with_file_name("external-protocols.json")),
+            path: None,
+            values,
+            corrupt,
+            shared: Some(link),
         }
-        store
     }
+
+    pub(crate) fn set_waker(&self, waker: rune::Waker) {
+        if let Some(shared) = &self.shared {
+            shared.set_waker(waker);
+        }
+    }
+
+    /// Takes over what other windows changed, and returns the keys.
+    pub(crate) fn sync(&mut self) -> BTreeSet<String> {
+        let Some(values) = self.shared.as_mut().and_then(shared::Link::changed) else {
+            return BTreeSet::new();
+        };
+        self.corrupt = false;
+        let before = std::mem::replace(&mut self.values, values);
+        let keys = before.keys().chain(self.values.keys());
+        keys.filter(|key| before.get(*key) != self.values.get(*key))
+            .cloned()
+            .collect()
+    }
+
     pub fn load(path: PathBuf) -> Self {
         let result = fs::read(&path).and_then(|bytes| {
             serde_json::from_slice::<Map<String, Value>>(&bytes).map_err(io::Error::from)
@@ -138,26 +167,27 @@ impl PreferenceStore {
         self.values.get(key)
     }
     pub fn set(&mut self, key: &str, value: Value) {
-        self.values.insert(key.to_owned(), value);
-        self.persist_edit();
+        let _ = self.edit(key, Some(value));
     }
     pub fn remove(&mut self, key: &str) {
-        self.values.remove(key);
-        self.persist_edit();
+        let _ = self.edit(key, None);
     }
     // Only explicit mutations may replace an unreadable file, even for a no-op removal.
-    fn persist_edit(&mut self) -> bool {
-        let Some(path) = &self.path else { return true };
-        match paseo_core::write_json_file_atomic(path, &self.values) {
-            Ok(()) => {
-                self.corrupt = false;
-                true
-            }
-            Err(e) => {
-                eprintln!("paseo-desktop: cannot write {}: {e}", path.display());
-                false
-            }
+    fn edit(&mut self, key: &str, value: Option<Value>) -> io::Result<()> {
+        match value.clone() {
+            Some(value) => self.values.insert(key.to_owned(), value),
+            None => self.values.remove(key),
+        };
+        let written = match (&mut self.shared, &self.path) {
+            (Some(shared), _) => shared.write(key, value),
+            (None, Some(path)) => paseo_core::write_json_file_atomic(path, &self.values),
+            (None, None) => return Ok(()),
+        };
+        match &written {
+            Ok(()) => self.corrupt = false,
+            Err(e) => eprintln!("paseo-desktop: cannot write the preferences: {e}"),
         }
+        written
     }
     // Zustand's AsyncStorage entry is itself a JSON string. Leave unreadable or
     // newer data untouched, even when another preference could be saved.
@@ -280,13 +310,14 @@ impl PreferenceStore {
         if self.corrupt {
             return Err("Cannot overwrite unreadable plugin settings".into());
         }
-        let mut next = self.values.clone();
-        next.insert(key, value);
-        if let Some(path) = &self.path {
-            paseo_core::write_json_file_atomic(path, &next).map_err(|e| e.to_string())?;
-        }
-        self.values = next;
-        Ok(())
+        let before = self.values.get(&key).cloned();
+        self.edit(&key, Some(value)).map_err(|error| {
+            match before {
+                Some(before) => self.values.insert(key, before),
+                None => self.values.remove(&key),
+            };
+            error.to_string()
+        })
     }
 
     // The store already holds the startup snapshot. Read it directly so dispatch,
@@ -346,10 +377,9 @@ impl PreferenceStore {
             self.remove(PLUGIN_APPROVAL_BYPASS_KEY);
             return;
         }
-        self.values
-            .insert(PLUGIN_APPROVAL_BYPASS_KEY.to_owned(), Value::Bool(true));
         // Like upstream, fail closed when the opt-in cannot be saved.
-        if !self.persist_edit() {
+        let saved = self.edit(PLUGIN_APPROVAL_BYPASS_KEY, Some(Value::Bool(true)));
+        if saved.is_err() {
             self.values.remove(PLUGIN_APPROVAL_BYPASS_KEY);
         }
     }
@@ -467,8 +497,8 @@ impl PreferenceStore {
     }
 
     fn save_plugin_decisions(&mut self, server_id: &str, decisions: Map<String, Value>) {
-        let mut hosts = match self.values.remove(PLUGIN_APPROVALS_KEY) {
-            Some(Value::Object(map)) => map,
+        let mut hosts = match self.get(PLUGIN_APPROVALS_KEY) {
+            Some(Value::Object(map)) => map.clone(),
             _ => Map::new(),
         };
         if decisions.is_empty() {
@@ -476,11 +506,8 @@ impl PreferenceStore {
         } else {
             hosts.insert(server_id.to_owned(), Value::Object(decisions));
         }
-        if !hosts.is_empty() {
-            self.values
-                .insert(PLUGIN_APPROVALS_KEY.to_owned(), Value::Object(hosts));
-        }
-        self.persist_edit();
+        let hosts = (!hosts.is_empty()).then_some(Value::Object(hosts));
+        let _ = self.edit(PLUGIN_APPROVALS_KEY, hosts);
     }
 
     // Upstream Zustand stores wrap their fields in { state, version }. Accept a

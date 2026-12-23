@@ -18,6 +18,10 @@ import re
 import sys
 
 APP_NAME = "Paseo.rs"
+# How long a release takes to reach every app that updates by itself. A line `<!-- rollout-hours: 0 -->`
+# in the release notes changes it, for example for an urgent fix.
+ROLLOUT_HOURS = 18
+ROLLOUT_PATTERN = re.compile(r"<!--\s*rollout-hours:\s*([0-9]{1,3})\s*-->")
 TAG_PATTERN = re.compile(
     r"^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
     r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
@@ -79,6 +83,11 @@ def published_releases(releases: list[dict]) -> list[dict]:
         selected.append({**release, "_version": version})
     selected.sort(key=lambda release: sort_key(release["_version"]), reverse=True)
     return selected
+
+
+def rollout_hours(release: dict) -> int:
+    match = ROLLOUT_PATTERN.search(release.get("body") or "")
+    return int(match.group(1)) if match else ROLLOUT_HOURS
 
 
 def installable_assets(release: dict) -> list[dict]:
@@ -280,6 +289,7 @@ def main() -> None:
                 "name": update.get("name"),
                 "url": update.get("html_url"),
                 "publishedAt": update.get("published_at"),
+                "rolloutHours": rollout_hours(update),
                 "assets": installable_assets(update),
             },
         )
