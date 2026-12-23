@@ -245,7 +245,13 @@ async fn workspace_create_and_ls() {
     fs::create_dir_all(&workspace_dir).expect("create workspace target directory");
     let workspace_arg = workspace_dir.to_string_lossy().into_owned();
 
-    let args = ["workspace", "create", workspace_arg.as_str()];
+    let args = [
+        "workspace",
+        "create",
+        workspace_arg.as_str(),
+        "--isolation",
+        "local",
+    ];
     let create_output = run_cli_async(home.path(), &args, None).await;
     assert_success(&create_output, &args);
     let stdout = stdout_text(&create_output);
@@ -258,7 +264,14 @@ async fn workspace_create_and_ls() {
         "create output should contain the workspace id: {stdout}"
     );
 
-    let args = ["--json", "workspace", "create", workspace_arg.as_str()];
+    let args = [
+        "--json",
+        "workspace",
+        "create",
+        workspace_arg.as_str(),
+        "--isolation",
+        "local",
+    ];
     let json_create_output = run_cli_async(home.path(), &args, None).await;
     assert_success(&json_create_output, &args);
     let created = parse_json_stdout(&json_create_output, "workspace create --json");
@@ -301,7 +314,14 @@ async fn agent_run_resolves_exact_workspace_from_env() {
     let handle = start_test_daemon(&home).await;
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
-    let args = ["--json", "workspace", "create", cwd.to_str().unwrap()];
+    let args = [
+        "--json",
+        "workspace",
+        "create",
+        cwd.to_str().unwrap(),
+        "--isolation",
+        "local",
+    ];
     let output = run_cli(home.path(), &args);
     assert_success(&output, &args);
     let created = parse_json_stdout(&output, "workspace create");

@@ -28,6 +28,7 @@ mod project;
 mod project_add;
 #[path = "project_config.rs"]
 mod project_config;
+mod reconciliation;
 mod recovery;
 pub(crate) mod remote;
 mod runtime;
@@ -50,9 +51,9 @@ use paseo_core::agent_storage::AgentStorage;
 use paseo_core::get_pid_lock_info;
 use paseo_core::managed_workspace;
 use paseo_core::registry::{
-    CheckoutPlacementInput, ProjectAllocationInput, ProjectRecord, ProjectRegistry,
-    WorkspaceRecord, WorkspaceRegistry, apply_metadata_patch, create_workspace_record,
-    generate_workspace_id, get_or_create_active_project, initial_checkout_workspace_placement,
+    ProjectAllocationInput, ProjectRecord, ProjectRegistry, WorkspaceRecord, WorkspaceRegistry,
+    apply_metadata_patch, create_workspace_record, generate_workspace_id,
+    get_or_create_active_project, initial_checkout_workspace_placement,
 };
 use paseo_core::workspace_provisioning::{GitClient, SystemProcessRunner, expand_tilde};
 use paseo_protocol::json::OptionalNullable;
@@ -195,6 +196,8 @@ struct WorkspaceServiceInner {
     subscribers: Mutex<HashMap<String, Subscriber>>,
     git: GitRuntimeService,
     observer: Arc<runtime::Observer>,
+    reconciler: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    inspections: reconciliation::Inspections,
     /// The project descriptor last announced through `project.update`, by
     /// project id.
     announced_projects: Mutex<HashMap<String, WorkspaceProjectDescriptor>>,
@@ -303,6 +306,8 @@ impl WorkspaceService {
                 subscribers: Mutex::new(HashMap::new()),
                 git,
                 observer: Arc::default(),
+                reconciler: Mutex::default(),
+                inspections: Default::default(),
                 announced_projects: Mutex::new(HashMap::new()),
             }),
         };
@@ -501,8 +506,10 @@ impl WorkspaceService {
         }
 
         let inner = Arc::clone(&self.inner);
+        let hides = ctx.hides_projectless();
         let listing =
-            tokio::task::spawn_blocking(move || list_workspaces_blocking(&inner, &payload)).await;
+            tokio::task::spawn_blocking(move || list_workspaces_blocking(&inner, &payload, hides))
+                .await;
         let listing = match listing {
             Ok(listing) => listing,
             Err(join_error) => {
@@ -2021,23 +2028,7 @@ fn provision_directory_workspace(
         .is_none()
         .then(|| managed_workspace::scope(&inner.paseo_home, cwd))
         .flatten();
-    let is_paseo_owned = managed.is_none()
-        && checkout.as_ref().is_some_and(|checkout| {
-            super::is_paseo_owned_worktree_path(&checkout.root_path, &inner.paseo_home)
-        });
-
-    let placement_input = CheckoutPlacementInput {
-        is_git,
-        current_branch: checkout
-            .as_ref()
-            .and_then(|checkout| checkout.branch.clone()),
-        worktree_root: checkout.as_ref().map(|checkout| checkout.root_path.clone()),
-        is_paseo_owned_worktree: is_paseo_owned,
-        main_repo_root: checkout
-            .as_ref()
-            .and_then(|checkout| checkout.main_repo_root.clone())
-            .filter(|_| managed.is_none()),
-    };
+    let placement_input = inner.placement_input(checkout.as_ref(), managed.is_some());
     let placement = initial_checkout_workspace_placement(cwd, &placement_input);
     let now = iso8601_utc_now();
 
@@ -2049,10 +2040,9 @@ fn provision_directory_workspace(
     let project_key = derive_project_key_for_checkout(cwd, checkout.as_ref(), server_id.as_deref());
     let project_kind = paseo_core::workspace_provisioning::project_kind_for_checkout(is_git);
 
-    let inherited_root = placement_input
-        .main_repo_root
-        .as_deref()
-        .filter(|_| inheritance.inherit_worktree_project && is_paseo_owned);
+    let inherited_root = placement_input.main_repo_root.as_deref().filter(|_| {
+        inheritance.inherit_worktree_project && placement_input.is_paseo_owned_worktree
+    });
     let project = match (project_id, inherited_root) {
         (None, _) if managed.is_some() => None,
         (None, Some(root)) => Some(
@@ -2294,6 +2284,7 @@ impl ListingError {
 fn list_workspaces_blocking(
     inner: &WorkspaceServiceInner,
     payload: &FetchWorkspacesRequestPayload,
+    hide_projectless: bool,
 ) -> Result<ListingPage, ListingError> {
     let projects = inner.projects.list_all().map_err(|error| {
         ListingError::internal(format!("failed to read project registry: {error}"))
@@ -2316,10 +2307,10 @@ fn list_workspaces_blocking(
         .iter()
         .filter(|workspace| {
             workspace.archived_at.as_option().is_none()
-                && workspace
-                    .project_id
-                    .as_deref()
-                    .is_none_or(|id| !archived_projects.contains(id))
+                && match workspace.project_id.as_deref() {
+                    Some(id) => !archived_projects.contains(id),
+                    None => !hide_projectless,
+                }
         })
         .collect();
 

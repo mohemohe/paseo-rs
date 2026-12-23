@@ -35,7 +35,7 @@ pub fn command() -> Command {
                     Arg::new("isolation")
                         .long("isolation")
                         .value_name("local|worktree|managed")
-                        .help("Workspace isolation (default: managed without a path, project, or worktree options, else local)")
+                        .help("Workspace isolation (default: managed; required with a path, project, or worktree options)")
                         .num_args(1)
                         .action(ArgAction::Set),
                 )
@@ -472,7 +472,12 @@ async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<()
         {
             "managed"
         }
-        None => "local",
+        None => {
+            return Err(CliError::new(
+                "WORKSPACE_CREATE_FAILED",
+                "--isolation <local|worktree|managed> is required when specifying path, project, or worktree options",
+            ));
+        }
     };
     let target = select_daemon_target(global, false)?;
     let caller_path = positional

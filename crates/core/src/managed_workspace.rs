@@ -64,14 +64,23 @@ pub fn owned_root<'a>(paseo_home: &Path, cwd: &'a str) -> Option<&'a Path> {
     }
 }
 
+/// The managed directory that `cwd` is in, above which it has no repository.
+pub fn git_boundary(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_managed_id)
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == DIRECTORY)
+    })
+}
+
 /// `GIT_CEILING_DIRECTORIES` for a command in `cwd`. Without it, a managed directory would take
 /// a repository that contains `PASEO_HOME` for its own.
 pub fn git_ceiling(cwd: &Path) -> Option<OsString> {
-    let parent = cwd.ancestors().find_map(|path| {
-        let parent = path.parent()?;
-        (is_managed_id(path.file_name()?.to_str()?) && parent.file_name()? == DIRECTORY)
-            .then_some(parent)
-    })?;
+    let parent = git_boundary(cwd)?.parent()?;
     let mut paths: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default();

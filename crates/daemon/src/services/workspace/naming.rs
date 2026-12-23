@@ -331,19 +331,25 @@ impl WorkspaceUpdatePublisher {
                 });
             }
         };
+        let requested = result["branch"].as_str().map(|name| name.trim().to_owned());
+        let branch = tokio::task::spawn_blocking(move || {
+            let (root, placeholder) = target?;
+            rename(&root, &placeholder, &requested?).unwrap_or_else(|error| {
+                eprintln!("Failed to rename workspace branch: {error}");
+                None
+            })
+        })
+        .await?;
+        if branch.is_some() {
+            // Before the record, so the new title is never published with the old branch.
+            self.inner.git.invalidate_forge(&cwd);
+            self.inner.git.refresh_git(&cwd, None).await;
+            self.inner.git.spawn_forge_refresh_if_due(&cwd);
+        }
         let registry = self.inner.workspaces.clone();
         let key = id.clone();
-        let renamed = tokio::task::spawn_blocking(move || {
-            let branch = target.and_then(|(root, placeholder)| {
-                rename(&root, &placeholder, result["branch"].as_str()?.trim()).unwrap_or_else(
-                    |error| {
-                        eprintln!("Failed to rename workspace branch: {error}");
-                        None
-                    },
-                )
-            });
+        tokio::task::spawn_blocking(move || {
             let title = result["title"].as_str().unwrap_or_default().trim();
-            let renamed = branch.is_some();
             registry.update_with(&key, |current| {
                 if !title.is_empty()
                     && (current.title.as_ref().is_none_or(String::is_empty)
@@ -355,15 +361,9 @@ impl WorkspaceUpdatePublisher {
                     current.branch = branch;
                 }
                 current.updated_at = iso8601_utc_now();
-            })?;
-            Ok::<_, io::Error>(renamed)
+            })
         })
         .await??;
-        if renamed {
-            self.inner.git.invalidate_forge(&cwd);
-            self.inner.git.refresh_git(&cwd, None).await;
-            self.inner.git.spawn_forge_refresh_if_due(&cwd);
-        }
         self.publish_upsert(&id).await;
         Ok(())
     }

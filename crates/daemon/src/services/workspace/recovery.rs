@@ -140,7 +140,8 @@ impl WorkspaceService {
     ) {
         let inner = self.inner.clone();
         let request_id = request.request_id.clone();
-        let result = tokio::task::spawn_blocking(move || list_archives(&inner, request))
+        let hides = ctx.hides_projectless();
+        let result = tokio::task::spawn_blocking(move || list_archives(&inner, request, hides))
             .await
             .map_err(std::io::Error::other)
             .and_then(|result| result);
@@ -167,6 +168,7 @@ impl WorkspaceService {
 fn list_archives(
     inner: &super::WorkspaceServiceInner,
     request: WorkspaceArchiveListRequestPayload,
+    hide_projectless: bool,
 ) -> std::io::Result<WorkspaceArchiveListResponsePayload> {
     let projects: HashMap<_, _> = inner
         .projects
@@ -187,6 +189,7 @@ fn list_archives(
                 Some(name) => Some(name.clone()),
                 None => continue,
             },
+            None if hide_projectless => continue,
             None => None,
         };
         if (ws.background && !request.include_background.unwrap_or(false))

@@ -44,7 +44,10 @@ pub(super) struct Observer {
 
 impl Drop for WorkspaceService {
     fn drop(&mut self) {
-        self.inner.observer.stop.notify_one();
+        // An archive holds a handle of its own, which must not end the observer when it is done.
+        if self.agents.is_some() {
+            self.inner.observer.stop.notify_one();
+        }
     }
 }
 

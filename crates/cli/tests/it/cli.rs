@@ -591,6 +591,8 @@ async fn workspace_rename_and_reset() {
         "workspace",
         "create",
         root.path().to_str().unwrap(),
+        "--isolation",
+        "local",
         "--json",
     ];
     let output = run_cli_async(home.path(), &args).await;

@@ -260,11 +260,13 @@ impl WorkspaceService {
         String,
     > {
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || super::list_workspaces_blocking(&inner, &request))
-            .await
-            .map_err(|e| e.to_string())?
-            .map(|page| (page.entries, page.page_info))
-            .map_err(|e| e.message)
+        tokio::task::spawn_blocking(move || {
+            super::list_workspaces_blocking(&inner, &request, false)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|page| (page.entries, page.page_info))
+        .map_err(|e| e.message)
     }
 
     pub(in crate::services) async fn tool_inspect_workspace(

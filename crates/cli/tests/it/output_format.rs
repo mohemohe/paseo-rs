@@ -300,7 +300,17 @@ async fn shortcuts_and_list_formats() {
     let daemon = start_test_daemon(&home).await;
     let cwd = home.path().canonicalize().unwrap();
     let path = cwd.to_str().unwrap();
-    let workspace = json_output(&home, &["workspace", "create", path, "--json"]);
+    let workspace = json_output(
+        &home,
+        &[
+            "workspace",
+            "create",
+            path,
+            "--isolation",
+            "local",
+            "--json",
+        ],
+    );
     let workspace_id = workspace["workspaceId"].as_str().unwrap();
     let mut ids = Vec::new();
     let mut responses = Vec::new();

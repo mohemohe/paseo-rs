@@ -123,6 +123,7 @@ mod workspace_creation_progress;
 mod workspace_labels_manage;
 mod workspace_manage;
 mod workspace_naming;
+mod workspace_reconciliation;
 mod workspace_recovery;
 mod workspace_reimport;
 mod workspace_scripts;

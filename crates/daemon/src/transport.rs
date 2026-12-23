@@ -467,6 +467,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     runtime.services.workspace.shutdown_scripts().await;
     runtime.services.workspace.tunnels().shutdown().await;
     runtime.services.workspace.shutdown_setups().await;
+    runtime.services.workspace.stop_reconciliation().await;
     runtime.services.workspace.finish_archives().await;
     runtime.services.shutdown_plugins().await;
 
@@ -833,6 +834,7 @@ async fn start_daemon_internal(
 
     recovery.start();
     services.restore_change_requests().await;
+    services.workspace.start_reconciliation();
     services.connected_hosts.connect_saved().await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (shutdown_request, _) = watch::channel(false);

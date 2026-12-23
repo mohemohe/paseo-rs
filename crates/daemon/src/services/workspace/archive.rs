@@ -37,8 +37,12 @@ pub(super) const ARCHIVE_MARKER: &str = "paseo.workspaceArchiveStamp";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ArchiveAction {
-    Archive { force: bool },
+    Archive {
+        force: bool,
+    },
     Auto,
+    /// The directory was deleted outside Paseo.
+    Missing,
     Undo,
     Recover,
 }
@@ -216,7 +220,9 @@ impl ArchiveOperations {
                 let record = workspace.record(&key, true).await?;
                 let _checkout = workspace.inner.archives.lock_checkout(&record).await?;
                 match action {
-                    ArchiveAction::Archive { .. } | ArchiveAction::Auto => {
+                    ArchiveAction::Archive { .. }
+                    | ArchiveAction::Auto
+                    | ArchiveAction::Missing => {
                         workspace
                             .archive(&agents, &key, connection, action, token.clone(), options)
                             .await
@@ -314,6 +320,36 @@ impl super::WorkspaceUpdatePublisher {
                 tracing::warn!(workspace_id = %id, warnings = %summary(&warnings), "Skipped auto-archive because archive checks returned warnings")
             }
             _ => {}
+        }
+    }
+}
+
+impl super::WorkspaceUpdatePublisher {
+    pub(super) async fn archive_missing(&self, agents: AgentService, id: String) {
+        let workspace = WorkspaceService {
+            agents: None,
+            inner: self.inner.clone(),
+        };
+        let outcome = self
+            .inner
+            .archives
+            .enqueue(
+                workspace,
+                agents,
+                0,
+                id.clone(),
+                ArchiveAction::Missing,
+                ArchiveOptions::default(),
+            )
+            .await;
+        match outcome {
+            Ok(Outcome::Archived { .. }) => {
+                tracing::info!(workspace_id = %id, "Archived a workspace whose directory is gone");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, workspace_id = %id, "Failed to archive a workspace whose directory is gone");
+            }
         }
     }
 }
@@ -491,7 +527,7 @@ impl WorkspaceService {
                         error: outcome.err().into(),
                     }),
                 },
-                ArchiveAction::Archive { .. } | ArchiveAction::Auto => {
+                ArchiveAction::Archive { .. } | ArchiveAction::Auto | ArchiveAction::Missing => {
                     let mut reply = ArchiveWorkspaceResponsePayload {
                         workspace_id,
                         request_id,
@@ -560,6 +596,14 @@ impl WorkspaceService {
             checks,
             actor,
         } = options;
+        let missing = action == ArchiveAction::Missing;
+        // Something may have archived it or made the directory again since it was found missing.
+        if missing
+            && (record.archived_at.as_option().is_some()
+                || !self.inner.directory_is_gone(&record).await)
+        {
+            return Ok(Outcome::Blocked(Vec::new()));
+        }
         let force = matches!(action, ArchiveAction::Archive { force: true });
         if !force && let Some(checks) = checks {
             let warnings = self
@@ -580,6 +624,9 @@ impl WorkspaceService {
         }
         let inner = Arc::clone(&self.inner);
         let (record, expected) = tokio::task::spawn_blocking(move || {
+            if missing {
+                return Ok((record, None));
+            }
             // A client that shows warnings does not read the checkout status before it archives.
             let observed = (checks != Some(ArchiveChecks::All))
                 .then(|| inner.git.checkout_observation(&record.cwd, connection))
@@ -629,6 +676,9 @@ impl WorkspaceService {
             if canceled.load(Ordering::Acquire) {
                 return Ok(Outcome::Canceled(at.clone()));
             }
+            if missing {
+                return self.archive_missing_record(id, &at).await;
+            }
             let checked_head = expected.as_ref().map(|checkout| checkout.head.clone());
             let archived = self
                 .archive_contents(agents, record, &at, checked_head, merged_url)
@@ -659,6 +709,30 @@ impl WorkspaceService {
             publisher.publish_agent_status(id).await;
         }
         result
+    }
+
+    /// Agents and terminals stay: what they hold is not lost with the directory.
+    async fn archive_missing_record(&self, id: &str, at: &str) -> Result<Outcome, String> {
+        let registry = self.inner.workspaces.clone();
+        let (key, stamp) = (id.to_owned(), at.to_owned());
+        tokio::task::spawn_blocking(move || {
+            registry.update_with(&key, |current| {
+                current.updated_at = stamp.clone();
+                current
+                    .metadata
+                    .insert(ARCHIVE_MARKER.into(), stamp.clone().into());
+                current.archived_at = Some(stamp).into();
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        self.inner.scripts.stop_all(Some(id)).await;
+        Ok(Outcome::Archived {
+            at: at.to_owned(),
+            removed: false,
+            left: None,
+        })
     }
 
     // Project unregister stops here. Only an ordinary workspace archive can

@@ -211,7 +211,17 @@ async fn workspace_and_aliases() {
     let h = home.path();
     let dir = h.join("project");
     fs::create_dir(&dir).unwrap();
-    let (workspace, _) = success(h, &["workspace", "create", dir.to_str().unwrap()]).await;
+    let (workspace, _) = success(
+        h,
+        &[
+            "workspace",
+            "create",
+            dir.to_str().unwrap(),
+            "--isolation",
+            "local",
+        ],
+    )
+    .await;
     let id = workspace["workspaceId"].as_str().unwrap();
     let (run, stderr) = success(
         h,

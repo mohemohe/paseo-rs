@@ -239,6 +239,7 @@ struct Cache<T> {
     baseline: Option<Vec<u8>>,
     order: Vec<String>,
     records: HashMap<String, T>,
+    on_change: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<T> Default for Cache<T> {
@@ -250,6 +251,7 @@ impl<T> Default for Cache<T> {
             baseline: None,
             order: Vec::new(),
             records: HashMap::new(),
+            on_change: None,
         }
     }
 }
@@ -469,7 +471,16 @@ impl<T: RegistryRecord> FileBackedRegistry<T> {
         state.baseline = Some(serialized);
         state.order = staged_order;
         state.records = staged_records;
+        if let Some(on_change) = &state.on_change {
+            on_change();
+        }
         Ok(())
+    }
+
+    /// Calls `listener` after every change. It runs while the registry is locked, so it must
+    /// not use the registry.
+    pub fn on_change(&self, listener: Box<dyn Fn() + Send + Sync>) {
+        self.lock().on_change = Some(listener);
     }
 
     pub fn upsert(&self, record: T) -> io::Result<()> {

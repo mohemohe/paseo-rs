@@ -515,6 +515,7 @@ impl AgentService {
         {
             filter.archived = None;
         }
+        filter.hide_projectless = ctx.hides_projectless();
         filter.history = Some(HistorySearch::new(
             history.search.as_deref().unwrap_or_default(),
         ));
@@ -656,6 +657,8 @@ pub(super) struct DirectoryFilter {
     archived: Option<bool>,
     exclude_subagents: bool,
     background: BackgroundVisibility,
+    /// The client cannot show a workspace without a project.
+    pub(super) hide_projectless: bool,
 }
 
 fn normalized(value: &str) -> Option<&str> {
@@ -738,6 +741,7 @@ impl DirectoryFilter {
             exclude_subagents: filter.and_then(|f| f.exclude_subagents) == Some(true),
             background,
             thinking,
+            hide_projectless: false,
         }
     }
 
@@ -749,6 +753,7 @@ impl DirectoryFilter {
         background_workspace: bool,
     ) -> Option<MatchClass> {
         if agent.internal == Some(true)
+            || (self.hide_projectless && project.is_none())
             || (agent.background == Some(true) && self.background != BackgroundVisibility::All)
             || (background_workspace && self.background == BackgroundVisibility::Foreground)
             || self

@@ -2633,10 +2633,9 @@ impl AgentService {
         // Internal registry key used for release; the client sees `response_id`.
         let subscription_id = subscription.as_ref().map(|ids| ids.id.clone());
         let response_subscription_id = subscription.as_ref().map(|ids| ids.response_id.clone());
-        let filter = Arc::new(DirectoryFilter::new(
-            &request,
-            ctx.supports_background_agents(),
-        ));
+        let mut filter = DirectoryFilter::new(&request, ctx.supports_background_agents());
+        filter.hide_projectless = ctx.hides_projectless();
+        let filter = Arc::new(filter);
         if let Some(ids) = subscription {
             let generation = request
                 .sync
@@ -10836,8 +10835,6 @@ async fn broadcast_directory_update(
             let payload = if let Some(snapshot) = current
                 && (generation.is_none() || active)
                 && subscriber_accepts(&subscriber.filter, snapshot, placement)
-                && !(subscriber.updates.hides_projectless()
-                    && placement.is_some_and(|placement| placement.project.is_none()))
             {
                 AgentUpdatePayload::Upsert {
                     subscription_id: Some(subscriber.response_id.clone()),

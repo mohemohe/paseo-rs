@@ -157,6 +157,8 @@ async fn workspace_create_worktree_isolation_creates_worktree() {
     let args = [
         "workspace",
         "create",
+        "--isolation",
+        "local",
         "--path",
         repo_arg.as_str(),
         "--mode",
@@ -244,6 +246,15 @@ async fn workspace_archive_preserves_directories_and_only_forces_dirty_worktrees
     let home = home.path();
     let list = ["workspace", "ls", "--json"];
 
+    let unspecified = ["workspace", "create", repo.path().to_str().unwrap()];
+    let refused = run_cli(home, &unspecified).await;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("--isolation <local|worktree|managed> is required"),
+        "{refused:?}"
+    );
+
     for (slug, force) in [
         (None, false),
         (Some("clean"), false),
@@ -257,6 +268,8 @@ async fn workspace_archive_preserves_directories_and_only_forces_dirty_worktrees
         ];
         if let Some(slug) = slug {
             create.extend(["--isolation", "worktree", "--worktree-slug", slug]);
+        } else {
+            create.extend(["--isolation", "local"]);
         }
         let created = json_stdout(&run_cli(home, &create).await, &create);
         let id = created["workspaceId"].as_str().unwrap();
