@@ -1564,6 +1564,55 @@ async fn archive_preserves_nested_linked_worktrees_even_with_force() {
 }
 
 #[tokio::test]
+async fn archive_removes_worktrees_that_git_alone_refuses_or_leaves_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = repository();
+    let library = repository();
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            library.path().to_str().unwrap(),
+            "library",
+        ],
+    );
+    commit(repo.path());
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let source = |slug| json!({"kind":"worktree","cwd":repo.path(),"worktreeSlug":slug});
+
+    // Git refuses to remove even a clean checkout with an initialized submodule.
+    let clean = client.create(source("submodule")).await;
+    let path = Path::new(clean["workspaceDirectory"].as_str().unwrap());
+    git(
+        path,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    );
+    assert!(path.join("library/.git").is_file());
+    let removed = client.archive(&clean["id"], false).await;
+    assert_eq!(removed["removedDirectory"], true, "{removed}");
+    assert!(!path.exists());
+
+    // A forced archive also finishes when Git itself refuses the removal.
+    let locked = client.create(source("locked")).await;
+    let path = Path::new(locked["workspaceDirectory"].as_str().unwrap());
+    git(repo.path(), &["worktree", "lock", path.to_str().unwrap()]);
+    let removed = client.archive(&locked["id"], true).await;
+    assert_eq!(removed["removedDirectory"], true, "{removed}");
+    assert!(!path.exists());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn forced_archive_keeps_checkout_when_head_cannot_be_pinned() {
     let home = tempfile::tempdir().unwrap();
     let repo = repository();

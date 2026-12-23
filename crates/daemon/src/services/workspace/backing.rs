@@ -32,7 +32,10 @@ fn kept_commit_ref(commit: &str) -> String {
 }
 
 pub(super) fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
-    let mut command = Command::new("git");
+    run_git(Command::new("git"), cwd, args)
+}
+
+fn run_git(mut command: Command, cwd: &Path, args: &[&str]) -> io::Result<String> {
     command
         .args(args)
         .current_dir(cwd)
@@ -749,11 +752,6 @@ fn remove(
     if verified != root {
         return Err(io::Error::other(UNPROVEN));
     }
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(root.to_str().ok_or_else(|| io::Error::other(UNPROVEN))?);
     if canceled.load(Ordering::Acquire) {
         return Ok(None);
     }
@@ -790,9 +788,76 @@ fn remove(
     {
         return Ok(Some(true));
     }
-    // Never fall back to recursive deletion if Git fails, even with force.
-    git(repo, &args)?;
+    if force {
+        remove_forced(repo, &root)?;
+    } else {
+        remove_clean(repo, &root)?;
+    }
     Ok(Some(true))
+}
+
+/// Upstream deletePaseoWorktree with force: Git can unregister the checkout and still leave
+/// files behind, for example while a build writes to it, so finish the deletion here.
+fn remove_forced(repo: &Path, root: &Path) -> io::Result<()> {
+    let path = root.to_str().ok_or_else(|| io::Error::other(UNPROVEN))?;
+    let _ = git(repo, &["worktree", "remove", "--force", path]);
+    remove_with_retries(root, |root| fs::remove_dir_all(root))?;
+    let _ = git(repo, &["worktree", "prune"]);
+    Ok(())
+}
+
+/// Upstream removeCleanWorktree: never deletes files that Git did not check.
+fn remove_clean(repo: &Path, root: &Path) -> io::Result<()> {
+    let path = root.to_str().ok_or_else(|| io::Error::other(UNPROVEN))?;
+    // The refusal below is matched by its text.
+    let mut command = Command::new("git");
+    command.env("LC_ALL", "C");
+    let Err(error) = run_git(command, repo, &["worktree", "remove", path]) else {
+        return Ok(());
+    };
+    if error
+        .to_string()
+        .ends_with("fatal: working trees containing submodules cannot be moved or removed")
+    {
+        // Git refuses even a clean initialized submodule. Recheck the contents before
+        // using Git's submodule removal path, without a recursive fallback.
+        assert_no_nested_linked_worktrees(root)?;
+        assert_clean(root)?;
+        return git(repo, &["worktree", "remove", "--force", path]).map(|_| ());
+    }
+    // Git can unregister the checkout even when removal fails. Only finish removing an
+    // empty directory so files left behind stay recoverable.
+    let unregistered =
+        git(repo, &["worktree", "list", "--porcelain", "-z"]).is_ok_and(|registrations| {
+            !registrations
+                .split('\0')
+                .any(|entry| entry.strip_prefix("worktree ") == Some(path))
+        });
+    if unregistered && remove_with_retries(root, |root| fs::remove_dir(root)).is_ok() {
+        return Ok(());
+    }
+    Err(error)
+}
+
+fn remove_with_retries(root: &Path, remove: fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let mut result = Ok(());
+    for delay in [0, 100, 300, 700, 1500] {
+        std::thread::sleep(Duration::from_millis(delay));
+        result = match remove(root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+        if result.is_ok() {
+            if !root.try_exists()? {
+                break;
+            }
+            result = Err(io::Error::other(format!(
+                "Directory still present after removal: {}",
+                root.display(),
+            )));
+        }
+    }
+    result
 }
 
 /// None denotes cancellation before the point of no return. A failed cleanup
