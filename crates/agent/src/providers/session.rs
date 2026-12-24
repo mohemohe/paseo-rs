@@ -29,6 +29,7 @@ use super::manifest::{
 };
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
+use super::opencode;
 use super::opencode::v2::OpenCodeV2Session;
 use super::opencode::{OpenCodeAgentSession, Server as OpenCodeServer, read_legacy_mode};
 use super::plugin::PluginAgentSession;
@@ -60,6 +61,9 @@ pub struct ProviderLaunchSpec {
     pub instruction_receipt: Option<Value>,
     /// Whether `system_prompt` has instructions of plugins, which can change later.
     pub plugin_instructions: bool,
+    /// Whether an OpenCode service that runs already may take the session. Paseo then installs
+    /// its plugin in the user's OpenCode configuration.
+    pub opencode_service: bool,
 }
 
 /// Upstream `LaunchWrapUnsupportedError`. Running without the wrap would drop a sandbox.
@@ -205,6 +209,15 @@ impl ProviderSession {
                 AcpAgentSession::start(spec, AcpFlavor::Generic).await?,
             )),
             ProviderKind::OpenCode => {
+                // The user sees the session in OpenCode too when the service runs it.
+                if let Some(service) = opencode::v2::service::discover(&spec).await {
+                    match OpenCodeV2Session::start(spec.clone(), service).await {
+                        Ok(session) => return Ok(Self::OpenCode2(session)),
+                        Err(error) => {
+                            eprintln!("The running OpenCode service refused the session: {error}");
+                        }
+                    }
+                }
                 let server = OpenCodeServer::for_session(&spec).await?;
                 Ok(if server.is_v2() {
                     Self::OpenCode2(OpenCodeV2Session::start(spec, server).await?)

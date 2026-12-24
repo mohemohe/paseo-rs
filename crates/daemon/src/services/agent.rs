@@ -1284,6 +1284,7 @@ impl AgentService {
             launch_wrap: Vec::new(),
             instruction_receipt: None,
             plugin_instructions: false,
+            opencode_service: false,
         };
         let mut commands = match connection {
             Some(connection) => {
@@ -7230,6 +7231,11 @@ async fn launch_non_claude(
         plugin_instructions: opened.system_prompt().is_some(),
         launch_wrap: opened.launch.wrap,
         instruction_receipt,
+        opencode_service: inner
+            .daemon_config
+            .as_ref()
+            .is_some_and(|config| config.opencode_service)
+            && paseo_agent::providers::opencode_service_fits(&provider.env),
     };
     if plugin {
         let connection = connect_plugin_provider(inner, &provider).await?;

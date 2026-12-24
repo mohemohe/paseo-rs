@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 /// Keeps its sessions in `store.json`, and works on a prompt as its text says.
 const SERVER: &str = r#"#!/usr/bin/env python3
-import base64, json, os, queue, sys, threading, time
+import base64, json, os, queue, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote
 
@@ -31,7 +31,7 @@ if "--version" in sys.argv:
 lock = threading.RLock()
 store = json.load(open("store.json")) if os.path.exists("store.json") else {}
 active, streams, asked, answers, mcp = {}, [], {}, {}, {}
-stops, serial, plugins, shells = {}, [len(store) * 1000], [0], {}
+stops, serial, plugins, shells, bound = {}, [len(store) * 1000], [0], {}, {}
 usage = {"input": 10, "output": 5, "reasoning": 1, "cache": {"read": 30, "write": 0}}
 
 def save():
@@ -83,6 +83,11 @@ def finish_tool(session, tool, **state):
     tool["state"].update(state)
     tool["time"]["completed"] = now()
     emit("session.tool.ended", session)
+
+def ask_paseo(session, path, body=None):
+    request = urllib.request.Request(bound[session]["baseUrl"] + "/_internal/opencode/" + path,
+        None if body is None else json.dumps(body).encode(), {"Authorization": "Bearer " + bound[session]["token"]})
+    return json.load(urllib.request.urlopen(request))
 
 def work(session, text):
     active[session] = {"type": "running"}
@@ -146,6 +151,13 @@ def work(session, text):
             message["time"]["completed"] = now()
             return end(session, "interrupted", reason="shutdown")
         text = json.dumps(answers[id])
+    if text == "tools":
+        own = "sessions/" + session
+        context = ask_paseo(session, own + "/context?tools")
+        ask_paseo(session, own + "/descendants/kid", {})
+        found = [ask_paseo(session, own + "/%s/%s" % call, {"say": "hi"})["content"][0]["text"] for call in
+                 [("tools", name) for name in context["tools"]] + [("mcp-tools", tool["name"]) for tool in context["mcpTools"]]]
+        text = json.dumps([context["tools"], [tool["name"] for tool in context["mcpTools"]], found, context.get("mcpInstructions")])
     say(session, message, 0, ["Hel", "lo"])
     finish_tool(session, run_tool(session, message, "bash"), status="completed",
                 content=[{"type": "text", "text": "a.txt"}])
@@ -207,7 +219,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.stream()
         if kind == "plugin":
             plugins[0] += 1
-            return self.answer({"data": [{"id": "core"}] if here and plugins[0] > 1 else []})
+            own = os.path.exists(os.environ["OPENCODE_CONFIG_DIR"] + "/plugins/paseo-managed-bridge/server.js")
+            own = [{"id": "paseo", "state": {"status": "active"}}] if own else []
+            return self.answer({"data": [{"id": "core"}] + own if here and plugins[0] > 1 else []})
+        if kind == "info":
+            return self.answer({"version": "2.0.29", "pid": os.getpid()})
+        if kind == "config":
+            return self.answer([{"type": "directory", "path": os.environ["OPENCODE_CONFIG_DIR"]}])
+        if kind == "rpc":
+            bound[body["input"]["sessionID"]] = body["input"]
+            return self.answer({"output": {"features": {"mcpTools": True}}})
         if kind == "provider":
             return self.answer({"data": [] if os.environ.get("FAKE_LOGGED_OUT") else [{"id": "p"}]})
         if parts[1:] == ["model", "default"]:
@@ -255,6 +276,8 @@ class Handler(BaseHTTPRequestHandler):
         if parts[2] == "active":
             return self.answer({"data": active})
         session, rest = parts[2], parts[3:]
+        if rest == ["environment"]:
+            return self.answer(None)
         if session not in store:
             return self.answer({"message": "Session not found"}, 404)
         info, messages = store[session]["info"], store[session]["messages"]
@@ -325,6 +348,16 @@ fn server(dir: &Path) -> PathBuf {
     path
 }
 
+/// Keeps the user's own OpenCode out of the test.
+fn isolated(dir: &Path) -> BTreeMap<String, String> {
+    let path = |name| dir.join(name).to_string_lossy().into_owned();
+    [
+        ("OPENCODE_CONFIG_DIR".to_owned(), path("config")),
+        ("XDG_STATE_HOME".to_owned(), path("state")),
+    ]
+    .into()
+}
+
 fn spec(dir: &Path) -> ProviderLaunchSpec {
     ProviderLaunchSpec {
         provider_id: "opencode".to_owned(),
@@ -332,7 +365,7 @@ fn spec(dir: &Path) -> ProviderLaunchSpec {
         kind: ProviderKind::OpenCode,
         executable: server(dir),
         args: Vec::new(),
-        env: BTreeMap::new(),
+        env: isolated(dir),
         cwd: dir.canonicalize().unwrap(),
         model: Some("p/m".to_owned()),
         mode_id: None,
@@ -347,13 +380,15 @@ fn spec(dir: &Path) -> ProviderLaunchSpec {
         launch_wrap: Vec::new(),
         instruction_receipt: None,
         plugin_instructions: false,
+        opencode_service: false,
     }
 }
 
 fn provider(dir: &Path, env: &[(&str, &str)]) -> ResolvedProviderConfig {
     let env = env
         .iter()
-        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()));
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .chain(isolated(dir));
     let input = ProviderOverrideInput {
         command: Some(vec![server(dir).to_string_lossy().into_owned()]),
         env: Some(env.collect()),
@@ -825,6 +860,107 @@ async fn mcp_servers_go_to_the_server_of_the_agent() {
         error.as_deref(),
         Some("Failed to add OpenCode MCP server 'broken': refused")
     );
+}
+
+/// Has one tool, which says what it was called with.
+const MCP: &str = r#"
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    result = {
+        "initialize": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "instructions": "Be careful."},
+        "tools/list": {"tools": [{"name": "read", "description": "Reads", "inputSchema": {"type": "object"}}]},
+        "tools/call": {"content": [], "structuredContent": message.get("params", {}).get("arguments")},
+    }[message["method"]]
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"#;
+
+#[tokio::test]
+async fn the_service_of_the_user_takes_a_session_with_the_tools_of_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut start = spec(dir.path());
+    let command = json!({"type": "stdio", "command": "python3", "args": ["-c", MCP]});
+    let mut paseo = command.clone();
+    paseo["url"] = json!("/mcp/agents?callerAgentId=a");
+    start.mcp_servers = [("files".to_owned(), command), ("paseo".to_owned(), paseo)].into();
+    start.opencode_service = true;
+
+    let port = {
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let mut service = tokio::process::Command::new(&start.executable)
+        .args(["serve", "--port", &port.to_string()])
+        .current_dir(dir.path())
+        .envs(&start.env)
+        .env("OPENCODE_PASSWORD", "secret")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fs::create_dir_all(dir.path().join("state/opencode")).unwrap();
+    let registered = json!({"url": format!("http://127.0.0.1:{port}"), "password": "secret",
+        "pid": service.id(), "version": "2.0.29"});
+    let file = dir.path().join("state/opencode/service.json");
+    fs::write(file, registered.to_string()).unwrap();
+
+    // Nothing else could run it.
+    let executable = std::mem::replace(&mut start.executable, PathBuf::from("/nonexistent"));
+    let mut session = ProviderSession::start_non_claude(start.clone())
+        .await
+        .unwrap();
+    send(&mut session, "tools").await;
+    let (rows, _) = turn(&mut session).await;
+    let told: Value =
+        serde_json::from_str(rows.last().unwrap().trim_start_matches("text")).unwrap();
+    let said = r#"{"say":"hi"}"#;
+    let instructions = "<mcp_instructions>\n  <server name=\"files\">\n    Be careful.\n  </server>\n</mcp_instructions>";
+    assert_eq!(
+        told,
+        json!([["read"], ["files_read"], [said, said], instructions])
+    );
+    let id = session.session_id().unwrap();
+    for own in [id.as_str(), "kid"] {
+        let sent = last_request(dir.path(), &format!("/session/{own}/environment"));
+        assert_eq!(
+            sent["variables"]["XDG_STATE_HOME"],
+            start.env["XDG_STATE_HOME"]
+        );
+    }
+
+    service.kill().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !format!("{:?}", session.process_state()).starts_with("Exited") {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    session.close().await.unwrap();
+
+    // Its own server loads the plugin as well, which then has to bring Paseo's tools.
+    start.executable = executable;
+    start.resume_session_id = Some(id);
+    let before = requests(dir.path()).len();
+    let mut session = ProviderSession::start_non_claude(start).await.unwrap();
+    send(&mut session, "tools").await;
+    let (rows, _) = turn(&mut session).await;
+    let told: Value =
+        serde_json::from_str(rows.last().unwrap().trim_start_matches("text")).unwrap();
+    assert_eq!(told, json!([["read"], [], [said], null]));
+    let added: Vec<_> = requests(dir.path())
+        .split_off(before)
+        .into_iter()
+        .map(|request| request.1)
+        .filter(|path| path.contains("/mcp/"))
+        .collect();
+    assert_eq!(added, ["/api/experimental/mcp/files"]);
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

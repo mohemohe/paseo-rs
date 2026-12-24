@@ -33,14 +33,17 @@ use crate::rewind::{ClaudeRewindCut, ClaudeRewindOutcome};
 use crate::session::ClaudeProcessState;
 use crate::{ChildHistoryEntry, ProviderImageStore};
 
+mod bridge;
 mod children;
 pub(super) mod history;
 mod prompt;
 mod requests;
+pub(in super::super) mod service;
 mod shells;
 pub(super) mod timeline;
 mod worker;
 
+use bridge::Bridge;
 use prompt::Prepared;
 use requests::Requests;
 pub(super) use timeline::detail as tool_detail;
@@ -313,6 +316,8 @@ struct Shared {
     api: Api,
     /// `None` for a server that Paseo did not start.
     child: Option<Mutex<Option<Child>>>,
+    /// Whether it is the service of the user, which ends when OpenCode wants it to.
+    service: bool,
     state: Mutex<State>,
     /// Asks the worker to look at the session now.
     wake: Notify,
@@ -431,8 +436,13 @@ fn chosen_variant(thinking: Option<&str>) -> Option<String> {
 }
 
 /// The MCP servers go to OpenCode itself, since only this session uses the server.
-async fn add_mcp_servers(api: &Api, spec: &ProviderLaunchSpec) -> Result<(), String> {
-    for (name, config) in &spec.mcp_servers {
+async fn add_mcp_servers(
+    api: &Api,
+    spec: &ProviderLaunchSpec,
+    takes: impl Fn(&Value) -> bool,
+) -> Result<(), String> {
+    let servers = || spec.mcp_servers.iter().filter(|(_, config)| takes(config));
+    for (name, config) in servers() {
         let mut config = opencode_mcp_config(config);
         if let Some(config) = config.as_object_mut() {
             config.remove("enabled");
@@ -443,14 +453,14 @@ async fn add_mcp_servers(api: &Api, spec: &ProviderLaunchSpec) -> Result<(), Str
         refused_mcp(spec, name, added.err().map(String::from))?;
     }
     let deadline = Instant::now() + READY_TIMEOUT;
-    while !spec.mcp_servers.is_empty() {
-        let servers = api.listed("/mcp").await?;
+    while servers().next().is_some() {
+        let listed = api.listed("/mcp").await?;
         let own = || {
-            servers.iter().filter_map(|server| {
+            listed.iter().filter_map(|server| {
                 let name = server["name"].as_str()?;
                 let status = &server["status"];
-                spec.mcp_servers
-                    .contains_key(name)
+                servers()
+                    .any(|(own, _)| own == name)
                     .then_some((name, status))
             })
         };
@@ -581,6 +591,8 @@ pub struct OpenCodeV2Session {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// How the server uses the tools of the agent, unless it connects to them itself.
+    bridge: Option<Bridge>,
     child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
 }
 
@@ -589,19 +601,51 @@ impl OpenCodeV2Session {
         spec: ProviderLaunchSpec,
         server: Server,
     ) -> Result<Self, String> {
-        let Server { target, child, .. } = server;
+        let Server {
+            target,
+            child,
+            service,
+            ..
+        } = server;
         let api = Api::new(target, &spec.cwd);
         api.ready().await?;
-        if child.is_some() {
-            add_mcp_servers(&api, &spec).await?;
+        let bridge = if child.is_some() {
+            let bridge = if service::has_plugin(&spec).await {
+                Bridge::start(&api, &spec, is_paseo_mcp, None).await
+            } else {
+                Err(String::new())
+            };
+            add_mcp_servers(&api, &spec, |config| {
+                bridge.is_err() || !is_paseo_mcp(config)
+            })
+            .await?;
+            bridge.ok()
+        } else if service || bridge::is_available(&api).await {
+            let environment = json!(crate::login_shell::launch_env(spec.env.clone()));
+            Some(Bridge::start(&api, &spec, |_| true, Some(environment)).await?)
         } else {
             refuse_mcp_servers(&spec)?;
-        }
+            None
+        };
         let info = open_session(&api, &spec).await?;
         let session = info["id"]
             .as_str()
             .ok_or("OpenCode session create response missing id")?
             .to_owned();
+        if let Some(bridge) = &bridge {
+            let bound = async {
+                bridge.bind(&session).await?;
+                bridge.prepare(&session).await
+            };
+            if let Err(error) = bound.await {
+                bridge.close(&session).await;
+                if spec.resume_session_id.is_none() {
+                    let path = session_path(&session, "");
+                    let _ = api.call("DELETE", &path, None, HTTP_TIMEOUT).await;
+                }
+                return Err(error);
+            }
+        }
         set_instructions(&api, &session, &spec).await?;
         let commands = api.commands().await?;
 
@@ -613,6 +657,7 @@ impl OpenCodeV2Session {
             session: session.clone(),
             api,
             child: child.map(|child| Mutex::new(Some(child))),
+            service,
             state: Mutex::new(State {
                 stopped: None,
                 turn: None,
@@ -638,6 +683,7 @@ impl OpenCodeV2Session {
             events_rx,
             event_buf: VecDeque::new(),
             tasks,
+            bridge,
             child_history: Some(child_history),
         };
         // Until the stream runs, a prompt could end unseen.
@@ -717,6 +763,9 @@ impl OpenCodeV2Session {
         let shared = &self.shared;
         let refused = unsupported("send_prompt");
         let prepared = self.prepare(&input).await;
+        if let Some(bridge) = &self.bridge {
+            bridge.bind(&shared.session).await.map_err(&refused)?;
+        }
         let info = shared.api.data(&shared.path("")).await.map_err(&refused)?;
         let mut turn = Turn::new(info["time"]["idle"].as_f64());
         turn.command = matches!(prepared, Prepared::Command(_));
@@ -1052,6 +1101,9 @@ impl OpenCodeV2Session {
         self.shared.state().stopped = Some(ClaudeProcessState::Closing);
         for task in self.tasks.drain(..) {
             task.abort();
+        }
+        if let Some(bridge) = self.bridge.take() {
+            bridge.close(&self.shared.session).await;
         }
         if let Some(child) = &self.shared.child {
             let child = child.lock().unwrap_or_else(|e| e.into_inner()).take();

@@ -294,6 +294,7 @@ async fn read_session(
             launch_wrap: Vec::new(),
             instruction_receipt: None,
             plugin_instructions: false,
+            opencode_service: false,
         };
         return read_plugin_session(spec, connection).await;
     }

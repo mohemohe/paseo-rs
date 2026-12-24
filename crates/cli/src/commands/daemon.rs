@@ -133,6 +133,7 @@ async fn run_foreground(
     let mut previous = None;
     let options = DaemonLaunchOptions {
         agent_hooks: AgentHookFiles::of_user(),
+        opencode_service: true,
         ..launch_options(managed, env_var_raw)
     };
     let shutdown = wait_for_shutdown_signal();

@@ -27,7 +27,8 @@ impl InProcessDaemonLauncher {
         }
     }
 
-    /// Lets the daemon install terminal activity hooks in the user's agent configuration.
+    /// Lets the daemon change the user's agent configuration: terminal activity hooks, and the
+    /// plugin for a running OpenCode service.
     pub fn with_agent_hooks(mut self) -> Self {
         self.agent_hooks = true;
         self
@@ -55,6 +56,7 @@ impl DaemonLauncher for InProcessDaemonLauncher {
                 DaemonLaunchOptions {
                     desktop_managed: true,
                     agent_hooks: self.agent_hooks.then(AgentHookFiles::of_user).flatten(),
+                    opencode_service: self.agent_hooks,
                     ..Default::default()
                 },
                 self.integrations.clone(),

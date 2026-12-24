@@ -42,6 +42,7 @@ pub use manifest::{
 pub use muse::{MuseAgentSession, discover_muse_catalog};
 pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::v2::OpenCodeV2Session;
+pub use opencode::v2::service::opencode_service_fits;
 pub use opencode::{
     OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands, read_legacy_mode,
 };

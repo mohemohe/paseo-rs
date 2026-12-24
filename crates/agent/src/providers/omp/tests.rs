@@ -108,6 +108,7 @@ async fn start(dir: &Path, mode: Option<&str>, timing: Timing) -> OmpAgentSessio
         launch_wrap: Vec::new(),
         instruction_receipt: None,
         plugin_instructions: false,
+        opencode_service: false,
     };
     OmpAgentSession::start_with(spec, timing).await.unwrap()
 }

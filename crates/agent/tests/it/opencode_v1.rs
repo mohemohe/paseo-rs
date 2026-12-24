@@ -164,6 +164,7 @@ fn spec(dir: &TempDir) -> ProviderLaunchSpec {
         launch_wrap: Vec::new(),
         instruction_receipt: None,
         plugin_instructions: false,
+        opencode_service: false,
     }
 }
 

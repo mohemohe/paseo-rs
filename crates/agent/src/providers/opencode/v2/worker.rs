@@ -96,7 +96,12 @@ async fn read_events(shared: Arc<Shared>, inputs: mpsc::UnboundedSender<Input>) 
             }
             let _ = inputs.send(Input::Lost);
         }
-        if let Some(code) = shared.exited() {
+        let exited = match shared.exited() {
+            // Only a refused connection tells that a service of the user is gone.
+            None if shared.service && shared.api.target.refuses().await => Some(None),
+            exited => exited,
+        };
+        if let Some(code) = exited {
             let _ = inputs.send(Input::Exited(code));
             return;
         }

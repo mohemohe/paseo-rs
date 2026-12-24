@@ -198,6 +198,17 @@ impl HttpTarget {
             .map_err(|_| format!("OpenCode HTTP {method} {path} timed out"))?
     }
 
+    fn is_local(&self) -> bool {
+        let host = self.host.trim_matches(['[', ']']);
+        ["localhost", "127.0.0.1", "::1", "0.0.0.0", "::"].contains(&host)
+    }
+
+    /// Whether nothing listens there any more.
+    async fn refuses(&self) -> bool {
+        let connected = TcpStream::connect(format!("{}:{}", self.host, self.port)).await;
+        connected.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+    }
+
     async fn connect_sse(&self, path: &str) -> Result<EventStream, String> {
         let addr = format!("{}:{}", self.host, self.port);
         let full_path = format!("{}{path}", self.base_path);
@@ -356,7 +367,11 @@ pub(super) struct Server {
     target: HttpTarget,
     version: OpenCodeApiVersion,
     child: Option<Child>,
+    /// The service that OpenCode runs in the background for the user.
+    service: bool,
 }
+
+const SERVER_URL_ENV: [&str; 2] = ["PASEO_OPENCODE_SERVER_URL", "OPENCODE_SERVER_URL"];
 
 /// The first of the variables that is set for the provider or the daemon.
 fn server_env(env: &BTreeMap<String, String>, keys: [&str; 2]) -> Option<String> {
@@ -385,7 +400,7 @@ impl Server {
             env,
             ["PASEO_OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_PASSWORD"],
         );
-        if let Some(url) = server_env(env, ["PASEO_OPENCODE_SERVER_URL", "OPENCODE_SERVER_URL"]) {
+        if let Some(url) = server_env(env, SERVER_URL_ENV) {
             if !wrap.is_empty() {
                 return Err(format!(
                     "Provider '{provider_id}' cannot run a session behind a launch wrap: OPENCODE_SERVER_URL names a server that is already running"
@@ -397,6 +412,7 @@ impl Server {
                 target,
                 version,
                 child: None,
+                service: false,
             });
         }
 
@@ -461,6 +477,7 @@ impl Server {
             target,
             version,
             child: Some(child),
+            service: false,
         })
     }
 

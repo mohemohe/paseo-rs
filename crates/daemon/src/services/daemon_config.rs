@@ -39,6 +39,7 @@ pub(crate) struct DaemonConfigStore {
     pub(super) password: Arc<super::password::PasswordStore>,
     server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
     agent_hooks: Option<paseo_core::agent_hooks::AgentHookFiles>,
+    pub(super) opencode_service: bool,
 }
 
 struct Snapshots {
@@ -164,6 +165,7 @@ impl DaemonConfigStore {
         }
         Self {
             agent_hooks,
+            opencode_service: launch.options.opencode_service,
             provider_changes: Arc::default(),
             policy,
             archive_after_merge,

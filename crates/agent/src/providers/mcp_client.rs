@@ -46,6 +46,8 @@ pub(super) type Stop<'a> = Pin<&'a mut (dyn Future<Output = String> + Send)>;
 
 pub(super) struct McpConnection {
     pub tools: Vec<McpTool>,
+    /// What the server tells the model about itself.
+    pub instructions: Option<String>,
     server: McpServer,
     client: tokio::sync::Mutex<Arc<Client>>,
     closed: AtomicBool,
@@ -53,9 +55,10 @@ pub(super) struct McpConnection {
 
 impl McpConnection {
     pub(super) async fn connect(server: McpServer) -> Result<Self, String> {
-        let (client, tools) = open(&server).await?;
+        let (client, tools, instructions) = open(&server).await?;
         Ok(Self {
             tools,
+            instructions,
             server,
             client: tokio::sync::Mutex::new(Arc::new(client)),
             closed: AtomicBool::new(false),
@@ -94,7 +97,7 @@ impl McpConnection {
     async fn renew(&self, stale: &Arc<Client>) -> Result<Arc<Client>, String> {
         let mut current = self.client.lock().await;
         if Arc::ptr_eq(&current, stale) {
-            let (client, _) = open(&self.server).await?;
+            let (client, ..) = open(&self.server).await?;
             *current = Arc::new(client);
         }
         Ok(current.clone())
@@ -107,7 +110,7 @@ impl McpConnection {
     }
 }
 
-async fn open(server: &McpServer) -> Result<(Client, Vec<McpTool>), String> {
+async fn open(server: &McpServer) -> Result<(Client, Vec<McpTool>, Option<String>), String> {
     let connect = async {
         let client = Client::start(server).await?;
         let mut never = std::pin::pin!(std::future::pending::<String>());
@@ -124,8 +127,9 @@ async fn open(server: &McpServer) -> Result<(Client, Vec<McpTool>), String> {
         client
             .notify("notifications/initialized", Value::Null)
             .await?;
+        let instructions = started["instructions"].as_str().map(str::to_owned);
         if started["capabilities"]["tools"].is_null() {
-            return Ok((client, Vec::new()));
+            return Ok((client, Vec::new(), instructions));
         }
         let listed = client
             .request("tools/list", json!({}), never)
@@ -144,7 +148,7 @@ async fn open(server: &McpServer) -> Result<(Client, Vec<McpTool>), String> {
                 })
             })
             .collect();
-        Ok((client, tools))
+        Ok((client, tools, instructions))
     };
     tokio::time::timeout(CONNECT_TIMEOUT, connect)
         .await

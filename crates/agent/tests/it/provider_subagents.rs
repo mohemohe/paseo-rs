@@ -43,6 +43,7 @@ fn spec(kind: ProviderKind, id: &str, executable: PathBuf, cwd: &Path) -> Provid
         launch_wrap: Vec::new(),
         instruction_receipt: None,
         plugin_instructions: false,
+        opencode_service: false,
     }
 }
 

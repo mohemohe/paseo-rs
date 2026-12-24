@@ -119,6 +119,9 @@ pub struct DaemonLaunchOptions {
     /// The user's agent configuration files, which `enableTerminalAgentHooks` edits. Without
     /// them the setting is only stored, so tests never touch the real ones.
     pub agent_hooks: Option<paseo_core::agent_hooks::AgentHookFiles>,
+    /// Lets the OpenCode service of the user run agents, which installs a plugin in the user's
+    /// OpenCode configuration. Off for the same reason.
+    pub opencode_service: bool,
 }
 
 impl fmt::Debug for DaemonLaunchOptions {
