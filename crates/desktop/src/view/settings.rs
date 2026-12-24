@@ -1,6 +1,7 @@
 //! The Settings page (upstream `screens/settings-screen.tsx`). As upstream's settings route does,
 //! it replaces the workspace shell: its own 320 pt sidebar starts with "← 戻る" and lists the
-//! sections in two groups, このデバイス and ホスト. Plugin
+//! sections in two groups, このデバイス and ホスト. A narrow window shows the list and the
+//! section one at a time. Plugin
 //! management lives only here, under ホスト → プラグイン.
 
 mod about;
@@ -39,7 +40,7 @@ use crate::state::{
     PluginPageTab, PluginRegistryDetail, PluginRegistryEntry, PluginReviewDetail,
     PluginReviewItemDetail, PluginRevisionDetail, PluginStatus, SettingsSection, State,
     close_plugin_page, close_settings, open_plugin_listing, reload_plugin, select_plugin,
-    select_settings_section, toggle_plugin,
+    select_settings_section, show_settings_list, toggle_plugin,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
@@ -57,6 +58,17 @@ pub(super) fn settings_page(
     layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
+    let compact = super::is_compact(chrome.window_width);
+    let mut settings = row()
+        .key("settings-page")
+        .role("region")
+        .label(tr(lang, "設定"))
+        .w_full()
+        .h_full();
+    if compact && state.settings_list {
+        connected_hosts::dialogs(state, t, kit, layer);
+        return settings.child(settings_sidebar(state, t, chrome, kit, layer));
+    }
     let content = match state.settings_section {
         SettingsSection::General => general::general_page(state, t, kit, layer),
         SettingsSection::Sidebar => sidebar_page(state, t),
@@ -120,13 +132,23 @@ pub(super) fn settings_page(
         .shrink()
         .min_w(0.0)
         .h_full()
-        .fill(t.surface0)
-        .child(
+        .fill(t.surface0);
+    if compact {
+        detail.push_child(chrome_strip(chrome));
+        detail.push_child(back_strip(
+            "settings-back-to-list",
+            tr(lang, "設定"),
+            t,
+            show_settings_list,
+        ));
+    } else {
+        detail.push_child(
             el().key("settings-detail-drag")
                 .w_full()
                 .h(metrics::HEADER_HEIGHT)
                 .window_drag(),
         );
+    }
     if let Some(banner) = error_banner(state, t) {
         detail.push_child(banner);
     }
@@ -148,14 +170,52 @@ pub(super) fn settings_page(
             .with_scroll_bar(t),
     );
 
-    row()
-        .key("settings-page")
-        .role("region")
-        .label(tr(lang, "設定"))
+    if !compact {
+        settings = settings.child(settings_sidebar(state, t, chrome, kit, layer));
+    }
+    settings.child(detail)
+}
+
+/// The room for the window controls above a strip.
+fn chrome_strip(chrome: Chrome) -> El {
+    el().key("settings-chrome")
         .w_full()
-        .h_full()
-        .child(settings_sidebar(state, t, chrome, kit, layer))
-        .child(detail)
+        .h(metrics::TRAFFIC_LIGHT_HEIGHT)
+        .pl(chrome.content_start())
+        .window_drag()
+}
+
+/// Upstream's header-variant `SidebarHeaderRow`: a 36 pt strip with its own rule.
+fn back_strip(key: &str, label: &'static str, t: &Theme, back: fn(&mut State)) -> El {
+    col()
+        .key(format!("{key}-strip"))
+        .w_full()
+        .h(metrics::HEADER_HEIGHT)
+        .px(8.0)
+        .justify_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .window_drag()
+        .child(
+            row()
+                .key(key)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .w_full()
+                .h(28.0_f32.max(type_scale::base().line_height))
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(t.surface_sidebar_hover)
+                .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
+                .child(
+                    text(label)
+                        .font(type_scale::base())
+                        .color(t.foreground_muted),
+                )
+                .on_press(back),
+        )
 }
 
 fn settings_sidebar(
@@ -226,53 +286,29 @@ fn settings_sidebar(
         );
         host_items.insert(host_items.len() - 1, item);
     }
-    col()
+    let sidebar = col()
         .key("settings-sidebar")
         .role("navigation")
         .label(tr(lang, "設定項目"))
-        .w(metrics::SIDEBAR_WIDTH)
         .h_full()
-        .fill(t.surface_sidebar)
-        .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
-        .child(
-            el().key("settings-chrome")
-                .w_full()
-                .h(metrics::TRAFFIC_LIGHT_HEIGHT)
-                .pl(chrome.content_start())
-                .window_drag(),
-        )
-        .child(
-            // Upstream's header-variant `SidebarHeaderRow`: a 36 pt strip with its own rule.
-            col()
-                .key("settings-back-strip")
-                .w_full()
-                .h(metrics::HEADER_HEIGHT)
-                .px(8.0)
-                .justify_center()
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-                .window_drag()
-                .child(
-                    row()
-                        .key("settings-back")
-                        .role("button")
-                        .label(tr(lang, "戻る"))
-                        .focusable(true)
-                        .w_full()
-                        .h(28.0_f32.max(type_scale::base().line_height))
-                        .px(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(8.0)
-                        .hover_fill(t.surface_sidebar_hover)
-                        .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
-                        .child(
-                            text(tr(lang, "戻る"))
-                                .font(type_scale::base())
-                                .color(t.foreground_muted),
-                        )
-                        .on_press(close_settings),
-                ),
-        )
+        .fill(t.surface_sidebar);
+    // A list that fills the window has no section open beside it.
+    let (sidebar, current) = if super::is_compact(chrome.window_width) {
+        (sidebar.w_full(), None)
+    } else {
+        let sidebar = sidebar
+            .w(metrics::SIDEBAR_WIDTH)
+            .border_sides([0.0, 1.0, 0.0, 0.0], t.border);
+        (sidebar, Some(state.settings_section))
+    };
+    sidebar
+        .child(chrome_strip(chrome))
+        .child(back_strip(
+            "settings-back",
+            tr(lang, "戻る"),
+            t,
+            close_settings,
+        ))
         .child(
             col()
                 .key("settings-sections")
@@ -316,7 +352,7 @@ fn settings_sidebar(
                         ),
                         (SettingsSection::About, tr(lang, "アプリ情報"), &icons::INFO),
                     ],
-                    state.settings_section,
+                    current,
                     t,
                 ))
                 .child(nav_group(
@@ -324,7 +360,7 @@ fn settings_sidebar(
                     tr(lang, "ホスト"),
                     Some(host::header(state, t, kit, layer)),
                     &host_items,
-                    state.settings_section,
+                    current,
                     t,
                 ))
                 .with_scroll_bar(t),
@@ -340,7 +376,7 @@ fn nav_group(
     label: &str,
     header: Option<El>,
     items: &[NavItem],
-    current: SettingsSection,
+    current: Option<SettingsSection>,
     t: &Theme,
 ) -> El {
     let mut group = col()
@@ -360,7 +396,7 @@ fn nav_group(
         .children(header);
     for &(section, title, glyph) in items {
         let slug = section.slug();
-        let selected = section == current;
+        let selected = Some(section) == current;
         let ink = if selected {
             t.foreground
         } else {
@@ -4474,6 +4510,43 @@ fn config_runtime(
 #[cfg(test)]
 mod host_navigation_tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_window_shows_the_list_or_a_section() {
+        let (mut rt, _rx) = config_runtime(SettingsSection::General, serde_json::json!({}));
+        let shown = |rt: &rune::Runtime<State>| {
+            ["settings-sidebar", "settings-detail"].map(|key| rt.find(key).is_some())
+        };
+        rt.update(|state, _| crate::state::open_settings(state));
+        rt.frame(0.016);
+        assert_eq!(shown(&rt), [true, true]);
+        rt.set_viewport((599., 1200.), 1.);
+        rt.frame(0.016);
+        rt.frame(0.016);
+        assert_eq!(shown(&rt), [true, false]);
+        rt.click("settings-nav-about");
+        rt.frame(0.016);
+        assert_eq!(shown(&rt), [false, true]);
+        assert_eq!(rt.state.settings_section, SettingsSection::About);
+        rt.click("settings-back-to-list");
+        rt.frame(0.016);
+        assert_eq!(shown(&rt), [true, false]);
+        rt.click("settings-back");
+        assert_eq!(rt.state.page, crate::state::Page::Workspace);
+        // A plugin's settings screen does not stay mounted behind the list.
+        rt.update(|state, _| {
+            state.plugin_page = true;
+            show_settings_list(state);
+        });
+        assert!(!rt.state.plugin_page);
+        // Something that leads to one section shows it at once.
+        rt.update(|state, _| {
+            crate::state::open_settings(state);
+            select_settings_section(state, SettingsSection::Terminals);
+        });
+        rt.frame(0.016);
+        assert_eq!(shown(&rt), [false, true]);
+    }
 
     #[test]
     fn localized_host_sections_fetch_config_on_entry() {

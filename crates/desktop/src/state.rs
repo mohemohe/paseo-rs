@@ -2454,6 +2454,9 @@ pub struct State {
     pub page: Page,
     /// The section the Settings page shows.
     pub settings_section: SettingsSection,
+    /// A narrow window shows either the list of sections or one of them, as upstream's compact
+    /// settings do.
+    pub(crate) settings_list: bool,
     pub(crate) shortcut_capture: Option<crate::shortcuts::Capture>,
     pub(crate) shortcut_pending: Option<crate::shortcuts::Pending>,
     pub(crate) shortcut_mismatch: bool,
@@ -2981,6 +2984,7 @@ impl Default for State {
             plugin_events: Vec::new(),
             page: Page::Workspace,
             settings_section: SettingsSection::General,
+            settings_list: false,
             shortcut_capture: None,
             shortcut_pending: None,
             shortcut_mismatch: false,
@@ -8866,6 +8870,7 @@ pub(crate) fn open_settings(state: &mut State) {
     state.history_controls.reopening = None;
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
+    state.settings_list = true;
     state.page = Page::Settings;
     // The workspace view is hidden, so its remote subscription must stop too (#584).
     state.close_remote_agent();
@@ -8912,7 +8917,17 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     }
     state.shortcut_capture = None;
     state.settings_section = section;
+    state.settings_list = false;
     state.fetch_host_remote_data();
+    state.sync_settings_screen();
+}
+
+/// Goes back from a section to the list, in a window too narrow for both.
+pub(crate) fn show_settings_list(state: &mut State) {
+    state.shortcut_capture = None;
+    // Its settings screen would stay mounted and keep its shortcuts.
+    state.plugin_page = false;
+    state.settings_list = true;
     state.sync_settings_screen();
 }
 
