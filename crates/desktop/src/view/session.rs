@@ -353,15 +353,20 @@ pub(crate) fn remote_permission_cards(
 }
 
 pub(crate) fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
+    spinner(key, label, 16.0, t)
+}
+
+fn spinner(key: String, label: &'static str, size: f32, t: &Theme) -> El {
+    let ring = size / 8.0;
     el().key(key)
         .role("progressbar")
         .label(label)
-        .size(16.0, 16.0)
-        .radius(8.0)
-        .border(2.0, t.foreground_muted.alpha(0.25))
+        .size(size, size)
+        .radius(size / 2.0)
+        .border(ring, t.foreground_muted.alpha(0.25))
         .child(
-            icon(&icons::RUNNING_ARC, 16.0)
-                .absolute(-2.0, -2.0)
+            icon(&icons::RUNNING_ARC, size)
+                .absolute(-ring, -ring)
                 .color(t.foreground_muted)
                 .sequence(
                     rune::Sequence::new(super::workspace::RING_TURN)
@@ -2517,12 +2522,26 @@ fn notice_row(entry: &TimelineEntry, t: &Theme) -> El {
 /// A divider row such as upstream's compaction marker: rules either side of a muted label.
 fn marker_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
     let lang = state.settings.lang();
+    let still = |glyph| icon(glyph, metrics::ICON_XS).color(t.foreground_muted);
     let (glyph, body) = match &entry.marker {
-        Some(TimelineMarker::Compaction(marker)) => (&icons::SCISSORS, marker.display_label(lang)),
+        Some(TimelineMarker::Compaction(marker)) => (
+            if marker.loading {
+                // React Native's small `ActivityIndicator`.
+                spinner(
+                    format!("timeline-entry-{}-spinner", entry.id),
+                    tr(lang, "読み込み中"),
+                    20.0,
+                    t,
+                )
+            } else {
+                still(&icons::SCISSORS)
+            },
+            marker.display_label(lang),
+        ),
         Some(TimelineMarker::ProviderSwitch(moved)) => {
             return provider_switch_row(state, entry, moved, t);
         }
-        None => (&icons::INFO, entry.body.clone()),
+        None => (still(&icons::INFO), entry.body.clone()),
     };
     let rule = || el().h(1.0).grow(1.0).fill(t.border);
     row()
@@ -2535,7 +2554,7 @@ fn marker_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
         .center_y()
         .gap(8.0)
         .child(rule())
-        .child(icon(glyph, metrics::ICON_XS).color(t.foreground_muted))
+        .child(glyph)
         .child(
             text(body)
                 .font(type_scale::meta())
@@ -2949,6 +2968,31 @@ mod tests {
         );
         let long = one_line(&"あ".repeat(ONE_LINE_MAX_CHARS));
         assert!(long.len() <= ONE_LINE_MAX_CHARS && !long.contains('\n'));
+    }
+
+    #[test]
+    fn a_compaction_in_progress_shows_a_spinner_until_it_is_done() {
+        let shown = |loading| {
+            let mut state = State::default();
+            let agent = state.agent_by_id_mut("agent-claude").unwrap();
+            agent.timeline.push(TimelineEntry {
+                id: "compacting".into(),
+                kind: TimelineKind::System,
+                marker: Some(TimelineMarker::Compaction(timeline::Compaction {
+                    loading,
+                    trigger: None,
+                    pre_tokens: None,
+                })),
+                ..Default::default()
+            });
+            let mut rt = Runtime::new(state, crate::view, (1440.0, 800.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            assert!(rt.find("timeline-entry-compacting").is_some());
+            rt.find("timeline-entry-compacting-spinner").is_some()
+        };
+        assert!(shown(true));
+        assert!(!shown(false));
     }
 
     #[test]
