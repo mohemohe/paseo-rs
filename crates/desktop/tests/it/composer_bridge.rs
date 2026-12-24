@@ -290,6 +290,7 @@ impl Fixture {
             thinking_option_id: None,
             system_prompt: None,
             options: BTreeMap::new(),
+            metadata: Default::default(),
             prompt: String::new(),
             images: Vec::new(),
             attachments: Vec::new(),
@@ -510,6 +511,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
         thinking_option_id: Some("high".to_owned()),
         system_prompt: None,
         options: BTreeMap::from([("fast_mode".to_owned(), true.into())]),
+        metadata: Default::default(),
         prompt: "look at these".to_owned(),
         images: vec![
             ComposerImage {
@@ -611,6 +613,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
         thinking_option_id: None,
         system_prompt: None,
         options: BTreeMap::new(),
+        metadata: Default::default(),
         prompt: "never runs".to_owned(),
         images: Vec::new(),
         attachments: Vec::new(),
@@ -709,9 +712,10 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
             provider,
             draft_id,
             model,
-            toggles,
+            controls,
             ..
         } => {
+            let toggles = controls.toggles;
             assert_eq!(provider, "claude");
             assert_eq!(draft_id, "draft:7");
             assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
@@ -732,6 +736,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
         thinking_option_id: Some("high".to_owned()),
         system_prompt: None,
         options: BTreeMap::new(),
+        metadata: Default::default(),
         prompt: "first".to_owned(),
         images: Vec::new(),
         attachments: Vec::new(),
@@ -1447,6 +1452,7 @@ async fn draft_retry_joins_creation_during_provider_startup() {
         thinking_option_id: None,
         system_prompt: None,
         options: BTreeMap::new(),
+        metadata: Default::default(),
         prompt: "start once".into(),
         images: Vec::new(),
         attachments: Vec::new(),

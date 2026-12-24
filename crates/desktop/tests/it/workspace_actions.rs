@@ -472,6 +472,7 @@ async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory
         thinking_option_id: None,
         system_prompt: None,
         options: BTreeMap::new(),
+        metadata: Default::default(),
         prompt: "Reply once".into(),
         images: vec![],
         attachments: vec![],

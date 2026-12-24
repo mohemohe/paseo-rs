@@ -1196,6 +1196,7 @@ mod tests {
                         role: None,
                     }),
                     source_id: None,
+                    subtitle: None,
                 },
             }],
         );

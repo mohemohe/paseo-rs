@@ -150,7 +150,13 @@ fn spinner(key: &str, state: &State, t: &Theme) -> El {
     )
 }
 
-fn component(state: &State, tree: &NeutralUiTree, plugin_id: &str, path: &str, t: &Theme) -> El {
+pub(super) fn component(
+    state: &State,
+    tree: &NeutralUiTree,
+    plugin_id: &str,
+    path: &str,
+    t: &Theme,
+) -> El {
     render_panel_tree(state, tree, plugin_id, &PluginPalette::new(t), path)
 }
 

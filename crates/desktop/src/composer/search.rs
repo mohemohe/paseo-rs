@@ -166,7 +166,10 @@ impl Resources {
             .get(&self.owner)?
             .iter()
             .find_map(|a| {
-                let AttachmentKind::Restored { value, source_id } = &a.kind else {
+                let AttachmentKind::Restored {
+                    value, source_id, ..
+                } = &a.kind
+                else {
                     return None;
                 };
                 let matches = match (

@@ -554,6 +554,8 @@ pub enum ShellMenu {
     Heartbeats,
     /// A plugin pill's menu or popover ([`crate::plugin_composer::OpenPill`]).
     PluginPill,
+    /// The list of a plugin's control ([`crate::plugin_composer::OpenControl`]).
+    PluginControl,
 }
 
 /// Stages of the header branch switcher.
@@ -2059,7 +2061,7 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         view.session.status = status;
     }
     if let Some(config) = page.config {
-        view.session.config = config;
+        view.session.config = *config;
     }
     if let Some(cwd) = page.cwd {
         view.session.config.cwd = cwd;
@@ -2344,6 +2346,7 @@ pub struct State {
     )>,
     plugin_compact: std::cell::Cell<bool>,
     pub(crate) plugin_pills: crate::plugin_composer::PluginPills,
+    pub(crate) plugin_controls: crate::plugin_composer::PluginControls,
     pub(crate) file_panels: crate::file_panels::FilePanels,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
@@ -2859,6 +2862,7 @@ impl Default for State {
             plugin_navigation: std::cell::RefCell::new((true, None, BTreeSet::new())),
             plugin_compact: Default::default(),
             plugin_pills: Default::default(),
+            plugin_controls: Default::default(),
             file_panels: Default::default(),
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
@@ -5164,7 +5168,7 @@ impl State {
                     view.session.status = status;
                 }
                 if let Some(config) = page.config {
-                    view.session.config = config;
+                    view.session.config = *config;
                 }
                 if let Some(cwd) = page.cwd {
                     view.session.config.cwd = cwd;
@@ -6391,6 +6395,27 @@ impl State {
                 .map_or("", String::as_str);
         }
         self.composer_drafts.get(key).map_or("", String::as_str)
+    }
+
+    /// [`Self::composer_text`], also of an agent whose saved draft was not opened yet.
+    pub(crate) fn saved_composer_text(&self, key: &ComposerDraftKey) -> std::borrow::Cow<'_, str> {
+        let text = self.composer_text(key);
+        if text.is_empty()
+            && !self.composer_drafts.contains_key(key)
+            && self.composer_owner.as_ref() != Some(key)
+            && let Some(saved) = self
+                .storage_key(key)
+                .and_then(|key| self.prefs.agent_draft(&key))
+        {
+            return saved.into();
+        }
+        text.into()
+    }
+
+    /// Whether `owner`'s composer is on the screen, in the focused pane or another one.
+    pub(crate) fn composer_is_shown(&self, owner: &ComposerDraftKey) -> bool {
+        self.page == Page::Workspace
+            && (self.composer_is_selected(owner) || self.composer_pane_id(owner).is_some())
     }
 
     /// A view snapshot of `owner`'s editor for its keyed `TextArea`.

@@ -61,7 +61,7 @@ fn owner(state: &State, target: &ControlTarget) -> Option<ComposerDraftKey> {
     }
 }
 
-pub(super) fn agent_key(state: &State, agent_id: &str) -> Option<ComposerDraftKey> {
+pub(crate) fn agent_key(state: &State, agent_id: &str) -> Option<ComposerDraftKey> {
     state
         .workspaces
         .iter()

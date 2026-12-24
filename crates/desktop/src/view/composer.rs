@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use rune::{Color, El, Icon, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
+use super::plugin_controls;
 use crate::completion::{self, Popup, Row};
 use crate::composer::{
     self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView, Density,
@@ -1490,7 +1491,7 @@ fn toggle_menu(state: &mut State, menu: ShellMenu, owner: &ComposerDraftKey) {
 }
 
 /// A palette colour, or `fallback` should the literal not parse.
-fn palette(value: &str, fallback: Color) -> Color {
+pub(super) fn palette(value: &str, fallback: Color) -> Color {
     rune::color::hex(value).unwrap_or(fallback)
 }
 
@@ -1535,7 +1536,7 @@ fn compact_pill_width(label: &str) -> f32 {
 }
 
 /// A labelled control's width: padding, glyph, gap, label and, with a caret, gap and caret.
-fn labelled_width(label: &str, caret: bool) -> f32 {
+pub(super) fn labelled_width(label: &str, caret: bool) -> f32 {
     let chrome = PILL_CHROME;
     let font = type_scale::base();
     // Preserve the existing 14 pt breakpoints, including when settings fold into the model menu.
@@ -1552,7 +1553,12 @@ fn labelled_width(label: &str, caret: bool) -> f32 {
 
 /// Upstream `resolveComposerControlDensity`: keep the current step until 12 pt below
 /// its floor, and require 12 pt spare before widening. The first measurement is neutral.
-fn density(view: &ControlsView, available: f32, current: Option<Density>) -> (Density, f32) {
+fn density(
+    view: &ControlsView,
+    plugins: &[plugin_controls::Part<'_>],
+    available: f32,
+    current: Option<Density>,
+) -> (Density, f32) {
     const HYSTERESIS: f32 = 12.0;
     const GAP: f32 = 4.0;
     const FAMILY_WIDTH: f32 = 56.0;
@@ -1561,7 +1567,8 @@ fn density(view: &ControlsView, available: f32, current: Option<Density>) -> (De
     let mode = view.mode_label().unwrap_or_default();
     for step in Density::LADDER {
         // Reserve attachment and any separate settings first. The model can use the rest.
-        let mut remaining = available - slot - GAP;
+        let mut remaining =
+            available - slot - GAP - plugin_controls::width(plugins, step.carets(), GAP);
         if !step.folded() {
             if view.model_loading || !view.thinking.is_empty() {
                 remaining -= GAP
@@ -1650,6 +1657,12 @@ fn toolbar(
     // While a draft's agent is being created its controls stay as they were sent.
     let locked = state.compose.creating.contains_key(owner);
     let mut controls = vec![attach_menu(state, t, kit, layer, keys.clone(), owner)];
+    let plugins = if live {
+        plugin_controls::parts(state, false)
+    } else {
+        Vec::new()
+    };
+    let mut labels = true;
     if let Some(view) = view {
         // The focused composer keeps its own previous density; each unfocused pane remembers
         // its own, so the focused toolbar's hysteresis cannot move an unfocused one.
@@ -1678,8 +1691,9 @@ fn toolbar(
         };
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
         let (density, model_width) = toolbar_width.map_or((Density::Full, 0.0), |width| {
-            density(view, width - actions_width - 8.0, previous)
+            density(view, &plugins, width - actions_width - 8.0, previous)
         });
+        labels = density.carets();
         let measured = toolbar_width.map(|_| density);
         let hidden_menu = (menu_is_open(state, ShellMenu::ComposerThinking, owner)
             || menu_is_open(state, ShellMenu::ComposerMode, owner))
@@ -1781,6 +1795,11 @@ fn toolbar(
             }
         }
     }
+    for part in &plugins {
+        controls.push(plugin_controls::toolbar_control(
+            state, part, labels, locked, t, layer,
+        ));
+    }
     for control in controls {
         left.push_child(if locked {
             control.disabled(true)
@@ -1822,6 +1841,10 @@ fn toolbar_icon(
     ink: Color,
     t: &Theme,
 ) -> El {
+    toolbar_button(key, icon(glyph, metrics::ICON_MD).color(ink), label, t)
+}
+
+pub(super) fn toolbar_button(key: impl Into<String>, glyph: El, label: &str, t: &Theme) -> El {
     el().key(key)
         .role("button")
         .label(label)
@@ -1831,19 +1854,19 @@ fn toolbar_icon(
         .center()
         .radius(metrics::TOOLBAR_BUTTON / 2.0)
         .hover_fill(t.surface2)
-        .child(icon(glyph, metrics::ICON_MD).color(ink))
+        .child(glyph)
 }
 
 /// What a toolbar control shows besides its glyph.
 #[derive(Clone, Copy)]
-struct PillParts {
-    label: bool,
-    caret: bool,
+pub(super) struct PillParts {
+    pub label: bool,
+    pub caret: bool,
 }
 
 /// A labelled toolbar control: glyph, 14 pt muted label and a caret, 28 pt tall; with neither
 /// label nor caret a 28 pt round slot.
-fn control_pill(
+pub(super) fn control_pill(
     key: impl Into<String>,
     glyph: El,
     label: String,
@@ -2576,8 +2599,8 @@ mod tests {
                 + rune::text::measure(&label, &[], type_scale::base(), None).0;
         }
         width += view.toggles.len() as f32 * (4.0 + metrics::TOOLBAR_BUTTON);
-        let below = density(&view, width - 1.0, None).0;
-        let above = density(&view, width + 1.0, None).0;
+        let below = density(&view, &[], width - 1.0, None).0;
+        let above = density(&view, &[], width + 1.0, None).0;
         theme::install_appearance(original);
         assert_ne!(below, Density::Full);
         assert_eq!(above, Density::Full);

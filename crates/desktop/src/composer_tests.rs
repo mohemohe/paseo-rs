@@ -124,6 +124,30 @@ fn fork_tab_seeds_before_controls_and_keeps_its_history_on_retry() {
 }
 
 #[test]
+fn a_fork_starts_without_an_option_a_plugin_took_back() {
+    let (mut state, received) = live_state();
+    let source = state.selected_workspace.clone();
+    let mut config = mock_agent_config("high", true, true);
+    config.options.insert("region".into(), "eu".into());
+    open_fork_draft(&mut state, &source, config, fork_history(), false);
+    let key = state.selected_composer_key().unwrap();
+    let reply = paseo_plugin_ui::HostCompletion::new(|_| {});
+    let patch = BTreeMap::from([("region".to_owned(), serde_json::Value::Null)]);
+    plugin::set_options(&mut state, &key, patch, reply);
+    state.selected_composer_mut().replace_text("continue");
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::CreateForkAgent(request, setup)] = commands.as_slice() else {
+        panic!("expected fork command, got {commands:?}");
+    };
+    assert_eq!(setup.options["region"], "eu");
+    let options = merge_creation_options(setup.options.clone(), request.options.clone());
+    assert!(!options.contains_key("region"), "{options:?}");
+}
+
+#[test]
 fn fork_uses_runtime_fallbacks_without_a_catalogue() {
     let (mut state, _received) = live_state();
     state.compose.catalogs.clear();
@@ -5658,6 +5682,128 @@ fn profile_edits_override_seed_and_manual_model_or_provider_picks_clear_it() {
     let draft = &state.compose.drafts[&key];
     assert!(draft.profile_system_prompt.is_none());
     assert!(draft.profile_options.is_empty());
+}
+
+#[test]
+fn a_plugins_option_follows_its_control() {
+    let mut state = State::default();
+    state.compose.catalogs.push(codex_catalog());
+    state.compose.profiles = saved_profiles();
+    open_new_agent_tab(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let set = |state: &mut State, value: serde_json::Value| {
+        let patch = BTreeMap::from([("fast_mode".to_owned(), value)]);
+        plugin::set_options(
+            state,
+            &key,
+            patch,
+            paseo_plugin_ui::HostCompletion::new(|_| {}),
+        );
+    };
+    let sent = |state: &State| {
+        let options = state.compose.drafts[&key].draft_creation_options(&view_of(state).toggles);
+        options.get("fast_mode").cloned()
+    };
+    let shown = |state: &State| {
+        let mut toggles = view_of(state).toggles.into_iter();
+        toggles
+            .find(|toggle| toggle.key == "fast_mode")
+            .unwrap()
+            .value
+    };
+    apply_profile(&mut state, "fast");
+    let draft = state.compose.drafts.get_mut(&key).unwrap();
+    let mut controls = draft.controls.clone();
+    for control in &mut controls {
+        control.value = false;
+    }
+    draft.list_controls(controls.clone().into());
+    assert!(shown(&state));
+    // Taken back, neither the profile nor the toggle turns it on.
+    set(&mut state, serde_json::Value::Null);
+    state
+        .compose
+        .drafts
+        .get_mut(&key)
+        .unwrap()
+        .list_controls(controls.clone().into());
+    assert!(!shown(&state));
+    assert_eq!(sent(&state), None);
+    // It waits while the model has no such control, and comes back with one.
+    set(&mut state, true.into());
+    assert_eq!(sent(&state), Some(true.into()));
+    state
+        .compose
+        .drafts
+        .get_mut(&key)
+        .unwrap()
+        .profile_options
+        .clear();
+    state
+        .compose
+        .drafts
+        .get_mut(&key)
+        .unwrap()
+        .list_controls(ListedControls::default());
+    assert_eq!(sent(&state), None);
+    state
+        .compose
+        .drafts
+        .get_mut(&key)
+        .unwrap()
+        .list_controls(controls.into());
+    assert_eq!(sent(&state), Some(true.into()));
+}
+
+#[test]
+fn a_plugin_sets_the_options_of_a_select_and_starts_a_provider_on_its_default_model() {
+    let mut state = State::default();
+    state.compose.catalogs.push(codex_catalog());
+    open_new_agent_tab(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    select_draft_model(&mut state, "codex", "gpt-b");
+    plugin::set_provider(&mut state, &key, "claude").unwrap();
+    plugin::set_provider(&mut state, &key, "codex").unwrap();
+    let default = codex_catalog().default_model().unwrap().id.clone();
+    assert_ne!(default, "gpt-b");
+    assert_eq!(view_of(&state).model_id, Some(default));
+
+    let patch = BTreeMap::from([("service_tier".to_owned(), "fast".into())]);
+    plugin::set_options(
+        &mut state,
+        &key,
+        patch,
+        paseo_plugin_ui::HostCompletion::new(|_| {}),
+    );
+    let draft = state.compose.drafts.get_mut(&key).unwrap();
+    let speed = ListedControls {
+        selects: vec!["service_tier".into()],
+        ..ListedControls::default()
+    };
+    draft.list_controls(speed);
+    assert_eq!(draft.creation_options(&[])["service_tier"], "fast");
+    // A default the host resolved shows until the plugin changes it.
+    let asked = draft.draft_creation_options(&[]);
+    let resolved = ProviderOptions::from([
+        ("service_tier".to_owned(), "fast".into()),
+        ("web_search".to_owned(), "live".into()),
+    ]);
+    draft.resolved_options = Some((resolved, asked));
+    let shown = |state: &State| plugin::settings(state, &key).unwrap().options;
+    assert_eq!(shown(&state)["web_search"], "live");
+    let patch = BTreeMap::from([("web_search".to_owned(), "off".into())]);
+    plugin::set_options(
+        &mut state,
+        &key,
+        patch,
+        paseo_plugin_ui::HostCompletion::new(|_| {}),
+    );
+    assert_eq!(shown(&state)["web_search"], "off");
+    let draft = state.compose.drafts.get_mut(&key).unwrap();
+    draft.plugin_options.remove("web_search");
+    // The next model has no such control.
+    draft.list_controls(ListedControls::default());
+    assert!(draft.creation_options(&[]).is_empty());
 }
 
 #[test]

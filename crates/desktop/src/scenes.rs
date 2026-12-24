@@ -1773,6 +1773,81 @@ fn new_workspace_form(state: &mut State) {
     composer::choose_workspace_isolation(state, &key, composer::WorkspaceIsolation::Worktree);
 }
 
+/// Plugins' items as fields of the screen and on the toolbar, with the list of one open.
+fn new_workspace_form_plugin_items(state: &mut State) {
+    use paseo_plugin_ui::ComposerSurface;
+    new_workspace_form(state);
+    let control = |props: serde_json::Value| NeutralNode::Element {
+        component: HostComponentKind::ComposerControl,
+        key: None,
+        props: serde_json::from_value(props).expect("scene props"),
+        style: Default::default(),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: Default::default(),
+        children: vec![],
+    };
+    let icon = |name: &str| json!(paseo_plugin_ui::PluginIcon::Named(name.into()));
+    let toggle = json!({"control": "toggle", "title": "Draft PR", "icon": icon("GitPullRequest"), "on": true});
+    let issue = json!({
+        "control": "combobox", "title": "Issue", "icon": icon("Bug"), "value": "2",
+        "valueLabel": "PAS-2 Bookmarks", "options": [
+            {"value": "1", "label": "PAS-1 Search", "description": "In progress"},
+            {"value": "2", "label": "PAS-2 Bookmarks", "description": "Todo"},
+        ],
+    });
+    let action = json!({"control": "action", "title": "Insert template", "icon": icon("FileText")});
+    let shown = crate::plugin_composers::shown(state).expect("the draft's composer");
+    let (_, target) = crate::plugin_composers::new_workspace(state).expect("the screen");
+    let mut composer = crate::plugin_composer::ComposerSnapshot::default();
+    let mut add = |surface: ComposerSurface, root: NeutralNode| {
+        let tree = NeutralUiTree {
+            panel_id: "item".into(),
+            instance_id: 1,
+            revision: 1,
+            root,
+            shortcuts: Default::default(),
+        };
+        composer.surfaces.insert(surface, Ok(tree.into()));
+    };
+    for (id, props) in [("draft", &toggle), ("issue", &issue)] {
+        let (id, target) = (id.to_owned(), target.clone());
+        let surface = ComposerSurface::NewWorkspace { id, target };
+        add(surface, control(props.clone()));
+    }
+    for (id, props) in [("draft", toggle), ("issue", issue), ("template", action)] {
+        let (id, composer) = (id.to_owned(), crate::plugin_composers::composer_id(&shown));
+        add(ComposerSurface::Toolbar { id, composer }, control(props));
+    }
+    composer.new_workspace_items = ["draft", "issue"].map(str::to_owned).to_vec();
+    composer.toolbar_items = ["draft", "issue", "template"].map(str::to_owned).to_vec();
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        sidebar_items: Vec::new(),
+        row_badges: Vec::new(),
+        plugin_id: "issues".into(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        panels: vec![],
+        diagnostics: vec![],
+        command_center_items: vec![],
+        shortcuts: Default::default(),
+        attachment_sources: vec![],
+        timeline: Default::default(),
+        composer_pills: vec![],
+        composer,
+        file_panels: Default::default(),
+    }];
+    state.open_menu = Some(ShellMenu::PluginControl);
+    state.plugin_controls.open = Some(crate::plugin_composer::OpenControl {
+        plugin_id: "issues".into(),
+        surface: ComposerSurface::NewWorkspace {
+            id: "issue".into(),
+            target,
+        },
+        index: 0,
+    });
+}
+
 fn new_workspace_form_ref_picker(state: &mut State) {
     new_workspace_form(state);
     let key = state.selected_composer_key().expect("workspace draft");
@@ -2243,6 +2318,10 @@ pub(crate) static SCENES: SceneTable = &[
     ("archive-confirm", archive_confirm),
     ("add-project", crate::view::add_project::scene),
     ("new-workspace-form", new_workspace_form),
+    (
+        "new-workspace-form-plugin-items",
+        new_workspace_form_plugin_items,
+    ),
     (
         "new-workspace-form-ref-picker",
         new_workspace_form_ref_picker,

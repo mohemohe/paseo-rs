@@ -120,6 +120,8 @@ pub(crate) enum RegistrationKind {
     AttachmentSource,
     ComposerPill,
     ComposerPillItem,
+    ComposerItem,
+    NewWorkspaceItem,
     FilePanel,
     Action,
     Keybinding,
@@ -361,6 +363,14 @@ pub(crate) struct PluginClientHostState {
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub composer_pill_items: BTreeMap<u64, ComponentRegistration<crate::PluginComposerPillItem>>,
+    /// `addComposerItem` and `addNewWorkspaceItem`, by their ids.
+    pub composer_items: BTreeMap<u64, ComponentRegistration<String>>,
+    pub new_workspace_items: BTreeMap<u64, ComponentRegistration<String>>,
+    pub reads_composers: bool,
+    /// What the host published last, and what each mounted component read of it.
+    pub composers: Arc<crate::PluginComposers>,
+    pub composer_readers: BTreeMap<u64, BTreeSet<crate::composer::ComposerRead>>,
+    pub composer_exports: Option<JsObject>,
     pub file_panels: BTreeMap<u64, ComponentRegistration<crate::PluginFilePanel>>,
     /// The file panels unmounted with their tab, until their cleanup asked.
     pub closed_file_tabs: BTreeSet<u64>,
@@ -390,6 +400,10 @@ pub(crate) struct PluginClientHostState {
     pub workspace_layouts: BTreeMap<String, JsObject>,
     /// Bumped per settings id when the daemon reports `plugin_settings_changed`.
     pub settings_generations: BTreeMap<String, u64>,
+}
+
+fn ids(items: &BTreeMap<u64, ComponentRegistration<String>>) -> Vec<String> {
+    items.values().map(|item| item.metadata.clone()).collect()
 }
 
 impl PluginClientHostState {
@@ -427,6 +441,12 @@ impl PluginClientHostState {
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             composer_pill_items: BTreeMap::new(),
+            composer_items: BTreeMap::new(),
+            new_workspace_items: BTreeMap::new(),
+            reads_composers: false,
+            composers: Arc::default(),
+            composer_readers: BTreeMap::new(),
+            composer_exports: None,
             file_panels: BTreeMap::new(),
             closed_file_tabs: BTreeSet::new(),
             file_panel_exports: None,
@@ -531,6 +551,9 @@ impl PluginClientHostState {
                 .values()
                 .map(|item| item.metadata.clone())
                 .collect(),
+            composer_items: ids(&self.composer_items),
+            new_workspace_items: ids(&self.new_workspace_items),
+            reads_composers: self.reads_composers,
             file_panels: self
                 .file_panels
                 .values()
@@ -602,8 +625,25 @@ impl PluginClientHostState {
         self.dirty_instances.extend(readers.map(|(id, _)| *id));
     }
 
+    pub fn set_composers(&mut self, composers: Arc<crate::PluginComposers>) {
+        let old = std::mem::replace(&mut self.composers, composers);
+        let readers = self.composer_readers.iter();
+        let readers = readers.filter(|(_, reads)| {
+            let mut reads = reads.iter();
+            reads.any(|read| read.of(&old) != read.of(&self.composers))
+        });
+        self.dirty_instances.extend(readers.map(|(id, _)| *id));
+    }
+
+    pub fn attachment_source(&self, id: &str) -> Option<&AttachmentSourceContribution> {
+        self.attachment_sources
+            .values()
+            .find(|source| source.id == id)
+    }
+
     pub fn unmount_instance(&mut self, id: u64) {
         self.entity_readers.remove(&id);
+        self.composer_readers.remove(&id);
         self.dirty_instances.remove(&id);
         let _ = self.instances.remove(&id);
         self.item_popovers.remove(&id);
@@ -637,10 +677,13 @@ impl PluginClientHostState {
         self.attachment_sources.clear();
         self.composer_pills.clear();
         self.composer_pill_items.clear();
+        self.composer_items.clear();
+        self.new_workspace_items.clear();
         self.file_panels.clear();
         self.item_popovers.clear();
         self.instances.clear();
         self.entity_readers.clear();
+        self.composer_readers.clear();
         self.hooks.clear();
         self.dirty_instances.clear();
         self.rendering = None;
@@ -2106,7 +2149,6 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useTerminal", use_terminal),
         ("useWorkspaceLayout", use_workspace_layout),
         ("usePaseo", use_paseo),
-        ("useComposers", client_stub_hooks),
         ("useTranslation", use_translation),
         ("defineTranslations", define_translations),
         ("getPaseoClient", client_get_paseo_client),
@@ -2139,10 +2181,13 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         "useProjects",
         "useTerminals",
         "useHosts",
-        "useComposer",
-        "useNewWorkspace",
     ] {
         let hook = entities.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), hook)?;
+    }
+    let composers = crate::composer::exports(context)?;
+    for name in ["useComposer", "useComposers", "useNewWorkspace"] {
+        let hook = composers.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), hook)?;
     }
     let use_ref = natives[0].clone();
@@ -2270,13 +2315,14 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
         "DocumentFrame",
         "HtmlFrame",
         "AgentChat",
-        "Toggle",
-        "Select",
-        "Action",
-        "Combobox",
     ];
     for name in components {
         module.set_export(&JsString::from(name), JsString::from(name).into())?;
+    }
+    let controls = crate::composer::exports(context)?;
+    for name in ["Toggle", "Select", "Action", "Combobox"] {
+        let control = controls.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), control)?;
     }
     let factory = context.eval(boa_engine::Source::from_bytes(
         r#"((createElement, copyNative, useState, useRef, reportFailure) => {
@@ -2365,7 +2411,11 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
     Ok(())
 }
 
-fn composer_pill_failed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn composer_pill_failed(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let message = args
         .first()
         .and_then(JsValue::as_string)
@@ -5483,10 +5533,6 @@ fn client_open_external_url(
     open_external_url(&JsValue::undefined(), args, context)
 }
 
-fn client_stub_hooks(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsArray::new(context)?.into())
-}
-
 /// `paseo.agents.ref(id)`: the SDK's timeline handle over the host's fetch and stream.
 const AGENT_REF: &str = r#"((fetchTimeline, openTimeline) => (agent) => {
     const id = typeof agent === "string" ? agent : agent.id;
@@ -5637,8 +5683,12 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addSlashCommand", add_slash_command),
         ("addChatFooterItem", add_component_contribution),
         ("addSidebarView", add_component_contribution),
-        ("addComposerItem", add_component_contribution),
-        ("addNewWorkspaceItem", add_component_contribution),
+        ("addComposerItem", crate::composer::add_composer_item),
+        (
+            "addNewWorkspaceItem",
+            crate::composer::add_new_workspace_item,
+        ),
+        ("composers", crate::composer::composers),
         ("addFilePanel", crate::file_panel::add_file_panel),
         ("addSurface", add_surface),
         ("addSidebarItem", add_sidebar_item),
@@ -5939,6 +5989,8 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             }
             RegistrationKind::TimelineRenderer
             | RegistrationKind::ComposerPill
+            | RegistrationKind::ComposerItem
+            | RegistrationKind::NewWorkspaceItem
             | RegistrationKind::Keybinding
             | RegistrationKind::Generic => None,
         };
@@ -6778,6 +6830,10 @@ pub(crate) fn ensure_unique_contribution(
             .composer_pill_items
             .values()
             .any(|r| r.metadata.id == id),
+        RegistrationKind::ComposerItem => state.composer_items.values().any(|r| r.metadata == id),
+        RegistrationKind::NewWorkspaceItem => {
+            state.new_workspace_items.values().any(|r| r.metadata == id)
+        }
         RegistrationKind::FilePanel => state.file_panels.values().any(|r| r.metadata.id == id),
         RegistrationKind::WorkspacePanel | RegistrationKind::CommandCenterItem => {
             state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
@@ -7155,10 +7211,14 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem
+        | RegistrationKind::ComposerItem
+        | RegistrationKind::NewWorkspaceItem
         | RegistrationKind::FilePanel
         | RegistrationKind::SettingsScreen => {
             state.screens.remove(&id);
             state.file_panels.remove(&id);
+            state.composer_items.remove(&id);
+            state.new_workspace_items.remove(&id);
             state.composer_pill_items.remove(&id);
             state.sidebar_header_items.remove(&id);
             state.sidebar_footer_items.remove(&id);
@@ -7326,6 +7386,8 @@ fn registration_update(
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem
+        | RegistrationKind::ComposerItem
+        | RegistrationKind::NewWorkspaceItem
         | RegistrationKind::Action
         | RegistrationKind::Keybinding
         | RegistrationKind::FilePanel => {

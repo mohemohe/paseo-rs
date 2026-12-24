@@ -7,6 +7,7 @@
 //! "新しいエージェント" tab, or a workspace without agents) keeps its choices until the first
 //! message creates the agent with them.
 
+pub(crate) mod plugin;
 mod profiles;
 pub(crate) mod provider_switch;
 pub(crate) mod queue;
@@ -17,7 +18,7 @@ pub(crate) use profiles::{
     apply_profile, edit_profiles, merge_creation_options, profile_summary, update_profiles,
 };
 pub use resources::PluginAttachmentItem;
-pub(crate) use resources::{attach_forge, attach_plugin};
+pub(crate) use resources::{attach_forge, attach_plugin, detach_plugin, plugin_items};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,14 +28,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use paseo_plugin_ui::HostCallError;
 pub use paseo_protocol::AgentActiveTurnBehavior as SendBehavior;
 use paseo_protocol::{
-    AgentAttachment, AgentConfigApply, NonEmptyString, OptionalNullable, ProjectPlacement,
-    ProviderOptions, QueuedProviderSwitch, TextAttachment, WorkspaceCreateSource, WorktreeAction,
+    AgentAttachment, AgentConfigApply, EntityMetadata, NonEmptyString, OptionalNullable,
+    ProjectPlacement, ProviderOptions, QueuedProviderSwitch, TextAttachment, WorkspaceCreateSource,
+    WorktreeAction,
 };
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
 use crate::bridge::{BranchQuery, BranchReply, BridgeCommand};
+use crate::composer::plugin::ChangeReply;
 use crate::composer::provider_switch::SwitchEdits;
 use crate::i18n::{Lang, tr, trf};
 use crate::provider_catalog_cache::Key as CatalogKey;
@@ -81,6 +85,8 @@ pub struct AgentConfig {
     /// Toggle controls (`controls[]` of type `toggle`) with their values from `options`.
     pub toggles: Vec<ToggleControl>,
     pub usage: Option<ContextUsage>,
+    /// What plugins attached to the agent.
+    pub metadata: EntityMetadata,
     /// Boxed to keep the many events that carry a configuration small.
     pub session: Box<SessionReport>,
 }
@@ -119,6 +125,8 @@ pub struct NewWorkspaceForm {
     pub project: ForkProject,
     pub isolation: WorkspaceIsolation,
     pub worktree: WorktreeChoices,
+    /// What plugins attach to the created workspace.
+    pub metadata: EntityMetadata,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -384,6 +392,8 @@ pub enum ConfigChange {
     Toggle { key: String, value: bool },
     /// `agent.config.apply.request` with several settings at once.
     Apply(Box<AgentConfigApply>),
+    /// `agent.metadata.update.request`: a `null` removes its key.
+    Metadata(EntityMetadata),
 }
 
 /// Where an image's bytes are.
@@ -441,6 +451,8 @@ pub enum AttachmentKind {
         value: Box<AgentAttachment>,
         /// Local picker identity. The wire format only carries the source label.
         source_id: Option<String>,
+        /// What a plugin's item said besides. The wire format has no place for it.
+        subtitle: Option<String>,
     },
     Image(ComposerImage),
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
@@ -615,6 +627,7 @@ pub struct NewAgentRequest {
     pub thinking_option_id: Option<String>,
     pub system_prompt: Option<String>,
     pub options: ProviderOptions,
+    pub metadata: EntityMetadata,
     pub prompt: String,
     pub images: Vec<ComposerImage>,
     pub attachments: Vec<AgentAttachment>,
@@ -702,8 +715,19 @@ pub struct DraftConfig {
     pub profile_options: serde_json::Map<String, serde_json::Value>,
     /// Toggle values the user set; the others keep their defaults.
     pub options: BTreeMap<String, bool>,
+    /// Options a plugin set, whether the model has a control for them or not. A `null` goes back
+    /// to the default.
+    pub plugin_options: ProviderOptions,
+    /// What plugins attach to the created agent.
+    pub metadata: EntityMetadata,
     /// The toggle controls the draft's model offers.
     pub controls: Vec<ToggleControl>,
+    /// The keys of its select controls, which only plugins set.
+    pub select_controls: Vec<String>,
+    /// The options the host resolved the draft's own to, and those it was asked with.
+    pub resolved_options: Option<(ProviderOptions, ProviderOptions)>,
+    /// The controls any model of the draft had so far.
+    pub drawn_controls: BTreeSet<String>,
     /// The model the controls were asked for, once asked.
     pub controls_provider: Option<String>,
     pub controls_model: Option<Option<String>>,
@@ -768,6 +792,7 @@ fn open_agent_draft(
                 },
                 isolation: WorkspaceIsolation::Directory,
                 worktree: WorktreeChoices::default(),
+                metadata: EntityMetadata::new(),
             };
         }
         let mut project = config.project.unwrap_or_else(|| ForkProject {
@@ -784,6 +809,7 @@ fn open_agent_draft(
             project,
             isolation: WorkspaceIsolation::Directory,
             worktree: WorktreeChoices::default(),
+            metadata: EntityMetadata::new(),
         }
     });
     let model = config.model.or(config.runtime_model);
@@ -841,6 +867,7 @@ pub(crate) fn open_workspace_form(state: &mut State, project: crate::sidebar_mod
                 },
                 isolation: WorkspaceIsolation::Directory,
                 worktree: WorktreeChoices::default(),
+                metadata: EntityMetadata::new(),
             }),
         })),
         ..DraftConfig::default()
@@ -964,6 +991,7 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
         form.isolation = WorkspaceIsolation::Directory;
     }
     form.worktree = WorktreeChoices::default();
+    form.metadata.clear();
     clear_workspace_pr(state, key);
     state
         .compose
@@ -1116,6 +1144,7 @@ pub struct ConfigOverlay {
     pub toggles: BTreeMap<String, (u64, bool)>,
     /// The bundles behind some of the values above.
     applied: Vec<(u64, Box<AgentConfigApply>)>,
+    metadata: Vec<(u64, EntityMetadata)>,
 }
 
 impl ConfigOverlay {
@@ -1125,6 +1154,7 @@ impl ConfigOverlay {
             && self.mode.is_none()
             && self.toggles.is_empty()
             && self.applied.is_empty()
+            && self.metadata.is_empty()
     }
 
     fn record(&mut self, seq: u64, change: &ConfigChange) {
@@ -1141,6 +1171,7 @@ impl ConfigOverlay {
                 }
                 self.applied.push((seq, config.clone()));
             }
+            ConfigChange::Metadata(patch) => self.metadata.push((seq, patch.clone())),
         }
     }
 
@@ -1153,6 +1184,9 @@ impl ConfigOverlay {
             self.mode.take_if(|(at, _)| *at == seq);
             self.toggles.retain(|_, (at, _)| *at != seq);
             return Some(ConfigChange::Apply(config));
+        }
+        if let Some(index) = self.metadata.iter().position(|(at, _)| *at == seq) {
+            return Some(ConfigChange::Metadata(self.metadata.remove(index).1));
         }
         if self.model.as_ref().is_some_and(|(at, _)| *at == seq) {
             return self
@@ -1535,6 +1569,8 @@ pub struct ComposerStore {
     pub(crate) switch_edits: BTreeMap<u64, SwitchEdits>,
     /// Those the host refused, until they are retried or dismissed.
     pub(crate) failed_edits: BTreeMap<ComposerDraftKey, (SwitchEdits, String)>,
+    /// The plugins that wait for the answer to a control change, by its `seq`.
+    plugin_changes: BTreeMap<u64, ChangeReply>,
     /// The profiles of every host whose config was read.
     pub(crate) host_profiles: BTreeMap<String, Vec<paseo_core::config::AgentProfile>>,
     pub(crate) branches: BTreeMap<ComposerDraftKey, BranchInputs>,
@@ -1605,6 +1641,7 @@ impl Default for ComposerStore {
             sent_switches: BTreeMap::new(),
             switch_edits: BTreeMap::new(),
             failed_edits: BTreeMap::new(),
+            plugin_changes: BTreeMap::new(),
             host_profiles: BTreeMap::new(),
             toolbar_density: None,
             menu_owner: None,
@@ -1733,6 +1770,9 @@ impl ComposerStore {
         self.sent_switches.clear();
         self.switch_edits.clear();
         self.failed_edits.clear();
+        for reply in std::mem::take(&mut self.plugin_changes).into_values() {
+            reply.complete(Err(HostCallError::new(plugin::NOT_CONNECTED)));
+        }
         self.host_profiles.clear();
         self.overlays.clear();
         self.catalog_disabled = false;
@@ -2351,8 +2391,15 @@ fn draft_controls(state: &State, draft: &DraftConfig, target: ControlTarget) -> 
                 .options
                 .get(&control.key)
                 .copied()
-                .or_else(|| draft.profile_options.get(&control.key)?.as_bool())
-                .or_else(|| draft.remembered_option(&control.key))
+                .or_else(|| match draft.plugin_options.get(&control.key) {
+                    // Taken back, whatever set it: the control was listed without it.
+                    Some(value) => value.as_bool(),
+                    None => draft
+                        .profile_options
+                        .get(&control.key)
+                        .and_then(serde_json::Value::as_bool)
+                        .or_else(|| draft.remembered_option(&control.key)),
+                })
                 .unwrap_or(control.value),
             ..control.clone()
         })
@@ -2441,17 +2488,20 @@ fn agent_controls(state: &State, agent: &AgentSession) -> ControlsView {
     agent_controls_view(lang, agent, catalog, store.overlays.get(&agent.id), loading)
 }
 
-fn agent_controls_view(
-    lang: Lang,
-    agent: &AgentSession,
-    catalog: Option<&ProviderCatalog>,
+struct LiveSelection<'a> {
+    model: Option<&'a ModelChoice>,
+    model_id: Option<String>,
+    thinking: Vec<ThinkingChoice>,
+    thinking_id: Option<String>,
+}
+
+/// A running agent's model and effort, resolved against the catalogue of its provider.
+fn live_selection<'a>(
+    config: &AgentConfig,
+    catalog: Option<&'a ProviderCatalog>,
     overlay: Option<&ConfigOverlay>,
-    model_loading: bool,
-) -> ControlsView {
-    let config = &agent.config;
-    let catalog = catalog.filter(|catalog| catalog.provider == config.provider);
-    let overlay_model = overlay.and_then(|overlay| overlay.model.as_ref());
-    let (model, model_id) = match overlay_model {
+) -> LiveSelection<'a> {
+    let (model, model_id) = match overlay.and_then(|overlay| overlay.model.as_ref()) {
         Some((_, model)) => resolve_model(catalog, &[model.as_deref()]),
         None => resolve_model(
             catalog,
@@ -2468,6 +2518,29 @@ fn agent_controls_view(
             ],
         ),
     };
+    LiveSelection {
+        model,
+        model_id,
+        thinking,
+        thinking_id,
+    }
+}
+
+fn agent_controls_view(
+    lang: Lang,
+    agent: &AgentSession,
+    catalog: Option<&ProviderCatalog>,
+    overlay: Option<&ConfigOverlay>,
+    model_loading: bool,
+) -> ControlsView {
+    let config = &agent.config;
+    let catalog = catalog.filter(|catalog| catalog.provider == config.provider);
+    let LiveSelection {
+        model,
+        model_id,
+        thinking,
+        thinking_id,
+    } = live_selection(config, catalog, overlay);
     let modes = if config.modes.is_empty() {
         catalog
             .map(|catalog| catalog.modes.clone())
@@ -2555,13 +2628,22 @@ fn commit_change(config: &mut AgentConfig, change: &ConfigChange) {
             for change in single_changes(bundle) {
                 commit_change(config, &change);
             }
-            for (key, value) in bundle.options.iter().flatten() {
-                if value.is_null() {
-                    config.options.remove(key);
-                } else {
-                    config.options.insert(key.clone(), value.clone());
-                }
-            }
+            patch_map(&mut config.options, bundle.options.iter().flatten());
+        }
+        ConfigChange::Metadata(patch) => patch_map(&mut config.metadata, patch),
+    }
+}
+
+/// Sets each key of `patch`, or removes it for a `null`.
+pub(crate) fn patch_map<'a>(
+    map: &mut BTreeMap<String, serde_json::Value>,
+    patch: impl IntoIterator<Item = (&'a String, &'a serde_json::Value)>,
+) {
+    for (key, value) in patch {
+        if value.is_null() {
+            map.remove(key);
+        } else {
+            map.insert(key.clone(), value.clone());
         }
     }
 }
@@ -2634,7 +2716,7 @@ fn remember_choice(
                 remember_choice(state, provider, model, &change, live);
             }
         }
-        ConfigChange::Model(None) | ConfigChange::Thinking(None) => {}
+        ConfigChange::Model(None) | ConfigChange::Thinking(None) | ConfigChange::Metadata(_) => {}
     }
 }
 
@@ -2708,8 +2790,10 @@ fn apply_view_change(state: &mut State, view: ControlsView, change: ConfigChange
                 ConfigChange::Thinking(thinking) => draft.thinking_option_id = thinking,
                 ConfigChange::Mode(mode) => draft.mode_id = Some(mode),
                 ConfigChange::Toggle { key, value } => {
+                    draft.plugin_options.remove(&key);
                     draft.options.insert(key, value);
                 }
+                ConfigChange::Metadata(patch) => patch_map(&mut draft.metadata, &patch),
                 // Bundles only go to running agents.
                 ConfigChange::Apply(_) => {}
             }
@@ -2945,8 +3029,17 @@ pub(crate) fn finish_config_change(
         state.compose.overlays.remove(agent_id);
     }
     let kept = provider_switch::edits_answered(state, seq, error.as_deref());
+    let plugin = state.compose.plugin_changes.remove(&seq);
+    let by_plugin = plugin.is_some();
+    if let Some(reply) = plugin {
+        reply.complete(
+            error
+                .clone()
+                .map_or(Ok(()), |error| Err(HostCallError::new(error))),
+        );
+    }
     match error {
-        Some(_) if kept => {}
+        Some(_) if kept || by_plugin => {}
         Some(message) => {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
@@ -2958,7 +3051,9 @@ pub(crate) fn finish_config_change(
                 && let Some(agent) = state.agent_by_id_mut(agent_id)
             {
                 commit_change(&mut agent.config, &change);
-                if let ConfigChange::Model(Some(id)) = change {
+                if let ConfigChange::Model(Some(id)) = change
+                    && !by_plugin
+                {
                     let provider = agent.config.provider.clone();
                     state
                         .prefs
@@ -3192,11 +3287,12 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
     if !state.live_mode {
         let draft = state.compose.drafts.entry(key).or_default();
         draft.controls_provider = Some(view.provider.clone());
-        draft.controls = if view.provider == PROVIDER_CLAUDE {
+        let controls = if view.provider == PROVIDER_CLAUDE {
             mock_controls(view.model_id.as_deref())
         } else {
             Vec::new()
         };
+        draft.list_controls(controls.into());
         draft.controls_loaded = Some(view.model_id.clone());
         draft.controls_model = Some(view.model_id);
         draft.controls_options = Some(options);
@@ -3351,7 +3447,7 @@ pub(crate) fn remote_controls_loaded(
         && draft.controls_provider.as_deref() == Some(provider)
         && draft.controls_model.as_ref() == Some(&model)
     {
-        draft.controls = toggles;
+        draft.list_controls(toggles.into());
         draft.controls_loaded = Some(model);
         return;
     }
@@ -3423,7 +3519,26 @@ fn draft_controls_current(
     })
 }
 
-/// The daemon listed a draft's toggle controls.
+/// The controls a host lists for a draft.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListedControls {
+    pub toggles: Vec<ToggleControl>,
+    /// The keys of the selects.
+    pub selects: Vec<String>,
+    /// What the agent would be created with, the provider's defaults included.
+    pub options: ProviderOptions,
+}
+
+impl From<Vec<ToggleControl>> for ListedControls {
+    fn from(toggles: Vec<ToggleControl>) -> Self {
+        Self {
+            toggles,
+            ..Self::default()
+        }
+    }
+}
+
+/// The daemon listed a draft's controls.
 pub(crate) fn draft_controls_loaded(
     state: &mut State,
     workspace_id: &str,
@@ -3431,7 +3546,7 @@ pub(crate) fn draft_controls_loaded(
     provider: &str,
     model: Option<String>,
     options: ProviderOptions,
-    toggles: Vec<ToggleControl>,
+    controls: impl Into<ListedControls>,
 ) {
     let key = ComposerDraftKey::new(workspace_id, draft_id);
     // Only the answer to the current query changes the shared retry state (#665).
@@ -3441,7 +3556,10 @@ pub(crate) fn draft_controls_loaded(
     state.compose.draft_controls_retry.reset();
     let mut refetch = false;
     if let Some(draft) = state.compose.drafts.get_mut(&key) {
-        draft.controls = toggles;
+        let mut controls = controls.into();
+        let resolved = std::mem::take(&mut controls.options);
+        draft.resolved_options = Some((resolved, options.clone()));
+        draft.list_controls(controls);
         draft.controls_loaded = Some(model);
         // Listing the controls can bring previously set options back into the creation
         // options, so the options queried with may no longer be what creation sends. Forget
@@ -3999,6 +4117,7 @@ pub(crate) fn attach_text(
                 external_resource: None,
             }),
             source_id: Some(source_id.clone()),
+            subtitle: None,
         },
     };
     if let Some(attachments) = state.compose.attachments.get_mut(key) {
@@ -4050,6 +4169,7 @@ pub(crate) fn sync_review_attachment(
             let AttachmentKind::Restored {
                 value,
                 source_id: Some(id),
+                ..
             } = &attachment.kind
             else {
                 return true;
@@ -4961,11 +5081,19 @@ fn create_agent(
         options: draft
             .map(|d| d.draft_creation_options(&view.toggles))
             .unwrap_or_default(),
+        metadata: draft.map(|d| d.metadata.clone()).unwrap_or_default(),
         prompt,
         images,
         attachments,
     };
     if state.live_mode {
+        // The bridge puts these over the fork's options: say which of those were taken back.
+        for key in fork.iter().flat_map(|setup| setup.options.keys()) {
+            request
+                .options
+                .entry(key.clone())
+                .or_insert(serde_json::Value::Null);
+        }
         let attachment_ids: Vec<u64> = state
             .compose
             .attachments
@@ -5073,6 +5201,7 @@ fn creation_fingerprint(
     request.thinking_option_id.hash(&mut hasher);
     request.system_prompt.hash(&mut hasher);
     request.options.hash(&mut hasher);
+    request.metadata.hash(&mut hasher);
     request.prompt.hash(&mut hasher);
     attachment_ids.hash(&mut hasher);
     if let Some(setup) = fork {
@@ -5124,6 +5253,7 @@ fn create_mock_agent(
             provider: request.provider.clone(),
             cwd: request.cwd.clone(),
             options: request.options.clone(),
+            metadata: request.metadata.clone(),
             model: request.model.clone(),
             runtime_model: None,
             thinking_option_id: request.thinking_option_id.clone(),

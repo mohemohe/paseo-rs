@@ -104,6 +104,7 @@ async fn fake_claude_thinking_and_metrics_reach_the_desktop_through_our_daemon()
         thinking_option_id: Some("high".into()),
         system_prompt: None,
         options: BTreeMap::new(),
+        metadata: Default::default(),
         prompt: String::new(),
         images: vec![],
         attachments: vec![],

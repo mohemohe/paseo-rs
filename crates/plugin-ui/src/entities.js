@@ -118,9 +118,6 @@
         project.current ??= createCollectionQuery();
         return project.current(list(kind), query);
     };
-    const outside = (message) => () => {
-        throw new Error(message);
-    };
 
     let hosts = Object.freeze([]);
     return {
@@ -138,7 +135,5 @@
             }
             return hosts;
         },
-        useComposer: outside("useComposer must run inside a composer item"),
-        useNewWorkspace: outside("useNewWorkspace must run inside a New workspace item"),
     };
 })

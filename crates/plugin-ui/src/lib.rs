@@ -12,6 +12,9 @@
 #![forbid(unsafe_code)]
 
 mod bundle;
+mod composer;
+#[cfg(test)]
+mod composer_item_tests;
 #[cfg(test)]
 mod composer_tests;
 mod file_panel;
@@ -40,13 +43,15 @@ pub use types::{
     ComposerPillMenuEntry, ComposerSurface, ConsoleStream, FilePanelInput, HostCallError,
     HostCompletion, HostComponentKind, KeybindingContribution, NeutralNode, NeutralUiTree,
     PAN_GESTURE_EVENT, PanelLayout, PanelRenderInput, PanelTheme, PluginAgent,
-    PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost, PluginComposerPillItem,
-    PluginContributions, PluginEntities, PluginFilePanel, PluginFileRequest, PluginFileTarget,
-    PluginIcon, PluginLegacySidebarItem, PluginPanelTab, PluginScreen, PluginSidebarFooterItem,
-    PluginSidebarHeaderItem, PluginTabChange, PluginUiDiagnostic, PluginUiDiagnosticKind,
-    PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput,
-    RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY, SurfaceShortcuts, TimelineRenderInput,
-    TimelineRendererRegistration, WorkspacePanelContribution,
+    PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost, PluginComposerCommand,
+    PluginComposerPillItem, PluginComposerRequest, PluginComposers, PluginContributions,
+    PluginEntities, PluginFilePanel, PluginFileRequest, PluginFileTarget, PluginIcon,
+    PluginLegacySidebarItem, PluginPanelTab, PluginScreen, PluginSidebarFooterItem,
+    PluginSidebarHeaderItem, PluginTabChange, PluginTextSelection, PluginUiDiagnostic,
+    PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink,
+    RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
+    SurfaceShortcuts, TimelineRenderInput, TimelineRendererRegistration,
+    WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

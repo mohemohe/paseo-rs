@@ -370,10 +370,6 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         | "DocumentFrame"
         | "HtmlFrame"
         | "AgentChat"
-        | "Toggle"
-        | "Select"
-        | "Action"
-        | "Combobox"
         | "StatusBar"
         | "RefreshControl" => HostComponentKind::View,
         "Text" | "ActivityIndicator" | "Animated.Text" | "StreamedText" | "Loading" => {
@@ -396,6 +392,7 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         "ProviderIcon" | "ProjectIcon" => HostComponentKind::ProviderIcon,
         "Icon" => HostComponentKind::Icon,
         "ComposerPill" => HostComponentKind::ComposerPill,
+        "ComposerControl" => HostComponentKind::ComposerControl,
         "WorkspaceRowBadge" => HostComponentKind::WorkspaceRowBadge,
         _ => return None,
     })
@@ -668,6 +665,54 @@ fn neutralize_composer_pill(
     })
 }
 
+/// What `composer.js` says of a `Toggle`, `Select`, `Combobox` or `Action`.
+fn neutralize_composer_control(
+    source: &JsObject,
+    key: Option<String>,
+    instance_id: u64,
+    context: &mut Context,
+    depth: usize,
+    path: &str,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<NeutralNode, JsError> {
+    let mut props = BTreeMap::new();
+    let children = component_icon(
+        source,
+        &mut props,
+        16,
+        instance_id,
+        context,
+        depth,
+        path,
+        event_handlers,
+    )?;
+    let mut events = BTreeMap::new();
+    for name in source.own_property_keys(context)? {
+        let value = source.get(name.clone(), context)?;
+        let name = name.to_string();
+        if name == "icon" {
+            continue;
+        }
+        if let Some(handler) = value.as_function() {
+            let id = register_event_handler(instance_id, handler, context, event_handlers)?;
+            events.insert(name, id);
+        } else if let Some(value) = json_property_value(&value, context)? {
+            props.insert(name, value);
+        }
+    }
+    let title = props.get("title").and_then(Value::as_str);
+    Ok(NeutralNode::Element {
+        component: HostComponentKind::ComposerControl,
+        key,
+        accessibility_label: title.map(str::to_owned),
+        props,
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        events,
+        children,
+    })
+}
+
 fn neutralize_element(
     object: &JsObject,
     type_value: JsValue,
@@ -777,6 +822,17 @@ fn neutralize_element(
     }
     if component == HostComponentKind::ComposerPill {
         return neutralize_composer_pill(
+            &props_object,
+            key,
+            instance_id,
+            context,
+            depth,
+            path,
+            event_handlers,
+        );
+    }
+    if component == HostComponentKind::ComposerControl {
+        return neutralize_composer_control(
             &props_object,
             key,
             instance_id,

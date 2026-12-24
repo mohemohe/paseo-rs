@@ -16,6 +16,7 @@ mod header_actions;
 mod history;
 mod onboarding;
 mod plugin_approval;
+mod plugin_controls;
 mod plugin_pills;
 mod pull_request;
 mod review;

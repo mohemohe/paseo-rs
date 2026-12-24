@@ -228,6 +228,94 @@ pub enum ComposerSurface {
     Icon { key: String },
     /// A pill's popover, or that of the menu item at `path`.
     PillPopover { key: String, path: Vec<String> },
+    /// An `addComposerItem` component on the toolbar of a composer of [`PluginComposers`].
+    Toolbar { id: String, composer: String },
+    /// An `addNewWorkspaceItem` component. `target` names the screen and its project.
+    NewWorkspace { id: String, target: String },
+}
+
+/// The composers a plugin reaches, as the JSON its handles are made of.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginComposers {
+    /// By id: `agent:<agent id>` for a running agent, anything else for a draft.
+    pub composers: BTreeMap<String, String>,
+    /// The composer of the agent the user is in.
+    pub focused: Option<String>,
+    /// The New workspace screen, if it is shown.
+    pub new_workspace: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PluginComposerRequest {
+    /// The id of a composer, or the target of a New workspace screen.
+    pub composer: String,
+    pub command: PluginComposerCommand,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PluginComposerCommand {
+    SetPrompt {
+        text: String,
+    },
+    InsertText {
+        text: String,
+    },
+    Focus {
+        #[serde(default)]
+        selection: Option<PluginTextSelection>,
+    },
+    AddAttachment {
+        source_id: String,
+        source_title: String,
+        item: Value,
+    },
+    RemoveAttachment {
+        source_id: String,
+        item_id: String,
+    },
+    SetProvider {
+        provider: String,
+    },
+    SetModel {
+        model: String,
+    },
+    SetMode {
+        mode: String,
+    },
+    SetThinking {
+        thinking: String,
+    },
+    /// A `null` removes its key.
+    SetOptions {
+        patch: BTreeMap<String, Value>,
+    },
+    SetMetadata {
+        patch: BTreeMap<String, Value>,
+    },
+    SetIsolation {
+        isolation: String,
+    },
+    SetBaseRef {
+        name: String,
+    },
+    SetBranch {
+        name: Option<String>,
+    },
+    SetWorkspaceMetadata {
+        patch: BTreeMap<String, Value>,
+    },
+}
+
+/// Offsets as JavaScript counts them, in UTF-16 units.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct PluginTextSelection {
+    pub start: usize,
+    pub end: usize,
 }
 
 /// A declarative composer pill item, mounted for each visible agent.
@@ -340,6 +428,15 @@ pub struct PluginContributions {
     pub composer_pills: Vec<ComposerPillContribution>,
     #[serde(default)]
     pub composer_pill_items: Vec<PluginComposerPillItem>,
+    /// The ids of the `addComposerItem` components.
+    #[serde(default)]
+    pub composer_items: Vec<String>,
+    /// The ids of the `addNewWorkspaceItem` components.
+    #[serde(default)]
+    pub new_workspace_items: Vec<String>,
+    /// The plugin may read any running agent's composer, not only those its items sit in.
+    #[serde(default)]
+    pub reads_composers: bool,
     #[serde(default)]
     pub file_panels: Vec<PluginFilePanel>,
 }
@@ -416,6 +513,8 @@ pub enum HostComponentKind {
     ProviderIcon,
     Icon,
     ComposerPill,
+    /// `Toggle`, `Select`, `Combobox` or `Action`, as its `control` prop says.
+    ComposerControl,
     WorkspaceRowBadge,
 }
 
@@ -990,6 +1089,15 @@ pub trait PluginClientHost: Send + Sync + 'static {
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     ) {
         completion.complete(Err(HostCallError::new("Files are unavailable")));
+    }
+
+    /// Changes a composer or the New workspace screen for the plugin.
+    fn composer_request(
+        &self,
+        _request: PluginComposerRequest,
+        completion: HostCompletion<Result<(), HostCallError>>,
+    ) {
+        completion.complete(Err(HostCallError::new("Composers are unavailable")));
     }
 
     /// Stream the daemon's versions of one file, the current one first, until

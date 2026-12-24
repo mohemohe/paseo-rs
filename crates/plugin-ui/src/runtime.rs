@@ -17,7 +17,7 @@ use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent, TimelineRender
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::error::{EngineError, RuntimeLimitError};
 use boa_engine::job::JobExecutor;
-use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise};
+use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::object::{IntegrityLevel, JsObject, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsError, JsNativeError, JsString, JsValue, NativeFunction, js_string};
@@ -73,6 +73,8 @@ fn composer_location(surface: &ComposerSurface) -> String {
         ComposerSurface::PillPopover { path, .. } => {
             format!("composer-popover:{}", serde_json::json!(path))
         }
+        ComposerSurface::Toolbar { composer, .. } => format!("composer:{composer}"),
+        ComposerSurface::NewWorkspace { target, .. } => format!("new-workspace:{target}"),
     }
 }
 
@@ -116,6 +118,7 @@ pub(crate) enum WorkerCommand {
     UnmountPanel(u64),
     CloseFilePanel(u64),
     SettingsChanged(String),
+    Composers(Arc<crate::PluginComposers>),
     Entities(Arc<crate::PluginEntities>),
     SetLocale {
         locale: String,
@@ -461,6 +464,12 @@ impl PluginUiRuntime {
         self.send_control(WorkerCommand::Entities(entities))
     }
 
+    /// Publishes the composers the plugin reaches. Components that read them render again, like
+    /// those of [`Self::set_entities`].
+    pub fn set_composers(&self, composers: Arc<crate::PluginComposers>) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::Composers(composers))
+    }
+
     /// The app's language changed: labels, dates and `useTranslation` follow it. Mounted
     /// components show it when they render again.
     pub fn set_locale(&self, locale: &str) -> Result<(), PluginError> {
@@ -752,6 +761,10 @@ fn worker_main(
                 worker.state.0.borrow_mut().set_entities(entities);
                 worker.render_dirty_instances(false);
             }
+            WorkerCommand::Composers(composers) => {
+                worker.state.0.borrow_mut().set_composers(composers);
+                worker.render_dirty_instances(false);
+            }
             WorkerCommand::SetLocale { locale, respond } => {
                 worker.state.0.borrow_mut().locale.clone_from(&locale);
                 let shown = install_locale(&mut worker.context, &locale)
@@ -837,6 +850,9 @@ impl ClientWorker {
         shared: SharedStateHandle,
     ) -> Result<Self, PluginError> {
         let entry_key = bundle.client.entry.clone();
+        // `useComposers`, or `composers` of a command: both names survive minification.
+        let mut modules = bundle.client.modules.values();
+        let reads_composers = modules.any(|module| module.source.contains("omposers"));
         let loader = Rc::new(ClientModuleLoader::new(bundle.client));
         let executor = Rc::new(PluginJobExecutor::new());
         let mut context = Context::builder()
@@ -860,6 +876,7 @@ impl ClientWorker {
         let state = HostStateHandle(Rc::new(std::cell::RefCell::new(
             PluginClientHostState::new(host, command_sender, shared, shallow_equal),
         )));
+        state.0.borrow_mut().reads_composers = reads_composers;
         context.insert_data(state.clone());
         let timers = crate::timers::install(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install timers: {error}"))
@@ -1497,7 +1514,14 @@ impl ClientWorker {
         let Some(instance) = state.instances.get_mut(&instance_id) else {
             return;
         };
-        let item = matches!(instance.composer, Some(ComposerSurface::Item { .. }));
+        let item = matches!(
+            instance.composer,
+            Some(
+                ComposerSurface::Item { .. }
+                    | ComposerSurface::Toolbar { .. }
+                    | ComposerSurface::NewWorkspace { .. }
+            )
+        );
         if !item
             && !state
                 .workspace_row_badge_items
@@ -2115,6 +2139,14 @@ fn composer_component(
             .find(|item| item.metadata.id == id)
     };
     match surface {
+        ComposerSurface::Toolbar { id, .. } | ComposerSurface::NewWorkspace { id, .. } => {
+            let items = match surface {
+                ComposerSurface::Toolbar { .. } => &state.composer_items,
+                _ => &state.new_workspace_items,
+            };
+            let item = items.values().find(|item| item.metadata == *id)?;
+            Some((item.registration_id, item.component.clone()))
+        }
         ComposerSurface::Item { id } => {
             let item = item(id)?;
             Some((item.registration_id, item.component.clone()))
@@ -2210,9 +2242,7 @@ fn command_context(
         ("rpc", crate::host::client_rpc),
         ("openScreen", crate::host::client_open_screen),
         ("openSettings", crate::host::client_open_settings),
-        ("composers", |_, _, context| {
-            Ok(JsArray::new(context)?.into())
-        }),
+        ("composers", crate::composer::composers),
     ];
     for (name, function) in functions {
         let function = NativeFunction::from_copy_closure(function);
@@ -2493,7 +2523,15 @@ fn create_panel_props(
         props
             .property(js_string!("host"), host, Attribute::all())
             .property(js_string!("theme"), theme, Attribute::all())
-            .property(js_string!("layout"), layout, Attribute::all())
+            .property(js_string!("layout"), layout, Attribute::all());
+        // These read where they are from `useComposer` or `useNewWorkspace`.
+        if matches!(
+            surface,
+            ComposerSurface::Toolbar { .. } | ComposerSurface::NewWorkspace { .. }
+        ) {
+            return Ok(props.build());
+        }
+        props
             .property(
                 js_string!("workspaceId"),
                 JsString::from(input.workspace_id.as_str()),
@@ -2563,6 +2601,7 @@ fn create_panel_props(
                     0,
                 );
             }
+            ComposerSurface::Toolbar { .. } | ComposerSurface::NewWorkspace { .. } => {}
         }
         return Ok(props.build());
     }

@@ -113,6 +113,7 @@ fn mounts(rx: &Receiver<BridgeCommand>) -> Vec<Option<ComposerSurface>> {
                 workspace_id,
                 agent_id,
                 popover,
+                ..
             }) => {
                 assert_eq!(workspace_id, WORKSPACE);
                 assert_eq!(agent_id.as_deref(), Some(AGENT));

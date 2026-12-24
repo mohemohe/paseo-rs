@@ -6,12 +6,13 @@ use paseo_protocol::{
     forge::{ForgeSearchItem, ForgeSearchItemKind},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAttachmentItem {
     pub id: String,
     pub identifier: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
     pub url: String,
     pub text: String,
@@ -106,6 +107,7 @@ impl ComposerAttachment {
             kind: AttachmentKind::Restored {
                 value: Box::new(value),
                 source_id,
+                subtitle: None,
             },
         }
     }
@@ -160,6 +162,60 @@ pub(crate) fn attach_forge(state: &mut State, key: &ComposerDraftKey, item: Forg
     attach(state, key, value, None);
 }
 
+/// What the plugins attached to a composer: the plugin, its source and the item.
+pub(crate) fn plugin_items<'a>(
+    state: &'a State,
+    key: &ComposerDraftKey,
+) -> impl Iterator<Item = (&'a str, &'a str, PluginAttachmentItem)> {
+    let attachments = state.compose.attachments.get(key);
+    attachments.into_iter().flatten().filter_map(plugin_item)
+}
+
+fn plugin_item(attachment: &ComposerAttachment) -> Option<(&str, &str, PluginAttachmentItem)> {
+    let AttachmentKind::Restored {
+        value,
+        source_id: Some(source_id),
+        subtitle,
+    } = &attachment.kind
+    else {
+        return None;
+    };
+    let AgentAttachment::Text {
+        text,
+        external_resource: Some(resource),
+        ..
+    } = value.as_ref()
+    else {
+        return None;
+    };
+    let item = PluginAttachmentItem {
+        id: resource.id.clone(),
+        identifier: resource.identifier.clone(),
+        title: resource.title.clone(),
+        subtitle: subtitle.clone(),
+        url: resource.url.clone(),
+        text: text.clone(),
+        resource_type: resource.resource_type.clone(),
+    };
+    Some((&resource.provider, source_id, item))
+}
+
+pub(crate) fn detach_plugin(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    plugin_id: &str,
+    source_id: &str,
+    item_id: &str,
+) {
+    if let Some(attachments) = state.compose.attachments.get_mut(key) {
+        attachments.retain(|attachment| {
+            !plugin_item(attachment).is_some_and(|(plugin, source, item)| {
+                (plugin, source, item.id.as_str()) == (plugin_id, source_id, item_id)
+            })
+        });
+    }
+}
+
 pub(crate) fn attach_plugin(
     state: &mut State,
     key: &ComposerDraftKey,
@@ -183,5 +239,10 @@ pub(crate) fn attach_plugin(
             url: item.url,
         }),
     };
-    attach(state, key, value, Some(source_id));
+    let id = state.compose.next_attachment_id();
+    let mut attachment = ComposerAttachment::from_wire(id, value, Some(source_id));
+    if let AttachmentKind::Restored { subtitle, .. } = &mut attachment.kind {
+        *subtitle = item.subtitle;
+    }
+    push_attachment(state, key, attachment);
 }

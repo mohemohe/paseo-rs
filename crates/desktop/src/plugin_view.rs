@@ -1641,8 +1641,11 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                         .truncate()
                 }))
         }
-        // The footer draws its icons through `FooterIcon`; one can only render in its own item.
-        HostComponentKind::SidebarFooterIcon => el().key(path.clone()),
+        // The footer draws its icons through `FooterIcon`, the composer its controls through
+        // `view::plugin_controls`; they can only render in their own items.
+        HostComponentKind::SidebarFooterIcon | HostComponentKind::ComposerControl => {
+            el().key(path.clone())
+        }
         HostComponentKind::ComposerPill => {
             let label = style_string(props, "label")
                 .or_else(|| style_string(props, "title"))
@@ -1739,6 +1742,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             HostComponentKind::Pressable
             | HostComponentKind::SidebarRow
             | HostComponentKind::SidebarFooterIcon
+            | HostComponentKind::ComposerControl
             | HostComponentKind::ComposerPill => element.role("button"),
             HostComponentKind::ExternalLink => element.role("link"),
             HostComponentKind::Text

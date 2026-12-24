@@ -13,6 +13,7 @@ use paseo_plugin_ui::{
 
 use crate::State;
 use crate::bridge::BridgeCommand;
+use crate::plugin_composers::{self, ComposerStates};
 use crate::state::{Page, ShellMenu, set_open_menu};
 
 /// The composer plugins draw above: its agent, and the popover open over it.
@@ -22,12 +23,22 @@ pub struct ComposerMount {
     pub agent_id: Option<String>,
     /// The plugin and its open [`ComposerSurface::ItemPopover`] or `PillPopover`.
     pub popover: Option<(String, ComposerSurface)>,
+    /// The composer whose toolbar shows the plugins' items, by its id.
+    pub toolbar: Option<String>,
+    /// The New workspace screen that shows the plugins' items, by its target.
+    pub new_workspace: Option<String>,
+    pub states: Arc<ComposerStates>,
 }
 
 /// One plugin's composer surfaces, drawn for the mounted agent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComposerSnapshot {
     pub items: Vec<PluginComposerPillItem>,
+    /// The ids of the items on the composer's toolbar and on the New workspace screen.
+    pub toolbar_items: Vec<String>,
+    pub new_workspace_items: Vec<String>,
+    /// The plugin reads the composers of all agents.
+    pub reads_composers: bool,
     /// `Err` is the message of a surface that failed to draw.
     pub surfaces: BTreeMap<ComposerSurface, Result<Arc<NeutralUiTree>, String>>,
 }
@@ -54,6 +65,22 @@ pub(crate) struct OpenPill {
     pub surface: ComposerSurface,
     /// The pressed pill's key, for an item that draws several.
     pub anchor: Option<String>,
+}
+
+/// The `Select` or `Combobox` whose list is open while `open_menu` is
+/// [`ShellMenu::PluginControl`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenControl {
+    pub plugin_id: String,
+    pub surface: ComposerSurface,
+    /// Which control of the surface.
+    pub index: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct PluginControls {
+    pub open: Option<OpenControl>,
+    pub search: rune::TextEdit,
 }
 
 /// UI-side state of plugin pills.
@@ -146,11 +173,26 @@ impl State {
         if !self.live_mode || !self.is_connected() {
             return;
         }
-        let used = self
-            .plugin_runtime_snapshots
+        let plugins = &self.plugin_runtime_snapshots;
+        let used = plugins
             .iter()
             .any(|plugin| !plugin.composer_pills.is_empty() || !plugin.composer.items.is_empty());
+        let any = |test: fn(&ComposerSnapshot) -> bool| {
+            plugins.iter().any(|plugin| test(&plugin.composer))
+        };
+        let toolbar = any(|composer| !composer.toolbar_items.is_empty());
+        let screen = any(|composer| !composer.new_workspace_items.is_empty());
+        let all = any(|composer| composer.reads_composers);
         let mut mount = ComposerMount::default();
+        if toolbar && let Some(key) = plugin_composers::shown(self) {
+            mount.toolbar = Some(plugin_composers::composer_id(&key));
+        }
+        if screen && let Some((_, target)) = plugin_composers::new_workspace(self) {
+            mount.new_workspace = Some(target);
+        }
+        if toolbar || screen || all {
+            mount.states = Arc::new(plugin_composers::states(self, all));
+        }
         if used
             && self.page == Page::Workspace
             && let (Some(workspace), Some(agent)) =
@@ -175,8 +217,18 @@ impl State {
         }
     }
 
-    /// Closes the open pill when its registration, or its agent, is gone.
+    /// Closes the open pill when its registration, or its agent, is gone, and the open list of a
+    /// control that is.
     pub(crate) fn reconcile_plugin_pill(&mut self) {
+        if self.open_menu == Some(ShellMenu::PluginControl)
+            && !self.plugin_controls.open.as_ref().is_some_and(|open| {
+                let mut plugins = self.plugin_runtime_snapshots.iter();
+                let plugin = plugins.find(|plugin| plugin.plugin_id == open.plugin_id);
+                plugin.is_some_and(|plugin| plugin.composer.surfaces.contains_key(&open.surface))
+            })
+        {
+            set_open_menu(self, None);
+        }
         if self.open_menu == Some(ShellMenu::PluginPill)
             && self
                 .open_plugin_pill()

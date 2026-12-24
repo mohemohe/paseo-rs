@@ -55,8 +55,8 @@ use crate::agent_usage::AgentRef;
 use crate::bridge_composer;
 use crate::bridge_sidebar::{CheckoutFacts, SidebarRequests, descriptor_facts, project_infos};
 use crate::composer::{
-    ComposerImage, ConfigChange, DraftControlsQuery, ForkSetup, NewAgentRequest, OutgoingMessage,
-    ProviderCatalog, ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
+    ComposerImage, ConfigChange, DraftControlsQuery, ForkSetup, ListedControls, NewAgentRequest,
+    OutgoingMessage, ProviderCatalog, ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_panel::{PluginCommandRef, PluginPanelCommand, PluginPanelSupervisor};
@@ -3247,6 +3247,8 @@ pub enum BridgeEvent {
     /// Every handler of the action the user asked for passed it on, and it has no `run`.
     PluginActionDeclined(u64),
     PluginComposer(crate::plugin_composer::PluginComposerEvent),
+    /// A plugin changes a composer or the New workspace screen.
+    PluginComposerCall(Box<crate::plugin_composers::PluginComposerCall>),
     /// A file panel changed how its tab is labelled.
     PluginFileTab(crate::file_panels::FileTabUpdate),
     OpenPluginPanel {
@@ -3474,7 +3476,7 @@ pub enum BridgeEvent {
         draft_id: String,
         model: Option<String>,
         options: ProviderOptions,
-        toggles: Vec<ToggleControl>,
+        controls: ListedControls,
     },
     /// A draft's toggle controls for `model` could not be read.
     DraftControlsFailed {
@@ -4554,7 +4556,7 @@ pub struct RemoteAgentPage {
     pub status: Option<crate::state::AgentStatus>,
     pub cwd: Option<String>,
     /// The composer controls from the agent snapshot, when the read included it.
-    pub config: Option<crate::composer::AgentConfig>,
+    pub config: Option<Box<crate::composer::AgentConfig>>,
     /// Set on the read that included the agent snapshot.
     pub requires_attention: Option<bool>,
     pub attention_reason: Option<String>,
@@ -15599,7 +15601,9 @@ async fn remote_agent_page_on(
             .map(|agent| provider_label(&agent.provider)),
         status: snapshot.as_deref().map(agent_status),
         cwd: snapshot.as_ref().map(|agent| agent.cwd.clone()),
-        config: snapshot.as_deref().map(bridge_composer::agent_config),
+        config: snapshot
+            .as_deref()
+            .map(|agent| Box::new(bridge_composer::agent_config(agent))),
         requires_attention,
         attention_reason,
         pending_permissions,

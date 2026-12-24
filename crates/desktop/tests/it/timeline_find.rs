@@ -69,6 +69,7 @@ fn create_session(bridge: &BridgeHandle, cwd: String) -> (String, BridgeEvent) {
             thinking_option_id: None,
             system_prompt: None,
             options: Default::default(),
+            metadata: Default::default(),
             prompt: String::new(),
             images: vec![],
             attachments: vec![],

@@ -4,9 +4,9 @@ use serde_json::Value;
 
 use super::{
     AgentConfigApply, BridgeCommand, ComposerDraftKey, ComposerStore, ControlTarget, DraftConfig,
-    HashSet, Lang, OptionalNullable, ProviderCatalog, ProviderOptions, State, ToggleControl,
-    controls_view, ensure_draft_controls, localized_thinking_label, mode_label, provider_label,
-    provider_switch,
+    HashSet, Lang, ListedControls, OptionalNullable, ProviderCatalog, ProviderOptions, State,
+    ToggleControl, controls_view, ensure_draft_controls, localized_thinking_label, mode_label,
+    provider_label, provider_switch,
 };
 
 pub(crate) fn update_profiles(state: &mut State, server_id: &str, config: &Value) {
@@ -124,13 +124,28 @@ impl DraftConfig {
         self.mode_id = None;
         self.thinking_option_id = None;
         self.options.clear();
+        self.plugin_options.clear();
+        self.drawn_controls.clear();
+        self.select_controls.clear();
+        self.resolved_options = None;
         self.profile_system_prompt = None;
         self.profile_options.clear();
+    }
+
+    pub(super) fn list_controls(&mut self, controls: ListedControls) {
+        let ListedControls {
+            toggles, selects, ..
+        } = controls;
+        let toggled = toggles.iter().map(|toggle| &toggle.key);
+        self.drawn_controls.extend(toggled.chain(&selects).cloned());
+        self.controls = toggles;
+        self.select_controls = selects;
     }
 
     /// The value this provider's option had last, unless the draft started with one.
     pub(super) fn remembered_option(&self, key: &str) -> Option<bool> {
         let seeded = self.profile_options.contains_key(key)
+            || self.plugin_options.contains_key(key)
             || self
                 .fork
                 .as_ref()
@@ -159,6 +174,15 @@ impl DraftConfig {
                 options.insert(key.clone(), Value::Bool(*value));
             }
         }
+        // A `null` also takes back what a fork starts with. What belongs to a control waits for a
+        // model that has it; an option that never had one always applies.
+        let applies = |key: &String| {
+            !self.drawn_controls.contains(key)
+                || self.select_controls.contains(key)
+                || toggles.iter().any(|toggle| toggle.key == *key)
+        };
+        let plugin = self.plugin_options.iter().filter(|(key, _)| applies(key));
+        options.extend(plugin.map(|(key, value)| (key.clone(), value.clone())));
         options
     }
 

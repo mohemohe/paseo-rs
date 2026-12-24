@@ -13,8 +13,8 @@ use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
 use super::{
-    Chrome, ScrollBarExt, error_banner, header_actions, icon_button, pane_key, session,
-    with_tab_wheel_scroll,
+    Chrome, ScrollBarExt, error_banner, header_actions, icon_button, pane_key, plugin_controls,
+    session, with_tab_wheel_scroll,
 };
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
 use crate::i18n::{Lang, tr, trf};
@@ -1036,7 +1036,7 @@ fn workspace_source(
         )
         .child(project_picker(state, form, key, locked, t, layer));
     if !project.is_git {
-        return fields;
+        return with_plugin_fields(fields, state, locked, t, layer);
     }
     let mut choices = row()
         .role("radiogroup")
@@ -1129,22 +1129,46 @@ fn workspace_source(
             }
         }
     }
+    with_plugin_fields(fields, state, locked, t, layer)
+}
+
+/// The plugins' items, below the screen's own fields.
+fn with_plugin_fields(
+    mut fields: El,
+    state: &State,
+    locked: bool,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let parts = plugin_controls::parts(state, true);
+    if !parts.is_empty() {
+        let mut line = row()
+            .key("new-workspace-plugin-items")
+            .w_full()
+            .flex_wrap()
+            .center_y()
+            .gap(8.0);
+        for part in &parts {
+            line.push_child(plugin_controls::field(state, part, locked, t, layer));
+        }
+        fields.push_child(line);
+    }
     fields
 }
 
-fn picker_trigger(
+/// `open` is whether what a press opens is, or nothing for a plain button.
+pub(super) fn picker_trigger(
     id: &str,
     label: String,
-    glyph: &'static Icon,
-    open: bool,
+    glyph: El,
+    open: Option<bool>,
     locked: bool,
     t: &Theme,
 ) -> El {
-    row()
+    let mut trigger = row()
         .key(id.to_owned())
         .role("button")
         .label(label.clone())
-        .expanded(open)
         .focusable(!locked)
         .disabled(locked)
         .center_y()
@@ -1155,15 +1179,20 @@ fn picker_trigger(
         .border(1.0, t.border)
         .fill(t.surface1)
         .hover_fill(t.surface_hover)
-        .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted))
+        .child(glyph)
         .child(
             text(label)
                 .font(type_scale::base())
                 .color(t.foreground)
                 .shrink()
                 .truncate(),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, metrics::ICON_SM).color(t.foreground_muted))
+        );
+    if let Some(open) = open {
+        trigger = trigger
+            .expanded(open)
+            .child(icon(&icons::CHEVRON_DOWN, metrics::ICON_SM).color(t.foreground_muted));
+    }
+    trigger
 }
 
 fn project_picker(
@@ -1185,8 +1214,8 @@ fn project_picker(
         } else {
             format!("{}  {}", project.name, project.checkout)
         },
-        &icons::FOLDER,
-        open,
+        icon(&icons::FOLDER, metrics::ICON_SM).color(t.foreground_muted),
+        Some(open),
         locked,
         t,
     )
@@ -1278,12 +1307,16 @@ fn ref_picker(
             Some((number, _)) => format!("{label}  #{number}  {current}"),
             None => format!("{label}  {current_label}"),
         },
-        if form.worktree.pull_request.is_some() {
-            &icons::GIT_PULL_REQUEST
-        } else {
-            &icons::GIT_BRANCH
-        },
-        open,
+        icon(
+            if form.worktree.pull_request.is_some() {
+                &icons::GIT_PULL_REQUEST
+            } else {
+                &icons::GIT_BRANCH
+            },
+            metrics::ICON_SM,
+        )
+        .color(t.foreground_muted),
+        Some(open),
         locked,
         t,
     )

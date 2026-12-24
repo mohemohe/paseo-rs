@@ -18,9 +18,10 @@ use paseo_protocol::workspace::{
 };
 use paseo_protocol::{
     AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentFeature,
-    AgentOptionControl, AgentProviderSwitchRequestPayload, AgentSessionConfig, AgentSnapshot,
-    ImageAttachment, NonEmptyString, NormalizedAttachments, OptionalNullable, ProviderDraftConfig,
-    ProviderOptions, ProviderSnapshotEntry, ProviderStatus, ProviderSwitchTurnBehavior,
+    AgentMetadataUpdateRequest, AgentOptionControl, AgentProviderSwitchRequestPayload,
+    AgentSessionConfig, AgentSnapshot, EntityMetadata, ImageAttachment, NonEmptyString,
+    NormalizedAttachments, OptionalNullable, ProviderDraftConfig, ProviderOptions,
+    ProviderSnapshotEntry, ProviderStatus, ProviderSwitchTurnBehavior,
     SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage, UuidString,
 };
 use serde_json::Value;
@@ -28,9 +29,9 @@ use serde_json::Value;
 use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT};
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
-    ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
-    ProviderNotice, SendBehavior, SendDispatch, SessionReport, ThinkingChoice, ToggleControl,
-    UploadedFile,
+    ImageSource, ListedControls, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage,
+    ProviderCatalog, ProviderNotice, SendBehavior, SendDispatch, SessionReport, ThinkingChoice,
+    ToggleControl, UploadedFile,
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::timeline::NoticeLevel;
@@ -528,6 +529,7 @@ fn creation_message(
         None => (request.provider, ProviderOptions::new(), None, None),
     };
     let options = crate::composer::merge_creation_options(seed, request.options);
+    let given = |metadata: EntityMetadata| (!metadata.is_empty()).then_some(metadata);
     let attachments: Vec<AgentAttachment> = history
         .into_iter()
         .map(AgentAttachment::from)
@@ -562,10 +564,10 @@ fn creation_message(
         internal: None,
         background: None,
         labels: BTreeMap::new(),
-        metadata: None,
+        metadata: given(request.metadata),
     };
     let attachments = (!attachments.is_empty()).then_some(attachments);
-    if let Some(form) = destination {
+    if let Some(mut form) = destination {
         let first_agent_context = fields
             .initial_prompt
             .clone()
@@ -584,7 +586,7 @@ fn creation_message(
             request_id,
             idempotency_key: Some(request.agent_id),
             title: None,
-            metadata: None,
+            metadata: given(std::mem::take(&mut form.metadata)),
             first_agent_context,
             internal: None,
             background: None,
@@ -670,6 +672,16 @@ pub(crate) async fn apply_config(
         ConfigChange::Apply(config) => {
             agent_config_apply_request(&request_id, &agent_id, config.as_ref().clone(), expected)
         }
+        ConfigChange::Metadata(patch) => {
+            SessionInboundMessage::AgentMetadataUpdate(Box::new(AgentMetadataUpdateRequest {
+                request_id: request_id.clone(),
+                agent_id: agent_id.clone(),
+                patch: patch.clone(),
+            }))
+        }
+    };
+    let refused = |error: Option<String>| {
+        error.unwrap_or_else(|| tr(lang.get(), "デーモンが変更を拒否しました").to_owned())
     };
     let timeout = match change {
         ConfigChange::Model(_) | ConfigChange::Apply(_) => MODEL_CHANGE_TIMEOUT,
@@ -704,15 +716,17 @@ pub(crate) async fn apply_config(
                 }
             });
             let error = payload.error.into_option();
-            let error =
-                if payload.accepted {
-                    error
-                } else {
-                    Some(error.unwrap_or_else(|| {
-                        tr(lang.get(), "デーモンが変更を拒否しました").to_owned()
-                    }))
-                };
+            let error = if payload.accepted {
+                error
+            } else {
+                Some(refused(error))
+            };
             (error, notice)
+        }
+        Ok(SessionOutboundMessage::AgentMetadataUpdateResponse { payload }) => {
+            let accepted = payload.accepted;
+            let error = (!accepted).then(|| refused(payload.error.into_option()));
+            (error, None)
         }
         Ok(_) => (
             Some(tr(lang.get(), "設定の変更要求に対するデーモンの応答が不正です").to_owned()),
@@ -1459,35 +1473,44 @@ fn split_legacy_options(config: &mut AgentSessionConfig, features: Vec<AgentFeat
     }
 }
 
-/// The toggle controls a host lists for `draft` (`provider.controls.list.request`).
+/// The controls a host lists for `draft` (`provider.controls.list.request`).
 pub(crate) async fn list_controls(
     lang: &LangHandle,
     client: &mut DaemonClient,
     draft: ProviderDraftConfig,
-) -> Option<Vec<ToggleControl>> {
+) -> Option<ListedControls> {
     if uses_legacy_options(client) {
         legacy_features(lang, client, draft)
             .await
             .ok()
             .map(|features| {
-                features
-                    .into_iter()
-                    .filter_map(|feature| match feature {
+                let mut listed = ListedControls::default();
+                for feature in features {
+                    match feature {
                         AgentFeature::Toggle {
                             id,
                             label,
                             tooltip,
                             value,
                             ..
-                        } => Some(ToggleControl {
-                            key: id,
-                            label,
-                            tooltip,
-                            value,
-                        }),
-                        AgentFeature::Select { .. } => None,
-                    })
-                    .collect()
+                        } => {
+                            listed.options.insert(id.clone(), value.into());
+                            listed.toggles.push(ToggleControl {
+                                key: id,
+                                label,
+                                tooltip,
+                                value,
+                            });
+                        }
+                        AgentFeature::Select { id, value, .. } => {
+                            if let Some(value) = value.into_option() {
+                                listed.options.insert(id.clone(), value.into());
+                            }
+                            listed.selects.push(id);
+                        }
+                    }
+                }
+                listed
             })
     } else {
         let request_id = new_request_id();
@@ -1498,10 +1521,17 @@ pub(crate) async fn list_controls(
             Ok(SessionOutboundMessage::ProviderControlsListResponse { payload })
                 if payload.error.as_value().is_none() =>
             {
-                Some(toggles(
-                    payload.controls.as_deref(),
-                    payload.options.as_ref(),
-                ))
+                let controls = payload.controls.as_deref();
+                let selects = controls.unwrap_or_default().iter();
+                let selects = selects.filter_map(|control| match control {
+                    AgentOptionControl::Select { key, .. } => Some(key.clone()),
+                    AgentOptionControl::Toggle { .. } => None,
+                });
+                Some(ListedControls {
+                    toggles: toggles(controls, payload.options.as_ref()),
+                    selects: selects.collect(),
+                    options: payload.options.unwrap_or_default(),
+                })
             }
             _ => None,
         }
@@ -1526,13 +1556,13 @@ pub(crate) async fn fetch_draft_controls(
     };
     let listed = list_controls(lang, client, draft).await;
     match listed {
-        Some(toggles) => BridgeEvent::DraftControlsLoaded {
+        Some(controls) => BridgeEvent::DraftControlsLoaded {
             provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
             options,
-            toggles,
+            controls,
         },
         None => BridgeEvent::DraftControlsFailed {
             provider: query.provider,
@@ -1560,7 +1590,8 @@ pub(crate) async fn remote_agent_controls(
         feature_values: None,
         provider_options: (!options.is_empty()).then_some(options),
     };
-    list_controls(lang, client, draft).await.ok_or_else(|| {
+    let listed = list_controls(lang, client, draft).await;
+    listed.map(|listed| listed.toggles).ok_or_else(|| {
         tr(
             lang.get(),
             "プロバイダーのコントロールを取得できませんでした",
@@ -1595,6 +1626,7 @@ pub(crate) fn agent_config(snapshot: &AgentSnapshot) -> AgentConfig {
             .map(mode_choice)
             .collect(),
         toggles: toggles(snapshot.controls.as_deref(), snapshot.options.as_ref()),
+        metadata: snapshot.metadata.clone().unwrap_or_default(),
         usage: snapshot.last_usage.as_ref().and_then(|usage| {
             let max = usage.context_window_max_tokens?;
             let used = usage.context_window_used_tokens?;
@@ -1673,6 +1705,7 @@ mod tests {
             thinking_option_id: Some("high".to_owned()),
             system_prompt: None,
             options: BTreeMap::from([("fast".to_owned(), json!(false))]),
+            metadata: Default::default(),
             prompt: "continue".to_owned(),
             images: vec![],
             attachments: vec![],
@@ -1723,6 +1756,7 @@ mod tests {
                     },
                     isolation: WorkspaceIsolation::Directory,
                     worktree: Default::default(),
+                    metadata: Default::default(),
                 }),
             });
             let id = UuidString::new(request.agent_id.clone()).unwrap();
@@ -1848,6 +1882,7 @@ mod tests {
                     },
                     isolation,
                     worktree: Default::default(),
+                    metadata: Default::default(),
                 }),
                 history: Some(serde_json::from_value(history.clone()).unwrap()),
             };

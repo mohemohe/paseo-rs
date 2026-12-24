@@ -218,6 +218,7 @@ fn review_source(attachment: &ComposerAttachment) -> Option<(&str, &AgentAttachm
     let AttachmentKind::Restored {
         value,
         source_id: Some(source),
+        ..
     } = &attachment.kind
     else {
         return None;

@@ -1442,6 +1442,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 crate::shortcuts::declined(state, run_id, tx)
             }
             BridgeEvent::PluginComposer(event) => state.apply_plugin_composer(event),
+            BridgeEvent::PluginComposerCall(call) => {
+                if state.plugin_allowed(&call.plugin_id) {
+                    crate::plugin_composers::run(state, tx, *call);
+                }
+            }
             BridgeEvent::PluginFileTab(update) => state.apply_file_tab_update(update),
             BridgeEvent::OpenPluginSettings {
                 plugin_id,
@@ -1570,7 +1575,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 draft_id,
                 model,
                 options,
-                toggles,
+                controls,
             } => {
                 composer::draft_controls_loaded(
                     state,
@@ -1579,7 +1584,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     &provider,
                     model,
                     options,
-                    toggles,
+                    controls,
                 );
             }
             BridgeEvent::AgentConfigFinished {

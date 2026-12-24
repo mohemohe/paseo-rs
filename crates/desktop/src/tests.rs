@@ -1357,6 +1357,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "archive-confirm",
             "add-project",
             "new-workspace-form",
+            "new-workspace-form-plugin-items",
             "new-workspace-form-ref-picker",
             "setup-completed",
             "setup-failed",

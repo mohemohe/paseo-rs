@@ -15,9 +15,9 @@ use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_ui::{
     AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillContribution,
     ComposerSurface, HostCallError, HostCompletion, NeutralNode, NeutralUiTree, PanelRenderInput,
-    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginEntities, PluginFileRequest,
-    PluginFileTarget, PluginPanelTab, PluginTabChange, PluginUiEvent, PluginUiRuntime,
-    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginComposerRequest, PluginEntities,
+    PluginFileRequest, PluginFileTarget, PluginPanelTab, PluginTabChange, PluginUiEvent,
+    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
@@ -27,6 +27,7 @@ use crate::file_panels::{FilePanelMount, FilePanelMounts, FilePanelsSnapshot, Fi
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_bundle_cache::BundleCache;
 use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
+use crate::plugin_composers::PluginComposerCall;
 use crate::plugin_shortcuts::PluginShortcuts;
 use crate::preferences::PreferenceStore;
 use crate::state::{
@@ -507,6 +508,20 @@ impl RuntimeEntry {
     }
 
     /// Unmounts the composer surfaces `keep` rejects; returns whether there were any.
+    /// Tells the runtime of the composers the plugin reads.
+    fn publish_composers(&self, plugin_id: &str, mount: &ComposerMount) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let used = runtime.contributions();
+        let all = used.reads_composers;
+        if all || !used.composer_items.is_empty() || !used.new_workspace_items.is_empty() {
+            let toolbar = mount.toolbar.as_deref();
+            let composers = mount.states.for_plugin(plugin_id, toolbar, all);
+            let _ = runtime.set_composers(Arc::new(composers));
+        }
+    }
+
     fn unmount_composer(&mut self, keep: impl Fn(&ComposerSurface) -> bool) -> bool {
         let mut changed = false;
         self.composer.retain(|surface, tree| {
@@ -905,7 +920,17 @@ impl SupervisorState {
                 if self.composer != mount {
                     let moved = (&self.composer.workspace_id, &self.composer.agent_id)
                         != (&mount.workspace_id, &mount.agent_id);
-                    self.composer = mount;
+                    let old = std::mem::replace(&mut self.composer, mount);
+                    if old.states != self.composer.states {
+                        for (plugin_id, entry) in &self.entries {
+                            entry.publish_composers(plugin_id, &self.composer);
+                        }
+                        // What a component draws of them comes with its own render.
+                        let states = self.composer.states.clone();
+                        if (ComposerMount { states, ..old }) == self.composer {
+                            return;
+                        }
+                    }
                     if moved {
                         for entry in self.entries.values_mut() {
                             entry.unmount_composer(|_| false);
@@ -1243,6 +1268,7 @@ impl SupervisorState {
             plugin_id.to_owned(),
             self.control_commands.clone(),
         );
+        host.ui = Some((self.events.clone(), self.waker.clone()));
         host.timelines = self.timelines.clone();
         host.lang = self.lang.get();
         let host = Arc::new(host);
@@ -1261,6 +1287,7 @@ impl SupervisorState {
         let _ = runtime.set_entities(self.entities.clone());
         entry.host = Some(host);
         entry.runtime = Some(runtime);
+        entry.publish_composers(plugin_id, &self.composer);
         self.render_timeline(plugin_id, false);
         self.render_entry_panels(plugin_id, RenderScope::All);
         self.render_row_badges(plugin_id, true);
@@ -1437,6 +1464,20 @@ impl SupervisorState {
         });
         // An item must be mounted before the popover it opened: `ComposerSurface` orders so.
         let mut wanted = BTreeSet::new();
+        if let Some(composer) = &mount.toolbar {
+            let items = contributions.composer_items.into_iter();
+            wanted.extend(items.map(|id| ComposerSurface::Toolbar {
+                id,
+                composer: composer.clone(),
+            }));
+        }
+        if let Some(target) = &mount.new_workspace {
+            let items = contributions.new_workspace_items.into_iter();
+            wanted.extend(items.map(|id| ComposerSurface::NewWorkspace {
+                id,
+                target: target.clone(),
+            }));
+        }
         if mount.agent_id.is_some() {
             wanted.extend(
                 contributions
@@ -2411,6 +2452,9 @@ impl SupervisorState {
                     composer_pills: contributions.composer_pills,
                     composer: ComposerSnapshot {
                         items: contributions.composer_pill_items,
+                        toolbar_items: contributions.composer_items,
+                        new_workspace_items: contributions.new_workspace_items,
+                        reads_composers: contributions.reads_composers,
                         surfaces: entry.composer.clone(),
                     },
                     file_panels: FilePanelsSnapshot {
@@ -2594,6 +2638,8 @@ struct DesktopPluginHost {
     cancellations: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
     subscriptions: Mutex<BTreeMap<u64, tokio::sync::oneshot::Sender<()>>>,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
+    /// The UI, which owns the composers.
+    ui: Option<(Sender<BridgeEvent>, BridgeWaker)>,
     lang: Lang,
 }
 
@@ -2616,6 +2662,7 @@ impl DesktopPluginHost {
             cancellations: Arc::new(Mutex::new(BTreeMap::new())),
             subscriptions: Mutex::default(),
             timelines: tokio_mpsc::unbounded_channel().0,
+            ui: None,
             lang: Lang::En,
         }
     }
@@ -2830,6 +2877,22 @@ impl PluginClientHost for DesktopPluginHost {
             .is_err()
         {
             completion.complete(Err(HostCallError::new("the daemon is unavailable")));
+        }
+    }
+
+    fn composer_request(
+        &self,
+        request: PluginComposerRequest,
+        completion: HostCompletion<Result<(), HostCallError>>,
+    ) {
+        let call = BridgeEvent::PluginComposerCall(Box::new(PluginComposerCall {
+            plugin_id: self.plugin_id.clone(),
+            request,
+            reply: completion.clone(),
+        }));
+        let ui = self.ui.as_ref();
+        if !ui.is_some_and(|(events, waker)| emit(events, waker, call)) {
+            completion.complete(Err(HostCallError::new("Composers are unavailable")));
         }
     }
 
@@ -3216,6 +3279,7 @@ mod tests {
                 workspace_id: "w".into(),
                 agent_id: Some(agent.into()),
                 popover: open.then(|| (ID.to_owned(), popover.clone())),
+                ..ComposerMount::default()
             })
         };
         state.process_command(mount("a", true));
@@ -3236,6 +3300,106 @@ mod tests {
         assert_eq!(snapshot.composer.surfaces.len(), 1);
         state.process_command(mount("b", false));
         assert!(latest().unwrap().composer.surfaces.is_empty());
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn toolbar_items_hear_the_composer_they_sit_in_and_command_it() {
+        let source = r#"
+            import {createElement} from "react";
+            import {useComposer} from "@getpaseo/plugin/client";
+            import {Action} from "@getpaseo/plugin/client/ui";
+            export default client => client.addComposerItem({
+                id: "shout",
+                Component() {
+                    const composer = useComposer();
+                    return createElement(Action, {title: composer.prompt, icon: "Gauge",
+                        onPress: () => composer.setPrompt(composer.prompt.toUpperCase())});
+                },
+            });
+        "#;
+        let bundle = serde_json::json!({
+            "format": "paseo-rs.module-graph.v1",
+            "graph": {
+                "entry": "client.js",
+                "modules": { "client.js": { "source": source, "resolved_imports": {}, "hash": "a" } }
+            }
+        })
+        .to_string();
+        let mut entry = catalog_entry("a");
+        entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle));
+        entry.client_bundle = Some(bundle);
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        state.catalog_loaded(vec![entry]);
+        state.drain_runtime_events();
+        let latest = |updates: &Receiver<BridgeEvent>| {
+            let plugins = updates.try_iter().filter_map(|event| match event {
+                BridgeEvent::PluginPanelsUpdated { mut plugins } => Some(plugins.remove(0)),
+                _ => None,
+            });
+            plugins.last().map(|plugin| plugin.composer)
+        };
+        let composer = latest(&updates).unwrap();
+        assert_eq!(composer.toolbar_items, ["shout"]);
+        assert!(composer.surfaces.is_empty());
+
+        let mut ui = crate::State::default();
+        let key = crate::plugin_composers::shown(&ui).unwrap();
+        let id = crate::plugin_composers::composer_id(&key);
+        let mut show = |state: &mut SupervisorState, prompt: &str| {
+            ui.set_composer_text(&key, prompt.into());
+            state.process_command(PluginPanelCommand::ComposerChanged(ComposerMount {
+                toolbar: Some(id.clone()),
+                states: Arc::new(crate::plugin_composers::states(&ui, false)),
+                ..ComposerMount::default()
+            }));
+            state.drain_runtime_events();
+        };
+        let surface = ComposerSurface::Toolbar {
+            id: "shout".into(),
+            composer: id.clone(),
+        };
+        let drawn = |composer: ComposerSnapshot| composer.surfaces[&surface].clone().unwrap();
+        show(&mut state, "one");
+        let NeutralNode::Element { props, .. } = &drawn(latest(&updates).unwrap()).root else {
+            panic!()
+        };
+        assert_eq!(props["title"], "one");
+        // Typing redraws what reads the prompt, in the same instance.
+        show(&mut state, "two");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let tree = loop {
+            if let Some(composer) = latest(&updates) {
+                break drawn(composer);
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was redrawn");
+            std::thread::sleep(Duration::from_millis(5));
+            state.drain_runtime_events();
+        };
+        let NeutralNode::Element { props, events, .. } = &tree.root else {
+            panic!()
+        };
+        assert_eq!(props["title"], "two");
+        state.process_command(PluginPanelCommand::DispatchUiEvent {
+            plugin_id: ID.into(),
+            panel_id: tree.panel_id.clone(),
+            revision: tree.revision,
+            handler_id: events["onPress"],
+            payload: None,
+        });
+        let call = updates.try_iter().find_map(|event| match event {
+            BridgeEvent::PluginComposerCall(call) => Some(call),
+            _ => None,
+        });
+        let request = call.unwrap().request;
+        assert_eq!(request.composer, id);
+        let text = "TWO".to_owned();
+        let expected = paseo_plugin_ui::PluginComposerCommand::SetPrompt { text };
+        assert_eq!(request.command, expected);
         state.shutdown_all_runtimes();
     }
 
