@@ -38,6 +38,9 @@ mod schema;
 mod shortcuts;
 #[cfg(test)]
 mod shortcuts_tests;
+mod sidebar_view;
+#[cfg(test)]
+mod sidebar_view_tests;
 #[cfg(test)]
 mod tests;
 mod themes;
@@ -50,6 +53,7 @@ pub use bundle::ClientPluginBundle;
 pub use notification_open::PluginNotificationOpened;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use schema::PluginSchemaShape;
+pub use sidebar_view::PluginSidebarView;
 pub use themes::{PluginThemeAppearance, PluginThemeColors, PluginThemeContribution};
 pub use timeline_transform::{
     TimelineTransformInput, TimelineTransformerContribution, TransformedTimelineItem,

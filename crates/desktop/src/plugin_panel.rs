@@ -29,6 +29,7 @@ use crate::plugin_bundle_cache::BundleCache;
 use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
 use crate::plugin_composers::PluginComposerCall;
 use crate::plugin_shortcuts::PluginShortcuts;
+use crate::plugin_sidebar_view::{self, SidebarViewEvent, SidebarViewMount};
 use crate::preferences::PreferenceStore;
 use crate::state::{
     OpenPluginPanels, PluginActionKind, PluginActionOutcome, PluginConsoleEntry,
@@ -178,6 +179,7 @@ pub(crate) enum PluginPanelCommand {
         sidebar_visible: bool,
         /// `AppSettings::hidden_sidebar_items`.
         hidden_items: crate::preferences::HiddenSidebarItems,
+        sidebar_view: SidebarViewMount,
     },
     WorkspaceChanged {
         theme: crate::theme::PluginTheme,
@@ -634,6 +636,7 @@ struct SupervisorState {
     compact: bool,
     sidebar_visible: bool,
     hidden_items: crate::preferences::HiddenSidebarItems,
+    sidebar_view: SidebarViewMount,
     workspace_input: Option<PanelRenderInput>,
     open_panels: OpenPluginPanels,
     composer: ComposerMount,
@@ -679,6 +682,7 @@ impl SupervisorState {
             compact: false,
             sidebar_visible: true,
             hidden_items: BTreeSet::new(),
+            sidebar_view: SidebarViewMount::default(),
             workspace_input: None,
             open_panels: BTreeSet::new(),
             composer: ComposerMount::default(),
@@ -843,11 +847,20 @@ impl SupervisorState {
                 current_screen,
                 sidebar_visible,
                 hidden_items,
+                sidebar_view,
             } => {
+                if self.sidebar_view.selection != sidebar_view.selection {
+                    let runtimes = self.entries.values().filter_map(|e| e.runtime.as_ref());
+                    for runtime in runtimes {
+                        let _ = runtime.set_sidebar_view(sidebar_view.selection.as_deref());
+                    }
+                }
                 if self.current_screen != current_screen
                     || self.sidebar_visible != sidebar_visible
                     || self.hidden_items != hidden_items
+                    || self.sidebar_view != sidebar_view
                 {
+                    self.sidebar_view = sidebar_view;
                     self.hidden_items = hidden_items;
                     self.current_screen = current_screen;
                     self.sidebar_visible = sidebar_visible;
@@ -1357,6 +1370,7 @@ impl SupervisorState {
             }
         };
         let _ = runtime.set_entities(self.entities.clone());
+        let _ = runtime.set_sidebar_view(self.sidebar_view.selection.as_deref());
         entry.host = Some(host);
         entry.runtime = Some(runtime);
         entry.publish_composers(plugin_id, &self.composer);
@@ -1781,6 +1795,10 @@ impl SupervisorState {
             };
             surface(&item.id, item.title, location)
         }));
+        contributions.extend(registered.sidebar_views.into_iter().map(|view| {
+            let id = plugin_sidebar_view::panel_id(&view.id);
+            surface(&id, view.title, SIDEBAR_VIEW)
+        }));
         contributions.extend(registered.settings_screens.into_iter().map(|screen| {
             paseo_plugin_ui::WorkspacePanelContribution {
                 id: screen.id,
@@ -1840,6 +1858,10 @@ impl SupervisorState {
                 let key = format!("plugin:{plugin_id}:{}", item.panel_id);
                 self.sidebar_visible && !self.hidden_items.contains(&(location != "sidebar", key))
             }),
+            SIDEBAR_VIEW => {
+                let shown = plugin_sidebar_view::selection_of(plugin_id, &target.panel_id);
+                self.sidebar_visible && self.sidebar_view.selection == Some(shown)
+            }
             location if is_sidebar(location) => {
                 let key = format!("plugin:{plugin_id}:{}", target.panel_id);
                 self.sidebar_visible && !self.hidden_items.contains(&(location != "sidebar", key))
@@ -1891,6 +1913,12 @@ impl SupervisorState {
             }
             input.location.clone_from(location);
             input.agent_id.clone_from(&target.agent_id);
+            if location == SIDEBAR_VIEW {
+                let on_screen = &self.sidebar_view;
+                input.shown_host_id.clone_from(&on_screen.server_id);
+                input.workspace_id.clone_from(&on_screen.workspace_id);
+                input.agent_id.clone_from(&on_screen.agent_id);
+            }
             let panel =
                 entry
                     .panels
@@ -1930,6 +1958,10 @@ impl SupervisorState {
             let result = match (location.as_str(), entry.sidebar_popover) {
                 (SIDEBAR_POPOVER, Some(owner)) => {
                     runtime.render_sidebar_popover(owner, input.clone())
+                }
+                (SIDEBAR_VIEW, _) => {
+                    let id = target.panel_id.strip_prefix("view:").unwrap_or_default();
+                    runtime.render_sidebar_view(id, input.clone())
                 }
                 (location, _) if is_sidebar(location) => {
                     input.current_screen = route.map(|r| (r.screen_id.clone(), r.params.clone()));
@@ -2081,6 +2113,8 @@ impl SupervisorState {
                     panel.error = None;
                 }
                 Ok(_) => {}
+                // An error takes the place of the whole view, which only a failed render does.
+                Err(_) if panel.location == SIDEBAR_VIEW => {}
                 Err(error) => {
                     panel.error = Some(trf(
                         self.lang.get(),
@@ -2400,6 +2434,32 @@ impl SupervisorState {
                             },
                         );
                     }
+                    PluginUiEvent::OpenTerminalRequested {
+                        terminal_id,
+                        workspace_id,
+                        server_id,
+                    } => self.emit_sidebar_view(SidebarViewEvent::OpenTerminal {
+                        server_id: server_id.unwrap_or_else(|| self.server_id.clone()),
+                        workspace_id,
+                        terminal_id,
+                    }),
+                    PluginUiEvent::OpenProjectRequested {
+                        project_id,
+                        server_id,
+                    } => self.emit_sidebar_view(SidebarViewEvent::OpenProject {
+                        server_id: server_id.unwrap_or_else(|| self.server_id.clone()),
+                        project_id,
+                    }),
+                    PluginUiEvent::OpenUnavailable { entity } => {
+                        self.emit_sidebar_view(SidebarViewEvent::Unavailable(entity));
+                    }
+                    PluginUiEvent::SidebarViewFailed {
+                        instance_id,
+                        message,
+                    } => changed |= self.sidebar_view_failed(&plugin_id, instance_id, message),
+                    PluginUiEvent::SidebarViewSelected { selection } => {
+                        self.emit_sidebar_view(SidebarViewEvent::Selected(selection));
+                    }
                     PluginUiEvent::OpenBrowserRequested {
                         url,
                         workspace_id,
@@ -2481,6 +2541,32 @@ impl SupervisorState {
         let _ = emit(&self.events, &self.waker, event);
     }
 
+    /// Unmounts a view that broke, so that it starts afresh when it is next rendered.
+    fn sidebar_view_failed(&mut self, plugin_id: &str, instance: u64, message: String) -> bool {
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return false;
+        };
+        let mut active = entry.active_panel_instances.iter();
+        let Some((key, _)) = active.find(|(_, active)| active.instance_id == instance) else {
+            return false;
+        };
+        let key = key.clone();
+        entry.active_panel_instances.remove(&key);
+        if let Some(runtime) = &entry.runtime {
+            let _ = runtime.unmount_sidebar_item(instance);
+        }
+        if let Some(panel) = entry.panels.get_mut(&key) {
+            panel.tree = None;
+            panel.error = Some(message);
+        }
+        true
+    }
+
+    fn emit_sidebar_view(&self, event: SidebarViewEvent) {
+        let event = BridgeEvent::PluginSidebarView(event);
+        let _ = emit(&self.events, &self.waker, event);
+    }
+
     fn emit_snapshot(&self) {
         let plugins = self
             .entries
@@ -2543,6 +2629,10 @@ impl SupervisorState {
                                         .get(&(item.id.as_str().into(), location.into()))
                                 }),
                         )
+                        .chain(contributions.sidebar_views.iter().filter_map(|view| {
+                            let id = plugin_sidebar_view::panel_id(&view.id);
+                            entry.panels.get(&(id.as_str().into(), SIDEBAR_VIEW.into()))
+                        }))
                         .chain({
                             let panels = entry.panels.values();
                             panels.filter(|panel| panel.location == SIDEBAR_POPOVER)
@@ -2624,14 +2714,17 @@ impl SupervisorState {
     }
 }
 
-/// Where a plugin's sidebar items are drawn: rows above the workspace list, rows above the footer's
-/// icon line, and icons on that line.
+/// Where a plugin draws in the sidebar: rows above the workspace list, a view in its place, rows
+/// above the footer's icon line, and icons on that line.
 pub(crate) fn is_sidebar(location: &str) -> bool {
     matches!(
         location,
-        "sidebar" | "sidebarFooter" | "sidebarFooterIcon" | SIDEBAR_POPOVER
+        "sidebar" | "sidebarFooter" | "sidebarFooterIcon" | SIDEBAR_POPOVER | SIDEBAR_VIEW
     )
 }
+
+/// Where the plugin's view in place of the workspace list is mounted.
+pub(crate) const SIDEBAR_VIEW: &str = "sidebarView";
 
 /// Where the open popover of a plugin's sidebar item is mounted.
 pub(crate) const SIDEBAR_POPOVER: &str = "sidebarPopover";
@@ -3983,6 +4076,7 @@ mod tests {
             current_screen,
             sidebar_visible,
             hidden_items: BTreeSet::new(),
+            sidebar_view: Default::default(),
         };
         state.process_command(nav(Some(route.clone()), true));
         assert!(active(&state));
@@ -4024,6 +4118,7 @@ mod tests {
                 .iter()
                 .map(|id| (false, format!("plugin:{ID}:{id}")))
                 .collect(),
+            sidebar_view: Default::default(),
         };
         state.process_command(hide(&["z"]));
         assert!(
@@ -4293,6 +4388,7 @@ mod tests {
             current_screen: None,
             sidebar_visible: true,
             hidden_items: Default::default(),
+            sidebar_view: Default::default(),
         });
         let item: Key = ("item".into(), "sidebar".into());
         let popover: Key = (
@@ -4311,6 +4407,112 @@ mod tests {
             plugin_id: ID.into(),
         });
         assert!(!state.entries[ID].panels.contains_key(&popover));
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn a_chosen_sidebar_view_runs_while_the_sidebar_shows_it() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut catalog = catalog_entry("board");
+        let mut bundle: Value =
+            serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+        bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
+            r#"import {createElement, useState} from "react";
+            export default function contribute(client) {
+                let presses = 0;
+                client.addSidebarView({id: "board", title: "Board", Component({active}) {
+                    const [broken, setBroken] = useState(false);
+                    if (broken) throw new Error("broken");
+                    const label = [client.sidebarView.isActive("board"), active.workspace?.hostId, active.workspace?.id].join();
+                    return createElement("Pressable", {label, onPress: () => {
+                        presses += 1;
+                        if (presses === 1) client.sidebarView.toggle("board");
+                        if (presses === 2) throw new Error("a handler alone keeps the view");
+                        if (presses === 3) setBroken(true);
+                    }});
+                }});
+                return () => {};
+            }"#,
+        );
+        catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+        catalog.client_bundle = Some(bundle.to_string());
+        state.catalog_loaded(vec![catalog]);
+        assert_eq!(state.entries[ID].error, None);
+
+        let selection = format!("{ID}/board");
+        let show = |selection: Option<&str>, workspace_id: &str, sidebar_visible: bool| {
+            PluginPanelCommand::NavigationChanged {
+                current_screen: None,
+                sidebar_visible,
+                hidden_items: Default::default(),
+                sidebar_view: SidebarViewMount {
+                    selection: selection.map(str::to_owned),
+                    server_id: "shown".into(),
+                    workspace_id: workspace_id.into(),
+                    agent_id: None,
+                },
+            }
+        };
+        let key: (PluginPanelTarget, String) = ("view:board".into(), SIDEBAR_VIEW.into());
+        let tree = |state: &SupervisorState| state.entries[ID].panels.get(&key)?.tree.clone();
+        // Settings offers it by its title, also while it is not shown.
+        let listed = |state: &SupervisorState| {
+            updates.try_iter().for_each(drop);
+            state.emit_snapshot();
+            updates.try_iter().any(|event| match event {
+                BridgeEvent::PluginPanelsUpdated { plugins } => {
+                    let mut surfaces = plugins.iter().flat_map(|plugin| &plugin.panels);
+                    surfaces.any(|view| view.location == SIDEBAR_VIEW && view.title == "Board")
+                }
+                _ => false,
+            })
+        };
+        assert!(tree(&state).is_none());
+        assert!(listed(&state));
+
+        state.process_command(show(Some(&selection), "ws", true));
+        let mounted = tree(&state).unwrap();
+        let NeutralNode::Element { props, .. } = &mounted.root else {
+            panic!()
+        };
+        assert_eq!(props["label"], "true,shown,ws");
+        let press = |state: &mut SupervisorState| {
+            let tree = tree(state).unwrap();
+            let NeutralNode::Element { events, .. } = &tree.root else {
+                panic!()
+            };
+            state.dispatch_ui_event(ID, &tree.panel_id, tree.revision, events["onPress"], None);
+            state.drain_runtime_events();
+        };
+        assert!(listed(&state));
+        press(&mut state);
+        assert!(updates.try_iter().any(|event| matches!(
+            event,
+            BridgeEvent::PluginSidebarView(SidebarViewEvent::Selected(None))
+        )));
+        // Only a render that fails breaks the view, until it is shown again.
+        let error = |state: &SupervisorState| state.entries[ID].panels[&key].error.clone();
+        press(&mut state);
+        assert_eq!(error(&state), None);
+        press(&mut state);
+        assert!(tree(&state).is_none());
+        assert!(error(&state).unwrap().contains("broken"));
+        state.process_command(show(None, "ws", true));
+
+        for hidden in [
+            show(None, "ws", true),
+            show(Some("other/board"), "ws", true),
+            show(Some(&selection), "ws", false),
+        ] {
+            state.process_command(show(Some(&selection), "ws", true));
+            assert!(tree(&state).is_some());
+            state.process_command(hidden);
+            assert!(tree(&state).is_none());
+        }
         state.shutdown_all_runtimes();
     }
 

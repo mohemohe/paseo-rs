@@ -643,39 +643,93 @@ fn sidebar_choices<T: Copy + Eq + 'static>(
         .radius(8.0)
         .fill(t.surface2)
         .children(options.iter().map(|&(value, slug, title)| {
-            let title = tr(lang, title);
-            let selected = current == value;
-            el().key(format!("{key}-{slug}"))
-                .role("radio")
-                .label(format!("{label}: {title}"))
-                .checked(selected)
-                .focusable(true)
-                .min_h(28.0)
-                .px(8.0)
-                .center()
-                .radius(6.0)
-                .fill(if selected {
-                    t.surface3
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if selected {
-                    t.surface3
-                } else {
-                    t.surface_hover
-                })
-                .child(
-                    text(title)
-                        .font(type_scale::sm_medium())
-                        .color(if selected {
-                            t.foreground
-                        } else {
-                            t.foreground_muted
-                        }),
-                )
-                .on_press(move |state: &mut State| select(state, value))
+            choice(
+                format!("{key}-{slug}"),
+                label,
+                tr(lang, title),
+                current == value,
+                t,
+            )
+            .on_press(move |state: &mut State| select(state, value))
         }));
     setting_row(label, None, Some(control), t)
+}
+
+/// One segment of a radio group named `label`.
+fn choice(key: String, label: &str, title: &str, selected: bool, t: &Theme) -> El {
+    el().key(key)
+        .role("radio")
+        .label(format!("{label}: {title}"))
+        .checked(selected)
+        .focusable(true)
+        .min_h(28.0)
+        .px(8.0)
+        .center()
+        .radius(6.0)
+        .fill(if selected {
+            t.surface3
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if selected {
+            t.surface3
+        } else {
+            t.surface_hover
+        })
+        .child(
+            text(title.to_owned())
+                .font(type_scale::sm_medium())
+                .color(if selected {
+                    t.foreground
+                } else {
+                    t.foreground_muted
+                }),
+        )
+}
+
+/// Upstream `SidebarViewPicker`: the workspace list, or a plugin's view in its place.
+fn sidebar_view_row(state: &State, t: &Theme) -> El {
+    use crate::plugin_sidebar_view as view;
+    let lang = state.settings.lang();
+    let label = tr(lang, "ビュー");
+    let views: Vec<_> = view::options(state).collect();
+    let current = state.settings.sidebar_view.as_ref();
+    let shown = current.filter(|current| views.iter().any(|(id, _)| id == *current));
+    let missing = current.is_some() && shown.is_none();
+    let key = "settings-sidebar-view";
+    let default = choice(
+        format!("{key}-default"),
+        label,
+        tr(lang, "デフォルトのビュー"),
+        shown.is_none(),
+        t,
+    )
+    .on_press(|state: &mut State| view::select(state, None));
+    let others = views.iter().map(|(id, title)| {
+        let selection = id.clone();
+        choice(format!("{key}-{id}"), label, title, shown == Some(id), t)
+            .on_press(move |state: &mut State| view::select(state, Some(selection.clone())))
+    });
+    let control = row()
+        .key(key)
+        .role("radiogroup")
+        .label(label)
+        .padding(2.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(t.surface2)
+        .shrink()
+        .flex_wrap()
+        .child(default)
+        .children(others);
+    let hint = missing.then(|| {
+        tr(
+            lang,
+            "選択したビューは利用できないか無効です。デフォルトのビューを表示しています。",
+        )
+        .to_owned()
+    });
+    setting_row(label, hint, Some(control), t)
 }
 
 fn sidebar_page(state: &State, t: &Theme) -> El {
@@ -808,6 +862,13 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
             section("settings-sidebar-display", tr(lang, "表示"), t).child(card(
                 "settings-sidebar-display-card",
                 rows,
+                t,
+            )),
+        )
+        .child(
+            section("settings-sidebar-views", tr(lang, "サイドバーのビュー"), t).child(card(
+                "settings-sidebar-views-card",
+                vec![sidebar_view_row(state, t)],
                 t,
             )),
         )

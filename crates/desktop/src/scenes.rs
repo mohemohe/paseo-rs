@@ -962,6 +962,73 @@ pub(crate) fn plugin_sidebar_popover_scene(state: &mut State) {
     state.plugin_surfaces.push(popover);
 }
 
+/// A plugin's view in place of the workspace list.
+pub(crate) fn plugin_sidebar_view_scene(state: &mut State) {
+    default_scene(state);
+    state.live_mode = true;
+    let colors = state.plugin_theme.get().panel_theme().colors;
+    let line = |key: &str, text: &str, color: &str| {
+        let style = BTreeMap::from([("color".into(), json!(colors[color]))]);
+        neutral_text_element(HostComponentKind::Text, key, text, style)
+    };
+    let element = |component, props, style, children| NeutralNode::Element {
+        component,
+        key: None,
+        props,
+        style,
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::new(),
+        children,
+    };
+    let rows = ["Fix the parser", "Write the release notes"].map(|label| {
+        let props = BTreeMap::from([
+            ("label".into(), json!(label)),
+            (
+                "icon".into(),
+                json!(paseo_plugin_ui::PluginIcon::Named("CircleDot".into())),
+            ),
+        ]);
+        element(
+            HostComponentKind::SidebarRow,
+            props,
+            BTreeMap::new(),
+            vec![],
+        )
+    });
+    let mut children = vec![line("title", "In progress", "foregroundMuted")];
+    children.extend(rows);
+    children.push(line("count", "2 agents working", "foreground"));
+    let root = element(
+        HostComponentKind::View,
+        BTreeMap::new(),
+        BTreeMap::from([("padding".into(), json!(12)), ("gap".into(), json!(8))]),
+        children,
+    );
+    let panel_id = crate::plugin_sidebar_view::panel_id("board");
+    state.settings.sidebar_view = Some("board-example/board".into());
+    state.plugin_surfaces = vec![PluginWorkspacePanelSnapshot {
+        modified: false,
+        min_width: None,
+        agent_id: None,
+        locations: vec![crate::plugin_panel::SIDEBAR_VIEW.into()],
+        location: crate::plugin_panel::SIDEBAR_VIEW.into(),
+        plugin_id: "board-example".into(),
+        panel_id: panel_id.clone(),
+        workspace_id: String::new(),
+        title: "Board".into(),
+        icon: None,
+        tree: Some(NeutralUiTree {
+            panel_id,
+            instance_id: 1,
+            revision: 1,
+            root,
+            shortcuts: Default::default(),
+        }),
+        error: None,
+    }];
+}
+
 /// A plugin's row and icons in the sidebar footer.
 pub(crate) fn plugin_footer_scene(state: &mut State) {
     default_scene(state);
@@ -2462,6 +2529,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("plugin-greeting-screen", plugin_greeting_screen_scene),
     ("plugin-footer", plugin_footer_scene),
     ("plugin-sidebar-popover", plugin_sidebar_popover_scene),
+    ("plugin-sidebar-view", plugin_sidebar_view_scene),
     ("browser", |state| {
         default_scene(state);
         state.open_browser_tab(Some("https://example.org/docs".to_owned()));

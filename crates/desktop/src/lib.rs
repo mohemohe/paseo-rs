@@ -63,6 +63,7 @@ mod plugin_icons;
 mod plugin_notifications;
 mod plugin_panel;
 mod plugin_shortcuts;
+mod plugin_sidebar_view;
 mod plugin_themes;
 mod plugin_view;
 mod preferences;

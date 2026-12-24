@@ -1117,6 +1117,8 @@ pub struct AppSettings {
     pub sidebar_footer_items: Vec<SidebarFooterItem>,
     /// The order and visibility of the rows above the workspace list, as upstream stores them.
     pub sidebar_nav_items: Vec<SidebarFooterItem>,
+    /// `<plugin>/<view>` of the plugin's view shown for the workspace list.
+    pub sidebar_view: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -1191,6 +1193,7 @@ impl AppSettings {
                 .collect(),
             sidebar_footer_items: SidebarFooterItem::parse_list(&v["sidebarFooterItems"]),
             sidebar_nav_items: SidebarFooterItem::parse_list(&v["sidebarNavItems"]),
+            sidebar_view: v["sidebarView"].as_str().map(str::to_owned),
         };
         settings.sanitize();
         settings
@@ -1239,6 +1242,7 @@ impl AppSettings {
             "sidebarPluginRowBadgeItems": self.sidebar_plugin_row_badge_items,
             "filePanelAssociations": self.file_panel_associations,
             "sidebarFooterItems": self.sidebar_footer_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
+            "sidebarView": self.sidebar_view,
             "sidebarNavItems": self.sidebar_nav_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
         })
     }

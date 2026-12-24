@@ -112,6 +112,7 @@ pub(crate) enum RegistrationKind {
     SidebarHeaderItem,
     SidebarFooterItem,
     SidebarFooterIcon,
+    SidebarView,
     LegacySidebarItem,
     WorkspaceRowBadgeItem,
     SettingsScreen,
@@ -141,6 +142,7 @@ impl RegistrationKind {
             Self::Screen => "screen",
             Self::SidebarHeaderItem | Self::LegacySidebarItem => "sidebar header item",
             Self::SidebarFooterItem | Self::SidebarFooterIcon => "sidebar footer item",
+            Self::SidebarView => "sidebar view",
             Self::WorkspaceRowBadgeItem => "workspace row badge item",
             Self::SettingsScreen => "settings screen",
             Self::CommandCenterItem => "Command Center item",
@@ -450,6 +452,7 @@ pub(crate) struct PluginClientHostState {
     pub screens: BTreeMap<u64, ComponentRegistration<crate::PluginScreen>>,
     pub sidebar_header_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarHeaderItem>>,
     pub sidebar_footer_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarFooterItem>>,
+    pub sidebar_views: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarView>>,
     pub legacy_sidebar_items: BTreeMap<u64, crate::PluginLegacySidebarItem>,
     pub workspace_row_badge_items:
         BTreeMap<u64, ComponentRegistration<crate::PluginWorkspaceRowBadgeItem>>,
@@ -506,6 +509,9 @@ pub(crate) struct PluginClientHostState {
     /// The mounted components that read it, and the kinds they read.
     pub entity_readers: BTreeMap<u64, BTreeSet<&'static str>>,
     pub entity_exports: Option<JsObject>,
+    /// What `sidebar_view.js` returned.
+    pub sidebar_view_exports: Option<JsObject>,
+    pub plugin_id: String,
     pub terminals_observed: bool,
     pub workspace_layouts: BTreeMap<String, JsObject>,
     /// Bumped per settings id when the daemon reports `plugin_settings_changed`.
@@ -541,6 +547,7 @@ impl PluginClientHostState {
             screens: BTreeMap::new(),
             sidebar_header_items: BTreeMap::new(),
             sidebar_footer_items: BTreeMap::new(),
+            sidebar_views: BTreeMap::new(),
             legacy_sidebar_items: BTreeMap::new(),
             workspace_row_badge_items: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
@@ -586,6 +593,8 @@ impl PluginClientHostState {
             terminals_observed: false,
             entity_readers: BTreeMap::new(),
             entity_exports: None,
+            sidebar_view_exports: None,
+            plugin_id: String::new(),
             workspace_layouts: BTreeMap::new(),
             settings_generations: BTreeMap::new(),
         }
@@ -621,6 +630,11 @@ impl PluginClientHostState {
                 .collect(),
             sidebar_footer_items: self
                 .sidebar_footer_items
+                .values()
+                .map(|r| r.metadata.clone())
+                .collect(),
+            sidebar_views: self
+                .sidebar_views
                 .values()
                 .map(|r| r.metadata.clone())
                 .collect(),
@@ -808,6 +822,7 @@ impl PluginClientHostState {
         self.screens.clear();
         self.sidebar_header_items.clear();
         self.sidebar_footer_items.clear();
+        self.sidebar_views.clear();
         self.legacy_sidebar_items.clear();
         self.workspace_row_badge_items.clear();
         self.settings_screens.clear();
@@ -5484,7 +5499,7 @@ fn entity_id(target: Option<&JsValue>, context: &mut Context) -> JsResult<Option
 
 /// The entity `target` names in the directory the host published, or null.
 /// The exports of `entities.js`, one set per runtime.
-fn entity_exports(context: &mut Context) -> JsResult<JsObject> {
+pub(crate) fn entity_exports(context: &mut Context) -> JsResult<JsObject> {
     let state = HostStateHandle::get(context)?;
     if let Some(exports) = state.0.borrow().entity_exports.clone() {
         return Ok(exports);
@@ -5663,36 +5678,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         state.0.borrow_mut().client_paseo = Some(paseo.clone());
     }
     let i18n = client_i18n(context);
-    let sidebar_view = {
-        let subscribe = NativeFunction::from_copy_closure(|_, _, context| {
-            Ok(
-                NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
-                    .to_js_function(context.realm())
-                    .into(),
-            )
-        })
-        .to_js_function(context.realm());
-        let mut view = ObjectInitializer::new(context);
-        view.function(
-            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::from(false))),
-            js_string!("isActive"),
-            1,
-        );
-        for name in ["select", "selectDefault", "toggle"] {
-            view.function(
-                NativeFunction::from_copy_closure(|_, _, context| {
-                    Ok(
-                        JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?
-                            .into(),
-                    )
-                }),
-                JsString::from(name),
-                1,
-            );
-        }
-        view.property(js_string!("subscribe"), subscribe, Attribute::all());
-        view.build()
-    };
+    let sidebar_view = crate::sidebar_view::create(context)?;
     let mut client = ObjectInitializer::new(context);
     for (name, function) in [
         ("addSettingsScreen", add_settings_screen as NativeCallback),
@@ -5705,7 +5691,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addAction", crate::shortcuts::add_action),
         ("addSlashCommand", add_slash_command),
         ("addChatFooterItem", crate::composer::add_chat_footer_item),
-        ("addSidebarView", add_component_contribution),
+        ("addSidebarView", crate::sidebar_view::add_sidebar_view),
         ("addComposerItem", crate::composer::add_composer_item),
         (
             "addNewWorkspaceItem",
@@ -5955,6 +5941,10 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             RegistrationKind::SidebarFooterItem | RegistrationKind::SidebarFooterIcon => {
                 let item = state.sidebar_footer_items.get_mut(&id);
                 item.map(|item| &mut item.metadata.title)
+            }
+            RegistrationKind::SidebarView => {
+                let view = state.sidebar_views.get_mut(&id);
+                view.map(|view| &mut view.metadata.title)
             }
             RegistrationKind::LegacySidebarItem => {
                 let item = state.legacy_sidebar_items.get_mut(&id);
@@ -6888,6 +6878,7 @@ pub(crate) fn ensure_unique_contribution(
             .sidebar_footer_items
             .values()
             .any(|r| r.metadata.id == id),
+        RegistrationKind::SidebarView => state.sidebar_views.values().any(|r| r.metadata.id == id),
         RegistrationKind::WorkspaceRowBadgeItem => state
             .workspace_row_badge_items
             .values()
@@ -7284,6 +7275,7 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         | RegistrationKind::SidebarHeaderItem
         | RegistrationKind::SidebarFooterItem
         | RegistrationKind::SidebarFooterIcon
+        | RegistrationKind::SidebarView
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem
@@ -7300,6 +7292,7 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
             state.composer_pill_items.remove(&id);
             state.sidebar_header_items.remove(&id);
             state.sidebar_footer_items.remove(&id);
+            state.sidebar_views.remove(&id);
             state.legacy_sidebar_items.remove(&id);
             state.workspace_row_badge_items.remove(&id);
             state
@@ -7470,6 +7463,7 @@ fn registration_update(
         | RegistrationKind::SidebarHeaderItem
         | RegistrationKind::SidebarFooterItem
         | RegistrationKind::SidebarFooterIcon
+        | RegistrationKind::SidebarView
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem

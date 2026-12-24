@@ -11,7 +11,7 @@ use paseo_plugin_ui::{
 use crate::State;
 use crate::bridge::BridgeCommand;
 use crate::explorer::ExplorerTab;
-use crate::plugin_panel::SIDEBAR_POPOVER;
+use crate::plugin_panel::{SIDEBAR_POPOVER, SIDEBAR_VIEW};
 use crate::shortcuts::Stroke;
 use crate::state::{ActiveTab, Page, PluginRuntimeSnapshot, WorkspaceTab};
 
@@ -164,11 +164,16 @@ fn mounted<'a>(state: &'a State, plugin_id: &str) -> Vec<&'a NeutralUiTree> {
     if state.open_menu.is_some() {
         return Vec::new();
     }
-    let mut trees: Vec<_> = ["sidebar", "sidebarFooter", "sidebarFooterIcon"]
-        .into_iter()
-        .flat_map(own)
-        .filter_map(panel_tree)
-        .collect();
+    let mut trees: Vec<_> = [
+        "sidebar",
+        "sidebarFooter",
+        "sidebarFooterIcon",
+        SIDEBAR_VIEW,
+    ]
+    .into_iter()
+    .flat_map(own)
+    .filter_map(panel_tree)
+    .collect();
     if state.page == Page::Workspace
         && state.explorer_open
         && let ExplorerTab::Plugin {

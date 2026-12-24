@@ -67,7 +67,8 @@ pub(super) fn sidebar(
         .child(archive::stage(
             state,
             t,
-            workspace_list(state, t, kit, list_top, layer),
+            crate::plugin_sidebar_view::replacement(state, t)
+                .unwrap_or_else(|| workspace_list(state, t, kit, list_top, layer)),
         ))
         .child(footer(state, t, kit, layer))
         .child(resize_handle(width, t, state.settings.lang()))

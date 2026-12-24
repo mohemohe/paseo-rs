@@ -945,6 +945,11 @@ pub(crate) fn toast(state: &mut State, message: impl Into<String>) {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn take_toast(state: &mut State) -> Option<String> {
+    state.archive.notice.take().map(|toast| toast.message)
+}
+
 pub(crate) fn tick(state: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
     let now = Instant::now();

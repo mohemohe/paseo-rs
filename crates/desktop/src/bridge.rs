@@ -1081,6 +1081,7 @@ pub enum BridgeCommand {
         current_screen: Option<crate::state::PluginScreenRoute>,
         /// `AppSettings::hidden_sidebar_items`.
         hidden_items: crate::preferences::HiddenSidebarItems,
+        sidebar_view: crate::plugin_sidebar_view::SidebarViewMount,
     },
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
@@ -3392,6 +3393,9 @@ pub enum BridgeEvent {
     /// Every handler of the action the user asked for passed it on, and it has no `run`.
     PluginActionDeclined(u64),
     /// A [`BridgeCommand::OpenPluginNotification`] is done; `handled` when a handler succeeded.
+    PluginSidebarView(crate::plugin_sidebar_view::SidebarViewEvent),
+    /// The host cannot list its plugins.
+    PluginListUnavailable,
     PluginNotificationOpened {
         plugin_id: String,
         notification_id: String,
@@ -9118,6 +9122,7 @@ async fn run_connected(
                             }
                             Some(ControlEvent::PluginListFailed { code, message }) => {
                                 initial_plugin_sync = None;
+                                emit(events, waker, BridgeEvent::PluginListUnavailable);
                                 if !emit(
                                     events,
                                     waker,
@@ -9871,12 +9876,13 @@ async fn run_connected(
                                         supervisor.send(PluginPanelCommand::CompactChanged(compact));
                                     }
                                 }
-                                Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen, hidden_items }) => {
+                                Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen, hidden_items, sidebar_view }) => {
                                     if let Some(supervisor) = &plugin_panels {
                                         supervisor.send(PluginPanelCommand::NavigationChanged {
                                             sidebar_visible,
                                             current_screen,
                                             hidden_items,
+                                            sidebar_view,
                                         });
                                     }
                                 }

@@ -53,6 +53,7 @@ pub(crate) enum RenderTarget {
         item_id: String,
     },
     SidebarFooterItem(String),
+    SidebarView(String),
     /// What the sidebar item mounted as this instance last passed to `openPopover`.
     SidebarPopover(u64),
     WorkspaceRowBadgeItem(String),
@@ -131,6 +132,7 @@ pub(crate) enum WorkerCommand {
     SettingsChanged(String),
     HtmlFrame(String, crate::HtmlFrameEvent),
     Composers(Arc<crate::PluginComposers>),
+    SidebarView(Option<String>),
     Entities(Arc<crate::PluginEntities>),
     SetLocale {
         locale: String,
@@ -315,6 +317,15 @@ impl PluginUiRuntime {
         self.render_component(RenderTarget::SidebarFooterItem(item_id.to_owned()), input)
     }
 
+    /// A view in place of the workspace list. `input` names the workspace and agent on screen.
+    pub fn render_sidebar_view(
+        &self,
+        view_id: &str,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        self.render_component(RenderTarget::SidebarView(view_id.to_owned()), input)
+    }
+
     /// The popover that the sidebar item mounted as `item` opened.
     pub fn render_sidebar_popover(
         &self,
@@ -488,6 +499,11 @@ impl PluginUiRuntime {
     /// it render again; their trees arrive as `PluginUiEvent::PanelRendered`.
     pub fn set_entities(&self, entities: Arc<crate::PluginEntities>) -> Result<(), PluginError> {
         self.send_control(WorkerCommand::Entities(entities))
+    }
+
+    /// What the sidebar shows, for `client.sidebarView`: `<plugin>/<view>`, or the workspace list.
+    pub fn set_sidebar_view(&self, selection: Option<&str>) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::SidebarView(selection.map(str::to_owned)))
     }
 
     /// Publishes the composers the plugin reaches. Components that read them render again, like
@@ -828,6 +844,9 @@ fn worker_main(
                 worker.state.0.borrow_mut().set_entities(entities);
                 worker.render_dirty_instances(false);
             }
+            WorkerCommand::SidebarView(selection) => {
+                worker.set_sidebar_view(selection.as_deref());
+            }
             WorkerCommand::Composers(composers) => {
                 worker.state.0.borrow_mut().set_composers(composers);
                 worker.render_dirty_instances(false);
@@ -909,6 +928,7 @@ impl ClientWorker {
         shared: SharedStateHandle,
     ) -> Result<Self, PluginError> {
         let entry_key = bundle.client.entry.clone();
+        let plugin_id = bundle.plugin_id.clone();
         // `useComposers`, or `composers` of a command: both names survive minification.
         let mut modules = bundle.client.modules.values();
         let reads_composers = modules.any(|module| module.source.contains("omposers"));
@@ -936,6 +956,7 @@ impl ClientWorker {
             PluginClientHostState::new(host, command_sender, shared, shallow_equal),
         )));
         state.0.borrow_mut().reads_composers = reads_composers;
+        state.0.borrow_mut().plugin_id = plugin_id;
         context.insert_data(state.clone());
         let timers = crate::timers::install(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install timers: {error}"))
@@ -1044,6 +1065,7 @@ impl ClientWorker {
             RenderTarget::Screen { .. }
                 | RenderTarget::SidebarHeaderItem { .. }
                 | RenderTarget::SidebarFooterItem(_)
+                | RenderTarget::SidebarView(_)
         );
         let (panel_id, registration_id, component, timeline, existing) = {
             let state = self.state.0.borrow();
@@ -1134,6 +1156,21 @@ impl ClientWorker {
                         id.clone(),
                         item.registration_id,
                         item.component.clone(),
+                        None,
+                    )
+                }
+                RenderTarget::SidebarView(id) => {
+                    let mut views = state.sidebar_views.values();
+                    let view = views.find(|view| view.metadata.id == *id).ok_or_else(|| {
+                        PluginError::ContributionValidation {
+                            message: format!("unknown sidebar view {id:?}"),
+                        }
+                    })?;
+                    (
+                        // A screen may have the same id, and its text fields are not the view's.
+                        format!("view:{id}"),
+                        view.registration_id,
+                        view.component.clone(),
                         None,
                     )
                 }
@@ -1578,14 +1615,23 @@ impl ClientWorker {
         Ok(())
     }
 
-    /// A row badge or pill item that starts failing disappears; other surfaces keep their last
-    /// tree.
-    fn clear_failed_item(&mut self, instance_id: u64) {
+    /// A row badge or pill item that starts failing disappears, and the host hears of a sidebar
+    /// view; other surfaces keep their last tree.
+    fn clear_failed_item(&mut self, instance_id: u64, error: &PluginError) {
         let mut state = self.state.0.borrow_mut();
         let state = &mut *state;
         let Some(instance) = state.instances.get_mut(&instance_id) else {
             return;
         };
+        if state.sidebar_views.contains_key(&instance.registration_id) {
+            let message = error.to_string();
+            let event = PluginUiEvent::SidebarViewFailed {
+                instance_id,
+                message,
+            };
+            emit_event(&state.shared, event);
+            return;
+        }
         let item = matches!(
             instance.composer,
             Some(
@@ -1641,7 +1687,7 @@ impl ClientWorker {
                             "reactive workspace panel render",
                             &error,
                         );
-                        self.clear_failed_item(instance_id);
+                        self.clear_failed_item(instance_id, &error);
                         rendered.remove(&instance_id);
                         failures.insert(instance_id, error);
                     }
@@ -1961,6 +2007,19 @@ impl ClientWorker {
         pump_jobs(&mut self.context, &self.executor, PHASE)?;
         self.render_dirty_instances(false);
         Ok(())
+    }
+
+    fn set_sidebar_view(&mut self, selection: Option<&str>) {
+        const PHASE: &str = "sidebar view change";
+        let published = crate::sidebar_view::publish(selection, &mut self.context)
+            .map_err(|error| {
+                js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message))
+            })
+            .and_then(|()| pump_jobs(&mut self.context, &self.executor, PHASE));
+        if let Err(error) = published {
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+        }
+        self.render_dirty_instances(false);
     }
 
     fn open_notification(&mut self, opened: &crate::PluginNotificationOpened) {
@@ -2685,6 +2744,14 @@ fn create_panel_props(
                 Attribute::all(),
             )
             .build());
+    }
+    if kind == Some(RegistrationKind::SidebarView) {
+        let props = ObjectInitializer::new(context)
+            .property(js_string!("theme"), theme, Attribute::all())
+            .property(js_string!("layout"), layout, Attribute::all())
+            .build();
+        crate::sidebar_view::extend_props(&props, input, context)?;
+        return Ok(props);
     }
     if let Some(
         RegistrationKind::Screen

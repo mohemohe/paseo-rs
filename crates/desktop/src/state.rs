@@ -23,6 +23,7 @@ use crate::bridge::{
 pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
 use crate::i18n::{Lang, tr, trf};
+use crate::plugin_sidebar_view::SidebarViewMount;
 use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
 use crate::sidebar_model::{
     CheckSummary, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket, UsageGlyph,
@@ -2461,12 +2462,16 @@ pub struct State {
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) timeline_transforms:
         std::cell::RefCell<crate::timeline_transform::TimelineTransforms>,
-    /// What the bridge last heard: the sidebar's visibility, the open screen and the hidden items.
+    /// What the bridge last heard: the sidebar's visibility, the open screen, the hidden items and
+    /// the plugin's view in the sidebar.
     pub(crate) plugin_navigation: std::cell::RefCell<(
         bool,
         Option<PluginScreenRoute>,
         crate::preferences::HiddenSidebarItems,
+        SidebarViewMount,
     )>,
+    /// The connected host has reported its plugins, or failed to.
+    pub(crate) plugins_listed: bool,
     plugin_compact: std::cell::Cell<bool>,
     pub(crate) plugin_pills: crate::plugin_composer::PluginPills,
     pub(crate) plugin_controls: crate::plugin_composer::PluginControls,
@@ -3004,7 +3009,13 @@ impl Default for State {
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
             timeline_transforms: Default::default(),
-            plugin_navigation: std::cell::RefCell::new((true, None, BTreeSet::new())),
+            plugin_navigation: std::cell::RefCell::new((
+                true,
+                None,
+                BTreeSet::new(),
+                SidebarViewMount::default(),
+            )),
+            plugins_listed: false,
             plugin_compact: Default::default(),
             plugin_pills: Default::default(),
             plugin_controls: Default::default(),
@@ -3557,6 +3568,7 @@ impl State {
         self.plugin_runtime_snapshots.clear();
         self.reset_file_panels();
         self.plugin_surfaces.clear();
+        self.plugins_listed = false;
         self.plugin_back_stack.clear();
         self.plugin_text_inputs.clear();
         self.plugin_select_open = None;
@@ -3592,10 +3604,12 @@ impl State {
             _ => None,
         };
         let hidden_items = self.settings.hidden_sidebar_items();
+        let sidebar_view = self.sidebar_view_mount();
         let mut previous = self.plugin_navigation.borrow_mut();
         if previous.0 == sidebar_visible
             && previous.1.as_ref() == current
             && previous.2 == hidden_items
+            && previous.3 == sidebar_view
         {
             return;
         }
@@ -3603,6 +3617,7 @@ impl State {
             && previous.1.is_none()
             // Sent ahead of the plugins, so that a hidden item never runs.
             && previous.2 == hidden_items
+            && previous.3 == sidebar_view
             && !self
                 .plugin_surfaces
                 .iter()
@@ -3615,10 +3630,16 @@ impl State {
                 sidebar_visible,
                 current_screen: current.cloned(),
                 hidden_items: hidden_items.clone(),
+                sidebar_view: sidebar_view.clone(),
             })
             .is_ok()
         {
-            *previous = (sidebar_visible, current.cloned(), hidden_items);
+            *previous = (
+                sidebar_visible,
+                current.cloned(),
+                hidden_items,
+                sidebar_view,
+            );
         }
     }
 
@@ -4084,6 +4105,7 @@ impl State {
             });
         }
         self.plugins = plugins;
+        self.plugins_listed = true;
         let selection_valid = self
             .plugins
             .iter()

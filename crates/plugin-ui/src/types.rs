@@ -431,6 +431,8 @@ pub struct PluginContributions {
     #[serde(default)]
     pub sidebar_footer_items: Vec<PluginSidebarFooterItem>,
     #[serde(default)]
+    pub sidebar_views: Vec<crate::PluginSidebarView>,
+    #[serde(default)]
     pub legacy_sidebar_items: Vec<PluginLegacySidebarItem>,
     #[serde(default)]
     pub workspace_row_badge_items: Vec<PluginWorkspaceRowBadgeItem>,
@@ -619,6 +621,9 @@ pub struct PanelRenderInput {
     pub workspace_name: String,
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// For a sidebar view, whose workspace and agent the window shows; `host_id` is the plugin's.
+    #[serde(default)]
+    pub shown_host_id: String,
     pub theme: PanelTheme,
     pub layout: PanelLayout,
     /// Supply only the route belonging to this server and plugin installation.
@@ -643,6 +648,7 @@ impl PanelRenderInput {
             location: "workspace".into(),
             workspace_name: workspace_name.into(),
             agent_id: None,
+            shown_host_id: String::new(),
             theme: PanelTheme::default(),
             layout: PanelLayout::default(),
             current_screen: None,
@@ -770,6 +776,30 @@ pub enum PluginUiEvent {
         workspace_id: String,
         server_id: Option<String>,
         focus_host: bool,
+    },
+    /// A sidebar view's `navigation.openTerminal`.
+    OpenTerminalRequested {
+        terminal_id: String,
+        workspace_id: String,
+        server_id: Option<String>,
+    },
+    /// A sidebar view's `navigation.openProject`: the form for a new workspace in it.
+    OpenProjectRequested {
+        project_id: String,
+        server_id: Option<String>,
+    },
+    /// A sidebar view wanted to open an `agent`, `terminal` or `project` that is gone.
+    OpenUnavailable {
+        entity: String,
+    },
+    /// `client.sidebarView` chose `<plugin>/<view>`, or the default workspace list.
+    SidebarViewSelected {
+        selection: Option<String>,
+    },
+    /// A mounted sidebar view failed to render again.
+    SidebarViewFailed {
+        instance_id: u64,
+        message: String,
     },
     /// The handlers of an opened notification have run; `handled` when one succeeded.
     NotificationOpened {

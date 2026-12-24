@@ -949,7 +949,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     composer::retry_uploads(state);
                     state.notify_selected_agent();
                     // The new supervisor starts on the default visible sidebar.
-                    *state.plugin_navigation.get_mut() = (true, None, Default::default());
+                    *state.plugin_navigation.get_mut() =
+                        (true, None, Default::default(), Default::default());
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
                     state.resume_remote_agent_live();
@@ -1384,6 +1385,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 {
                     state.request_plugin_update_preview();
                 }
+            }
+            BridgeEvent::PluginListUnavailable => state.plugins_listed = true,
+            BridgeEvent::PluginSidebarView(event) => {
+                crate::plugin_sidebar_view::apply(state, event);
             }
             BridgeEvent::PluginRegistryDetail { id, result } => {
                 state.plugin_registry_detail_pending.remove(&id);

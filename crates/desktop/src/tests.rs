@@ -1455,6 +1455,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "plugin-greeting-screen",
             "plugin-footer",
             "plugin-sidebar-popover",
+            "plugin-sidebar-view",
             "browser",
             "disconnected",
             "visible-error",

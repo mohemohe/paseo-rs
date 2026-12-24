@@ -122,6 +122,7 @@
     let hosts = Object.freeze([]);
     return {
         find,
+        reference,
         useWorkspaces: collection("workspaces"),
         useAgents: collection("agents"),
         useProjects: collection("projects"),
