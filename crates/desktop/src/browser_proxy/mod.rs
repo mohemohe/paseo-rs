@@ -5,6 +5,8 @@
 
 pub mod classify;
 pub mod host;
+#[cfg(any(windows, test))]
+mod owner_worker;
 pub(crate) mod socket_owner;
 pub mod socks5;
 
@@ -97,15 +99,16 @@ async fn accept_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
+    let owners = Arc::new(socket_owner::SocketOwners::default());
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => {
                 if let Ok((stream, peer)) = accepted {
-                    let connector = connector.clone();
+                    let (connector, owners) = (connector.clone(), owners.clone());
                     tasks.spawn(async move {
-                        handle_client(stream, peer, connector).await;
+                        handle_client(stream, peer, connector, &owners).await;
                     });
                 }
             }
@@ -122,12 +125,17 @@ fn is_loopback_peer(ip: IpAddr) -> bool {
     }
 }
 
-async fn handle_client(stream: TcpStream, peer: SocketAddr, connector: Arc<dyn LoopbackConnector>) {
+async fn handle_client(
+    stream: TcpStream,
+    peer: SocketAddr,
+    connector: Arc<dyn LoopbackConnector>,
+    owners: &socket_owner::SocketOwners,
+) {
     if !is_loopback_peer(peer.ip()) {
         return;
     }
     let server_port = stream.local_addr().map(|addr| addr.port()).unwrap_or(0);
-    if !socket_owner::verify_socket_owner(peer.port(), server_port).await {
+    if !owners.verify(peer.port(), server_port).await {
         return;
     }
     let mut client = stream;

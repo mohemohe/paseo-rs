@@ -181,24 +181,30 @@ async fn verify_platform(client_port: u16, server_port: u16) -> bool {
     find_linux_loopback_socket_uid(&tcp6_content, client_port, server_port) == Some(expected_uid)
 }
 
-// Windows worker (PowerShell/Get-NetTCPConnection owner SID) is not ported yet; allow pending it.
-#[cfg(windows)]
-async fn verify_platform(_client_port: u16, _server_port: u16) -> bool {
-    true
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 async fn verify_platform(_client_port: u16, _server_port: u16) -> bool {
     false
 }
 
-/// Returns whether the accepted connection from `client_port` to `server_port` belongs to the
-/// current OS user. Fails closed on any lookup error.
-pub(crate) async fn verify_socket_owner(client_port: u16, server_port: u16) -> bool {
-    if client_port == 0 || server_port == 0 {
-        return false;
+/// Tells whose the connections to one proxy are.
+#[derive(Default)]
+pub(crate) struct SocketOwners {
+    #[cfg(windows)]
+    worker: super::owner_worker::OwnerWorker,
+}
+
+impl SocketOwners {
+    /// Returns whether the accepted connection from `client_port` to `server_port` belongs to the
+    /// current OS user. Fails closed on any lookup error.
+    pub(crate) async fn verify(&self, client_port: u16, server_port: u16) -> bool {
+        if client_port == 0 || server_port == 0 {
+            return false;
+        }
+        #[cfg(windows)]
+        return self.worker.owns(client_port, server_port).await;
+        #[cfg(not(windows))]
+        verify_platform(client_port, server_port).await
     }
-    verify_platform(client_port, server_port).await
 }
 
 #[cfg(test)]
