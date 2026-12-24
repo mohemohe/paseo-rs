@@ -19,12 +19,15 @@ struct SessionHost {
     answers: Mutex<BTreeMap<&'static str, Vec<Value>>>,
     sent: Mutex<Vec<(Value, Option<Duration>)>>,
     streams: Mutex<BTreeMap<u64, RpcEventSink>>,
+    /// What the host does not offer yet.
+    missing: &'static [&'static str],
+    /// The connections plugins opened to `other` and still hold.
+    connections: Mutex<Vec<u64>>,
 }
 
 impl SessionHost {
     fn answer(&self, request: &PluginSessionRequest, name: &str) -> Value {
-        let mut sent = self.sent.lock().unwrap();
-        sent.push((request.message.clone(), request.timeout));
+        self.record(request);
         let mut answers = self.answers.lock().unwrap();
         let queued = answers.get_mut(request.kind());
         let queued = queued.unwrap_or_else(|| panic!("no answer to {}", request.message));
@@ -33,6 +36,16 @@ impl SessionHost {
             Some(error) => json!({ "error": error }),
             None => json!({ name: answer }),
         }
+    }
+
+    /// Remembers a message; one to a connected host says so in `over`.
+    fn record(&self, request: &PluginSessionRequest) {
+        let mut message = request.message.clone();
+        if let Some(connection) = request.connection {
+            assert!(self.connections.lock().unwrap().contains(&connection));
+            message["over"] = json!("other");
+        }
+        self.sent.lock().unwrap().push((message, request.timeout));
     }
 
     fn sent(&self) -> Vec<Value> {
@@ -59,9 +72,48 @@ impl PluginClientHost for SessionHost {
         completion.complete(Ok(RpcOutput::Json(Some(answer))));
     }
 
-    fn session_send(&self, message: Value, completion: Completion) {
-        self.sent.lock().unwrap().push((message, None));
+    fn session_send(&self, request: PluginSessionRequest, completion: Completion) {
+        self.record(&request);
         completion.complete(Ok(RpcOutput::Json(Some(json!({})))));
+    }
+
+    fn session_info(&self, connection: Option<u64>, completion: Completion) {
+        let features = [
+            "agentActiveTurnBehaviors",
+            "agentBackgroundWork",
+            "agentMessageProvenance",
+            "agentMessageQueue",
+            "backgroundAgents",
+            "backgroundWorkspaces",
+            "connectedHosts",
+            "daemonAccounts",
+            "entityMetadata",
+            "nonAgentMessageQueue",
+            "ownedSubscriptions",
+            "projectlessWorkspaces",
+            "toolPolicyEvaluation",
+        ];
+        let offered = features.iter().filter(|name| !self.missing.contains(name));
+        let features: BTreeMap<_, _> = offered.map(|name| (*name, true)).collect();
+        let host = if connection.is_some() {
+            "other"
+        } else {
+            "host"
+        };
+        let info = json!({ "info": { "serverId": host, "features": features } });
+        completion.complete(Ok(RpcOutput::Json(Some(info))));
+    }
+
+    fn session_connect(&self, id: u64, server_id: &str, events: RpcEventSink) {
+        let answer = if server_id == "other" {
+            events.send(RpcSubscriptionEvent::Ready);
+            json!({})
+        } else {
+            json!({ "error": { "message": "No such host", "requestId": "r", "code": "host_not_found" } })
+        };
+        self.connections.lock().unwrap().push(id);
+        events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(answer))));
+        self.streams.lock().unwrap().insert(id, events);
     }
 
     fn session_subscribe(&self, id: u64, request: PluginSessionRequest, events: RpcEventSink) {
@@ -70,7 +122,20 @@ impl PluginClientHost for SessionHost {
         self.streams.lock().unwrap().insert(id, events);
     }
 
+    fn subscribe_agent_timeline(
+        &self,
+        id: u64,
+        _: Option<u64>,
+        agent_id: &str,
+        events: RpcEventSink,
+    ) {
+        assert_eq!(agent_id, "a1");
+        events.send(RpcSubscriptionEvent::Ready);
+        self.streams.lock().unwrap().insert(id, events);
+    }
+
     fn cancel_rpc(&self, id: u64) {
+        self.connections.lock().unwrap().retain(|open| *open != id);
         if let Some(events) = self.streams.lock().unwrap().remove(&id) {
             events.send(RpcSubscriptionEvent::Closed(None));
         }
@@ -86,6 +151,14 @@ struct Plugin {
 impl Plugin {
     /// Runs `body` with `paseo` and `log`; the answers of a type are used in order.
     fn run(body: &str, answers: &[(&'static str, Value)]) -> Self {
+        Self::on_host_without(&[], body, answers)
+    }
+
+    fn on_host_without(
+        missing: &'static [&'static str],
+        body: &str,
+        answers: &[(&'static str, Value)],
+    ) -> Self {
         let mut queued: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (kind, answer) in answers {
             queued.entry(*kind).or_default().push(answer.clone());
@@ -94,6 +167,8 @@ impl Plugin {
             answers: Mutex::new(queued),
             sent: Mutex::default(),
             streams: Mutex::default(),
+            missing,
+            connections: Mutex::default(),
         });
         let source = format!(
             r#"export default ({{ paseo }}) => {{
@@ -269,7 +344,7 @@ fn creations_place_their_agent_and_report_their_steps() {
     assert_eq!(
         sent[0],
         json!({
-            "type": "agent.create.request", "initialPrompt": "go", "callerAgentId": "boss",
+            "type": "agent.create.request", "initialPrompt": "go", "callerAgentId": "boss", "subscribe": true,
             "config": { "provider": "claude", "model": "opus", "cwd": "/w", "title": "T",
                 "providerOptions": { "a": 1, "b": 2 } },
             "labels": { "l": "1", "paseo.parent-agent-id": "boss", "paseo.parent-server-id": "host" },
@@ -283,6 +358,233 @@ fn creations_place_their_agent_and_report_their_steps() {
             "config": { "provider": "codex", "model": "gpt", "cwd": "/one" },
         })
     );
+    assert!(plugin.host.streams.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_connected_host_has_an_api_of_its_own() {
+    let directory = |hosts: Value| json!({ "directory": { "hosts": hosts }, "subscriptionId": "s1", "requestId": "r" });
+    let mut plugin = Plugin::run(
+        r#"const { hosts } = await paseo.hosts.list();
+        const observed = paseo.hosts.observe();
+        log([hosts, await observed.ready]);
+        await observed.release();
+        log(await paseo.hosts.add({ connection: "ssh://b" }));
+        const other = await paseo.hosts.client("other");
+        log(other.agents.ref("a1").address);
+        log(await other.projects.list());
+        const child = await other.agents.create({
+            config: { provider: "claude/opus" }, cwd: "/w", parent: paseo.agents.ref("boss"),
+        });
+        await other.hosts.client("third").catch((error) => log([error.message, error.code]));
+        await other.dispose();
+        await paseo.hosts.client("gone").catch((error) => log([error.code, error.serverId]));
+        const same = await paseo.hosts.client("host");
+        log([child.id, same.agents.ref("a1").address.serverId]);
+        await same.dispose();"#,
+        &[
+            ("hosts.list.request", directory(json!([]))),
+            ("hosts.list.request", directory(json!(["b"]))),
+            (
+                "hosts.add.request",
+                json!({ "requestId": "r", "host": { "registrationId": "b" } }),
+            ),
+            (
+                "project.list.request",
+                json!({ "requestId": "r", "projects": [] }),
+            ),
+            (
+                "fetch_agent_request",
+                json!({ "agent": { "id": "boss" }, "error": null }),
+            ),
+            (
+                "agent.create.request",
+                json!({ "agent": { "id": "a2" }, "error": null }),
+            ),
+        ],
+    );
+    assert_eq!(
+        plugin.until(json!("done")),
+        [
+            json!([[], { "hosts": ["b"], "subscriptionId": "s1" }]),
+            json!({ "registrationId": "b" }),
+            json!({ "serverId": "other", "agentId": "a1" }),
+            json!({ "requestId": "r", "projects": [] }),
+            json!([
+                "Connected hosts support one hop. Connect to the managing daemon to select a host.",
+                "unsupported_capability",
+            ]),
+            json!(["host_not_found", "gone"]),
+            json!(["a2", "host"]),
+            json!("done"),
+        ]
+    );
+    let sent = plugin.host.sent();
+    assert_eq!(
+        sent[2..4],
+        [
+            json!({ "type": "hosts.add.request", "input": { "connection": "ssh://b" } }),
+            json!({ "type": "project.list.request", "over": "other" }),
+        ]
+    );
+    // The parent is on another host than the child.
+    assert!(sent[4].get("over").is_none());
+    assert_eq!(sent[5]["over"], "other");
+    assert!(sent[5].get("callerAgentId").is_none());
+    assert_eq!(sent[5]["labels"]["paseo.parent-server-id"], "host");
+    assert!(plugin.host.streams.lock().unwrap().is_empty());
+}
+
+#[test]
+fn access_reads_and_changes_the_accounts() {
+    let mut plugin = Plugin::run(
+        r#"log(await paseo.access.status());
+        const off = paseo.access.accounts.observe((snapshot) => log(snapshot));
+        log(await paseo.access.accounts.update("u1", { permissions: ["read"] }));
+        log(await paseo.access.invitations.create({ targetKind: "new_account" }));
+        log(await paseo.access.credentials.revoke("c1"));
+        log(await paseo.access.sessions.list({ includeInternal: true }));
+        off();"#,
+        &[
+            (
+                "access.status.get.request",
+                json!({ "requestId": "r", "policy": { "mode": "open" }, "currentAccount": null }),
+            ),
+            (
+                "access.accounts.list.request",
+                json!({ "requestId": "r", "subscriptionId": "s1", "accounts": ["u1"], "invitations": [] }),
+            ),
+            (
+                "access.account.update.request",
+                json!({ "requestId": "r", "account": { "id": "u1" } }),
+            ),
+            (
+                "access.invitation.create.request",
+                json!({ "requestId": "r", "invitation": { "id": "i1" }, "token": "t" }),
+            ),
+            (
+                "access.credential.revoke.request",
+                json!({ "requestId": "r", "revoked": true }),
+            ),
+            (
+                "daemon.clients.list.request",
+                json!({ "requestId": "r", "sessions": [] }),
+            ),
+        ],
+    );
+    let mut logged = plugin.until(json!("done"));
+    let accounts = json!({ "accounts": ["u1"], "invitations": [] });
+    let observed = logged.iter().position(|line| *line == accounts).unwrap();
+    logged.remove(observed);
+    assert_eq!(
+        logged,
+        [
+            json!({ "policy": { "mode": "open" }, "currentAccount": null }),
+            json!({ "id": "u1" }),
+            json!({ "invitation": { "id": "i1" }, "token": "t" }),
+            json!({ "revoked": true }),
+            json!([]),
+            json!("done"),
+        ]
+    );
+    let sent = plugin.host.sent();
+    let update = json!({ "type": "access.account.update.request", "accountId": "u1", "permissions": ["read"] });
+    assert!(sent.contains(&update), "{sent:?}");
+    let list = json!({ "type": "daemon.clients.list.request", "includeInternal": true });
+    assert_eq!(sent.last(), Some(&list));
+}
+
+#[test]
+fn an_older_host_is_refused_with_what_to_update() {
+    let mut plugin = Plugin::on_host_without(
+        &[
+            "agentMessageQueue",
+            "backgroundWorkspaces",
+            "connectedHosts",
+            "entityMetadata",
+        ],
+        r#"const agent = paseo.agents.ref("a1");
+        const failed = (error) => log([error.message, error.code]);
+        await agent.setMetadata({}).catch(failed);
+        await agent.queue.list().catch(failed);
+        await new Promise((resolve) => agent.queue.subscribe(() => {}, {
+            onError: (error) => { failed(error); resolve(); },
+        }));
+        await paseo.hosts.client("other").catch(failed);
+        await paseo.agents.list({ filter: { includeBackground: true }, subscribe: {} }).catch(failed);
+        await paseo.agents.create({
+            config: { provider: "claude/opus" }, cwd: "/w", metadata: { a: 1 },
+        }).catch(failed);"#,
+        &[],
+    );
+    let queue = json!([
+        "Update the host to view or manage an agent's message queue.",
+        null
+    ]);
+    let metadata = json!(["Update the host to use metadata.", null]);
+    assert_eq!(
+        plugin.until(json!("done")),
+        [
+            metadata.clone(),
+            queue.clone(),
+            queue,
+            json!([
+                "Update the managing daemon to use connected hosts",
+                "unsupported_capability"
+            ]),
+            json!(["Update the host to use background workspaces.", null]),
+            metadata,
+            json!("done"),
+        ]
+    );
+    assert!(plugin.host.sent().is_empty());
+}
+
+#[test]
+fn an_older_host_queues_what_agents_send() {
+    let mut plugin = Plugin::on_host_without(
+        &["agentActiveTurnBehaviors", "nonAgentMessageQueue"],
+        r#"const agent = paseo.agents.ref("a1");
+        const failed = (error) => log(error.message.slice(0, 40));
+        await agent.send("hi", { sourceAgentId: "boss", activeTurnBehavior: "queue" });
+        await agent.send("hi", { sourceAgentId: "boss", activeTurnBehavior: "steer" }).catch(failed);
+        await agent.send("hi", { activeTurnBehavior: "queue" }).catch(failed);"#,
+        &[(
+            "send_agent_message_request",
+            json!({ "accepted": true, "error": null }),
+        )],
+    );
+    assert_eq!(
+        plugin.until(json!("done")),
+        [
+            json!("Update the Paseo host to steer a running"),
+            json!("Update the Paseo host to queue a message"),
+            json!("done"),
+        ]
+    );
+    assert_eq!(
+        plugin.host.sent(),
+        [
+            json!({ "type": "send_agent_message_request", "agentId": "a1", "text": "hi",
+            "sourceAgentId": "boss" })
+        ]
+    );
+}
+
+#[test]
+fn dispose_releases_the_timelines() {
+    let mut plugin = Plugin::run(
+        r#"const stream = paseo.agents.ref("a1").timeline.subscribe(() => {});
+        await stream.ready;
+        const other = await paseo.hosts.client("other");
+        await other.agents.ref("a1").timeline.subscribe(() => {}).ready;
+        log("ready");
+        await paseo.dispose();
+        await paseo.hosts.list();"#,
+        &[],
+    );
+    plugin.until(json!("ready"));
+    plugin.until(json!(["failed", "Paseo API is disposed", null]));
     assert!(plugin.host.streams.lock().unwrap().is_empty());
 }
 

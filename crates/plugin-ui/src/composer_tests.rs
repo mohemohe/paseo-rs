@@ -28,14 +28,27 @@ impl PluginClientHost for TimelineHost {
         events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(snapshot))));
     }
 
-    fn fetch_agent_timeline(&self, _: u64, agent_id: &str, options: Value, completion: Page) {
+    fn fetch_agent_timeline(
+        &self,
+        _: u64,
+        _: Option<u64>,
+        agent_id: &str,
+        options: Value,
+        completion: Page,
+    ) {
         self.pages
             .lock()
             .unwrap()
             .push((agent_id.to_owned(), options, completion));
     }
 
-    fn subscribe_agent_timeline(&self, operation_id: u64, agent_id: &str, events: RpcEventSink) {
+    fn subscribe_agent_timeline(
+        &self,
+        operation_id: u64,
+        _: Option<u64>,
+        agent_id: &str,
+        events: RpcEventSink,
+    ) {
         self.streams
             .lock()
             .unwrap()

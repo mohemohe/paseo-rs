@@ -8877,6 +8877,7 @@ pub(crate) fn subscribe_timeline(
     };
     let callback = function(1).ok_or_else(|| type_error("timeline handler required"))?;
     let closed = function(2);
+    let connection = crate::client_paseo::connection(args.get(3));
     let operation_id = HostStateHandle::get(context)?
         .0
         .borrow_mut()
@@ -8889,7 +8890,7 @@ pub(crate) fn subscribe_timeline(
         Some(ready),
         None,
         context,
-        |host, events| host.subscribe_agent_timeline(operation_id, &agent_id, events),
+        |host, events| host.subscribe_agent_timeline(operation_id, connection, &agent_id, events),
     )?;
     subscription_handle(operation_id, promise, context)
 }
@@ -8904,32 +8905,14 @@ pub(crate) fn fetch_timeline(
         Some(options) => options.to_json(context)?.unwrap_or_default(),
         None => serde_json::Value::Null,
     };
-    let (promise, resolvers) = JsPromise::new_pending(context);
-    let state = HostStateHandle::get(context)?;
-    let (operation_id, host, commands) = {
-        let mut state = state.0.borrow_mut();
-        if !state.active {
-            return Err(type_error("plugin client runtime is no longer active"));
-        }
-        let operation_id = state.allocate_operation_id();
-        state.pending_operations.insert(
-            operation_id,
-            PendingOperation::Rpc {
-                resolvers,
-                output: PluginSchemaShape::Unknown,
-                method: "agent timeline".to_owned(),
-            },
-        );
-        (operation_id, state.host.clone(), state.commands.clone())
-    };
-    let completion = HostCompletion::new(move |result| {
-        let _ = commands.send(WorkerCommand::RpcCompleted {
-            operation_id,
-            result,
-        });
-    });
-    host.fetch_agent_timeline(operation_id, &agent_id, options, completion);
-    Ok(promise.into())
+    let connection = crate::client_paseo::connection(args.get(2));
+    crate::client_paseo::call(
+        "agent timeline",
+        context,
+        |host, operation_id, completion| {
+            host.fetch_agent_timeline(operation_id, connection, &agent_id, options, completion);
+        },
+    )
 }
 
 fn use_subscription(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

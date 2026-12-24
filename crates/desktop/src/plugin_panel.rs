@@ -2697,10 +2697,15 @@ impl DesktopPluginHost {
         }
     }
 
-    fn send_session(&self, command: PluginSessionCommand) -> bool {
-        self.timelines
-            .send(PluginTimelineCommand::Session(command))
-            .is_ok()
+    /// Sends a command to the displayed host or to one the plugin connected to.
+    fn send_to(&self, connection: Option<u64>, command: PluginTimelineCommand) {
+        let command = match connection {
+            Some(connection) => PluginTimelineCommand::Host(connection, Box::new(command)),
+            None => command,
+        };
+        if let Err(tokio_mpsc::error::SendError(command)) = self.timelines.send(command) {
+            command.refuse("the daemon is unavailable");
+        }
     }
 
     fn settings_key(&self, id: &str) -> String {
@@ -2826,6 +2831,7 @@ impl PluginClientHost for DesktopPluginHost {
     fn fetch_agent_timeline(
         &self,
         _: u64,
+        connection: Option<u64>,
         agent_id: &str,
         options: Value,
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
@@ -2833,24 +2839,24 @@ impl PluginClientHost for DesktopPluginHost {
         let request = PluginTimelineCommand::Fetch {
             agent_id: agent_id.to_owned(),
             options,
-            completion: completion.clone(),
+            completion,
         };
-        if self.timelines.send(request).is_err() {
-            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
-        }
+        self.send_to(connection, request);
     }
 
-    fn subscribe_agent_timeline(&self, operation_id: u64, agent_id: &str, events: RpcEventSink) {
+    fn subscribe_agent_timeline(
+        &self,
+        operation_id: u64,
+        connection: Option<u64>,
+        agent_id: &str,
+        events: RpcEventSink,
+    ) {
         let request = PluginTimelineCommand::Subscribe {
             operation_id,
             agent_id: agent_id.to_owned(),
-            events: events.clone(),
+            events,
         };
-        if self.timelines.send(request).is_err() {
-            events.send(RpcSubscriptionEvent::Closed(Some(
-                "the daemon is unavailable".into(),
-            )));
-        }
+        self.send_to(connection, request);
     }
 
     fn file_request(
@@ -2860,15 +2866,9 @@ impl PluginClientHost for DesktopPluginHost {
     ) {
         let command = PluginFileCommand::Request {
             request,
-            completion: completion.clone(),
+            completion,
         };
-        if self
-            .timelines
-            .send(PluginTimelineCommand::File(command))
-            .is_err()
-        {
-            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
-        }
+        self.send_to(None, PluginTimelineCommand::File(command));
     }
 
     fn composer_request(
@@ -2891,17 +2891,9 @@ impl PluginClientHost for DesktopPluginHost {
         let command = PluginFileCommand::Watch {
             operation_id,
             target,
-            events: events.clone(),
+            events,
         };
-        if self
-            .timelines
-            .send(PluginTimelineCommand::File(command))
-            .is_err()
-        {
-            events.send(RpcSubscriptionEvent::Closed(Some(
-                "the daemon is unavailable".into(),
-            )));
-        }
+        self.send_to(None, PluginTimelineCommand::File(command));
     }
 
     fn cancel_rpc(&self, operation_id: u64) {
@@ -2920,34 +2912,49 @@ impl PluginClientHost for DesktopPluginHost {
         Some(self.server_id.clone())
     }
 
+    fn session_connect(&self, operation_id: u64, server_id: &str, events: RpcEventSink) {
+        let command = PluginTimelineCommand::Connect {
+            operation_id,
+            server_id: server_id.to_owned(),
+            events,
+        };
+        self.send_to(None, command);
+    }
+
+    fn session_info(
+        &self,
+        connection: Option<u64>,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        let command = PluginSessionCommand::Info { completion };
+        self.send_to(connection, PluginTimelineCommand::Session(command));
+    }
+
     fn session_request(
         &self,
         operation_id: u64,
         request: PluginSessionRequest,
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     ) {
+        let connection = request.connection;
         let command = PluginSessionCommand::Request {
             operation_id,
             request,
-            completion: completion.clone(),
+            completion,
         };
-        if !self.send_session(command) {
-            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
-        }
+        self.send_to(connection, PluginTimelineCommand::Session(command));
     }
 
     fn session_send(
         &self,
-        message: Value,
+        request: PluginSessionRequest,
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     ) {
         let command = PluginSessionCommand::Send {
-            message,
-            completion: completion.clone(),
+            message: request.message,
+            completion,
         };
-        if !self.send_session(command) {
-            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
-        }
+        self.send_to(request.connection, PluginTimelineCommand::Session(command));
     }
 
     fn session_subscribe(
@@ -2956,16 +2963,13 @@ impl PluginClientHost for DesktopPluginHost {
         request: PluginSessionRequest,
         events: RpcEventSink,
     ) {
+        let connection = request.connection;
         let command = PluginSessionCommand::Subscribe {
             operation_id,
             request,
-            events: events.clone(),
+            events,
         };
-        if !self.send_session(command) {
-            events.send(RpcSubscriptionEvent::Closed(Some(
-                "the daemon is unavailable".into(),
-            )));
-        }
+        self.send_to(connection, PluginTimelineCommand::Session(command));
     }
 }
 

@@ -966,6 +966,9 @@ pub struct PluginSessionRequest {
     pub message: Value,
     /// How long to wait for the answer; without one until the connection is lost.
     pub timeout: Option<Duration>,
+    /// The connection of [`PluginClientHost::session_connect`] it goes over, rather than the
+    /// one to the displayed host.
+    pub connection: Option<u64>,
 }
 
 impl PluginSessionRequest {
@@ -1040,6 +1043,7 @@ pub trait PluginClientHost: Send + Sync + 'static {
     fn fetch_agent_timeline(
         &self,
         _operation_id: u64,
+        _connection: Option<u64>,
         _agent_id: &str,
         _options: Value,
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
@@ -1048,7 +1052,13 @@ pub trait PluginClientHost: Send + Sync + 'static {
     }
 
     /// Stream one agent's live timeline events until [`Self::cancel_rpc`].
-    fn subscribe_agent_timeline(&self, _operation_id: u64, _agent_id: &str, events: RpcEventSink) {
+    fn subscribe_agent_timeline(
+        &self,
+        _operation_id: u64,
+        _connection: Option<u64>,
+        _agent_id: &str,
+        events: RpcEventSink,
+    ) {
         events.send(RpcSubscriptionEvent::Closed(Some(
             "Agent timelines are unavailable".into(),
         )));
@@ -1088,6 +1098,23 @@ pub trait PluginClientHost: Send + Sync + 'static {
         None
     }
 
+    /// Opens a connection to another host, named by `operation_id` until [`Self::cancel_rpc`].
+    /// Its one event is `{}`, or `{error}` as in [`Self::session_request`].
+    fn session_connect(&self, _operation_id: u64, _server_id: &str, events: RpcEventSink) {
+        events.send(RpcSubscriptionEvent::Closed(Some(
+            "The daemon is unavailable".into(),
+        )));
+    }
+
+    /// Completes with `{info}`, the `serverId` and `features` of the host, or with `{error}`.
+    fn session_info(
+        &self,
+        _connection: Option<u64>,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        completion.complete(Err(HostCallError::new("The daemon is unavailable")));
+    }
+
     /// Sends a message and completes with `{payload}` of its answer, or with `{error}`:
     /// `{message}`, and `requestId`, `requestType` and `code` when the daemon refused it.
     fn session_request(
@@ -1102,7 +1129,7 @@ pub trait PluginClientHost: Send + Sync + 'static {
     /// Sends a message that has no answer.
     fn session_send(
         &self,
-        _message: Value,
+        _request: PluginSessionRequest,
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     ) {
         completion.complete(Err(HostCallError::new("The daemon is unavailable")));

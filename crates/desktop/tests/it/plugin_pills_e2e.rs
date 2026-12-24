@@ -1,9 +1,13 @@
 //! A plugin's composer pill through the real view, bridge and daemon: the plugin follows the
-//! agent directory, streams the agent's timeline and reads its history into a popover.
+//! agent directory, streams the agent's timeline and reads its history into a popover. It also
+//! creates an agent over a connection that breaks, and reads from a second daemon.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use paseo_client::{DaemonClient, new_request_id};
@@ -67,6 +71,7 @@ export default (client) => {
         const provider = `${agent.current().provider}/${agent.current().model}`;
         const second = await workspace.agents.create({
             config: { provider }, title: "Second", onEvent: ({ phase }) => phases.push(phase),
+            idempotencyKey: "cut-here",
         });
         const { entries } = await paseo.agents.list({ scope: "active" });
         const { archivedAt } = await second.archive();
@@ -75,7 +80,28 @@ export default (client) => {
         return [
             status, phases.at(-1), entries.some(({ agent }) => agent.id === second.id), !!archivedAt,
             labels.join(), providers.some(({ provider }) => provider === "claude"),
+            await second_host(paseo),
         ].join(" ");
+    }
+    // Connects the daemon to another one and reads from that.
+    async function second_host(paseo) {
+        const { registrationId } = await paseo.hosts.add({ connection: "REMOTE" });
+        const directory = paseo.hosts.observe();
+        const serverId = await new Promise((resolve, reject) => {
+            const look = ({ hosts }) => {
+                const host = hosts.find((host) => host.registrationId === registrationId);
+                if (host?.status === "online") resolve(host.serverId);
+            };
+            directory.subscribe({ error: reject, snapshot: look, update: () => paseo.hosts.list().then(look, reject) });
+        });
+        await directory.release();
+        const other = await paseo.hosts.client(serverId);
+        const { entries } = await other.workspaces.list();
+        const { currentAccount } = await other.access.status();
+        const { agentId } = other.agents.ref("a").address;
+        await other.dispose();
+        await paseo.hosts.remove(registrationId);
+        return [entries.length, currentAccount !== undefined, agentId].join(" ");
     }
     client.paseo.agents.list({ scope: "active", subscribe: {} }).then(({ subscription }) => {
         subscription.subscribe({
@@ -87,6 +113,43 @@ export default (client) => {
     return () => { for (const detach of pills.values()) detach(); };
 };
 "#;
+
+/// Passes connections on to the daemon, and breaks the one that first hears of the plugin's
+/// creation.
+fn start_relay(daemon: String) -> (String, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let cut = Arc::new(AtomicBool::new(false));
+    let broken = cut.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (Ok(mut client), Ok(mut daemon)) = (client, TcpStream::connect(&daemon)) else {
+                return;
+            };
+            let mut reader = client.try_clone().unwrap();
+            let mut writer = daemon.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut reader, &mut writer);
+                let _ = writer.shutdown(Shutdown::Both);
+            });
+            let cut = cut.clone();
+            std::thread::spawn(move || {
+                let mut chunk = vec![0_u8; 64 * 1024];
+                while let Ok(read @ 1..) = daemon.read(&mut chunk) {
+                    let heard = String::from_utf8_lossy(&chunk[..read]).contains("cut-here");
+                    if heard && !cut.swap(true, Ordering::SeqCst)
+                        || client.write_all(&chunk[..read]).is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = daemon.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (address, broken)
+}
 
 #[test]
 fn a_plugin_pill_follows_the_agent_and_opens_its_history() {
@@ -110,19 +173,40 @@ fn a_plugin_pill_follows_the_agent_and_opens_its_history() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(ID);
     let plugin = counter_plugin::copy_local_plugin(&path);
-    fs::write(path.join("index.client.tsx"), CLIENT).unwrap();
     let executor = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
+    let remote_home = tempfile::tempdir().unwrap();
+    let remote_config = r#"{"agents":{"providers":{"claude":{"enabled":false}}}}"#;
+    fs::write(remote_home.path().join("config.json"), remote_config).unwrap();
+    let remote = executor
+        .block_on(paseo_daemon::start_daemon_with_integrations(
+            paseo_daemon::DaemonConfig {
+                paseo_home: remote_home.path().into(),
+                listen: "0".into(),
+            },
+            offline_daemon::integrations(),
+        ))
+        .unwrap();
+    let client = CLIENT.replace("REMOTE", &remote.local_addr().to_string());
+    fs::write(path.join("index.client.tsx"), client).unwrap();
     let (daemon, workspace, _, server) =
         executor.block_on(counter_plugin::start_counter_daemon(&home, &plugin));
+    let (relay, cut) = start_relay(daemon.local_addr().to_string());
+    let bridge_home = tempfile::tempdir().unwrap();
+    paseo_core::acquire_pid_lock(
+        bridge_home.path(),
+        Some(relay.as_str()),
+        Some(u64::from(std::process::id())),
+    )
+    .unwrap();
     let mut state = State::default();
     support::enter_live_mode(&mut state);
     let handle = bridge::spawn(
         BridgeOptions {
-            home: home.path().into(),
+            home: bridge_home.path().into(),
             auto_start_daemon: false,
             connect_timeout: Duration::from_secs(5),
             reconnect_initial: Duration::from_millis(50),
@@ -241,8 +325,12 @@ fn a_plugin_pill_follows_the_agent_and_opens_its_history() {
         shows(rt, "history say hello")
     });
     wait(&mut rt, "the plugin's own work", &|rt| {
-        shows(rt, "idle completed true true Plugin true")
+        shows(rt, "idle completed true true Plugin true 0 true a")
     });
+    assert!(
+        cut.load(Ordering::SeqCst),
+        "the creation lost no connection"
+    );
     // The plugin's own `close` dismisses it.
     let close = rt
         .elements()
@@ -263,5 +351,8 @@ fn a_plugin_pill_follows_the_agent_and_opens_its_history() {
         .done
         .recv_timeout(Duration::from_secs(5))
         .expect("bridge shutdown");
-    executor.block_on(counter_plugin::shutdown_daemon(daemon));
+    executor.block_on(async {
+        counter_plugin::shutdown_daemon(daemon).await;
+        remote.shutdown().await.unwrap();
+    });
 }

@@ -1,6 +1,7 @@
-// The `paseo` of client plugins: upstream's `createPaseoApi` over one session with the displayed
-// host. The host sends the messages, matches the answers and restores subscriptions.
-((native) => {
+// The `paseo` of client plugins: upstream's `createPaseoApi` over one session, with the displayed
+// host or with one of `paseo.hosts.client`. The host sends the messages, matches the answers and
+// restores subscriptions.
+(function createApi(native) {
     const RPC_TIMEOUT = 60_000;
     const PROVIDER_TIMEOUT = 90_000;
     const SEND_TIMEOUT = 150_000;
@@ -22,7 +23,9 @@
             this.userMessage = message;
         }
     }
-    const failure = (error) => error.requestId === undefined ? new Error(error.message) : new DaemonRpcError(error);
+    const coded = (error, code) => code === undefined ? error : Object.assign(error, { code });
+    const failure = (error) =>
+        error.requestId === undefined ? coded(new Error(error.message), error.code) : new DaemonRpcError(error);
     const report = (label) => (error) => console.error(label, error);
 
     async function request(type, fields, { requestId, timeout } = {}) {
@@ -38,6 +41,60 @@
     }
     const send = (message) => native.send(JSON.stringify(message));
 
+    /// Refuses what the host does not offer yet, else returns its id and features.
+    const UNSUPPORTED = "unsupported_capability";
+    async function requires(feature, message, code) {
+        const { info, error } = await native.info();
+        if (error) throw failure(error);
+        if (info.features?.[feature] !== true) throw coded(new Error(message), code);
+        return info;
+    }
+    const requiresMetadata = () => requires("entityMetadata", "Update the host to use metadata.");
+    const requiresBackgroundWorkspaces = () =>
+        requires("backgroundWorkspaces", "Update the host to use background workspaces.");
+    const requiresBackgroundWork = () =>
+        requires("agentBackgroundWork", "Update the host to see an agent's background work.");
+    const requiresQueue = () =>
+        requires("agentMessageQueue", "Update the host to view or manage an agent's message queue.");
+    async function requiresHosts() {
+        if (disposal) throw new Error("Paseo API is disposed");
+        return requires("connectedHosts", "Update the managing daemon to use connected hosts", UNSUPPORTED);
+    }
+    const requiresAccounts = () =>
+        requires("daemonAccounts", "Update the host to use daemon accounts and access control.", UNSUPPORTED);
+    /// What to do with a running turn, as this host understands it, once it takes such a message.
+    async function activeTurnBehavior({ activeTurnBehavior: behavior, sourceAgentId, sourceAgentServerId }) {
+        if (sourceAgentId)
+            await requires("agentMessageProvenance", "Update the Paseo host to send messages with agent provenance.");
+        if (sourceAgentServerId) await requires(
+            "agentMessageBatching", "Update the Paseo host to send messages with a qualified agent address.",
+        );
+        if (!sourceAgentId) {
+            if (behavior === "queue") await requires(
+                "nonAgentMessageQueue",
+                "Update the Paseo host to queue a message behind a running turn without an agent sender.",
+            );
+            return behavior;
+        }
+        if (behavior === undefined || behavior === "interrupt") return behavior;
+        const steer = "Update the Paseo host to steer a running turn from an agent. "
+            + "Leave the behavior out to queue the message, or use interrupt.";
+        try {
+            await requires("agentActiveTurnBehaviors", steer, UNSUPPORTED);
+            return behavior;
+        } catch (error) {
+            // An older host queues the messages of agents by itself.
+            if (behavior === "queue" && error.code === UNSUPPORTED) return undefined;
+            throw error;
+        }
+    }
+    /// An older host drops `unmatched` and leaves the agent waiting for someone.
+    async function requiresToolPolicy(policy) {
+        const evaluated = policy?.unmatched !== undefined || policy?.denyMessage !== undefined
+            || policy?.preapproved.some(({ kind }) => kind === "tool");
+        if (evaluated) await requires("toolPolicyEvaluation", "Update the host to use this tool policy.");
+    }
+
     const handles = new Set();
     let disposal = null;
     const own = (handle) => {
@@ -52,7 +109,8 @@
     };
 
     /// Upstream's `OwnedSubscription`: a snapshot, again after each reconnect, and its updates.
-    function observe(message, { signal, timeout } = {}) {
+    /// `support` rejects when the host does not offer it, `read` makes the snapshot of the answer.
+    function observe(message, { signal, timeout, support, read = (answer) => answer } = {}) {
         if (disposal) throw new Error("Paseo API is disposed");
         const text = JSON.stringify(message);
         const observers = new Set();
@@ -106,6 +164,12 @@
             }
         };
         const start = () => {
+            if (support) {
+                const supported = support();
+                support = undefined;
+                supported.then(() => { if (!teardown) start(); }, fail);
+                return;
+            }
             const current = native.open(text, timeout ?? RPC_TIMEOUT, (event) => {
                 if (run !== current || teardown) return;
                 if (event.error) return fail(failure(event.error));
@@ -120,7 +184,7 @@
                 if (typeof error === "string")
                     return fail(new DaemonRpcError({ message: error, requestId, requestType: message.type }));
                 if (!subscriptionId) return fail(new Error("The host omitted its subscription ID"));
-                snapshot = event.snapshot;
+                snapshot = read(event.snapshot);
                 buffered.length = 0;
                 overflow = false;
                 resolve(snapshot);
@@ -171,25 +235,25 @@
         return handle;
     }
 
-    const observeEvents = (events, { signal, notifications } = {}) =>
-        observe({ type: "session.events.set_subscription.request", events, notifications }, { signal });
+    const observeEvents = (events, { signal, notifications, support } = {}) =>
+        observe({ type: "session.events.set_subscription.request", events, notifications }, { signal, support });
     function subscribeEvent(event, handler) {
         const observation = observeEvents([event]);
         observation.subscribe({ update: ({ type, payload }) => { if (type === event) handler(payload); } });
         return () => { observation.release().catch(report("Event subscription cleanup failed")); };
     }
 
-    /// Creates an agent or a workspace. `onEvent` hears each step until the creation is answered.
+    /// Creates an agent or a workspace. `onEvent` hears each step until the creation is answered,
+    /// which can be after a new connection.
     function create(kind, input, onEvent, requestId) {
         const type = `${kind}.create.request`;
-        if (!onEvent) return request(type, input, { requestId, timeout: NO_TIMEOUT });
         return new Promise((resolve, reject) => {
             let revision = -1;
             const deliver = (snapshot) => {
                 if (snapshot?.kind !== kind || snapshot.revision <= revision) return;
                 revision = snapshot.revision;
                 try {
-                    onEvent(snapshot);
+                    onEvent?.(snapshot);
                 } catch (error) {
                     console.error("Creation listener failed", error);
                 }
@@ -250,6 +314,13 @@
         }
         const input = creationInput(resolved, placement);
         if (!input.config.cwd) throw new Error("createAgent requires provider and cwd");
+        if (input.background !== undefined) {
+            if (input.workspaceId === undefined && input.callerAgentId === undefined)
+                await requiresBackgroundWorkspaces();
+            else await requires("backgroundAgents", "Update the host to use background agents.");
+        }
+        if (input.metadata !== undefined) await requiresMetadata();
+        await requiresToolPolicy(input.config.toolPolicy);
         const { agent, error } = await create("agent", input, options.onEvent, options.requestId);
         if (error || !agent) throw new Error(error ?? "Agent creation failed");
         return agentRef(agent);
@@ -266,6 +337,7 @@
     const listenWorkspaces = listen(workspaceListeners);
     const list = (type, updateType, listeners) => async (options = {}) => {
         const { signal, timeout, requestId, subscribe, ...query } = options;
+        if (query.includeBackground || query.filter?.includeBackground) await requiresBackgroundWorkspaces();
         if (!subscribe) return request(type, query, { requestId, timeout });
         if (subscribe.subscriptionId !== undefined) throw new Error("Subscription IDs are assigned by the host");
         const subscription = observe({ ...query, type, requestId, subscribe: {} }, { signal, timeout });
@@ -286,6 +358,7 @@
 
     function backgroundWork(agentId) {
         const list = async (options) => {
+            await requiresBackgroundWork();
             const { items, error } = await request("agent.background_work.list.request", { agentId }, options);
             if (error) throw new Error(error);
             return items;
@@ -293,6 +366,7 @@
         return {
             list,
             async stop(item, options) {
+                await requires("agentBackgroundWorkStop", "Update the host to stop background work.");
                 if (!item.canStop || !item.stopToken) throw new Error("Background work cannot be stopped.");
                 const fields = { agentId, itemId: item.id, stopToken: item.stopToken };
                 const { error } = await request(
@@ -301,7 +375,9 @@
                 if (error) throw new Error(error);
             },
             subscribe(listener, { onError } = {}) {
-                const observation = observeEvents(["agent.background_work.update"]);
+                const observation = observeEvents(
+                    ["agent.background_work.update"], { support: requiresBackgroundWork },
+                );
                 let sequence = 0, released = false;
                 const failed = (error) => {
                     if (released) return;
@@ -335,17 +411,20 @@
         const values = (snapshot) => snapshot.items.map(({ value }) => value);
         return {
             async list(options) {
+                await requiresQueue();
                 const { snapshot, error } = await request(type, { args: { agentId } }, options);
                 if (error) throw new Error(error);
                 return state(values(snapshot), snapshot.meta.held);
             },
             async withdraw(messageId, options) {
+                await requiresQueue();
                 const payload = await request("agent.queue.withdraw.request", { agentId, messageId }, options);
                 if (payload.error) throw new Error(payload.error);
                 const { withdrawn, item, reason } = payload;
                 return withdrawn ? { withdrawn, item } : { withdrawn, reason };
             },
             async promote(messageId, activeTurnBehavior, options) {
+                await requiresQueue();
                 const fields = { agentId, messageId, activeTurnBehavior };
                 const payload = await request(
                     "agent.queue.promote.request", fields, { timeout: SEND_TIMEOUT, ...options },
@@ -356,7 +435,7 @@
                 return dispatchedIds ? { promoted, dispatchedIds } : { promoted };
             },
             subscribe(listener, { onError } = {}) {
-                const observation = observe({ type, args: { agentId }, subscribe: {} });
+                const observation = observe({ type, args: { agentId }, subscribe: {} }, { support: requiresQueue });
                 const items = new Map();
                 let held = false;
                 const publish = () => listener(state(items.values(), held));
@@ -412,11 +491,11 @@
             if (final) current = final;
             return { status, final, error, lastMessage };
         };
-        const sendMessage = (text, options = {}) => accepted("send_agent_message_request", {
+        const sendMessage = async (text, options = {}) => accepted("send_agent_message_request", {
             agentId: id,
             text,
             messageId: options.messageId,
-            activeTurnBehavior: options.activeTurnBehavior,
+            activeTurnBehavior: await activeTurnBehavior(options),
             sourceAgentId: options.sourceAgentId,
             sourceAgentServerId: options.sourceAgentServerId,
             sessionMode: options.sessionMode,
@@ -441,17 +520,19 @@
                     return page;
                 },
                 subscribe(handler) {
-                    const stream = native.openTimeline(id, handler, (closed) => {
+                    let stream;
+                    const stop = () => {
+                        stop.release().catch(report("Agent timeline subscription cleanup failed"));
+                    };
+                    stop.release = () => stream.release();
+                    own(stop);
+                    stream = native.openTimeline(id, handler, (closed) => {
+                        handles.delete(stop);
                         if (!closed.error) return;
                         const error = String(closed.error.message ?? closed.error);
                         handler({ agentId: id, event: { type: "error", error } });
                     });
-                    const stop = () => { stream(); };
-                    return Object.assign(stop, {
-                        ready: stream.ready,
-                        release: stream.release,
-                        subscriptionId: null,
-                    });
+                    return Object.assign(stop, { ready: stream.ready, subscriptionId: null });
                 },
             },
             backgroundWork: backgroundWork(id),
@@ -479,6 +560,7 @@
                 );
             },
             async setMetadata(patch) {
+                await requiresMetadata();
                 const { metadata } = await accepted(
                     "agent.metadata.update.request", { agentId: id, patch }, "setAgentMetadata rejected",
                 );
@@ -505,10 +587,12 @@
     }
 
     async function findWorkspace(id, { requestId } = {}) {
+        const { info } = await native.info();
+        const includeBackground = info?.features?.backgroundWorkspaces === true || undefined;
         let cursor;
         do {
             const { entries, pageInfo } = await request("fetch_workspaces_request", {
-                filter: { query: id, includeBackground: true },
+                filter: { query: id, includeBackground },
                 page: { limit: 200, cursor },
             }, { requestId });
             const found = entries.find((entry) => entry.id === id);
@@ -554,6 +638,7 @@
                 return { title: payload.title };
             },
             async setMetadata(patch) {
+                await requiresMetadata();
                 const { metadata } = await accepted(
                     "workspace.metadata.update.request", { workspaceId: id, patch }, "setWorkspaceMetadata rejected",
                 );
@@ -566,6 +651,7 @@
                 return { pinnedAt };
             },
             async setLabel(name, { assigned }) {
+                await requires("workspaceLabels", "Update the host to assign workspace labels.");
                 const { labels } = await request("workspace.label.list.request", {});
                 const known = labels.find((label) => labelKey(label.name) === labelKey(name));
                 const label = known ?? { name, color: "violet" };
@@ -705,8 +791,160 @@
         ),
         diagnostic: (provider, { requestId } = {}) =>
             request("provider_diagnostic_request", { provider }, { requestId, timeout: 180_000 }),
-        listUsage: (options) => request("provider.usage.list.request", {}, options),
+        async listUsage(options) {
+            await requires("providerUsageList", "Update the host to list provider usage.");
+            return request("provider.usage.list.request", {}, options);
+        },
         subscribe: (handler) => subscribeEvent("providers_snapshot_update", handler),
+    };
+
+    const revoked = async (type, fields) => {
+        await requiresAccounts();
+        const { revoked } = await request(type, fields);
+        return { revoked };
+    };
+    const access = {
+        async status() {
+            await requiresAccounts();
+            const { policy, currentAccount } = await request("access.status.get.request", {});
+            return { policy, currentAccount };
+        },
+        async setPolicy({ mode, relayRequiresAuth }) {
+            await requiresAccounts();
+            const { policy } = await request("access.policy.set.request", { mode, relayRequiresAuth });
+            return policy;
+        },
+        accounts: {
+            async list() {
+                await requiresAccounts();
+                return accountsOf(await request("access.accounts.list.request", {}));
+            },
+            observe(listener) {
+                const observation = observe({ type: "access.accounts.list.request", observe: true }, {
+                    async support() {
+                        await requiresAccounts();
+                        await requires("ownedSubscriptions", "Update the host to watch daemon accounts.", UNSUPPORTED);
+                    },
+                });
+                observation.subscribe({
+                    snapshot: (payload) => listener(accountsOf(payload)),
+                    update({ type, payload }) {
+                        if (type === "access.accounts.changed") listener(accountsOf(payload));
+                    },
+                });
+                return () => {
+                    observation.release().catch(report("Access accounts subscription cleanup failed"));
+                };
+            },
+            async upsertExternal(input) {
+                await requiresAccounts();
+                return (await request("access.account.upsert_external.request", input)).account;
+            },
+            async update(accountId, patch) {
+                await requiresAccounts();
+                return (await request("access.account.update.request", { accountId, ...patch })).account;
+            },
+            revoke: (accountId) => revoked("access.account.revoke.request", { accountId }),
+        },
+        credentials: {
+            revoke: (credentialId) => revoked("access.credential.revoke.request", { credentialId }),
+        },
+        invitations: {
+            async create(input) {
+                await requiresAccounts();
+                const { targetKind, targetAccountId, targetLabel, targetPermissions, expiresInMs } = input;
+                const fields = { targetKind, targetAccountId, targetLabel, targetPermissions, expiresInMs };
+                const { invitation, token } = await request("access.invitation.create.request", fields);
+                return { invitation, token };
+            },
+            async list() {
+                await requiresAccounts();
+                return (await request("access.invitation.list.request", {})).invitations;
+            },
+            revoke: (invitationId) => revoked("access.invitation.revoke.request", { invitationId }),
+        },
+        sessions: {
+            async list({ includeInternal } = {}) {
+                const fields = includeInternal ? { includeInternal } : {};
+                return (await request("daemon.clients.list.request", fields)).sessions;
+            },
+            async evict({ sessionId, accountId }) {
+                await requiresAccounts();
+                const fields = sessionId === undefined ? { accountId } : { sessionId };
+                const { evicted } = await request("access.session.evict.request", fields);
+                return { evicted };
+            },
+            async setScope(sessionId, scope) {
+                await requiresAccounts();
+                const result = await request("access.session.set_scope.request", { sessionId, scope });
+                return { sessionId: result.sessionId, updated: result.updated, scope: result.scope };
+            },
+        },
+    };
+    const accountsOf = ({ accounts, invitations }) =>
+        invitations === undefined ? { accounts } : { accounts, invitations };
+
+    /// The session with another host, over the `id` of its connection.
+    const over = (id, serverId) => ({
+        serverId: () => serverId,
+        request: (text, timeout) => native.request(text, timeout, id),
+        send: (text) => native.send(text, NO_TIMEOUT, id),
+        open: (text, timeout, handler, closed) => native.open(text, timeout, handler, closed, id),
+        info: () => native.info(id),
+        fetchTimeline: (agentId, options) => native.fetchTimeline(agentId, options, id),
+        openTimeline: (agentId, handler, closed) => native.openTimeline(agentId, handler, closed, id),
+    });
+    const hosts = {
+        async list() {
+            await requiresHosts();
+            return (await request("hosts.list.request", {})).directory;
+        },
+        observe: () => observe({ type: "hosts.list.request", observe: true }, {
+            support: requiresHosts,
+            read: ({ directory, subscriptionId }) => ({ ...directory, subscriptionId }),
+        }),
+        async add(input) {
+            await requiresHosts();
+            return (await request("hosts.add.request", { input })).host;
+        },
+        async update(registrationId, patch) {
+            await requiresHosts();
+            return (await request("hosts.update.request", { registrationId, patch })).host;
+        },
+        async remove(registrationId) {
+            await requiresHosts();
+            await request("hosts.remove.request", { registrationId });
+        },
+        /// The SDK of a connected host. This one's `dispose` ends it too.
+        async client(serverId) {
+            const { serverId: here } = await requiresHosts();
+            let api = null, link = null;
+            const scope = own({
+                async release() {
+                    try {
+                        await api?.dispose();
+                    } finally {
+                        await link?.release();
+                    }
+                },
+            });
+            if (serverId === here) api = createApi(native);
+            else try {
+                if (!native.connect) throw coded(new Error(
+                    "Connected hosts support one hop. Connect to the managing daemon to select a host.",
+                ), UNSUPPORTED);
+                await new Promise((resolve, reject) => {
+                    const opened = ({ error }) => error ? reject(failure(error)) : resolve();
+                    link = native.connect(serverId, opened, ({ error }) => { if (error) reject(error); });
+                    link.ready.catch(reject);
+                });
+                api = createApi(over(link.id, serverId));
+            } catch (error) {
+                await scope.release();
+                throw Object.assign(error, { code: error.code ?? "host_offline", serverId });
+            }
+            return { ...api, dispose: () => scope.release() };
+        },
     };
 
     return {
@@ -730,6 +968,13 @@
             },
             async create({ requestId, onEvent, agent, ...options }) {
                 const input = agent ? { ...options, agent: creationInput(agent) } : options;
+                if (input.source.kind === "managed_directory")
+                    await requires("projectlessWorkspaces", "Update the host to use projectless workspaces.");
+                if (input.background !== undefined || input.callerAgentId) await requiresBackgroundWorkspaces();
+                if (agent?.background !== undefined)
+                    throw new Error("Configure background on the workspace, not its initial agent.");
+                if (input.metadata !== undefined || agent?.metadata !== undefined) await requiresMetadata();
+                await requiresToolPolicy(input.agent?.config.toolPolicy);
                 const { workspace, error } = await create("workspace", input, onEvent, requestId);
                 if (error || !workspace) throw new Error(error ?? "The daemon did not create a workspace");
                 return workspaceRef(workspace);
@@ -748,6 +993,8 @@
             get: (requestId) => request("get_daemon_config_request", {}, { requestId }),
             patch: (config, requestId) => request("set_daemon_config_request", { config }, { requestId }),
         },
+        access,
+        hosts,
         observeEvents,
         dispose() {
             if (disposal) return disposal;

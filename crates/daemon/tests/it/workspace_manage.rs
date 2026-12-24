@@ -72,6 +72,8 @@ impl Client {
         assert_eq!(info["payload"]["status"], "server_info");
         let features = &info["payload"]["features"];
         assert_eq!(features["backgroundWorkspaces"], true);
+        assert_eq!(features["backgroundAgents"], true);
+        assert_eq!(features["toolPolicyEvaluation"], true);
         assert_eq!(features["entityMetadata"], true);
         client
     }

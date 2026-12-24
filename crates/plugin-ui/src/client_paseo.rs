@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use boa_engine::object::JsObject;
 use boa_engine::object::builtins::{JsFunction, JsPromise};
-use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, Source};
+use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
 
 use crate::host::{
     HostStateHandle, PendingOperation, SubscriptionObserver, fetch_timeline, open_subscription,
@@ -12,15 +12,19 @@ use crate::host::{
 };
 use crate::runtime::WorkerCommand;
 use crate::schema::PluginSchemaShape;
-use crate::types::{HostCompletion, PluginSessionRequest};
+use crate::types::{
+    HostCallError, HostCompletion, PluginClientHost, PluginSessionRequest, RpcEventSink, RpcOutput,
+};
 
 /// The `paseo` object, one per runtime.
 pub(crate) fn create(context: &mut Context) -> JsResult<JsObject> {
     type Native = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
-    let natives: [(&str, Native); 6] = [
+    let natives: [(&str, Native); 8] = [
         ("request", |_, args, context| request(args, true, context)),
         ("send", |_, args, context| request(args, false, context)),
         ("open", open),
+        ("connect", connect),
+        ("info", info),
         ("serverId", server_id),
         ("fetchTimeline", fetch_timeline),
         ("openTimeline", subscribe_timeline),
@@ -45,8 +49,17 @@ fn server_id(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVa
     Ok(id.map_or_else(JsValue::undefined, |id| JsString::from(id).into()))
 }
 
-/// The message as JSON text and how many milliseconds to wait for its answer, 0 for no limit.
-fn session_request(args: &[JsValue]) -> JsResult<PluginSessionRequest> {
+/// The `id` of a connection opened with [`connect`].
+pub(crate) fn connection(value: Option<&JsValue>) -> Option<u64> {
+    value.and_then(JsValue::as_number).map(|id| id as u64)
+}
+
+/// The message as JSON text, how many milliseconds to wait for its answer, 0 for no limit, and
+/// last the connection it goes over.
+fn session_request(
+    args: &[JsValue],
+    connected: Option<&JsValue>,
+) -> JsResult<PluginSessionRequest> {
     let message = args
         .first()
         .and_then(JsValue::as_string)
@@ -57,11 +70,22 @@ fn session_request(args: &[JsValue]) -> JsResult<PluginSessionRequest> {
         .and_then(JsValue::as_number)
         .filter(|limit| limit.is_finite() && *limit > 0.0)
         .map(|limit| Duration::from_millis(limit as u64));
-    Ok(PluginSessionRequest { message, timeout })
+    let connection = connection(connected);
+    Ok(PluginSessionRequest {
+        message,
+        timeout,
+        connection,
+    })
 }
 
-fn request(args: &[JsValue], answered: bool, context: &mut Context) -> JsResult<JsValue> {
-    let request = session_request(args)?;
+type Completion = HostCompletion<Result<RpcOutput, HostCallError>>;
+
+/// Starts a call of the host and returns the promise of its result.
+pub(crate) fn call(
+    method: &str,
+    context: &mut Context,
+    start: impl FnOnce(&dyn PluginClientHost, u64, Completion),
+) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
     let state = HostStateHandle::get(context)?;
     let (operation_id, host, commands) = {
@@ -75,7 +99,7 @@ fn request(args: &[JsValue], answered: bool, context: &mut Context) -> JsResult<
             PendingOperation::Rpc {
                 resolvers,
                 output: PluginSchemaShape::Unknown,
-                method: request.kind().to_owned(),
+                method: method.to_owned(),
             },
         );
         (operation_id, state.host.clone(), state.commands.clone())
@@ -86,23 +110,69 @@ fn request(args: &[JsValue], answered: bool, context: &mut Context) -> JsResult<
             result,
         });
     });
-    if answered {
-        host.session_request(operation_id, request, completion);
-    } else {
-        host.session_send(request.message, completion);
-    }
+    start(host.as_ref(), operation_id, completion);
     Ok(promise.into())
 }
 
+fn request(args: &[JsValue], answered: bool, context: &mut Context) -> JsResult<JsValue> {
+    let request = session_request(args, args.get(2))?;
+    let kind = request.kind().to_owned();
+    call(&kind, context, |host, operation_id, completion| {
+        if answered {
+            host.session_request(operation_id, request, completion);
+        } else {
+            host.session_send(request, completion);
+        }
+    })
+}
+
+fn info(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let connection = connection(args.first());
+    call("host info", context, |host, _, completion| {
+        host.session_info(connection, completion);
+    })
+}
+
 fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let request = session_request(args)?;
+    let request = session_request(args, args.get(4))?;
+    let (_, handle) = subscribe(args, 2, context, |host, operation_id, events| {
+        host.session_subscribe(operation_id, request, events);
+    })?;
+    Ok(handle)
+}
+
+/// Connects to the host of an id; the handle has the `id` of the connection it keeps.
+fn connect(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let server_id = args
+        .first()
+        .and_then(JsValue::as_string)
+        .map(|id| id.to_std_string_escaped())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| type_error("a server id is required"))?;
+    let (operation_id, handle) = subscribe(args, 1, context, |host, operation_id, events| {
+        host.session_connect(operation_id, &server_id, events);
+    })?;
+    if let Some(handle) = handle.as_object() {
+        let id = JsValue::from(operation_id as f64);
+        handle.create_data_property_or_throw(js_string!("id"), id, context)?;
+    }
+    Ok(handle)
+}
+
+/// Opens a subscription whose event and close handlers start at `handlers` in the arguments.
+fn subscribe(
+    args: &[JsValue],
+    handlers: usize,
+    context: &mut Context,
+    start: impl FnOnce(&dyn PluginClientHost, u64, RpcEventSink),
+) -> JsResult<(u64, JsValue)> {
     let function = |index: usize| {
         args.get(index)
             .and_then(JsValue::as_object)
             .and_then(JsFunction::from_object)
     };
-    let callback = function(2).ok_or_else(|| type_error("session handler required"))?;
-    let closed = function(3);
+    let callback = function(handlers).ok_or_else(|| type_error("session handler required"))?;
+    let closed = function(handlers + 1);
     let operation_id = HostStateHandle::get(context)?
         .0
         .borrow_mut()
@@ -115,7 +185,8 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
         Some(ready),
         None,
         context,
-        |host, events| host.session_subscribe(operation_id, request, events),
+        |host, events| start(host, operation_id, events),
     )?;
-    subscription_handle(operation_id, promise, context)
+    let handle = subscription_handle(operation_id, promise, context)?;
+    Ok((operation_id, handle))
 }

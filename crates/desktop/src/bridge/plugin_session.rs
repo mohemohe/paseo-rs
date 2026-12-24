@@ -2,7 +2,8 @@
 //!
 //! All plugins share one connection to the displayed host, opened on first use. Requests are
 //! answered in any order, as waiting for an agent can take minutes. A subscription survives a
-//! lost connection: it is sent again and its plugin hears the current snapshot.
+//! lost connection: it is sent again and its plugin hears the current snapshot. A creation goes on
+//! without us, so a new connection asks how far it got.
 use super::plugin_timelines::{RECONNECT_DELAY, next_message};
 use super::*;
 use paseo_client::ClientError;
@@ -33,6 +34,14 @@ pub(crate) enum PluginSessionCommand {
     Cancel {
         operation_id: u64,
     },
+    /// Connects now rather than on first use, and reports it once.
+    Connect {
+        events: RpcEventSink,
+    },
+    /// The id and features of the host.
+    Info {
+        completion: Completion,
+    },
 }
 
 enum Reply {
@@ -54,6 +63,8 @@ struct Stream {
     events: RpcEventSink,
     /// This connection's subscription.
     subscription: Option<String>,
+    /// A creation whose answer was lost with its connection; its steps bring the result.
+    recovering: bool,
 }
 
 impl Stream {
@@ -67,13 +78,46 @@ impl Stream {
         self.events.send(RpcSubscriptionEvent::Closed(None));
     }
 
-    /// The key of a creation that reports its steps. Those carry it instead of a subscription,
-    /// and it must not be sent twice.
+    /// The key of a creation that reports its steps. Those carry it instead of a subscription.
     fn creation(&self) -> Option<&str> {
         let message = &self.request.message;
         (message["subscribe"] == true)
             .then(|| message["idempotencyKey"].as_str())
             .flatten()
+    }
+
+    /// Asks for the steps of a creation that was sent over an earlier connection.
+    fn recovery(&self) -> Option<PluginSessionRequest> {
+        let key = self.creation().filter(|_| self.recovering)?;
+        let kind = self.request.kind().split('.').next();
+        Some(PluginSessionRequest {
+            message: json!({
+                "type": "creation.subscribe.request",
+                "kind": kind,
+                "idempotencyKey": key,
+            }),
+            ..self.request.clone()
+        })
+    }
+
+    /// Reports one step of a creation, and its result if that was lost.
+    fn step(&self, update: Value) {
+        let creation = &update["update"]["payload"];
+        let settled = matches!(creation["phase"].as_str(), Some("completed" | "failed"));
+        let result = (self.recovering && settled).then(|| {
+            json!({ "snapshot": {
+                "agent": creation["agent"],
+                "workspace": creation["workspace"],
+                "setupSkippedReason": creation["setupSkippedReason"],
+                "error": creation["error"],
+                "errorCode": creation["errorCode"],
+                "creation": creation,
+            } })
+        });
+        self.send(update);
+        if let Some(result) = result {
+            self.send(result);
+        }
     }
 }
 
@@ -117,14 +161,10 @@ impl Session {
                 } => self.expire(),
                 message = next_message(&mut self.client) => match message {
                     Ok(message) => self.deliver(message).await,
-                    Err(ClientError::Rpc { request_id, request_type, code, message }) => {
-                        let error = json!({
-                            "message": message,
-                            "requestId": request_id,
-                            "requestType": request_type,
-                            "code": code,
-                        });
-                        self.fail(&request_id, error);
+                    Err(error @ ClientError::Rpc { .. }) => {
+                        let error = error_value(error);
+                        let request_id = error["requestId"].as_str().unwrap_or_default();
+                        self.fail(request_id, error.clone());
                     }
                     Err(ClientError::InvalidResponse { request_id, message, .. }) => {
                         self.fail(&request_id, json!({ "message": message }));
@@ -138,7 +178,12 @@ impl Session {
                 }
             }
         }
-        if let Some(client) = self.client.take() {
+        let client = self.client.take();
+        self.disconnect();
+        for (_, stream) in std::mem::take(&mut self.streams) {
+            stream.fail(json!({ "message": "Daemon client closed" }));
+        }
+        if let Some(client) = client {
             client.close().await;
         }
     }
@@ -151,7 +196,7 @@ impl Session {
                 completion,
             } => {
                 if let Err(error) = self.connected().await {
-                    return complete(&completion, json!({ "error": { "message": error } }));
+                    return complete(&completion, json!({ "error": error }));
                 }
                 let reply = Reply::Request(operation_id, completion);
                 self.send(request, reply).await;
@@ -164,13 +209,31 @@ impl Session {
                     Ok(()) => self.write(message).await,
                     Err(error) => Err(error),
                 };
-                complete(
-                    &completion,
-                    match sent {
-                        Ok(()) => json!({}),
-                        Err(error) => json!({ "error": { "message": error } }),
-                    },
-                );
+                complete(&completion, outcome(sent));
+            }
+            PluginSessionCommand::Connect { events } => {
+                let connected = outcome(self.connected().await);
+                if connected.get("error").is_none() {
+                    events.send(RpcSubscriptionEvent::Ready);
+                }
+                events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(
+                    connected,
+                ))));
+            }
+            PluginSessionCommand::Info { completion } => {
+                let connected = self.connected().await;
+                let info = match (connected, &self.client) {
+                    (Ok(()), Some(client)) => {
+                        let host = client.server_info();
+                        json!({ "info": {
+                            "serverId": host.server_id.as_str(),
+                            "features": host.features,
+                        } })
+                    }
+                    (Ok(()), None) => json!({ "error": lost() }),
+                    (Err(error), _) => json!({ "error": error }),
+                };
+                complete(&completion, info);
             }
             PluginSessionCommand::Subscribe {
                 operation_id,
@@ -182,6 +245,7 @@ impl Session {
                     request,
                     events,
                     subscription: None,
+                    recovering: false,
                 };
                 let creation = stream.creation().is_some();
                 self.streams.insert(operation_id, stream);
@@ -193,7 +257,7 @@ impl Session {
                         // The plugin waits for a result, and may not want it any more later.
                         Err(error) if creation => {
                             if let Some(stream) = self.streams.remove(&operation_id) {
-                                stream.fail(json!({ "message": error }));
+                                stream.fail(error);
                             }
                         }
                         Err(_) => {}
@@ -218,7 +282,7 @@ impl Session {
         }
     }
 
-    async fn connected(&mut self) -> Result<(), String> {
+    async fn connected(&mut self) -> Result<(), Value> {
         if self.client.is_none() {
             self.connect().await?;
             self.restore().await;
@@ -226,35 +290,30 @@ impl Session {
         Ok(())
     }
 
-    async fn connect(&mut self) -> Result<(), String> {
+    async fn connect(&mut self) -> Result<(), Value> {
         let client = self
             .connector
             .connect_displayed()
             .await
-            .map_err(|error| client_error_parts(Lang::En, error).1)?;
+            .map_err(error_value)?;
         self.client = Some(client);
         Ok(())
     }
 
     fn disconnect(&mut self) {
         self.client = None;
-        let lost = json!({ "message": CONNECTION_LOST });
         for (_, pending) in std::mem::take(&mut self.pending) {
             match pending.reply {
                 Reply::Request(_, completion) => {
-                    complete(&completion, json!({ "error": lost.clone() }));
+                    complete(&completion, json!({ "error": lost() }));
                 }
                 Reply::Released(events) => released(events),
                 Reply::Stream(_) => {}
             }
         }
-        for (id, mut stream) in std::mem::take(&mut self.streams) {
-            if stream.creation().is_some() {
-                stream.fail(lost.clone());
-            } else {
-                stream.subscription = None;
-                self.streams.insert(id, stream);
-            }
+        for stream in self.streams.values_mut() {
+            stream.subscription = None;
+            stream.recovering = stream.creation().is_some();
         }
     }
 
@@ -268,7 +327,7 @@ impl Session {
         let Some(stream) = self.streams.get(&operation_id) else {
             return;
         };
-        let request = stream.request.clone();
+        let request = stream.recovery().unwrap_or_else(|| stream.request.clone());
         self.send(request, Reply::Stream(operation_id)).await;
     }
 
@@ -279,6 +338,7 @@ impl Session {
                 "subscriptionId": subscription,
             }),
             timeout: None,
+            connection: None,
         };
         self.send(request, reply).await;
     }
@@ -296,21 +356,21 @@ impl Session {
         };
         self.pending.insert(request_id.clone(), pending);
         if let Err(error) = self.write(message).await {
-            self.fail(&request_id, json!({ "message": error }));
+            self.fail(&request_id, error);
         }
     }
 
-    async fn write(&mut self, message: Value) -> Result<(), String> {
-        let message: SessionInboundMessage =
-            serde_json::from_value(message).map_err(|error| error.to_string())?;
-        let client = self.client.as_mut().ok_or(CONNECTION_LOST)?;
+    async fn write(&mut self, message: Value) -> Result<(), Value> {
+        let message: SessionInboundMessage = serde_json::from_value(message)
+            .map_err(|error| json!({ "message": error.to_string() }))?;
+        let client = self.client.as_mut().ok_or_else(lost)?;
         match client.send(message).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 if client.is_closed() {
                     self.disconnect();
                 }
-                Err(client_error_parts(Lang::En, error).1)
+                Err(error_value(error))
             }
         }
     }
@@ -363,7 +423,12 @@ impl Session {
                 Reply::Stream(id) => {
                     let subscription = payload["subscriptionId"].as_str().map(str::to_owned);
                     if let Some(stream) = self.streams.get_mut(&id) {
-                        stream.subscription = subscription;
+                        // The answer of a creation has none, but its recovery had.
+                        stream.subscription = subscription.or(stream.subscription.take());
+                        if stream.recovering {
+                            self.recovered(id, payload).await;
+                            return;
+                        }
                         stream.events.send(RpcSubscriptionEvent::Ready);
                         stream.send(json!({ "snapshot": payload }));
                     } else if let Some(subscription) = subscription {
@@ -387,8 +452,56 @@ impl Session {
             None
         };
         if let Some(stream) = stream {
-            stream.send(update);
+            stream.step(update);
         }
+    }
+
+    /// The daemon told how far a creation got, or that it never heard of it.
+    async fn recovered(&mut self, id: u64, mut payload: Value) {
+        if payload["error"].is_string() {
+            if let Some(stream) = self.streams.remove(&id) {
+                stream.fail(json!({ "message": payload["error"] }));
+            }
+            return;
+        }
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        match payload["snapshot"].take() {
+            Value::Null => {
+                stream.recovering = false;
+                self.subscribe(id).await;
+            }
+            creation => stream.step(json!({ "update": { "payload": creation } })),
+        }
+    }
+}
+
+fn lost() -> Value {
+    json!({ "message": CONNECTION_LOST, "code": "DAEMON_CONNECTION_LOST" })
+}
+
+fn outcome(result: Result<(), Value>) -> Value {
+    match result {
+        Ok(()) => json!({}),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
+fn error_value(error: ClientError) -> Value {
+    match error {
+        ClientError::Rpc {
+            request_id,
+            request_type,
+            code,
+            message,
+        } => json!({
+            "message": message,
+            "requestId": request_id,
+            "requestType": request_type,
+            "code": code,
+        }),
+        error => json!({ "message": client_error_parts(Lang::En, error).1 }),
     }
 }
 

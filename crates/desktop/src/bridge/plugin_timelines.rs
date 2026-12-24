@@ -35,6 +35,49 @@ pub(crate) enum PluginTimelineCommand {
     File(PluginFileCommand),
     /// Plugin requests can take minutes, so they have a connection of their own too.
     Session(PluginSessionCommand),
+    /// Connects to another host for a plugin (`paseo.hosts.client`), until it is cancelled.
+    Connect {
+        operation_id: u64,
+        server_id: String,
+        events: RpcEventSink,
+    },
+    /// A command for the host of a [`Self::Connect`], named by its operation.
+    Host(u64, Box<PluginTimelineCommand>),
+}
+
+/// Another host a plugin connected to: its commands, and who hears when it is released.
+struct Host {
+    commands: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
+    events: RpcEventSink,
+}
+
+impl PluginTimelineCommand {
+    /// Tells whoever waits for the command that nothing will come of it.
+    pub(crate) fn refuse(self, error: &str) {
+        let failed = || Err(HostCallError::new(error));
+        match self {
+            Self::Subscribe { events, .. }
+            | Self::Connect { events, .. }
+            | Self::File(PluginFileCommand::Watch { events, .. })
+            | Self::Session(
+                PluginSessionCommand::Subscribe { events, .. }
+                | PluginSessionCommand::Connect { events },
+            ) => events.send(RpcSubscriptionEvent::Closed(Some(error.to_owned()))),
+            Self::Fetch { completion, .. }
+            | Self::File(PluginFileCommand::Request { completion, .. })
+            | Self::Session(
+                PluginSessionCommand::Request { completion, .. }
+                | PluginSessionCommand::Send { completion, .. }
+                | PluginSessionCommand::Info { completion },
+            ) => completion.complete(failed()),
+            Self::Host(_, command) => command.refuse(error),
+            Self::ObserveTerminals(_)
+            | Self::ForgetTerminals
+            | Self::Cancel { .. }
+            | Self::File(PluginFileCommand::Cancel { .. })
+            | Self::Session(PluginSessionCommand::Cancel { .. }) => {}
+        }
+    }
 }
 
 struct Stream {
@@ -65,6 +108,7 @@ struct Timelines {
     files: Option<tokio_mpsc::UnboundedSender<PluginFileCommand>>,
     /// Started when a plugin first uses `client.paseo`.
     session: Option<tokio_mpsc::UnboundedSender<PluginSessionCommand>>,
+    hosts: BTreeMap<u64, Host>,
 }
 
 pub(super) fn spawn(
@@ -82,6 +126,7 @@ pub(super) fn spawn(
             terminals_subscription: None,
             files: None,
             session: None,
+            hosts: BTreeMap::new(),
         }
         .run(commands),
     );
@@ -162,7 +207,38 @@ impl Timelines {
                     .get_or_insert_with(|| plugin_session::spawn(self.connector.clone()));
                 let _ = session.send(command);
             }
+            PluginTimelineCommand::Connect {
+                operation_id,
+                server_id,
+                events,
+            } => {
+                let commands = spawn(ComposerConnector {
+                    host: Some(server_id),
+                    ..self.connector.clone()
+                });
+                let connect = PluginSessionCommand::Connect {
+                    events: events.clone(),
+                };
+                let _ = commands.send(PluginTimelineCommand::Session(connect));
+                self.hosts.insert(operation_id, Host { commands, events });
+            }
+            PluginTimelineCommand::Host(connection, command) => {
+                if let Some(host) = self.hosts.get(&connection) {
+                    let _ = host.commands.send(*command);
+                } else {
+                    command.refuse("The host connection was released");
+                }
+            }
             PluginTimelineCommand::Cancel { operation_id } => {
+                if let Some(host) = self.hosts.remove(&operation_id) {
+                    host.events.send(RpcSubscriptionEvent::Closed(None));
+                    return;
+                }
+                for host in self.hosts.values() {
+                    let _ = host
+                        .commands
+                        .send(PluginTimelineCommand::Cancel { operation_id });
+                }
                 if let Some(session) = &self.session {
                     let _ = session.send(PluginSessionCommand::Cancel { operation_id });
                 }
