@@ -335,6 +335,7 @@ mod tests {
             seq,
             preview: format!("indexed {seq}"),
             timestamp: String::new(),
+            turn_id: None,
         });
         let rows = [
             row_at(3, TimelineKind::Assistant),

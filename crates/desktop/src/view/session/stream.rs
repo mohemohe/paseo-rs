@@ -351,7 +351,7 @@ pub(super) fn list(
                 .find(|row| match &row.content {
                     // An older page can put calls before this group, which renames it.
                     Content::Item(Slot::Work { run, .. }) => run.start > 0,
-                    Content::Item(slot) => !matches!(slot, Slot::Footer(_)),
+                    Content::Item(slot) => !matches!(slot, Slot::Footer { .. }),
                     Content::LoadGap(_) => false,
                 })
                 .map(|row| row.key.clone());

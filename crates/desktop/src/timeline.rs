@@ -20,8 +20,11 @@ use std::{
     sync::Arc,
 };
 
-use paseo_protocol::{AgentMetric, AgentTimelineCursor, TodoItem, TodoStatus, ToolCallDetail};
+use paseo_protocol::{
+    AgentMetric, AgentTimelineCursor, AgentTimelinePrompt, TodoItem, TodoStatus, ToolCallDetail,
+};
 use rune::LocalTime;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::i18n::{Lang, tr, trf};
@@ -36,7 +39,7 @@ pub(crate) const MAX_LIVE_TIMELINE_ENTRIES: usize = 1_000;
 const MAX_TOOL_DETAIL_CHARS: usize = 200_000;
 
 /// The speaker/source of one timeline row.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimelineKind {
     User,
     Assistant,
@@ -50,7 +53,7 @@ pub enum TimelineKind {
 }
 
 /// How loud a notification or error row is (upstream `Notification` levels).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoticeLevel {
     Info,
     Warning,
@@ -58,14 +61,14 @@ pub enum NoticeLevel {
 }
 
 /// What started a context compaction (upstream `CompactionItem["trigger"]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompactionTrigger {
     Auto,
     Manual,
 }
 
 /// A context compaction marker (upstream `CompactionItem`): still running, or done.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compaction {
     pub loading: bool,
     pub trigger: Option<CompactionTrigger>,
@@ -112,7 +115,7 @@ impl Compaction {
 }
 
 /// What a divider row marks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimelineMarker {
     Compaction(Compaction),
     /// The agent moved to another provider (upstream `provider_switch`), which starts a turn.
@@ -120,7 +123,7 @@ pub enum TimelineMarker {
 }
 
 /// Where an agent went, and how much of the conversation it took along.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderMove {
     /// A provider and its model, by id.
     pub from: (String, Option<String>),
@@ -129,7 +132,7 @@ pub struct ProviderMove {
 }
 
 /// A tool call's lifecycle status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStatus {
     Running,
     Completed,
@@ -171,7 +174,7 @@ impl ToolStatus {
 }
 
 /// What a tool call did, from its detail's type (upstream `ToolCallDetail["type"]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolKind {
     Shell,
     Read,
@@ -187,7 +190,7 @@ pub enum ToolKind {
 }
 
 /// The parts of a tool call a timeline row shows (upstream `buildToolCallDisplayModel`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallView {
     pub call_id: String,
     pub name: String,
@@ -211,7 +214,7 @@ pub struct ToolCallView {
 }
 
 /// One value (input or output) of an `unknown` tool detail, as the row shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownValue {
     /// The value's compact JSON, bounded; `None` when there is nothing to show (`{}`).
     pub text: Option<String>,
@@ -220,7 +223,7 @@ pub struct UnknownValue {
 }
 
 /// The input and output of an `unknown` tool detail; `None` stands for JSON `null`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownDetail {
     pub input: Option<UnknownValue>,
     pub output: Option<UnknownValue>,
@@ -239,7 +242,7 @@ impl UnknownDetail {
 }
 
 /// Original display inputs shared by clones of a timeline row.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSource {
     pub(crate) detail: ToolCallDetail,
     pub(crate) json_previews: [Option<String>; 2],
@@ -566,7 +569,7 @@ fn merge_tool_views(
     (view, source.map(Arc::new))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginItem {
     pub id: String,
     pub plugin_id: String,
@@ -710,7 +713,7 @@ pub(crate) fn humanize_tool_name(name: &str) -> String {
 
 /// One chunk folded into a text row: the stream seqs it stands for and the bytes of the row's
 /// body it added.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextPart {
     pub covers: Vec<(u64, u64)>,
     /// Keep a projected chunk's cursor intact if a history read later splits the reply.
@@ -726,7 +729,7 @@ impl TextPart {
 }
 
 /// The daemon's wire epoch and sequence number of one timeline row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelinePosition {
     pub epoch: String,
     /// The stable row anchor (`seqStart`).
@@ -765,7 +768,7 @@ impl TimelinePosition {
     }
 
     /// The lowest and highest seq this row stands for or is anchored at.
-    fn span(&self) -> (u64, u64) {
+    pub(crate) fn span(&self) -> (u64, u64) {
         self.covers.iter().fold(
             (self.seq.min(self.seq_end), self.seq.max(self.seq_end)),
             |(low, high), &(start, end)| (low.min(start).min(end), high.max(start).max(end)),
@@ -799,7 +802,7 @@ fn union_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// One timeline row: a message, a folded run of chunks, a tool call, or a notice.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineEntry {
     pub id: String,
     pub kind: TimelineKind,
@@ -844,7 +847,7 @@ pub struct TimelineEntry {
 }
 
 /// An uploaded image a prompt lists: its name, and where the daemon stored it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageImage {
     pub id: String,
     pub file_name: String,
@@ -1966,6 +1969,15 @@ pub(crate) fn lacks_newest_prompt(rows: &[TimelineEntry]) -> bool {
             .all(|pair| continues_turn(&pair[0], &pair[1]))
 }
 
+/// Whether the oldest loaded row, or the first after a gap, is in the middle of a turn.
+pub(crate) fn lacks_prompt(rows: &[TimelineEntry]) -> bool {
+    let starts_midway = |row: &TimelineEntry| row.position.is_some() && !is_turn_trigger(row);
+    rows.first().is_some_and(starts_midway)
+        || rows
+            .windows(2)
+            .any(|pair| !continues_turn(&pair[0], &pair[1]) && starts_midway(&pair[1]))
+}
+
 /// Upstream `continuesTimelineTurn`: turn ids decide when both rows have one; otherwise a
 /// trigger row starts a new turn.
 fn continues_turn(previous: &TimelineEntry, next: &TimelineEntry) -> bool {
@@ -2101,8 +2113,11 @@ pub(crate) enum Slot {
         run: Range<usize>,
         thinking: bool,
     },
-    /// The footer of the turn these rows make up.
-    Footer(Range<usize>),
+    /// The footer of the turn these rows make up, and when its prompt was sent.
+    Footer {
+        turn: Range<usize>,
+        started_ms: Option<i64>,
+    },
     Running {
         key: String,
         started_ms: Option<i64>,
@@ -2149,7 +2164,9 @@ impl Slot {
                 run: rows.get(run.clone())?,
                 thinking: *thinking,
             },
-            Self::Footer(turn) => StreamItem::Footer(turn_footer(rows.get(turn.clone())?)?),
+            Self::Footer { turn, started_ms } => {
+                StreamItem::Footer(turn_footer(rows.get(turn.clone())?, *started_ms)?)
+            }
             Self::Running { key, started_ms } => StreamItem::Running {
                 key: key.clone(),
                 started_ms: *started_ms,
@@ -2169,7 +2186,7 @@ impl Slot {
                 _ => id(*index).to_owned(),
             },
             Self::Work { run, .. } => format!("work-{}", id(run.start)),
-            Self::Footer(turn) => format!("turn-footer-{}", id(turn.end.saturating_sub(1))),
+            Self::Footer { turn, .. } => format!("turn-footer-{}", id(turn.end.saturating_sub(1))),
             Self::Summary { key, .. } | Self::Running { key, .. } => key.clone(),
         }
     }
@@ -2183,7 +2200,7 @@ impl Slot {
                 _ => Shape::Other,
             },
             Self::Work { .. } | Self::Summary { .. } => Shape::Work,
-            Self::Footer(_) | Self::Running { .. } => Shape::Other,
+            Self::Footer { .. } | Self::Running { .. } => Shape::Other,
         }
     }
 
@@ -2203,7 +2220,7 @@ impl Slot {
             Self::Work { run: rows, .. } | Self::Summary { folded: rows, .. } => {
                 rows.contains(&index)
             }
-            Self::Footer(_) | Self::Running { .. } => false,
+            Self::Footer { .. } | Self::Running { .. } => false,
         }
     }
 }
@@ -2246,28 +2263,33 @@ fn foldable(row: &TimelineEntry) -> bool {
     !is_turn_trigger(row) && row.marker.is_none()
 }
 
-/// A partial page without the prompt cannot provide a stable disclosure host.
-fn turn_details(turn: &[TimelineEntry], last: Option<usize>) -> Option<&[TimelineEntry]> {
+/// The rows a folded turn hides. Its first loaded row hosts the summary, or is hidden too when
+/// the prompt before it is only known from the index (`indexed`).
+fn turn_details(
+    turn: &[TimelineEntry],
+    last: Option<usize>,
+    indexed: bool,
+) -> Option<Range<usize>> {
     let host = turn.first()?;
-    if !is_turn_trigger(host) || host.kind == TimelineKind::System {
+    if !indexed && (!is_turn_trigger(host) || host.kind == TimelineKind::System) {
         return None;
     }
+    let from = usize::from(!indexed);
     let mut end = last?;
     // A single reply may span several rendered cards.
-    while end > 1
+    while end > from
         && turn[end].message_id.is_some()
         && turn[end - 1].kind == TimelineKind::Assistant
         && turn[end - 1].message_id == turn[end].message_id
     {
         end -= 1;
     }
-    let details = turn.get(1..end)?;
-    details
+    turn.get(from..end)?
         .iter()
         .any(|row| {
             foldable(row) && matches!(row.kind, TimelineKind::Tool | TimelineKind::Assistant)
         })
-        .then_some(details)
+        .then_some(from..end)
 }
 
 pub(crate) fn turn_summary(lang: Lang, details: &[TimelineEntry]) -> String {
@@ -2291,15 +2313,24 @@ pub(crate) fn present_with_reasoning<'a>(
     mode: TurnDisplayMode,
     expanded_rows: &BTreeSet<String>,
 ) -> Vec<StreamItem<'a>> {
-    present_slots(rows, turn_open, auto_expand_reasoning, mode, expanded_rows)
-        .iter()
-        .filter_map(|slot| slot.item(rows))
-        .collect()
+    present_slots(
+        rows,
+        &[],
+        turn_open,
+        auto_expand_reasoning,
+        mode,
+        expanded_rows,
+    )
+    .iter()
+    .filter_map(|slot| slot.item(rows))
+    .collect()
 }
 
-/// Where each thing the timeline draws sits in `rows` (see [`present`]).
+/// Where each thing the timeline draws sits in `rows` (see [`present`]). `prompts` is the host's
+/// index of them, for turns whose prompt is not among the loaded rows.
 pub(crate) fn present_slots(
     rows: &[TimelineEntry],
+    prompts: &[AgentTimelinePrompt],
     turn_open: bool,
     auto_expand_reasoning: bool,
     mode: TurnDisplayMode,
@@ -2333,8 +2364,9 @@ pub(crate) fn present_slots(
         let last_assistant = turn
             .iter()
             .rposition(|row| row.kind == TimelineKind::Assistant && row.tool.is_none());
+        let indexed = indexed_start_ms(turn, start.checked_sub(1).map(|at| &rows[at]), prompts);
         let details = if !open && mode == TurnDisplayMode::CollapseTurns {
-            turn_details(turn, last_assistant)
+            turn_details(turn, last_assistant, indexed.is_some())
         } else {
             None
         };
@@ -2342,9 +2374,7 @@ pub(crate) fn present_slots(
         // The run of calls and thoughts being gathered: always contiguous rows.
         let mut work: Option<Range<usize>> = None;
         for (index, row) in turn.iter().enumerate() {
-            if index == 1
-                && let Some(folded) = details
-            {
+            if let Some(folded) = details.as_ref().filter(|rows| rows.start == index) {
                 let key = format!(
                     "turn-summary-{}",
                     turn[0].turn_id.as_ref().unwrap_or(&turn[0].id)
@@ -2352,17 +2382,17 @@ pub(crate) fn present_slots(
                 expanded = expanded_rows.contains(&key);
                 slots.push(Slot::Summary {
                     key,
-                    folded: start + 1..start + 1 + folded.len(),
+                    folded: start + folded.start..start + folded.end,
                     expanded,
                 });
             }
-            let nested = details.is_some_and(|rows| index > 0 && index <= rows.len());
+            let nested = details.as_ref().is_some_and(|rows| rows.contains(&index));
             if nested && !expanded && foldable(row) {
                 continue;
             }
             if mode != TurnDisplayMode::All
                 && !nested
-                && !(index == 0 && details.is_some())
+                && details.as_ref().is_none_or(|rows| index >= rows.start)
                 && is_work(row, auto_expand_reasoning)
             {
                 let at = start + index;
@@ -2396,7 +2426,10 @@ pub(crate) fn present_slots(
             slots.push(Slot::Work { run, thinking });
         }
         if footer {
-            slots.push(Slot::Footer(range));
+            slots.push(Slot::Footer {
+                started_ms: turn_started_ms(turn).or(indexed),
+                turn: range,
+            });
         }
     }
     if running {
@@ -2414,6 +2447,34 @@ fn turn_started_ms(turn: &[TimelineEntry]) -> Option<i64> {
         .filter(|row| is_turn_trigger(row))
         .and_then(|row| row.timestamp.as_deref())
         .and_then(iso_millis)
+}
+
+/// When the prompt of a turn whose start is not loaded was sent, as the host's index of prompts
+/// has it. `previous` is the loaded row before the turn.
+fn indexed_start_ms(
+    turn: &[TimelineEntry],
+    previous: Option<&TimelineEntry>,
+    prompts: &[AgentTimelinePrompt],
+) -> Option<i64> {
+    let first = turn.first().filter(|row| !is_turn_trigger(row))?;
+    let position = first.position.as_ref()?;
+    let loaded = match previous {
+        Some(row) => row.position.as_ref()?.seq_end + 1,
+        None => 0,
+    };
+    let end = prompts.partition_point(|prompt| prompt.seq < position.seq);
+    let start = prompts.partition_point(|prompt| prompt.seq < loaded);
+    let missing = prompts.get(start..end)?;
+    let nearest = missing.last()?;
+    let prompt = if first.turn_id.is_some() && nearest.turn_id.is_some() {
+        // A turn that something else started has no prompt; one steered midway has several.
+        missing
+            .iter()
+            .find(|prompt| prompt.turn_id == first.turn_id)?
+    } else {
+        nearest
+    };
+    iso_millis(&prompt.timestamp)
 }
 
 /// Whether [`turn_footer`] has anything to show for `turn`, without gathering its text.
@@ -2437,7 +2498,7 @@ fn has_footer(turn: &[TimelineEntry]) -> bool {
 /// The footer of a finished turn (upstream `closeTurn`): its reply to copy and how long it
 /// worked, from the prompt to its last row. `None` when the turn has neither a reply nor tool
 /// work, or nothing to show.
-fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
+fn turn_footer(turn: &[TimelineEntry], started: Option<i64>) -> Option<TurnFooter> {
     let last = turn.last()?;
     let anchor = &turn[footer_anchor(turn)?];
     let reply = (anchor.kind == TimelineKind::Assistant).then_some(anchor);
@@ -2468,7 +2529,6 @@ fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
         .map(|row| row.body.as_str())
         .filter(|body| !body.trim().is_empty())
         .collect();
-    let started = turn_started_ms(turn);
     let finished = last.timestamp.as_deref().and_then(iso_millis);
     let duration = started
         .zip(finished)
@@ -2799,7 +2859,7 @@ mod tests {
             chunk(7, TimelineKind::Assistant, "lo", Some("a")),
         );
         assert_eq!(bodies(&rows), ["Hello"]);
-        let footer = turn_footer(&rows).expect("a reply footer");
+        let footer = turn_footer(&rows, turn_started_ms(&rows)).expect("a reply footer");
         assert_eq!(footer.metrics, metrics());
         assert_eq!(
             footer.boundary_cursor,
@@ -2813,7 +2873,7 @@ mod tests {
         apply_live_row(&mut rows, chunk(8, TimelineKind::Assistant, "!", None));
         assert_eq!(bodies(&rows), ["Hello!"]);
         assert_eq!(rows[0].position.as_ref().expect("position").seq, 5);
-        let footer = turn_footer(&rows).expect("a reply footer");
+        let footer = turn_footer(&rows, turn_started_ms(&rows)).expect("a reply footer");
         assert_eq!(footer.metrics, metrics());
         assert_eq!(footer.boundary_cursor.expect("a cursor").seq, 8);
     }
@@ -2844,7 +2904,12 @@ mod tests {
             vec![chunk(3, TimelineKind::Assistant, "C", None)],
         );
         assert_eq!(bodies(&rows), ["abC"]);
-        assert_eq!(turn_footer(&rows).expect("a footer").metrics, metrics());
+        assert_eq!(
+            turn_footer(&rows, turn_started_ms(&rows))
+                .expect("a footer")
+                .metrics,
+            metrics()
+        );
         let mut read = chunk(1, TimelineKind::Assistant, "abC", None);
         let at = read.position.as_mut().expect("a sequenced row");
         at.seq_end = 3;
@@ -2852,7 +2917,7 @@ mod tests {
         retain_after(&mut rows, Some("epoch-a"), None);
         merge_history(&mut rows, vec![read]);
         assert_eq!(bodies(&rows), ["abC"]);
-        let footer = turn_footer(&rows).expect("a reply footer");
+        let footer = turn_footer(&rows, turn_started_ms(&rows)).expect("a reply footer");
         assert_eq!(footer.metrics, metrics());
         assert_eq!(footer.boundary_cursor.expect("a cursor").seq, 3);
         assert_eq!(footer.boundary_message_id.as_deref(), Some("m"));
@@ -2865,7 +2930,7 @@ mod tests {
         live.turn_metrics = metrics();
         apply_live_row(&mut rows, live);
         assert_eq!(bodies(&rows), ["Hello"]);
-        let footer = turn_footer(&rows).expect("a reply footer");
+        let footer = turn_footer(&rows, turn_started_ms(&rows)).expect("a reply footer");
         assert_eq!(footer.metrics, metrics());
         assert_eq!(footer.boundary_message_id.as_deref(), Some("m"));
     }
@@ -2937,7 +3002,7 @@ mod tests {
         apply_live_row(&mut rows, done);
         merge_history(&mut rows, vec![start]);
         assert_eq!(rows.len(), 1);
-        let footer = turn_footer(&rows).expect("a stats-only footer");
+        let footer = turn_footer(&rows, turn_started_ms(&rows)).expect("a stats-only footer");
         assert_eq!(footer.metrics, metrics());
         assert!(footer.boundary_cursor.is_none());
         assert!(footer.boundary_message_id.is_none());
@@ -2947,7 +3012,8 @@ mod tests {
         let mut reply = chunk(3, TimelineKind::Assistant, "Ready", Some("m"));
         reply.turn_id = None;
         merge_history(&mut rows, vec![reply]);
-        let footer = turn_footer(&rows).expect("the late reply now hosts the metrics");
+        let footer = turn_footer(&rows, turn_started_ms(&rows))
+            .expect("the late reply now hosts the metrics");
         assert_eq!(footer.boundary_message_id.as_deref(), Some("m"));
         assert_eq!(footer.metrics, metrics());
     }
@@ -3054,6 +3120,62 @@ mod tests {
                 sizes
             );
         }
+    }
+
+    #[test]
+    fn a_turn_loaded_midway_takes_its_start_from_the_prompt_index() {
+        let at = |seq: u64, minute: u32, turn: &str, kind, body: &str| TimelineEntry {
+            timestamp: Some(format!("2026-01-01T00:{minute:02}:00Z")),
+            turn_id: Some(turn.into()),
+            ..chunk(seq, kind, body, Some(&format!("m{seq}")))
+        };
+        let prompt = |seq, minute: u32, turn: Option<&str>| AgentTimelinePrompt {
+            seq,
+            timestamp: format!("2026-01-01T00:{minute:02}:00Z"),
+            preview: String::new(),
+            turn_id: turn.map(str::to_owned),
+        };
+        let rows = [
+            at(7, 8, "a", TimelineKind::Assistant, "progress"),
+            at(9, 10, "a", TimelineKind::Assistant, "answer"),
+        ];
+        let shown = |prompts: &[AgentTimelinePrompt]| {
+            let slots = present_slots(
+                &rows,
+                prompts,
+                false,
+                false,
+                TurnDisplayMode::CollapseTurns,
+                &BTreeSet::new(),
+            );
+            let folded = slots.iter().find_map(|slot| match slot {
+                Slot::Summary { folded, .. } => Some(folded.clone()),
+                _ => None,
+            });
+            let duration = slots.iter().find_map(|slot| match slot.item(&rows) {
+                Some(StreamItem::Footer(footer)) => footer.duration,
+                _ => None,
+            });
+            (folded, duration)
+        };
+        let minutes = |minutes: i64| Some(format_duration(minutes * 60_000));
+        assert!(lacks_prompt(&rows));
+        assert_eq!(shown(&[]), (None, None));
+        // A prompt sent while the turn ran does not restart it.
+        let steered = [
+            prompt(1, 1, Some("z")),
+            prompt(2, 2, Some("a")),
+            prompt(5, 6, Some("a")),
+            prompt(12, 20, Some("b")),
+        ];
+        assert_eq!(shown(&steered), (Some(0..1), minutes(8)));
+        // Something other than a prompt started this turn.
+        assert_eq!(shown(&steered[..1]), (None, None));
+        // An upstream host does not say which turn a prompt belongs to.
+        assert_eq!(
+            shown(&[prompt(1, 1, None), prompt(5, 6, None)]),
+            (Some(0..1), minutes(4))
+        );
     }
 
     #[test]
@@ -3525,9 +3647,9 @@ mod tests {
     #[test]
     fn completion_alone_keeps_the_footer_when_the_prompt_is_outside_history() {
         let mut work = tool(3, "call", ToolStatus::Completed, None);
-        assert!(turn_footer(std::slice::from_ref(&work)).is_none());
+        assert!(turn_footer(std::slice::from_ref(&work), None).is_none());
         work.timestamp = Some("2026-12-11T09:42:00Z".to_owned());
-        let footer = turn_footer(&[work]).expect("completion time");
+        let footer = turn_footer(&[work], None).expect("completion time");
         assert_eq!(footer.duration, None);
         assert_eq!(footer.completed_ms, iso_millis("2026-12-11T09:42:00Z"));
     }

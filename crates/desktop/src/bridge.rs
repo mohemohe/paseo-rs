@@ -72,6 +72,7 @@ use crate::timeline::{
     self, MessageImage, NoticeLevel, TimelineMarker, ToolCallView, ToolKind, ToolStatus,
     UnknownDetail, UnknownValue,
 };
+use crate::timeline_cache::{self, SavedTimeline};
 use paseo_protocol::usage::UsageReportEntry;
 
 mod host_devices;
@@ -987,6 +988,11 @@ pub enum BridgeCommand {
     RetryTimeline {
         agent_id: String,
     },
+    /// Keep the end of a timeline of `server_id` for the next start of the app.
+    SaveTimeline {
+        server_id: String,
+        timeline: Box<SavedTimeline>,
+    },
     /// No agent is selected any more; its timeline subscription is dropped.
     DeselectAgent,
     /// Send a text-only prompt to an existing agent under a fresh message id. A shorthand for
@@ -1355,6 +1361,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::FetchTimelineWindow { .. } => formatter.write_str("FetchTimelineWindow"),
             Self::SearchTimeline { .. } => formatter.write_str("SearchTimeline"),
             Self::ListTimelinePrompts { .. } => formatter.write_str("ListTimelinePrompts"),
+            Self::SaveTimeline { .. } => formatter.write_str("SaveTimeline"),
             Self::RetryTimeline { agent_id } => formatter
                 .debug_tuple("RetryTimeline")
                 .field(agent_id)
@@ -3200,6 +3207,8 @@ pub enum BridgeEvent {
         request_id: u64,
         result: Option<AgentTimelineListPromptsResponsePayload>,
     },
+    /// The rows an earlier run of the app saved, shown until the host's are read.
+    AgentTimelineSaved(Box<SavedTimeline>),
     AgentTimelineLoading {
         agent_id: String,
     },
@@ -3922,9 +3931,44 @@ struct DirectoryState {
     project_baseline_needed: bool,
     /// The project list last handed to the UI.
     shown_projects: Option<Vec<ProjectInfo>>,
+    /// Where the timelines last shown of this host are kept.
+    saved_timelines: Option<PathBuf>,
 }
 
 impl DirectoryState {
+    /// Shows the saved rows of the agents in view that none were shown of yet. Their history is
+    /// then read forward from where the rows end.
+    fn restore_timelines(
+        &mut self,
+        viewed: &ViewedAgents,
+        events: &Sender<BridgeEvent>,
+        waker: &BridgeWaker,
+    ) {
+        let Some(folder) = self.saved_timelines.as_deref().filter(|_| self.ready()) else {
+            return;
+        };
+        for id in &viewed.visible {
+            if !self.agents.contains_key(id) || !self.shown.restored.insert(id.clone()) {
+                continue;
+            }
+            if self.shown.epochs.contains_key(id) || self.shown.generation(id) != 0 {
+                continue;
+            }
+            let Some(saved) = timeline_cache::load(folder, id) else {
+                continue;
+            };
+            let epoch = saved.start_cursor.epoch.clone();
+            self.shown.epochs.insert(id.clone(), epoch);
+            self.shown.ends.insert(id.clone(), saved.end);
+            self.shown.pin_catch_up(id, Some(saved.end));
+            emit(
+                events,
+                waker,
+                BridgeEvent::AgentTimelineSaved(Box::new(saved)),
+            );
+        }
+    }
+
     fn remove_project(&mut self, id: &str) -> bool {
         self.projects.rows.remove(id);
         let before = self.workspaces.len();
@@ -3967,6 +4011,7 @@ impl DirectoryState {
             pending_projects: Vec::new(),
             project_baseline_needed: false,
             shown_projects: None,
+            saved_timelines: None,
         }
     }
 
@@ -4740,6 +4785,8 @@ struct ShownTimelines {
     /// drops the timeline of an agent that leaves the list (or moves to another workspace), so
     /// the bridge forgets its shown rows too.
     listed: HashMap<String, String>,
+    /// Agents whose saved rows were looked for.
+    restored: BTreeSet<String>,
 }
 
 enum RewindAction {
@@ -5033,6 +5080,16 @@ enum TimelineCommand {
     ),
     Older(OlderRequest),
     Window(OlderRequest),
+    Search {
+        agent_id: String,
+        request_id: u64,
+        query: String,
+        cursor: Option<u64>,
+    },
+    Prompts {
+        agent_id: String,
+        request_id: u64,
+    },
     Agent {
         agent_id: String,
         /// The agent's [`ShownTimelines::generation`] when the fetch was requested.
@@ -5070,16 +5127,6 @@ pub(crate) enum ControlCommand {
         invocation: RpcInvocation,
         events: RpcEventSink,
         cancel: tokio::sync::oneshot::Receiver<()>,
-    },
-    SearchTimeline {
-        agent_id: String,
-        request_id: u64,
-        query: String,
-        cursor: Option<u64>,
-    },
-    ListTimelinePrompts {
-        agent_id: String,
-        request_id: u64,
     },
     FetchProviders {
         generation: u64,
@@ -6195,6 +6242,7 @@ fn drain_disconnected_commands(
                 BridgeCommand::BrowserAutomationResponse(_)
                 | BridgeCommand::WatchFiles(_)
                 | BridgeCommand::File(_)
+                | BridgeCommand::SaveTimeline { .. }
                 | BridgeCommand::ExplorerChangesUnsubscribe { .. },
             ) => {}
             Ok(BridgeCommand::Schedule(server_id, request)) => {
@@ -7995,6 +8043,7 @@ async fn run_connected(
         .as_ref()
         .and_then(|caps| caps.pull_request_writes.clone());
     directory.server_id = events_client.server_info().server_id.as_str().to_owned();
+    directory.saved_timelines = Some(timeline_cache::directory(&home, &directory.server_id));
     let _ = emit(
         events,
         waker,
@@ -9277,7 +9326,7 @@ async fn run_connected(
                                     });
                                 }
                                 Ok(BridgeCommand::SearchTimeline { agent_id, query, cursor, request_id }) => {
-                                    if control_commands.try_send(ControlCommand::SearchTimeline {
+                                    if timeline_commands.try_send(TimelineCommand::Search {
                                         agent_id: agent_id.clone(), request_id, query, cursor,
                                     }).is_err() {
                                         emit(events, waker, BridgeEvent::TimelineSearchFinished {
@@ -9286,7 +9335,7 @@ async fn run_connected(
                                     }
                                 }
                                 Ok(BridgeCommand::ListTimelinePrompts { agent_id, request_id }) => {
-                                    if control_commands.try_send(ControlCommand::ListTimelinePrompts {
+                                    if timeline_commands.try_send(TimelineCommand::Prompts {
                                         agent_id: agent_id.clone(), request_id,
                                     }).is_err() {
                                         emit(events, waker, BridgeEvent::TimelinePromptsFinished {
@@ -9304,6 +9353,13 @@ async fn run_connected(
                                         older_reads.insert(agent_id, request);
                                     } else {
                                         emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: Some(request_id) });
+                                    }
+                                }
+                                Ok(BridgeCommand::SaveTimeline { server_id, timeline }) => {
+                                    if server_id == directory.server_id
+                                        && let Some(folder) = directory.saved_timelines.clone()
+                                    {
+                                        tokio::task::spawn_blocking(move || timeline_cache::save(&folder, &timeline));
                                     }
                                 }
                                 Ok(BridgeCommand::RetryTimeline { agent_id }) => {
@@ -9326,6 +9382,8 @@ async fn run_connected(
                                     {
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                     }
+                                    // The host can then say that the saved rows are current.
+                                    directory.restore_timelines(viewed, events, waker);
                                     if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, viewed)
                                         && let Err(error) = events_client.send(message).await
                                     {
@@ -10868,6 +10926,7 @@ impl LiveSubscriptions {
         if !directory.ready() {
             return;
         }
+        directory.restore_timelines(viewed, events, waker);
         // Give the focused pane the first slot on the timeline connection.
         for id in viewed.focused.iter().chain(
             viewed
@@ -11722,6 +11781,35 @@ async fn timeline_loop(
                 let result = navigation::fetch_window(&lang, &mut client, &request).await;
                 vec![ControlEvent::Window(request, result)]
             }
+            TimelineCommand::Search {
+                agent_id,
+                request_id,
+                query,
+                cursor,
+            } => {
+                let result =
+                    navigation::search(&lang, &mut client, &agent_id, &query, cursor).await;
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::TimelineSearchFinished {
+                        agent_id,
+                        request_id,
+                        result,
+                    },
+                ))]
+            }
+            TimelineCommand::Prompts {
+                agent_id,
+                request_id,
+            } => {
+                let result = navigation::prompts(&mut client, &agent_id).await;
+                vec![ControlEvent::Emit(Box::new(
+                    BridgeEvent::TimelinePromptsFinished {
+                        agent_id,
+                        request_id,
+                        result,
+                    },
+                ))]
+            }
             TimelineCommand::Archived(agent_id, before, reply) => {
                 let result = match before {
                     Some(cursor) => {
@@ -11854,34 +11942,6 @@ async fn control_loop(
                     }
                 }
                 Vec::new()
-            }
-            ControlCommand::SearchTimeline {
-                agent_id,
-                request_id,
-                query,
-                cursor,
-            } => {
-                let result = navigation::search(lang, &mut client, &agent_id, &query, cursor).await;
-                vec![ControlEvent::Emit(Box::new(
-                    BridgeEvent::TimelineSearchFinished {
-                        agent_id,
-                        request_id,
-                        result,
-                    },
-                ))]
-            }
-            ControlCommand::ListTimelinePrompts {
-                agent_id,
-                request_id,
-            } => {
-                let result = navigation::prompts(&mut client, &agent_id).await;
-                vec![ControlEvent::Emit(Box::new(
-                    BridgeEvent::TimelinePromptsFinished {
-                        agent_id,
-                        request_id,
-                        result,
-                    },
-                ))]
             }
             ControlCommand::ImportSession {
                 generation,
@@ -14950,6 +15010,9 @@ fn emit_directory(
     for agent_id in directory.shown.relist(&workspaces) {
         directory.seen_stream_positions.remove(&agent_id);
         directory.pending_timeline.remove(&agent_id);
+        if let Some(folder) = &directory.saved_timelines {
+            timeline_cache::forget(folder, &agent_id);
+        }
     }
     emit_schedule_agents(directory, events, waker)
         && emit(events, waker, BridgeEvent::Directory { workspaces })

@@ -72,6 +72,7 @@ impl AgentService {
                             seq: u64::try_from(entry.row.seq).ok()?,
                             timestamp: entry.row.timestamp.clone(),
                             preview: prompt_preview(entry.row.item.get("text")?.as_str()?),
+                            turn_id: entry.row.turn_id.clone(),
                         })
                     })
                     .collect::<Vec<_>>())

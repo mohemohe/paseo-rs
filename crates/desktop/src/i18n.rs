@@ -1253,6 +1253,7 @@ static EN: &[(&str, &str)] = &[
     ("メッセージはすでに送信中です", "The message is already being sent"),
     ("メッセージをコピー", "Copy message"),
     ("メッセージをフォーク", "Fork chat from here"),
+    ("メッセージを更新中", "Updating messages"),
     ("メッセージを送信", "Send message"),
     ("メッセージを送信するまでキューは一時停止します", "Queue paused until you send a message"),
     ("メッセージキュー", "Message queue"),

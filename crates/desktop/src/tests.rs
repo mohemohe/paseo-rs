@@ -1052,6 +1052,88 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
 }
 
 #[test]
+fn saved_rows_are_drawn_until_the_host_is_read_and_changes_are_saved_again() {
+    let mut state = live_agent_state();
+    state.live_mode = true;
+    let id = "agent-claude";
+    state.active_host = Some("srv".into());
+    state.agent_by_id_mut(id).unwrap().timeline.clear();
+    let (commands, sent) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_events = Some(received);
+    let mut rt = runtime(state);
+    let mut rows = daemon_rows("a", 3..=5);
+    rows[2].streaming = true;
+    let start = paseo_protocol::AgentTimelineCursor {
+        epoch: "a".into(),
+        seq: 3,
+    };
+    let saved = crate::timeline_cache::SavedTimeline {
+        active_segment_start_seq: Some(4),
+        ..crate::timeline_cache::SavedTimeline::new(id, &rows, &start, true)
+    };
+    let send = |rt: &mut Runtime<State>, event| {
+        events.send(event).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.0);
+    };
+    let saves = || {
+        sent.try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::SaveTimeline {
+                    server_id,
+                    timeline,
+                } => Some((server_id, timeline.end, timeline.active_segment_start_seq)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    send(&mut rt, BridgeEvent::AgentTimelineSaved(Box::new(saved)));
+    send(
+        &mut rt,
+        BridgeEvent::AgentTimelineLoading {
+            agent_id: id.into(),
+        },
+    );
+    assert_eq!(agent_timeline_seqs(&rt.state), [3, 4, 5]);
+    assert!(!rt.state.selected_agent().unwrap().timeline[2].streaming);
+    assert!(rt.find("timeline-sync-status").is_some());
+    assert!(rt.find("agent-initial-fill").is_none());
+    send(
+        &mut rt,
+        BridgeEvent::AgentTimelineHistory {
+            epoch: Some("a".into()),
+            retirements: vec![],
+            active_segment_start_seq: None,
+            agent_id: id.into(),
+            entries: daemon_rows("a", 6..=7),
+            start_cursor: Some(paseo_protocol::AgentTimelineCursor {
+                epoch: "a".into(),
+                seq: 6,
+            }),
+            has_older: true,
+            older_request: None,
+        },
+    );
+    assert!(rt.find("timeline-sync-status").is_none());
+    assert_eq!(agent_timeline_seqs(&rt.state), [3, 4, 5, 6, 7]);
+    let page = &rt.state.timeline_pages[id];
+    assert_eq!(
+        (page.start_cursor.clone(), page.has_older),
+        (Some(start), true)
+    );
+    assert!(saves().is_empty(), "a change is saved a moment later");
+    std::thread::sleep(std::time::Duration::from_millis(1_050));
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    assert_eq!(saves(), [("srv".to_owned(), 7, Some(4))]);
+}
+
+#[test]
 fn rewind_filters_late_history_and_live_rows_without_losing_local_or_updated_rows() {
     let mut state = live_agent_state();
     let agent = "agent-claude";

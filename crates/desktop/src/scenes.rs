@@ -1836,6 +1836,7 @@ fn timeline_outline_scene(state: &mut State) {
         .map(|seq| paseo_protocol::AgentTimelinePrompt {
             seq,
             timestamp: String::new(),
+            turn_id: None,
             preview: if seq == 2 {
                 "ブックマークの検索条件にアカウントと日付のフィルタを追加してください。".into()
             } else {

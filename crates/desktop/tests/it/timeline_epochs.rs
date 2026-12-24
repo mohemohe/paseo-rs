@@ -645,6 +645,23 @@ fn write_fake_claude_config(home: &TempDir, fake_claude: &Path) {
         .expect("write fake Claude daemon config");
 }
 
+fn spawn_bridge(home: &Path, request_timeout: Duration) -> BridgeHandle {
+    bridge::spawn(
+        BridgeOptions {
+            daemon_launcher: offline_daemon::launcher(),
+            home: home.to_path_buf(),
+            auto_start_daemon: false,
+            connect_timeout: request_timeout,
+            reconnect_initial: Duration::from_millis(50),
+            reconnect_max: Duration::from_millis(200),
+            daemon_shutdown_timeout: Duration::from_secs(1),
+            usage_reports: true,
+        },
+        Arc::new(|| {}),
+    )
+    .expect("bridge thread should start")
+}
+
 pub(super) struct Harness {
     pub(super) daemon: DaemonHandle,
     pub(super) relay: Relay,
@@ -673,20 +690,7 @@ impl Harness {
             Some(u64::from(std::process::id())),
         )
         .expect("publish the relay as the bridge home's daemon");
-        let bridge = bridge::spawn(
-            BridgeOptions {
-                daemon_launcher: offline_daemon::launcher(),
-                home: bridge_home.path().to_path_buf(),
-                auto_start_daemon: false,
-                connect_timeout: request_timeout,
-                reconnect_initial: Duration::from_millis(50),
-                reconnect_max: Duration::from_millis(200),
-                daemon_shutdown_timeout: Duration::from_secs(1),
-                usage_reports: true,
-            },
-            Arc::new(|| {}),
-        )
-        .expect("bridge thread should start");
+        let bridge = spawn_bridge(bridge_home.path(), request_timeout);
         let harness = Self {
             daemon,
             relay,
@@ -1293,6 +1297,84 @@ async fn reselect_after_host_grew(
     events.extend(resets.into_inner());
     events.push(history);
     (agent_id, events)
+}
+
+/// The rows shown before the app was closed are drawn at once, and only what the host appended
+/// since is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_rows_are_shown_after_a_restart_while_the_newer_ones_are_read() {
+    use paseo_desktop::timeline_cache::{self, SavedTimeline};
+
+    let fake = fake_claude::find().expect("fake Claude");
+    let mut harness = Harness::start(&fake, false, Duration::from_secs(2)).await;
+    let agent_id = harness.create_agent().await;
+    let host = |last| {
+        Some(HostTimeline {
+            epoch: "epoch-a".to_owned(),
+            first: 1,
+            last,
+        })
+    };
+    harness.relay.edit(|script| script.host = host(50));
+    let select = BridgeCommand::SelectAgent {
+        agent_id: agent_id.clone(),
+    };
+    harness.command(select.clone());
+    let shown = harness.wait_for("the first history", |event| {
+        assert!(!matches!(event, BridgeEvent::AgentTimelineSaved(_)));
+        history_ids(event, &agent_id).is_some()
+    });
+    let BridgeEvent::AgentTimelineHistory {
+        entries,
+        start_cursor: Some(start),
+        ..
+    } = shown
+    else {
+        panic!("the first page has a start cursor")
+    };
+    let saved = SavedTimeline::new(&agent_id, &entries, &start, true);
+    let server_id = std::fs::read_to_string(harness._daemon_home.path().join("server-id"))
+        .expect("server id")
+        .trim()
+        .to_owned();
+    let folder = timeline_cache::directory(harness._bridge_home.path(), &server_id);
+    harness.command(BridgeCommand::SaveTimeline {
+        server_id,
+        timeline: Box::new(saved.clone()),
+    });
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while std::fs::read_dir(&folder).map_or(0, Iterator::count) != 1 {
+        assert!(Instant::now() < deadline, "the timeline was not saved");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(harness.bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT));
+    harness.relay.edit(|script| {
+        script.host = host(53);
+        script.answered.clear();
+    });
+    harness.bridge = spawn_bridge(harness._bridge_home.path(), Duration::from_secs(2));
+    harness.wait_for("the agent in the directory", |event| {
+        matches!(event, BridgeEvent::Directory { workspaces } if workspaces
+            .iter()
+            .any(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id)))
+    });
+    harness.command(select);
+    let drawn = harness.wait_for("the saved rows", |event| {
+        assert!(history_ids(event, &agent_id).is_none());
+        matches!(event, BridgeEvent::AgentTimelineSaved(_))
+    });
+    assert_eq!(drawn, BridgeEvent::AgentTimelineSaved(Box::new(saved)));
+    let newer = harness.wait_for("the newer rows", |event| {
+        assert!(!is_reset(event, &agent_id));
+        history_ids(event, &agent_id).is_some()
+    });
+    assert_eq!(history_seqs(&newer, &agent_id), Some(vec![51, 52, 53]));
+    harness.relay.edit(|script| {
+        assert_eq!(script.answered, [("after".to_owned(), Some(50))]);
+    });
+
+    harness.shutdown().await;
 }
 
 /// Rows the host appended while the agent was unselected are read forward from the end of the

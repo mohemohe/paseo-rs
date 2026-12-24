@@ -30,8 +30,8 @@ use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::sidebar_model::iso_millis;
 use crate::state::{
-    AgentSession, ComposerDraftKey, State, TimelineEntry, TimelineKind, TimelineLoad,
-    TimelineViewport, toggle_standalone_tool_row, toggle_timeline_row,
+    AgentSession, ComposerDraftKey, ConnectionStatus, State, TimelineEntry, TimelineKind,
+    TimelineLoad, TimelineViewport, toggle_standalone_tool_row, toggle_timeline_row,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::timeline::{
@@ -283,6 +283,17 @@ pub(crate) fn session_content(
                 )),
         );
     }
+    let connected = matches!(state.connection, ConnectionStatus::Connected { .. });
+    if state.live_mode && page.is_some() && !agent.timeline.is_empty() {
+        let label = match status {
+            _ if !connected => Some(tr(lang, "再接続中")),
+            TimelineLoad::Loading => Some(tr(lang, "メッセージを更新中")),
+            _ => None,
+        };
+        if let Some(label) = label {
+            viewport.push_child(sync_status(&session, label, t));
+        }
+    }
     if page.is_some_and(|page| page.away) {
         viewport.push_child(
             el().key(session.key("scroll-to-bottom-button"))
@@ -354,6 +365,33 @@ pub(crate) fn remote_permission_cards(
 
 pub(crate) fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
     spinner(key, label, 16.0, t)
+}
+
+/// Upstream `TOAST_FADE_CONFIG`. A quick read barely shows it.
+const FADE_IN: &[rune::Beat] = &[rune::Beat::new(0.0).opacity(0.0), rune::Beat::new(0.14)];
+
+/// Upstream `TimelineSyncStatus`: the shown rows are not known to be current yet.
+fn sync_status(session: &SessionPane<'_>, label: &'static str, t: &Theme) -> El {
+    row()
+        .key(session.key("timeline-sync-status"))
+        .pin(Some(0.0), Some(12.0), Some(0.0), None)
+        .center()
+        .sequence(rune::Sequence::new(FADE_IN))
+        .child(
+            crate::sidebar_archive::toast_card(t)
+                .role("status")
+                .label(label)
+                .px(14.0)
+                .py(10.0)
+                .gap(8.0)
+                .child(spinner(
+                    session.key("timeline-sync-spinner"),
+                    label,
+                    18.0,
+                    t,
+                ))
+                .child(text(label).font(type_scale::base()).color(t.foreground)),
+        )
 }
 
 fn spinner(key: String, label: &'static str, size: f32, t: &Theme) -> El {
@@ -447,6 +485,7 @@ fn timeline_entries(
         Some(child) => (
             timeline::present_slots(
                 rows,
+                &[],
                 child.status.eq_ignore_ascii_case("running"),
                 state.settings.auto_expand_reasoning,
                 state.settings.turn_display_mode,
@@ -457,6 +496,11 @@ fn timeline_entries(
         None => (
             timeline::present_slots(
                 rows,
+                if session.remote {
+                    &[]
+                } else {
+                    state.prompt_index(&agent.id)
+                },
                 agent.turn_running(),
                 state.settings.auto_expand_reasoning,
                 state.settings.turn_display_mode,

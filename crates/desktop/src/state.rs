@@ -2209,6 +2209,9 @@ pub(crate) struct TimelinePage {
     pub prompts: Vec<paseo_protocol::AgentTimelinePrompt>,
     pub outline: crate::view::session::outline::Outline,
     prompt_request: Option<u64>,
+    /// The rows changed since they were last saved.
+    unsaved: bool,
+    save_at: Option<std::time::Instant>,
     retained: Vec<navigation::Window>,
     jump: Option<navigation::Jump>,
     retention: timeline::Retention,
@@ -5570,8 +5573,8 @@ impl State {
         changed
     }
 
-    /// Whether to go on reading the newest turn: its prompt tells how long it worked and what to
-    /// fold. The newest page is shown first and may hold only the turn's end.
+    /// Whether to go on reading the newest turn, whose replies its footer copies. The newest page
+    /// is shown first and may hold only the turn's end.
     fn completes_turn(&self, agent_id: &str) -> bool {
         self.agent_by_id(agent_id).is_some_and(|agent| {
             agent.timeline.len() < TURN_FILL_ROWS && timeline::lacks_newest_prompt(&agent.timeline)
@@ -5686,6 +5689,7 @@ impl State {
         if new.is_empty() {
             return;
         }
+        page.unsaved = true;
         page.prompts.clear();
         page.prompt_request = None;
         page.jump = None;
@@ -5741,6 +5745,7 @@ impl State {
         };
         let trimmed = retention.merge_history(rows, entries, prepend);
         let page = self.timeline_pages.entry(agent_id.to_owned()).or_default();
+        page.unsaved = true;
         page.retention = retention;
         page.trimmed(trimmed);
         self.apply_pending_metrics(agent_id);
@@ -5755,6 +5760,7 @@ impl State {
         let at = agent.timeline.iter().position(|entry| entry.id == row)?;
         timeline::present_slots(
             &agent.timeline,
+            self.prompt_index(agent_id),
             agent.turn_running(),
             self.settings.auto_expand_reasoning,
             self.settings.turn_display_mode,
@@ -5837,6 +5843,7 @@ impl State {
         let prompt = entry.kind == TimelineKind::User;
         let trimmed = retention.apply_live_row(rows, entry);
         let page = self.timeline_pages.entry(agent_id.to_owned()).or_default();
+        page.unsaved = true;
         page.retention = retention;
         page.trimmed(trimmed);
         if prompt {

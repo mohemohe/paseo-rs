@@ -1204,6 +1204,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 state.finish_prompts(&agent_id, request_id, result);
             }
+            BridgeEvent::AgentTimelineSaved(saved) => {
+                let server_id = crate::state::displayed_host(state).map(str::to_owned);
+                composer::load_message_thumbnails(state, server_id.as_deref(), &saved.entries);
+                state.show_saved_timeline(*saved);
+            }
             BridgeEvent::AgentTimelineLoading { agent_id } => {
                 let page = state.timeline_pages.entry(agent_id).or_default();
                 if page.load != TimelineLoad::Retrying {
@@ -1720,6 +1725,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     // Rune's stick_bottom follows only while pinned. Sending and the down button
     // explicitly re-arm it; incoming history or live chunks never force a jump.
     changed |= state.poll_navigation(tx);
+    state.poll_saved_timelines(tx);
     changed |= state.poll_timeline_viewport();
     crate::view::session::sync_plugin_rows(state);
     composer::retry_failed_requests(state, seconds, tx);

@@ -5,9 +5,16 @@ use super::{ActiveTab, ConnectionStatus, Page, State, TimelineKind, TimelineLoad
 use crate::bridge::{BridgeCommand, TimelineWindow};
 use crate::i18n::tr;
 use crate::timeline::Slot;
+use crate::timeline_cache::SavedTimeline;
 use crate::{composer, timeline};
-use paseo_protocol::{AgentTimelineCursor as Cursor, AgentTimelineListPromptsResponsePayload};
+use paseo_protocol::{
+    AgentTimelineCursor as Cursor, AgentTimelineListPromptsResponsePayload, AgentTimelinePrompt,
+};
 use rune::Tx;
+
+/// How long after a change a timeline is saved.
+const SAVE_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+const SAVE_RUNNING: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(super) struct Window {
@@ -178,6 +185,83 @@ impl TimelinePage {
 }
 
 impl State {
+    /// Shows the rows an earlier run of the app saved, until the host's are read.
+    pub(crate) fn show_saved_timeline(&mut self, saved: SavedTimeline) {
+        if self
+            .agent_by_id(&saved.agent_id)
+            .is_none_or(|agent| !agent.timeline.is_empty())
+        {
+            return;
+        }
+        let page = self
+            .timeline_pages
+            .entry(saved.agent_id.clone())
+            .or_default();
+        page.start_cursor = Some(saved.start_cursor);
+        page.has_older = saved.has_older;
+        page.active_segment_start_seq = saved.active_segment_start_seq;
+        let mut entries = saved.entries;
+        for entry in &mut entries {
+            entry.streaming = false;
+        }
+        self.merge_live_agent_history(&saved.agent_id, entries, false);
+        if let Some(page) = self.timeline_pages.get_mut(&saved.agent_id) {
+            page.unsaved = false;
+        }
+    }
+
+    /// Saves the timelines that changed, less often while a turn streams into them.
+    pub(crate) fn poll_saved_timelines(&mut self, tx: &mut Tx) {
+        if !self.live_mode || !matches!(self.connection, ConnectionStatus::Connected { .. }) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut due = Vec::new();
+        let mut wake: Option<std::time::Instant> = None;
+        for (id, page) in &self.timeline_pages {
+            if !page.unsaved || !page.history_ready || page.load != TimelineLoad::Idle {
+                continue;
+            }
+            let running = self
+                .agent_by_id(id)
+                .is_some_and(|agent| agent.turn_running());
+            let at = now + if running { SAVE_RUNNING } else { SAVE_IDLE };
+            let at = page.save_at.map_or(at, |set| set.min(at));
+            due.push((id.clone(), at));
+            if at > now {
+                wake = Some(wake.map_or(at, |first| first.min(at)));
+            }
+        }
+        for (id, at) in due {
+            let page = self.timeline_pages.get_mut(&id).unwrap();
+            if at > now {
+                page.save_at = Some(at);
+                continue;
+            }
+            page.unsaved = false;
+            page.save_at = None;
+            let page = &self.timeline_pages[&id];
+            if let Some(commands) = &self.bridge_commands
+                && let Some(server_id) = crate::state::displayed_host(self)
+                && let Some(start) = &page.start_cursor
+                && let Some(agent) = self.agent_by_id(&id)
+            {
+                let older = page.has_older || !page.retained.is_empty();
+                let timeline = SavedTimeline {
+                    active_segment_start_seq: page.active_segment_start_seq,
+                    ..SavedTimeline::new(&id, &agent.timeline, start, older)
+                };
+                let _ = commands.send(BridgeCommand::SaveTimeline {
+                    server_id: server_id.to_owned(),
+                    timeline: Box::new(timeline),
+                });
+            }
+        }
+        if let Some(at) = wake {
+            tx.wake_after(at - now);
+        }
+    }
+
     pub(crate) fn next_navigation_request(&mut self) -> u64 {
         self.next_timeline_request += 1;
         self.next_timeline_request
@@ -187,9 +271,17 @@ impl State {
         self.timeline_key("timeline-scroll")
     }
 
+    /// The host's index of an agent's prompts, as far as it was read.
+    pub(crate) fn prompt_index(&self, agent_id: &str) -> &[AgentTimelinePrompt] {
+        self.timeline_pages
+            .get(agent_id)
+            .map_or(&[], |page| &page.prompts)
+    }
+
     fn timeline_slots(&self, agent: &super::AgentSession) -> Vec<Slot> {
         timeline::present_slots(
             &agent.timeline,
+            self.prompt_index(&agent.id),
             agent.turn_running(),
             self.settings.auto_expand_reasoning,
             self.settings.turn_display_mode,
@@ -242,8 +334,7 @@ impl State {
             self.cancel_inactive_navigation();
             return false;
         }
-        if self.settings.chat_outline_enabled
-            && matches!(self.connection, ConnectionStatus::Connected { .. })
+        if matches!(self.connection, ConnectionStatus::Connected { .. })
             && self
                 .timeline_pages
                 .get(&self.selected_agent)
@@ -251,6 +342,11 @@ impl State {
                     page.prompt_request.is_none() && page.load == TimelineLoad::Idle
                 })
             && self.timeline_epoch().is_some()
+            // Also what the turns at the edges of the loaded rows began with.
+            && (self.settings.chat_outline_enabled
+                || self
+                    .selected_agent()
+                    .is_some_and(|agent| timeline::lacks_prompt(&agent.timeline)))
         {
             let request_id = self.next_navigation_request();
             let agent_id = self.selected_agent.clone();

@@ -88,6 +88,7 @@ mod terminal_links;
 pub mod test_support;
 pub mod theme;
 pub mod timeline;
+pub mod timeline_cache;
 mod timeline_images;
 mod tracks;
 #[cfg(test)]

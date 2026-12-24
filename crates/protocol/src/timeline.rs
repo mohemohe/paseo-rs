@@ -235,6 +235,9 @@ pub struct AgentTimelinePrompt {
     pub seq: u64,
     pub timestamp: String,
     pub preview: String,
+    /// The turn the prompt belongs to. Upstream hosts leave it out.
+    #[serde(rename = "turnId", default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// `agent.timeline.list_prompts.response` payload.
