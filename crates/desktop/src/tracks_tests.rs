@@ -804,3 +804,44 @@ fn a_nested_child_is_listed_by_the_subagent_that_started_it() {
     receive(&mut rt, TrackEvent::Upsert(row));
     assert_eq!(rt.state.nested_rows(PARENT, "research").count(), 1);
 }
+
+#[test]
+fn a_pane_without_focus_shows_the_pills_of_its_own_agent() {
+    use crate::state::PaneDirection::{Left, Right};
+
+    let (mut rt, rx) = runtime();
+    rt.update(|state, _| {
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+    });
+    assert_eq!(rt.state.selected_agent, PARENT);
+    rt.update(|state, _| assert!(state.focus_adjacent_pane(Left)));
+    assert_eq!(rt.state.selected_agent, "agent-review");
+    rx.try_iter().for_each(drop);
+    rt.update(|state, _| state.refresh_tracks());
+    let listed: Vec<_> = rx
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::Track(TrackCommand::List(parent)) => Some(parent),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed, [PARENT, "agent-review"]);
+
+    receive(&mut rt, provider());
+    receive(&mut rt, work(&["job"]));
+    let (own, other) = ("pane-0-", "pane-1-");
+    let (children, jobs) = (format!("{other}{CHILDREN}"), format!("{other}{WORK}"));
+    assert_label(&rt, &children, "1 件実行中");
+    assert_label(&rt, &jobs, "バックグラウンドタスク1件");
+    assert!(rt.find(&format!("{own}{CHILDREN}")).is_none());
+    assert!(rt.find("work-row-job").is_none());
+
+    // Pressing one gives its pane the focus and opens its panel.
+    rt.click(&jobs);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected_agent, PARENT);
+    assert!(rt.find("work-row-job").is_some());
+}

@@ -18,12 +18,38 @@ use crate::theme::{self, Theme, type_scale};
 use crate::timeline::{format_duration, task_display};
 use crate::tracks::{ArchiveFinished, ChildRow};
 
-pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
-    background_work(state, t, layer, pills);
-    heartbeats(state, t, layer, pills);
-    pills.extend(parent_pill(state, t));
-    tasks(state, t, layer, pills);
-    subagents(state, t, layer, pills);
+/// The pane whose composer the pills are above.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PillPane {
+    pub id: Option<u64>,
+    pub focused: bool,
+}
+
+impl PillPane {
+    pub(super) fn key(self, name: &str) -> String {
+        super::pane_key(self.id, name)
+    }
+
+    /// Pills act on the selected agent, so theirs has to be that one first.
+    pub(super) fn focus(self, state: &mut State) {
+        if let Some(id) = self.id {
+            state.focus_pane(id);
+        }
+    }
+}
+
+pub(super) fn append(
+    state: &State,
+    pane: PillPane,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    pills: &mut Vec<El>,
+) {
+    background_work(state, pane, t, layer, pills);
+    heartbeats(state, pane, t, layer, pills);
+    pills.extend(parent_pill(state, pane, t));
+    tasks(state, pane, t, layer, pills);
+    subagents(state, pane, t, layer, pills);
 }
 
 /// One state of a tracker: its mark and the words that go with it.
@@ -46,6 +72,7 @@ fn mark(key: &str, bucket: StatusBucket, t: &Theme) -> El {
 
 /// Upstream `ComposerTrackPill`: a pill that names its states and opens a panel over itself.
 struct TrackPill<'a> {
+    pane: PillPane,
     key: String,
     panel: String,
     menu: ShellMenu,
@@ -61,8 +88,8 @@ impl TrackPill<'_> {
         layer: &mut Vec<El>,
         rows: impl FnOnce() -> Rows,
     ) -> El {
-        let menu = self.menu;
-        let open = state.open_menu == Some(menu);
+        let (menu, pane) = (self.menu, self.pane);
+        let open = pane.focused && state.open_menu == Some(menu);
         let label = self
             .segments
             .iter()
@@ -95,6 +122,7 @@ impl TrackPill<'_> {
             .hover_fill(t.surface2)
             .child(row().center_y().gap(16.0).children(segments))
             .on_press(move |state: &mut State| {
+                pane.focus(state);
                 set_open_menu(state, (!open).then_some(menu));
                 if !open && menu == ShellMenu::BackgroundWork {
                     state.refresh_work();
@@ -230,7 +258,7 @@ fn child_segments(lang: Lang, rows: &[ChildRow]) -> Vec<Segment> {
     segments
 }
 
-fn subagents(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
+fn subagents(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
     let lang = state.settings.lang();
     let rows = state.track_rows();
     let archive = state.archive_finished().cloned();
@@ -239,8 +267,9 @@ fn subagents(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>)
     }
     let segments = child_segments(lang, &rows);
     let track = TrackPill {
-        key: "composer-subagents-pill".into(),
-        panel: "subagents".into(),
+        pane,
+        key: pane.key("composer-subagents-pill"),
+        panel: pane.key("subagents"),
         menu: ShellMenu::Subagents,
         segments,
         title: tr(lang, "サブエージェント"),
@@ -286,6 +315,11 @@ pub(super) fn nested(
     }
     let lang = state.settings.lang();
     let track = TrackPill {
+        // The menu names its pane, and the children their parent.
+        pane: PillPane {
+            id: None,
+            focused: true,
+        },
         key: super::pane_key(pane, "nested-subagents-pill"),
         panel: super::pane_key(pane, "nested-subagents"),
         menu: ShellMenu::NestedSubagents(pane),
@@ -445,10 +479,16 @@ fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static
     }
 }
 
-fn background_work(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
+fn background_work(
+    state: &State,
+    pane: PillPane,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    pills: &mut Vec<El>,
+) {
     let lang = state.settings.lang();
     let count = state.work_count();
-    let Some(agent) = state.selected_agent().filter(|_| count > 0) else {
+    let Some(agent) = state.tracked_agent().filter(|_| count > 0) else {
         return;
     };
     // The same turn state the tab shows, so both marks turn together.
@@ -464,8 +504,9 @@ fn background_work(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Ve
         "バックグラウンドタスク{0}件",
     );
     let track = TrackPill {
-        key: "composer-background-pill".into(),
-        panel: "background-work".into(),
+        pane,
+        key: pane.key("composer-background-pill"),
+        panel: pane.key("background-work"),
         menu: ShellMenu::BackgroundWork,
         segments: vec![(bucket, label)],
         title: tr(lang, "バックグラウンド作業"),
@@ -475,7 +516,7 @@ fn background_work(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Ve
 
 /// The agent's heartbeats. Between runs the agent is idle, so the pill has no mark, only when
 /// the next run is.
-fn heartbeats(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
+fn heartbeats(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
     let rows = state.agent_heartbeats();
     if rows.is_empty() {
         return;
@@ -492,8 +533,9 @@ fn heartbeats(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>
         label = format!("{label} · {when}");
     }
     let track = TrackPill {
-        key: "composer-heartbeats-pill".into(),
-        panel: "heartbeats".into(),
+        pane,
+        key: pane.key("composer-heartbeats-pill"),
+        panel: pane.key("heartbeats"),
         menu: ShellMenu::Heartbeats,
         segments: vec![(None, label)],
         title: tr(lang, "ハートビート"),
@@ -598,7 +640,7 @@ fn heartbeat_row(
 }
 
 /// The way back from a subagent to the agent that started it, by name.
-fn parent_pill(state: &State, t: &Theme) -> Option<El> {
+fn parent_pill(state: &State, pane: PillPane, t: &Theme) -> Option<El> {
     let lang = state.settings.lang();
     let (_, parent) = state.parent_agent()?;
     let title = if parent.title_is_placeholder {
@@ -607,8 +649,8 @@ fn parent_pill(state: &State, t: &Theme) -> Option<El> {
         &parent.title
     };
     let id = parent.id.clone();
-    let key = "composer-parent-agent-pill";
-    let mut element = pill(key, t)
+    let key = pane.key("composer-parent-agent-pill");
+    let mut element = pill(&key, t)
         .role("button")
         .label(trf(lang, "{0} に戻る", &[title]))
         .focusable(true)
@@ -623,7 +665,7 @@ fn parent_pill(state: &State, t: &Theme) -> Option<El> {
         );
     let bucket = agent_bucket(parent);
     if bucket != StatusBucket::Done {
-        element.push_child(mark(key, bucket, t));
+        element.push_child(mark(&key, bucket, t));
     }
     Some(
         element
@@ -635,11 +677,14 @@ fn parent_pill(state: &State, t: &Theme) -> Option<El> {
                     .color(t.foreground_muted)
                     .group_color(t.foreground),
             )
-            .on_press(move |state: &mut State| state.open_listed_agent(&id)),
+            .on_press(move |state: &mut State| {
+                pane.focus(state);
+                state.open_listed_agent(&id);
+            }),
     )
 }
 
-fn tasks(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
+fn tasks(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
     let tasks = state.agent_tasks();
     if tasks.is_empty() {
         return;
@@ -655,8 +700,9 @@ fn tasks(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
         &[&completed.to_string(), &tasks.len().to_string()],
     );
     let track = TrackPill {
-        key: "composer-tasks-pill".into(),
-        panel: "agent-tasks".into(),
+        pane,
+        key: pane.key("composer-tasks-pill"),
+        panel: pane.key("agent-tasks"),
         menu: ShellMenu::Tasks,
         segments: vec![(None, label)],
         title: tr(lang, "タスク"),

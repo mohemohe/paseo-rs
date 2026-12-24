@@ -4,13 +4,14 @@
 
 use paseo_plugin_ui::{
     ComposerPillBehavior, ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface,
-    HostComponentKind, NeutralNode, NeutralUiTree, PluginIcon,
+    HostComponentKind, NeutralNode, NeutralUiTree, PluginComposerPillItem, PluginIcon,
 };
 use rune::{Color, El, Shadow, Spring, SpringPair, Transition, Tx, col, el, icon, row, text};
 use rune_kit::headless::{FloatingPlacement, Tooltip};
 use rune_kit::{Menu, MenuEntry, MenuItem, Placement, Popover};
 
 use super::composer::pill;
+use super::tracks::PillPane;
 use crate::i18n::tr;
 use crate::icons;
 use crate::plugin_composer::{OpenPill, behavior_at};
@@ -28,14 +29,22 @@ pub(super) const POPOVER_WIDTH: (f32, f32) = (280.0, 420.0);
 /// Upstream `PILL_ICON_SIZE`.
 const ICON: f32 = 14.0;
 
-pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
+/// The pills above the composer of `agent`.
+pub(super) fn append(
+    state: &State,
+    agent: &str,
+    pane: PillPane,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    pills: &mut Vec<El>,
+) {
     for plugin in &state.plugin_runtime_snapshots {
         for item in &plugin.composer.items {
-            item_pills(state, plugin, &item.id, &item.title, t, layer, pills);
+            item_pills(state, plugin, item, agent, pane, t, layer, pills);
         }
     }
-    for (plugin, contribution) in buttons(state, Some(&state.selected_agent)) {
-        let place = Place::Composer;
+    for (plugin, contribution) in buttons(state, Some(agent)) {
+        let place = Place::Composer(pane);
         pills.push(button(state, plugin, contribution, place, t, layer));
     }
 }
@@ -200,14 +209,14 @@ pub(super) fn component(
 /// Where a plugin's button is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
-    Composer,
+    Composer(PillPane),
     Header,
 }
 
 impl Place {
     fn icon_size(self) -> f32 {
         match self {
-            Self::Composer => ICON,
+            Self::Composer(_) => ICON,
             Self::Header => metrics::ICON_MD,
         }
     }
@@ -215,14 +224,14 @@ impl Place {
     /// Where the button's menu or popover opens, and how far from it.
     fn panel(self) -> (Placement, f32) {
         match self {
-            Self::Composer => (Placement::TopStart, PANEL_GUTTER),
+            Self::Composer(_) => (Placement::TopStart, PANEL_GUTTER),
             Self::Header => (Placement::BottomEnd, 4.0),
         }
     }
 
     fn tooltip(self) -> Placement {
         match self {
-            Self::Composer => Placement::Top,
+            Self::Composer(_) => Placement::Top,
             Self::Header => Placement::Bottom,
         }
     }
@@ -299,18 +308,18 @@ fn button(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
-    let name = match place {
-        Place::Composer => "composer-plugin-pill",
-        Place::Header => "header-plugin-button",
+    let id = format!("{}-{}", plugin.plugin_id, contribution.id);
+    let key = match place {
+        Place::Composer(pane) => pane.key(&format!("composer-plugin-pill-{id}")),
+        Place::Header => format!("header-plugin-button-{id}"),
     };
-    let key = format!("{name}-{}-{}", plugin.plugin_id, contribution.id);
     let open = open_button(state, plugin, contribution);
     let opens = contribution.behavior != ComposerPillBehavior::Action;
     let disabled = contribution.disabled || contribution.pending;
     let look = Look {
         glyph: button_glyph(state, plugin, contribution, &key, place.icon_size(), t),
         label: match place {
-            Place::Composer => contribution.label.as_deref().unwrap_or(&contribution.title),
+            Place::Composer(_) => contribution.label.as_deref().unwrap_or(&contribution.title),
             Place::Header => contribution.label.as_deref().unwrap_or_default(),
         },
         accessible: &contribution.title,
@@ -319,7 +328,7 @@ fn button(
         opens,
     };
     let mut trigger = match place {
-        Place::Composer => plugin_pill(key.clone(), look, t),
+        Place::Composer(_) => plugin_pill(key.clone(), look, t),
         Place::Header => header_button(key.clone(), look, t),
     };
     if !disabled {
@@ -327,6 +336,9 @@ fn button(
         let pill_key = contribution.key.clone();
         let is_open = open.is_some();
         trigger = trigger.on_press(move |state: &mut State| {
+            if let Place::Composer(pane) = place {
+                pane.focus(state);
+            }
             state.plugin_pills.hinted = None;
             if !opens {
                 press_plugin_composer_pill(state, &plugin_id, &pill_key, &[]);
@@ -805,27 +817,35 @@ fn popover(
 }
 
 /// What an `addComposerPillItem` component draws: usually one pill, or several from a fragment.
+#[allow(clippy::too_many_arguments)]
 fn item_pills(
     state: &State,
     plugin: &PluginRuntimeSnapshot,
-    item_id: &str,
-    title: &str,
+    item: &PluginComposerPillItem,
+    agent: &str,
+    pane: PillPane,
     t: &Theme,
     layer: &mut Vec<El>,
     pills: &mut Vec<El>,
 ) {
+    let (item_id, title) = (&item.id, &item.title);
     let popover_surface = ComposerSurface::ItemPopover {
-        id: item_id.to_owned(),
+        id: item_id.clone(),
     };
-    let open = state
-        .open_plugin_pill()
-        .filter(|open| open.plugin_id == plugin.plugin_id && open.surface == popover_surface);
+    let open = state.open_plugin_pill().filter(|open| {
+        pane.focused && open.plugin_id == plugin.plugin_id && open.surface == popover_surface
+    });
     let Some(Ok(tree)) = plugin.composer.surfaces.get(&ComposerSurface::Item {
-        id: item_id.to_owned(),
+        id: item_id.clone(),
+        agent: agent.to_owned(),
     }) else {
         return;
     };
-    let base = format!("composer-plugin-pill-{}-{item_id}", plugin.plugin_id);
+    let base = pane.key(&format!(
+        "composer-plugin-pill-{}-{item_id}",
+        plugin.plugin_id
+    ));
+    let place = Place::Composer(pane);
     let nodes: Vec<_> = tree_nodes(&tree.root)
         .iter()
         .filter(|node| **node != NeutralNode::Empty)
@@ -858,16 +878,25 @@ fn item_pills(
             pills.push(component(state, &part, &plugin.plugin_id, &key, t));
             continue;
         };
-        let trigger = kit_pill(state, plugin, tree, node, key.clone(), title, anchored, t);
+        let trigger = kit_pill(
+            state,
+            plugin,
+            tree,
+            node,
+            key.clone(),
+            title,
+            anchored,
+            pane,
+            t,
+        );
         let pill = if anchored {
-            let place = Place::Composer;
             popover(state, plugin, open, title, &key, trigger, place, t, layer)
         } else {
             trigger
         };
         let hint = props.get("title").and_then(serde_json::Value::as_str);
         pills.push(match hint {
-            Some(hint) => with_tooltip(state, &key, hint, pill, Place::Composer, t, layer),
+            Some(hint) => with_tooltip(state, &key, hint, pill, place, t, layer),
             None => pill,
         });
     }
@@ -883,6 +912,7 @@ fn kit_pill(
     key: String,
     item_title: &str,
     raised: bool,
+    pane: PillPane,
     t: &Theme,
 ) -> El {
     let NeutralNode::Element {
@@ -928,6 +958,7 @@ fn kit_pill(
         let plugin_id = plugin.plugin_id.clone();
         let (panel_id, revision) = (tree.panel_id.clone(), tree.revision);
         element = element.on_press(move |state: &mut State| {
+            pane.focus(state);
             state.plugin_pill_pressed(key.clone());
             dispatch_plugin_ui_event(state, &plugin_id, &panel_id, revision, handler);
         });

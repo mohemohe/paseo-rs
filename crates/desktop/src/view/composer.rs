@@ -15,6 +15,7 @@ use rune::{Color, El, Icon, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, t
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
 use super::plugin_controls;
+use super::tracks::PillPane;
 use crate::completion::{self, ClientCommand, Popup, Row, Source};
 use crate::composer::{
     self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView, Density,
@@ -126,7 +127,17 @@ pub(crate) fn composer(
     // agent's composer.
     if !key.is_draft()
         && !key.is_remote()
-        && let Some(pills) = pills_row(state, t, layer)
+        && let Some(agent) = state.selected_agent()
+        && let Some(pills) = pills_row(
+            state,
+            &agent.id,
+            PillPane {
+                id: pane,
+                focused: true,
+            },
+            t,
+            layer,
+        )
     {
         column.push_child(pills);
     }
@@ -363,6 +374,12 @@ pub(crate) fn inactive_composer(
                 tx.focus(&input_key, false);
             }),
     );
+    if !owner.is_draft() && !owner.is_remote() {
+        let pane = PillPane { id, focused: false };
+        column = column.children(state.with_tracks_of(&owner.agent_id, || {
+            pills_row(state, &owner.agent_id, pane, t, layer)
+        }));
+    }
     let mut boxed = col()
         .key(keys.get("composer-box"))
         .role("form")
@@ -625,22 +642,23 @@ fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Them
 }
 
 /// Pills above the box (upstream `ComposerTrackBar`).
-fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
+fn pills_row(
+    state: &State,
+    agent: &str,
+    pane: PillPane,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
     let lang = state.settings.lang();
     let workspace = state.selected_workspace()?;
     let mut pills = Vec::new();
-    let agent_id = state.selected_agent().map(|agent| agent.id.as_str());
-    if agent_id.is_some() {
-        super::tracks::append(state, t, layer, &mut pills);
-    }
-    if agent_id.is_some() {
-        super::plugin_pills::append(state, t, layer, &mut pills);
-    }
+    super::tracks::append(state, pane, t, layer, &mut pills);
+    super::plugin_pills::append(state, agent, pane, t, layer, &mut pills);
     if let Some(diff) = workspace
         .diff_stat
         .filter(|diff| diff.additions > 0 || diff.deletions > 0)
     {
-        let mut diff_pill = pill("composer-diff-pill", t)
+        let mut diff_pill = pill(pane.key("composer-diff-pill"), t)
             .gap(4.0)
             .child(
                 text(format!("+{}", diff.additions))
@@ -658,7 +676,10 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
             .label(tr(lang, "変更タブを開く"))
             .help(tr(lang, "変更タブを開く"))
             .focusable(true)
-            .on_press(State::open_changes);
+            .on_press(move |state: &mut State| {
+                pane.focus(state);
+                state.open_changes();
+            });
         pills.push(diff_pill);
     }
     if pills.is_empty() {
@@ -666,7 +687,7 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     }
     Some(
         row()
-            .key("composer-track-scroll")
+            .key(pane.key("composer-track-scroll"))
             .w_full()
             .scroll_x()
             // HorizontalScrollBoundaryShades uses a 24 pt linear ramp and a 1 pt edge epsilon.
@@ -674,7 +695,7 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
             .scroll_margin(24.0)
             .child(
                 row()
-                    .key("composer-pills")
+                    .key(pane.key("composer-pills"))
                     .gap(4.0)
                     .center_y()
                     .children(pills),

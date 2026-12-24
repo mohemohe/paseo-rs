@@ -25,7 +25,8 @@ pub struct ComposerMount {
     pub popover: Option<(String, ComposerSurface)>,
     /// The plugin and its open menu, as the `PillPopover` at the path of its open submenu.
     pub menu: Option<(String, ComposerSurface)>,
-    /// The agents whose chats are on screen, one per pane, for what plugins draw at their ends.
+    /// The agents whose chats are on screen, one per pane, for what plugins draw at their ends
+    /// and above their composers.
     pub chats: Vec<String>,
     /// The composer whose toolbar shows the plugins' items, by its id.
     pub toolbar: Option<String>,
@@ -34,7 +35,7 @@ pub struct ComposerMount {
     pub states: Arc<ComposerStates>,
 }
 
-/// One plugin's composer surfaces, drawn for the mounted agent, and its chat footers.
+/// One plugin's composer surfaces, drawn for the mounted agents.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComposerSnapshot {
     pub items: Vec<PluginComposerPillItem>,
@@ -225,7 +226,6 @@ impl State {
         let any = |test: fn(&ComposerSnapshot) -> bool| {
             plugins.iter().any(|plugin| test(&plugin.composer))
         };
-        let footers = any(|composer| !composer.chat_footer_items.is_empty());
         let toolbar = any(|composer| !composer.toolbar_items.is_empty());
         let screen = any(|composer| !composer.new_workspace_items.is_empty());
         let all = any(|composer| composer.reads_composers);
@@ -245,13 +245,11 @@ impl State {
         {
             mount.workspace_id.clone_from(&workspace.id);
             mount.agent_id = self.selected_agent().map(|agent| agent.id.clone());
-            if footers {
-                let mut chats: Vec<_> = self.visible_agent_ids().map(str::to_owned).collect();
-                chats.extend(mount.agent_id.clone());
-                chats.sort_unstable();
-                chats.dedup();
-                mount.chats = chats;
-            }
+            let mut chats: Vec<_> = self.visible_agent_ids().map(str::to_owned).collect();
+            chats.extend(mount.agent_id.clone());
+            chats.sort_unstable();
+            chats.dedup();
+            mount.chats = chats;
             if let Some(open) = self.open_plugin_pill() {
                 let surface = Some((open.plugin_id.clone(), open.surface.clone()));
                 match self.open_pill_popover(open) {

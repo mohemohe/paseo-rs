@@ -2148,6 +2148,8 @@ pub(crate) enum Slot {
     },
     Work {
         run: Range<usize>,
+        /// The calls of the run, when plugins hide some of the rows in it.
+        shown: Option<Arc<[TimelineEntry]>>,
         thinking: bool,
     },
     /// The footer of the turn these rows make up, and when its prompt was sent.
@@ -2171,6 +2173,14 @@ impl Slot {
     pub(crate) fn item<'a>(&'a self, rows: &'a [TimelineEntry]) -> Option<StreamItem<'a>> {
         match self {
             Self::Replaced { entry, .. } => Some(StreamItem::Plugin(entry)),
+            Self::Work {
+                shown: Some(run),
+                thinking,
+                ..
+            } => Some(StreamItem::Work {
+                run,
+                thinking: *thinking,
+            }),
             _ => self.own_item(rows),
         }
     }
@@ -2211,7 +2221,7 @@ impl Slot {
                 folded: rows.get(folded.clone())?,
                 expanded: *expanded,
             },
-            Self::Work { run, thinking } => StreamItem::Work {
+            Self::Work { run, thinking, .. } => StreamItem::Work {
                 run: rows.get(run.clone())?,
                 thinking: *thinking,
             },
@@ -2320,6 +2330,27 @@ pub(crate) fn present(rows: &[TimelineEntry], turn_open: bool) -> Vec<StreamItem
         TurnDisplayMode::CollapseToolCalls,
         &BTreeSet::new(),
     )
+}
+
+/// The slot of the calls and thoughts in `run`. `hidden` are the rows that plugins hide since it
+/// began.
+fn work_slot(
+    rows: &[TimelineEntry],
+    run: Range<usize>,
+    hidden: &mut Vec<usize>,
+    thinking: bool,
+) -> Slot {
+    hidden.retain(|index| *index < run.end);
+    let shown = (!hidden.is_empty()).then(|| {
+        let shown = run.clone().filter(|index| !hidden.contains(index));
+        shown.map(|index| rows[index].clone()).collect()
+    });
+    hidden.clear();
+    Slot::Work {
+        run,
+        shown,
+        thinking,
+    }
 }
 
 fn foldable(row: &TimelineEntry) -> bool {
@@ -2439,8 +2470,9 @@ pub(crate) fn present_slots(
             None
         };
         let mut expanded = false;
-        // The run of calls and thoughts being gathered: always contiguous rows.
+        // The run of calls and thoughts being gathered: contiguous rows, but for the hidden ones.
         let mut work: Option<Range<usize>> = None;
+        let mut hidden = Vec::new();
         for (index, row) in turn.iter().enumerate() {
             if let Some(folded) = details.as_ref().filter(|rows| rows.start == index) {
                 let key = format!(
@@ -2459,11 +2491,13 @@ pub(crate) fn present_slots(
                 continue;
             }
             if let Some(entries) = replaced.get(&row.id) {
-                slots.extend(work.take().map(|run| Slot::Work {
-                    run,
-                    thinking: false,
-                }));
                 let index = start + index;
+                if entries.is_empty() {
+                    hidden.extend(work.is_some().then_some(index));
+                    continue;
+                }
+                let run = work.take();
+                slots.extend(run.map(|run| work_slot(rows, run, &mut hidden, false)));
                 slots.extend(entries.iter().map(|entry| Slot::Replaced {
                     index,
                     entry: entry.clone(),
@@ -2480,10 +2514,7 @@ pub(crate) fn present_slots(
                 continue;
             }
             if let Some(run) = work.take() {
-                slots.push(Slot::Work {
-                    run,
-                    thinking: false,
-                });
+                slots.push(work_slot(rows, run, &mut hidden, false));
             }
             let last = index + 1 == turn.len();
             slots.push(Slot::Row {
@@ -2503,7 +2534,7 @@ pub(crate) fn present_slots(
             // Only a live, unfinalized thought in the open turn is still being written.
             let last = &rows[run.end - 1];
             let thinking = open && last.kind == TimelineKind::Reasoning && last.streaming;
-            slots.push(Slot::Work { run, thinking });
+            slots.push(work_slot(rows, run, &mut hidden, thinking));
         }
         if footer {
             slots.push(Slot::Footer {

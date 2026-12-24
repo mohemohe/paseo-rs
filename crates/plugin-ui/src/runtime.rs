@@ -67,7 +67,7 @@ const SIDEBAR_POPOVER: &str = "sidebarPopover";
 /// Keeps one agent's icon, item and popovers in separate component instances.
 fn composer_location(surface: &ComposerSurface) -> String {
     match surface {
-        ComposerSurface::Item { .. } => "composer-item".to_owned(),
+        ComposerSurface::Item { agent, .. } => format!("composer-item:{agent}"),
         ComposerSurface::ItemPopover { .. } => "composer-item-popover".to_owned(),
         ComposerSurface::Icon { .. } => "composer-icon".to_owned(),
         ComposerSurface::MenuIcon { path, .. } => {
@@ -2260,7 +2260,7 @@ fn composer_component(
             let item = items.values().find(|item| item.metadata == *id)?;
             Some((item.registration_id, item.component.clone()))
         }
-        ComposerSurface::Item { id } => {
+        ComposerSurface::Item { id, .. } => {
             let item = item(id)?;
             Some((item.registration_id, item.component.clone()))
         }
@@ -2906,7 +2906,7 @@ fn request_popover(instance_id: u64, open: bool, context: &Context) -> Result<()
         return Ok(());
     };
     let surface = match &instance.composer {
-        Some(ComposerSurface::Item { id }) => ComposerSurface::ItemPopover { id: id.clone() },
+        Some(ComposerSurface::Item { id, .. }) => ComposerSurface::ItemPopover { id: id.clone() },
         Some(surface) => surface.clone(),
         None => {
             let event = PluginUiEvent::SidebarPopover { instance_id, open };

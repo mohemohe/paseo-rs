@@ -246,9 +246,9 @@ pub enum ComposerPillMenuEntry {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ComposerSurface {
-    /// An `addComposerPillItem` component, by item id.
-    Item { id: String },
-    /// The content its item last passed to `openPopover`.
+    /// An `addComposerPillItem` component, by item id, above the composer of `agent`.
+    Item { id: String, agent: String },
+    /// The content its item last passed to `openPopover`, for the focused agent.
     ItemPopover { id: String },
     /// A pill's component icon, by pill key.
     Icon { key: String },

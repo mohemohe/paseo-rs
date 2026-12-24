@@ -1005,18 +1005,18 @@ impl SupervisorState {
                     }
                     if moved {
                         for entry in self.entries.values_mut() {
-                            // Header buttons stay for all agents of their workspace.
-                            let pills = entry.composer_pills.iter();
-                            let kept: BTreeSet<String> = pills
-                                .filter(|pill| !left && pill.agent().is_none())
-                                .map(|pill| pill.key.clone())
-                                .collect();
-                            entry.unmount_composer(|surface| match surface {
-                                ComposerSurface::Icon { key }
-                                | ComposerSurface::MenuIcon { key, .. }
-                                | ComposerSurface::PillPopover { key, .. } => kept.contains(key),
-                                ComposerSurface::ChatFooter { .. } => !left,
-                                _ => false,
+                            // What is drawn for an agent of its own stays while that is on
+                            // screen, and header buttons for all agents of their workspace.
+                            entry.unmount_composer(|surface| {
+                                !left
+                                    && matches!(
+                                        surface,
+                                        ComposerSurface::Item { .. }
+                                            | ComposerSurface::Icon { .. }
+                                            | ComposerSurface::MenuIcon { .. }
+                                            | ComposerSurface::PillPopover { .. }
+                                            | ComposerSurface::ChatFooter { .. }
+                                    )
                             });
                         }
                     }
@@ -1540,7 +1540,7 @@ impl SupervisorState {
         }
     }
 
-    /// Mounts what one plugin draws above the visible composer: its pill items, the component
+    /// Mounts what one plugin draws above the visible composers: its pill items, the component
     /// icons of its pills there, and its open popover. Surfaces already mounted render again
     /// only with `refresh`. Returns whether the snapshot changed.
     fn render_composer(&mut self, plugin_id: &str, refresh: bool) -> bool {
@@ -1565,7 +1565,9 @@ impl SupervisorState {
         let has_pills = !pills.is_empty();
         pills.retain(|pill| {
             pill.workspace_id == mount.workspace_id
-                && (pill.agent().is_none() || pill.agent() == mount.agent_id.as_deref())
+                && pill
+                    .agent()
+                    .is_none_or(|agent| mount.chats.iter().any(|chat| chat == agent))
         });
         // An item must be mounted before the popover it opened: `ComposerSurface` orders so.
         let mut wanted = BTreeSet::new();
@@ -1583,15 +1585,12 @@ impl SupervisorState {
                 target: target.clone(),
             }));
         }
-        if mount.agent_id.is_some() {
-            wanted.extend(
-                contributions
-                    .composer_pill_items
-                    .into_iter()
-                    .map(|item| ComposerSurface::Item { id: item.id }),
-            );
-        }
         for agent in &mount.chats {
+            let items = contributions.composer_pill_items.iter();
+            wanted.extend(items.map(|item| ComposerSurface::Item {
+                id: item.id.clone(),
+                agent: agent.clone(),
+            }));
             let footers = contributions.chat_footer_items.iter();
             wanted.extend(footers.map(|id| ComposerSurface::ChatFooter {
                 id: id.clone(),
@@ -1623,8 +1622,9 @@ impl SupervisorState {
                 .filter(|(plugin, _)| plugin == plugin_id)
                 .map(|(_, surface)| surface.clone()),
         );
-        let headers = pills.iter().filter(|pill| pill.agent().is_none());
-        let headers: BTreeSet<String> = headers.map(|pill| pill.key.clone()).collect();
+        let owner = |pill: &ComposerPillContribution| pill.agent().map(str::to_owned);
+        let agents = pills.iter().map(|pill| (pill.key.clone(), owner(pill)));
+        let agents: BTreeMap<String, Option<String>> = agents.collect();
         let mut changed = entry.composer_pills != pills || entry.has_pills != has_pills;
         entry.has_pills = has_pills;
         let old = std::mem::replace(&mut entry.composer_pills, pills);
@@ -1649,15 +1649,18 @@ impl SupervisorState {
                 continue;
             }
             let mut input = input.clone();
-            if let ComposerSurface::Icon { key }
-            | ComposerSurface::MenuIcon { key, .. }
-            | ComposerSurface::PillPopover { key, .. } = &surface
-                && headers.contains(key)
-            {
-                input.agent_id = None;
-            }
-            if let ComposerSurface::ChatFooter { agent, .. } = &surface {
-                input.agent_id = Some(agent.clone());
+            match &surface {
+                ComposerSurface::Icon { key }
+                | ComposerSurface::MenuIcon { key, .. }
+                | ComposerSurface::PillPopover { key, .. } => {
+                    if let Some(agent) = agents.get(key) {
+                        input.agent_id.clone_from(agent);
+                    }
+                }
+                ComposerSurface::Item { agent, .. } | ComposerSurface::ChatFooter { agent, .. } => {
+                    input.agent_id = Some(agent.clone());
+                }
+                _ => {}
             }
             let drawn = runtime
                 .render_composer_surface(&surface, input)
@@ -3518,13 +3521,14 @@ mod tests {
             PluginPanelCommand::ComposerChanged(ComposerMount {
                 workspace_id: "w".into(),
                 agent_id: Some(agent.into()),
+                chats: vec![agent.into()],
                 popover: open.then(|| (ID.to_owned(), popover.clone())),
                 ..ComposerMount::default()
             })
         };
         state.process_command(mount("a", true));
         let surfaces = latest().unwrap().composer.surfaces;
-        assert_eq!(surfaces.len(), 2);
+        assert_eq!(surfaces.len(), 3, "the icon, the popover and the footer");
         let text_of = |tree: &Result<Arc<NeutralUiTree>, String>| match &tree.as_ref().unwrap().root
         {
             NeutralNode::Text { text } => text.clone(),
@@ -3536,7 +3540,7 @@ mod tests {
         state.process_command(mount("a", false));
         let snapshot = latest().unwrap();
         assert_eq!(snapshot.composer_pills[0].label.as_deref(), Some("1"));
-        assert_eq!(snapshot.composer.surfaces.len(), 1);
+        assert_eq!(snapshot.composer.surfaces.len(), 2);
         let first = snapshot.composer.surfaces[&icon].clone().unwrap();
         select(&mut state, "tick");
         assert!(latest().is_none(), "the same icon stays mounted");
@@ -3548,7 +3552,8 @@ mod tests {
             first.instance_id
         );
         state.process_command(mount("b", false));
-        assert!(latest().unwrap().composer.surfaces.is_empty());
+        let surfaces = latest().unwrap().composer.surfaces;
+        assert!(!surfaces.contains_key(&icon) && surfaces.len() == 1);
 
         // Every chat on screen has its own footer, which stays when the focus moves.
         let mut footers = |focused: &str, chats: &[&str]| {

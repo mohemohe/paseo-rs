@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use crate::bridge::BridgeCommand;
 use crate::state::State;
 use crate::timeline::{
-    Compaction, CompactionTrigger, NoticeLevel, Slot, TimelineEntry, TimelineKind, TimelineMarker,
-    TimelinePosition,
+    Compaction, CompactionTrigger, NoticeLevel, Slot, StreamItem, TimelineEntry, TimelineKind,
+    TimelineMarker, TimelinePosition,
 };
 use crate::timeline_transform::{Replacements, TransformRequest, TransformedRows};
 
@@ -190,6 +190,43 @@ fn a_folded_turn_keeps_its_last_reply_that_shows() {
     assert_eq!(folded(hidden), Some(1..2));
     let card = Replacements::from([("row-4".to_owned(), [Default::default()].into())]);
     assert_eq!(folded(card), Some(1..3));
+}
+
+#[test]
+fn a_hidden_row_does_not_split_the_run_of_calls_around_it() {
+    let rows = [
+        row(1, TimelineKind::User, "question"),
+        row(2, TimelineKind::Reasoning, "a"),
+        row(3, TimelineKind::Reasoning, "b"),
+        row(4, TimelineKind::Reasoning, "c"),
+        row(5, TimelineKind::Reasoning, "d"),
+        row(6, TimelineKind::Assistant, "answer"),
+    ];
+    let runs = |hidden: &[&str]| -> Vec<Vec<String>> {
+        let hidden = hidden.iter().map(|id| ((*id).to_owned(), [].into()));
+        let hidden: Replacements = hidden.collect();
+        let mode = crate::preferences::TurnDisplayMode::CollapseToolCalls;
+        let slots = crate::timeline::present_slots(
+            &rows,
+            &hidden,
+            &[],
+            false,
+            false,
+            mode,
+            &BTreeSet::new(),
+        );
+        let runs = slots.iter().filter_map(|slot| match slot.item(&rows) {
+            Some(StreamItem::Work { run, .. }) => {
+                Some(run.iter().map(|row| row.body.clone()).collect())
+            }
+            _ => None,
+        });
+        runs.collect()
+    };
+    assert_eq!(runs(&[]), [["a", "b", "c", "d"]]);
+    assert_eq!(runs(&["row-3"]), [["a", "c", "d"]]);
+    assert_eq!(runs(&["row-2", "row-5"]), [["b", "c"]]);
+    assert!(runs(&["row-2", "row-3", "row-4", "row-5"]).is_empty());
 }
 
 #[test]

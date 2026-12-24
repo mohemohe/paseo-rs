@@ -429,7 +429,8 @@ pub(super) fn calls(
     start: usize,
     place: impl Fn(usize) -> super::WorkRow + 'static,
 ) -> El {
-    let keys: Vec<String> = run.iter().map(|row| format!("call-{}", row.id)).collect();
+    let ids: Vec<String> = run.iter().map(|row| row.id.clone()).collect();
+    let keys: Vec<String> = ids.iter().map(|id| format!("call-{id}")).collect();
     let source = source.clone();
     col()
         .key(key)
@@ -442,7 +443,9 @@ pub(super) fn calls(
             move |_: &State, index| keys[index].clone().into(),
             move |state: &State, index| {
                 let call = source.with(state, |session, entries| {
-                    let entry = entries.get(start + index)?;
+                    // Past a row that a plugin hides, the calls sit further on.
+                    let mut rest = entries.get(start + index..)?.iter();
+                    let entry = rest.find(|entry| entry.id == ids[index])?;
                     let theme = &source.theme;
                     Some(super::tool_row(state, entry, place(index), theme, session))
                 });

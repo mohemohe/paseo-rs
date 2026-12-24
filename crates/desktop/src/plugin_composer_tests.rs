@@ -299,6 +299,7 @@ fn item_pills_press_their_handler_and_anchor_the_popover_it_opens() {
     plugin.composer.surfaces.insert(
         ComposerSurface::Item {
             id: "branch".into(),
+            agent: AGENT.into(),
         },
         Ok(tree(3, two)),
     );
@@ -395,7 +396,10 @@ fn hovering_a_pill_shows_its_title_until_it_is_pressed() {
     let long = "TPS meter: no measurement yet. Click to reset.";
     let two = vec![kit("-- TPS", Some(long)), kit("plain", None)];
     plugin.composer.surfaces.insert(
-        ComposerSurface::Item { id: "tps".into() },
+        ComposerSurface::Item {
+            id: "tps".into(),
+            agent: AGENT.into(),
+        },
         Ok(tree(3, node(HostComponentKind::View, json!({}), &[], two))),
     );
     let (mut rt, _rx) = runtime(plugin.clone());
@@ -849,4 +853,62 @@ fn a_menu_shows_the_component_icons_of_its_open_levels() {
     };
     assert_eq!(icons(&[]), ["drawn", "more"]);
     assert_eq!(icons(&["more"]), ["drawn", "more", "more/deep"]);
+}
+
+#[test]
+fn a_pane_without_focus_shows_the_pills_of_its_own_agent() {
+    use crate::state::PaneDirection::{Left, Right};
+
+    let menu = ComposerPillBehavior::Popover;
+    let mut plugin = snapshot(vec![
+        contribution("mine", menu.clone()),
+        ComposerPillContribution {
+            agent_id: "agent-review".into(),
+            ..contribution("other", menu)
+        },
+    ]);
+    plugin.composer.items = vec![PluginComposerPillItem {
+        id: "tps".into(),
+        title: "Speed".into(),
+    }];
+    for (id, agent, label) in [(3, AGENT, "12 TPS"), (4, "agent-review", "34 TPS")] {
+        let pill = node(
+            HostComponentKind::ComposerPill,
+            json!({"label": label}),
+            &[("onPress", id)],
+            vec![],
+        );
+        let surface = ComposerSurface::Item {
+            id: "tps".into(),
+            agent: agent.into(),
+        };
+        plugin.composer.surfaces.insert(surface, Ok(tree(id, pill)));
+    }
+    let (mut rt, rx) = runtime(plugin);
+    rt.update(|state, _| {
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.focus_adjacent_pane(Left);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_agent, "agent-review");
+    assert!(shows(&rt, "12 TPS") && shows(&rt, "34 TPS"));
+    let mine = "pane-1-composer-plugin-pill-cache-mine";
+    assert!(rt.find("pane-0-composer-plugin-pill-cache-other").is_some());
+    assert!(rt.find("pane-0-composer-plugin-pill-cache-mine").is_none());
+
+    rt.click("pane-1-composer-plugin-pill-cache-tps");
+    assert_eq!(rt.state.selected_agent, AGENT);
+    assert!(rx.try_iter().any(|command| matches!(
+        command,
+        BridgeCommand::DispatchPluginUiEvent { handler_id: 3, .. }
+    )));
+    rt.update(|state, _| assert!(state.focus_adjacent_pane(Left)));
+    settle(&mut rt);
+    rt.click(mine);
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_agent, AGENT);
+    let open = rt.state.open_plugin_pill().expect("the popover opens");
+    assert_eq!(open.agent_id.as_deref(), Some(AGENT));
 }

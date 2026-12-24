@@ -402,7 +402,10 @@ fn pill_items_draw_per_agent_and_open_their_own_popover() {
             .title
             .contains("Duplicate")
     );
-    let item = |id: &str| ComposerSurface::Item { id: id.into() };
+    let item = |id: &str| ComposerSurface::Item {
+        id: id.into(),
+        agent: "a".into(),
+    };
     let details = ComposerSurface::ItemPopover {
         id: "branch".into(),
     };

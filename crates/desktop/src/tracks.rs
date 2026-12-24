@@ -77,6 +77,8 @@ pub(crate) struct Tracks {
     children: BTreeMap<(String, String), ChildTimeline>,
     /// Subagents being archived, hidden until the daemon answers.
     archiving: HashSet<String>,
+    /// The agent of the pane being drawn, while that is not the selected one.
+    drawn: std::cell::RefCell<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -218,6 +220,24 @@ impl State {
         }
     }
 
+    /// Runs `draw` with the tracks of `agent`, whose pane has no focus.
+    pub(crate) fn with_tracks_of<T>(&self, agent: &str, draw: impl FnOnce() -> T) -> T {
+        self.tracks.drawn.replace(Some(agent.to_owned()));
+        let result = draw();
+        self.tracks.drawn.replace(None);
+        result
+    }
+
+    /// The agent whose tracks are read: the selected one, but for [`Self::with_tracks_of`].
+    pub(crate) fn tracked_agent(&self) -> Option<&AgentSession> {
+        let drawn = self.tracks.drawn.borrow();
+        let Some(id) = &*drawn else {
+            return self.selected_agent();
+        };
+        let mut agents = self.selected_workspace()?.agents.iter();
+        agents.find(|agent| agent.id == *id)
+    }
+
     fn send_track(&self, command: TrackCommand) -> bool {
         self.bridge_commands
             .as_ref()
@@ -226,11 +246,17 @@ impl State {
 
     pub(crate) fn refresh_tracks(&mut self) {
         self.sync_children();
-        let Some(agent) = self.selected_agent() else {
-            return;
-        };
         if self.tracks.features.provider {
-            self.send_track(TrackCommand::List(agent.id.clone()));
+            let selected = self.selected_agent().map(|agent| agent.id.as_str());
+            let mut agents: Vec<_> = selected
+                .into_iter()
+                .chain(self.visible_agent_ids())
+                .collect();
+            agents.sort_unstable();
+            agents.dedup();
+            for agent in agents {
+                self.send_track(TrackCommand::List(agent.to_owned()));
+            }
         }
         self.refresh_work();
     }
@@ -247,7 +273,7 @@ impl State {
 
     pub(crate) fn track_rows(&self) -> Vec<ChildRow> {
         let Some(parent) = self
-            .selected_agent()
+            .tracked_agent()
             .filter(|_| self.tracks.features.provider)
         else {
             return vec![];
@@ -330,17 +356,17 @@ impl State {
         (!facts.is_empty()).then(|| facts.join(" · "))
     }
 
-    /// The parent of the selected agent, while it is listed.
+    /// The parent of the agent, while it is listed.
     pub(crate) fn parent_agent(&self) -> Option<(&Workspace, &AgentSession)> {
-        let id = self.selected_agent()?.parent_agent_id.as_ref()?;
+        let id = self.tracked_agent()?.parent_agent_id.as_ref()?;
         self.visible_workspaces()
             .flat_map(|w| w.agents.iter().map(move |a| (w, a)))
             .find(|(_, a)| a.id == *id)
     }
 
-    /// The selected agent's latest task list.
+    /// The agent's latest task list.
     pub(crate) fn agent_tasks(&self) -> &[paseo_protocol::TodoItem] {
-        self.selected_agent()
+        self.tracked_agent()
             .and_then(|agent| {
                 agent
                     .timeline
@@ -447,7 +473,7 @@ impl State {
     }
 
     fn track_parent(&self) -> Option<&Parent> {
-        self.tracks.parents.get(&self.selected_agent()?.id)
+        self.tracks.parents.get(&self.tracked_agent()?.id)
     }
 
     pub(crate) fn work_items(&self) -> &[AgentBackgroundWorkItem] {
@@ -463,7 +489,7 @@ impl State {
         self.track_parent()
             .and_then(|p| p.work.as_ref())
             .map_or_else(
-                || self.selected_agent().map_or(0, |a| a.background_count),
+                || self.tracked_agent().map_or(0, |a| a.background_count),
                 Vec::len,
             )
     }

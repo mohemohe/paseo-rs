@@ -683,7 +683,11 @@ impl State {
                 .find(|slot| slot.holds(at))
                 .and_then(|slot| match &slot {
                     Slot::Summary { key, .. } => Some(key.clone()),
-                    Slot::Work { run, .. } if run.len() > 1 => Some(slot.key(&agent.timeline)),
+                    Slot::Work { run, shown, .. }
+                        if shown.as_ref().map_or(run.len(), |shown| shown.len()) > 1 =>
+                    {
+                        Some(slot.key(&agent.timeline))
+                    }
                     _ => None,
                 });
             let work = matches!(target.kind, TimelineKind::Tool | TimelineKind::Reasoning);

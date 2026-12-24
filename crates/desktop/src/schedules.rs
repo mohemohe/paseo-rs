@@ -690,10 +690,10 @@ impl State {
         rows
     }
 
-    /// The schedules that prompt the selected agent, the soonest run first (upstream
+    /// The schedules that prompt the agent, the soonest run first (upstream
     /// `selectAgentHeartbeats`).
     pub(crate) fn agent_heartbeats(&self) -> Vec<&ScheduleSummary> {
-        self.selected_agent()
+        self.tracked_agent()
             .map(|agent| self.heartbeats_of(&agent.id))
             .unwrap_or_default()
     }
