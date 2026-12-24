@@ -4446,6 +4446,7 @@ fn config_runtime(
     state.live_mode = true;
     state.bridge_commands = Some(tx);
     state.server_info = Some(crate::state::ServerInfoView {
+        current_account: None,
         machine_kind: None,
         server_id: "test-host".into(),
         hostname: Some("desktop".into()),

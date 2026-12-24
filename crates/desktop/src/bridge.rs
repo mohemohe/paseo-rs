@@ -115,6 +115,7 @@ pub(crate) fn queue_reply_for_test(
 mod add_project;
 pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
 mod navigation;
+mod passwords;
 mod project_sync;
 mod setup;
 pub use setup::{SetupCommand, SetupUpdate};
@@ -7058,12 +7059,14 @@ async fn establish_session(
         }),
     );
 
-    let manager_identity = ManagerIdentity::for_window(
-        &DESKTOP_MANAGERS,
-        &options.home,
-        &endpoint,
-        desktop_identity,
-    );
+    let manager_identity =
+        ManagerIdentity::for_window(&DESKTOP_MANAGERS, &options.home, &endpoint, || {
+            let mut identity = desktop_identity();
+            if identity.password.is_none() {
+                identity.password = passwords::saved(&options.home, &endpoint);
+            }
+            identity
+        });
     if entered.is_some() {
         manager_identity.0.lock().expect("manager identity").entered = entered;
     }
@@ -7141,7 +7144,11 @@ async fn establish_session(
         Some(_) => {
             resolved_manager_id.expect("manager id resolved before opening a routed session")
         }
-        None => events_client.server_info().server_id.as_str().to_owned(),
+        None => {
+            let info = events_client.server_info();
+            passwords::signed_in(&options.home, &endpoint, &identity, info);
+            info.server_id.as_str().to_owned()
+        }
     };
     directory.lang = lang.clone();
     Ok(Box::new(ConnectedSession {

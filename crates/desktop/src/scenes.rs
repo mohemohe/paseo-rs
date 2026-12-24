@@ -390,6 +390,7 @@ fn connected_hosts_scene(state: &mut State) {
     crate::state::apply_server_info(
         state,
         crate::state::ServerInfoView {
+            current_account: None,
             machine_kind: None,
             server_id: "demo".into(),
             hostname: Some("MacBook Pro".into()),

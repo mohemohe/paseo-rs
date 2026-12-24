@@ -545,6 +545,7 @@ mod tests {
         state.live_mode = true;
         state.bridge_commands = Some(tx);
         state.server_info = Some(ServerInfoView {
+            current_account: None,
             machine_kind: None,
             server_id: "test-host".into(),
             hostname: Some("desktop".into()),

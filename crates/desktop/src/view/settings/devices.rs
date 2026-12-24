@@ -689,6 +689,7 @@ mod tests {
         s.live_mode = true;
         s.bridge_commands = Some(tx);
         s.server_info = Some(ServerInfoView {
+            current_account: None,
             machine_kind: None,
             server_id: "host".into(),
             hostname: None,

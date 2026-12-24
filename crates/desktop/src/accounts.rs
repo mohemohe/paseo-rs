@@ -108,6 +108,11 @@ pub(crate) fn initial(label: &str) -> String {
         .to_string()
 }
 
+/// The account signed in here on the displayed host.
+pub(crate) fn signed_in(state: &State) -> Option<&UserMessageAuthor> {
+    state.server_info.as_ref()?.current_account.as_ref()
+}
+
 /// The accounts the host with this id lists, while they are known.
 pub(crate) fn listed<'a>(state: &'a State, server_id: &str) -> Option<&'a [AccessAccountEntry]> {
     state.accounts.get(server_id).map(Vec::as_slice)
@@ -117,11 +122,18 @@ pub(crate) fn listed<'a>(state: &'a State, server_id: &str) -> Option<&'a [Acces
 /// thread of one person, on a host with one person's account, draws none. Otherwise the first
 /// prompt of each run names its author: as the host lists the account now, or as the prompt
 /// recorded it once the account is gone.
+///
+/// `sending` is who signed in here, while a prompt the host has not recorded yet follows the
+/// thread. The second value is the author to draw above the first of those.
 pub(crate) fn authors(
     rows: &[TimelineEntry],
     slots: &[Slot],
     accounts: Option<&[AccessAccountEntry]>,
-) -> HashMap<String, UserMessageAuthor> {
+    sending: Option<&UserMessageAuthor>,
+) -> (
+    HashMap<String, UserMessageAuthor>,
+    Option<UserMessageAuthor>,
+) {
     fn stamped(row: &TimelineEntry) -> Option<&UserMessageAuthor> {
         row.author.as_ref().filter(|_| row.sender.is_none())
     }
@@ -135,10 +147,11 @@ pub(crate) fn authors(
     let wrote: HashSet<&str> = rows
         .iter()
         .filter_map(stamped)
+        .chain(sending)
         .map(|own| own.account_id.as_str())
         .collect();
     if wrote.is_empty() {
-        return HashMap::new();
+        return Default::default();
     }
     let live = |id: &str| accounts?.iter().find(|own| own.id == id);
     // Service accounts do not make a host shared, but one that writes in a thread is an author.
@@ -148,8 +161,21 @@ pub(crate) fn authors(
                 || wrote.iter().any(|id| live(id).is_none())
         });
     if !shared {
-        return HashMap::new();
+        return Default::default();
     }
+    let latest = |own: &UserMessageAuthor| {
+        live(&own.account_id).map_or_else(
+            || own.clone(),
+            |account| UserMessageAuthor {
+                account_id: account.id.clone(),
+                label: account.label.clone(),
+                avatar_revision: match &account.avatar_revision.0 {
+                    Some(revision) => OptionalNullable::Value(revision.clone()),
+                    None => OptionalNullable::Null,
+                },
+            },
+        )
+    };
     let mut above: Option<&TimelineEntry> = None;
     let mut named = HashMap::new();
     for slot in slots {
@@ -161,22 +187,14 @@ pub(crate) fn authors(
             && above.is_none_or(|above| run(above) != run(row))
             && let Some(own) = stamped(row)
         {
-            let author = live(&own.account_id).map_or_else(
-                || own.clone(),
-                |account| UserMessageAuthor {
-                    account_id: account.id.clone(),
-                    label: account.label.clone(),
-                    avatar_revision: match &account.avatar_revision.0 {
-                        Some(revision) => OptionalNullable::Value(revision.clone()),
-                        None => OptionalNullable::Null,
-                    },
-                },
-            );
-            named.insert(row.id.clone(), author);
+            named.insert(row.id.clone(), latest(own));
         }
         above = prompt;
     }
-    named
+    let sending = sending
+        .filter(|own| above.is_none_or(|above| run(above) != (false, own.account_id.as_str())))
+        .map(latest);
+    (named, sending)
 }
 
 #[cfg(test)]
@@ -212,7 +230,7 @@ mod tests {
                 footer_below: false,
             })
             .collect();
-        let authors = authors(rows, &slots, accounts);
+        let (authors, _) = authors(rows, &slots, accounts, None);
         rows.iter()
             .map(|row| {
                 authors
@@ -250,6 +268,30 @@ mod tests {
             named(&rows, Some(&accounts)),
             ["me now", "", "gone then", "", "gone then", ""]
         );
+    }
+
+    #[test]
+    fn a_prompt_on_its_way_names_who_signed_in_here() {
+        let me = row("sent", Some("me")).author.unwrap();
+        let above = |rows: &[TimelineEntry], accounts: &[AccessAccountEntry]| {
+            let slots: Vec<_> = (0..rows.len())
+                .map(|index| Slot::Row {
+                    index,
+                    streaming: false,
+                    footer_below: false,
+                })
+                .collect();
+            authors(rows, &slots, Some(accounts), Some(&me))
+                .1
+                .map(|own| own.label)
+        };
+        let solo = [account("me", false)];
+        let shared = [account("me", false), account("you", false)];
+        assert_eq!(above(&[], &solo), None);
+        assert_eq!(above(&[], &shared).as_deref(), Some("me now"));
+        assert_eq!(above(&[row("1", Some("me"))], &shared), None);
+        let theirs = [row("1", Some("you"))];
+        assert_eq!(above(&theirs, &shared).as_deref(), Some("me now"));
     }
 
     #[test]

@@ -763,6 +763,8 @@ pub struct ServerInfoView {
     /// What the daemon runs on (`machineKind`), such as `laptop`.
     pub machine_kind: Option<String>,
     pub features: BTreeSet<String>,
+    /// The account this app is signed in to (`currentAccount`).
+    pub current_account: Option<paseo_protocol::UserMessageAuthor>,
 }
 
 /// Which session a handshake came from: the managing daemon, or a routed host.

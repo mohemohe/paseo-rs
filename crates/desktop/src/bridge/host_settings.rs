@@ -19,6 +19,16 @@ pub(super) fn server_info_view(client: &DaemonClient) -> ServerInfoView {
             .filter(|(_, value)| value.as_bool() == Some(true))
             .map(|(name, _)| name.clone())
             .collect(),
+        current_account: info.extra.get("currentAccount").and_then(|account| {
+            Some(paseo_protocol::UserMessageAuthor {
+                account_id: account["id"].as_str()?.to_owned(),
+                label: account["label"].as_str()?.to_owned(),
+                avatar_revision: match account["avatarRevision"].as_str() {
+                    Some(revision) => paseo_protocol::OptionalNullable::Value(revision.to_owned()),
+                    None => paseo_protocol::OptionalNullable::Null,
+                },
+            })
+        }),
     }
 }
 

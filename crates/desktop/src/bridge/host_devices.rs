@@ -510,9 +510,20 @@ async fn write_password(
         &connector.manager_id,
         server_id,
         local_auth,
-        password,
+        password.clone(),
         &result,
     );
+    if server_id == connector.manager_id && result.is_ok() {
+        let identity = connector.identity.snapshot();
+        let info = client.server_info();
+        passwords::changed(
+            &connector.home,
+            &connector.endpoint,
+            &identity,
+            password.as_ref(),
+            info,
+        );
+    }
     result
 }
 

@@ -48,6 +48,7 @@ fn entry_row(
     t: &Theme,
 ) -> El {
     let name = row()
+        .flex_wrap()
         .gap(8.)
         .center_y()
         .min_w(0.)
@@ -325,6 +326,15 @@ fn revoke_button(state: &State, label: &str, change: AccessChange, name: &str, t
     )
 }
 
+/// Where a row says `text`: at its end, or under the name in a narrow window, as a hint.
+fn beside_or_below(text: String, t: &Theme) -> (Option<String>, Option<El>) {
+    if crate::view::is_compact(State::sidebar_window_width()) {
+        (Some(text), None)
+    } else {
+        (None, Some(status_text(text, t)))
+    }
+}
+
 fn account_rows(state: &State, account: &AccountView, yours: bool, t: &Theme) -> Vec<El> {
     let lang = state.settings.lang();
     let access = &state.remote_settings.devices.access;
@@ -357,16 +367,16 @@ fn account_rows(state: &State, account: &AccountView, yours: bool, t: &Theme) ->
             State::edit_profile,
         )
     });
+    let (hint, summary) = beside_or_below(summary, t);
     let mut rows = vec![
         entry_row(
             avatar(state, account),
             &account.label,
             Some(role_name(account.owner, lang)),
-            None,
-            edit.into_iter().chain([
-                status_text(summary, t),
-                icon(chevron, 16.).color(t.foreground_muted),
-            ]),
+            hint,
+            edit.into_iter()
+                .chain(summary)
+                .chain([icon(chevron, 16.).color(t.foreground_muted)]),
             t,
         )
         .key(format!("devices-account-{id}"))
@@ -455,15 +465,13 @@ fn device_row(state: &State, device: &DeviceView, t: &Theme) -> El {
             t,
         )
     });
+    let (hint, status) = status.map_or((None, None), |status| beside_or_below(status, t));
     entry_row(
         leading,
         &device.label,
         None,
-        None,
-        status
-            .map(|status| status_text(status, t))
-            .into_iter()
-            .chain(revoke),
+        hint,
+        status.into_iter().chain(revoke),
         t,
     )
     .key(format!("devices-device-{}", device.id))

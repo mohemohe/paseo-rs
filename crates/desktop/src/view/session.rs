@@ -623,7 +623,9 @@ fn timeline_entries(
         .server_id
         .or(displayed)
         .and_then(|host| crate::accounts::listed(state, host));
-    *session.source.authors.borrow_mut() = crate::accounts::authors(rows, &slots, accounts);
+    let sending = crate::accounts::signed_in(state).filter(|_| !pending.is_empty());
+    let (authors, sender) = crate::accounts::authors(rows, &slots, accounts, sending);
+    *session.source.authors.borrow_mut() = authors;
     if !session.remote {
         session
             .source
@@ -638,7 +640,7 @@ fn timeline_entries(
     // Sends the daemon has not recorded yet follow the timeline (above its working indicator),
     // as upstream's optimistic user rows do.
     if !pending.is_empty() {
-        push_pending_rows(&mut entries, state, &pending, above, t);
+        push_pending_rows(&mut entries, state, &pending, sender, above, t);
         above = Some(Shape::Prompt);
     }
     if let Some(slot) = running
@@ -712,11 +714,13 @@ fn child_header(state: &State, child: &ChildTimeline, session: SessionPane<'_>, 
     header
 }
 
-/// Messages sent to the agent that its timeline does not show yet, as user rows.
+/// Messages sent to the agent that its timeline does not show yet, as user rows. The first
+/// names its author, when there is one to name.
 fn push_pending_rows(
     entries: &mut El,
     state: &State,
     pending: &[PendingRow<'_>],
+    mut author: Option<paseo_protocol::UserMessageAuthor>,
     above: Option<Shape>,
     t: &Theme,
 ) {
@@ -739,10 +743,47 @@ fn push_pending_rows(
                 .label(format!("You: {body}"))
                 .w_full()
                 .pt(gap)
+                .children(author.take().map(|author| {
+                    let key = format!("pending-message-{}-author", row.id);
+                    author_line(state, key, server_id, &author, t)
+                }))
                 .child(user_bubble(state, None, &body, attachments, ("", None), t)),
         );
         gap = 4.0;
     }
+}
+
+/// Who wrote the prompt below it.
+fn author_line(
+    state: &State,
+    key: String,
+    server_id: Option<&str>,
+    author: &paseo_protocol::UserMessageAuthor,
+    t: &Theme,
+) -> El {
+    let account = (author.account_id.as_str(), author.label.as_str());
+    let revision = author.avatar_revision.as_value().map(String::as_str);
+    row()
+        .key(key)
+        .w_full()
+        .h(28.0)
+        .justify_end()
+        .center_y()
+        .gap(6.0)
+        .child(super::accounts::avatar(
+            state,
+            server_id.unwrap_or_default(),
+            account,
+            revision,
+            18.0,
+        ))
+        .child(
+            text(author.label.clone())
+                .shrink()
+                .truncate()
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        )
 }
 
 /// Upstream `UserMessage`'s bubble: a right-aligned `surface3` bubble whose top-right corner is
@@ -807,6 +848,9 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
         .iter()
         .map(|attachment| super::composer::sent_attachment(state, attachment, server_id, t))
         .collect();
+    let accounts = server_id.and_then(|host| crate::accounts::listed(state, host));
+    let me = crate::accounts::signed_in(state);
+    let (_, author) = crate::accounts::authors(&[], &[], accounts, me);
     super::content_width(
         col()
             .key("draft-pending-prompt")
@@ -815,6 +859,10 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
     )
     .px(8.0)
     .py(16.0)
+    .children(author.map(|author| {
+        let key = "draft-pending-prompt-author".to_owned();
+        author_line(state, key, server_id, &author, t)
+    }))
     .child(user_bubble(state, None, &body, attachments, ("", None), t))
 }
 
@@ -1417,31 +1465,8 @@ fn user_message(
         message.push_child(row().w_full().justify_end().mb(4.0).child(control));
     }
     if let Some(author) = session.source.authors.borrow().get(&entry.id) {
-        let account = (author.account_id.as_str(), author.label.as_str());
-        let revision = author.avatar_revision.as_value().map(String::as_str);
-        message.push_child(
-            row()
-                .key(format!("timeline-entry-{}-author", entry.id))
-                .w_full()
-                .h(28.0)
-                .justify_end()
-                .center_y()
-                .gap(6.0)
-                .child(super::accounts::avatar(
-                    state,
-                    server_id.unwrap_or_default(),
-                    account,
-                    revision,
-                    18.0,
-                ))
-                .child(
-                    text(author.label.clone())
-                        .shrink()
-                        .truncate()
-                        .font(type_scale::sm())
-                        .color(t.foreground_muted),
-                ),
-        );
+        let key = format!("timeline-entry-{}-author", entry.id);
+        message.push_child(author_line(state, key, server_id, author, t));
     }
     message
         .child(user_bubble(
