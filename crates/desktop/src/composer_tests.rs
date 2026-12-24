@@ -4072,6 +4072,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
         panels: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         timeline: Default::default(),
         composer: Default::default(),

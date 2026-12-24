@@ -221,7 +221,9 @@ fn a_file_panel_reads_writes_and_follows_its_file() {
     wait_for(&runtime, &format!("{about} - one"));
 
     // The panel's own write does not read the file again, and keeps its byte order mark.
-    runtime.select_command_center_item("save").unwrap();
+    runtime
+        .select_command_center_item("save", &Default::default())
+        .unwrap();
     let events = wait_for(&runtime, &format!("{about} kept one"));
     assert_eq!(host.text(), "\u{feff}saved");
     let changes: Vec<_> = events
@@ -247,7 +249,9 @@ fn a_file_panel_reads_writes_and_follows_its_file() {
 
     host.change(Some(b"two"));
     wait_for(&runtime, &format!("{about} kept two"));
-    runtime.select_command_center_item("url").unwrap();
+    runtime
+        .select_command_center_item("url", &Default::default())
+        .unwrap();
     wait_for(
         &runtime,
         &format!("{about} data:text/plain;base64,dHdv two"),
@@ -258,7 +262,9 @@ fn a_file_panel_reads_writes_and_follows_its_file() {
         let mut disk = host.0.lock().unwrap();
         disk.version += 1;
     }
-    runtime.select_command_center_item("conflict").unwrap();
+    runtime
+        .select_command_center_item("conflict", &Default::default())
+        .unwrap();
     wait_for(&runtime, &format!("{about} conflict two"));
     let deadline = Instant::now() + Duration::from_secs(5);
     while host.text() != "forced" && Instant::now() < deadline {

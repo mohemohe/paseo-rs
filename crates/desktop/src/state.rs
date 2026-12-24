@@ -1699,6 +1699,7 @@ pub struct PluginRuntimeSnapshot {
     pub row_badges: Vec<PluginRowBadgeSnapshot>,
     pub diagnostics: Vec<PluginUiDiagnostic>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
+    pub shortcuts: crate::plugin_shortcuts::PluginShortcuts,
     pub attachment_sources: Vec<paseo_plugin_ui::AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
     pub composer: crate::plugin_composer::ComposerSnapshot,
@@ -2362,6 +2363,10 @@ pub struct State {
     pub(crate) shortcut_capture: Option<crate::shortcuts::Capture>,
     pub(crate) shortcut_pending: Option<crate::shortcuts::Pending>,
     pub(crate) shortcut_mismatch: bool,
+    /// How many plugin actions were asked for: names the last one.
+    pub(crate) plugin_runs: u64,
+    /// The key the last one was asked for with, for when the plugin passes it on.
+    pub(crate) plugin_key: Option<crate::shortcuts::PluginKey>,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
@@ -2874,6 +2879,8 @@ impl Default for State {
             shortcut_capture: None,
             shortcut_pending: None,
             shortcut_mismatch: false,
+            plugin_runs: 0,
+            plugin_key: None,
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
@@ -6017,6 +6024,11 @@ impl State {
                     && panel.location == location
                     && panel.agent_id.as_deref() == agent_id
             })
+    }
+
+    pub(crate) fn shown_settings_screen(&self) -> Option<&PluginWorkspacePanelSnapshot> {
+        self.active_settings_screen()
+            .filter(|_| self.mounted_settings_screen.is_some())
     }
 
     /// The user dismissed the popover of one of the plugin's sidebar items.

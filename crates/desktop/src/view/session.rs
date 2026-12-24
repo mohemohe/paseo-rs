@@ -3846,6 +3846,7 @@ mod tests {
             panels: Vec::new(),
             diagnostics: Vec::new(),
             command_center_items: Vec::new(),
+            shortcuts: Default::default(),
             attachment_sources: Vec::new(),
             composer_pills: Vec::new(),
             composer: Default::default(),

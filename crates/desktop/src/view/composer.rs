@@ -2455,6 +2455,7 @@ mod tests {
                 panels: vec![],
                 diagnostics: vec![],
                 command_center_items: vec![],
+                shortcuts: Default::default(),
                 attachment_sources: vec![source.clone()],
                 composer_pills: vec![],
                 composer: Default::default(),

@@ -307,7 +307,7 @@ fn fixture_contributes_panel_command_and_neutral_tree() {
 
     runtime.drain_events();
     runtime
-        .select_command_center_item("open-counter")
+        .select_command_center_item("open-counter", &Default::default())
         .expect("command-center item selects");
     assert!(runtime.drain_events().iter().any(|event| matches!(
         event,
@@ -532,7 +532,7 @@ pub(crate) fn synthetic_bundle(source: &str) -> ClientPluginBundle {
     }
 }
 
-fn start_synthetic(source: &str) -> Result<PluginUiRuntime, PluginError> {
+pub(crate) fn start_synthetic(source: &str) -> Result<PluginUiRuntime, PluginError> {
     start_synthetic_with_host(source, Arc::new(FakeHost::default()))
 }
 
@@ -577,7 +577,9 @@ fn plugin_agent_panel_registration_shares_ids_and_skips_unknown_contexts() {
         PluginUiEvent::Console { stream: crate::ConsoleStream::Stderr, message }
             if message.contains("skipped") && message.contains("unsupported context \"other\"")
     )));
-    runtime.select_command_center_item("replace").unwrap();
+    runtime
+        .select_command_center_item("replace", &Default::default())
+        .unwrap();
     let panels = runtime.contributions().workspace_panels;
     assert_eq!(panels.len(), 1);
     assert_eq!(panels[0].id, "details");
@@ -646,7 +648,9 @@ fn plugin_open_panel_requires_workspace_except_in_workspace_commands() {
         }"#,
     )
     .unwrap();
-    runtime.select_command_center_item("show").unwrap();
+    runtime
+        .select_command_center_item("show", &Default::default())
+        .unwrap();
     let requests = runtime
         .drain_events()
         .into_iter()
@@ -1117,7 +1121,7 @@ fn one_shot_agents_list_operations_are_removed_after_successful_completion() {
     assert_eq!(host.agents_list_calls(), 1);
     host.complete_agents();
     runtime
-        .select_command_center_item("reload-agents")
+        .select_command_center_item("reload-agents", &Default::default())
         .expect("second one-shot agents list starts");
     assert_eq!(host.agents_list_calls(), 2);
     host.complete_agents();
@@ -1157,7 +1161,7 @@ fn callable_removers_dispose_panel_instances_and_are_cleanup_safe() {
         .render_workspace_panel("disposable", input())
         .expect("first panel render");
     runtime
-        .select_command_center_item("recreate-panel")
+        .select_command_center_item("recreate-panel", &Default::default())
         .expect("panel registration is recreated");
     let second = runtime
         .render_workspace_panel("disposable", input())
@@ -1279,7 +1283,7 @@ fn async_command_and_pill_rejections_are_diagnosed() {
     .expect("runtime starts");
 
     runtime
-        .select_command_center_item("async-command")
+        .select_command_center_item("async-command", &Default::default())
         .expect("command returns synchronously");
     let pill_key = runtime.contributions().composer_pills[0].key.clone();
     runtime
@@ -1323,7 +1327,7 @@ fn async_command_rejection_after_host_completion_is_diagnosed() {
     .expect("runtime starts with observable host");
 
     runtime
-        .select_command_center_item("deferred-command")
+        .select_command_center_item("deferred-command", &Default::default())
         .expect("command starts asynchronously");
     host.complete_agents();
     runtime
@@ -2924,7 +2928,9 @@ fn attachment_source_publishes_search_metadata_and_supports_cleanup() {
             output: Some(output),
         }]
     );
-    runtime.select_command_center_item("dispose").unwrap();
+    runtime
+        .select_command_center_item("dispose", &Default::default())
+        .unwrap();
     assert!(runtime.contributions().attachment_sources.is_empty());
     assert!(runtime.shutdown().unwrap().cleanup_error.is_none());
 }
@@ -4276,7 +4282,9 @@ fn open_settings_requests_a_registered_settings_screen() {
     )
     .unwrap();
     runtime.drain_events();
-    runtime.select_command_center_item("open").unwrap();
+    runtime
+        .select_command_center_item("open", &Default::default())
+        .unwrap();
     let events = runtime.drain_events();
     assert!(
         events.iter().any(|event| matches!(
@@ -4290,7 +4298,9 @@ fn open_settings_requests_a_registered_settings_screen() {
             .iter()
             .any(|event| matches!(event, PluginUiEvent::OpenScreenRequested { .. }))
     );
-    let error = runtime.select_command_center_item("missing").unwrap_err();
+    let error = runtime
+        .select_command_center_item("missing", &Default::default())
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -4435,7 +4445,9 @@ fn settings_screens_validate_registration_and_preserve_order() {
     assert_eq!(screens[0].title, "General");
     assert_eq!(screens[0].icon, Some(PluginIcon::Named("settings".into())));
     assert_eq!(screens[1].id, "advanced");
-    runtime.select_command_center_item("remove").unwrap();
+    runtime
+        .select_command_center_item("remove", &Default::default())
+        .unwrap();
     assert_eq!(runtime.contributions().settings_screens, screens[1..]);
     assert!(runtime.render_settings_screen("general", input()).is_err());
     runtime.shutdown().unwrap();
@@ -4509,7 +4521,9 @@ fn settings_screen_dispatch_is_scoped_to_the_mounted_instance() {
     );
     let next = runtime.render_settings_screen("shared", input()).unwrap();
     assert_ne!(next.instance_id, first.instance_id);
-    runtime.select_command_center_item("dispose").unwrap();
+    runtime
+        .select_command_center_item("dispose", &Default::default())
+        .unwrap();
     let handler = labeled_press_handler(&next, "Increment");
     assert!(runtime.dispatch_ui_event(next.revision, handler).is_err());
     assert_eq!(

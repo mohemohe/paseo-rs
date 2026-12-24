@@ -25,6 +25,7 @@ fn tree(instance_id: u64, root: NeutralNode) -> Arc<NeutralUiTree> {
         instance_id,
         revision: 1,
         root,
+        shortcuts: Default::default(),
     })
 }
 
@@ -78,6 +79,7 @@ fn snapshot(pills: Vec<ComposerPillContribution>) -> PluginRuntimeSnapshot {
         row_badges: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         composer_pills: pills,
         composer: ComposerSnapshot::default(),

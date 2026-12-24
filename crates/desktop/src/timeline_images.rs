@@ -675,6 +675,7 @@ fn plugin_images_download_once_while_they_are_shown() {
             events: Default::default(),
             children: Vec::new(),
         },
+        shortcuts: Default::default(),
     };
     let palette = crate::plugin_view::PluginPalette::new(crate::theme::theme(true));
     let render = || {

@@ -27,6 +27,7 @@ use crate::file_panels::{FilePanelMount, FilePanelMounts, FilePanelsSnapshot, Fi
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_bundle_cache::BundleCache;
 use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
+use crate::plugin_shortcuts::PluginShortcuts;
 use crate::preferences::PreferenceStore;
 use crate::state::{
     OpenPluginPanels, PluginActionKind, PluginActionOutcome, PluginConsoleEntry,
@@ -191,9 +192,10 @@ pub(crate) enum PluginPanelCommand {
         handler_id: u64,
         payload: Option<Value>,
     },
-    SelectCommand {
+    RunCommand {
         plugin_id: String,
-        item_id: String,
+        command: PluginCommandRef,
+        target: paseo_plugin_ui::CommandTarget,
     },
     /// Runs the action of a plugin composer pill, or of the menu item at `path`.
     PressComposerPill {
@@ -221,6 +223,17 @@ pub(crate) enum PluginPanelCommand {
         settings_id: String,
     },
     Shutdown,
+}
+
+/// A command center item with an `onSelect`, or an action.
+pub(crate) enum PluginCommandRef {
+    Item(String),
+    Action {
+        run_id: u64,
+        id: String,
+        /// The mounted components to ask first, innermost first.
+        surfaces: Vec<u64>,
+    },
 }
 
 /// Owner of the dedicated plugin panel supervisor thread. Dropping it requests bounded
@@ -848,17 +861,39 @@ impl SupervisorState {
                 handler_id,
                 payload,
             } => self.dispatch_ui_event(&plugin_id, &panel_id, revision, handler_id, payload),
-            PluginPanelCommand::SelectCommand { plugin_id, item_id } => {
+            PluginPanelCommand::RunCommand {
+                plugin_id,
+                command,
+                target,
+            } => {
                 if let Some(entry) = self.entries.get_mut(&plugin_id)
                     && let Some(runtime) = &entry.runtime
-                    && let Err(error) = runtime.select_command_center_item(&item_id)
                 {
-                    entry.error = Some(trf(
-                        self.lang.get(),
-                        "プラグインのコマンド実行に失敗しました: {0}",
-                        &[&error.to_string()],
-                    ));
-                    self.emit_snapshot();
+                    let taken = match &command {
+                        PluginCommandRef::Item(id) => runtime
+                            .select_command_center_item(id, &target)
+                            .map(|()| true),
+                        PluginCommandRef::Action { id, surfaces, .. } => {
+                            runtime.run_action(id, surfaces, &target)
+                        }
+                    };
+                    match taken {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let PluginCommandRef::Action { run_id, .. } = command {
+                                let declined = BridgeEvent::PluginActionDeclined(run_id);
+                                let _ = emit(&self.events, &self.waker, declined);
+                            }
+                        }
+                        Err(error) => {
+                            entry.error = Some(trf(
+                                self.lang.get(),
+                                "プラグインのコマンド実行に失敗しました: {0}",
+                                &[&error.to_string()],
+                            ));
+                            self.emit_snapshot();
+                        }
+                    }
                 }
             }
             PluginPanelCommand::PressComposerPill {
@@ -2368,6 +2403,10 @@ impl SupervisorState {
                         .collect(),
                     diagnostics,
                     command_center_items: contributions.command_center_items,
+                    shortcuts: PluginShortcuts {
+                        actions: contributions.actions,
+                        keybindings: contributions.keybindings,
+                    },
                     attachment_sources: contributions.attachment_sources,
                     composer_pills: contributions.composer_pills,
                     composer: ComposerSnapshot {
@@ -3155,9 +3194,10 @@ mod tests {
         };
         latest();
         let select = |state: &mut SupervisorState, item: &str| {
-            state.process_command(PluginPanelCommand::SelectCommand {
+            state.process_command(PluginPanelCommand::RunCommand {
                 plugin_id: ID.into(),
-                item_id: item.into(),
+                command: PluginCommandRef::Item(item.into()),
+                target: Default::default(),
             });
             state.drain_runtime_events();
         };
@@ -3680,6 +3720,9 @@ mod tests {
                 client.addSettingsScreen({id: "prefs", title: "Prefs", Component() { return null; }});
                 client.addCommandCenterItem({id: "open", title: "Open",
                     onSelect({openSettings}) { openSettings("prefs"); }});
+                client.addAction({id: "act", title: "Act", context: "global",
+                    run({openSettings}) { openSettings("prefs"); }});
+                client.addKeybinding({id: "key", action: "act", combo: "Mod+Shift+Y"});
                 client.addSidebarHeaderItem({id: "row", title: "Row", Component() {
                     const s = useSettings(display);
                     return createElement("Text", null, s.status === "ready" ? s.values.title : s.status);
@@ -3692,14 +3735,28 @@ mod tests {
         state.catalog_loaded(vec![catalog]);
         state.drain_runtime_events();
 
-        state.process_command(PluginPanelCommand::SelectCommand {
-            plugin_id: ID.into(),
-            item_id: "open".into(),
-        });
-        state.drain_runtime_events();
+        let action = PluginCommandRef::Action {
+            run_id: 1,
+            id: "act".into(),
+            surfaces: vec![],
+        };
+        for command in [PluginCommandRef::Item("open".into()), action] {
+            state.process_command(PluginPanelCommand::RunCommand {
+                plugin_id: ID.into(),
+                command,
+                target: Default::default(),
+            });
+            state.drain_runtime_events();
+        }
+        let mut keys = Vec::new();
         let opened = updates
             .try_iter()
             .filter_map(|event| match event {
+                BridgeEvent::PluginPanelsUpdated { mut plugins } => {
+                    let shortcuts = plugins.remove(0).shortcuts;
+                    keys.extend(shortcuts.keybindings.into_iter().map(|key| key.combo));
+                    None
+                }
                 BridgeEvent::OpenPluginSettings {
                     plugin_id,
                     screen_id,
@@ -3708,7 +3765,9 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(opened, [(ID.to_owned(), "prefs".to_owned())]);
+        let prefs = (ID.to_owned(), "prefs".to_owned());
+        assert_eq!(opened, [prefs.clone(), prefs]);
+        assert_eq!(keys.first().map(String::as_str), Some("Mod+Shift+Y"));
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut next_read = |state: &mut SupervisorState| loop {

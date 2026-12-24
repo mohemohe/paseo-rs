@@ -916,6 +916,7 @@ pub(crate) fn scene(state: &mut State) {
         instance_id: 1,
         revision: 1,
         root: serde_json::from_value(root).expect("scene tree"),
+        shortcuts: Default::default(),
     };
     let panel = PluginFilePanel {
         id: "notes".into(),
@@ -940,6 +941,7 @@ pub(crate) fn scene(state: &mut State) {
         row_badges: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
         composer: Default::default(),

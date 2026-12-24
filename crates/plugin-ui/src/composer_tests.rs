@@ -183,7 +183,9 @@ fn popover_pill_draws_its_component_icon_and_live_content_from_a_store() {
     assert_ne!(drawn.instance_id, opened.instance_id);
     runtime.drain_events();
 
-    runtime.select_command_center_item("tick").unwrap();
+    runtime
+        .select_command_center_item("tick", &Default::default())
+        .unwrap();
     let events = runtime.drain_events();
     let rendered: Vec<_> = events
         .iter()
@@ -215,7 +217,9 @@ fn popover_pill_draws_its_component_icon_and_live_content_from_a_store() {
     // Unmounting runs effect cleanups, so a store observed only while visible stops.
     runtime.unmount_workspace_panel(opened.instance_id).unwrap();
     runtime.unmount_workspace_panel(drawn.instance_id).unwrap();
-    runtime.select_command_center_item("tick").unwrap();
+    runtime
+        .select_command_center_item("tick", &Default::default())
+        .unwrap();
     let log: Vec<_> = runtime
         .drain_events()
         .into_iter()
@@ -307,7 +311,9 @@ fn a_pending_press_blocks_the_pill_and_a_failure_is_reported() {
     runtime.press_composer_pill(&key).unwrap();
     assert!(pill(&runtime).pending);
     runtime.press_composer_pill(&key).unwrap();
-    runtime.select_command_center_item("settle").unwrap();
+    runtime
+        .select_command_center_item("settle", &Default::default())
+        .unwrap();
     assert!(!pill(&runtime).pending);
     let events = runtime.drain_events();
     assert!(events.contains(&PluginUiEvent::ComposerPillFailed {
@@ -339,14 +345,20 @@ fn replacing_a_popover_closes_it_and_label_updates_keep_it() {
     let first = runtime.render_composer_surface(&surface, input()).unwrap();
     assert_eq!(text(&first), "one");
     runtime.drain_events();
-    runtime.select_command_center_item("label").unwrap();
+    runtime
+        .select_command_center_item("label", &Default::default())
+        .unwrap();
     assert_eq!(popovers(&runtime), []);
-    runtime.select_command_center_item("content").unwrap();
+    runtime
+        .select_command_center_item("content", &Default::default())
+        .unwrap();
     assert_eq!(popovers(&runtime), [(surface.clone(), false)]);
     let second = runtime.render_composer_surface(&surface, input()).unwrap();
     assert_eq!(text(&second), "two");
     assert_ne!(first.instance_id, second.instance_id);
-    runtime.select_command_center_item("hide").unwrap();
+    runtime
+        .select_command_center_item("hide", &Default::default())
+        .unwrap();
     assert!(pill(&runtime).hidden);
     assert!(runtime.render_composer_surface(&surface, input()).is_err());
 }
@@ -437,7 +449,9 @@ fn pill_items_draw_per_agent_and_open_their_own_popover() {
         .unwrap();
     assert_eq!(popovers(&runtime), [(details.clone(), false)]);
 
-    runtime.select_command_center_item("remove").unwrap();
+    runtime
+        .select_command_center_item("remove", &Default::default())
+        .unwrap();
     assert_eq!(runtime.contributions().composer_pill_items.len(), 1);
     assert!(runtime.render_composer_surface(&details, input()).is_err());
 }

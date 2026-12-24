@@ -31,6 +31,7 @@ fn snapshot(panels: Vec<PluginFilePanel>) -> PluginRuntimeSnapshot {
         row_badges: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
         composer: Default::default(),
@@ -48,6 +49,7 @@ fn drawn(mount: &FilePanelMount, words: &str) -> PluginRuntimeSnapshot {
         instance_id: 1,
         revision: 1,
         root: NeutralNode::Text { text: words.into() },
+        shortcuts: Default::default(),
     };
     let trees = &mut plugin.file_panels.trees;
     trees.insert(mount.key(), Ok(Arc::new(tree)));

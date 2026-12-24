@@ -358,6 +358,16 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
     {
         line.push_child(icon(&icons::CHECK, metrics::ICON_SM).color(t.foreground));
     }
+    if let CommandResult::Action(action) = result
+        && let ActionKind::Plugin {
+            plugin_id,
+            action: Some(action),
+            ..
+        } = &action.kind
+        && let Some(keys) = crate::plugin_shortcuts::action_labels(state, plugin_id, action)
+    {
+        line.push_child(super::sidebar::shortcut_chord(keys, t));
+    }
     line = line.children(archived_controls(state, result, t));
     let key = result.key();
     line.on_press_tx(move |state: &mut State, tx| {

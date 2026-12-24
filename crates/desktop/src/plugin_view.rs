@@ -942,6 +942,14 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             )
             .key(path.clone())
         }
+        HostComponentKind::Shortcut => {
+            let keys = style_string(props, "action")
+                .and_then(|action| crate::plugin_shortcuts::frame_labels(plugin_id, action));
+            let Some(keys) = keys else {
+                return el().size(0., 0.);
+            };
+            crate::view::shortcut_chord(keys, &palette.theme).key(path.clone())
+        }
         HostComponentKind::Text => {
             let mut content = String::new();
             let mut spans = Vec::new();
@@ -1736,6 +1744,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             HostComponentKind::Text
             | HostComponentKind::Markdown
             | HostComponentKind::Icon
+            | HostComponentKind::Shortcut
             | HostComponentKind::WorkspaceRowBadge => element.role("text"),
             HostComponentKind::View
             | HostComponentKind::TextInput
@@ -2992,6 +3001,7 @@ mod tests {
                         vec![badge, trailing],
                         1,
                     ),
+                    shortcuts: Default::default(),
                 };
                 render_tree(
                     Some(state),
@@ -3129,6 +3139,7 @@ mod tests {
                     },
                 ],
             },
+            shortcuts: Default::default(),
         };
         let palette = PluginPalette::new(theme::theme(true));
         fn view(tree: &NeutralUiTree, _: &mut rune::Cx<NeutralUiTree>) -> El {
@@ -3305,6 +3316,7 @@ mod tests {
                     vec![],
                 )],
             ),
+            shortcuts: Default::default(),
         };
         let mut rt = rune::Runtime::new(
             tree,
@@ -3339,6 +3351,7 @@ mod tests {
                 events: BTreeMap::from([("onChangeText".into(), 7)]),
                 children: vec![],
             },
+            shortcuts: Default::default(),
         };
         thread_local! {
             static TEST_TREE: std::cell::RefCell<Option<NeutralUiTree>> =
@@ -3430,6 +3443,7 @@ mod tests {
                     ),
                 ],
             ),
+            shortcuts: Default::default(),
         };
         let mut rt = rune::Runtime::new(
             tree,
@@ -3466,6 +3480,7 @@ mod tests {
                 instance_id: 1,
                 revision: 1,
                 root,
+                shortcuts: Default::default(),
             };
             let mut rt = rune::Runtime::new(
                 tree,
@@ -3512,6 +3527,7 @@ mod tests {
                     instance_id: 1,
                     revision: 1,
                     root: node(HostComponentKind::View, json!({}), cards),
+                    shortcuts: Default::default(),
                 };
                 render_neutral_tree(&tree, "test", &PluginPalette::new(theme::theme(true)))
             },
@@ -3588,6 +3604,7 @@ mod tests {
                         json!({"width": 320, "height": 240}),
                         vec![pressable, modal],
                     ),
+                    shortcuts: Default::default(),
                 };
                 render_tree(
                     Some(state),
@@ -3631,6 +3648,7 @@ mod tests {
                 json!({}),
                 vec![literal("# Heading\n\n[Read more](https://example.com)")],
             ),
+            shortcuts: Default::default(),
         };
         let mut rt = rune::Runtime::new(
             tree,

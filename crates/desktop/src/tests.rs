@@ -2781,6 +2781,8 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
         title: "Open counter".to_owned(),
         icon: None,
         context: "workspace".to_owned(),
+        action: None,
+        keywords: Vec::new(),
     }];
     runtime_state.composer_pills = vec![ComposerPillContribution {
         key: "pill-1".to_owned(),
@@ -6559,6 +6561,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         }],
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
         composer: Default::default(),

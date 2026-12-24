@@ -99,7 +99,14 @@ pub(crate) enum WorkerCommand {
     },
     SelectCommandCenterItem {
         item_id: String,
+        target: crate::CommandTarget,
         respond: Sender<Result<(), PluginError>>,
+    },
+    RunAction {
+        action: String,
+        surfaces: Vec<u64>,
+        target: crate::CommandTarget,
+        respond: Sender<Result<bool, PluginError>>,
     },
     PressComposerPill {
         pill_key: String,
@@ -467,14 +474,40 @@ impl PluginUiRuntime {
         })
     }
 
-    pub fn select_command_center_item(&self, item_id: &str) -> Result<(), PluginError> {
+    /// Selects an item that has an `onSelect`; [`Self::run_action`] runs one that names an action.
+    pub fn select_command_center_item(
+        &self,
+        item_id: &str,
+        target: &crate::CommandTarget,
+    ) -> Result<(), PluginError> {
         let (respond, response) = channel();
         self.send_control(WorkerCommand::SelectCommandCenterItem {
             item_id: item_id.to_owned(),
+            target: target.clone(),
             respond,
         })?;
         response.recv().map_err(|_| {
             PluginError::transport("plugin client runtime stopped during command selection")
+        })?
+    }
+
+    /// Runs an action: the handlers of the mounted components `surfaces` names, in that order,
+    /// then the action's own `run`, until one does not decline.
+    pub fn run_action(
+        &self,
+        action: &str,
+        surfaces: &[u64],
+        target: &crate::CommandTarget,
+    ) -> Result<bool, PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::RunAction {
+            action: action.to_owned(),
+            surfaces: surfaces.to_vec(),
+            target: target.clone(),
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped while an action ran")
         })?
     }
 
@@ -681,8 +714,20 @@ fn worker_main(
             } => {
                 let _ = respond.send(worker.dispatch_ui_event(revision, handler_id, payload));
             }
-            WorkerCommand::SelectCommandCenterItem { item_id, respond } => {
-                let _ = respond.send(worker.select_command_center_item(&item_id));
+            WorkerCommand::SelectCommandCenterItem {
+                item_id,
+                target,
+                respond,
+            } => {
+                let _ = respond.send(worker.select_command_center_item(&item_id, &target));
+            }
+            WorkerCommand::RunAction {
+                action,
+                surfaces,
+                target,
+                respond,
+            } => {
+                let _ = respond.send(worker.run_action(&action, &surfaces, &target));
             }
             WorkerCommand::PressComposerPill {
                 pill_key,
@@ -1139,6 +1184,7 @@ impl ClientWorker {
                     retained_handlers: Default::default(),
                     event_handlers: BTreeMap::new(),
                     last_tree: None,
+                    shortcuts: Default::default(),
                 },
             );
             instance_id
@@ -1202,6 +1248,7 @@ impl ClientWorker {
                 used_hooks: BTreeMap::new(),
                 input: revision_input.clone(),
                 context_stack: Vec::new(),
+                shortcuts: Default::default(),
             });
             (
                 component,
@@ -1249,14 +1296,15 @@ impl ClientWorker {
                 },
             )
         })();
-        let used_hooks = {
+        let (used_hooks, mut shortcuts) = {
             let mut state = self.state.0.borrow_mut();
             state
                 .rendering
                 .take()
-                .map(|rendering| rendering.used_hooks)
+                .map(|rendering| (rendering.used_hooks, rendering.shortcuts))
                 .unwrap_or_default()
         };
+        shortcuts.settle();
         let mut root = match render_result {
             Ok(root) => root,
             Err(error) => {
@@ -1290,11 +1338,13 @@ impl ClientWorker {
             if let Some(previous) = &instance.last_tree {
                 retain_control_ids(&previous.root, &mut root, &mut event_handlers);
             }
+            let surface = shortcuts.surface();
+            instance.shortcuts = shortcuts;
             let unchanged = subscription
                 && instance
                     .last_tree
                     .as_ref()
-                    .is_some_and(|old| old.root == root);
+                    .is_some_and(|old| old.root == root && old.shortcuts == surface);
             let same_controls = subscription
                 && !event_handlers.is_empty()
                 && event_handlers.keys().eq(instance.event_handlers.keys());
@@ -1315,6 +1365,7 @@ impl ClientWorker {
                 instance_id,
                 revision,
                 root,
+                shortcuts: surface,
             };
             let published_tree = tree.clone();
             instance.revision = revision;
@@ -1459,6 +1510,7 @@ impl ClientWorker {
             instance_id,
             revision: instance.revision,
             root: crate::NeutralNode::Empty,
+            shortcuts: Default::default(),
         };
         instance.last_tree = Some(tree.clone());
         emit_event(&state.shared, PluginUiEvent::PanelRendered { tree });
@@ -1600,75 +1652,98 @@ impl ClientWorker {
             })
     }
 
-    fn select_command_center_item(&mut self, item_id: &str) -> Result<(), PluginError> {
-        let on_select = {
+    fn select_command_center_item(
+        &mut self,
+        item_id: &str,
+        target: &crate::CommandTarget,
+    ) -> Result<(), PluginError> {
+        let (on_select, kind) = {
             let state = self.state.0.borrow();
             let Some(item) = state.command_center_items.get(item_id) else {
                 return Err(PluginError::ContributionValidation {
                     message: format!("unknown command-center item {item_id:?}"),
                 });
             };
-            item.on_select.clone()
+            (item.on_select.clone(), item.metadata.context.clone())
         };
         let Some(on_select) = on_select else {
             return Ok(());
         };
-        let layout = crate::host::create_workspace_layout_handle("", &mut self.context)
-            .map_err(|error| PluginError::job("command-center selection", error.to_string()))?;
-        let paseo = self
-            .state
-            .0
-            .borrow()
-            .client_paseo
-            .clone()
-            .map_or_else(JsValue::undefined, JsValue::from);
-        let empty_workspace = ObjectInitializer::new(&mut self.context)
-            .property(js_string!("id"), js_string!(""), Attribute::all())
-            .build();
-        let helpers = {
-            let mut helpers = ObjectInitializer::new(&mut self.context);
-            helpers.function(
-                NativeFunction::from_copy_closure(crate::host::command_open_panel),
-                js_string!("openPanel"),
-                2,
-            );
-            helpers.function(
-                NativeFunction::from_copy_closure(crate::host::client_open_screen),
-                js_string!("openScreen"),
-                2,
-            );
-            helpers.function(
-                NativeFunction::from_copy_closure(crate::host::client_open_settings),
-                js_string!("openSettings"),
-                2,
-            );
-            helpers.property(js_string!("workspaceLayout"), layout, Attribute::all());
-            helpers.property(js_string!("workspace"), empty_workspace, Attribute::all());
-            helpers.property(js_string!("paseo"), paseo, Attribute::all());
-            helpers.function(
-                NativeFunction::from_copy_closure(
-                    |_, _, context| Ok(JsArray::new(context)?.into()),
-                ),
-                js_string!("composers"),
-                1,
-            );
-            helpers.build()
-        };
-        let result = on_select
-            .call(&JsValue::undefined(), &[helpers.into()], &mut self.context)
-            .map_err(|error| {
-                js_error_as_plugin("command-center selection", &error, |message| {
-                    PluginError::job("command-center selection", message)
-                })
-            })?;
-        observe_returned_promise(&result, "command-center selection", &mut self.context);
-        pump_jobs(
-            &mut self.context,
-            &self.executor,
-            "command-center selection",
-        )?;
-        self.render_dirty_instances(false);
+        self.run_command("command-center selection", &on_select, &kind, target)?;
         Ok(())
+    }
+
+    fn run_action(
+        &mut self,
+        action: &str,
+        surfaces: &[u64],
+        target: &crate::CommandTarget,
+    ) -> Result<bool, PluginError> {
+        const PHASE: &str = "action";
+        let failed = |error: JsError| {
+            js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message))
+        };
+        let (handlers, run) = {
+            let state = self.state.0.borrow();
+            let handlers: Vec<_> = surfaces
+                .iter()
+                .filter_map(|id| state.instances.get(id))
+                .flat_map(|instance| instance.shortcuts.handlers_of(action))
+                .collect();
+            let mut actions = state.actions.values();
+            let known = actions.find(|known| known.metadata.id == action);
+            let run =
+                known.and_then(|known| Some((known.run.clone()?, known.metadata.context.clone())));
+            (handlers, run)
+        };
+        for handler in handlers {
+            let event = ObjectInitializer::new(&mut self.context)
+                .property(
+                    js_string!("action"),
+                    JsString::from(action),
+                    Attribute::all(),
+                )
+                .build();
+            let result = handler
+                .call(&JsValue::undefined(), &[event.into()], &mut self.context)
+                .map_err(failed)?;
+            if crate::shortcuts::declined(&result, &mut self.context).map_err(failed)? {
+                continue;
+            }
+            observe_returned_promise(&result, PHASE, &mut self.context);
+            pump_jobs(&mut self.context, &self.executor, PHASE)?;
+            self.render_dirty_instances(false);
+            return Ok(true);
+        }
+        match run {
+            Some((_, kind)) if kind != "global" && target.workspace_id.is_none() => Ok(false),
+            Some((run, kind)) => self.run_command(PHASE, &run, &kind, target),
+            None => Ok(false),
+        }
+    }
+
+    /// Calls `command` with the context upstream's `runPluginAction` builds. A workspace or agent
+    /// command does nothing when the user is not in one.
+    fn run_command(
+        &mut self,
+        phase: &'static str,
+        command: &JsFunction,
+        kind: &str,
+        target: &crate::CommandTarget,
+    ) -> Result<bool, PluginError> {
+        let failed = |error: JsError| {
+            js_error_as_plugin(phase, &error, |message| PluginError::job(phase, message))
+        };
+        let Some(input) = command_context(kind, target, &mut self.context).map_err(failed)? else {
+            return Ok(false);
+        };
+        let result = command
+            .call(&JsValue::undefined(), &[input.into()], &mut self.context)
+            .map_err(failed)?;
+        observe_returned_promise(&result, phase, &mut self.context);
+        pump_jobs(&mut self.context, &self.executor, phase)?;
+        self.render_dirty_instances(false);
+        Ok(true)
     }
 
     fn press_composer_pill(&mut self, pill_key: &str, path: &[String]) -> Result<(), PluginError> {
@@ -2071,6 +2146,79 @@ fn composer_component(
             }
         }
     }
+}
+
+/// Upstream's `PluginGlobalCommandContext`, or the workspace or agent one.
+fn command_context(
+    kind: &str,
+    target: &crate::CommandTarget,
+    context: &mut Context,
+) -> boa_engine::JsResult<Option<JsObject>> {
+    let mut properties = vec![("context", JsString::from(kind).into())];
+    let mut agent_id = None;
+    if kind != "global" {
+        let id = target.workspace_id.as_deref().unwrap_or_default();
+        let named = JsString::from(id).into();
+        let mut workspace = crate::host::find_entity("workspaces", Some(&named), context)?;
+        // The command can run before the host published its directory.
+        if workspace.is_null() {
+            workspace = ObjectInitializer::new(context)
+                .property(js_string!("id"), named, Attribute::all())
+                .build()
+                .into();
+        }
+        if kind == "agent" {
+            let Some(id) = &target.agent_id else {
+                return Ok(None);
+            };
+            let named = JsString::from(id.as_str()).into();
+            let agent = crate::host::find_entity("agents", Some(&named), context)?;
+            if agent.is_null() {
+                return Ok(None);
+            }
+            properties.push(("agent", agent));
+            agent_id = Some(id.clone());
+        }
+        let layout = crate::host::create_workspace_layout_handle(id, context)?;
+        properties.push(("workspace", workspace));
+        properties.push(("workspaceLayout", layout.into()));
+    }
+    let paseo = HostStateHandle::get(context)?
+        .0
+        .borrow()
+        .client_paseo
+        .clone();
+    let paseo = paseo.map_or_else(JsValue::undefined, JsValue::from);
+    properties.push(("paseo", paseo));
+    let mut input = ObjectInitializer::new(context);
+    for (name, value) in properties {
+        input.property(JsString::from(name), value, Attribute::all());
+    }
+    if kind != "global" {
+        let workspace_id = target.workspace_id.clone();
+        input.function(
+            NativeFunction::from_copy_closure_with_captures(
+                crate::host::command_open_panel,
+                (workspace_id, agent_id),
+            ),
+            js_string!("openPanel"),
+            2,
+        );
+    }
+    type Native = fn(&JsValue, &[JsValue], &mut Context) -> boa_engine::JsResult<JsValue>;
+    let functions: [(&str, Native); 4] = [
+        ("rpc", crate::host::client_rpc),
+        ("openScreen", crate::host::client_open_screen),
+        ("openSettings", crate::host::client_open_settings),
+        ("composers", |_, _, context| {
+            Ok(JsArray::new(context)?.into())
+        }),
+    ];
+    for (name, function) in functions {
+        let function = NativeFunction::from_copy_closure(function);
+        input.function(function, JsString::from(name), 1);
+    }
+    Ok(Some(input.build()))
 }
 
 fn observe_returned_promise(value: &JsValue, phase: &'static str, context: &mut Context) {

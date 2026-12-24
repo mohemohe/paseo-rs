@@ -59,7 +59,7 @@ use crate::composer::{
     ProviderCatalog, ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
-use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
+use crate::plugin_panel::{PluginCommandRef, PluginPanelCommand, PluginPanelSupervisor};
 use crate::schedules::{AgentDirectory, Reply as ScheduleReply, Request as ScheduleRequest};
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
 use crate::state::{
@@ -1051,6 +1051,17 @@ pub enum BridgeCommand {
     SelectPluginCommand {
         plugin_id: String,
         item_id: String,
+        target: paseo_plugin_ui::CommandTarget,
+    },
+    /// Runs a plugin's action: by the handlers of the mounted `surfaces`, innermost first, or its
+    /// own `run`.
+    RunPluginAction {
+        /// Names the run in [`BridgeEvent::PluginActionDeclined`].
+        run_id: u64,
+        plugin_id: String,
+        action: String,
+        surfaces: Vec<u64>,
+        target: paseo_plugin_ui::CommandTarget,
     },
     /// Press one plugin composer pill (the contribution's `key`), or the menu item at `path`.
     PressPluginComposerPill {
@@ -1408,10 +1419,19 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("revision", revision)
                 .field("handler_id", handler_id)
                 .finish(),
-            Self::SelectPluginCommand { plugin_id, item_id } => formatter
+            Self::SelectPluginCommand {
+                plugin_id, item_id, ..
+            } => formatter
                 .debug_struct("SelectPluginCommand")
                 .field("plugin_id", plugin_id)
                 .field("item_id", item_id)
+                .finish(),
+            Self::RunPluginAction {
+                plugin_id, action, ..
+            } => formatter
+                .debug_struct("RunPluginAction")
+                .field("plugin_id", plugin_id)
+                .field("action", action)
                 .finish(),
             Self::PluginFilePanels(mounts) => formatter
                 .debug_tuple("PluginFilePanels")
@@ -3224,6 +3244,8 @@ pub enum BridgeEvent {
         screen_id: String,
     },
     OpenPluginUrl(String),
+    /// Every handler of the action the user asked for passed it on, and it has no `run`.
+    PluginActionDeclined(u64),
     PluginComposer(crate::plugin_composer::PluginComposerEvent),
     /// A file panel changed how its tab is labelled.
     PluginFileTab(crate::file_panels::FileTabUpdate),
@@ -6603,6 +6625,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
+            | Ok(BridgeCommand::RunPluginAction { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::PluginComposer(_))
             | Ok(BridgeCommand::ClosePluginSidebarPopover(_))
@@ -9448,9 +9471,16 @@ async fn run_connected(
                                         });
                                     }
                                 }
-                                Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id }) => {
+                                Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id, target }) => {
                                     if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::SelectCommand { plugin_id, item_id });
+                                        let command = PluginCommandRef::Item(item_id);
+                                        supervisor.send(PluginPanelCommand::RunCommand { plugin_id, command, target });
+                                    }
+                                }
+                                Ok(BridgeCommand::RunPluginAction { run_id, plugin_id, action, surfaces, target }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        let command = PluginCommandRef::Action { run_id, id: action, surfaces };
+                                        supervisor.send(PluginPanelCommand::RunCommand { plugin_id, command, target });
                                     }
                                 }
                                 Ok(BridgeCommand::PressPluginComposerPill {

@@ -121,6 +121,8 @@ pub(crate) enum RegistrationKind {
     ComposerPill,
     ComposerPillItem,
     FilePanel,
+    Action,
+    Keybinding,
     Generic,
 }
 
@@ -314,6 +316,7 @@ pub(crate) struct ComponentInstance {
     pub retained_handlers: BTreeSet<u64>,
     pub event_handlers: BTreeMap<u64, JsFunction>,
     pub last_tree: Option<crate::types::NeutralUiTree>,
+    pub shortcuts: crate::shortcuts::MountedShortcuts,
 }
 
 pub(crate) struct RenderingState {
@@ -323,6 +326,7 @@ pub(crate) struct RenderingState {
     pub used_hooks: BTreeMap<String, usize>,
     pub input: PanelRenderInput,
     pub context_stack: Vec<(u64, JsValue)>,
+    pub shortcuts: crate::shortcuts::MountedShortcuts,
 }
 
 /// Rust-only host state stored in Boa's HostDefined slot. It is accessed only
@@ -350,6 +354,10 @@ pub(crate) struct PluginClientHostState {
         BTreeMap<u64, ComponentRegistration<crate::PluginWorkspaceRowBadgeItem>>,
     pub settings_screens: BTreeMap<u64, ComponentRegistration<SettingsScreenContribution>>,
     pub command_center_items: BTreeMap<String, CommandCenterRegistration>,
+    pub actions: BTreeMap<u64, crate::shortcuts::ActionRegistration>,
+    /// Actions of a context this version does not know, whose bindings are left out as well.
+    pub skipped_actions: BTreeMap<u64, String>,
+    pub keybindings: BTreeMap<u64, crate::KeybindingContribution>,
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub composer_pill_items: BTreeMap<u64, ComponentRegistration<crate::PluginComposerPillItem>>,
@@ -413,6 +421,9 @@ impl PluginClientHostState {
             workspace_row_badge_items: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
+            actions: BTreeMap::new(),
+            skipped_actions: BTreeMap::new(),
+            keybindings: BTreeMap::new(),
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             composer_pill_items: BTreeMap::new(),
@@ -499,8 +510,20 @@ impl PluginClientHostState {
             command_center_items: self
                 .command_center_items
                 .values()
-                .map(|item| item.metadata.clone())
+                .filter_map(|item| {
+                    let mut item = item.metadata.clone();
+                    if let Some(id) = &item.action {
+                        let mut actions = self.actions.values().map(|action| &action.metadata);
+                        let action = actions.find(|action| action.id == *id)?;
+                        item.title.clone_from(&action.title);
+                        item.icon.clone_from(&action.icon);
+                        item.context.clone_from(&action.context);
+                    }
+                    Some(item)
+                })
                 .collect(),
+            actions: self.actions.values().map(|r| r.metadata.clone()).collect(),
+            keybindings: self.keybindings.values().cloned().collect(),
             attachment_sources: self.attachment_sources.values().cloned().collect(),
             composer_pills: self.composer_pill_snapshot(),
             composer_pill_items: self
@@ -608,6 +631,9 @@ impl PluginClientHostState {
         self.workspace_row_badge_items.clear();
         self.settings_screens.clear();
         self.command_center_items.clear();
+        self.actions.clear();
+        self.skipped_actions.clear();
+        self.keybindings.clear();
         self.attachment_sources.clear();
         self.composer_pills.clear();
         self.composer_pill_items.clear();
@@ -2081,8 +2107,6 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useWorkspaceLayout", use_workspace_layout),
         ("usePaseo", use_paseo),
         ("useComposers", client_stub_hooks),
-        ("useActionScope", client_stub_hook),
-        ("useActionHandler", client_stub_hook),
         ("useTranslation", use_translation),
         ("defineTranslations", define_translations),
         ("getPaseoClient", client_get_paseo_client),
@@ -2119,6 +2143,12 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         "useNewWorkspace",
     ] {
         let hook = entities.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), hook)?;
+    }
+    let use_ref = natives[0].clone();
+    let shortcuts = crate::shortcuts::exports(use_ref, context)?;
+    for name in ["useActionScope", "useActionHandler"] {
+        let hook = shortcuts.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), hook)?;
     }
     let find = extract_function(&entities, "find", context)?;
@@ -4946,27 +4976,6 @@ fn register_generic_contribution(
     Ok(registration_remover(registration_id, context))
 }
 
-fn add_action(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let source = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("addAction expects a registration object"))?;
-    let id = required_string(&source, "id", context)?;
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid contribution ID: {id}")));
-    }
-    let _ = required_plugin_text(&source, "title", context)?;
-    let context_value =
-        optional_string(&source, "context", context)?.unwrap_or_else(|| "global".to_owned());
-    if !matches!(context_value.as_str(), "global" | "workspace" | "agent") {
-        return Err(type_error(format!(
-            "Invalid action context: {context_value:?}"
-        )));
-    }
-    let _ = optional_function(&source, "run", context)?;
-    register_generic_contribution(_this, args, context)
-}
-
 fn add_slash_command(
     _this: &JsValue,
     args: &[JsValue],
@@ -5045,16 +5054,6 @@ fn add_theme(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("addTheme expects a registration object"))?;
     let _ = required_string(&source, "id", context)?;
-    register_generic_contribution(_this, args, context)
-}
-
-fn add_keybinding(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let source = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("addKeybinding expects a registration object"))?;
-    let _ = required_string(&source, "action", context)?;
-    let _ = required_string(&source, "combo", context)?;
     register_generic_contribution(_this, args, context)
 }
 
@@ -5335,7 +5334,11 @@ fn entity_id(target: Option<&JsValue>, context: &mut Context) -> JsResult<Option
 }
 
 /// The entity `target` names in the directory the host published, or null.
-fn find_entity(kind: &str, target: Option<&JsValue>, context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn find_entity(
+    kind: &str,
+    target: Option<&JsValue>,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let find = HostStateHandle::get(context)?
         .0
         .borrow()
@@ -5478,10 +5481,6 @@ fn client_open_external_url(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     open_external_url(&JsValue::undefined(), args, context)
-}
-
-fn client_stub_hook(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::null())
 }
 
 fn client_stub_hooks(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -5634,7 +5633,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addCommandCenterItem", add_command_center_item),
         ("addAttachmentSource", add_attachment_source),
         ("addComposerPill", add_composer_pill),
-        ("addAction", add_action),
+        ("addAction", crate::shortcuts::add_action),
         ("addSlashCommand", add_slash_command),
         ("addChatFooterItem", add_component_contribution),
         ("addSidebarView", add_component_contribution),
@@ -5645,7 +5644,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addSidebarItem", add_sidebar_item),
         ("addHeaderButton", add_header_button),
         ("addTheme", add_theme),
-        ("addKeybinding", add_keybinding),
+        ("addKeybinding", crate::shortcuts::add_keybinding),
         ("addTimelineTransformer", register_generic_contribution),
         ("onNotificationOpen", register_generic_contribution),
         ("openPanel", client_open_panel),
@@ -5934,8 +5933,13 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
                 }
                 continue;
             }
+            RegistrationKind::Action => {
+                let action = state.actions.get_mut(&id);
+                action.map(|action| &mut action.metadata.title)
+            }
             RegistrationKind::TimelineRenderer
             | RegistrationKind::ComposerPill
+            | RegistrationKind::Keybinding
             | RegistrationKind::Generic => None,
         };
         if let (Some(title), Some(text)) = (title, texts.next().filter(|text| !text.is_empty())) {
@@ -6517,17 +6521,50 @@ pub(crate) fn panel_min_width(
 fn validate_command_center_item(
     source: &JsObject,
     context: &mut Context,
-) -> JsResult<(CommandCenterItemContribution, Option<JsFunction>)> {
+) -> JsResult<Option<(CommandCenterItemContribution, Option<JsFunction>)>> {
     let id = required_string(source, "id", context)?;
     if !valid_contribution_id(&id) {
         return Err(type_error(format!("Invalid contribution ID: {id}")));
     }
-    let action = optional_string(source, "action", context)?;
-    let title = if action.is_some() {
-        optional_plugin_text(source, "title", context)?.unwrap_or_else(|| id.clone())
-    } else {
-        required_plugin_text(source, "title", context)?
+    let keywords = source.get(js_string!("keywords"), context)?;
+    let keywords = match keywords.to_json(context)? {
+        Some(serde_json::Value::Array(words)) => words,
+        _ => Vec::new(),
     };
+    let keywords = keywords
+        .iter()
+        .filter_map(|word| Some(word.as_str()?.trim().to_owned()))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let action = source.get(js_string!("action"), context)?;
+    if !action.is_undefined() {
+        for field in ["onSelect", "title", "icon", "context"] {
+            if source.has_property(JsString::from(field), context)? {
+                return Err(type_error(format!(
+                    "Command Center item {id} runs an action, so it takes its title, icon and \
+                     context from the action and has no onSelect"
+                )));
+            }
+        }
+        let action = match crate::shortcuts::known_action(&action, context)? {
+            crate::shortcuts::KnownAction::Registered(action) => action,
+            crate::shortcuts::KnownAction::Skipped(action) => {
+                let what = format!("Command Center item {id} for skipped action \"{action}\"");
+                warn_skipped(&what, context)?;
+                return Ok(None);
+            }
+        };
+        let item = CommandCenterItemContribution {
+            id,
+            title: String::new(),
+            icon: None,
+            context: String::new(),
+            action: Some(action),
+            keywords,
+        };
+        return Ok(Some((item, None)));
+    }
+    let title = required_plugin_text(source, "title", context)?;
     let icon = parse_icon(source, context)?;
     let context_value =
         optional_string(source, "context", context)?.unwrap_or_else(|| "workspace".to_owned());
@@ -6536,20 +6573,16 @@ fn validate_command_center_item(
             "Invalid command-center item context: {context_value:?}"
         )));
     }
-    let on_select = if action.is_some() {
-        optional_function(source, "onSelect", context)?
-    } else {
-        Some(extract_function(source, "onSelect", context)?)
+    let on_select = extract_function(source, "onSelect", context)?;
+    let item = CommandCenterItemContribution {
+        id,
+        title,
+        icon,
+        context: context_value,
+        action: None,
+        keywords,
     };
-    Ok((
-        CommandCenterItemContribution {
-            id,
-            title,
-            icon,
-            context: context_value,
-        },
-        on_select,
-    ))
+    Ok(Some((item, Some(on_select))))
 }
 
 fn validate_composer_pill(
@@ -6712,7 +6745,7 @@ fn validate_pill_behavior(
     }
 }
 
-fn warn_skipped(what: &str, context: &mut Context) -> JsResult<()> {
+pub(crate) fn warn_skipped(what: &str, context: &mut Context) -> JsResult<()> {
     let message = JsString::from(format!("[Plugins] Skipping {what}"));
     emit_console(&[message.into()], ConsoleStream::Stderr, context).map(|_| ())
 }
@@ -6756,7 +6789,10 @@ pub(crate) fn ensure_unique_contribution(
             state.attachment_sources.values().any(|item| item.id == id)
         }
         RegistrationKind::TimelineRenderer => state.timeline_renderers.contains_key(id),
-        RegistrationKind::ComposerPill | RegistrationKind::Generic => false,
+        RegistrationKind::ComposerPill
+        | RegistrationKind::Action
+        | RegistrationKind::Keybinding
+        | RegistrationKind::Generic => false,
     };
     if duplicate && kind == RegistrationKind::TimelineRenderer {
         return Err(type_error(format!("Duplicate timeline renderer: {id}")));
@@ -6965,7 +7001,9 @@ fn add_command_center_item(
             "addCommandCenterItem expects a registration object",
         ));
     };
-    let (metadata, on_select) = validate_command_center_item(&source, context)?;
+    let Some((metadata, on_select)) = validate_command_center_item(&source, context)? else {
+        return Ok(crate::shortcuts::nothing_registered(context));
+    };
     let state = HostStateHandle::get(context)?;
     let id = {
         let mut state = state.0.borrow_mut();
@@ -7143,6 +7181,11 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         RegistrationKind::AttachmentSource => {
             state.attachment_sources.remove(&id);
         }
+        RegistrationKind::Action | RegistrationKind::Keybinding => {
+            state.actions.remove(&id);
+            state.skipped_actions.remove(&id);
+            state.keybindings.remove(&id);
+        }
         RegistrationKind::ComposerPill => {
             state
                 .composer_pills
@@ -7283,6 +7326,8 @@ fn registration_update(
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem
+        | RegistrationKind::Action
+        | RegistrationKind::Keybinding
         | RegistrationKind::FilePanel => {
             return Err(type_error("surface registrations only support removal"));
         }
@@ -7313,7 +7358,10 @@ fn registration_update(
             }
         }
         RegistrationKind::CommandCenterItem => {
-            let (metadata, on_select) = validate_command_center_item(&candidate, context)?;
+            let Some((metadata, on_select)) = validate_command_center_item(&candidate, context)?
+            else {
+                return Ok(JsValue::undefined());
+            };
             let mut state = state.0.borrow_mut();
             let existing = state
                 .command_center_items
@@ -7420,17 +7468,20 @@ fn client_open_panel(
     open_panel(args, PanelAction::Client, context)
 }
 
+/// `openPanel` of a command that ran in `workspace` and, for an agent command, on `agent`.
 pub(crate) fn command_open_panel(
     _this: &JsValue,
     args: &[JsValue],
+    (workspace, agent): &(Option<String>, Option<String>),
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    open_panel(args, PanelAction::WorkspaceCommand, context)
+    let command = PanelAction::Command(workspace.clone(), agent.clone());
+    open_panel(args, command, context)
 }
 
 enum PanelAction {
     Client,
-    WorkspaceCommand,
+    Command(Option<String>, Option<String>),
 }
 
 fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> JsResult<JsValue> {
@@ -7459,8 +7510,8 @@ fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> J
             };
             (Some(workspace_id), option("agentId")?)
         }
-        // Command callbacks use the selected workspace and only accept a location.
-        PanelAction::WorkspaceCommand => (None, None),
+        // Commands open panels where they ran, and only accept a location.
+        PanelAction::Command(workspace_id, agent_id) => (workspace_id, agent_id),
     };
     let requested = match args.get(1).and_then(|value| value.as_object()) {
         Some(options) => options.get(js_string!("location"), context)?,
@@ -8353,7 +8404,11 @@ fn use_rpc(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
 }
 
 /// `client.rpc(contract, input)`, the call `useRpc` returns to components.
-fn client_rpc(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn client_rpc(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let contract = args
         .first()
         .and_then(JsValue::as_object)
@@ -8419,7 +8474,7 @@ fn call_rpc_contract(
     Ok(promise.into())
 }
 
-fn optional_function(
+pub(crate) fn optional_function(
     object: &JsObject,
     name: &str,
     context: &mut Context,

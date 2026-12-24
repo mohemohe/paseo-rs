@@ -9,7 +9,7 @@ use crate::shortcuts::{PANE_BINDINGS, PaneAction, panes_available};
 use crate::sidebar_model::iso_millis;
 use crate::state::ThemePreference;
 use crate::state::{HistoryEntry, Page, State, Workspace, select_agent};
-use crate::{composer, sidebar_actions};
+use crate::{composer, plugin_shortcuts, sidebar_actions};
 use rune::{TextEdit, Tx};
 use std::cmp::Reverse;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -290,6 +290,9 @@ pub(crate) enum ActionKind {
         item_id: String,
         name: String,
         icon: Option<paseo_plugin_ui::PluginIcon>,
+        /// The registered action the item runs, if it has no callback of its own.
+        action: Option<String>,
+        keywords: Vec<String>,
     },
     Settings,
     Sidebar,
@@ -556,34 +559,39 @@ fn actions(state: &State) -> Vec<CommandAction> {
             Sublist::Files,
             &["search files", "find open quick path"],
         );
-        for snapshot in &state.plugin_runtime_snapshots {
-            let plugin_id = &snapshot.plugin_id;
-            let name = state
-                .plugins
-                .iter()
-                .find(|plugin| plugin.id == *plugin_id)
-                .map(|plugin| &plugin.title)
-                .filter(|title| !title.is_empty())
-                .unwrap_or(plugin_id);
-            for item in &snapshot.command_center_items {
-                // The client host currently supports only workspace callbacks.
-                if item.context != "workspace" {
-                    continue;
-                }
-                list.push(CommandAction {
-                    id: format!("{plugin_id}:{}", item.id),
-                    label: item.title.clone(),
-                    keywords: &[],
-                    always_visible: true,
-                    checked: None,
-                    kind: ActionKind::Plugin {
-                        plugin_id: plugin_id.clone(),
-                        item_id: item.id.clone(),
-                        name: name.clone(),
-                        icon: item.icon.clone(),
-                    },
-                });
+    }
+    let location = plugin_shortcuts::location(state);
+    for snapshot in &state.plugin_runtime_snapshots {
+        let plugin_id = &snapshot.plugin_id;
+        let name = state
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == *plugin_id)
+            .map(|plugin| &plugin.title)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(plugin_id);
+        for item in &snapshot.command_center_items {
+            let runs = |action: &String| plugin_shortcuts::can_run(state, plugin_id, action);
+            if !plugin_shortcuts::available(&item.context, &location)
+                || !item.action.as_ref().is_none_or(runs)
+            {
+                continue;
             }
+            list.push(CommandAction {
+                id: format!("{plugin_id}:{}", item.id),
+                label: item.title.clone(),
+                keywords: &[],
+                always_visible: true,
+                checked: None,
+                kind: ActionKind::Plugin {
+                    plugin_id: plugin_id.clone(),
+                    item_id: item.id.clone(),
+                    name: name.clone(),
+                    icon: item.icon.clone(),
+                    action: item.action.clone(),
+                    keywords: item.keywords.clone(),
+                },
+            });
         }
     }
     list
@@ -753,16 +761,23 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         CommandResult::Action(action) => match &action.kind {
             ActionKind::Sublist(_) => unreachable!(),
             ActionKind::Plugin {
-                plugin_id, item_id, ..
+                plugin_id,
+                item_id,
+                action,
+                ..
             } => {
-                let sent = state.is_connected()
-                    && state.bridge_commands.as_ref().is_some_and(|tx| {
-                        tx.send(crate::bridge::BridgeCommand::SelectPluginCommand {
-                            plugin_id: plugin_id.clone(),
-                            item_id: item_id.clone(),
-                        })
-                        .is_ok()
-                    });
+                let sent = if let Some(action) = action {
+                    plugin_shortcuts::run(state, plugin_id, action)
+                } else {
+                    let target = plugin_shortcuts::location(state);
+                    let command = crate::bridge::BridgeCommand::SelectPluginCommand {
+                        plugin_id: plugin_id.clone(),
+                        item_id: item_id.clone(),
+                        target,
+                    };
+                    let commands = state.bridge_commands.as_ref();
+                    state.is_connected() && commands.is_some_and(|tx| tx.send(command).is_ok())
+                };
                 if !sent {
                     state.visible_error = Some(crate::state::VisibleError {
                         title: tr(
@@ -918,10 +933,18 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
                 ActionKind::Model(id) => id.to_lowercase(),
                 _ => String::new(),
             };
+            let own_keywords: Vec<_> = match &action.kind {
+                ActionKind::Plugin { keywords, .. } => {
+                    keywords.iter().map(|word| word.to_lowercase()).collect()
+                }
+                _ => Vec::new(),
+            };
+            let mut keywords = action.keywords.to_vec();
+            keywords.extend(own_keywords.iter().map(String::as_str));
             let fields = [label.as_str(), secondary.as_str()];
             let ranked = score(&tokens, &fields, &[])
                 .map(|s| (false, s.sum))
-                .or_else(|| score(&tokens, &fields, action.keywords).map(|s| (true, s.sum)));
+                .or_else(|| score(&tokens, &fields, &keywords).map(|s| (true, s.sum)));
             if let Some(rank) = ranked {
                 matches.push((rank, CommandResult::Action(action)));
             }
@@ -1387,12 +1410,15 @@ mod tests {
                     title: "Inspect counter".into(),
                     icon: None,
                     context: "workspace".into(),
+                    action: None,
+                    keywords: Vec::new(),
                 }],
                 attachment_sources: vec![],
                 composer_pills: vec![],
                 composer: Default::default(),
                 file_panels: Default::default(),
                 timeline: Default::default(),
+                shortcuts: Default::default(),
             });
         toggle_command_center(&mut state);
         let listed = |state: &State| {

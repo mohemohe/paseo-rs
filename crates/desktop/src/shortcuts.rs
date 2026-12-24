@@ -2,12 +2,12 @@
 use crate::{
     State,
     composer::{self, ConfigChange},
-    sidebar_actions,
+    plugin_shortcuts, sidebar_actions,
     state::{self, ActiveTab, Page, PaneDirection, ShellMenu, WorkspaceTab},
     workspace_switcher,
 };
 use rune::{Chord, Key, KeyEvent, Tx};
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, cell::LazyCell, sync::LazyLock};
 
 pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
     let displayed = state::displayed_host_id(state);
@@ -326,7 +326,7 @@ const INPUT: &str = "エージェント入力";
 pub(crate) const SECTIONS: [&str; 5] = [GENERAL, WORKSPACES, TABS, LAYOUT, INPUT];
 
 #[derive(Clone)]
-struct Stroke {
+pub(crate) struct Stroke {
     chord: Chord,
     alternatives: Vec<Chord>,
 }
@@ -339,7 +339,11 @@ impl Stroke {
         }
     }
 
-    fn parse(part: &str) -> Option<Self> {
+    pub fn parse(part: &str) -> Option<Self> {
+        // Upstream names the shifted key by its character.
+        if let Some(prefix) = part.strip_suffix('?') {
+            return Self::parse(&format!("{}Shift+/", prefix.replace("Shift+", "")));
+        }
         if let Some(prefix) = part.strip_suffix("Digit") {
             let mut stroke = Self::single(Chord::parse(&format!("{prefix}1")).ok()?);
             for digit in 2..=INDEX_KEYS {
@@ -357,7 +361,7 @@ impl Stroke {
         std::iter::once(&self.chord).chain(&self.alternatives)
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    pub fn overlaps(&self, other: &Self) -> bool {
         self.chords().any(|a| {
             other
                 .chords()
@@ -365,7 +369,7 @@ impl Stroke {
         })
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         let mut label = self.chord.label();
         if !self.alternatives.is_empty() {
             label.push_str(&format!("–{INDEX_KEYS}"));
@@ -464,6 +468,16 @@ impl Binding {
             })
             .map(|other| other.label)
     }
+}
+
+/// The label of a core shortcut that shares keys with `strokes`.
+pub(crate) fn core_conflict(prefs: &PreferenceStore, strokes: &[Stroke]) -> Option<&'static str> {
+    let mut bindings = BINDINGS.iter();
+    let shares = |binding: &&Binding| {
+        let keys = binding.effective(prefs);
+        keys.is_some_and(|keys| keys.iter().zip(strokes).all(|(a, b)| a.overlaps(b)))
+    };
+    bindings.find(shares).map(|binding| binding.label)
 }
 
 fn typing(event: &KeyEvent, tx: &Tx) -> bool {
@@ -818,22 +832,22 @@ fn next_choice<'a>(
 }
 
 pub(crate) struct Capture {
-    pub id: &'static str,
+    pub id: String,
+    indexed: bool,
     strokes: Vec<String>,
 }
 
 impl Capture {
-    pub fn new(id: &'static str) -> Self {
+    pub fn new(id: impl Into<String>, indexed: bool) -> Self {
         Self {
-            id,
+            id: id.into(),
+            indexed,
             strokes: Vec::new(),
         }
     }
 
     fn push(&mut self, mut combo: String) {
-        if binding(self.id).indexed()
-            && matches!(combo.rsplit('+').next().unwrap().as_bytes(), [b'1'..=b'9'])
-        {
+        if self.indexed && matches!(combo.rsplit('+').next().unwrap().as_bytes(), [b'1'..=b'9']) {
             combo.pop();
             combo.push_str("Digit");
         }
@@ -849,7 +863,7 @@ impl Capture {
 
     pub fn combo(&self) -> Option<String> {
         let last = self.strokes.last()?;
-        (!binding(self.id).indexed() || last.ends_with("Digit")).then(|| self.strokes.join(" "))
+        (!self.indexed || last.ends_with("Digit")).then(|| self.strokes.join(" "))
     }
 }
 
@@ -900,9 +914,82 @@ fn capture(event: &KeyEvent, tx: &Tx) -> Option<String> {
     Some(format!("{prefix}{key}"))
 }
 
+enum Target {
+    Core(&'static Binding),
+    Plugin { plugin_id: String, action: String },
+}
+
 struct Candidate {
-    binding: &'static Binding,
+    target: Target,
     strokes: Vec<Stroke>,
+}
+
+impl Candidate {
+    fn prefix_enabled(&self, state: &State, tx: &Tx) -> bool {
+        match &self.target {
+            Target::Core(binding) => binding.prefix_enabled(state, tx),
+            Target::Plugin { plugin_id, action } => {
+                plugin_shortcuts::key_can_run(state, plugin_id, action)
+            }
+        }
+    }
+
+    fn run(&self, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+        match &self.target {
+            Target::Core(binding) => run(binding, state, event, tx),
+            Target::Plugin { plugin_id, action } => {
+                plugin_shortcuts::key_can_run(state, plugin_id, action)
+                    && plugin_shortcuts::run_key(state, plugin_id, action)
+            }
+        }
+    }
+}
+
+/// What a first key can start, in upstream's order: the innermost scope, then what the user set,
+/// then the earliest registered. A plugin's default never takes a key core uses.
+fn first_candidates(state: &State, event: &KeyEvent, tx: &Tx) -> Vec<Candidate> {
+    let overrides = state.prefs.shortcut_overrides();
+    // Core bindings share one registry scope, and only the user's keys make sequences of them.
+    let core = BINDINGS.iter().filter_map(|binding| {
+        let spec = overrides?.get(binding.id)?.as_str()?;
+        let strokes = binding.parse(spec)?;
+        let target = Target::Core(binding);
+        Some((0, true, Candidate { target, strokes }))
+    });
+    let mut candidates: Vec<_> = core.collect();
+    let find_takes =
+        matches!(event.key, Key::Escape | Key::Enter) && state.find.open_for(&state.selected_agent);
+    // Whatever covers the app gets its own keys first: the ones without a modifier.
+    let covered = state.command_center.is_some()
+        || state.switcher.is_some()
+        || (state.open_menu.is_some() && state.open_plugin_pill().is_none());
+    let mods = &event.mods;
+    let covering_takes = covered && !(mods.ctrl || mods.alt || mods.cmd);
+    if !find_takes && !covering_takes {
+        let core_takes = LazyCell::new(|| {
+            BINDINGS.iter().any(|binding| {
+                binding.matches(state, event, tx) && (covered || binding.enabled(state, tx))
+            })
+        });
+        for (depth, binding) in plugin_shortcuts::active(state) {
+            let Some(strokes) = binding.strokes else {
+                continue;
+            };
+            if !stroke_matches(&strokes[0], event, tx)
+                || (depth == 0 && !binding.overridden && *core_takes)
+            {
+                continue;
+            }
+            let target = Target::Plugin {
+                plugin_id: binding.plugin_id.to_owned(),
+                action: binding.action.id.clone(),
+            };
+            candidates.push((depth, binding.overridden, Candidate { target, strokes }));
+        }
+    }
+    candidates.sort_by_key(|(depth, overridden, _)| (std::cmp::Reverse(*depth), !overridden));
+    let candidates = candidates.into_iter();
+    candidates.map(|(_, _, candidate)| candidate).collect()
 }
 
 pub(crate) struct Pending {
@@ -988,55 +1075,104 @@ fn sequence(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let (step, mut candidates) = if let Some(pending) = state.shortcut_pending.take() {
         (pending.step, pending.candidates)
     } else {
-        let overrides = state.prefs.shortcut_overrides()?;
-        if typing(event, tx)
-            || !overrides
-                .values()
-                .any(|v| v.as_str().is_some_and(|s| s.contains(' ')))
-        {
+        if typing(event, tx) {
             return None;
         }
-        // Core bindings share one registry scope. All sequences are overrides,
-        // so only earlier valid overrides can outrank them. Keep registration order.
-        let candidates = BINDINGS
-            .iter()
-            .filter_map(|binding| {
-                let spec = overrides.get(binding.id)?.as_str()?;
-                Some(Candidate {
-                    binding,
-                    strokes: binding.parse(spec)?,
-                })
-            })
-            .collect();
-        (0, candidates)
+        (0, first_candidates(state, event, tx))
     };
     candidates.retain(|c| {
         stroke_matches(&c.strokes[step], event, tx)
-            && (c.strokes.len() == step + 1 || c.binding.prefix_enabled(state, tx))
+            && (c.strokes.len() == step + 1 || c.prefix_enabled(state, tx))
     });
-    if step == 0 && !candidates.iter().any(|c| c.strokes.len() > 1) {
+    let own = |c: &Candidate| c.strokes.len() > 1 || matches!(c.target, Target::Plugin { .. });
+    if step == 0 && !candidates.iter().any(own) {
         return None;
     }
-    for candidate in &candidates {
-        if candidate.strokes.len() > step + 1 {
+    for index in 0..candidates.len() {
+        if candidates[index].strokes.len() > step + 1 {
             if !tx.key_repeat() {
-                candidates.retain(|c| c.strokes.len() > step + 1);
-                let deadline = tx.clock() + 1.5;
-                tx.wake_at(deadline);
-                state.shortcut_pending = Some(Pending {
-                    candidates,
-                    step: step + 1,
-                    deadline,
+                wait_for_next(state, candidates, step, tx);
+            }
+            return Some(true);
+        }
+        if candidates[index].run(state, event, tx) {
+            if matches!(candidates[index].target, Target::Plugin { .. }) {
+                candidates.drain(..=index);
+                state.plugin_key = Some(PluginKey {
+                    run_id: state.plugin_runs,
+                    event: event.clone(),
+                    rest: candidates,
+                    step,
                 });
             }
             return Some(true);
         }
-        if run(candidate.binding, state, event, tx) {
-            return Some(true);
-        }
+    }
+    if step == 0 {
+        return None;
     }
     state.shortcut_mismatch = true;
     Some(false)
+}
+
+/// The key that asked a plugin for an action.
+pub(crate) struct PluginKey {
+    run_id: u64,
+    event: KeyEvent,
+    /// What else the key can run, in order.
+    rest: Vec<Candidate>,
+    /// Which key of a sequence it was. Core's own shortcuts come last, for a first one only.
+    step: usize,
+}
+
+/// The key began the longer sequences of `candidates`.
+fn wait_for_next(state: &mut State, mut candidates: Vec<Candidate>, step: usize, tx: &mut Tx) {
+    candidates.retain(|c| c.strokes.len() > step + 1);
+    let deadline = tx.clock() + 1.5;
+    tx.wake_at(deadline);
+    state.shortcut_pending = Some(Pending {
+        candidates,
+        step: step + 1,
+        deadline,
+    });
+}
+
+/// The plugin passed on the key it was asked with as `run_id`: the next candidate gets it.
+pub(crate) fn declined(state: &mut State, run_id: u64, tx: &mut Tx) {
+    let Some(PluginKey {
+        event,
+        mut rest,
+        step,
+        ..
+    }) = state.plugin_key.take_if(|key| key.run_id == run_id)
+    else {
+        return;
+    };
+    while !rest.is_empty() {
+        if rest[0].strokes.len() > step + 1 {
+            wait_for_next(state, rest, step, tx);
+            return;
+        }
+        let next = rest.remove(0);
+        if next.run(state, &event, tx) {
+            if matches!(next.target, Target::Plugin { .. }) {
+                state.plugin_key = Some(PluginKey {
+                    run_id: state.plugin_runs,
+                    event,
+                    rest,
+                    step,
+                });
+            }
+            return;
+        }
+    }
+    if step > 0 {
+        return;
+    }
+    let mut bindings = BINDINGS.iter();
+    if let Some(binding) = bindings.find(|binding| binding.matches(state, &event, tx)) {
+        run(binding, state, &event, tx);
+    }
 }
 
 pub(crate) fn preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {

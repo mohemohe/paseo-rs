@@ -1,4 +1,5 @@
 use super::*;
+use crate::plugin_shortcuts::{self, PluginBinding};
 use crate::preferences::SendShortcut;
 use crate::shortcuts::{self as bindings, Binding};
 use crate::view::{action_button, sidebar::shortcut_chord};
@@ -36,7 +37,7 @@ pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
         let key = format!("settings-shortcuts-{slug}");
         let mut rows: Vec<_> = bindings::rows()
             .filter(|b| b.section == title)
-            .map(|b| shortcut_row(state, b, t))
+            .map(|b| shortcut_row(state, Row::core(state, b), t))
             .collect();
         if slug == "agent-input" {
             let keys = match state.settings.send_shortcut {
@@ -56,14 +57,75 @@ pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
             t,
         )));
     }
+    for plugin in plugin_shortcuts::sections(state) {
+        let key = format!("settings-shortcuts-plugin-{}", plugin.plugin_id);
+        let rows = plugin.rows.iter();
+        let rows = rows.map(|binding| shortcut_row(state, Row::plugin(state, binding), t));
+        content.push_child(section(key.clone(), plugin.title, t).child(card(
+            format!("{key}-card"),
+            rows.collect(),
+            t,
+        )));
+    }
     content
 }
 
-fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
+type Handler = Box<dyn Fn(&mut State, &str)>;
+
+struct Row {
+    /// What the user's overrides name it by.
+    id: String,
+    label: String,
+    keys: Option<Vec<String>>,
+    /// Ends with a digit that names the destination.
+    indexed: bool,
+    conflict: Option<String>,
+}
+
+impl Row {
+    fn core(state: &State, binding: &Binding) -> Self {
+        let lang = state.settings.lang();
+        let conflict = binding.conflict(&state.prefs);
+        Self {
+            id: binding.id.to_owned(),
+            label: tr(lang, binding.label).to_owned(),
+            keys: binding.labels(&state.prefs),
+            indexed: binding.indexed(),
+            conflict: conflict.map(|other| tr(lang, other).to_owned()),
+        }
+    }
+
+    fn plugin(state: &State, binding: &PluginBinding) -> Self {
+        let lang = state.settings.lang();
+        let strokes = binding.strokes.as_deref();
+        let conflict = strokes
+            .filter(|_| binding.scope.is_none())
+            .and_then(|strokes| {
+                let core = bindings::core_conflict(&state.prefs, strokes);
+                let core = core.map(|other| tr(lang, other).to_owned());
+                core.or_else(|| plugin_shortcuts::conflict(state, &binding.id, strokes))
+            });
+        Self {
+            id: binding.id.clone(),
+            label: binding.action.title.clone(),
+            keys: binding.labels(),
+            indexed: false,
+            conflict,
+        }
+    }
+}
+
+fn shortcut_row(state: &State, binding: Row, t: &Theme) -> El {
     let lang = state.settings.lang();
-    let id = binding.id;
-    let label = tr(lang, binding.label);
-    let button = |verb, name, handler: fn(&mut State, &'static str)| {
+    let Row {
+        id,
+        label,
+        keys,
+        indexed,
+        conflict,
+    } = binding;
+    let button = |verb, name, handler: Handler| {
+        let id = id.clone();
         let title = tr(lang, name);
         action_button(
             format!("shortcut-{verb}-{id}"),
@@ -75,7 +137,7 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
             move |s, tx| {
                 s.shortcut_pending = None;
                 s.shortcut_capture = None;
-                handler(s, id);
+                handler(s, &id);
                 if s.shortcut_capture.is_some() {
                     tx.focus(format!("shortcut-cancel-{id}"), false);
                 }
@@ -91,6 +153,7 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
         if !empty {
             controls.push_child(shortcut_chord(labels, t).key(format!("shortcut-keys-{id}")));
             let done = tr(lang, "完了 (ショートカット)").trim_end_matches(" (ショートカット)");
+            let id = id.clone();
             controls.push_child(action_button(
                 format!("shortcut-done-{id}"),
                 done,
@@ -100,15 +163,15 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
                 t.foreground,
                 move |s, _| {
                     if let Some(combo) = &combo {
-                        s.prefs.set_shortcut(id, Some(combo.clone()));
+                        s.prefs.set_shortcut(&id, Some(combo.clone()));
                         s.shortcut_pending = None;
                         s.shortcut_capture = None;
                     }
                 },
             ));
         }
-        controls.push_child(button("cancel", "キャンセル", |_, _| {}));
-        if !complete && binding.indexed() {
+        controls.push_child(button("cancel", "キャンセル", Box::new(|_, _| {})));
+        if !complete && indexed {
             Some(tr(lang, "最後に1〜9の数字を入力してください。").to_owned())
         } else if empty {
             Some(tr(lang, "ショートカットを押してください...").to_owned())
@@ -116,7 +179,6 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
             None
         }
     } else {
-        let keys = binding.labels(&state.prefs);
         let key = format!("shortcut-keys-{id}");
         controls.push_child(match keys.as_deref() {
             None => value_text(key, tr(lang, "未設定"), t),
@@ -130,27 +192,31 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
             } else {
                 "変更"
             },
-            |s, id| s.shortcut_capture = Some(bindings::Capture::new(id)),
+            Box::new(move |s, id| {
+                s.shortcut_capture = Some(bindings::Capture::new(id, indexed));
+            }),
         ));
         if keys.is_some() {
-            controls.push_child(button("clear", "クリア", |s, id| {
-                s.prefs.set_shortcut(id, None)
-            }));
+            controls.push_child(button(
+                "clear",
+                "クリア",
+                Box::new(|s, id| s.prefs.set_shortcut(id, None)),
+            ));
         }
         if state
             .prefs
             .shortcut_overrides()
-            .is_some_and(|map| map.contains_key(id))
+            .is_some_and(|map| map.contains_key(&id))
         {
-            controls.push_child(button("reset", "リセット", |s, id| {
-                s.prefs.reset_shortcut(Some(id))
-            }));
+            controls.push_child(button(
+                "reset",
+                "リセット",
+                Box::new(|s, id| s.prefs.reset_shortcut(Some(id))),
+            ));
         }
-        binding
-            .conflict(&state.prefs)
-            .map(|other| trf(lang, "{0} でも使われています", &[tr(lang, other)]))
+        conflict.map(|other| trf(lang, "{0} でも使われています", &[&other]))
     };
-    setting_row(label, hint, Some(controls), t)
+    setting_row(&label, hint, Some(controls), t)
 }
 
 #[cfg(test)]
@@ -243,11 +309,17 @@ mod tests {
         assert!(shown(&rt, "Clear"));
         assert!(shown(&rt, "Rebind"));
         rt.click(&edit);
-        assert_eq!(rt.state.shortcut_capture.as_ref().map(|c| c.id), Some(id));
+        assert_eq!(
+            rt.state.shortcut_capture.as_ref().map(|c| c.id.as_str()),
+            Some(id)
+        );
         assert!(shown(&rt, "Press shortcut..."));
         rt.key(key(Key::Backspace));
         rt.frame(0.);
-        assert_eq!(rt.state.shortcut_capture.as_ref().map(|c| c.id), Some(id));
+        assert_eq!(
+            rt.state.shortcut_capture.as_ref().map(|c| c.id.as_str()),
+            Some(id)
+        );
         rt.key(key(Key::Escape));
         rt.frame(0.);
         assert!(rt.state.shortcut_capture.is_none());

@@ -114,6 +114,53 @@ pub struct CommandCenterItemContribution {
     pub title: String,
     pub icon: Option<PluginIcon>,
     pub context: String,
+    /// The action the row runs, whose title, icon and context it shows.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Words that find the row besides its title.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+/// Something the user can do with a plugin, by its keys or a command center row.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionContribution {
+    pub id: String,
+    pub title: String,
+    pub icon: Option<PluginIcon>,
+    /// `global`, `workspace` or `agent`: where the user must be for its `run`.
+    pub context: String,
+    /// Without a `run`, only a mounted component's handler does something.
+    pub runs: bool,
+}
+
+/// Keys that run an action, in upstream's notation (`Mod+Shift+I`, `G I`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeybindingContribution {
+    pub id: String,
+    pub action: String,
+    pub combo: String,
+    /// Applies only while a mounted component has this scope active.
+    pub scope: Option<String>,
+}
+
+/// What one mounted component answers to, besides the `run` of its plugin's actions.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SurfaceShortcuts {
+    /// The active scopes, outermost first.
+    pub scopes: Vec<String>,
+    /// The actions an enabled handler takes.
+    pub handlers: Vec<String>,
+    /// The component shows a dialog: these are the dialog's, and it covers other components.
+    #[serde(default)]
+    pub modal: bool,
+}
+
+/// Where the user is when a command runs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandTarget {
+    pub workspace_id: Option<String>,
+    pub agent_id: Option<String>,
 }
 
 /// Owned composer pill metadata. `key` is runtime-unique because the same
@@ -285,6 +332,10 @@ pub struct PluginContributions {
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
     #[serde(default)]
+    pub actions: Vec<ActionContribution>,
+    #[serde(default)]
+    pub keybindings: Vec<KeybindingContribution>,
+    #[serde(default)]
     pub attachment_sources: Vec<AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
     #[serde(default)]
@@ -353,6 +404,8 @@ pub enum HostComponentKind {
     Markdown,
     SidebarRow,
     SidebarFooterIcon,
+    /// The keys of the action its `action` prop names.
+    Shortcut,
     ExternalLink,
     SettingsSection,
     SettingsCard,
@@ -400,6 +453,8 @@ pub struct NeutralUiTree {
     pub instance_id: u64,
     pub revision: u64,
     pub root: NeutralNode,
+    #[serde(default)]
+    pub shortcuts: SurfaceShortcuts,
 }
 
 /// Serializable render input supplied by the host adapter.

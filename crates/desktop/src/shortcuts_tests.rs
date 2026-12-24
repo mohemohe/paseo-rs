@@ -679,7 +679,7 @@ fn capture_consumes_global_shortcuts_and_normalizes_digits() {
     crate::scenes::settings_scene(&mut s);
     s.settings_section = crate::state::SettingsSection::Shortcuts;
     let mut rt = runtime(s);
-    rt.state.shortcut_capture = Some(Capture::new(COMMAND_CENTER));
+    rt.state.shortcut_capture = Some(Capture::new(COMMAND_CENTER, false));
     press(&mut rt, cmd(','));
     assert_eq!(rt.state.page, Page::Settings);
     assert!(rt.state.prefs.shortcut_overrides().is_none());
@@ -699,7 +699,7 @@ fn capture_consumes_global_shortcuts_and_normalizes_digits() {
         Some("設定を切り替え")
     );
     let id = rows().find(|b| b.indexed()).unwrap().id;
-    rt.state.shortcut_capture = Some(Capture::new(id));
+    rt.state.shortcut_capture = Some(Capture::new(id, true));
     press(&mut rt, cmd('k'));
     assert!(rt.state.command_center.is_none());
     assert!(

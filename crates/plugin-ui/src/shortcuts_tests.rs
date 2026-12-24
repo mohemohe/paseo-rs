@@ -1,0 +1,232 @@
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::tests::start_synthetic;
+use crate::{CommandTarget, HostComponentKind, NeutralNode, PanelRenderInput, PluginUiEvent};
+
+fn log(runtime: &crate::PluginUiRuntime) -> Vec<String> {
+    let events = runtime.drain_events().into_iter();
+    let lines = events.filter_map(|event| match event {
+        PluginUiEvent::Console { message, .. } => Some(message),
+        PluginUiEvent::OpenPanelRequested {
+            panel_id,
+            workspace_id,
+            agent_id,
+            ..
+        } => Some(format!("{panel_id} {workspace_id:?} {agent_id:?}")),
+        _ => None,
+    });
+    lines.collect()
+}
+
+#[test]
+fn actions_run_through_mounted_handlers_and_then_their_run() {
+    let runtime = start_synthetic(
+        r#"import {createElement as h, useState} from "react";
+        import {useActionHandler, useActionScope} from "@getpaseo/plugin/client";
+        import {Shortcut} from "@getpaseo/plugin/client/ui";
+        function throws(add, text) {
+            try { add(); } catch (error) {
+                if (String(error).includes(text)) return;
+                throw error;
+            }
+            throw new Error("accepted: " + text);
+        }
+        export default function contribute(client) {
+            const run = (context) => console.log(["run", context.context, context.workspace?.name,
+                context.agent?.id, typeof context.rpc, typeof context.openPanel].join(" "));
+            client.addAction({id: "list.next", title: "Next", context: "global", run});
+            client.addAction({id: "open", title: "Open", icon: "Scan", context: "workspace",
+                run(context) { run(context); context.openPanel("list"); }});
+            client.addAction({id: "ask", title: "Ask", context: "agent",
+                run(context) { run(context); context.openPanel("details"); }});
+            client.addAction({id: "mark", title: "Mark", context: "workspace"});
+            client.addAction({id: "later", title: "Later", context: "elsewhere"});
+            throws(() => client.addAction({id: "open", title: "Open", context: "global"}), "Duplicate action: open");
+            throws(() => client.addAction({id: "later", title: "L", context: "global"}), "Duplicate action: later");
+            throws(() => client.addAction({id: "Open", title: "Open", context: "global"}), "Invalid action id");
+            client.addKeybinding({action: "open", combo: "Mod+Shift+I"});
+            client.addKeybinding({action: "list.next", combo: "J", when: {scope: "list"}});
+            client.addKeybinding({action: "list.next", id: "list.next-arrow", combo: "G ArrowDown"});
+            client.addKeybinding({action: "later", combo: "L"});
+            client.addKeybinding({action: "open", id: "focus", combo: "O", when: {focus: "x"}});
+            throws(() => client.addKeybinding({action: "open", combo: "O"}), "needs its own id");
+            throws(() => client.addKeybinding({action: "none", combo: "O"}), "Unknown action");
+            for (const combo of ["", "Mod", "Hyper+K", "k", "A+B", "G  I"]) {
+                throws(() => client.addKeybinding({action: "open", id: "bad", combo}), "Invalid combo");
+            }
+            client.addCommandCenterItem({id: "row", action: "open", keywords: [" inbox ", ""]});
+            client.addCommandCenterItem({id: "skipped", action: "later"});
+            throws(() => client.addCommandCenterItem({id: "both", action: "open", title: "x"}), "runs an action");
+            client.addAgentPanel({id: "details", title: "Details", Component: () => null});
+            client.addWorkspacePanel({id: "list", title: "List", Component() {
+                const [focused, setFocused] = useState(false);
+                const list = useActionScope("list", {active: focused});
+                useActionHandler("list.next", (event) => {
+                    console.log("surface " + event.action); return {handled: false}; });
+                useActionHandler("list.next", () => { console.log("scoped"); }, {scope: list});
+                useActionHandler("mark", () => { setFocused(true); });
+                useActionHandler("open", () => {}, {enabled: false});
+                useActionHandler("later", () => {});
+                return h("View", {}, h(Shortcut, {action: "open"}), h(Shortcut, {action: "later"}));
+            }});
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let contributions = runtime.contributions();
+    let row = &contributions.command_center_items[0];
+    assert_eq!(contributions.command_center_items.len(), 1);
+    assert_eq!(
+        (
+            row.title.as_str(),
+            row.context.as_str(),
+            row.action.as_deref()
+        ),
+        ("Open", "workspace", Some("open"))
+    );
+    assert!(row.icon.is_some());
+    assert_eq!(row.keywords, ["inbox"]);
+    let keys: Vec<_> = contributions
+        .keybindings
+        .iter()
+        .map(|key| (key.id.as_str(), key.combo.as_str(), key.scope.as_deref()))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("open", "Mod+Shift+I", None),
+            ("list.next", "J", Some("list")),
+            ("list.next-arrow", "G ArrowDown", None),
+        ]
+    );
+    let runs: Vec<_> = contributions
+        .actions
+        .iter()
+        .map(|action| (action.id.as_str(), action.runs))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("list.next", true),
+            ("open", true),
+            ("ask", true),
+            ("mark", false)
+        ]
+    );
+
+    let render = || {
+        let input = PanelRenderInput::new("w", "Work");
+        runtime.render_workspace_panel("list", input).unwrap()
+    };
+    let tree = render();
+    let NeutralNode::Element { children, .. } = &tree.root else {
+        panic!("{tree:?}")
+    };
+    assert!(
+        matches!(&children[0], NeutralNode::Element { component, props, .. }
+        if *component == HostComponentKind::Shortcut && props["action"] == json!("open"))
+    );
+    assert!(tree.shortcuts.scopes.is_empty());
+    assert_eq!(tree.shortcuts.handlers, ["list.next", "mark"]);
+
+    let entity = |kind: &str, value: Value| {
+        let id = value["id"].clone();
+        let mut value = value;
+        value["ref"] = json!([kind, "host", id]);
+        value["hostId"] = json!("host");
+        value.to_string()
+    };
+    runtime
+        .set_entities(Arc::new(crate::PluginEntities {
+            workspaces: vec![entity("workspace", json!({"id": "w", "name": "Work"}))],
+            agents: vec![entity("agent", json!({"id": "a", "workspaceId": "w"}))],
+            ..Default::default()
+        }))
+        .unwrap();
+    let here = CommandTarget {
+        workspace_id: Some("w".into()),
+        agent_id: Some("a".into()),
+    };
+    log(&runtime);
+    let surfaces = [tree.instance_id];
+    runtime.run_action("list.next", &surfaces, &here).unwrap();
+    assert_eq!(
+        log(&runtime),
+        ["surface list.next", "run global   function undefined"]
+    );
+    runtime.run_action("mark", &surfaces, &here).unwrap();
+    let tree = render();
+    assert_eq!(tree.shortcuts.scopes, ["list"]);
+    log(&runtime);
+    runtime.run_action("list.next", &surfaces, &here).unwrap();
+    assert_eq!(log(&runtime), ["scoped"]);
+    runtime.run_action("list.next", &[], &here).unwrap();
+    assert_eq!(log(&runtime), ["run global   function undefined"]);
+
+    runtime.run_action("open", &surfaces, &here).unwrap();
+    assert_eq!(
+        log(&runtime),
+        [
+            "run workspace Work  function function",
+            "list Some(\"w\") None"
+        ]
+    );
+    runtime.run_action("ask", &[], &here).unwrap();
+    assert_eq!(
+        log(&runtime),
+        [
+            "run agent Work a function function",
+            "details Some(\"w\") Some(\"a\")"
+        ]
+    );
+    let nowhere = CommandTarget::default();
+    assert!(!runtime.run_action("ask", &[], &nowhere).unwrap());
+    assert!(log(&runtime).is_empty());
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn an_open_dialog_hides_the_shortcuts_it_covers() {
+    let runtime = start_synthetic(
+        r#"import {createElement as h, useState} from "react";
+        import {useActionHandler, useActionScope} from "@getpaseo/plugin/client";
+        import {Modal} from "@getpaseo/plugin/client/ui";
+        function Help() {
+            useActionScope("help");
+            useActionHandler("close", () => {});
+            return "help";
+        }
+        export default function contribute(client) {
+            for (const id of ["next", "close"]) client.addAction({id, title: id, context: "global"});
+            client.addWorkspacePanel({id: "list", title: "List", Component() {
+                const [open, setOpen] = useState(false);
+                useActionScope("list");
+                useActionHandler("next", () => { setOpen(true); });
+                return h(Modal, {open}, h(Modal.Content, {}, h(Help)));
+            }});
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let render = || {
+        let input = PanelRenderInput::new("w", "Work");
+        runtime.render_workspace_panel("list", input).unwrap()
+    };
+    let shown = render();
+    let expected = (vec!["list".to_owned()], vec!["next".to_owned()], false);
+    let of = |tree: crate::NeutralUiTree| {
+        let shortcuts = tree.shortcuts;
+        (shortcuts.scopes, shortcuts.handlers, shortcuts.modal)
+    };
+    assert_eq!(of(shown.clone()), expected);
+    let here = CommandTarget::default();
+    let surfaces = [shown.instance_id];
+    assert!(runtime.run_action("next", &surfaces, &here).unwrap());
+    let expected = (vec!["help".to_owned()], vec!["close".to_owned()], true);
+    assert_eq!(of(render()), expected);
+    assert!(!runtime.run_action("next", &surfaces, &here).unwrap());
+    assert!(runtime.run_action("close", &surfaces, &here).unwrap());
+    runtime.shutdown().unwrap();
+}

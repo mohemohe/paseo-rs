@@ -911,6 +911,7 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
         }],
         diagnostics: vec![],
         command_center_items: vec![],
+        shortcuts: Default::default(),
         timeline: Default::default(),
         composer_pills: vec![],
         composer: Default::default(),

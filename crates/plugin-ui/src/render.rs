@@ -376,8 +376,10 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         | "Combobox"
         | "StatusBar"
         | "RefreshControl" => HostComponentKind::View,
-        "Text" | "ActivityIndicator" | "Animated.Text" | "StreamedText" | "Loading"
-        | "Shortcut" => HostComponentKind::Text,
+        "Text" | "ActivityIndicator" | "Animated.Text" | "StreamedText" | "Loading" => {
+            HostComponentKind::Text
+        }
+        "Shortcut" => HostComponentKind::Shortcut,
         "Pressable" | "TouchableOpacity" | "TouchableHighlight" => HostComponentKind::Pressable,
         "TextInput" | "SettingsInput" => HostComponentKind::TextInput,
         "Switch" | "SettingsSwitch" => HostComponentKind::SettingsSwitch,
@@ -702,6 +704,22 @@ fn neutralize_element(
             path,
             event_handlers,
         );
+    }
+    if component == HostComponentKind::Shortcut {
+        let action = props_object.get(js_string!("action"), context)?;
+        return Ok(match crate::shortcuts::known_action(&action, context)? {
+            crate::shortcuts::KnownAction::Skipped(_) => NeutralNode::Empty,
+            crate::shortcuts::KnownAction::Registered(action) => NeutralNode::Element {
+                component,
+                key,
+                props: BTreeMap::from([("action".to_owned(), Value::String(action))]),
+                style: BTreeMap::new(),
+                accessibility_role: None,
+                accessibility_label: None,
+                events: BTreeMap::new(),
+                children: Vec::new(),
+            },
+        });
     }
     if component == HostComponentKind::SidebarRow {
         let footer = sidebar_footer_item(instance_id, context)?;
@@ -1045,6 +1063,11 @@ fn neutralize_element(
             }
         }
     }
+    let hides = |name: &str| props.get(name) == Some(&Value::Bool(false));
+    let dialog = component == HostComponentKind::Modal && !hides("open") && !hides("visible");
+    if dialog {
+        with_shortcuts(context, crate::shortcuts::MountedShortcuts::enter_dialog)?;
+    }
     for child in children_values {
         neutralize_children_value(
             child,
@@ -1055,6 +1078,9 @@ fn neutralize_element(
             path,
             event_handlers,
         )?;
+    }
+    if dialog {
+        with_shortcuts(context, crate::shortcuts::MountedShortcuts::leave_dialog)?;
     }
     children.extend(trailing_children);
 
@@ -1068,6 +1094,17 @@ fn neutralize_element(
         events,
         children,
     })
+}
+
+fn with_shortcuts(
+    context: &Context,
+    change: fn(&mut crate::shortcuts::MountedShortcuts),
+) -> Result<(), JsError> {
+    let handle = HostStateHandle::get(context)?;
+    if let Some(rendering) = &mut handle.0.borrow_mut().rendering {
+        change(&mut rendering.shortcuts);
+    }
+    Ok(())
 }
 
 /// The key React Native's `FlatList` gives a row: `keyExtractor`'s, or the item's `key` or `id`.

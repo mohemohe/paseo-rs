@@ -22,6 +22,9 @@ mod loader;
 mod render;
 mod runtime;
 mod schema;
+mod shortcuts;
+#[cfg(test)]
+mod shortcuts_tests;
 #[cfg(test)]
 mod tests;
 mod timers;
@@ -32,17 +35,18 @@ pub use bundle::ClientPluginBundle;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use schema::PluginSchemaShape;
 pub use types::{
-    AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
-    CommandCenterItemContribution, ComposerPillBehavior, ComposerPillContribution,
+    ActionContribution, AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
+    CommandCenterItemContribution, CommandTarget, ComposerPillBehavior, ComposerPillContribution,
     ComposerPillMenuEntry, ComposerSurface, ConsoleStream, FilePanelInput, HostCallError,
-    HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout,
-    PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
-    PluginClientHost, PluginComposerPillItem, PluginContributions, PluginEntities, PluginFilePanel,
-    PluginFileRequest, PluginFileTarget, PluginIcon, PluginLegacySidebarItem, PluginPanelTab,
-    PluginScreen, PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginTabChange,
-    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
-    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
-    TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution,
+    HostCompletion, HostComponentKind, KeybindingContribution, NeutralNode, NeutralUiTree,
+    PAN_GESTURE_EVENT, PanelLayout, PanelRenderInput, PanelTheme, PluginAgent,
+    PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost, PluginComposerPillItem,
+    PluginContributions, PluginEntities, PluginFilePanel, PluginFileRequest, PluginFileTarget,
+    PluginIcon, PluginLegacySidebarItem, PluginPanelTab, PluginScreen, PluginSidebarFooterItem,
+    PluginSidebarHeaderItem, PluginTabChange, PluginUiDiagnostic, PluginUiDiagnosticKind,
+    PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY, SurfaceShortcuts, TimelineRenderInput,
+    TimelineRendererRegistration, WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

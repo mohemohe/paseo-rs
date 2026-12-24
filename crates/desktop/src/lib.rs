@@ -55,6 +55,7 @@ mod plugin_composer_tests;
 mod plugin_funding;
 mod plugin_icons;
 mod plugin_panel;
+mod plugin_shortcuts;
 mod plugin_view;
 mod preferences;
 mod project_icons;
@@ -104,6 +105,7 @@ pub use state::State;
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_icons.begin_frame(cx.env().scale);
     state.compose.frame_images.begin_frame();
+    plugin_shortcuts::begin_frame(state);
     plugin_icons::with_frame(state, || view::view(state, cx)).on_key_preview(
         |state: &mut State, event, tx| {
             state.attention.activity();

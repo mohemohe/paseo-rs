@@ -207,6 +207,7 @@ fn composer_tracks_scene(state: &mut State) {
         panels: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         timeline: Default::default(),
         composer: Default::default(),
@@ -258,6 +259,7 @@ fn composer_plugin_popover_scene(state: &mut State) {
             instance_id,
             revision: 1,
             root: serde_json::from_value(trees[name].clone()).expect("scene tree"),
+            shortcuts: Default::default(),
         })
     };
     let pill = |id: &str, title: &str, label: &str| ComposerPillContribution {
@@ -672,6 +674,7 @@ pub(crate) fn live_counter_tree(revision: u64, value: u32, handler_id: u64) -> N
             events: BTreeMap::new(),
             children: vec![heading, status, increment],
         },
+        shortcuts: Default::default(),
     }
 }
 
@@ -706,6 +709,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         }],
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         timeline: Default::default(),
         composer_pills: Vec::new(),
@@ -769,6 +773,7 @@ pub(crate) fn plugin_footer_scene(state: &mut State) {
                     events: BTreeMap::from([("onPress".into(), 1)]),
                     children: vec![],
                 },
+                shortcuts: Default::default(),
             }),
             error: None,
         }
@@ -891,6 +896,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
             instance_id,
             revision: instance_id,
             root,
+            shortcuts: Default::default(),
         }),
         error: None,
     };
@@ -904,6 +910,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
         panels: vec![],
         diagnostics: vec![],
         command_center_items: vec![],
+        shortcuts: Default::default(),
         attachment_sources: vec![],
         timeline: Default::default(),
         composer_pills: vec![],
@@ -1198,12 +1205,15 @@ fn command_center_plugins(state: &mut State) {
             title: "新しいノート".into(),
             icon: None,
             context: "workspace".into(),
+            action: None,
+            keywords: Vec::new(),
         }],
         attachment_sources: vec![],
         composer_pills: vec![],
         composer: Default::default(),
         file_panels: Default::default(),
         timeline: Default::default(),
+        shortcuts: Default::default(),
     }];
 }
 
@@ -1513,6 +1523,7 @@ fn sidebar_badges(state: &mut State) {
             events: BTreeMap::new(),
             children: Vec::new(),
         },
+        shortcuts: Default::default(),
     };
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
         sidebar_items: Vec::new(),
@@ -1530,6 +1541,7 @@ fn sidebar_badges(state: &mut State) {
         panels: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         timeline: Default::default(),
         composer_pills: Vec::new(),

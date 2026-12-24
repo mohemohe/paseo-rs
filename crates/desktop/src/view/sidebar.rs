@@ -443,7 +443,7 @@ fn plugin_popover(
 
 /// A shortcut as upstream's `Shortcut` badge: `surface3` at half opacity, radius 6, 4/2 pt
 /// padding, small muted text.
-pub(super) fn shortcut_chord(mut labels: Vec<String>, t: &Theme) -> El {
+pub(crate) fn shortcut_chord(mut labels: Vec<String>, t: &Theme) -> El {
     if labels.len() == 1 {
         return shortcut_badge(labels.remove(0), t);
     }

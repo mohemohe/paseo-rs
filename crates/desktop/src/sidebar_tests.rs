@@ -297,6 +297,7 @@ fn plugin_row_badges_follow_their_host_and_their_toggle() {
         instance_id: 1,
         revision: 1,
         root: badge("3 open"),
+        shortcuts: Default::default(),
     });
     state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
         sidebar_items: Vec::new(),
@@ -319,6 +320,7 @@ fn plugin_row_badges_follow_their_host_and_their_toggle() {
         panels: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
+        shortcuts: Default::default(),
         attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
         composer: Default::default(),

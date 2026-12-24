@@ -57,6 +57,25 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                         .child(chord),
                 );
             }
+            for plugin in crate::plugin_shortcuts::sections(state) {
+                content = content.child(heading(plugin.title.to_owned(), t));
+                for binding in &plugin.rows {
+                    let labels = binding.labels();
+                    let labels = labels.unwrap_or_else(|| vec![tr(lang, "未設定").to_owned()]);
+                    content = content.child(
+                        row()
+                            .w_full()
+                            .gap(12.0)
+                            .child(
+                                text(binding.action.title.clone())
+                                    .grow(1.0)
+                                    .font(type_scale::sm())
+                                    .color(t.foreground_muted),
+                            )
+                            .child(super::sidebar::shortcut_chord(labels, t)),
+                    );
+                }
+            }
             (
                 "keyboard-shortcuts-dialog",
                 tr(lang, "キーボードショートカット"),
