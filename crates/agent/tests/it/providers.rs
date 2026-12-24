@@ -163,6 +163,55 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn codex_takes_the_schema_of_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    method, result = message.get("method"), {}
+    if method == "thread/start":
+        result = {"thread": {"id": "thr-1"}}
+    elif method == "turn/start":
+        with open("turns.jsonl", "a") as log:
+            log.write(json.dumps(message["params"].get("outputSchema")) + "\n")
+        result = {"turn": {"id": "turn-1"}}
+    if "id" in message:
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"#,
+    );
+    let s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    let mut session = ProviderSession::start_non_claude(s).await.unwrap();
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+    session
+        .send_structured_prompt("hi".into(), &schema)
+        .await
+        .unwrap();
+    session.send_prompt("hi".into()).await.unwrap();
+    let refused = session
+        .send_structured_prompt("hi".into(), &json!({"type": "array"}))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("root object"), "{refused}");
+    session.close().await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("turns.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>(),
+        [
+            json!({"type": "object", "properties": {"ok": {"type": "boolean"}},
+                "additionalProperties": false, "required": ["ok"]}),
+            Value::Null,
+        ]
+    );
+}
+
+#[tokio::test]
 async fn codex_turns_name_the_collaboration_mode_with_the_model_of_the_thread() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_exec(

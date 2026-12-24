@@ -49,7 +49,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"null")
         path = self.path.split("?")[0]
         self.answer({"id": "ses_1"})
-        if path.endswith("/prompt_async"):
+        if path.endswith("/prompt_async") and "format" in body:
+            emit("message.updated", info={"id": "m", "role": "assistant", "sessionID": "ses_1",
+                "structured": {"asked": body["format"]["schema"]["title"]}, "time": {"completed": 2}})
+            emit("session.idle")
+        elif path.endswith("/prompt_async"):
             emit("permission.asked", id="per_1", permission="bash", metadata={"command": "ls"})
         elif "/permissions/" in path:
             part = {"id": "p", "sessionID": "ses_1", "messageID": "m", "type": "text",
@@ -133,6 +137,45 @@ async fn auto_accept_is_offered_and_switches_while_the_agent_runs() {
     tokio::time::timeout(Duration::from_secs(10), answered)
         .await
         .expect("the permission waits for the user");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_answer_follows_the_schema_of_the_request() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let opencode = install(home.path());
+    let config =
+        json!({"version": 1, "agents": {"providers": {"opencode": {"command": [opencode]}}}});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let created = client
+        .request(
+            json!({"type": "agent.create.request", "initialPrompt": "go",
+                "outputSchema": {"type": "object", "title": "Answer"},
+                "config": {"provider": "opencode", "cwd": cwd.path(), "model": "acme/large"}}),
+            "agent.create.response",
+        )
+        .await;
+    let fetch = json!({"type": "fetch_agent_timeline_request", "agentId": created["agent"]["id"],
+        "direction": "tail", "projection": "canonical"});
+    let answered = async {
+        loop {
+            let timeline = client
+                .request(fetch.clone(), "fetch_agent_timeline_response")
+                .await;
+            let mut rows = timeline["entries"].as_array().into_iter().flatten();
+            if rows.any(|row| row["item"]["text"] == r#"{"asked":"Answer"}"#) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), answered)
+        .await
+        .expect("the answer shows");
     drop(client);
     daemon.shutdown().await.unwrap();
 }

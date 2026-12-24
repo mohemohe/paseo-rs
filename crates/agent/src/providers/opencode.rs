@@ -1,6 +1,7 @@
 //! OpenCode HTTP + SSE backend (supporting both v1 and v2 APIs).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -200,7 +201,11 @@ impl HttpTarget {
 
     fn is_local(&self) -> bool {
         let host = self.host.trim_matches(['[', ']']);
-        ["localhost", "127.0.0.1", "::1", "0.0.0.0", "::"].contains(&host)
+        // Only an address of this machine can be bound.
+        host == "localhost"
+            || host
+                .parse::<IpAddr>()
+                .is_ok_and(|address| UdpSocket::bind((address, 0)).is_ok())
     }
 
     /// Whether nothing listens there any more.
@@ -830,6 +835,15 @@ impl OpenCodeAgentSession {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        self.send_turn(input, None).await
+    }
+
+    /// `schema` is the JSON schema of the final answer.
+    pub(super) async fn send_turn(
+        &mut self,
+        input: ClaudePromptInput,
+        schema: Option<&Value>,
+    ) -> Result<String, ClaudeError> {
         let (session_id, mut body) = self.prompt_body(&input)?;
         let turn_id = new_id();
         let message_id = new_message_id();
@@ -851,6 +865,9 @@ impl OpenCodeAgentSession {
         if let Some((name, args)) = self.command(&input).await {
             self.run_command(&session_id, name, args, &body, &turn_id);
             return Ok(turn_id);
+        }
+        if let Some(schema) = schema {
+            body["format"] = json!({ "type": "json_schema", "schema": schema });
         }
         let path = format!("/session/{session_id}/prompt_async");
         if let Err(err) = self
@@ -1499,6 +1516,15 @@ fn part_event(provider: &str, part: &Value) -> Option<AgentStreamEvent> {
     Some(timeline_event(provider, item))
 }
 
+/// The answer to a prompt with a JSON schema, which has no text part of its own.
+fn structured_answer(info: &Value) -> Option<String> {
+    match &info["structured"] {
+        Value::Null => None,
+        Value::String(text) => Some(text.trim().to_owned()).filter(|text| !text.is_empty()),
+        value => Some(value.to_string()),
+    }
+}
+
 /// The session that a `task` result names as `task_id: ses_1`.
 fn named_session(output: &str) -> Option<String> {
     let (_, rest) = output.split_once("task_id:")?;
@@ -1563,6 +1589,11 @@ impl Parts {
                     self.user_messages.insert(id);
                 } else if import::is_summary(info) {
                     self.summaries.insert(id);
+                } else if !info["time"]["completed"].is_null()
+                    && let Some(text) = structured_answer(info)
+                    && self.closed.insert(format!("structured-{id}"))
+                {
+                    return vec![assistant_chunk(text, Some(id))];
                 }
                 Vec::new()
             }
@@ -1925,5 +1956,40 @@ mod tests {
                 chunk(".")
             ]
         );
+    }
+
+    #[test]
+    fn a_stored_answer_to_a_schema_shows_without_a_text_part() {
+        let answer = json!({"info": {"id": "m1", "role": "assistant", "structured": {"ok": true}},
+            "parts": [{"id": "p1", "messageID": "m1", "type": "step-start"}]});
+        let worded = json!({"info": {"id": "m2", "role": "assistant", "structured": " yes "},
+            "parts": [{"id": "p2", "messageID": "m2", "type": "text", "text": "Yes."}]});
+        let shown: Vec<_> = import::history("opencode", &[&answer, &worded], None)
+            .into_iter()
+            .map(|row| row.item)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                assistant_chunk(r#"{"ok":true}"#.into(), Some("m1".into())),
+                assistant_chunk("Yes.".into(), Some("m2".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_this_machine_is_local() {
+        let local = |url: &str| HttpTarget::from_url(url, None).unwrap().is_local();
+        for url in [
+            "http://localhost:1",
+            "http://127.0.0.1:1",
+            "http://0.0.0.0:1",
+            "http://[::1]:1",
+        ] {
+            assert!(local(url), "{url}");
+        }
+        // Addresses kept for documentation (RFC 5737), and a name.
+        assert!(!local("http://192.0.2.1:1"));
+        assert!(!local("http://example.org:1"));
     }
 }

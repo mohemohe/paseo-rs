@@ -36,6 +36,7 @@ use super::stream::{StreamedText, assistant_chunk};
 mod commands;
 pub(super) mod import;
 mod instructions;
+mod output_schema;
 mod rate_limit_usage;
 mod rewind;
 mod subagents;
@@ -455,6 +456,15 @@ impl CodexAgentSession {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        self.send_turn(input, None).await
+    }
+
+    /// `schema` is the JSON schema of the final answer.
+    pub(super) async fn send_turn(
+        &mut self,
+        input: ClaudePromptInput,
+        schema: Option<&Value>,
+    ) -> Result<String, ClaudeError> {
         let (thread_id, model, thread_model, effort, mode_id, service_tier, plan_mode) = {
             let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let tid = st
@@ -509,6 +519,13 @@ impl CodexAgentSession {
         }
         if let Some(tier) = service_tier.filter(|t| t != "default") {
             params["serviceTier"] = Value::String(tier);
+        }
+        if let Some(schema) = schema {
+            params["outputSchema"] =
+                output_schema::normalize(schema).map_err(|reason| ClaudeError::Unsupported {
+                    feature: "outputSchema",
+                    reason,
+                })?;
         }
 
         let res = self

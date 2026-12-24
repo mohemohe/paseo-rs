@@ -2553,7 +2553,12 @@ impl AgentService {
         let mut initial_turn = None;
         let mut notify_failure = false;
         if !initial_prompt.is_empty() {
-            match session.send_prompt(initial_prompt.to_claude()).await {
+            let prompt = initial_prompt.to_claude();
+            let sent = match &request.fields.output_schema {
+                Some(schema) => session.send_structured_prompt(prompt, &json!(schema)).await,
+                None => session.send_prompt(prompt).await,
+            };
+            match sent {
                 Ok(turn_id) => {
                     record_submitted_prompt(
                         inner.clone(),

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use paseo_agent::providers::{
     PluginAgentSession, PluginConnection, PluginInput, ProviderKind, ProviderLaunchSpec,
-    read_plugin_session,
+    ProviderSession, read_plugin_session,
 };
 use paseo_agent::{ClaudeProcessState, ClaudePromptInput};
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem, ProviderSubagentStatus};
@@ -76,7 +76,7 @@ async fn open() -> (PluginAgentSession, Provider, Value) {
     provider.emit(
         &session,
         json!({"type": "session.opened", "requestId": opening["requestId"], "cwd": "/tmp",
-            "capabilities": ["prompt.message", "prompt.command", "prompt.steer",
+            "capabilities": ["prompt.message", "prompt.command", "prompt.output_schema", "prompt.steer",
                 "session.can_stop_runtime", "session.persistence"],
             "restoration": "core", "persistence": {"version": 2, "data": "abc"}}),
     );
@@ -189,6 +189,28 @@ async fn turns_stream_only_new_text_and_accept_steers_and_interrupts() {
         ClaudeProcessState::Ready { .. }
     ));
     assert!(agent.set_mode("code").await.is_err());
+}
+
+#[tokio::test]
+async fn a_schema_goes_to_a_provider_that_applies_it() {
+    let (agent, mut provider, session) = open().await;
+    let mut agent = ProviderSession::Plugin(agent);
+    let schema = json!({"type": "object"});
+    let answer = async {
+        let input = provider.next().await;
+        provider.emit(
+            &session,
+            json!({"type": "session.prompt_result", "result": {"type": "turn", "turnId": "t1"},
+                "clientMessageId": input["prompt"]["clientMessageId"]}),
+        );
+        input
+    };
+    let (turn, input) = tokio::join!(
+        agent.send_structured_prompt("answer".into(), &schema),
+        answer
+    );
+    assert_eq!(turn.unwrap(), "t1");
+    assert_eq!(input["prompt"]["outputSchema"], schema);
 }
 
 #[tokio::test]

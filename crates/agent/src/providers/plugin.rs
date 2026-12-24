@@ -37,6 +37,7 @@ pub const PLUGIN_CAPABILITIES: &[&str] = &[
     "prompt.message",
     "prompt.command",
     "prompt.image",
+    "prompt.output_schema",
     "prompt.steer",
     "session.can_stop_runtime",
     "session.archive",
@@ -840,12 +841,22 @@ impl PluginAgentSession {
         self.events_rx.recv().await
     }
 
-    async fn prompt(&self, delivery: &str, input: Value) -> Result<(String, Value), String> {
+    async fn prompt(
+        &self,
+        delivery: &str,
+        input: Value,
+        schema: Option<&Value>,
+    ) -> Result<(String, Value), String> {
+        let mut prompt = json!({ "delivery": delivery, "input": input });
         let message_id = new_id();
         let (settled, result) = oneshot::channel();
         {
             let mut shared = self.shared();
             self.live(&shared)?;
+            if let Some(schema) = schema.filter(|_| shared.supports("prompt.output_schema")) {
+                prompt["outputSchema"] = schema.clone();
+            }
+            prompt["clientMessageId"] = json!(message_id);
             shared.sent_messages.insert(message_id.clone());
             shared.prompts.insert(message_id.clone(), settled);
         }
@@ -853,11 +864,7 @@ impl PluginAgentSession {
             .send(json!({
                 "type": "session.prompt",
                 "sessionId": self.session_id,
-                "prompt": {
-                    "clientMessageId": message_id,
-                    "delivery": delivery,
-                    "input": input,
-                },
+                "prompt": prompt,
             }))
             .await;
         if let Err(error) = sent {
@@ -874,12 +881,21 @@ impl PluginAgentSession {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        self.send_turn(input, None).await
+    }
+
+    /// `schema` is the JSON schema of the final answer.
+    pub(super) async fn send_turn(
+        &mut self,
+        input: ClaudePromptInput,
+        schema: Option<&Value>,
+    ) -> Result<String, ClaudeError> {
         let input = {
             let shared = self.shared();
             command_input(&input, &shared.commands).unwrap_or_else(|| message_input(&input))
         };
         let (message_id, result) = self
-            .prompt("auto", input)
+            .prompt("auto", input, schema)
             .await
             .map_err(|reason| unsupported("prompt", reason))?;
         if let Some(turn_id) = result["turnId"].as_str() {
@@ -907,7 +923,7 @@ impl PluginAgentSession {
             });
         }
         let (message_id, _) = self
-            .prompt("steer", message_input(&input))
+            .prompt("steer", message_input(&input), None)
             .await
             .map_err(|reason| unsupported("steer", reason))?;
         self.shared()

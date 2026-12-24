@@ -225,6 +225,7 @@ pub(super) fn history(
         if std::mem::take(&mut hide_reply) || is_summary(info) {
             continue;
         }
+        let mut answered = false;
         for part in parts {
             let time = if part["time"].is_object() {
                 &part["time"]
@@ -233,12 +234,17 @@ pub(super) fn history(
             };
             let started = timestamp(&time["start"]).or_else(|| sent.clone());
             if let Some(item) = part_event(provider, part).and_then(timeline_item) {
+                answered |= matches!(item, AgentTimelineItem::AssistantMessage { .. });
                 rows.push(SessionHistoryEntry::new(started.clone(), item));
                 rows.extend(
                     attached_images(part, images)
                         .map(|item| SessionHistoryEntry::new(started.clone(), item)),
                 );
             }
+        }
+        if !answered && let Some(text) = structured_answer(info) {
+            let item = assistant_chunk(text, self::text(&info["id"]));
+            rows.push(SessionHistoryEntry::new(sent, item));
         }
     }
     rows

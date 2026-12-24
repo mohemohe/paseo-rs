@@ -43,6 +43,10 @@ def prompt(id, words):
     if "ask" in words:
         emit("permission.asked", id="per_1", permission="docs_read page", patterns=["a", "b"], metadata={"reason": "Look"})
         emit("permission.asked", id="per_2", permission="bash", metadata={"input": {"command": "ls", "cwd": "/w"}})
+    elif "typed" in words:
+        for _ in range(2):
+            show(message("m7", "assistant", structured={"ok": True}, time={"created": 1, "completed": 2}))
+        emit("session.idle")
     elif "later" in words:
         show(message(id, "user", text("u", words)))
         emit("session.idle")
@@ -191,6 +195,10 @@ async fn requested(session: &mut ProviderSession) -> AgentPermissionRequest {
 /// What a turn shows until its end.
 async fn turn(session: &mut ProviderSession, prompt: &str) -> Vec<String> {
     session.send_prompt(prompt.into()).await.unwrap();
+    turn_rest(session).await
+}
+
+async fn turn_rest(session: &mut ProviderSession) -> Vec<String> {
     let mut shown = Vec::new();
     loop {
         match next(session).await {
@@ -353,6 +361,26 @@ async fn a_turn_that_opencode_starts_itself_is_followed() {
     );
     // The end of the run says nothing more.
     assert_eq!(turn(&mut session, "/review x").await, ["Reviewed x"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_can_follow_a_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = ProviderSession::start_non_claude(spec(&dir)).await.unwrap();
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+    session
+        .send_structured_prompt("typed".into(), &schema)
+        .await
+        .unwrap();
+    assert_eq!(turn_rest(&mut session).await, [r#"{"ok":true}"#]);
+    assert!(turn(&mut session, "typed").await.is_empty());
+    let sent = requests(dir.path(), "/session/ses_1/prompt_async");
+    assert_eq!(
+        sent[0]["format"],
+        json!({"type": "json_schema", "schema": schema})
+    );
+    assert!(sent[1].get("format").is_none());
     session.close().await.unwrap();
 }
 

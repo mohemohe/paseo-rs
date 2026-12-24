@@ -424,6 +424,21 @@ impl ProviderSession {
         }
     }
 
+    /// Sends a prompt whose final answer is to follow the JSON schema. A provider without
+    /// structured output gets the prompt alone, as the caller asks for the schema in its text too.
+    pub async fn send_structured_prompt(
+        &mut self,
+        input: ClaudePromptInput,
+        schema: &Value,
+    ) -> Result<String, ClaudeError> {
+        match self {
+            Self::Codex(s) => s.send_turn(input, Some(schema)).await,
+            Self::OpenCode(s) => s.send_turn(input, Some(schema)).await,
+            Self::Plugin(s) => s.send_turn(input, Some(schema)).await,
+            _ => self.send_prompt(input).await,
+        }
+    }
+
     pub fn current_permission_mode_id(&self) -> Option<String> {
         match self {
             Self::Claude { inner, .. } => inner.current_permission_mode_id(),
