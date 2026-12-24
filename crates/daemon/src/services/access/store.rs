@@ -637,6 +637,15 @@ impl Store {
         })
     }
 
+    /// The account of someone another service knows, also a revoked one.
+    pub(super) fn external_account(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> DatabaseResult<Option<Account>> {
+        self.0.write(|sql| external_account(sql, provider, subject))
+    }
+
     pub(super) fn upsert_external(
         &self,
         input: AccessAccountUpsertExternalRequest,

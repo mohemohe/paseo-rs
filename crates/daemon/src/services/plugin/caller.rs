@@ -210,6 +210,12 @@ impl Caller {
         self
     }
 
+    /// The same caller with what plugins noted about the session.
+    pub(crate) fn with_metadata(mut self, metadata: Option<Metadata>) -> Self {
+        self.origin.session_metadata = metadata;
+        self
+    }
+
     /// The same caller, acting through an agent.
     pub(crate) fn with_agent(mut self, agent_id: &str) -> Self {
         self.origin.agent_id = Some(agent_id.to_owned());

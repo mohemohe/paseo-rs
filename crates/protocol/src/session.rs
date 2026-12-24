@@ -785,6 +785,7 @@ impl std::fmt::Debug for HelloAuth {
         f.write_str(match self {
             Self::Password { .. } => "Password([REDACTED])",
             Self::LocalCredential { .. } => "LocalCredential([REDACTED])",
+            Self::Plugin { .. } => "Plugin([REDACTED])",
         })
     }
 }
@@ -803,6 +804,22 @@ pub enum HelloAuth {
     Password { password: String },
     #[serde(rename = "localCredential")]
     LocalCredential { token: String },
+    /// Whatever the plugins of the host sign people in with.
+    #[serde(rename = "plugin", rename_all = "camelCase")]
+    Plugin {
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        plugin_id: Option<MaxUtf16String<128>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        payload: Option<serde_json::Map<String, Value>>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

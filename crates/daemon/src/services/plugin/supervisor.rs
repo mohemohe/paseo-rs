@@ -764,9 +764,9 @@ impl Process {
                 return Err(format!("Plugin is not available: {id}"));
             };
             let command = match call {
-                WorktreeCall::Hook(name) => PluginHostCommand::Hook {
+                WorktreeCall::Hook(_) | WorktreeCall::Authenticate => PluginHostCommand::Hook {
                     request_id,
-                    name: name.into(),
+                    name: call.name().into(),
                     payload,
                 },
                 WorktreeCall::Create => PluginHostCommand::WorktreeCreate {

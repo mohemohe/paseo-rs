@@ -65,6 +65,8 @@ pub(in crate::services::plugin) enum WorktreeCall {
     Create,
     Restore,
     Remove,
+    /// Asks an access authenticator who a connection is.
+    Authenticate,
 }
 
 impl WorktreeCall {
@@ -74,6 +76,7 @@ impl WorktreeCall {
             Self::Create => "worktree.create",
             Self::Restore => "worktree.restore",
             Self::Remove => "worktree.remove",
+            Self::Authenticate => "access.authenticate",
         }
     }
 
@@ -83,6 +86,7 @@ impl WorktreeCall {
             Self::Create => caps.worktree_manager.as_ref().is_some_and(|m| m.create),
             Self::Restore => caps.worktree_manager.as_ref().is_some_and(|m| m.restore),
             Self::Remove => caps.worktree_manager.as_ref().is_some_and(|m| m.remove),
+            Self::Authenticate => !caps.access_authenticators.is_empty(),
         }
     }
 
@@ -92,7 +96,7 @@ impl WorktreeCall {
 }
 
 impl Worker {
-    fn capabilities(&self) -> LifecycleCapabilities {
+    pub(in crate::services::plugin) fn capabilities(&self) -> LifecycleCapabilities {
         match self {
             Self::Thread(runtime, _) => runtime.lifecycle_capabilities(),
             Self::Process(process) => process.lifecycle_capabilities(),
@@ -120,7 +124,9 @@ impl Worker {
         match self {
             Self::Process(process) => process.invoke_worktree(id, call, payload, timeout),
             Self::Thread(runtime, _) => match call {
-                WorktreeCall::Hook(name) => runtime.invoke_hook(name, payload, timeout),
+                WorktreeCall::Hook(_) | WorktreeCall::Authenticate => {
+                    runtime.invoke_hook(call.name(), payload, timeout)
+                }
                 WorktreeCall::Create => {
                     runtime.invoke_worktree_manager(WorktreeManagerMethod::Create, payload, timeout)
                 }

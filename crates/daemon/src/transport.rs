@@ -1683,7 +1683,7 @@ async fn run_connection(
         #[cfg(unix)]
         listener::Incoming::Unix(_) => None,
     };
-    let mut user_agent = None;
+    let mut headers = BTreeMap::new();
     let Some(stream) = stream.websocket(&services).await else {
         return;
     };
@@ -1717,11 +1717,7 @@ async fn run_connection(
             let mut response = response;
             let (protocol, token) =
                 admission::upgrade_credentials(request, services.password.configured());
-            user_agent = request
-                .headers()
-                .get("user-agent")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+            headers = admission::headers(request);
             bearer = token;
             if let Some(protocol) = protocol {
                 response
@@ -1777,7 +1773,7 @@ async fn run_connection(
         SessionAdmission {
             pre_admitted,
             peer_ip,
-            user_agent,
+            headers,
             ..Default::default()
         },
     )
@@ -1789,7 +1785,7 @@ pub(crate) struct SessionAdmission {
     plugin_id: Option<PluginId>,
     pre_admitted: Option<String>,
     peer_ip: Option<std::net::IpAddr>,
-    user_agent: Option<String>,
+    headers: BTreeMap<String, String>,
     parent: Option<(u64, AuthMethod, Principal)>,
     via_session_id: Option<String>,
     /// The limits of the session it belongs to.
@@ -2273,6 +2269,8 @@ async fn receive_hello(
             "device_key"
         } else if matches!(auth, Some(HelloAuth::Password { .. })) {
             "password"
+        } else if matches!(auth, Some(HelloAuth::Plugin { .. })) {
+            "plugin"
         } else {
             "unprotected"
         },
@@ -2297,6 +2295,34 @@ async fn receive_hello(
         send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid plugin clientId").await;
         return false;
     }
+    // Before the device has to prove anything: the plugins may know the client already.
+    let unknown = proof.is_none()
+        && ctx.plugin_id.is_none()
+        && connection.admission.parent.is_none()
+        && connection.admission.pre_admitted.is_none();
+    let asks_plugins = unknown
+        && match auth {
+            Some(HelloAuth::Plugin { .. }) => true,
+            Some(HelloAuth::Password { .. }) => false,
+            // This computer's own credential stays a way in, whatever the plugins say.
+            Some(HelloAuth::LocalCredential { token }) => {
+                invite.is_none() && !services.matches_local_credential(token)
+            }
+            None => invite.is_none(),
+        };
+    let mut authenticated = None;
+    if asks_plugins {
+        let client = (client_id, client_type);
+        let endpoint = ctx.local_endpoint;
+        let known = &connection.admission;
+        match admission::authenticate(services, known, endpoint, client, auth.as_ref()).await {
+            Ok(known) => authenticated = known,
+            Err(denied) => {
+                reject.deny(outbound, services, denied).await;
+                return false;
+            }
+        }
+    }
     let device = match proof {
         Some(Ok(device)) => Some(device),
         Some(Err(denied)) => {
@@ -2304,7 +2330,8 @@ async fn receive_hello(
             return false;
         }
         // Whoever was admitted already has nothing to prove.
-        None if connection.admission.parent.is_some()
+        None if authenticated.is_some()
+            || connection.admission.parent.is_some()
             || ctx.plugin_id.is_some()
             || matches!(auth, Some(HelloAuth::LocalCredential { .. })) =>
         {
@@ -2360,6 +2387,7 @@ async fn receive_hello(
     let id = ctx.connection_id();
     let key =
         |method, principal: &_| crate::services::clients::Key::new(method, client_id, principal);
+    let mut known_limits = Limits::default();
     let (method, principal, current) =
         if let Some((parent, method, principal)) = connection.admission.parent.clone() {
             let key = key(method, &principal);
@@ -2373,6 +2401,9 @@ async fn receive_hello(
                     principal: Principal::owner(None),
                     hash: None,
                 })
+            } else if let Some((admitted, limits)) = authenticated {
+                known_limits = limits;
+                Ok(admitted)
             } else {
                 let offer = Offer {
                     pre_admitted: connection.admission.pre_admitted.take(),
@@ -2402,7 +2433,7 @@ async fn receive_hello(
         // The password or the account changed in the meantime.
         let reason = match method {
             AuthMethod::Password | AuthMethod::HeaderBearer => "incorrect_password",
-            AuthMethod::DeviceKey => "invalid_credential",
+            AuthMethod::DeviceKey | AuthMethod::PluginAccount => "invalid_credential",
             _ if services.password.configured() => "password_required",
             _ => "auth_required",
         };
@@ -2443,7 +2474,7 @@ async fn receive_hello(
                 credential_id,
                 session_id,
             },
-            permissions,
+            Admission::unlimited(permissions).resume(known_limits),
         );
         match admitted.await {
             Ok(admission) => admission.resume(session_limits.unwrap_or_default()),
@@ -2509,7 +2540,7 @@ async fn receive_hello(
             client_info,
             app_version,
             peer_ip: connection.admission.peer_ip,
-            user_agent: connection.admission.user_agent.take(),
+            user_agent: connection.admission.headers.remove("user-agent"),
             permissions: negotiated_permissions.clone(),
             limits,
         },

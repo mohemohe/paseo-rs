@@ -3774,7 +3774,7 @@ fn resolve_proof(
     let proves = match &auth {
         None => true,
         Some(HelloAuth::Password { .. }) => invite.is_some() || identity.enroll_device,
-        Some(HelloAuth::LocalCredential { .. }) => false,
+        Some(HelloAuth::LocalCredential { .. } | HelloAuth::Plugin { .. }) => false,
     };
     let device = match proves.then(|| DeviceKey::load_or_create(home)).transpose() {
         Ok(device) => device,

@@ -16,6 +16,8 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::services::plugin::Identity;
+
 mod avatars;
 pub(crate) mod scope;
 pub(crate) mod session;
@@ -205,6 +207,20 @@ pub(crate) enum Change {
         id: String,
         account_id: Option<String>,
     },
+}
+
+impl Change {
+    fn updated(updated: &Updated) -> Self {
+        let id = updated.account.id.clone();
+        if updated.created {
+            return Self::AccountCreated(id);
+        }
+        Self::AccountUpdated {
+            id,
+            label_changed: updated.label_changed,
+            permissions_changed: updated.permissions_changed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -607,17 +623,62 @@ impl Access {
         Ok(self.updated(actor, updated))
     }
 
-    fn updated(&self, actor: &Actor, updated: Updated) -> (AccessAccountEntry, Vec<Change>) {
-        let id = updated.account.id.clone();
-        let change = if updated.created {
-            Change::AccountCreated(id)
-        } else {
-            Change::AccountUpdated {
-                id,
-                label_changed: updated.label_changed,
-                permissions_changed: updated.permissions_changed,
+    /// The id of the account that a plugin signed someone in to (upstream
+    /// `resolvePluginAuthenticatedAccount`).
+    pub(crate) fn authenticated(&self, identity: Identity) -> Result<(String, Vec<Change>)> {
+        let revoked = || AccessError::new("account_revoked", "Account is revoked");
+        let refused = |message| AccessError::new("invalid_credential", message);
+        let (provider, subject, label, permissions, service, metadata) = match identity {
+            Identity::Account { account_id } => {
+                let mirror = self.mirror();
+                let account = mirror.accounts.iter().find(|own| own.id == account_id);
+                return match account {
+                    None => Err(refused("Account not found")),
+                    Some(account) if account.revoked => Err(revoked()),
+                    Some(_) => Ok((account_id, Vec::new())),
+                };
             }
+            Identity::External {
+                provider,
+                subject,
+                label,
+                permissions,
+                service,
+                metadata,
+            } => (provider, subject, label, permissions, service, metadata),
         };
+        let updated = self.change(|store| {
+            let existing = store.external_account(provider.trim(), subject.trim())?;
+            if existing.as_ref().is_some_and(|account| account.revoked) {
+                return Err(revoked());
+            }
+            let (known_label, known_permissions) = existing
+                .map(|account| (account.label, account.permissions))
+                .unzip();
+            let permissions = permissions
+                .or(known_permissions)
+                .filter(|permissions| !permissions.is_empty())
+                .ok_or_else(|| refused("External identity requires at least one permission"))?;
+            let label = label
+                .or(known_label)
+                .unwrap_or_else(|| subject.chars().take(MAX_LABEL).collect());
+            store.upsert_external(AccessAccountUpsertExternalRequest {
+                request_id: String::new(),
+                provider,
+                subject,
+                label,
+                service,
+                permissions,
+                metadata,
+                allow_reactivate: None,
+            })?
+        })?;
+        let id = updated.account.id.clone();
+        Ok((id, vec![Change::updated(&updated)]))
+    }
+
+    fn updated(&self, actor: &Actor, updated: Updated) -> (AccessAccountEntry, Vec<Change>) {
+        let change = Change::updated(&updated);
         (self.mirror().entry(&updated.account, actor), vec![change])
     }
 

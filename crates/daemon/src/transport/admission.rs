@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use paseo_core::auth::random_bytes;
@@ -8,7 +10,10 @@ use paseo_protocol::{
 };
 use serde_json::json;
 
-use super::{AuthMethod, DaemonServices, HandshakeRequest, HeaderValue, HelloAuth, Refusal};
+use super::{
+    AuthMethod, DaemonServices, HandshakeRequest, HeaderValue, HelloAuth, Limits, Refusal,
+    SessionAdmission,
+};
 use crate::services::access::session::{check, publish, run};
 use crate::services::access::{Access, AccessError, Device, Principal, SignIn};
 use crate::services::plugin::caller::Caller;
@@ -90,6 +95,89 @@ pub(super) struct Offer {
     pub(super) pre_admitted: Option<String>,
     pub(super) auth: Option<HelloAuth>,
     pub(super) invite: Option<InviteToken>,
+}
+
+/// The headers of the request, as plugins read them.
+pub(super) fn headers(request: &HandshakeRequest) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::<String, String>::new();
+    for (name, value) in request.headers() {
+        // Node reads headers as Latin-1.
+        let value: String = value.as_bytes().iter().map(|byte| *byte as char).collect();
+        headers
+            .entry(name.as_str().to_owned())
+            .and_modify(|own| *own = format!("{own}, {value}"))
+            .or_insert(value);
+    }
+    headers
+}
+
+/// Asks the plugins who a connection is (upstream `tryPluginAccessAuthenticator`). `None` leaves
+/// it to the ways to sign in of the host.
+pub(super) async fn authenticate(
+    services: &Arc<DaemonServices>,
+    connection: &SessionAdmission,
+    endpoint: Option<SocketAddr>,
+    (client_id, client_type): (&str, ClientType),
+    auth: Option<&HelloAuth>,
+) -> Result<Option<(Admitted, Limits)>, Denied> {
+    let mut asked = json!({
+        "peer": match connection.peer_ip {
+            None => "local_ipc",
+            Some(ip) if ip.is_loopback() => "loopback",
+            Some(_) => "external",
+        },
+        "headers": connection.headers,
+        "clientId": client_id,
+        "clientType": client_type,
+    });
+    if let Some(ip) = connection.peer_ip {
+        asked["remoteAddress"] = json!(ip);
+    }
+    for (name, header) in [
+        ("host", "host"),
+        ("origin", "origin"),
+        ("userAgent", "user-agent"),
+    ] {
+        if let Some(value) = connection.headers.get(header) {
+            asked[name] = json!(value);
+        }
+    }
+    let explicit = matches!(auth, Some(HelloAuth::Plugin { .. }));
+    if explicit {
+        asked["auth"] = json!(auth);
+    }
+    let answer = services
+        .plugin
+        .authenticate(&services.network, endpoint, asked)
+        .await
+        .map_err(|refusal| Denied::Refused {
+            refusal: Box::new(refusal),
+            offered: "plugin",
+        })?;
+    let Some((identity, limits)) = answer else {
+        if explicit {
+            let message = "No authenticator accepted plugin credentials";
+            return Err(Denied::refused("auth_required", message, "plugin"));
+        }
+        return Ok(None);
+    };
+    let access = &services.password.access;
+    let (account_id, changes) = run(access, move |access| access.authenticated(identity))
+        .await
+        .map_err(|error| match error.code {
+            "access_error" => Denied::Failed,
+            code => Denied::refused(code, error.message, "plugin"),
+        })?;
+    publish(&services.password, Caller::system(), None, &changes);
+    let admitted = Admitted {
+        method: AuthMethod::PluginAccount,
+        principal: Principal {
+            account_id,
+            device: None,
+        },
+        hash: None,
+    };
+    Ok(Some((admitted, limits)))
 }
 
 /// Upstream `resolveHello`. `device` proved its key.

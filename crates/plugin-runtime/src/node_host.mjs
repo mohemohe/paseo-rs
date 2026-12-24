@@ -981,6 +981,7 @@ let cleanup = null;
 let lifecycleSink = null;
 let lastLifecycle = null;
 let worktreeManager = null;
+const accessAuthenticators = new Map();
 let paseoApi = null;
 let settingsDirectory = null;
 const hookHandlers = new Map();
@@ -1334,7 +1335,11 @@ function currentLifecycle() {
         restore: typeof worktreeManager.restore === "function",
       }
     : null;
-  return { hooks, worktree_manager: manager };
+  return {
+    hooks,
+    worktree_manager: manager,
+    access_authenticators: [...accessAuthenticators.keys()].sort(),
+  };
 }
 
 function publishLifecycle() {
@@ -1376,6 +1381,28 @@ function registerWorktreeManager(manager) {
     worktreeManager = null;
     publishLifecycle();
   };
+}
+
+function registerAccessAuthenticator(authenticator) {
+  const id = typeof authenticator?.id === "string" ? authenticator.id.trim() : "";
+  if (!id || typeof authenticator.authenticate !== "function")
+    throw new Error("Access authenticator must define an id and authenticate()");
+  if (accessAuthenticators.has(id)) throw new Error(`Duplicate access authenticator: ${id}`);
+  accessAuthenticators.set(id, authenticator);
+  publishLifecycle();
+  return () => {
+    if (accessAuthenticators.get(id) !== authenticator) return;
+    accessAuthenticators.delete(id);
+    publishLifecycle();
+  };
+}
+
+async function authenticateAccess({ authenticatorId, connection }, { paseo, signal }) {
+  const authenticator = accessAuthenticators.get(authenticatorId);
+  if (!authenticator) throw new Error(`Unknown access authenticator: ${authenticatorId}`);
+  return isoExpiry(
+    await authenticator.authenticate(structuredCloneSafe(connection), { paseo, signal }),
+  );
 }
 
 // Who causes a call when the daemon names nobody.
@@ -1541,6 +1568,8 @@ async function invokeLifecycle(requestId, name, payload) {
       result = undefined;
     } else if (name === "agent.open.before") {
       result = await openAgent(payload, context);
+    } else if (name === "access.authenticate") {
+      result = await authenticateAccess(payload, context);
     } else if (name === "tool.call") {
       result = await callAgentTool(payload, {
         ...context,
@@ -1932,6 +1961,7 @@ function createServerContext() {
     registerUsageSource,
     registerTunnelProvider,
     registerWorktreeManager,
+    registerAccessAuthenticator,
     registerSettings(definition) {
       if (!settingsStore) throw new Error("Plugin settings storage is unavailable");
       return settingsStore.register(definition);

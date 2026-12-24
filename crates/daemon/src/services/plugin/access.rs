@@ -2,15 +2,17 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use paseo_protocol::{DaemonPermission, SessionScope};
+use paseo_plugin_runtime::PluginLogStream;
+use paseo_protocol::{DaemonPermission, EntityMetadata, SessionScope};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::PluginService;
 use super::caller::{self, Caller, Metadata};
 use super::lifecycle;
-use super::runtime_controller::worktree::WorktreeCall;
+use super::runtime_controller::worktree::{HOOK_TIMEOUT, WorktreeCall};
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms, unix_time_ms};
 use crate::services::access::scope;
 use crate::services::network_tunnel::Network;
@@ -18,6 +20,7 @@ use crate::services::password::AuthMethod;
 use crate::services::workspace::iso8601_to_unix_ms;
 
 const ADMIT: &str = "access.admit.before";
+const AUTH_REQUIRED: &str = "plugin_auth_required";
 const REASON_MAX: usize = 64;
 const MESSAGE_MAX: usize = 400;
 const ACTION_URL_MAX: usize = 2048;
@@ -42,6 +45,134 @@ enum Decision {
         message: Option<String>,
         action: Option<Action>,
     },
+}
+
+/// What an access authenticator says about a connection.
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Answer {
+    Abstain {},
+    Authenticated {
+        identity: Box<Identity>,
+        permissions: Option<Vec<DaemonPermission>>,
+        scope: Option<SessionScope>,
+        expires_at: Option<String>,
+        session_metadata: Option<Metadata>,
+    },
+    Challenge {
+        reason: Option<String>,
+        message: Option<String>,
+        action: Option<Action>,
+    },
+    Rejected {
+        reason: Option<String>,
+        message: Option<String>,
+        action: Option<Action>,
+    },
+}
+
+/// Who a plugin says a connection is.
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum Identity {
+    Account {
+        account_id: String,
+    },
+    /// Someone another service knows. The first sign-in creates the account.
+    External {
+        provider: String,
+        subject: String,
+        label: Option<String>,
+        permissions: Option<Vec<DaemonPermission>>,
+        service: Option<bool>,
+        metadata: Option<EntityMetadata>,
+    },
+}
+
+impl Identity {
+    fn is_valid(&self) -> bool {
+        let fits = |text: &str, max| (1..=max).contains(&text.encode_utf16().count());
+        match self {
+            Self::Account { account_id } => fits(account_id, 256),
+            Self::External {
+                provider,
+                subject,
+                label,
+                ..
+            } => {
+                fits(provider, 128)
+                    && fits(subject, 512)
+                    && label.as_ref().is_none_or(|label| fits(label, 128))
+            }
+        }
+    }
+}
+
+/// What an authenticator decided. `None` leaves the connection to the next one.
+type Verdict = Option<Result<(Identity, Limits), Refusal>>;
+
+/// Reads an answer. A limit that is `null` must not pass for one that was left out.
+fn parse<T: DeserializeOwned>(answer: Value) -> Result<T, String> {
+    fn null_field(value: &Value) -> Option<&str> {
+        value.as_object()?.iter().find_map(|(name, value)| {
+            if value.is_null() {
+                return Some(name.as_str());
+            }
+            let free = matches!(name.as_str(), "metadata" | "sessionMetadata");
+            (!free).then(|| null_field(value)).flatten()
+        })
+    }
+    if let Some(name) = null_field(&answer) {
+        return Err(format!("{name} is null"));
+    }
+    serde_json::from_value(answer).map_err(|error| error.to_string())
+}
+
+/// The error is an answer that makes no sense.
+fn verdict(answer: Option<Value>) -> Result<Verdict, String> {
+    let answer = parse(answer.unwrap_or_default())
+        .map_err(|error| format!("Invalid authenticator result: {error}"))?;
+    let refuse = |default, reason, message, action| {
+        Refusal::from_plugin(default, reason, message, action)
+            .map(|refusal| Some(Err(refusal)))
+            .map_err(|error| format!("Invalid authenticator result: {error}"))
+    };
+    match answer {
+        Answer::Abstain {} => Ok(None),
+        Answer::Authenticated {
+            identity,
+            permissions,
+            scope,
+            expires_at,
+            session_metadata,
+        } => {
+            if !identity.is_valid() {
+                return Err("Invalid authenticator result: identity".to_owned());
+            }
+            let limits = Limits::from_plugin(permissions, scope, expires_at, session_metadata)?;
+            Ok(Some(Ok((*identity, limits))))
+        }
+        Answer::Challenge {
+            reason,
+            message,
+            action,
+        } => refuse(AUTH_REQUIRED, reason, message, action),
+        Answer::Rejected {
+            reason,
+            message,
+            action,
+        } => refuse("access_denied", reason, message, action),
+    }
 }
 
 /// What the client offers instead of the connection.
@@ -98,6 +229,26 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
+    fn from_plugin(
+        permissions: Option<Vec<DaemonPermission>>,
+        scope: Option<SessionScope>,
+        expires_at: Option<String>,
+        session_metadata: Option<Metadata>,
+    ) -> Result<Self, String> {
+        let expires_at = expires_at
+            .map(|raw| {
+                iso8601_to_unix_ms(&raw)
+                    .ok_or_else(|| format!("Invalid expiresAt timestamp: {raw}"))
+            })
+            .transpose()?;
+        Ok(Self {
+            permissions,
+            scope: scope.map(scope::normalize),
+            expires_at,
+            session_metadata,
+        })
+    }
+
     /// Adds later limits (upstream `mergeAdmissionLimits`). Nothing ever widens.
     pub(crate) fn merge(&mut self, next: Self) {
         self.permissions = match (self.permissions.take(), next.permissions) {
@@ -172,6 +323,25 @@ impl Refusal {
             action: None,
         }
     }
+
+    fn from_plugin(
+        default: &str,
+        reason: Option<String>,
+        message: Option<String>,
+        action: Option<Action>,
+    ) -> Result<Self, String> {
+        let length = |text: &Option<String>| text.as_ref().map(|text| text.encode_utf16().count());
+        if length(&reason).is_some_and(|length| !(1..=REASON_MAX).contains(&length))
+            || length(&message).is_some_and(|length| length > MESSAGE_MAX)
+        {
+            return Err("the refusal is too long".to_owned());
+        }
+        Ok(Self {
+            reason: reason.unwrap_or_else(|| default.to_owned()),
+            message,
+            action: action.and_then(Action::safe),
+        })
+    }
 }
 
 impl Admission {
@@ -180,46 +350,28 @@ impl Admission {
     fn narrow(&mut self, answers: Vec<Value>) -> Result<Result<(), Refusal>, String> {
         let mut limits = self.limits.clone();
         for answer in answers {
-            let decision = serde_json::from_value(answer)
-                .map_err(|error| format!("Invalid {ADMIT} decision: {error}"))?;
+            let decision =
+                parse(answer).map_err(|error| format!("Invalid {ADMIT} decision: {error}"))?;
             match decision {
                 Decision::Allow {
                     permissions,
                     scope,
                     expires_at,
                     session_metadata,
-                } => {
-                    let expires_at = expires_at
-                        .map(|raw| {
-                            iso8601_to_unix_ms(&raw)
-                                .ok_or_else(|| format!("Invalid expiresAt timestamp: {raw}"))
-                        })
-                        .transpose()?;
-                    limits.merge(Limits {
-                        permissions,
-                        scope: scope.map(scope::normalize),
-                        expires_at,
-                        session_metadata,
-                    });
-                }
+                } => limits.merge(Limits::from_plugin(
+                    permissions,
+                    scope,
+                    expires_at,
+                    session_metadata,
+                )?),
                 Decision::Deny {
                     reason,
                     message,
                     action,
                 } => {
-                    let length = |text: &Option<String>| {
-                        text.as_ref().map(|text| text.encode_utf16().count())
-                    };
-                    if length(&reason).is_some_and(|length| !(1..=REASON_MAX).contains(&length))
-                        || length(&message).is_some_and(|length| length > MESSAGE_MAX)
-                    {
-                        return Err(format!("Invalid {ADMIT} decision: the refusal is too long"));
-                    }
-                    return Ok(Err(Refusal {
-                        reason: reason.unwrap_or_else(|| "access_denied".to_owned()),
-                        message,
-                        action: action.and_then(Action::safe),
-                    }));
+                    return Refusal::from_plugin("access_denied", reason, message, action)
+                        .map(Err)
+                        .map_err(|error| format!("Invalid {ADMIT} decision: {error}"));
                 }
             }
         }
@@ -250,15 +402,77 @@ impl Admission {
     }
 }
 
+async fn transport(network: &Network, endpoint: Option<SocketAddr>) -> &'static str {
+    match endpoint {
+        Some(endpoint) if network.is_tailscale(endpoint).await => "tailscale",
+        _ => "direct",
+    }
+}
+
 impl PluginService {
+    /// Asks the access authenticators who a connection is. `None` when none of them knows it.
+    /// `connection` lacks only the transport.
+    pub(crate) async fn authenticate(
+        &self,
+        network: &Network,
+        endpoint: Option<SocketAddr>,
+        mut connection: Value,
+    ) -> Result<Option<(Identity, Limits)>, Refusal> {
+        let call = WorktreeCall::Authenticate;
+        if !self.runtime.required.pending() && self.runtime.workers_for(call).is_empty() {
+            return Ok(None);
+        }
+        self.runtime
+            .required
+            .ready()
+            .await
+            .map_err(|error| Refusal::new(AUTH_REQUIRED, error))?;
+        connection["transport"] = json!(transport(network, endpoint).await);
+        for (id, worker) in self.runtime.workers_for(call) {
+            for authenticator in worker.capabilities().access_authenticators {
+                let payload = json!({"authenticatorId": authenticator, "connection": connection});
+                let (plugin, worker) = (id.clone(), worker.clone());
+                let answer = tokio::task::spawn_blocking(move || {
+                    worker.invoke(&plugin, call, payload, HOOK_TIMEOUT)
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                let error = match answer.and_then(verdict) {
+                    Ok(None) => continue,
+                    Ok(Some(verdict)) => {
+                        let (identity, limits) = verdict?;
+                        // An old sign-in must not change the account.
+                        if limits.expired() {
+                            return Err(Refusal::new(AUTH_REQUIRED, "Session expired"));
+                        }
+                        return Ok(Some((identity, limits)));
+                    }
+                    Err(error) => error,
+                };
+                self.runtime.append_log(
+                    &id,
+                    PluginLogStream::Stderr,
+                    format!("Access authenticator {authenticator} failed: {error}"),
+                );
+                if self.daemon_config.requires_plugin(&id).await {
+                    return Err(Refusal::new(
+                        AUTH_REQUIRED,
+                        "Required access authenticator failed",
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Asks the plugins whether an authenticated connection may have a session, and with what
-    /// limits. `endpoint` is the address it came in on.
+    /// limits. `endpoint` is the address it came in on, and `admission` what it has so far.
     pub(crate) async fn admit(
         &self,
         network: &Network,
         endpoint: Option<SocketAddr>,
         connecting: Connecting,
-        permissions: Vec<DaemonPermission>,
+        mut admission: Admission,
     ) -> Result<Admission, Refusal> {
         let Connecting {
             account,
@@ -266,7 +480,6 @@ impl PluginService {
             credential_id,
             session_id,
         } = connecting;
-        let mut admission = Admission::unlimited(permissions);
         if !self.runtime.may_decide(ADMIT) {
             return Ok(admission);
         }
@@ -274,15 +487,13 @@ impl PluginService {
             .required
             .ready()
             .await
-            .map_err(|error| Refusal::new("plugin_auth_required", error))?;
-        let transport = match endpoint {
-            Some(endpoint) if network.is_tailscale(endpoint).await => "tailscale",
-            _ => "direct",
-        };
+            .map_err(|error| Refusal::new(AUTH_REQUIRED, error))?;
+        let transport = transport(network, endpoint).await;
         let caller = match &session_id {
             Some(session_id) => account.in_session(session_id),
             None => account,
         };
+        let caller = caller.with_metadata(admission.limits.session_metadata.clone());
         for (id, worker) in self.runtime.workers_for(WorktreeCall::Hook(ADMIT)) {
             let mut request = json!({
                 "authMethod": method.name(),
@@ -313,7 +524,7 @@ impl PluginService {
                     self.runtime.log_hook_failure(&id, ADMIT, &error);
                     if self.daemon_config.requires_plugin(&id).await {
                         return Err(Refusal::new(
-                            "plugin_auth_required",
+                            AUTH_REQUIRED,
                             "Required access admission hook failed",
                         ));
                     }
@@ -321,7 +532,7 @@ impl PluginService {
             }
         }
         if admission.limits.expired() {
-            return Err(Refusal::new("plugin_auth_required", "Session expired"));
+            return Err(Refusal::new(AUTH_REQUIRED, "Session expired"));
         }
         Ok(admission)
     }
@@ -486,11 +697,48 @@ mod tests {
     }
 
     #[test]
+    fn an_authenticator_names_an_account_or_refuses() {
+        let decide = |answer: Value| verdict(Some(answer));
+        assert!(decide(json!({"type": "abstain"})).unwrap().is_none());
+        let identity = json!({"type": "external", "provider": "idp", "subject": "alice"});
+        let (known, limits) = decide(json!({"type": "authenticated", "identity": identity,
+            "permissions": ["daemon.read"], "expiresAt": "2030-01-02T00:00:00Z",
+            "sessionMetadata": {"team": null}}))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(known, Identity::External { subject, .. } if subject == "alice"));
+        assert_eq!(limits.permissions, Some(vec![DaemonRead]));
+        assert!(limits.expires_at.is_some());
+        for (kind, reason) in [("challenge", AUTH_REQUIRED), ("rejected", "access_denied")] {
+            let refusal = decide(json!({"type": kind, "action":
+                {"type": "open_url", "url": "javascript:alert(1)"}}))
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+            assert_eq!((refusal.reason.as_str(), refusal.action), (reason, None));
+        }
+        for nonsense in [
+            Value::Null,
+            json!({"type": "abstain", "why": "x"}),
+            json!({"type": "authenticated"}),
+            json!({"type": "authenticated", "identity": {"type": "account", "accountId": ""}}),
+            json!({"type": "authenticated", "identity": identity, "expiresAt": "soon"}),
+            json!({"type": "authenticated", "identity": identity, "permissions": null}),
+            json!({"type": "authenticated", "identity": identity, "scope": {"projectIds": null}}),
+            json!({"type": "rejected", "reason": ""}),
+        ] {
+            assert!(decide(nonsense.clone()).is_err(), "{nonsense}");
+        }
+    }
+
+    #[test]
     fn a_plugin_that_answers_nonsense_changes_nothing() {
         for answer in [
             json!({"type": "maybe"}),
             json!({"type": "allow", "permission": []}),
             json!({"type": "allow", "permissions": ["everything"]}),
+            json!({"type": "allow", "permissions": null}),
             json!({"type": "allow", "expiresAt": "tomorrow"}),
             json!({"type": "allow", "scope": {"workspaceIds": [""]}}),
             json!({"type": "deny", "reason": ""}),

@@ -25,7 +25,10 @@ pub(crate) enum AuthMethod {
     HeaderBearer,
     DeviceKey,
     LocalCredential,
+    /// The session of a plugin itself.
     Plugin,
+    /// Someone a plugin signed in.
+    PluginAccount,
 }
 
 impl AuthMethod {
@@ -36,7 +39,7 @@ impl AuthMethod {
             Self::DeviceKey => "device_key",
             Self::Unprotected => "unprotected",
             Self::LocalCredential => "local_credential",
-            Self::Plugin => "plugin",
+            Self::Plugin | Self::PluginAccount => "plugin",
         }
     }
 }
@@ -327,7 +330,9 @@ impl PasswordStore {
             .map(|c| c.session.clone());
         Some(
             self.evict_from(&mut state, reason, "policy_changed", |held| {
-                !held.key.is_password_exempt() && Some(held.key) != exempt.as_ref()
+                !held.key.is_password_exempt()
+                    && held.method != AuthMethod::PluginAccount
+                    && Some(held.key) != exempt.as_ref()
             }),
         )
     }

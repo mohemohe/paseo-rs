@@ -89,6 +89,46 @@ fn lifecycle_callbacks() {
 }
 
 #[test]
+fn access_authenticators() {
+    let runtime = PluginRuntime::start_bundle(manual_bundle(
+        r#"
+export default server => {
+  const known = [];
+  for (const value of [{}, { id: " ", authenticate() {} }, { id: "b" }]) {
+    try { server.registerAccessAuthenticator(value); } catch (error) { known.push(error.message); }
+  }
+  server.registerAccessAuthenticator({ id: "b", authenticate() { throw new Error("down"); } });
+  const remove = server.registerAccessAuthenticator({ id: " a ", authenticate(connection) {
+    remove();
+    return { type: "rejected", message: connection.host, known, expiresAt: undefined };
+  } });
+  try { server.registerAccessAuthenticator({ id: "a", authenticate() {} }); }
+  catch (error) { known.push(error.message); }
+  return () => {};
+};
+"#,
+    ))
+    .unwrap();
+    let ids = || runtime.lifecycle_capabilities().access_authenticators;
+    assert_eq!(ids(), ["a", "b"]);
+    let ask = |id: &str| {
+        let payload = json!({"authenticatorId": id, "connection": {"host": "h"}});
+        runtime.invoke_hook("access.authenticate", payload, WAIT)
+    };
+    let incomplete = "Access authenticator must define an id and authenticate()";
+    assert_eq!(
+        ask("a").unwrap(),
+        Some(json!({"type": "rejected", "message": "h", "known":
+            [incomplete, incomplete, incomplete, "Duplicate access authenticator: a"]}))
+    );
+    assert_eq!(ids(), ["b"]);
+    for (id, message) in [("a", "Unknown access authenticator: a"), ("b", "down")] {
+        let error = ask(id).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
 fn lifecycle_errors() {
     let runtime = PluginRuntime::start_bundle(manual_bundle(SOURCE)).unwrap();
     assert!(

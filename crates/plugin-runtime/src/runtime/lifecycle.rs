@@ -38,19 +38,23 @@ pub(super) fn install(context: &mut Context, server: &JsObject) -> Result<JsFunc
 fn changed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let state = HostStateHandle::get(context)?;
     let state = state.0.borrow();
-    let mut hooks = Vec::new();
-    if let Some(list) = args.first().and_then(JsValue::as_object) {
-        let length = list
-            .get(boa_engine::js_string!("length"), context)?
-            .to_length(context)?;
-        for index in 0..length {
-            if let Some(name) = list.get(index, context)?.as_string() {
-                hooks.push(name.to_std_string_escaped());
+    let mut strings = |list: Option<&JsValue>| -> JsResult<Vec<String>> {
+        let mut strings = Vec::new();
+        if let Some(list) = list.and_then(JsValue::as_object) {
+            let length = list
+                .get(boa_engine::js_string!("length"), context)?
+                .to_length(context)?;
+            for index in 0..length {
+                if let Some(name) = list.get(index, context)?.as_string() {
+                    strings.push(name.to_std_string_escaped());
+                }
             }
         }
-    }
+        Ok(strings)
+    };
     let lifecycle = LifecycleCapabilities {
-        hooks,
+        hooks: strings(args.first())?,
+        access_authenticators: strings(args.get(4))?,
         worktree_manager: args[1].to_boolean().then(|| WorktreeManagerCapabilities {
             create: true,
             remove: args[2].to_boolean(),

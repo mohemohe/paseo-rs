@@ -7,7 +7,10 @@ use paseo_daemon::{
 use serde_json::{Value, json};
 use std::{fs, net::IpAddr, sync::Arc, time::Duration};
 use tempfile::TempDir;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 
 const SOURCE: &str = r#"
 import { defineRpc } from "@getpaseo/plugin";
@@ -126,7 +129,11 @@ impl Fixture {
 
     /// What a refused connection receives: the frame, if any, and the reason of the close.
     async fn refused(&self, capabilities: Value) -> (Option<Value>, u16, String) {
-        let fields = json!({"clientId":"refused","capabilities":capabilities});
+        self.refusal(json!({"clientId":"refused","capabilities":capabilities}))
+            .await
+    }
+
+    async fn refusal(&self, fields: Value) -> (Option<Value>, u16, String) {
         let mut socket = hello(&self.daemon, fields).await;
         let mut frame = None;
         loop {
@@ -471,6 +478,203 @@ async fn help_a_caller(source: &str) {
     for what in ["projects", "title", "agent"] {
         assert_eq!(kept[what], "Paseo API is disposed", "{kept}");
     }
+    f.shutdown().await;
+}
+
+const SIGN_IN: &str = r#"
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const inspect = defineRpc({ name: "inspect", input: z.string(), output: z.string() });
+export default function contribute(server) {
+    const events = [];
+    let broken = false;
+    server.handle(inspect, (input, { account, origin }) => {
+        if (input === "break") broken = true;
+        return JSON.stringify({ events, account, origin });
+    });
+    server.registerAccessAuthenticator({ id: "abstains", authenticate: () => ({ type: "abstain" }) });
+    server.registerAccessAuthenticator({
+        id: " idp ",
+        async authenticate(connection, { paseo, signal }) {
+            events.push({ name: "authenticate", connection, api: !!paseo, aborted: signal.aborted });
+            if (broken) throw new Error("idp is down");
+            const token = connection.auth?.payload?.token ?? connection.headers["x-sso-token"];
+            const action = (url) => ({ type: "open_url", url, label: "Sign in" });
+            const alice = { type: "external", provider: "idp", subject: "alice", label: "Alice",
+                permissions: ["daemon.read", "daemon.manage", "workspace.read"] };
+            const session = { type: "authenticated", identity: alice,
+                permissions: ["daemon.read", "daemon.manage", "workspace.write"],
+                sessionMetadata: { tier: "a" } };
+            return {
+                challenge: { type: "challenge", message: "Use SSO", action: action("https://example.com/in") },
+                unsafe: { type: "rejected", reason: "sso_denied", action: action("javascript:alert(1)") },
+                nonsense: { type: "authenticated" },
+                expired: { ...session, expiresAt: "2020-01-01T00:00:00Z",
+                    identity: { ...alice, label: "Mallory" } },
+                nobody: { type: "authenticated", identity: { type: "account", accountId: "acc_x" } },
+                alice: session,
+            }[token] ?? { type: "abstain" };
+        },
+    });
+    server.addHook("access.admit.before", ({ request }, { account, origin }) => {
+        events.push({ name: "before", request, caller: account.label, origin });
+    });
+    return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn plugins_sign_people_in() {
+    sign_in(SIGN_IN).await;
+}
+
+#[tokio::test]
+async fn node_plugins_sign_people_in() {
+    let source =
+        format!("import {{ existsSync }} from \"node:fs\";\nexistsSync(\".\");\n{SIGN_IN}");
+    sign_in(&source).await;
+}
+
+async fn sign_in(source: &str) {
+    async fn admitted(
+        socket: &mut (
+                 impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin
+             ),
+    ) -> Value {
+        let Message::Text(info) = socket.next().await.unwrap().unwrap() else {
+            panic!("expected a frame");
+        };
+        let info: Value = serde_json::from_str(&info).unwrap();
+        assert_eq!(
+            info["message"]["payload"]["status"], "server_info",
+            "{info}"
+        );
+        info["message"]["payload"].clone()
+    }
+    let mut f = Fixture::new(source).await;
+    let as_token = |token: &str| {
+        json!({"clientId":"sso","capabilities":{"evolvable_hello_rejection":true},
+            "auth":{"kind":"plugin","pluginId":"access-test","payload":{"token":token}}})
+    };
+    let mut refused = Vec::new();
+    for token in [
+        "challenge",
+        "unsafe",
+        "nonsense",
+        "expired",
+        "nobody",
+        "stranger",
+    ] {
+        let (frame, code, _) = f.refusal(as_token(token)).await;
+        assert_eq!(code, 4401, "{token}");
+        let mut frame = frame.unwrap();
+        frame.as_object_mut().unwrap().remove("type");
+        frame.as_object_mut().unwrap().remove("accepts");
+        refused.push(frame);
+    }
+    let unmatched = json!({"reason":"auth_required",
+        "message":"No authenticator accepted plugin credentials"});
+    assert_eq!(
+        json!(refused),
+        json!([
+            {"reason":"plugin_auth_required","message":"Use SSO","action":
+                {"type":"open_url","url":"https://example.com/in","label":"Sign in"}},
+            {"reason":"sso_denied"},
+            unmatched,
+            {"reason":"plugin_auth_required","message":"Session expired"},
+            {"reason":"invalid_credential","message":"Account not found"},
+            unmatched,
+        ])
+    );
+    let rejected = f.event(|event| event["name"] == "authenticate").await;
+    assert_eq!(
+        (&rejected["api"], &rejected["aborted"]),
+        (&json!(true), &json!(false))
+    );
+    let asked = &rejected["connection"];
+    assert_eq!(asked["transport"], "direct", "{asked}");
+    assert_eq!(asked["peer"], "loopback", "{asked}");
+    assert_eq!(asked["remoteAddress"], "127.0.0.1", "{asked}");
+    assert_eq!(asked["host"], asked["headers"]["host"], "{asked}");
+    assert_eq!(
+        (&asked["clientId"], &asked["clientType"]),
+        (&json!("sso"), &json!("cli"))
+    );
+
+    // Whoever the plugin does not know signs in as before.
+    let (_owner, info) = f.connect("owner").await;
+    assert!(info["permissions"].as_array().unwrap().len() > 3, "{info}");
+
+    // The plugin comes before the key of the device.
+    let mut fields = as_token("alice");
+    fields["device"] = json!({"alg":"ed25519","publicKeyB64":"x"});
+    let mut alice = hello(&f.daemon, fields).await;
+    let info = admitted(&mut alice).await;
+    assert_eq!(
+        info["permissions"],
+        json!(["daemon.read", "daemon.manage"]),
+        "{info}"
+    );
+    assert_eq!(info["currentAccount"]["label"], "Alice", "{info}");
+    let before = f
+        .event(|event| event["name"] == "before" && event["caller"] == "Alice")
+        .await;
+    assert_eq!(before["request"]["authMethod"], "plugin", "{before}");
+    assert_eq!(before["request"]["credentialId"], Value::Null);
+    assert_eq!(before["request"]["permissions"], info["permissions"]);
+    assert_eq!(before["request"]["sessionMetadata"], json!({"tier":"a"}));
+    assert_eq!(
+        before["origin"],
+        json!({"transport":"direct","sessionMetadata":{"tier":"a"}})
+    );
+
+    // A proxy can name them in a header.
+    let mut request = format!("ws://{}/ws", f.daemon.local_addr())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("x-sso-token", "alice".parse().unwrap());
+    let (socket, _) = connect_async(request).await.unwrap();
+    let (mut proxied, again) = Client::hello(socket, "proxied".to_owned(), None, None).await;
+    assert_eq!(again["currentAccount"], info["currentAccount"], "{again}");
+    let seen = inspect(&mut proxied, "").await;
+    assert_eq!(
+        seen["account"]["id"], info["currentAccount"]["id"],
+        "{seen}"
+    );
+    assert_eq!(seen["origin"]["sessionMetadata"], json!({"tier":"a"}));
+
+    let revoke = json!({"type":"access.account.revoke.request",
+        "accountId":info["currentAccount"]["id"]});
+    let reply = f
+        .client
+        .request(revoke, "access.account.revoke.response")
+        .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    let (frame, ..) = f.refusal(as_token("alice")).await;
+    assert_eq!(frame.unwrap()["reason"], "account_revoked");
+
+    // A plugin nobody requires cannot lock everyone out by failing.
+    f.inspect("break").await;
+    drop(f.connect("owner").await);
+    let required =
+        json!({"type":"plugin.set_required.request","pluginId":"access-test","required":true});
+    let reply = f
+        .client
+        .request(required, "plugin.set_required.response")
+        .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    let capabilities = json!({"evolvable_hello_rejection":true});
+    let (frame, ..) = f.refused(capabilities).await;
+    assert_eq!(
+        frame.unwrap()["message"],
+        "Required access authenticator failed"
+    );
+    let token = paseo_core::auth::read_local_credential(f.home.path()).unwrap();
+    let auth = json!({"kind":"localCredential","token":token});
+    let mut local = hello(&f.daemon, json!({"clientId":"local","auth":auth})).await;
+    admitted(&mut local).await;
     f.shutdown().await;
 }
 

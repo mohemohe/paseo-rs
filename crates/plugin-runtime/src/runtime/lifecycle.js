@@ -1,6 +1,7 @@
 // Installed before plugin evaluation. Only the worker retains the dispatcher.
 (controller => (server, changed, unsupported) => {
   const hooks = new Map();
+  const authenticators = new Map();
   let manager;
   const { parse, stringify } = JSON;
   const clone = value => parse(stringify(value));
@@ -142,7 +143,7 @@
   const agentTools = new Map();
   function publish() {
     changed([...hooks.keys()], !!manager,
-            !!manager?.remove, !!manager?.restore);
+            !!manager?.remove, !!manager?.restore, [...authenticators.keys()].sort());
   }
   function registerHook(name, handler) {
     if (!hookNames.has(name)) throw new Error("Unknown lifecycle hook: " + name);
@@ -184,6 +185,19 @@
     return () => {
       if (manager !== value) return;
       manager = undefined;
+      publish();
+    };
+  };
+  server.registerAccessAuthenticator = value => {
+    const id = typeof value?.id === "string" ? value.id.trim() : "";
+    if (!id || typeof value.authenticate !== "function")
+      throw new Error("Access authenticator must define an id and authenticate()");
+    if (authenticators.has(id)) throw new Error("Duplicate access authenticator: " + id);
+    authenticators.set(id, value);
+    publish();
+    return () => {
+      if (authenticators.get(id) !== value) return;
+      authenticators.delete(id);
       publish();
     };
   };
@@ -325,8 +339,15 @@
     return { warnings: results.flatMap(result => result.value) };
   }
 
+  async function authenticate({ authenticatorId, connection }, { paseo, signal }) {
+    const authenticator = authenticators.get(authenticatorId);
+    if (!authenticator) throw new Error("Unknown access authenticator: " + authenticatorId);
+    return clone(isoExpiry(await authenticator.authenticate(clone(connection), { paseo, signal })));
+  }
+
   async function invoke(input, context, name, signal) {
     switch (name) {
+      case "access.authenticate": return authenticate(input, context);
       case open: return openAgent(input, context);
       case "tool.call": return callAgentTool(input, context);
       case "worktree.create": return manager?.create(input, context);

@@ -8,6 +8,9 @@ use std::path::PathBuf;
 pub struct LifecycleCapabilities {
     pub hooks: Vec<String>,
     pub worktree_manager: Option<WorktreeManagerCapabilities>,
+    /// The ids of the ways to sign in that the plugin adds, in order.
+    #[serde(default)]
+    pub access_authenticators: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
