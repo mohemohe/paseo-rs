@@ -492,6 +492,48 @@ fn settings_devices_scene(state: &mut State) {
     }
 }
 
+fn settings_mcp_server_scene(state: &mut State) {
+    use crate::state::McpServerPart;
+    use serde_json::json;
+    remote_settings_scene(state, SettingsSection::McpServer);
+    let info = state.remote_settings.info.as_mut().unwrap();
+    info.features.insert("mcpServer".into());
+    let status = json!({
+        "enabled": true, "publicUrl": null,
+        "tunnel": {"providerId": "cloudflare", "state": "ready", "stability": "ephemeral",
+            "url": "https://demo.trycloudflare.example", "detail": null, "error": null},
+        "mcpUrls": ["https://demo.trycloudflare.example/mcp", "http://192.0.2.10:6767/mcp",
+            "http://127.0.0.1:6767/mcp"],
+        "auth": {"bearerTokens": true, "oauth": true, "defaultPermissions": []}
+    });
+    let access = json!({
+        "credentials": [
+            {"id": "a", "label": "Codex", "authKind": "token",
+                "permissions": ["daemon.read", "workspace.read"],
+                "createdAt": "2026-05-01T09:00:00Z", "expiresAt": null, "lastUsedAt": null},
+            {"id": "b", "label": "Claude", "authKind": "oauth", "redirectHost": "claude.example",
+                "permissions": ["daemon.read", "workspace.read", "workspace.write"],
+                "createdAt": "2026-05-01T09:00:00Z", "expiresAt": null, "lastUsedAt": null}
+        ],
+        "approvals": [{"id": "waiting", "clientName": "Example app",
+            "redirectHost": "app.example.com", "verificationCode": "K7QX-29MD",
+            "createdAt": "2026-05-03T10:20:00Z", "expiresAt": "2026-05-03T10:23:00Z"}]
+    });
+    let host = state.managed_host.clone().unwrap();
+    state.watch_mcp_for_tests(&host);
+    for part in [
+        McpServerPart::Found {
+            signs_in: true,
+            manages: true,
+        },
+        McpServerPart::Status(Ok(serde_json::from_value(status).unwrap())),
+        McpServerPart::Access(Ok(serde_json::from_value(access).unwrap())),
+    ] {
+        state.apply_mcp_part(host.clone(), part);
+    }
+    state.dismiss_mcp_prompt();
+}
+
 fn settings_devices_access_scene(state: &mut State) {
     use paseo_protocol::DaemonPermission as Permission;
     use serde_json::json;
@@ -2340,6 +2382,17 @@ pub(crate) static SCENES: SceneTable = &[
         "settings-devices-invite-link",
         settings_devices_invite_link_scene,
     ),
+    ("settings-mcp-server", settings_mcp_server_scene),
+    ("settings-mcp-server-connect", |state| {
+        settings_mcp_server_scene(state);
+        let app = crate::mcp_apps::ConnectApp::Codex;
+        state.open_mcp_sheet(crate::state::McpSheet::Connect(Some(app)));
+    }),
+    ("mcp-server-approval", |state| {
+        settings_mcp_server_scene(state);
+        state.review_mcp_sign_in("waiting".into());
+        state.page = crate::state::Page::default();
+    }),
     ("host-refusal", host_refusal_scene),
     ("settings-agent-profiles", settings_agent_profiles_scene),
     ("settings-remote-daemon", |s| {

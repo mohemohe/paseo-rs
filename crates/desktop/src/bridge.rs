@@ -89,6 +89,7 @@ pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
 mod host_settings;
+mod mcp_server;
 mod plugin_entities;
 mod plugin_files;
 mod plugin_timelines;
@@ -926,6 +927,13 @@ pub enum BridgeCommand {
         server_id: String,
     },
     LeaveHostDevices,
+    /// Follows the MCP Servers of exactly these hosts, besides the shown one.
+    WatchMcpServers(Vec<String>),
+    McpServer {
+        server_id: String,
+        request_id: String,
+        ask: crate::state::McpServerAsk,
+    },
     SaveHostProfile {
         server_id: String,
         label: Option<String>,
@@ -1567,6 +1575,8 @@ impl std::fmt::Debug for BridgeCommand {
             Self::SignIn(_) => formatter.write_str("SignIn"),
             Self::FetchHostDevices { .. } => formatter.write_str("FetchHostDevices"),
             Self::LeaveHostDevices => formatter.write_str("LeaveHostDevices"),
+            Self::WatchMcpServers(_) => formatter.write_str("WatchMcpServers"),
+            Self::McpServer { .. } => formatter.write_str("McpServer"),
             Self::SaveHostProfile { .. } => formatter.write_str("SaveHostProfile"),
             Self::FetchAccountAvatar { .. } => formatter.write_str("FetchAccountAvatar"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
@@ -3102,6 +3112,15 @@ pub enum BridgeEvent {
     HostDevices {
         server_id: String,
         part: crate::state::DevicePart,
+    },
+    McpServer {
+        server_id: String,
+        part: crate::state::McpServerPart,
+    },
+    McpServerAnswer {
+        server_id: String,
+        request_id: String,
+        result: Result<crate::state::McpServerAnswer, String>,
     },
     /// The accounts of a host that is shown, whenever they change.
     HostAccounts {
@@ -5734,6 +5753,7 @@ struct ReconnectState {
     host_tasks: JoinSet<()>,
     /// Reports the devices of the host the settings page shows.
     device_watch: Option<tokio::task::AbortHandle>,
+    mcp_watches: mcp_server::Watches,
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
     projects: BTreeMap<String, project_sync::Replica>,
@@ -6548,6 +6568,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::FetchHostDevices { .. }
                 | BridgeCommand::SaveHostProfile { .. }
                 | BridgeCommand::SetHostTailscale { .. }
+                | BridgeCommand::McpServer { .. }
                 | BridgeCommand::SetRemotePluginsEnabled { .. }
                 | BridgeCommand::FetchHostProviders { .. }
                 | BridgeCommand::FetchHostProviderControls { .. }
@@ -6608,6 +6629,11 @@ fn drain_disconnected_commands(
                         server_id,
                         part: crate::state::DevicePart::Changed(enabled, Err(message)),
                     },
+                    BridgeCommand::McpServer {
+                        server_id,
+                        request_id,
+                        ..
+                    } => mcp_server::answer(server_id, request_id, Err(message)),
                     BridgeCommand::HostProjectInspect {
                         server_id,
                         project_id,
@@ -6868,6 +6894,8 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::FetchPeer { .. })
             | Ok(BridgeCommand::FetchAccountAvatar { .. })
             | Ok(BridgeCommand::LeaveHostDevices)
+            // Every connection starts with none.
+            | Ok(BridgeCommand::WatchMcpServers(_))
             | Ok(BridgeCommand::FetchHistory)
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshHistoryAgent { .. })
@@ -7280,6 +7308,11 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             label,
             avatar,
         } => host_devices::save_profile(connector, server_id, label, avatar).await,
+        BridgeCommand::McpServer {
+            server_id,
+            request_id,
+            ask,
+        } => mcp_server::ask(connector, server_id, request_id, ask).await,
         BridgeCommand::SetHostTailscale {
             server_id,
             enabled,
@@ -8030,6 +8063,15 @@ async fn run_connected(
     // Connected hosts belong to the manager, so a routed session reads them on its own manager connection.
     let hosts_request = (!routed && supports("connectedHosts")).then(new_request_id);
     let accounts_request = supports("daemonAccounts").then(new_request_id);
+    cache.mcp_watches.set(
+        Vec::new(),
+        &mut cache.host_tasks,
+        &checkout_connector,
+        events,
+        waker,
+    );
+    let (found, mcp_server) = mcp_server::Follow::new(&events_client);
+    emit(events, waker, found);
     let known_hosts = std::sync::Arc::new(std::sync::Mutex::new(
         None::<Vec<paseo_protocol::ConnectedHost>>,
     ));
@@ -8150,7 +8192,8 @@ async fn run_connected(
         sidebar.labels.as_mut().map(LabelSubscription::request),
         browser_host.connect(),
     ];
-    for message in initial_requests.into_iter().flatten() {
+    let mcp_requests = mcp_server.iter().flat_map(mcp_server::Follow::requests);
+    for message in initial_requests.into_iter().chain(mcp_requests).flatten() {
         if let Err(error) = events_client.send(message).await {
             if let Some(mut supervisor) = plugin_panels.take() {
                 supervisor.shutdown(Duration::from_secs(1));
@@ -8298,6 +8341,12 @@ async fn run_connected(
                             continue 'connected;
                         }
                         if let Some(event) = diagnostics.as_mut().and_then(|probe| probe.response(&message)) {
+                            if !emit(events, waker, event) {
+                                break 'connected LoopExit::Shutdown;
+                            }
+                            continue 'connected;
+                        }
+                        if let Some(event) = mcp_server.as_ref().and_then(|server| server.read(&message)) {
                             if !emit(events, waker, event) {
                                 break 'connected LoopExit::Shutdown;
                             }
@@ -9263,7 +9312,7 @@ async fn run_connected(
                                     | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectInspect { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
-                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. }
+                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. } | BridgeCommand::McpServer { .. }
                                     | BridgeCommand::FetchHostProviders { .. }
                                     | BridgeCommand::FetchHostProviderControls { .. }
                                     | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
@@ -10378,6 +10427,9 @@ async fn run_connected(
                                     if let Some(previous) = cache.device_watch.replace(watch) {
                                         previous.abort();
                                     }
+                                }
+                                Ok(BridgeCommand::WatchMcpServers(hosts)) => {
+                                    cache.mcp_watches.set(hosts, &mut cache.host_tasks, &checkout_connector, events, waker);
                                 }
                                 Ok(BridgeCommand::LeaveHostDevices) => {
                                     if let Some(watch) = cache.device_watch.take() {

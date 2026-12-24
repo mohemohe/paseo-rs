@@ -1174,6 +1174,81 @@ fn connected_hosts_routes_provider_settings_and_plugin_enable() {
 const OFFLINE_HOST_CONFIG: &str =
     r#"{"daemon":{"listen":"0"},"agents":{"providers":{"claude":{"enabled":false}}}}"#;
 
+/// The text of one HTTP reply.
+fn http(addr: std::net::SocketAddr, request: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn an_app_signs_in_to_the_mcp_server_of_a_connected_host() {
+    with_connected_hosts(|rt, _, remote, _| {
+        let started = Instant::now();
+        let shows = |rt: &Runtime<State>, key: &str| rt.find(key).is_some();
+        let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
+        rt.update(|s, _| {
+            support::open_settings(s);
+            support::select_settings_host(s, Some(id));
+            support::select_settings_section(s, paseo_desktop::state::SettingsSection::McpServer);
+        });
+        for key in ["mcp-server-enabled", "mcp-auth-oauth"] {
+            pump_until(rt, started, key, |rt| {
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(key) && e.focusable)
+            });
+            click_scrolled(rt, started, key);
+        }
+        pump_until(rt, started, "OAuth to be on", |rt| {
+            shows(rt, "mcp-oauth-menu") && shows(rt, "mcp-connect")
+        });
+        // The prompt appears on any page.
+        rt.update(|s, _| support::select_settings_host(s, None));
+        let addr = remote.local_addr();
+        let body =
+            json!({"client_name": "Example", "redirect_uris": ["https://app.example.com/cb"]});
+        let body = body.to_string();
+        let reply = http(
+            addr,
+            &format!(
+                "POST /oauth/register HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let app: Value =
+            serde_json::from_str(&reply[reply.find('{').unwrap()..=reply.rfind('}').unwrap()])
+                .unwrap();
+        let app = app["client_id"].as_str().unwrap();
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        let page = http(
+            addr,
+            &format!(
+                "GET /oauth/authorize?response_type=code&client_id={app}&\
+                 redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&code_challenge={challenge}&\
+                 code_challenge_method=S256&state=s HTTP/1.1\r\nHost: {addr}\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        );
+        assert!(page.starts_with("HTTP/1.1 303"), "{page}");
+        pump_until(rt, started, "the sign-in prompt", |rt| {
+            shows(rt, "mcp-approval-approve")
+        });
+        for _ in 0..30 {
+            pump(rt, started);
+        }
+        rt.click("mcp-approval-approve");
+        pump_until(rt, started, "the prompt to close", |rt| {
+            !shows(rt, "mcp-approval-approve")
+        });
+    });
+}
+
 async fn start_test_host(home: &Path, listen: String) -> DaemonHandle {
     tokio::time::timeout(
         WAIT,

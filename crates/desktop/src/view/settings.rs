@@ -15,6 +15,7 @@ mod gallery;
 mod general;
 pub(super) mod host;
 mod host_appearance;
+pub(super) mod mcp_server;
 mod notifications;
 mod projects;
 mod providers;
@@ -109,6 +110,7 @@ pub(super) fn settings_page(
         SettingsSection::Projects => projects::projects_page(state, t),
         SettingsSection::Usage => usage::usage_page(state, t),
         SettingsSection::Devices => devices::devices_page(state, t, kit, layer),
+        SettingsSection::McpServer => mcp_server::mcp_server_page(state, t, kit, layer),
         SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
     connected_hosts::dialogs(state, t, kit, layer);
@@ -164,6 +166,66 @@ fn settings_sidebar(
     layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
+    let mut host_items = vec![
+        (
+            SettingsSection::Providers,
+            tr(lang, "プロバイダー"),
+            &icons::BOT,
+        ),
+        (
+            SettingsSection::AgentProfiles,
+            tr(lang, "エージェントプロファイル"),
+            &icons::COPY,
+        ),
+        (
+            SettingsSection::Tools,
+            tr(lang, "ツールとプロンプト"),
+            &icons::SPARKLES,
+        ),
+        (
+            SettingsSection::Projects,
+            tr(lang, "プロジェクト"),
+            &icons::FOLDER_OPEN,
+        ),
+        (
+            SettingsSection::Workspaces,
+            tr(lang, "ワークスペース"),
+            &icons::FOLDER_GIT_2,
+        ),
+        (
+            SettingsSection::Usage,
+            tr(lang, "使用状況"),
+            &icons::CIRCLE_GAUGE,
+        ),
+        (
+            SettingsSection::Terminals,
+            tr(lang, "ターミナル"),
+            &icons::SQUARE_TERMINAL,
+        ),
+        (
+            SettingsSection::Plugins,
+            tr(lang, "プラグイン"),
+            &icons::BLOCKS,
+        ),
+        (
+            SettingsSection::Devices,
+            tr(lang, "デバイス"),
+            &icons::MONITOR,
+        ),
+        (
+            SettingsSection::Daemon,
+            tr(lang, "デーモン"),
+            &icons::SERVER,
+        ),
+    ];
+    if state.settings_supports("mcpServer") {
+        let item = (
+            SettingsSection::McpServer,
+            tr(lang, "MCP サーバー"),
+            icons::named("cable"),
+        );
+        host_items.insert(host_items.len() - 1, item);
+    }
     col()
         .key("settings-sidebar")
         .role("navigation")
@@ -261,58 +323,7 @@ fn settings_sidebar(
                     "settings-group-host",
                     tr(lang, "ホスト"),
                     Some(host::header(state, t, kit, layer)),
-                    &[
-                        (
-                            SettingsSection::Providers,
-                            tr(lang, "プロバイダー"),
-                            &icons::BOT,
-                        ),
-                        (
-                            SettingsSection::AgentProfiles,
-                            tr(lang, "エージェントプロファイル"),
-                            &icons::COPY,
-                        ),
-                        (
-                            SettingsSection::Tools,
-                            tr(lang, "ツールとプロンプト"),
-                            &icons::SPARKLES,
-                        ),
-                        (
-                            SettingsSection::Projects,
-                            tr(lang, "プロジェクト"),
-                            &icons::FOLDER_OPEN,
-                        ),
-                        (
-                            SettingsSection::Workspaces,
-                            tr(lang, "ワークスペース"),
-                            &icons::FOLDER_GIT_2,
-                        ),
-                        (
-                            SettingsSection::Usage,
-                            tr(lang, "使用状況"),
-                            &icons::CIRCLE_GAUGE,
-                        ),
-                        (
-                            SettingsSection::Terminals,
-                            tr(lang, "ターミナル"),
-                            &icons::SQUARE_TERMINAL,
-                        ),
-                        (
-                            SettingsSection::Plugins,
-                            tr(lang, "プラグイン"),
-                            &icons::BLOCKS,
-                        ),
-                        (
-                            SettingsSection::Devices,
-                            tr(lang, "デバイス"),
-                            &icons::MONITOR,
-                        ),
-                        (
-                            SettingsSection::Daemon,
-                            tr(lang, "デーモン"),
-                            &icons::SERVER,
-                        ),
-                    ],
+                    &host_items,
                     state.settings_section,
                     t,
                 ))

@@ -47,6 +47,7 @@ mod link_menu;
 mod live;
 mod locale_time;
 mod markdown_html;
+mod mcp_apps;
 mod model_browser;
 mod notifications;
 mod plugin_bundle_cache;

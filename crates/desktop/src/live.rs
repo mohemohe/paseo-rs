@@ -579,6 +579,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::HostDevices { server_id, part } => {
                 state.apply_device_part(server_id, part)
             }
+            BridgeEvent::McpServer { server_id, part } => state.apply_mcp_part(server_id, part),
+            BridgeEvent::McpServerAnswer {
+                server_id,
+                request_id,
+                result,
+            } => state.apply_mcp_answer(&server_id, &request_id, result),
             BridgeEvent::HostAccounts {
                 server_id,
                 accounts,
@@ -901,6 +907,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.connection = status;
                 if !connected {
                     state.remote_settings = Default::default();
+                    state.mcp_disconnected();
                     state.remote_agent_disconnected();
                     crate::import_session::disconnected(state);
                     state.attention.disconnected();
@@ -922,6 +929,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                                 SettingsSection::Projects
                                     | SettingsSection::Usage
                                     | SettingsSection::Plugins
+                                    | SettingsSection::McpServer
                             ))
                     {
                         state.refresh_settings_host();
@@ -1764,6 +1772,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= state.tick_access(tx);
+    state.tick_mcp();
     if tick_running_elapsed(state, tx) {
         changed = true;
     }

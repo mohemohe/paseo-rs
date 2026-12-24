@@ -414,6 +414,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         wake();
     }
     plugin_approval::overlay(state, t, &kit, &mut layer);
+    settings::mcp_server::approval_prompt(state, t, &kit, &mut layer);
     crate::tab_menu::quit_dialog(state, t, &kit, &mut layer);
     state.browser_overlay_visible.set(!layer.is_empty());
     rune_kit::root(root, layer)

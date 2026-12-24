@@ -3892,6 +3892,8 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "pluginSubscriptions"
             | "pluginNotifications"
             | "tunnelProviders"
+            | "mcpServer"
+            | "mcpServerOAuth"
             | "workspaceScriptTunnels"
             | "usageReportUpdates"
             | "skillManagement"

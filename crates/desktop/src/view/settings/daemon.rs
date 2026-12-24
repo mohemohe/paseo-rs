@@ -642,7 +642,9 @@ mod tests {
             rx.try_iter().find(|command| {
                 !matches!(
                     command,
-                    BridgeCommand::Heartbeat(_) | BridgeCommand::Terminal(_)
+                    BridgeCommand::Heartbeat(_)
+                        | BridgeCommand::Terminal(_)
+                        | BridgeCommand::WatchMcpServers(_)
                 )
             })
         };

@@ -263,6 +263,7 @@ Tests cover these behaviors in `crates/daemon/tests/it/{mcp_http,paseo_tools_cha
 - OAuth 2.1 supports dynamic client registration and PKCE. A sign-in waits up to 3 minutes for the owner to approve it, or takes a one-time approval code that lasts 10 minutes.
 - A tunnel exposes a loopback listener that serves only the MCP Server and its sign-in pages. Bearer tokens or OAuth must be on while a tunnel is set.
 - Clients use the `mcp_server.*` requests to read and change all of this. The features are `mcpServer` and `mcpServerOAuth`.
+- The desktop app has an “MCP Server” settings page for hosts with that feature, with setup steps for each app. It asks about sign-ins on any page and for every connected host. Devices without `access.manage` see no tokens or sign-ins.
 
 ## Agent skills
 

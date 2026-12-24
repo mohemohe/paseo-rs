@@ -83,6 +83,7 @@ pub(crate) struct ProjectScriptEdit {
 pub(crate) struct RemoteSettings {
     pub project: ProjectEditor,
     pub devices: HostDevices,
+    pub mcp: super::mcp_server::McpPage,
     pub pairing_qr: crate::qr::PairingQr,
     pub password_configured: Option<bool>,
     pub password_managed_by_env: bool,

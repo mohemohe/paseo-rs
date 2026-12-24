@@ -51,6 +51,10 @@ pub use host_profile::{ProfileField, ProfileSaved};
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
 mod fork;
+mod mcp_server;
+pub(crate) use mcp_server::{McpMenu, McpServers, McpSheet};
+#[doc(hidden)]
+pub use mcp_server::{McpServerAnswer, McpServerAsk, McpServerPart};
 mod navigation;
 mod panes;
 pub use panes::*;
@@ -353,6 +357,7 @@ pub enum SettingsSection {
     Terminals,
     /// デーモン: the connection to the daemon.
     Devices,
+    McpServer,
     Daemon,
     /// プラグイン: installed plugins, their switches, reloads, runtime state and logs.
     Plugins,
@@ -388,6 +393,7 @@ impl SettingsSection {
             Self::Terminals => "terminals",
             Self::Usage => "usage",
             Self::Devices => "devices",
+            Self::McpServer => "mcp-server",
             Self::Daemon => "daemon",
             Self::Plugins => "plugins",
         }
@@ -2569,6 +2575,7 @@ pub struct State {
     pub(crate) connected_hosts_loaded: bool,
     pub managed_host: Option<String>,
     pub(crate) remote_settings: RemoteSettings,
+    pub(crate) mcp: McpServers,
     pub(crate) host_management: HostManagement,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
@@ -3082,6 +3089,7 @@ impl Default for State {
             connected_hosts_loaded: false,
             managed_host: None,
             remote_settings: RemoteSettings::default(),
+            mcp: McpServers::default(),
             host_management: HostManagement::default(),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
@@ -8881,6 +8889,9 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     state.remote_settings.devices.confirm = None;
     state.cancel_access();
     state.remote_settings.devices.access.invite = None;
+    state.close_mcp_sheet();
+    // The owner may have installed one since the page was last open.
+    state.remote_settings.mcp.providers = None;
     if section == SettingsSection::Devices {
         state.fetch_host_devices();
     }
