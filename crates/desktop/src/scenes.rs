@@ -289,6 +289,44 @@ fn composer_plugin_popover_scene(state: &mut State) {
     state.show_plugin_pill("checks", popover, None);
 }
 
+/// Plugin buttons in the header: with a label, with an icon only, one that opens a menu, and the
+/// rest in a menu of their own.
+fn header_plugin_buttons_scene(state: &mut State) {
+    let button = |id: &str, title: &str, icon: &str| ComposerPillContribution {
+        key: id.to_owned(),
+        id: id.to_owned(),
+        workspace_id: state.selected_workspace.clone(),
+        title: title.to_owned(),
+        icon: Some(paseo_plugin_ui::PluginIcon::Named(icon.to_owned())),
+        ..Default::default()
+    };
+    let menu = ComposerPillBehavior::Menu { items: Vec::new() };
+    let buttons = vec![
+        ComposerPillContribution {
+            label: Some("Deploy".to_owned()),
+            behavior: menu.clone(),
+            ..button("deploy", "Deploy the workspace", "Rocket")
+        },
+        button("gauge", "Performance", "Gauge"),
+        ComposerPillContribution {
+            disabled: true,
+            label: Some("Preview".to_owned()),
+            ..button("preview", "Open the preview", "Eye")
+        },
+        ComposerPillContribution {
+            behavior: menu,
+            ..button("reports", "Reports", "FileText")
+        },
+        button("share", "Share the workspace", "Share2"),
+    ];
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        plugin_id: "ops".to_owned(),
+        composer_pills: buttons,
+        ..Default::default()
+    }];
+    state.open_menu = Some(ShellMenu::PluginHeader);
+}
+
 /// The pointer resting on a plugin's pill, whose title shows over it.
 fn composer_plugin_tooltip_scene(state: &mut State) {
     composer_plugin_popover_scene(state);
@@ -2501,6 +2539,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),
     ("composer-plugin-popover", composer_plugin_popover_scene),
+    ("header-plugin-buttons", header_plugin_buttons_scene),
     ("composer-plugin-tooltip", composer_plugin_tooltip_scene),
     ("file-panel-picker", crate::file_panels::scene),
     ("composer-subagents", composer_subagents_scene),

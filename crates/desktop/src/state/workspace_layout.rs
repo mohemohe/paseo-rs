@@ -839,14 +839,21 @@ impl State {
         self.layout.focus.unwrap_or_default()
     }
     pub(crate) fn toggle_focus_mode(&mut self) {
-        if !self.focus_mode()
-            && matches!(
-                self.open_menu,
-                Some(
-                    ShellMenu::Workspace | ShellMenu::Editor | ShellMenu::Git | ShellMenu::Scripts
-                )
-            )
-        {
+        let header_menu = match self.open_menu {
+            Some(
+                ShellMenu::Workspace
+                | ShellMenu::Editor
+                | ShellMenu::Git
+                | ShellMenu::Scripts
+                | ShellMenu::PluginHeader,
+            ) => true,
+            Some(ShellMenu::PluginPill) => {
+                let open = self.open_plugin_pill();
+                open.is_some_and(|open| open.agent_id.is_none())
+            }
+            _ => false,
+        };
+        if !self.focus_mode() && header_menu {
             set_open_menu(self, None);
         }
         self.layout.maximized_pane = None;

@@ -28,6 +28,7 @@ mod html_frame;
 #[cfg(test)]
 mod html_frame_tests;
 mod loader;
+mod notification_open;
 mod press;
 #[cfg(test)]
 mod press_tests;
@@ -46,6 +47,7 @@ mod translations;
 mod types;
 
 pub use bundle::ClientPluginBundle;
+pub use notification_open::PluginNotificationOpened;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use schema::PluginSchemaShape;
 pub use themes::{PluginThemeAppearance, PluginThemeColors, PluginThemeContribution};

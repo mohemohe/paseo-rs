@@ -62,7 +62,9 @@ pub enum PluginComposerEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenPill {
     pub plugin_id: String,
-    pub agent_id: String,
+    pub workspace_id: String,
+    /// None for a button of the workspace's header.
+    pub agent_id: Option<String>,
     /// For a menu, the path of its open submenu.
     pub surface: ComposerSurface,
     /// The pressed pill's key, for an item that draws several.
@@ -128,10 +130,13 @@ pub(crate) fn behavior_at<'a>(
 }
 
 impl State {
-    /// The open plugin pill, while its agent is still the visible one.
+    /// The open plugin pill, while its workspace and agent are still the visible ones.
     pub(crate) fn open_plugin_pill(&self) -> Option<&OpenPill> {
         self.plugin_pills.open.as_ref().filter(|open| {
-            self.open_menu == Some(ShellMenu::PluginPill) && open.agent_id == self.selected_agent
+            let agent = open.agent_id.as_ref();
+            self.open_menu == Some(ShellMenu::PluginPill)
+                && open.workspace_id == self.selected_workspace
+                && agent.is_none_or(|agent| *agent == self.selected_agent)
         })
     }
 
@@ -199,11 +204,10 @@ impl State {
         }
         if used
             && self.page == Page::Workspace
-            && let (Some(workspace), Some(agent)) =
-                (self.selected_workspace(), self.selected_agent())
+            && let Some(workspace) = self.selected_workspace()
         {
             mount.workspace_id.clone_from(&workspace.id);
-            mount.agent_id = Some(agent.id.clone());
+            mount.agent_id = self.selected_agent().map(|agent| agent.id.clone());
             mount.popover = self
                 .open_plugin_pill()
                 .filter(|open| self.open_pill_popover(open) == Some(true))
@@ -256,11 +260,18 @@ impl State {
         surface: ComposerSurface,
         anchor: Option<String>,
     ) {
+        let header = match &surface {
+            ComposerSurface::PillPopover { key, .. } => self
+                .composer_pill(plugin_id, key)
+                .is_some_and(|pill| pill.agent().is_none()),
+            _ => false,
+        };
         set_open_menu(self, Some(ShellMenu::PluginPill));
         self.plugin_pills.hinted = None;
         self.plugin_pills.open = Some(OpenPill {
             plugin_id: plugin_id.to_owned(),
-            agent_id: self.selected_agent.clone(),
+            workspace_id: self.selected_workspace.clone(),
+            agent_id: (!header).then(|| self.selected_agent.clone()),
             surface,
             anchor,
         });
@@ -304,7 +315,7 @@ impl State {
             } => {
                 let closes = self.plugin_pills.open.as_ref().is_some_and(|open| {
                     open.plugin_id == plugin_id
-                        && open.agent_id == agent_id
+                        && open.agent_id.as_deref().unwrap_or_default() == agent_id
                         && match (&open.surface, &surface) {
                             // A replaced pill closes whatever its menu had opened.
                             (

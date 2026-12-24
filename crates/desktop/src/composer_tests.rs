@@ -4109,7 +4109,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
         Some(paseo_plugin_ui::PluginIcon::Named("Blocks".into()))
     );
     assert!(
-        rt.find("composer-plugin-icon-local-example-counter-pill")
+        rt.find("composer-plugin-pill-local-example-counter-pill-icon")
             .is_some()
     );
     rt.click("composer-diff-pill");

@@ -198,6 +198,10 @@ pub(crate) enum PluginPanelCommand {
         command: PluginCommandRef,
         target: paseo_plugin_ui::CommandTarget,
     },
+    OpenNotification {
+        plugin_id: String,
+        opened: paseo_plugin_ui::PluginNotificationOpened,
+    },
     /// Runs the action of a plugin composer pill, or of the menu item at `path`.
     PressComposerPill {
         plugin_id: String,
@@ -948,6 +952,14 @@ impl SupervisorState {
                     }
                 }
             }
+            PluginPanelCommand::OpenNotification { plugin_id, opened } => {
+                let id = opened.notification_id.clone();
+                let entry = self.entries.get(&plugin_id);
+                let runtime = entry.and_then(|entry| entry.runtime.as_ref());
+                if !runtime.is_some_and(|runtime| runtime.open_notification(opened).is_ok()) {
+                    self.notification_opened(plugin_id, id, false);
+                }
+            }
             PluginPanelCommand::PressComposerPill {
                 plugin_id,
                 pill_key,
@@ -965,8 +977,8 @@ impl SupervisorState {
             }
             PluginPanelCommand::ComposerChanged(mount) => {
                 if self.composer != mount {
-                    let moved = (&self.composer.workspace_id, &self.composer.agent_id)
-                        != (&mount.workspace_id, &mount.agent_id);
+                    let left = self.composer.workspace_id != mount.workspace_id;
+                    let moved = left || self.composer.agent_id != mount.agent_id;
                     let old = std::mem::replace(&mut self.composer, mount);
                     if old.states != self.composer.states {
                         for (plugin_id, entry) in &self.entries {
@@ -980,7 +992,17 @@ impl SupervisorState {
                     }
                     if moved {
                         for entry in self.entries.values_mut() {
-                            entry.unmount_composer(|_| false);
+                            // Header buttons stay for all agents of their workspace.
+                            let pills = entry.composer_pills.iter();
+                            let kept: BTreeSet<String> = pills
+                                .filter(|pill| !left && pill.agent().is_none())
+                                .map(|pill| pill.key.clone())
+                                .collect();
+                            entry.unmount_composer(|surface| match surface {
+                                ComposerSurface::Icon { key }
+                                | ComposerSurface::PillPopover { key, .. } => kept.contains(key),
+                                _ => false,
+                            });
                         }
                     }
                     self.render_all_composers(false);
@@ -1527,7 +1549,7 @@ impl SupervisorState {
         let has_pills = !pills.is_empty();
         pills.retain(|pill| {
             pill.workspace_id == mount.workspace_id
-                && Some(&pill.agent_id) == mount.agent_id.as_ref()
+                && (pill.agent().is_none() || pill.agent() == mount.agent_id.as_deref())
         });
         // An item must be mounted before the popover it opened: `ComposerSurface` orders so.
         let mut wanted = BTreeSet::new();
@@ -1554,26 +1576,40 @@ impl SupervisorState {
             );
             let footers = contributions.chat_footer_items.into_iter();
             wanted.extend(footers.map(|id| ComposerSurface::ChatFooter { id }));
-            wanted.extend(
-                pills
-                    .iter()
-                    .filter(|pill| pill.component_icon && !pill.hidden)
-                    .map(|pill| ComposerSurface::Icon {
-                        key: pill.key.clone(),
-                    }),
-            );
-            wanted.extend(
-                mount
-                    .popover
-                    .iter()
-                    .filter(|(plugin, _)| plugin == plugin_id)
-                    .map(|(_, surface)| surface.clone()),
-            );
         }
+        wanted.extend(
+            pills
+                .iter()
+                .filter(|pill| pill.component_icon && !pill.hidden)
+                .map(|pill| ComposerSurface::Icon {
+                    key: pill.key.clone(),
+                }),
+        );
+        wanted.extend(
+            mount
+                .popover
+                .iter()
+                .filter(|(plugin, _)| plugin == plugin_id)
+                .map(|(_, surface)| surface.clone()),
+        );
+        let headers = pills.iter().filter(|pill| pill.agent().is_none());
+        let headers: BTreeSet<String> = headers.map(|pill| pill.key.clone()).collect();
         let mut changed = entry.composer_pills != pills || entry.has_pills != has_pills;
         entry.has_pills = has_pills;
-        entry.composer_pills = pills;
-        changed |= entry.unmount_composer(|surface| wanted.contains(surface));
+        let old = std::mem::replace(&mut entry.composer_pills, pills);
+        let pills = entry.composer_pills.iter();
+        let new_icons: BTreeSet<String> = pills
+            .filter(|pill| {
+                old.iter()
+                    .any(|old| old.key == pill.key && old.icon_revision != pill.icon_revision)
+            })
+            .map(|pill| pill.key.clone())
+            .collect();
+        changed |= entry.unmount_composer(|surface| {
+            let replaced =
+                matches!(surface, ComposerSurface::Icon { key } if new_icons.contains(key));
+            wanted.contains(surface) && !replaced
+        });
         let Some(runtime) = entry.runtime.as_ref() else {
             return changed;
         };
@@ -1581,8 +1617,15 @@ impl SupervisorState {
             if entry.composer.contains_key(&surface) && !refresh {
                 continue;
             }
+            let mut input = input.clone();
+            if let ComposerSurface::Icon { key } | ComposerSurface::PillPopover { key, .. } =
+                &surface
+                && headers.contains(key)
+            {
+                input.agent_id = None;
+            }
             let drawn = runtime
-                .render_composer_surface(&surface, input.clone())
+                .render_composer_surface(&surface, input)
                 .map(Arc::new)
                 .map_err(|error| error.to_string());
             if drawn.is_err()
@@ -2237,6 +2280,10 @@ impl SupervisorState {
                             open,
                         });
                     }
+                    PluginUiEvent::NotificationOpened {
+                        notification_id,
+                        handled,
+                    } => self.notification_opened(plugin_id.clone(), notification_id, handled),
                     PluginUiEvent::OpenScreenRequested { screen_id, params } => {
                         let _ = emit(
                             &self.events,
@@ -2423,6 +2470,15 @@ impl SupervisorState {
             entry.pending_start = None;
             entry.error = Some(message.clone());
         }
+    }
+
+    fn notification_opened(&self, plugin_id: String, notification_id: String, handled: bool) {
+        let event = BridgeEvent::PluginNotificationOpened {
+            plugin_id,
+            notification_id,
+            handled,
+        };
+        let _ = emit(&self.events, &self.waker, event);
     }
 
     fn emit_snapshot(&self) {
@@ -3292,6 +3348,7 @@ mod tests {
                 }); };
                 client.addCommandCenterItem({id: "add", title: "Add", onSelect: add});
                 client.addCommandCenterItem({id: "tick", title: "Tick", onSelect() { pill.update({label: "1"}); }});
+                client.addCommandCenterItem({id: "done", title: "Done", onSelect() { pill.update({icon: () => "done"}); }});
                 client.addWorkspacePanel({id: "panel", title: "Panel", locations: ["workspace"], Component: () => null});
                 return () => {};
             };
@@ -3353,21 +3410,88 @@ mod tests {
         state.process_command(mount("a", true));
         let surfaces = latest().unwrap().composer.surfaces;
         assert_eq!(surfaces.len(), 2);
-        let text = |surface| match &surfaces[surface].as_ref().unwrap().root {
+        let text_of = |tree: &Result<Arc<NeutralUiTree>, String>| match &tree.as_ref().unwrap().root
+        {
             NeutralNode::Text { text } => text.clone(),
             other => panic!("{other:?}"),
         };
-        assert_eq!(
-            (text(&icon), text(&popover)),
-            ("a".into(), "details".into())
-        );
+        assert_eq!(text_of(&surfaces[&icon]), "a");
+        assert_eq!(text_of(&surfaces[&popover]), "details");
         select(&mut state, "tick");
         state.process_command(mount("a", false));
         let snapshot = latest().unwrap();
         assert_eq!(snapshot.composer_pills[0].label.as_deref(), Some("1"));
         assert_eq!(snapshot.composer.surfaces.len(), 1);
+        let first = snapshot.composer.surfaces[&icon].clone().unwrap();
+        select(&mut state, "tick");
+        assert!(latest().is_none(), "the same icon stays mounted");
+        select(&mut state, "done");
+        let surfaces = latest().unwrap().composer.surfaces;
+        assert_eq!(text_of(&surfaces[&icon]), "done");
+        assert_ne!(
+            surfaces[&icon].as_ref().unwrap().instance_id,
+            first.instance_id
+        );
         state.process_command(mount("b", false));
         assert!(latest().unwrap().composer.surfaces.is_empty());
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn an_opened_notification_reaches_the_plugin_and_its_answer_comes_back() {
+        let source = r#"
+            export default client => client.onNotificationOpen(async ({event, navigation}) => {
+                if (!event.data) throw new Error("nothing to open");
+                navigation.openAgent({agentId: event.data.agent});
+            });
+        "#;
+        let bundle = serde_json::json!({
+            "format": "paseo-rs.module-graph.v1",
+            "graph": {
+                "entry": "client.js",
+                "modules": { "client.js": { "source": source, "resolved_imports": {}, "hash": "a" } }
+            }
+        })
+        .to_string();
+        let mut entry = catalog_entry("a");
+        entry.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle));
+        entry.client_bundle = Some(bundle);
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        state.catalog_loaded(vec![entry]);
+        state.drain_runtime_events();
+        let mut answer = |plugin_id: &str, data: Option<Value>| {
+            state.process_command(PluginPanelCommand::OpenNotification {
+                plugin_id: plugin_id.into(),
+                opened: paseo_plugin_ui::PluginNotificationOpened {
+                    notification_id: "n".into(),
+                    data,
+                },
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut agent = None;
+            loop {
+                state.drain_runtime_events();
+                for event in updates.try_iter() {
+                    match event {
+                        BridgeEvent::OpenPluginAgent { agent_id, .. } => agent = Some(agent_id),
+                        BridgeEvent::PluginNotificationOpened { handled, .. } => {
+                            return (handled, agent);
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let data = serde_json::json!({"agent": "a"});
+        assert_eq!(answer(ID, Some(data)), (true, Some("a".to_owned())));
+        assert_eq!(answer(ID, None), (false, None));
+        assert_eq!(answer("nobody", None), (false, None));
         state.shutdown_all_runtimes();
     }
 

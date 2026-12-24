@@ -120,6 +120,7 @@ pub(crate) enum WorkerCommand {
         target: crate::CommandTarget,
         respond: Sender<Result<(), PluginError>>,
     },
+    OpenNotification(crate::PluginNotificationOpened),
     PressComposerPill {
         pill_key: String,
         path: Vec<String>,
@@ -565,6 +566,14 @@ impl PluginUiRuntime {
         })?
     }
 
+    /// Runs the `onNotificationOpen` handlers; a [`PluginUiEvent::NotificationOpened`] follows.
+    pub fn open_notification(
+        &self,
+        opened: crate::PluginNotificationOpened,
+    ) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::OpenNotification(opened))
+    }
+
     pub fn press_composer_pill(&self, pill_key: &str) -> Result<(), PluginError> {
         self.press_composer_pill_item(pill_key, &[])
     }
@@ -794,6 +803,7 @@ fn worker_main(
             } => {
                 let _ = respond.send(worker.run_slash_command(&name, &args, &target));
             }
+            WorkerCommand::OpenNotification(opened) => worker.open_notification(&opened),
             WorkerCommand::PressComposerPill {
                 pill_key,
                 path,
@@ -1953,6 +1963,27 @@ impl ClientWorker {
         Ok(())
     }
 
+    fn open_notification(&mut self, opened: &crate::PluginNotificationOpened) {
+        const PHASE: &str = "notification open";
+        let context = &mut self.context;
+        let target = crate::CommandTarget::default();
+        let result = command_context("global", &target, context).and_then(|capabilities| {
+            let capabilities = capabilities.expect("the global context needs no target");
+            crate::notification_open::open(opened, &capabilities, context)
+        });
+        if let Err(error) = result {
+            let error =
+                js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message));
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+            let id = opened.notification_id.clone();
+            let _ = crate::notification_open::finished(id, false, &mut self.context);
+        }
+        if let Err(error) = pump_jobs(&mut self.context, &self.executor, PHASE) {
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+        }
+        self.render_dirty_instances(false);
+    }
+
     /// Marks the pill pending until the promise its press returned settles.
     fn track_pending_press(&mut self, pill_key: &str, result: &JsValue) {
         let Some(promise) = result
@@ -2146,7 +2177,7 @@ fn composer_component(
     let pill = |key: &str| {
         state.composer_pills.get(key).filter(|pill| {
             pill.metadata.workspace_id == input.workspace_id
-                && Some(&pill.metadata.agent_id) == input.agent_id.as_ref()
+                && pill.metadata.agent() == input.agent_id.as_deref()
         })
     };
     let item = |id: &str| {
@@ -2242,31 +2273,32 @@ fn command_context(
         .clone();
     let paseo = paseo.map_or_else(JsValue::undefined, JsValue::from);
     properties.push(("paseo", paseo));
-    let mut input = ObjectInitializer::new(context);
-    for (name, value) in properties {
-        input.property(JsString::from(name), value, Attribute::all());
-    }
     if kind != "global" {
         let workspace_id = target.workspace_id.clone();
-        input.function(
-            NativeFunction::from_copy_closure_with_captures(
-                crate::host::command_open_panel,
-                (workspace_id, agent_id),
-            ),
-            js_string!("openPanel"),
-            2,
+        let open_panel = NativeFunction::from_copy_closure_with_captures(
+            crate::host::command_open_panel,
+            (workspace_id, agent_id),
         );
+        let open_panel = open_panel.to_js_function(context.realm());
+        properties.push(("openPanel", open_panel.into()));
     }
     type Native = fn(&JsValue, &[JsValue], &mut Context) -> boa_engine::JsResult<JsValue>;
-    let functions: [(&str, Native); 4] = [
+    let functions: [(&str, Native); 5] = [
         ("rpc", crate::host::client_rpc),
-        ("openScreen", crate::host::client_open_screen),
+        ("openScreen", open_screen),
+        ("openSurface", open_surface),
         ("openSettings", crate::host::client_open_settings),
         ("composers", crate::composer::composers),
     ];
     for (name, function) in functions {
         let function = NativeFunction::from_copy_closure(function);
-        input.function(function, JsString::from(name), 1);
+        let function = function.to_js_function(context.realm());
+        properties.push((name, function.into()));
+    }
+    // All of them survive a plugin's `{...context}`.
+    let mut input = ObjectInitializer::new(context);
+    for (name, value) in properties {
+        input.property(JsString::from(name), value, Attribute::all());
     }
     Ok(Some(input.build()))
 }
@@ -2538,29 +2570,34 @@ fn create_panel_props(
         ) {
             return Ok(props.build());
         }
-        props
-            .property(
-                js_string!("workspaceId"),
-                JsString::from(input.workspace_id.as_str()),
-                Attribute::all(),
-            )
-            .property(
-                js_string!("agentId"),
-                JsString::from(input.agent_id.as_deref().unwrap_or_default()),
-                Attribute::all(),
-            );
+        props.property(
+            js_string!("workspaceId"),
+            JsString::from(input.workspace_id.as_str()),
+            Attribute::all(),
+        );
+        if let Some(agent) = &input.agent_id {
+            let agent = JsString::from(agent.as_str());
+            props.property(js_string!("agentId"), agent, Attribute::all());
+        }
         if matches!(
             surface,
             ComposerSurface::Icon { .. } | ComposerSurface::PillPopover { .. }
         ) {
-            props.property(js_string!("context"), js_string!("agent"), Attribute::all());
+            let kind = match input.agent_id {
+                Some(_) => js_string!("agent"),
+                None => js_string!("workspace"),
+            };
+            props.property(js_string!("context"), kind, Attribute::all());
         }
         match surface {
             ComposerSurface::Icon { .. } => {
                 props
                     .property(
                         js_string!("size"),
-                        COMPOSER_PILL_ICON_SIZE,
+                        match input.agent_id {
+                            Some(_) => COMPOSER_PILL_ICON_SIZE,
+                            None => HEADER_BUTTON_ICON_SIZE,
+                        },
                         Attribute::all(),
                     )
                     .property(
@@ -2746,7 +2783,7 @@ fn create_panel_props(
 }
 
 /// The `navigation` prop of screens and workspace panels.
-fn host_navigation(browser_available: bool, context: &mut Context) -> JsObject {
+pub(crate) fn host_navigation(browser_available: bool, context: &mut Context) -> JsObject {
     let mut navigation = ObjectInitializer::new(context);
     navigation
         .property(js_string!("supportsFocusHost"), true, Attribute::all())
@@ -2778,6 +2815,7 @@ fn item_callback(callback: ItemCallback, instance_id: u64) -> NativeFunction {
 
 /// Upstream `PILL_ICON_SIZE`.
 const COMPOSER_PILL_ICON_SIZE: u32 = 14;
+const HEADER_BUTTON_ICON_SIZE: u32 = 16;
 /// How often effects may ask for another render in a row, as React allows.
 const NESTED_UPDATE_LIMIT: usize = 50;
 
@@ -2851,7 +2889,24 @@ fn item_open_screen(
     Ok(JsValue::undefined())
 }
 
-fn open_screen(_: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+/// The pre-0.11 `openSurface(id)`.
+pub(crate) fn open_surface(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let id = args.first().cloned().unwrap_or_default();
+    let input = ObjectInitializer::new(context)
+        .property(js_string!("screenId"), id, Attribute::all())
+        .build();
+    open_screen(this, &[input.into()], context)
+}
+
+pub(crate) fn open_screen(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     let invalid = || JsNativeError::error().with_message("openScreen takes { screenId, params? }");
     let input = args
         .first()

@@ -70,7 +70,7 @@ pub(crate) fn select(state: &mut State, id: &str) {
 
 /// Whether the plugin runs, or can still come up. Turning all plugins off keeps each one's own
 /// switch, and reports it as disabled. One that is still starting has failed without an error.
-fn is_on(installed: &[PluginInstallation], plugin_id: &str) -> bool {
+pub(crate) fn is_on(installed: &[PluginInstallation], plugin_id: &str) -> bool {
     let mut installed = installed.iter();
     installed.any(|plugin| {
         let up = match plugin.status {

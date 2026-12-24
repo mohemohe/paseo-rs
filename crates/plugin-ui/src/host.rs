@@ -125,6 +125,7 @@ pub(crate) enum RegistrationKind {
     ChatFooterItem,
     FilePanel,
     Theme,
+    NotificationOpenHandler,
     Action,
     Keybinding,
     Generic,
@@ -152,6 +153,7 @@ impl RegistrationKind {
             Self::ChatFooterItem => "chat footer item",
             Self::FilePanel => "file panel",
             Self::Theme => "theme",
+            Self::NotificationOpenHandler => "notification open handler",
             Self::Action => "action",
             Self::Keybinding => "keybinding",
             Self::Generic => "contribution",
@@ -276,6 +278,11 @@ impl PillBehavior {
 }
 
 impl ComposerPillContribution {
+    /// The agent whose composer shows it; none for a button of the workspace's header.
+    pub fn agent(&self) -> Option<&str> {
+        (!self.agent_id.is_empty()).then_some(self.agent_id.as_str())
+    }
+
     /// Whether the menu item at `path` can be chosen; an empty path is the pill itself.
     pub(crate) fn accepts_press(&self, path: &[String]) -> bool {
         if self.hidden || self.disabled || self.pending {
@@ -5196,28 +5203,7 @@ fn add_header_button(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let source = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("addHeaderButton expects a registration object"))?;
-    let id = required_string(&source, "id", context)?;
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid contribution ID: {id}")));
-    }
-    let state = HostStateHandle::get(context)?;
-    let registration_id = {
-        let mut state = state.0.borrow_mut();
-        let registration_id = state.allocate_registration_id();
-        state.registrations.insert(
-            registration_id,
-            Registration {
-                kind: RegistrationKind::Generic,
-                source,
-            },
-        );
-        registration_id
-    };
-    Ok(registration_object(registration_id, context).into())
+    add_button(args, true, context)
 }
 
 fn workspace_layout_state(context: &mut Context) -> JsResult<JsValue> {
@@ -5736,11 +5722,14 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
             "addTimelineTransformer",
             crate::timeline_transform::add_timeline_transformer,
         ),
-        ("onNotificationOpen", register_generic_contribution),
+        (
+            "onNotificationOpen",
+            crate::notification_open::on_notification_open,
+        ),
         ("openPanel", client_open_panel),
-        ("openScreen", client_open_screen),
+        ("openScreen", crate::runtime::open_screen),
         ("openSettings", client_open_settings),
-        ("openSurface", client_open_screen),
+        ("openSurface", crate::runtime::open_surface),
         ("playAudio", client_play_audio),
         ("rpc", client_rpc),
     ] {
@@ -5792,39 +5781,6 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         );
     }
     Ok(client.build())
-}
-
-pub(crate) fn client_open_screen(
-    _: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let input = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("openScreen expects an object"))?;
-    let screen_id = input
-        .get(js_string!("screenId"), context)?
-        .as_string()
-        .map(|value| value.to_std_string_escaped())
-        .ok_or_else(|| type_error("openScreen requires a screenId"))?;
-    let mut params = BTreeMap::new();
-    if let Some(params_object) = input.get(js_string!("params"), context)?.as_object() {
-        for key in params_object.own_property_keys(context)? {
-            let PropertyKey::String(name) = &key else {
-                continue;
-            };
-            if let Some(value) = params_object.get(key.clone(), context)?.as_string() {
-                params.insert(name.to_std_string_escaped(), value.to_std_string_escaped());
-            }
-        }
-    }
-    let shared = HostStateHandle::get(context)?.0.borrow().shared.clone();
-    emit_event(
-        &shared,
-        PluginUiEvent::OpenScreenRequested { screen_id, params },
-    );
-    Ok(JsValue::undefined())
 }
 
 pub(crate) fn client_open_settings(
@@ -6061,6 +6017,7 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             | RegistrationKind::SlashCommand
             | RegistrationKind::TimelineTransformer
             | RegistrationKind::Theme
+            | RegistrationKind::NotificationOpenHandler
             | RegistrationKind::Generic => None,
         };
         if let (Some(title), Some(text)) = (title, texts.next().filter(|text| !text.is_empty())) {
@@ -6725,8 +6682,9 @@ fn validate_command_center_item(
     Ok(Some((item, Some(on_select))))
 }
 
-fn validate_composer_pill(
+fn validate_button(
     source: &JsObject,
+    header: bool,
     registration_id: u64,
     runtime_generation: u64,
     context: &mut Context,
@@ -6737,13 +6695,17 @@ fn validate_composer_pill(
         if value.trim().is_empty() {
             return Err(plugin_error(missing));
         }
-        Ok(value)
+        Ok(value.trim().to_owned())
     };
-    let agent_id = target("agentId", "Plugin composer pill needs an agent")?;
+    let agent_id = if header {
+        String::new()
+    } else {
+        target("agentId", "Plugin composer pill needs an agent")?
+    };
     let workspace_id = target("workspaceId", "Plugin button needs a workspace")?;
     let button = source.get(js_string!("button"), context)?;
     let Some(button) = button.as_object() else {
-        return Err(type_error("composer pill requires a button object"));
+        return Err(type_error("a plugin button requires a button object"));
     };
     let title = required_plugin_text(&button, "title", context)
         .map_err(|_| plugin_error("Plugin button needs title"))?;
@@ -6771,6 +6733,7 @@ fn validate_composer_pill(
             title,
             icon,
             component_icon: icon_component.is_some(),
+            icon_revision: 0,
             label,
             hidden,
             disabled,
@@ -6962,6 +6925,7 @@ pub(crate) fn ensure_unique_contribution(
         RegistrationKind::ComposerPill
         | RegistrationKind::Action
         | RegistrationKind::Keybinding
+        | RegistrationKind::NotificationOpenHandler
         | RegistrationKind::Generic => false,
     };
     if duplicate {
@@ -7245,16 +7209,31 @@ fn add_composer_pill(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let value = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let Some(source) = value.as_object() else {
-        return Err(type_error("addComposerPill expects a registration object"));
-    };
+    add_button(args, false, context)
+}
+
+/// Upstream `PluginButtonStore`, which holds header buttons and composer pills alike.
+fn add_button(args: &[JsValue], header: bool, context: &mut Context) -> JsResult<JsValue> {
+    let source = args.first().and_then(JsValue::as_object).ok_or_else(|| {
+        let name = if header {
+            "addHeaderButton"
+        } else {
+            "addComposerPill"
+        };
+        type_error(format!("{name} expects a registration object"))
+    })?;
     let state = HostStateHandle::get(context)?;
     let (registration_id, runtime_generation) = {
         let mut state = state.0.borrow_mut();
         (state.allocate_registration_id(), state.runtime_generation)
     };
-    let Some(pill) = validate_composer_pill(&source, registration_id, runtime_generation, context)?
+    let Some(pill) = validate_button(
+        &source,
+        header,
+        registration_id,
+        runtime_generation,
+        context,
+    )?
     else {
         // Nothing was registered, so the handle's `update` and `remove` do nothing.
         return Ok(registration_object(registration_id, context).into());
@@ -7362,7 +7341,7 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
             state.publish_composer_pills();
             return;
         }
-        RegistrationKind::Generic => {}
+        RegistrationKind::NotificationOpenHandler | RegistrationKind::Generic => {}
     }
     state.publish_contributions();
 }
@@ -7502,6 +7481,7 @@ fn registration_update(
         | RegistrationKind::SlashCommand
         | RegistrationKind::TimelineTransformer
         | RegistrationKind::Theme
+        | RegistrationKind::NotificationOpenHandler
         | RegistrationKind::FilePanel => {
             return Err(type_error("surface registrations only support removal"));
         }
@@ -7565,9 +7545,15 @@ fn registration_update(
             return Ok(JsValue::undefined());
         }
         RegistrationKind::ComposerPill => {
-            let runtime_generation = state.0.borrow().runtime_generation;
+            let (runtime_generation, header) = {
+                let state = state.0.borrow();
+                let mut pills = state.composer_pills.values();
+                let pill = pills.find(|pill| pill.registration_id == *id);
+                let header = pill.is_some_and(|pill| pill.metadata.agent().is_none());
+                (state.runtime_generation, header)
+            };
             let Some(mut pill) =
-                validate_composer_pill(&candidate, *id, runtime_generation, context)?
+                validate_button(&candidate, header, *id, runtime_generation, context)?
             else {
                 return Ok(JsValue::undefined());
             };
@@ -7599,6 +7585,12 @@ fn registration_update(
                     (PillBehavior::Menu(_), PillBehavior::Menu(_)) => !new_behavior,
                     _ => false,
                 };
+                let same_icon = match (&existing_pill.icon, &pill.icon) {
+                    (Some(old), Some(new)) => JsObject::equals(old, new),
+                    (old, new) => old.is_none() && new.is_none(),
+                };
+                pill.metadata.icon_revision =
+                    existing_pill.metadata.icon_revision + u64::from(!same_icon);
                 pill.metadata.pending = existing_pill.metadata.pending;
                 let close = pill.metadata.hidden || pill.metadata.disabled || !same_content;
                 *existing_pill = pill;

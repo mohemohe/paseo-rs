@@ -451,3 +451,88 @@ fn themes_are_checked_like_upstream() {
     assert_eq!(runtime.contributions().themes[1].name, "夜");
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn opened_notifications_run_the_handlers_until_all_have_had_a_go() {
+    let runtime = start_synthetic(
+        r#"export default function contribute(client) {
+            for (const bad of [undefined, {}, "x"]) {
+                try { client.onNotificationOpen(bad); } catch (error) {
+                    if (error.message === "onNotificationOpen takes a callback function") continue;
+                    throw error;
+                }
+                throw new Error("accepted");
+            }
+            client.onNotificationOpen(() => { throw new Error("removed"); })();
+            client.onNotificationOpen(async ({event}) => {
+                await null;
+                if (event.notificationId !== "good") throw new Error("not mine");
+            });
+            client.addScreen({ id: "home", title: "Home", Component: () => null });
+            client.onNotificationOpen(({event, navigation, context, rpc, openSurface}) => {
+                const frozen = Object.isFrozen(event) && (!event.data || Object.isFrozen(event.data.nested));
+                console.log(event.type, event.notificationId, JSON.stringify(event.data), frozen, typeof rpc, context);
+                if (event.notificationId === "bad") throw new Error("not mine either");
+                navigation.openWorkspace({workspaceId: event.data.nested.id});
+                openSurface("home");
+                try { client.openSurface("gone"); } catch (error) { console.log(error.message); }
+            });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let open = |id: &str, data: Option<serde_json::Value>| {
+        let opened = crate::PluginNotificationOpened {
+            notification_id: id.into(),
+            data,
+        };
+        runtime.open_notification(opened).unwrap();
+        // Waits for the worker.
+        runtime.transform_timeline(Vec::new()).unwrap();
+        runtime.drain_events()
+    };
+    let lines = |events: &[PluginUiEvent]| -> Vec<String> {
+        let lines = events.iter().filter_map(|event| match event {
+            PluginUiEvent::Console { message, .. } => Some(message.clone()),
+            _ => None,
+        });
+        lines.collect()
+    };
+    let opened = |id: &str, handled| PluginUiEvent::NotificationOpened {
+        notification_id: id.into(),
+        handled,
+    };
+    let events = open("good", Some(json!({"nested": {"id": "w"}})));
+    assert_eq!(
+        lines(&events),
+        [
+            r#"opened good {"nested":{"id":"w"}} true function undefined"#,
+            "Plugin screen is unavailable: gone"
+        ]
+    );
+    let workspace = PluginUiEvent::OpenWorkspaceRequested {
+        workspace_id: "w".into(),
+        server_id: None,
+        focus_host: false,
+    };
+    assert!(events.contains(&workspace), "{events:?}");
+    let screen = PluginUiEvent::OpenScreenRequested {
+        screen_id: "home".into(),
+        params: Default::default(),
+    };
+    assert!(events.contains(&screen), "{events:?}");
+    assert_eq!(events.last(), Some(&opened("good", true)));
+    let events = open("bad", None);
+    let failed = "[Plugins] onNotificationOpen handler failed Error: not mine";
+    let either = format!("{failed} either");
+    assert_eq!(
+        lines(&events),
+        [
+            failed,
+            "opened bad undefined true function undefined",
+            &either
+        ]
+    );
+    assert_eq!(events.last(), Some(&opened("bad", false)));
+    runtime.shutdown().unwrap();
+}

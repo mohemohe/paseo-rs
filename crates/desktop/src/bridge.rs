@@ -1110,6 +1110,12 @@ pub enum BridgeCommand {
         args: String,
         target: paseo_plugin_ui::CommandTarget,
     },
+    /// Runs what a plugin does when one of its notifications is opened. A
+    /// [`BridgeEvent::PluginNotificationOpened`] answers.
+    OpenPluginNotification {
+        plugin_id: String,
+        opened: paseo_plugin_ui::PluginNotificationOpened,
+    },
     /// Runs a plugin's action: by the handlers of the mounted `surfaces`, innermost first, or its
     /// own `run`.
     RunPluginAction {
@@ -1497,6 +1503,10 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("RunPluginSlashCommand")
                 .field("plugin_id", plugin_id)
                 .field("name", name)
+                .finish(),
+            Self::OpenPluginNotification { plugin_id, .. } => formatter
+                .debug_struct("OpenPluginNotification")
+                .field("plugin_id", plugin_id)
                 .finish(),
             Self::RunPluginAction {
                 plugin_id, action, ..
@@ -3381,6 +3391,12 @@ pub enum BridgeEvent {
     },
     /// Every handler of the action the user asked for passed it on, and it has no `run`.
     PluginActionDeclined(u64),
+    /// A [`BridgeCommand::OpenPluginNotification`] is done; `handled` when a handler succeeded.
+    PluginNotificationOpened {
+        plugin_id: String,
+        notification_id: String,
+        handled: bool,
+    },
     /// What plugins draw in place of the rows of a [`BridgeCommand::TransformTimeline`].
     TimelineTransformed(Box<crate::timeline_transform::TransformedRows>),
     PluginComposer(crate::plugin_composer::PluginComposerEvent),
@@ -6990,6 +7006,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::RunPluginSlashCommand { .. })
+            | Ok(BridgeCommand::OpenPluginNotification { .. })
             | Ok(BridgeCommand::RunPluginAction { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::PluginHtmlFrame { .. })
@@ -9914,6 +9931,11 @@ async fn run_connected(
                                     if let Some(supervisor) = &plugin_panels {
                                         let command = PluginCommandRef::Slash { name, args };
                                         supervisor.send(PluginPanelCommand::RunCommand { plugin_id, command, target });
+                                    }
+                                }
+                                Ok(BridgeCommand::OpenPluginNotification { plugin_id, opened }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::OpenNotification { plugin_id, opened });
                                     }
                                 }
                                 Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id, target }) => {

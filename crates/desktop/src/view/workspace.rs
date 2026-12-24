@@ -1611,6 +1611,9 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
         }
         bar.push_child(workspace_menu(state, workspace, t, kit, layer));
         bar.push_child(spacer());
+        if let Some(plugins) = super::plugin_pills::header(state, chrome.window_width, t, layer) {
+            bar.push_child(plugins);
+        }
         if let Some(scripts) = header_actions::scripts_button(state, t, kit, layer) {
             bar.push_child(scripts);
         }

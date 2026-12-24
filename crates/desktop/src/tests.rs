@@ -1498,6 +1498,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-autocomplete",
             "composer-tracks",
             "composer-plugin-popover",
+            "header-plugin-buttons",
             "composer-plugin-tooltip",
             "file-panel-picker",
             "composer-subagents",
@@ -6055,7 +6056,7 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     ));
 }
 
-fn approval_plugin(id: &str, title: &str) -> crate::state::PluginInstallation {
+pub(crate) fn approval_plugin(id: &str, title: &str) -> crate::state::PluginInstallation {
     crate::state::PluginInstallation {
         id: id.to_owned(),
         registry_id: None,

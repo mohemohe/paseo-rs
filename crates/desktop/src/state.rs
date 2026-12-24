@@ -578,6 +578,8 @@ pub enum ShellMenu {
     Heartbeats,
     /// A plugin pill's menu or popover ([`crate::plugin_composer::OpenPill`]).
     PluginPill,
+    /// The plugin buttons that do not fit in the header.
+    PluginHeader,
     /// The list of a plugin's control ([`crate::plugin_composer::OpenControl`]).
     PluginControl,
 }
@@ -1726,7 +1728,7 @@ pub struct PluginRuntimeSnapshot {
     pub last_shutdown_cleanup_invoked: bool,
     pub timeline_transformers: Vec<paseo_plugin_ui::TimelineTransformerContribution>,
     pub timeline_renderers: Vec<paseo_plugin_ui::TimelineRendererRegistration>,
-    /// None until the plugin's client has started, or cannot.
+    /// None until the plugin's client has started, or cannot. See [`Self::started`].
     pub themes: Option<Vec<paseo_plugin_ui::PluginThemeContribution>>,
     pub timeline: std::collections::BTreeMap<PluginRowKey, PluginRowSnapshot>,
     pub panels: Vec<PluginWorkspacePanelSnapshot>,
@@ -1740,6 +1742,13 @@ pub struct PluginRuntimeSnapshot {
     pub composer_pills: Vec<ComposerPillContribution>,
     pub composer: crate::plugin_composer::ComposerSnapshot,
     pub file_panels: crate::file_panels::FilePanelsSnapshot,
+}
+
+impl PluginRuntimeSnapshot {
+    /// Whether the plugin's client has started, or cannot: nothing more will come of waiting.
+    pub(crate) fn started(&self) -> bool {
+        self.themes.is_some()
+    }
 }
 
 /// State backing the local-plugin counter workspace panel.
@@ -2699,6 +2708,7 @@ pub struct State {
     /// A new window's one-shot target, resolved against its own directory.
     pub(crate) initial_project: Option<ProjectWindowTarget>,
     pub(crate) pending_agent_link: Option<crate::internal_link::AgentLink>,
+    pub(crate) opened_plugin_notification: Option<crate::plugin_notifications::OpenedNotification>,
     pub(crate) directory_loaded: bool,
     /// Set until the host has listed its own workspaces.
     pub(crate) saved_directory: Option<navigation::SavedDirectory>,
@@ -3193,6 +3203,7 @@ impl Default for State {
             live_mode: false,
             initial_project: None,
             pending_agent_link: None,
+            opened_plugin_notification: None,
             directory_loaded: false,
             saved_directory: None,
             attention: Default::default(),

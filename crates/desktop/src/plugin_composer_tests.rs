@@ -591,3 +591,120 @@ fn chat_footer_items_follow_the_chat_they_were_drawn_for() {
     let entries = rt.find("timeline-entries").unwrap();
     assert!(rt.find("plugin-chat-footer-items").unwrap().1 > entries.1);
 }
+
+fn header_button(id: &str, behavior: ComposerPillBehavior) -> ComposerPillContribution {
+    ComposerPillContribution {
+        agent_id: String::new(),
+        ..contribution(id, behavior)
+    }
+}
+
+#[test]
+fn header_buttons_open_below_and_stay_with_their_workspace() {
+    let item = |id: &str, behavior| ComposerPillMenuEntry::Item {
+        id: id.into(),
+        title: format!("{id} item"),
+        icon: None,
+        hidden: false,
+        disabled: false,
+        behavior,
+    };
+    let (mut rt, rx) = runtime(snapshot(vec![
+        header_button("run", ComposerPillBehavior::Action),
+        header_button("info", ComposerPillBehavior::Popover),
+        ComposerPillContribution {
+            workspace_id: "elsewhere".into(),
+            ..header_button("far", ComposerPillBehavior::Action)
+        },
+        header_button("third", ComposerPillBehavior::Action),
+        header_button(
+            "fourth",
+            ComposerPillBehavior::Menu {
+                items: vec![
+                    item("act", ComposerPillBehavior::Action),
+                    item("about", ComposerPillBehavior::Popover),
+                ],
+            },
+        ),
+        header_button("fifth", ComposerPillBehavior::Action),
+    ]));
+    let button = |id: &str| format!("header-plugin-button-cache-{id}");
+    let presses = |rx: &Receiver<BridgeCommand>| -> Vec<(String, Vec<String>)> {
+        let commands = rx.try_iter().filter_map(|command| match command {
+            BridgeCommand::PressPluginComposerPill { pill_key, path, .. } => Some((pill_key, path)),
+            _ => None,
+        });
+        commands.collect()
+    };
+    for id in ["run", "info", "third"] {
+        assert!(rt.find(&button(id)).is_some(), "{id}");
+    }
+    for id in ["far", "fourth", "fifth"] {
+        assert!(rt.find(&button(id)).is_none(), "{id}");
+    }
+    assert!(rt.find("composer-plugin-pill-cache-run").is_none());
+    rt.click(&button("run"));
+    assert_eq!(presses(&rx), [("key-run".to_owned(), vec![])]);
+
+    rt.click(&button("info"));
+    settle(&mut rt);
+    let info = ComposerSurface::PillPopover {
+        key: "key-info".into(),
+        path: vec![],
+    };
+    assert_eq!(mounts(&rx), [Some(info.clone())]);
+    // It is not the agent's.
+    rt.state.selected_agent = "agent-review".into();
+    assert!(rt.state.open_plugin_pill().is_some());
+    rt.state.selected_agent = AGENT.into();
+    rt.update(move |state, _| {
+        state.apply_plugin_composer(PluginComposerEvent::Popover {
+            plugin_id: PLUGIN.into(),
+            surface: info,
+            workspace_id: WORKSPACE.into(),
+            agent_id: String::new(),
+            open: false,
+        });
+    });
+    settle(&mut rt);
+    assert!(rt.state.open_plugin_pill().is_none());
+
+    // The rest are in a menu, where a popover takes the menu's place.
+    let more = "header-plugin-more";
+    rt.click(more);
+    settle(&mut rt);
+    rt.click("header-plugin-more-cache-fifth");
+    settle(&mut rt);
+    assert_eq!(presses(&rx), [("key-fifth".to_owned(), vec![])]);
+    assert_eq!(rt.state.open_menu, None);
+    rt.click(more);
+    settle(&mut rt);
+    rt.click("header-plugin-more-cache-fourth");
+    settle(&mut rt);
+    rt.click("plugin-pill-item-cache-act");
+    settle(&mut rt);
+    let act = ("key-fourth".to_owned(), vec!["act".to_owned()]);
+    assert_eq!(presses(&rx), [act]);
+    assert_eq!(rt.state.open_menu, None);
+    rt.click(more);
+    settle(&mut rt);
+    rt.click("header-plugin-more-cache-fourth");
+    settle(&mut rt);
+    rt.click("plugin-pill-item-cache-about");
+    settle(&mut rt);
+    let about = ComposerSurface::PillPopover {
+        key: "key-fourth".into(),
+        path: vec!["about".into()],
+    };
+    assert_eq!(mounts(&rx).last(), Some(&Some(about)));
+    assert!(rt.find("header-plugin-more-body-canvas").is_some());
+    rt.click(more);
+    settle(&mut rt);
+    assert_eq!(rt.state.open_menu, None);
+
+    // A narrow window keeps one button.
+    rt.set_viewport((1000.0, 800.0), 1.0);
+    settle(&mut rt);
+    assert!(rt.find(&button("run")).is_some());
+    assert!(rt.find(&button("info")).is_none());
+}

@@ -2861,14 +2861,18 @@ pub(crate) fn contribution_lines(lang: Lang, plugin: &PluginRuntimeSnapshot) -> 
             .join(tr(lang, "、"));
         lines.push(trf(lang, "コマンドセンターの項目: {0}", &[&titles]));
     }
-    if !plugin.composer_pills.is_empty() {
-        let titles = plugin
-            .composer_pills
-            .iter()
+    for (header, line) in [
+        (false, "入力欄のピル: {0}"),
+        (true, "ヘッダーのボタン: {0}"),
+    ] {
+        let pills = plugin.composer_pills.iter();
+        let titles: Vec<_> = pills
+            .filter(|pill| pill.agent().is_none() == header)
             .map(|pill| pill.title.as_str())
-            .collect::<Vec<_>>()
-            .join(tr(lang, "、"));
-        lines.push(trf(lang, "入力欄のピル: {0}", &[&titles]));
+            .collect();
+        if !titles.is_empty() {
+            lines.push(trf(lang, line, &[&titles.join(tr(lang, "、"))]));
+        }
     }
     lines
 }

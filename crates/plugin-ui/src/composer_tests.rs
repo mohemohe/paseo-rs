@@ -564,3 +564,65 @@ fn prefaulted_settings_and_legacy_surfaces_do_not_stop_a_plugin_with_pills() {
         .unwrap();
     assert!(runtime.contributions().screens.is_empty());
 }
+
+#[test]
+fn header_buttons_belong_to_a_workspace() {
+    let runtime = start(
+        r#"import { jsx } from "react/jsx-runtime";
+        import { Text } from "react-native";
+        export default (client) => {
+            const show = ({ context, workspaceId, agentId, size, close }) => jsx(Text, {
+                children: [context, workspaceId, String(agentId), String(size), typeof close].join(" ") });
+            const base = { id: "deploy", workspaceId: " workspace-1 ", button: { title: "Deploy", icon: show,
+                behavior: { kind: "popover", Content: show } } };
+            const registration = client.addHeaderButton(base);
+            // A pill and another workspace's button can have the same id.
+            client.addComposerPill({ ...base, agentId: "agent-1" });
+            client.addHeaderButton({ ...base, workspaceId: "workspace-2" }).remove();
+            const fails = (change, text) => {
+                try { client.addHeaderButton({ ...base, ...change }); } catch (error) {
+                    if (error.message === text) return;
+                    throw error;
+                }
+                throw new Error("accepted: " + text);
+            };
+            fails({}, "Duplicate plugin button: deploy");
+            fails({ id: "No Way" }, "Invalid plugin button id: No Way");
+            fails({ id: "other", workspaceId: " " }, "Plugin button needs a workspace");
+            client.addCommandCenterItem({ id: "off", title: "Off", onSelect() { registration.update({ disabled: true }); } });
+            return () => {};
+        }"#,
+    );
+    let buttons = runtime.contributions().composer_pills;
+    let agents: Vec<_> = buttons.iter().map(|button| button.agent()).collect();
+    assert_eq!(agents, [None, Some("agent-1")]);
+    assert_eq!(buttons[0].workspace_id, "workspace-1");
+    let mut header = input();
+    header.agent_id = None;
+    let icon = ComposerSurface::Icon {
+        key: buttons[0].key.clone(),
+    };
+    let tree = runtime
+        .render_composer_surface(&icon, header.clone())
+        .unwrap();
+    assert_eq!(text(&tree), "workspace workspace-1 undefined 16 undefined");
+    assert!(runtime.render_composer_surface(&icon, input()).is_err());
+    let content = popover(&buttons[0], &[]);
+    let tree = runtime.render_composer_surface(&content, header).unwrap();
+    assert_eq!(
+        text(&tree),
+        "workspace workspace-1 undefined undefined function"
+    );
+    runtime.drain_events();
+    runtime
+        .select_command_center_item("off", &Default::default())
+        .unwrap();
+    assert!(runtime.contributions().composer_pills[0].disabled);
+    let closed = PluginUiEvent::ComposerPopover {
+        surface: content,
+        workspace_id: "workspace-1".into(),
+        agent_id: String::new(),
+        open: false,
+    };
+    assert!(runtime.drain_events().contains(&closed));
+}

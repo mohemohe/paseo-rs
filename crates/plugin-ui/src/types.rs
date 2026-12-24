@@ -177,19 +177,24 @@ pub struct CommandTarget {
     pub agent_id: Option<String>,
 }
 
-/// Owned composer pill metadata. `key` is runtime-unique because the same
-/// contribution id may legitimately be registered once per agent/workspace.
+/// Owned metadata of a composer pill, or of a button in the workspace's header. `key` is
+/// runtime-unique because the same contribution id may legitimately be registered once per
+/// agent/workspace.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComposerPillContribution {
     pub key: String,
     pub id: String,
     pub workspace_id: String,
+    /// Empty for a header button. See [`Self::agent`].
     pub agent_id: String,
     pub title: String,
     pub icon: Option<PluginIcon>,
     /// The icon is a component, drawn as [`ComposerSurface::Icon`].
     #[serde(default)]
     pub component_icon: bool,
+    /// Counts the updates that gave the icon another component, which is mounted afresh.
+    #[serde(default)]
+    pub icon_revision: u64,
     pub label: Option<String>,
     #[serde(default)]
     pub hidden: bool,
@@ -765,6 +770,11 @@ pub enum PluginUiEvent {
         workspace_id: String,
         server_id: Option<String>,
         focus_host: bool,
+    },
+    /// The handlers of an opened notification have run; `handled` when one succeeded.
+    NotificationOpened {
+        notification_id: String,
+        handled: bool,
     },
     OpenBrowserRequested {
         url: String,

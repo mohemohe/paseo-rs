@@ -2,6 +2,7 @@
 use crate::bridge::{AttentionClear, BridgeCommand};
 use crate::i18n::tr;
 use crate::locale_time::iso8601_now;
+use crate::plugin_notifications::PluginNotificationTarget;
 use crate::state::{ActiveTab, Page, State, displayed_host};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionReason, ClientDeviceType, ClientHeartbeatPayload,
@@ -26,6 +27,7 @@ pub(crate) enum NotificationTarget {
         workspace_id: String,
         terminal_id: String,
     },
+    Plugin(PluginNotificationTarget),
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -36,12 +38,23 @@ const AGENT_ID_KEY: &str = "agentId";
 const WORKSPACE_ID_KEY: &str = "workspaceId";
 #[cfg(any(target_os = "macos", test))]
 const TERMINAL_ID_KEY: &str = "terminalId";
+#[cfg(any(target_os = "macos", test))]
+const KIND_KEY: &str = "kind";
+#[cfg(any(target_os = "macos", test))]
+const PLUGIN_ID_KEY: &str = "pluginId";
+#[cfg(any(target_os = "macos", test))]
+const NOTIFICATION_ID_KEY: &str = "notificationId";
+/// These two hold JSON.
+#[cfg(any(target_os = "macos", test))]
+const OPEN_KEY: &str = "open";
+#[cfg(any(target_os = "macos", test))]
+const DATA_KEY: &str = "data";
 
 #[cfg(any(target_os = "macos", test))]
 impl NotificationTarget {
     /// The `userInfo` entries that [`parse_target_user_info`] reads back.
-    fn user_info(&self) -> Vec<(&'static str, &str)> {
-        match self {
+    fn user_info(&self) -> Vec<(&'static str, String)> {
+        let pairs = match self {
             Self::Agent {
                 server_id,
                 agent_id,
@@ -55,7 +68,23 @@ impl NotificationTarget {
                 (WORKSPACE_ID_KEY, workspace_id),
                 (TERMINAL_ID_KEY, terminal_id),
             ],
-        }
+            Self::Plugin(target) => {
+                let json = |value: Option<serde_json::Result<String>>| value?.ok();
+                let open = json(target.open.as_ref().map(serde_json::to_string));
+                let data = json(target.data.as_ref().map(serde_json::to_string));
+                let mut pairs = vec![
+                    (KIND_KEY, "plugin".to_owned()),
+                    (SERVER_ID_KEY, target.server_id.clone()),
+                    (PLUGIN_ID_KEY, target.plugin_id.clone()),
+                    (NOTIFICATION_ID_KEY, target.notification_id.clone()),
+                ];
+                pairs.extend(open.map(|open| (OPEN_KEY, open)));
+                pairs.extend(data.map(|data| (DATA_KEY, data)));
+                return pairs;
+            }
+        };
+        let pairs = pairs.into_iter();
+        pairs.map(|(key, value)| (key, value.clone())).collect()
     }
 }
 
@@ -72,6 +101,16 @@ fn user_info_field<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a s
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_target_user_info(pairs: &[(String, String)]) -> Option<NotificationTarget> {
     let server_id = user_info_field(pairs, SERVER_ID_KEY)?.to_owned();
+    if user_info_field(pairs, KIND_KEY) == Some("plugin") {
+        let json = |key| user_info_field(pairs, key);
+        return Some(NotificationTarget::Plugin(PluginNotificationTarget {
+            server_id,
+            plugin_id: user_info_field(pairs, PLUGIN_ID_KEY)?.to_owned(),
+            notification_id: user_info_field(pairs, NOTIFICATION_ID_KEY)?.to_owned(),
+            open: json(OPEN_KEY).and_then(|open| serde_json::from_str(open).ok()),
+            data: json(DATA_KEY).and_then(|data| serde_json::from_str(data).ok()),
+        }));
+    }
     if let Some((workspace_id, terminal_id)) =
         user_info_field(pairs, WORKSPACE_ID_KEY).zip(user_info_field(pairs, TERMINAL_ID_KEY))
     {
@@ -147,12 +186,13 @@ pub(crate) fn drain_click(state: &mut State, tx: &mut rune::Tx) -> bool {
             server_id,
             workspace_id,
             terminal_id,
-        } => crate::sidebar_actions::open_host_terminal(
+        } => crate::sidebar_actions::open_loaded_workspace(
             state,
             &server_id,
             &workspace_id,
-            &terminal_id,
+            Some(terminal_id),
         ),
+        NotificationTarget::Plugin(target) => crate::plugin_notifications::open(state, target),
     }
     if let Some(key) = tx.window_key() {
         tx.focus_window(key.to_owned());
@@ -602,10 +642,11 @@ pub(crate) fn deliver_plugin(state: &State, payload: &PluginNotificationPayload)
         && prefs.plugins.enabled
         && !prefs.plugins.muted.contains(&payload.plugin_id)
     {
+        let target = PluginNotificationTarget::new(state, payload).map(NotificationTarget::Plugin);
         state
             .attention
             .sink
-            .send(&payload.title, &payload.body, None);
+            .send(&payload.title, &payload.body, target.as_ref());
     }
 }
 
@@ -1864,12 +1905,26 @@ mod tests {
         static MESSAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         let mut state = State::default();
         state.attention.sink = Sink::Targeted(|title, body, target| {
-            assert!(target.is_none());
+            let target = target.unwrap();
+            let pairs = target.user_info().into_iter();
+            let pairs: Vec<_> = pairs.map(|(key, value)| (key.to_owned(), value)).collect();
+            assert_eq!(parse_target_user_info(&pairs).as_ref(), Some(target));
+            let NotificationTarget::Plugin(target) = target else {
+                panic!("{target:?}");
+            };
+            assert_eq!(target.server_id, "host");
+            assert_eq!(
+                target.data.as_ref().unwrap()["n"],
+                serde_json::json!([1, "二"])
+            );
+            assert!(target.open.is_some());
             MESSAGES.lock().unwrap().push((title.into(), body.into()));
         });
         let mut payload: PluginNotificationPayload = serde_json::from_value(serde_json::json!({
             "pluginId": "example", "notificationId": "1", "title": " Hello ",
-            "body": "本文", "shouldNotify": true
+            "body": "本文", "shouldNotify": true, "serverId": "host",
+            "open": {"type": "screen", "screenId": "home", "params": {"tab": " a "}},
+            "data": {"n": [1, "二"]}
         }))
         .unwrap();
         state.settings.notifications.plugins.muted = vec!["other".into()];

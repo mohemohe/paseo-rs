@@ -66,7 +66,12 @@ pub(crate) fn open_workspace(state: &mut State, workspace_id: &str) {
 /// its directory arrives.
 pub(crate) fn open_host_workspace(state: &mut State, server_id: &str, workspace_id: &str) {
     if server_id.is_empty() || server_id == crate::state::displayed_host_id(state) {
-        return open_workspace(state, workspace_id);
+        let known = state.workspaces.iter().any(|w| w.id == workspace_id);
+        if known || state.directory_loaded || server_id.is_empty() {
+            return open_workspace(state, workspace_id);
+        }
+        // The directory is still on its way.
+        return open_loaded_workspace(state, server_id, workspace_id, None);
     }
     crate::state::close_settings(state);
     state.row_menu = None;
@@ -81,12 +86,12 @@ pub(crate) fn open_host_workspace(state: &mut State, server_id: &str, workspace_
     }
 }
 
-/// Opens the terminal a notification is about, once its workspace is there to show it.
-pub(crate) fn open_host_terminal(
+/// Opens the workspace a notification is about, and its terminal, once the workspace is there.
+pub(crate) fn open_loaded_workspace(
     state: &mut State,
     server_id: &str,
     workspace_id: &str,
-    terminal_id: &str,
+    terminal: Option<String>,
 ) {
     crate::state::close_settings(state);
     state.row_menu = None;
@@ -102,7 +107,7 @@ pub(crate) fn open_host_terminal(
         server_id: server_id.to_owned(),
         workspace_id: workspace_id.to_owned(),
         file: None,
-        terminal: Some(terminal_id.to_owned()),
+        terminal,
     });
     state.resolve_pending_host_workspace();
 }
@@ -2003,7 +2008,21 @@ pub(crate) fn open_peer_link(state: &mut State, server: &str, agent: &str) {
 /// A plugin's `navigation.openAgent`.
 pub(crate) fn open_plugin_agent(state: &mut State, server_id: &str, agent_id: &str) {
     if server_id == crate::state::displayed_host_id(state) {
-        open_history_entry(state, agent_id, false);
+        state.history_controls.reopening = None;
+        // Also the agents of workspaces that the sidebar hides.
+        let mut workspaces = state.workspaces.iter();
+        let owner = workspaces.find(|w| w.agents.iter().any(|a| a.id == agent_id));
+        if let Some(workspace) = owner.map(|w| w.id.clone()) {
+            state.page = Page::Workspace;
+            select_agent(state, &workspace, agent_id);
+        } else {
+            // It may be archived.
+            state.pending_agent_link = Some(crate::internal_link::AgentLink {
+                server_id: server_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+            });
+            crate::internal_link::resolve(state);
+        }
     } else {
         state.page = Page::Workspace;
         state.open_remote_agent(server_id, agent_id);

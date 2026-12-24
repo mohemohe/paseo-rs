@@ -1499,6 +1499,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::PluginActionDeclined(run_id) => {
                 crate::shortcuts::declined(state, run_id, tx)
             }
+            BridgeEvent::PluginNotificationOpened {
+                plugin_id,
+                notification_id,
+                handled,
+            } => {
+                crate::plugin_notifications::finished(state, &plugin_id, &notification_id, handled)
+            }
             BridgeEvent::TimelineTransformed(rows) => {
                 state.timeline_transforms.get_mut().apply(*rows)
             }
@@ -1792,6 +1799,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::sidebar_archive::tick(state, tx);
+    changed |= crate::plugin_notifications::poll(state, tx);
     crate::notifications::poll(state, tx);
     changed |= crate::terminal::poll(state, seconds, tx);
     state.flush_layout();
@@ -2105,9 +2113,50 @@ mod host_tests {
         assert_eq!(rt.state.page, Page::Workspace);
         assert_eq!(rt.state.selected_workspace, original);
 
+        let mut workspaces = rt.state.workspaces.iter_mut();
+        workspaces.find(|ws| ws.id == target).unwrap().background = true;
+        assert!(!rt.state.sidebar_layout.show_background);
+        send(&mut rt, open_agent(&host, &agent));
+        assert_eq!(rt.state.selected_workspace, target);
+        rt.state.selected_workspace = original.clone();
+
+        // The app was just launched.
+        rt.state.directory_loaded = false;
+        let late = BridgeEvent::OpenPluginWorkspace {
+            workspace_id: "late".into(),
+            server_id: host.clone(),
+            focus_host: false,
+        };
+        send(&mut rt, late);
+        let mut workspace = rt.state.workspaces[0].clone();
+        workspace.id = "late".into();
+        rt.state.workspaces.push(workspace);
+        rt.state.directory_loaded = true;
+        rt.state.resolve_pending_host_workspace();
+        assert_eq!(rt.state.selected_workspace, "late");
+        rt.state.selected_workspace = original.clone();
+
         send(&mut rt, open_agent(&host, "missing"));
-        assert!(rt.state.visible_error.take().is_some());
+        assert!(rt.state.pending_agent_link.is_none());
+        assert_eq!(rt.state.page, Page::History);
         assert_eq!(rt.state.selected_workspace, original);
+        let archived = crate::state::HistoryEntry {
+            archive: None,
+            has_workspace_placement: true,
+            agent_id: "archived".into(),
+            workspace_id: Some(original.clone()),
+            title: "Archived".into(),
+            provider: "claude".into(),
+            status_label: String::new(),
+            archived: true,
+            cwd: "/repo".into(),
+            updated: "2026-12-01T00:00:00Z".into(),
+        };
+        rt.state.history = crate::state::HistoryState::Loaded(vec![archived]);
+        send(&mut rt, open_agent(&host, "archived"));
+        assert_eq!(rt.state.page, Page::Workspace);
+        let tabs = &rt.state.history_controls.archived_tabs;
+        assert!(tabs.contains_key("archived"));
 
         send(&mut rt, open_agent("peer", "agent-review"));
         assert_eq!(rt.state.page, Page::Workspace);

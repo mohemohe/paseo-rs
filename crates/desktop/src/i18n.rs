@@ -1308,6 +1308,7 @@ static EN: &[(&str, &str)] = &[
     ("プロンプト間を移動するためのアウトラインを表示します", "Show an outline for jumping between prompts"),
     ("ヘッダー", "Header"),
     ("ヘッダーが不正です", "Invalid header"),
+    ("ヘッダーのボタン: {0}", "Header buttons: {0}"),
     ("ヘルプ", "Help"),
     ("ヘルプとサポート", "Help and support"),
     ("ベース", "Base"),

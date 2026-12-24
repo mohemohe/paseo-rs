@@ -60,6 +60,7 @@ mod plugin_composer_tests;
 mod plugin_composers;
 mod plugin_funding;
 mod plugin_icons;
+mod plugin_notifications;
 mod plugin_panel;
 mod plugin_shortcuts;
 mod plugin_themes;
