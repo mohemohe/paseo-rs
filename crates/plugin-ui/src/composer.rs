@@ -1,4 +1,4 @@
-//! `addComposerItem` and `addNewWorkspaceItem`, and the composers that plugins read and command
+//! `addComposerItem`, `addNewWorkspaceItem` and `addChatFooterItem`, and the composers that plugins read and command
 //! (`composer.js`).
 
 use boa_engine::object::JsObject;
@@ -90,6 +90,14 @@ pub(crate) fn add_new_workspace_item(
     add_item(RegistrationKind::NewWorkspaceItem, args, context)
 }
 
+pub(crate) fn add_chat_footer_item(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    add_item(RegistrationKind::ChatFooterItem, args, context)
+}
+
 fn add_item(kind: RegistrationKind, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let source = args
         .first()
@@ -104,10 +112,10 @@ fn add_item(kind: RegistrationKind, args: &[JsValue], context: &mut Context) -> 
         let mut state = handle.0.borrow_mut();
         ensure_unique_contribution(&state, kind, &id)?;
         let registration_id = state.allocate_registration_id();
-        let items = if kind == RegistrationKind::ComposerItem {
-            &mut state.composer_items
-        } else {
-            &mut state.new_workspace_items
+        let items = match kind {
+            RegistrationKind::ComposerItem => &mut state.composer_items,
+            RegistrationKind::ChatFooterItem => &mut state.chat_footer_items,
+            _ => &mut state.new_workspace_items,
         };
         items.insert(
             registration_id,

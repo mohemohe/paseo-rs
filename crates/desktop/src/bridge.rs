@@ -1101,6 +1101,13 @@ pub enum BridgeCommand {
         item_id: String,
         target: paseo_plugin_ui::CommandTarget,
     },
+    /// Runs a plugin's `/name args`.
+    RunPluginSlashCommand {
+        plugin_id: String,
+        name: String,
+        args: String,
+        target: paseo_plugin_ui::CommandTarget,
+    },
     /// Runs a plugin's action: by the handlers of the mounted `surfaces`, innermost first, or its
     /// own `run`.
     RunPluginAction {
@@ -1480,6 +1487,13 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("SelectPluginCommand")
                 .field("plugin_id", plugin_id)
                 .field("item_id", item_id)
+                .finish(),
+            Self::RunPluginSlashCommand {
+                plugin_id, name, ..
+            } => formatter
+                .debug_struct("RunPluginSlashCommand")
+                .field("plugin_id", plugin_id)
+                .field("name", name)
                 .finish(),
             Self::RunPluginAction {
                 plugin_id, action, ..
@@ -6969,6 +6983,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
+            | Ok(BridgeCommand::RunPluginSlashCommand { .. })
             | Ok(BridgeCommand::RunPluginAction { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::PluginHtmlFrame { .. })
@@ -9882,6 +9897,12 @@ async fn run_connected(
                                             handler_id,
                                             payload,
                                         });
+                                    }
+                                }
+                                Ok(BridgeCommand::RunPluginSlashCommand { plugin_id, name, args, target }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        let command = PluginCommandRef::Slash { name, args };
+                                        supervisor.send(PluginPanelCommand::RunCommand { plugin_id, command, target });
                                     }
                                 }
                                 Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id, target }) => {

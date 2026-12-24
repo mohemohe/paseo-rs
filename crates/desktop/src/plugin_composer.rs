@@ -37,6 +37,8 @@ pub struct ComposerSnapshot {
     /// The ids of the items on the composer's toolbar and on the New workspace screen.
     pub toolbar_items: Vec<String>,
     pub new_workspace_items: Vec<String>,
+    pub chat_footer_items: Vec<String>,
+    pub slash_commands: Vec<paseo_plugin_ui::SlashCommandContribution>,
     /// The plugin reads the composers of all agents.
     pub reads_composers: bool,
     /// `Err` is the message of a surface that failed to draw.
@@ -168,15 +170,17 @@ impl State {
     }
 
     /// Tells the supervisor which agent's composer is visible. Called on every view build; only
-    /// a change is sent, and nothing at all while no plugin has a pill.
+    /// a change is sent, and nothing at all while no plugin draws something there.
     pub(crate) fn sync_plugin_composer(&self) {
         if !self.live_mode || !self.is_connected() {
             return;
         }
         let plugins = &self.plugin_runtime_snapshots;
-        let used = plugins
-            .iter()
-            .any(|plugin| !plugin.composer_pills.is_empty() || !plugin.composer.items.is_empty());
+        let used = plugins.iter().any(|plugin| {
+            !plugin.composer_pills.is_empty()
+                || !plugin.composer.items.is_empty()
+                || !plugin.composer.chat_footer_items.is_empty()
+        });
         let any = |test: fn(&ComposerSnapshot) -> bool| {
             plugins.iter().any(|plugin| test(&plugin.composer))
         };

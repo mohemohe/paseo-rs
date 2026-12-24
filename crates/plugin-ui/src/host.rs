@@ -115,11 +115,13 @@ pub(crate) enum RegistrationKind {
     WorkspaceRowBadgeItem,
     SettingsScreen,
     CommandCenterItem,
+    SlashCommand,
     AttachmentSource,
     ComposerPill,
     ComposerPillItem,
     ComposerItem,
     NewWorkspaceItem,
+    ChatFooterItem,
     FilePanel,
     Action,
     Keybinding,
@@ -138,11 +140,13 @@ impl RegistrationKind {
             Self::WorkspaceRowBadgeItem => "workspace row badge item",
             Self::SettingsScreen => "settings screen",
             Self::CommandCenterItem => "Command Center item",
+            Self::SlashCommand => "client slash command",
             Self::AttachmentSource => "attachment source",
             Self::ComposerPill => "plugin button",
             Self::ComposerPillItem => "composer pill item",
             Self::ComposerItem => "composer item",
             Self::NewWorkspaceItem => "New workspace item",
+            Self::ChatFooterItem => "chat footer item",
             Self::FilePanel => "file panel",
             Self::Action => "action",
             Self::Keybinding => "keybinding",
@@ -226,6 +230,11 @@ pub(crate) struct ComponentRegistration<M> {
     pub registration_id: u64,
     pub metadata: M,
     pub component: JsFunction,
+}
+
+pub(crate) struct SlashCommandRegistration {
+    pub metadata: crate::SlashCommandContribution,
+    pub on_submit: JsFunction,
 }
 
 pub(crate) struct CommandCenterRegistration {
@@ -439,12 +448,14 @@ pub(crate) struct PluginClientHostState {
     /// Actions of a context this version does not know, whose bindings are left out as well.
     pub skipped_actions: BTreeMap<u64, String>,
     pub keybindings: BTreeMap<u64, crate::KeybindingContribution>,
+    pub slash_commands: BTreeMap<u64, SlashCommandRegistration>,
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub composer_pill_items: BTreeMap<u64, ComponentRegistration<crate::PluginComposerPillItem>>,
     /// `addComposerItem` and `addNewWorkspaceItem`, by their ids.
     pub composer_items: BTreeMap<u64, ComponentRegistration<String>>,
     pub new_workspace_items: BTreeMap<u64, ComponentRegistration<String>>,
+    pub chat_footer_items: BTreeMap<u64, ComponentRegistration<String>>,
     pub reads_composers: bool,
     /// What the host published last, and what each mounted component read of it.
     pub composers: Arc<crate::PluginComposers>,
@@ -480,7 +491,7 @@ pub(crate) struct PluginClientHostState {
     pub entities_revision: u64,
     /// The mounted components that read it, and the kinds they read.
     pub entity_readers: BTreeMap<u64, BTreeSet<&'static str>>,
-    pub find_entity: Option<JsFunction>,
+    pub entity_exports: Option<JsObject>,
     pub terminals_observed: bool,
     pub workspace_layouts: BTreeMap<String, JsObject>,
     /// Bumped per settings id when the daemon reports `plugin_settings_changed`.
@@ -523,11 +534,13 @@ impl PluginClientHostState {
             actions: BTreeMap::new(),
             skipped_actions: BTreeMap::new(),
             keybindings: BTreeMap::new(),
+            slash_commands: BTreeMap::new(),
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             composer_pill_items: BTreeMap::new(),
             composer_items: BTreeMap::new(),
             new_workspace_items: BTreeMap::new(),
+            chat_footer_items: BTreeMap::new(),
             reads_composers: false,
             composers: Arc::default(),
             composer_readers: BTreeMap::new(),
@@ -555,7 +568,7 @@ impl PluginClientHostState {
             entities_revision: 0,
             terminals_observed: false,
             entity_readers: BTreeMap::new(),
-            find_entity: None,
+            entity_exports: None,
             workspace_layouts: BTreeMap::new(),
             settings_generations: BTreeMap::new(),
         }
@@ -632,6 +645,11 @@ impl PluginClientHostState {
                 .collect(),
             actions: self.actions.values().map(|r| r.metadata.clone()).collect(),
             keybindings: self.keybindings.values().cloned().collect(),
+            slash_commands: self
+                .slash_commands
+                .values()
+                .map(|command| command.metadata.clone())
+                .collect(),
             attachment_sources: self.attachment_sources.values().cloned().collect(),
             composer_pills: self.composer_pill_snapshot(),
             composer_pill_items: self
@@ -641,6 +659,7 @@ impl PluginClientHostState {
                 .collect(),
             composer_items: ids(&self.composer_items),
             new_workspace_items: ids(&self.new_workspace_items),
+            chat_footer_items: ids(&self.chat_footer_items),
             reads_composers: self.reads_composers,
             file_panels: self
                 .file_panels
@@ -773,11 +792,13 @@ impl PluginClientHostState {
         self.actions.clear();
         self.skipped_actions.clear();
         self.keybindings.clear();
+        self.slash_commands.clear();
         self.attachment_sources.clear();
         self.composer_pills.clear();
         self.composer_pill_items.clear();
         self.composer_items.clear();
         self.new_workspace_items.clear();
+        self.chat_footer_items.clear();
         self.file_panels.clear();
         self.item_popovers.clear();
         self.instances.clear();
@@ -2256,24 +2277,7 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
         module.set_export(&JsString::from(name), function.into())?;
     }
-    let natives = [
-        use_ref as NativeCallback,
-        entities_revision,
-        read_entities,
-        read_host,
-    ]
-    .map(|native| {
-        NativeFunction::from_copy_closure(native)
-            .to_js_function(context.realm())
-            .into()
-    });
-    let entities = context
-        .eval(boa_engine::Source::from_bytes(include_str!("entities.js")))?
-        .as_callable()
-        .ok_or_else(|| type_error("invalid entity hooks"))?
-        .call(&JsValue::undefined(), &natives, context)?
-        .as_object()
-        .ok_or_else(|| type_error("invalid entity hooks"))?;
+    let entities = entity_exports(context)?;
     for name in [
         "useWorkspaces",
         "useAgents",
@@ -2289,14 +2293,14 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         let hook = composers.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), hook)?;
     }
-    let use_ref = natives[0].clone();
+    let use_ref = NativeFunction::from_copy_closure(use_ref)
+        .to_js_function(context.realm())
+        .into();
     let shortcuts = crate::shortcuts::exports(use_ref, context)?;
     for name in ["useActionScope", "useActionHandler"] {
         let hook = shortcuts.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), hook)?;
     }
-    let find = extract_function(&entities, "find", context)?;
-    HostStateHandle::get(context)?.0.borrow_mut().find_entity = Some(find);
     let unavailable = context.eval(boa_engine::Source::from_bytes(
         r#"(class PluginWorkspaceUnavailableError extends Error {
             constructor(message = "The workspace is not available on this client.") {
@@ -5103,20 +5107,52 @@ fn add_slash_command(
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("addSlashCommand expects a registration object"))?;
-    let name = required_string(&source, "name", context)?;
-    if name.trim().is_empty() || name.contains(char::is_whitespace) {
-        return Err(type_error(format!("Invalid slash command name: {name}")));
+    let kind = RegistrationKind::SlashCommand;
+    let label = format!("{} name", kind.name());
+    let name = contribution_id(&source, "name", &label, context)?;
+    let subject = kind.subject(&name);
+    let state = HostStateHandle::get(context)?;
+    ensure_unique_contribution(&state.0.borrow(), kind, &name)?;
+    let description = source.get(js_string!("description"), context)?;
+    let description = plugin_text(&description, context)?
+        .ok_or_else(|| plugin_error(format!("{subject} has no description")))?;
+    let place = source.get(js_string!("context"), context)?;
+    let place = place
+        .as_string()
+        .map(|place| place.to_std_string_escaped())
+        .ok_or_else(|| plugin_error(format!("{subject} has invalid context")))?;
+    if !matches!(place.as_str(), "workspace" | "agent") {
+        let what = format!("client slash command {name}: unsupported context \"{place}\"");
+        warn_skipped(&what, context)?;
+        return Ok(crate::shortcuts::nothing_registered(context));
     }
-    let _ = required_plugin_text(&source, "description", context)?;
-    let context_value =
-        optional_string(&source, "context", context)?.unwrap_or_else(|| "workspace".to_owned());
-    if !matches!(context_value.as_str(), "workspace" | "agent") {
-        return Err(type_error(format!(
-            "Invalid slash command context: {context_value:?}"
-        )));
-    }
-    let _ = extract_function(&source, "onSubmit", context)?;
-    register_generic_contribution(_this, args, context)
+    let on_submit = source.get(js_string!("onSubmit"), context)?;
+    let on_submit = on_submit
+        .as_object()
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| plugin_error(format!("{subject} has no callback")))?;
+    let hint = source.get(js_string!("argumentHint"), context)?;
+    let metadata = crate::SlashCommandContribution {
+        argument_hint: plugin_text(&hint, context)?.unwrap_or_default(),
+        name,
+        description,
+        context: place,
+    };
+    let registration_id = {
+        let mut state = state.0.borrow_mut();
+        let id = state.allocate_registration_id();
+        let command = SlashCommandRegistration {
+            metadata,
+            on_submit,
+        };
+        state.slash_commands.insert(id, command);
+        state
+            .registrations
+            .insert(id, Registration { kind, source });
+        state.publish_contributions();
+        id
+    };
+    Ok(registration_remover(registration_id, context))
 }
 
 fn add_component_contribution(
@@ -5452,19 +5488,43 @@ fn entity_id(target: Option<&JsValue>, context: &mut Context) -> JsResult<Option
 }
 
 /// The entity `target` names in the directory the host published, or null.
+/// The exports of `entities.js`, one set per runtime.
+fn entity_exports(context: &mut Context) -> JsResult<JsObject> {
+    let state = HostStateHandle::get(context)?;
+    if let Some(exports) = state.0.borrow().entity_exports.clone() {
+        return Ok(exports);
+    }
+    let natives = [
+        use_ref as NativeCallback,
+        entities_revision,
+        read_entities,
+        read_host,
+    ]
+    .map(|native| {
+        NativeFunction::from_copy_closure(native)
+            .to_js_function(context.realm())
+            .into()
+    });
+    let exports = context
+        .eval(boa_engine::Source::from_bytes(include_str!("entities.js")))?
+        .as_callable()
+        .ok_or_else(|| type_error("invalid entity hooks"))?
+        .call(&JsValue::undefined(), &natives, context)?
+        .as_object()
+        .ok_or_else(|| type_error("invalid entity hooks"))?;
+    state.0.borrow_mut().entity_exports = Some(exports.clone());
+    Ok(exports)
+}
+
 pub(crate) fn find_entity(
     kind: &str,
     target: Option<&JsValue>,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let find = HostStateHandle::get(context)?
-        .0
-        .borrow()
-        .find_entity
-        .clone();
-    let (Some(find), Some(target)) = (find, target) else {
+    let Some(target) = target else {
         return Ok(JsValue::null());
     };
+    let find = extract_function(&entity_exports(context)?, "find", context)?;
     let kind = JsString::from(kind).into();
     find.call(&JsValue::undefined(), &[kind, target.clone()], context)
 }
@@ -5649,7 +5709,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addComposerPill", add_composer_pill),
         ("addAction", crate::shortcuts::add_action),
         ("addSlashCommand", add_slash_command),
-        ("addChatFooterItem", add_component_contribution),
+        ("addChatFooterItem", crate::composer::add_chat_footer_item),
         ("addSidebarView", add_component_contribution),
         ("addComposerItem", crate::composer::add_composer_item),
         (
@@ -5881,6 +5941,22 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             }
             continue;
         }
+        if kind == RegistrationKind::SlashCommand {
+            let command = handle.0.borrow().slash_commands.get(&id).map(|command| {
+                let command = &command.metadata;
+                (command.description.clone(), command.argument_hint.clone())
+            });
+            let Some((mut description, mut hint)) = command else {
+                continue;
+            };
+            relabel(&source, "description", &mut description, context)?;
+            relabel(&source, "argumentHint", &mut hint, context)?;
+            if let Some(command) = handle.0.borrow_mut().slash_commands.get_mut(&id) {
+                command.metadata.description = description;
+                command.metadata.argument_hint = hint;
+            }
+            continue;
+        }
         let mut texts = Vec::new();
         for field in ["title", "pickerTitle", "searchPlaceholder"] {
             let mut text = String::new();
@@ -5959,7 +6035,9 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             | RegistrationKind::ComposerPill
             | RegistrationKind::ComposerItem
             | RegistrationKind::NewWorkspaceItem
+            | RegistrationKind::ChatFooterItem
             | RegistrationKind::Keybinding
+            | RegistrationKind::SlashCommand
             | RegistrationKind::Generic => None,
         };
         if let (Some(title), Some(text)) = (title, texts.next().filter(|text| !text.is_empty())) {
@@ -6836,11 +6914,18 @@ pub(crate) fn ensure_unique_contribution(
         RegistrationKind::NewWorkspaceItem => {
             state.new_workspace_items.values().any(|r| r.metadata == id)
         }
+        RegistrationKind::ChatFooterItem => {
+            state.chat_footer_items.values().any(|r| r.metadata == id)
+        }
         RegistrationKind::FilePanel => state.file_panels.values().any(|r| r.metadata.id == id),
         RegistrationKind::WorkspacePanel => state.workspace_panels.contains_key(id),
         RegistrationKind::CommandCenterItem => state.command_center_items.contains_key(id),
         RegistrationKind::SettingsScreen => {
             state.settings_screens.values().any(|s| s.metadata.id == id)
+        }
+        RegistrationKind::SlashCommand => {
+            let mut commands = state.slash_commands.values();
+            commands.any(|command| command.metadata.name == id)
         }
         RegistrationKind::AttachmentSource => {
             state.attachment_sources.values().any(|item| item.id == id)
@@ -7197,12 +7282,14 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         | RegistrationKind::ComposerPillItem
         | RegistrationKind::ComposerItem
         | RegistrationKind::NewWorkspaceItem
+        | RegistrationKind::ChatFooterItem
         | RegistrationKind::FilePanel
         | RegistrationKind::SettingsScreen => {
             state.screens.remove(&id);
             state.file_panels.remove(&id);
             state.composer_items.remove(&id);
             state.new_workspace_items.remove(&id);
+            state.chat_footer_items.remove(&id);
             state.composer_pill_items.remove(&id);
             state.sidebar_header_items.remove(&id);
             state.sidebar_footer_items.remove(&id);
@@ -7221,6 +7308,9 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
             state
                 .command_center_items
                 .retain(|_, item| item.registration_id != id);
+        }
+        RegistrationKind::SlashCommand => {
+            state.slash_commands.remove(&id);
         }
         RegistrationKind::AttachmentSource => {
             state.attachment_sources.remove(&id);
@@ -7372,8 +7462,10 @@ fn registration_update(
         | RegistrationKind::ComposerPillItem
         | RegistrationKind::ComposerItem
         | RegistrationKind::NewWorkspaceItem
+        | RegistrationKind::ChatFooterItem
         | RegistrationKind::Action
         | RegistrationKind::Keybinding
+        | RegistrationKind::SlashCommand
         | RegistrationKind::FilePanel => {
             return Err(type_error("surface registrations only support removal"));
         }

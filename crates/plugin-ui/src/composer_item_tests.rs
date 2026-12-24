@@ -435,3 +435,52 @@ fn new_workspace_items_command_the_screen_they_were_mounted_for() {
     assert_eq!(shown(0, "options"), json!([]));
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn chat_footer_items_draw_for_the_agent_of_the_chat() {
+    let (runtime, _) = start(
+        r#"import {createElement as h} from "react";
+        import {Pressable, Text} from "react-native";
+        export default function contribute(client) {
+            const Component = ({agentId, workspaceId, openScreen, host}) => h(Pressable,
+                {onPress: () => openScreen({screenId: "notes"})},
+                h(Text, null, [agentId, typeof host.id].join(" ")));
+            client.addScreen({id: "notes", title: "Notes", Component: () => null});
+            client.addChatFooterItem({id: "summary", Component});
+            for (const [item, text] of [
+                [{id: "summary", Component}, "Duplicate chat footer item: summary"],
+                [{id: "Summary", Component}, "Invalid chat footer item id: Summary"],
+                [{id: "other"}, "Chat footer item other is not a component"],
+            ]) {
+                try { client.addChatFooterItem(item); } catch (error) {
+                    if (error.message === text) continue;
+                    throw error;
+                }
+                throw new Error("accepted: " + text);
+            }
+            return () => {};
+        }"#,
+    );
+    assert_eq!(runtime.contributions().chat_footer_items, ["summary"]);
+    let surface = ComposerSurface::ChatFooter {
+        id: "summary".into(),
+    };
+    let mut input = PanelRenderInput::new("w", "Work");
+    input.agent_id = Some("a".into());
+    let tree = runtime.render_composer_surface(&surface, input).unwrap();
+    let NeutralNode::Element {
+        events, children, ..
+    } = &tree.root
+    else {
+        panic!("{tree:?}")
+    };
+    assert!(format!("{children:?}").contains("a string"), "{children:?}");
+    runtime.drain_events();
+    runtime
+        .dispatch_ui_event_with_payload(tree.revision, events["onPress"], None)
+        .unwrap();
+    let events = runtime.drain_events();
+    let opened = |event: &PluginUiEvent| matches!(event, PluginUiEvent::OpenScreenRequested { screen_id, .. } if screen_id == "notes");
+    assert!(events.iter().any(opened), "{events:?}");
+    runtime.shutdown().unwrap();
+}

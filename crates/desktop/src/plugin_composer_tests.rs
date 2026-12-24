@@ -472,3 +472,133 @@ fn hovering_a_pill_shows_its_title_until_it_is_pressed() {
     assert!(rt.find(POPOVER_PILL).is_some());
     assert_eq!(tooltip(&rt), None);
 }
+
+#[test]
+fn a_plugin_command_is_offered_and_runs_instead_of_being_sent() {
+    let command = |name: &str, context: &str| paseo_plugin_ui::SlashCommandContribution {
+        name: name.into(),
+        description: format!("{name} description"),
+        argument_hint: "[text]".into(),
+        context: context.into(),
+    };
+    let mut plugin = snapshot(vec![]);
+    plugin.composer.slash_commands = vec![
+        command("note", "workspace"),
+        command("compact", "agent"),
+        command("new", "agent"),
+    ];
+    let mut other = plugin.clone();
+    other.plugin_id = "other".into();
+    let (mut rt, rx) = runtime(plugin);
+    rt.state.plugin_runtime_snapshots.push(other);
+    rt.state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "127.0.0.1:0".into(),
+    };
+    let request = |rx: &Receiver<BridgeCommand>| {
+        let mut commands = rx.try_iter();
+        commands.find_map(|command| match command {
+            BridgeCommand::ListCommands(request) => Some(request.request_id),
+            _ => None,
+        })
+    };
+    rt.update(|state, tx| {
+        state.composer.replace_text("/");
+        state.composer_changed(tx);
+    });
+    let id = request(&rx).expect("the provider is asked for its commands");
+    let provider = |name: &str| paseo_protocol::AgentSlashCommand {
+        name: name.into(),
+        description: String::new(),
+        argument_hint: String::new(),
+        kind: None,
+    };
+    rt.update(|state, _| {
+        let commands = vec![provider("compact"), provider("init")];
+        crate::completion::commands_loaded(state, &id, Some(commands));
+        let popup = crate::completion::popup(state).unwrap();
+        let rows = popup.rows.iter().rev().map(|row| match row {
+            crate::completion::Row::Command(command, plugin) => {
+                (command.name.as_str(), plugin.as_deref())
+            }
+            crate::completion::Row::File(_) => panic!("a file"),
+        });
+        // Rune draws the best match at the bottom.
+        let rows: Vec<_> = rows.skip(5).collect();
+        assert_eq!(
+            rows,
+            [
+                ("note", Some(PLUGIN)),
+                ("compact", Some(PLUGIN)),
+                ("init", None)
+            ]
+        );
+    });
+
+    let key = rt.state.selected_composer_key().unwrap();
+    let submit = |rt: &mut Runtime<State>, text: &str| {
+        rt.update(|state, tx| {
+            state.composer.replace_text(text);
+            state.composer_changed(tx);
+            crate::composer::submit(state, tx);
+        });
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::SendMessage(_)))
+        );
+        let mut commands = commands.into_iter();
+        commands.find_map(|command| match command {
+            BridgeCommand::RunPluginSlashCommand {
+                plugin_id,
+                name,
+                args,
+                target,
+            } => Some((plugin_id, name, args, target)),
+            _ => None,
+        })
+    };
+    let target = paseo_plugin_ui::CommandTarget {
+        workspace_id: Some(WORKSPACE.into()),
+        agent_id: Some(AGENT.into()),
+    };
+    assert_eq!(
+        submit(&mut rt, "/note  two  words "),
+        Some((
+            PLUGIN.into(),
+            "note".into(),
+            "two  words".into(),
+            target.clone()
+        ))
+    );
+    assert!(rt.state.composer.text.is_empty());
+
+    rt.update(|state, _| {
+        crate::composer::attach_text(state, &key, "a".into(), "b".into(), "c".into());
+    });
+    assert_eq!(submit(&mut rt, "/note"), None);
+    assert_eq!(rt.state.composer.text, "/note");
+    let error = rt.state.visible_error.take().unwrap();
+    assert!(error.message.contains("/note"), "{}", error.message);
+}
+
+#[test]
+fn chat_footer_items_follow_the_chat_they_were_drawn_for() {
+    let surface = |id: &str| ComposerSurface::ChatFooter { id: id.into() };
+    let mut plugin = snapshot(vec![]);
+    plugin.composer.chat_footer_items = vec!["summary".into(), "broken".into()];
+    plugin.composer.surfaces = BTreeMap::from([
+        (surface("summary"), Ok(tree(1, words("Three files")))),
+        (surface("broken"), Err("no data".into())),
+    ]);
+    let (mut rt, rx) = runtime(plugin);
+    rt.state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "127.0.0.1:0".into(),
+    };
+    settle(&mut rt);
+    assert_eq!(mounts(&rx), [None], "the visible agent is mounted");
+    assert!(shows(&rt, "Three files"));
+    assert!(shows(&rt, "プラグインパネルの描画に失敗しました: no data"));
+    let entries = rt.find("timeline-entries").unwrap();
+    assert!(rt.find("plugin-chat-footer-items").unwrap().1 > entries.1);
+}

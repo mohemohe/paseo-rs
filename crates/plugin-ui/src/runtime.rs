@@ -74,6 +74,7 @@ fn composer_location(surface: &ComposerSurface) -> String {
         }
         ComposerSurface::Toolbar { composer, .. } => format!("composer:{composer}"),
         ComposerSurface::NewWorkspace { target, .. } => format!("new-workspace:{target}"),
+        ComposerSurface::ChatFooter { .. } => "chat-footer".to_owned(),
     }
 }
 
@@ -108,6 +109,12 @@ pub(crate) enum WorkerCommand {
         surfaces: Vec<u64>,
         target: crate::CommandTarget,
         respond: Sender<Result<bool, PluginError>>,
+    },
+    RunSlashCommand {
+        name: String,
+        args: String,
+        target: crate::CommandTarget,
+        respond: Sender<Result<(), PluginError>>,
     },
     PressComposerPill {
         pill_key: String,
@@ -521,6 +528,26 @@ impl PluginUiRuntime {
         })?
     }
 
+    /// Runs `/name args`. What it throws or rejects with also becomes a
+    /// [`PluginUiEvent::ComposerPillFailed`].
+    pub fn run_slash_command(
+        &self,
+        name: &str,
+        args: &str,
+        target: &crate::CommandTarget,
+    ) -> Result<(), PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::RunSlashCommand {
+            name: name.to_owned(),
+            args: args.to_owned(),
+            target: target.clone(),
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped while a slash command ran")
+        })?
+    }
+
     pub fn press_composer_pill(&self, pill_key: &str) -> Result<(), PluginError> {
         self.press_composer_pill_item(pill_key, &[])
     }
@@ -738,6 +765,14 @@ fn worker_main(
                 respond,
             } => {
                 let _ = respond.send(worker.run_action(&action, &surfaces, &target));
+            }
+            WorkerCommand::RunSlashCommand {
+                name,
+                args,
+                target,
+                respond,
+            } => {
+                let _ = respond.send(worker.run_slash_command(&name, &args, &target));
             }
             WorkerCommand::PressComposerPill {
                 pill_key,
@@ -1527,6 +1562,7 @@ impl ClientWorker {
                 ComposerSurface::Item { .. }
                     | ComposerSurface::Toolbar { .. }
                     | ComposerSurface::NewWorkspace { .. }
+                    | ComposerSurface::ChatFooter { .. }
             )
         );
         if !item
@@ -1805,21 +1841,72 @@ impl ClientWorker {
                 _ => return Ok(()),
             }
         };
-        let result = match on_press.call(&JsValue::undefined(), &[], &mut self.context) {
-            Ok(result) => result,
-            Err(error) => {
-                let failure = js_error_as_plugin("composer pill press", &error, |message| {
-                    PluginError::job("composer pill press", message)
-                });
-                if let Ok(reason) = error.into_opaque(&mut self.context) {
-                    emit_pill_failure(&reason, &mut self.context);
-                }
-                return Err(failure);
-            }
-        };
+        let result = self.call_reporting("composer pill press", &on_press, &[])?;
         observe_returned_promise(&result, "composer pill press", &mut self.context);
         self.track_pending_press(pill_key, &result);
         pump_jobs(&mut self.context, &self.executor, "composer pill press")?;
+        self.render_dirty_instances(false);
+        Ok(())
+    }
+
+    /// Calls `callback`, telling the user what it throws.
+    fn call_reporting(
+        &mut self,
+        phase: &'static str,
+        callback: &JsFunction,
+        args: &[JsValue],
+    ) -> Result<JsValue, PluginError> {
+        let called = callback.call(&JsValue::undefined(), args, &mut self.context);
+        called.map_err(|error| {
+            let failure =
+                js_error_as_plugin(phase, &error, |message| PluginError::job(phase, message));
+            if let Ok(reason) = error.into_opaque(&mut self.context) {
+                emit_pill_failure(&reason, &mut self.context);
+            }
+            failure
+        })
+    }
+
+    fn run_slash_command(
+        &mut self,
+        name: &str,
+        args: &str,
+        target: &crate::CommandTarget,
+    ) -> Result<(), PluginError> {
+        const PHASE: &str = "slash command";
+        let failed = |error: JsError| {
+            js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message))
+        };
+        let command = {
+            let state = self.state.0.borrow();
+            let mut commands = state.slash_commands.values();
+            commands
+                .find(|command| command.metadata.name == name)
+                .map(|command| (command.on_submit.clone(), command.metadata.context.clone()))
+        };
+        let Some((on_submit, kind)) = command else {
+            return Ok(());
+        };
+        let Some(input) = command_context(&kind, target, &mut self.context).map_err(failed)? else {
+            return Ok(());
+        };
+        let args = JsString::from(args);
+        input
+            .set(js_string!("args"), args, true, &mut self.context)
+            .map_err(failed)?;
+        let result = self.call_reporting(PHASE, &on_submit, &[input.into()])?;
+        observe_returned_promise(&result, PHASE, &mut self.context);
+        let promise = result.as_object();
+        if let Some(promise) = promise.and_then(|object| JsPromise::from_object(object).ok()) {
+            let rejected = NativeFunction::from_fn_ptr(|_, args, context| {
+                let reason = args.first().cloned().unwrap_or_default();
+                emit_pill_failure(&reason, context);
+                Ok(JsValue::undefined())
+            })
+            .to_js_function(self.context.realm());
+            let _ = promise.then(None, Some(rejected), &mut self.context);
+        }
+        pump_jobs(&mut self.context, &self.executor, PHASE)?;
         self.render_dirty_instances(false);
         Ok(())
     }
@@ -2027,9 +2114,12 @@ fn composer_component(
             .find(|item| item.metadata.id == id)
     };
     match surface {
-        ComposerSurface::Toolbar { id, .. } | ComposerSurface::NewWorkspace { id, .. } => {
+        ComposerSurface::Toolbar { id, .. }
+        | ComposerSurface::NewWorkspace { id, .. }
+        | ComposerSurface::ChatFooter { id } => {
             let items = match surface {
                 ComposerSurface::Toolbar { .. } => &state.composer_items,
+                ComposerSurface::ChatFooter { .. } => &state.chat_footer_items,
                 _ => &state.new_workspace_items,
             };
             let item = items.values().find(|item| item.metadata == *id)?;
@@ -2468,6 +2558,13 @@ fn create_panel_props(
                         js_string!("openScreen"),
                         1,
                     );
+            }
+            ComposerSurface::ChatFooter { .. } => {
+                props.function(
+                    item_callback(item_open_screen, instance_id),
+                    js_string!("openScreen"),
+                    1,
+                );
             }
             ComposerSurface::PillPopover { .. } => {
                 props.function(

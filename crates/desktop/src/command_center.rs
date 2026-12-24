@@ -563,13 +563,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
     let location = plugin_shortcuts::location(state);
     for snapshot in &state.plugin_runtime_snapshots {
         let plugin_id = &snapshot.plugin_id;
-        let name = state
-            .plugins
-            .iter()
-            .find(|plugin| plugin.id == *plugin_id)
-            .map(|plugin| &plugin.title)
-            .filter(|title| !title.is_empty())
-            .unwrap_or(plugin_id);
+        let name = plugin_name(state, plugin_id);
         for item in &snapshot.command_center_items {
             let runs = |action: &String| plugin_shortcuts::can_run(state, plugin_id, action);
             if !plugin_shortcuts::available(&item.context, &location)
@@ -586,7 +580,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
                 kind: ActionKind::Plugin {
                     plugin_id: plugin_id.clone(),
                     item_id: item.id.clone(),
-                    name: name.clone(),
+                    name: name.to_owned(),
                     icon: item.icon.clone(),
                     action: item.action.clone(),
                     keywords: item.keywords.clone(),
@@ -595,6 +589,16 @@ fn actions(state: &State) -> Vec<CommandAction> {
         }
     }
     list
+}
+
+/// What a plugin is called next to something it contributes.
+pub(crate) fn plugin_name<'a>(state: &'a State, plugin_id: &'a str) -> &'a str {
+    let mut plugins = state.plugins.iter();
+    plugins
+        .find(|plugin| plugin.id == plugin_id)
+        .map(|plugin| plugin.title.as_str())
+        .filter(|title| !title.is_empty())
+        .unwrap_or(plugin_id)
 }
 
 fn choices(state: &State, sublist: Sublist) -> Vec<CommandAction> {

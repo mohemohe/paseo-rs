@@ -231,9 +231,13 @@ pub(crate) enum PluginPanelCommand {
     Shutdown,
 }
 
-/// A command center item with an `onSelect`, or an action.
+/// A command center item with an `onSelect`, a slash command, or an action.
 pub(crate) enum PluginCommandRef {
     Item(String),
+    Slash {
+        name: String,
+        args: String,
+    },
     Action {
         run_id: u64,
         id: String,
@@ -911,6 +915,11 @@ impl SupervisorState {
                         PluginCommandRef::Item(id) => runtime
                             .select_command_center_item(id, &target)
                             .map(|()| true),
+                        // The runtime reports a failure as `ComposerPillFailed`.
+                        PluginCommandRef::Slash { name, args } => {
+                            let _ = runtime.run_slash_command(name, args, &target);
+                            Ok(true)
+                        }
                         PluginCommandRef::Action { id, surfaces, .. } => {
                             runtime.run_action(id, surfaces, &target)
                         }
@@ -1518,6 +1527,8 @@ impl SupervisorState {
                     .into_iter()
                     .map(|item| ComposerSurface::Item { id: item.id }),
             );
+            let footers = contributions.chat_footer_items.into_iter();
+            wanted.extend(footers.map(|id| ComposerSurface::ChatFooter { id }));
             wanted.extend(
                 pills
                     .iter()
@@ -2488,6 +2499,8 @@ impl SupervisorState {
                         items: contributions.composer_pill_items,
                         toolbar_items: contributions.composer_items,
                         new_workspace_items: contributions.new_workspace_items,
+                        chat_footer_items: contributions.chat_footer_items,
+                        slash_commands: contributions.slash_commands,
                         reads_composers: contributions.reads_composers,
                         surfaces: entry.composer.clone(),
                     },

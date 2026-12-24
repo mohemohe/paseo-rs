@@ -230,3 +230,87 @@ fn an_open_dialog_hides_the_shortcuts_it_covers() {
     assert!(runtime.run_action("close", &surfaces, &here).unwrap());
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn slash_commands_run_where_they_belong_and_report_their_failures() {
+    let runtime = start_synthetic(
+        r#"function throws(add, text) {
+            try { add(); } catch (error) {
+                if (error.message === text) return;
+                throw error;
+            }
+            throw new Error("accepted: " + text);
+        }
+        export default function contribute(client) {
+            const command = {name: "note", description: " Take a note ", argumentHint: "[text]",
+                context: "workspace", onSubmit({context, workspace, args, openPanel}) {
+                    console.log([context, workspace.name, JSON.stringify(args), typeof openPanel].join(" "));
+                }};
+            client.addSlashCommand(command);
+            client.addSlashCommand({...command, name: "ask", argumentHint: undefined, context: "agent",
+                async onSubmit({agent, args}) { throw new Error(`${agent.id}: ${args}`); }});
+            client.addSlashCommand({...command, name: "gone"})();
+            client.addSlashCommand({...command, name: "later", context: "elsewhere"})();
+            const bad = (change, text) => throws(() => client.addSlashCommand({...command, name: "bad", ...change}), text);
+            bad({name: "No Way"}, "Invalid client slash command name: No Way");
+            bad({name: "note"}, "Duplicate client slash command: note");
+            bad({description: ""}, "Client slash command bad has no description");
+            bad({context: undefined}, "Client slash command bad has invalid context");
+            bad({onSubmit: null}, "Client slash command bad has no callback");
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let commands = runtime.contributions().slash_commands;
+    let commands: Vec<_> = commands
+        .iter()
+        .map(|command| {
+            [
+                &command.name,
+                &command.description,
+                &command.argument_hint,
+                &command.context,
+            ]
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            ["note", "Take a note", "[text]", "workspace"],
+            ["ask", "Take a note", "", "agent"]
+        ]
+    );
+    let entity = |kind: &str, id: &str, name: &str| {
+        json!({"id": id, "name": name, "workspaceId": "w", "ref": [kind, "host", id], "hostId": "host"})
+            .to_string()
+    };
+    runtime
+        .set_entities(Arc::new(crate::PluginEntities {
+            workspaces: vec![entity("workspace", "w", "Work")],
+            agents: vec![entity("agent", "a", "Agent")],
+            ..Default::default()
+        }))
+        .unwrap();
+    let skipped = log(&runtime);
+    assert!(
+        skipped[0]
+            .ends_with("Skipping client slash command later: unsupported context \"elsewhere\""),
+        "{skipped:?}"
+    );
+    let here = CommandTarget {
+        workspace_id: Some("w".into()),
+        agent_id: Some("a".into()),
+    };
+    runtime.run_slash_command("note", "a  b", &here).unwrap();
+    assert_eq!(log(&runtime), ["workspace Work \"a  b\" function"]);
+    runtime.run_slash_command("ask", "why", &here).unwrap();
+    let failures = runtime.drain_events().into_iter();
+    let failures: Vec<_> = failures
+        .filter_map(|event| match event {
+            PluginUiEvent::ComposerPillFailed { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, ["a: why"]);
+    runtime.shutdown().unwrap();
+}

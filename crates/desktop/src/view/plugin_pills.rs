@@ -45,6 +45,44 @@ pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut 
     }
 }
 
+/// What plugins draw at the end of the selected agent's chat (upstream `PluginChatFooterItems`).
+pub(super) fn chat_footers(state: &State, t: &Theme) -> Option<El> {
+    let mut items = Vec::new();
+    for plugin in &state.plugin_runtime_snapshots {
+        let id = &plugin.plugin_id;
+        for item in &plugin.composer.chat_footer_items {
+            let surface = ComposerSurface::ChatFooter { id: item.clone() };
+            let key = format!("plugin-chat-footer-{id}-{item}");
+            match plugin.composer.surfaces.get(&surface) {
+                Some(Ok(tree)) if tree.root != NeutralNode::Empty => {
+                    items.push(component(state, tree, id, &key, t));
+                }
+                Some(Err(error)) => {
+                    let lang = state.settings.lang();
+                    let message = "プラグインパネルの描画に失敗しました: {0}";
+                    items.push(
+                        text(crate::i18n::trf(lang, message, &[error]))
+                            .key(key)
+                            .font(type_scale::base())
+                            .color(t.status_danger)
+                            .wrap()
+                            .px(16.0)
+                            .py(16.0),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    (!items.is_empty()).then(|| {
+        col()
+            .key("plugin-chat-footer-items")
+            .w_full()
+            .min_w(0.0)
+            .children(items)
+    })
+}
+
 struct Look<'a> {
     glyph: El,
     label: &'a str,

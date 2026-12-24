@@ -4829,6 +4829,15 @@ pub(crate) fn send_behavior_for_host(
     }
 }
 
+/// Leaves the composer empty after a command that runs in the app.
+pub(crate) fn command_taken(state: &mut State, key: &ComposerDraftKey) {
+    exit_fullscreen(state);
+    state.compose.completion.close();
+    state.clear_composer_draft(key);
+    state.compose.restored.remove(key);
+    state.compose.notices.remove(&key.queue_key());
+}
+
 pub(crate) fn run_client_command(
     state: &mut State,
     key: &ComposerDraftKey,
@@ -4849,11 +4858,7 @@ pub(crate) fn run_client_command(
     };
     let config =
         matches!(command, crate::completion::ClientCommand::Clear).then(|| agent.config.clone());
-    exit_fullscreen(state);
-    state.compose.completion.close();
-    state.clear_composer_draft(key);
-    state.compose.restored.remove(key);
-    state.compose.notices.remove(&key.agent_id);
+    command_taken(state, key);
     if !crate::tab_menu::archive_agent_tab(state, &key.agent_id) {
         return true;
     }
@@ -4883,6 +4888,10 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         .and_then(crate::completion::client_command)
         && run_client_command(state, &key, command)
     {
+        return;
+    }
+    let text = state.composer.text.clone();
+    if crate::completion::run_plugin_command(state, &key, &text) {
         return;
     }
     exit_fullscreen(state);

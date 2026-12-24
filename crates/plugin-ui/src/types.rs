@@ -126,6 +126,16 @@ pub struct CommandCenterItemContribution {
     pub keywords: Vec<String>,
 }
 
+/// A `/command` that runs in the app instead of going to the agent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlashCommandContribution {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: String,
+    /// `workspace` or `agent`: where the user must be.
+    pub context: String,
+}
+
 /// Something the user can do with a plugin, by its keys or a command center row.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActionContribution {
@@ -236,6 +246,8 @@ pub enum ComposerSurface {
     Toolbar { id: String, composer: String },
     /// An `addNewWorkspaceItem` component. `target` names the screen and its project.
     NewWorkspace { id: String, target: String },
+    /// An `addChatFooterItem` component, at the end of the agent's chat.
+    ChatFooter { id: String },
 }
 
 /// The composers a plugin reaches, as the JSON its handles are made of.
@@ -428,6 +440,8 @@ pub struct PluginContributions {
     #[serde(default)]
     pub keybindings: Vec<KeybindingContribution>,
     #[serde(default)]
+    pub slash_commands: Vec<SlashCommandContribution>,
+    #[serde(default)]
     pub attachment_sources: Vec<AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
     #[serde(default)]
@@ -438,6 +452,9 @@ pub struct PluginContributions {
     /// The ids of the `addNewWorkspaceItem` components.
     #[serde(default)]
     pub new_workspace_items: Vec<String>,
+    /// The ids of the `addChatFooterItem` components.
+    #[serde(default)]
+    pub chat_footer_items: Vec<String>,
     /// The plugin may read any running agent's composer, not only those its items sit in.
     #[serde(default)]
     pub reads_composers: bool,
@@ -698,7 +715,7 @@ pub enum PluginUiEvent {
         agent_id: String,
         open: bool,
     },
-    /// A composer pill's press threw or rejected.
+    /// A composer pill's press or a slash command threw or rejected.
     ComposerPillFailed {
         message: String,
     },

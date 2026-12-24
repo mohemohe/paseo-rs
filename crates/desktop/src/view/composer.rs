@@ -531,24 +531,20 @@ fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Them
 
     // Drop provider decorations from the displayed text only.
     let clean = |value: &str| value.replace(['⚡', '\u{fe0f}'], "").trim().to_owned();
-    let (glyph, label, hint, description, skill) = match entry {
+    let (glyph, label, hint, description, tag) = match entry {
         Row::File(file) => {
             let glyph = match file.kind {
                 DirectorySuggestionKind::Directory => &icons::FOLDER,
                 DirectorySuggestionKind::File => &icons::FILE,
             };
-            (
-                glyph,
-                file.path.clone(),
-                String::new(),
-                String::new(),
-                false,
-            )
+            (glyph, file.path.clone(), String::new(), String::new(), None)
         }
-        Row::Command(command) => {
+        Row::Command(command, plugin) => {
             let skill = command.kind == Some(SlashCommandKind::Skill);
             (
-                if skill {
+                if plugin.is_some() {
+                    &icons::PUZZLE
+                } else if skill {
                     &icons::SPARKLES
                 } else {
                     &SQUARE_SLASH
@@ -556,7 +552,10 @@ fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Them
                 format!("/{}", clean(&command.name)),
                 clean(&command.argument_hint),
                 clean(&command.description),
-                skill,
+                match plugin {
+                    Some(plugin) => Some(plugin.as_str()),
+                    None => skill.then(|| tr(lang, "スキル")),
+                },
             )
         }
     };
@@ -595,7 +594,7 @@ fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Them
                 .truncate(),
         );
     }
-    if !description.is_empty() || skill {
+    if !description.is_empty() || tag.is_some() {
         item.push_child(
             text(description)
                 .font(type_scale::sm())
@@ -606,9 +605,9 @@ fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Them
                 .truncate(),
         );
     }
-    if skill {
+    if let Some(tag) = tag {
         item.push_child(
-            text(tr(lang, "スキル"))
+            text(tag)
                 .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .fill(t.surface3)

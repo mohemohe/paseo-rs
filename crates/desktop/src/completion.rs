@@ -114,9 +114,78 @@ pub(crate) fn client_command(name: &str) -> Option<ClientCommand> {
         .find_map(|&(n, command)| (name == n).then_some(command))
 }
 
+/// The commands plugins add to the composer `owner` names, in the order they are found: a name
+/// taken twice runs the first (upstream `usePluginClientSlashCommands`).
+fn plugin_commands<'a>(
+    state: &'a State,
+    owner: &ComposerDraftKey,
+) -> impl Iterator<Item = (&'a str, &'a paseo_plugin_ui::SlashCommandContribution)> {
+    let new_workspace = state
+        .compose
+        .drafts
+        .get(owner)
+        .and_then(|draft| draft.fork.as_ref())
+        .is_some_and(|fork| fork.new_workspace.is_some());
+    let plugins = &state.plugin_runtime_snapshots;
+    let plugins = &plugins[..if owner.is_remote() || new_workspace {
+        0
+    } else {
+        plugins.len()
+    }];
+    let draft = owner.is_draft();
+    plugins.iter().flat_map(move |plugin| {
+        let commands = plugin.composer.slash_commands.iter();
+        commands
+            .filter(move |command| !draft || command.context != "agent")
+            .map(|command| (plugin.plugin_id.as_str(), command))
+    })
+}
+
+/// Runs `text` when it is the `/command` of a plugin; false sends it to the agent.
+pub(crate) fn run_plugin_command(state: &mut State, owner: &ComposerDraftKey, text: &str) -> bool {
+    let Some(text) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let plugin = plugin_commands(state, owner)
+        .find(|(_, command)| command.name == name)
+        .map(|(plugin_id, _)| plugin_id.to_owned());
+    let Some(plugin_id) = plugin else {
+        return false;
+    };
+    let command = BridgeCommand::RunPluginSlashCommand {
+        plugin_id,
+        name: name.to_owned(),
+        args: args.trim().to_owned(),
+        target: paseo_plugin_ui::CommandTarget {
+            workspace_id: Some(owner.workspace_id.clone()),
+            agent_id: (!owner.is_draft()).then(|| owner.agent_id.clone()),
+        },
+    };
+    let attachments = state.compose.attachments.get(owner);
+    if attachments.is_some_and(|list| !list.is_empty()) {
+        let lang = state.settings.lang();
+        state.visible_error = Some(crate::state::VisibleError {
+            title: crate::i18n::tr(lang, "コマンドを実行できませんでした").to_owned(),
+            message: crate::i18n::trf(
+                lang,
+                "/{0} を実行するには添付ファイルを削除してください。",
+                &[name],
+            ),
+        });
+        return true;
+    }
+    if !send(state, command) {
+        return false;
+    }
+    crate::composer::command_taken(state, owner);
+    true
+}
+
 pub(crate) enum Row {
     File(DirectorySuggestionEntry),
-    Command(AgentSlashCommand),
+    /// With the name of the plugin that adds it.
+    Command(AgentSlashCommand, Option<String>),
 }
 
 pub(crate) struct Popup {
@@ -167,8 +236,34 @@ pub(crate) fn popup(state: &State) -> Option<&Popup> {
     (active.visible && search(state).as_ref() == Some(&active.search)).then_some(&active.popup)
 }
 
-fn filter(active: &mut Active, commands: &[AgentSlashCommand]) {
+fn plugin_rows(state: &State, search: &Search) -> Vec<(String, AgentSlashCommand)> {
+    if search.token.kind != Kind::Command || search.token.start != 0 {
+        return Vec::new();
+    }
+    let mut rows: Vec<(String, AgentSlashCommand)> = Vec::new();
+    for (plugin_id, command) in plugin_commands(state, &search.owner) {
+        let mut names = rows.iter().map(|(_, row)| &row.name);
+        if client_command(&command.name).is_none() && names.all(|name| *name != command.name) {
+            let name = crate::command_center::plugin_name(state, plugin_id);
+            let row = AgentSlashCommand {
+                name: command.name.clone(),
+                description: command.description.clone(),
+                argument_hint: command.argument_hint.clone(),
+                kind: None,
+            };
+            rows.push((name.to_owned(), row));
+        }
+    }
+    rows
+}
+
+fn filter(
+    active: &mut Active,
+    plugins: &[(String, AgentSlashCommand)],
+    commands: &[AgentSlashCommand],
+) {
     let query = &active.search;
+    let plugin = |name: &str| plugins.iter().find(|(_, command)| command.name == name);
     let merged;
     let commands = if query.token.start == 0 {
         let mut root = Vec::new();
@@ -186,11 +281,12 @@ fn filter(active: &mut Active, commands: &[AgentSlashCommand]) {
                 });
             }
         }
+        root.extend(plugins.iter().map(|(_, command)| command.clone()));
         // Upstream reserves names before hiding built-ins for drafts.
         root.extend(
             commands
                 .iter()
-                .filter(|c| client_command(&c.name).is_none())
+                .filter(|c| client_command(&c.name).is_none() && plugin(&c.name).is_none())
                 .cloned(),
         );
         merged = root;
@@ -199,7 +295,10 @@ fn filter(active: &mut Active, commands: &[AgentSlashCommand]) {
         commands
     };
     let matches = autocomplete::ranked_commands(commands, &query.token);
-    active.popup.fill(matches.into_iter().map(Row::Command));
+    active.popup.fill(matches.into_iter().map(|command| {
+        let source = plugin(&command.name).map(|(source, _)| source.clone());
+        Row::Command(command, source)
+    }));
     active.visible = true;
     active.deadline = None;
 }
@@ -239,6 +338,8 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    let plugins = plugin_rows(state, &query);
+    let store = &mut state.compose.completion;
     let files = query.token.kind == Kind::File;
     let delay = Duration::from_millis(if files { 180 } else { 300 });
     let mut active = Active {
@@ -260,7 +361,7 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             .get(&q.owner)
             .filter(|c| c.cwd == q.cwd && c.draft == q.draft)
         {
-            filter(&mut active, &cached.commands);
+            filter(&mut active, &plugins, &cached.commands);
         } else if state.live_mode {
             let request_id = new_request_id();
             let request = ListCommandsRequest {
@@ -279,11 +380,12 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             if send(state, command) {
                 active.pending = Some(request_id);
             } else {
-                filter(&mut active, &[]);
+                filter(&mut active, &plugins, &[]);
             }
         } else {
             filter(
                 &mut active,
+                &plugins,
                 &[AgentSlashCommand {
                     name: "compact".into(),
                     description: "Summarize this conversation".into(),
@@ -384,6 +486,7 @@ pub(crate) fn commands_loaded(
     id: &str,
     commands: Option<Vec<AgentSlashCommand>>,
 ) {
+    let plugins = search(state).map_or_else(Vec::new, |search| plugin_rows(state, &search));
     let Some(active) = response(state, id, false) else {
         return;
     };
@@ -392,7 +495,7 @@ pub(crate) fn commands_loaded(
         commands.retain(|cmd| seen.insert(cmd.name.clone()));
         commands
     });
-    filter(active, commands.as_deref().unwrap_or_default());
+    filter(active, &plugins, commands.as_deref().unwrap_or_default());
     if let Some(commands) = commands {
         let owner = active.search.owner.clone();
         let cached = Cached {
@@ -410,7 +513,7 @@ pub(crate) fn accept(state: &mut State, index: usize, tx: &mut Tx) {
     };
     let value = match row {
         Row::File(e) => &e.path,
-        Row::Command(c) => &c.name,
+        Row::Command(c, _) => &c.name,
     };
     let value = value.clone();
     let Some(query) = search(state) else { return };

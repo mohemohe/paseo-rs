@@ -58,7 +58,7 @@ pub use types::{
     PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginTabChange, PluginTextSelection,
     PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
     RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
-    SurfaceShortcuts, TimelineRenderInput, TimelineRendererRegistration,
+    SlashCommandContribution, SurfaceShortcuts, TimelineRenderInput, TimelineRendererRegistration,
     WorkspacePanelContribution,
 };
 

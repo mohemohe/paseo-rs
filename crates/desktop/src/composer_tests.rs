@@ -7431,7 +7431,7 @@ fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
     for name in names {
         assert!(
             rows.iter()
-                .any(|row| matches!(row, Row::Command(c) if c.name == name && c.kind.is_none()))
+                .any(|row| matches!(row, Row::Command(c, _) if c.name == name && c.kind.is_none()))
         );
     }
     state.composer.replace_text("use /quit");
