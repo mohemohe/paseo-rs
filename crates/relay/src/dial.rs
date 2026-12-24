@@ -5,7 +5,9 @@ use std::time::Duration;
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::handshake::client::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
@@ -26,6 +28,26 @@ pub async fn dial(
     config: WebSocketConfig,
 ) -> Result<WebSocket, String> {
     dial_through(&proxy::ENVIRONMENT, url, tls, config).await
+}
+
+/// Why there is no WebSocket.
+#[derive(Debug)]
+pub enum DialError {
+    /// The server answered with this HTTP status instead.
+    Refused(u16),
+    Failed(String),
+}
+
+/// Like [`dial`], for a server that is not a relay. `request` can have headers of its own, and
+/// what the server answered comes along.
+pub async fn dial_request(
+    request: Request,
+    timeout: Duration,
+    config: WebSocketConfig,
+) -> Result<(WebSocket, Response), DialError> {
+    let connect = open_socket(&proxy::ENVIRONMENT, request, None, config);
+    let dialed = tokio::time::timeout(timeout, connect).await;
+    dialed.unwrap_or_else(|_| Err(DialError::Failed("connecting timed out".to_owned())))
 }
 
 /// Connects to a host for a `ws://` or, if `secure`, a `wss://` address, by a proxy of the
@@ -98,24 +120,52 @@ async fn dial_through(
         .map_err(|_| "invalid relay URL".to_owned())?;
     let uri = request.uri();
     let host = uri.host().ok_or("missing relay host")?.to_owned();
-    let secure = uri.scheme_str() == Some("wss");
-    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let connect = async {
-        let address = format!("{host}:{port}");
-        let mut stream = reach_through(proxies, &host, port, secure)
-            .await
-            .map_err(|error| format!("cannot connect to relay at {error}"))?;
-        if secure {
-            stream = encrypt(&host, stream, tls).await?;
+    let port = port_of(&request);
+    let connect = open_socket(proxies, request, tls, config);
+    match tokio::time::timeout(TIMEOUT, connect).await {
+        Ok(Ok((socket, _))) => Ok(socket),
+        Ok(Err(DialError::Refused(status))) => Err(format!(
+            "cannot connect to relay at {host}:{port}: it answered HTTP {status}"
+        )),
+        Ok(Err(DialError::Failed(error))) => {
+            Err(format!("cannot connect to relay at {host}:{port}: {error}"))
         }
-        client_async_with_config(request, stream, Some(config))
-            .await
-            .map(|(socket, _)| socket)
-            .map_err(|error| format!("cannot connect to relay at {address}: {error}"))
-    };
-    tokio::time::timeout(TIMEOUT, connect)
+        Err(_) => Err(format!("connecting to relay at {host}:{port} timed out")),
+    }
+}
+
+fn is_secure(request: &Request) -> bool {
+    request.uri().scheme_str() == Some("wss")
+}
+
+fn port_of(request: &Request) -> u16 {
+    let default = if is_secure(request) { 443 } else { 80 };
+    request.uri().port_u16().unwrap_or(default)
+}
+
+async fn open_socket(
+    proxies: &Proxies,
+    request: Request,
+    tls: Option<Arc<ClientConfig>>,
+    config: WebSocketConfig,
+) -> Result<(WebSocket, Response), DialError> {
+    let missing = || DialError::Failed("missing host".to_owned());
+    let host = request.uri().host().ok_or_else(missing)?.to_owned();
+    let secure = is_secure(&request);
+    let mut stream = reach_through(proxies, &host, port_of(&request), secure)
         .await
-        .unwrap_or_else(|_| Err(format!("connecting to relay at {host}:{port} timed out")))
+        .map_err(DialError::Failed)?;
+    if secure {
+        stream = encrypt(&host, stream, tls)
+            .await
+            .map_err(DialError::Failed)?;
+    }
+    client_async_with_config(request, stream, Some(config))
+        .await
+        .map_err(|error| match error {
+            WsError::Http(response) => DialError::Refused(response.status().as_u16()),
+            error => DialError::Failed(error.to_string()),
+        })
 }
 
 #[cfg(test)]

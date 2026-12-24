@@ -81,6 +81,40 @@ fn password_management() {
 }
 
 #[test]
+fn hub_management() {
+    let kind = |name: &str, end: &str| format!("hub.management.daemon.{name}.{end}");
+    inbound(
+        json!({"type":kind("connect","request"),"requestId":"r","hubUrl":"https://hub.example",
+        "token":"secret","permissions":["hub.execute"]}),
+    );
+    let bare = json!({"type":"session","message":{"type":kind("connect","request"),"requestId":"r",
+        "hubUrl":"https://hub.example","token":"secret"}});
+    let decoded = format!("{:?}", decode_ws_inbound(&bare.to_string()).unwrap());
+    assert!(!decoded.contains("secret"), "{decoded}");
+    inbound(json!({"type":kind("get_status","request"),"requestId":"r"}));
+    inbound(json!({"type":kind("disconnect","request"),"requestId":"r"}));
+    inbound(json!({"type":kind("disconnect","request"),"requestId":"r","force":true}));
+    inbound(
+        json!({"type":kind("permissions.update","request"),"requestId":"r",
+        "grant":["workspace.read"],"revoke":["hub.execute"]}),
+    );
+    let connected = json!({"state":"connected","daemonId":"d","hubOrigin":"https://hub.example",
+        "permissions":["hub.execute"],"connectedAt":"2026-01-01T00:00:00.000Z","lastError":null});
+    for name in ["connect", "get_status", "permissions.update"] {
+        outbound(
+            &kind(name, "response"),
+            json!({"requestId":"r","status":connected}),
+        );
+    }
+    let gone = json!({"state":"not_connected","daemonId":null,"hubOrigin":null,"permissions":[],
+        "connectedAt":null,"lastError":null});
+    outbound(
+        &kind("disconnect", "response"),
+        json!({"requestId":"r","status":gone,"warning":"unreachable"}),
+    );
+}
+
+#[test]
 fn hello_and_server_features() {
     for auth in [
         json!({"kind":"password","password":"secret"}),

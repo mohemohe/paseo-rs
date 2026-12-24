@@ -1528,6 +1528,10 @@ impl AgentService {
         let request_id = request.request_id.clone();
         let validation = match reply {
             AgentCreateReplyKind::Modern => validate_public_create(&request),
+            AgentCreateReplyKind::Legacy if request.idempotency_key.is_some() => {
+                self.create_keyed(ctx, request).await;
+                return;
+            }
             AgentCreateReplyKind::Legacy => validate_create_request_supported(&request),
         };
         if let Err(error) = validation {
@@ -1601,6 +1605,64 @@ impl AgentService {
                 }
             }
         }
+    }
+
+    /// `create_agent_request` with a key: a retry gets the agent of the first attempt as it is
+    /// now. Whoever sends one, such as a Hub, sends the prompt afterwards.
+    async fn create_keyed(&self, ctx: &SessionContext, request: AgentCreateRequest) {
+        let request_id = request.request_id.clone();
+        match self.keyed_agent(ctx, request).await {
+            Ok(snapshot) => {
+                let payload = AgentCreatedStatusPayload {
+                    status: AgentCreatedStatusLiteral,
+                    agent_id: snapshot.id.clone(),
+                    request_id,
+                    agent: Box::new(snapshot),
+                };
+                Self::send_agent_status_reply(ctx, payload).await;
+            }
+            Err((code, error)) => {
+                let code = code.unwrap_or_else(|| create_error_code(&error).to_owned());
+                self.send_legacy_create_error(ctx, &request_id, error, &code)
+                    .await;
+            }
+        }
+    }
+
+    async fn keyed_agent(
+        &self,
+        ctx: &SessionContext,
+        request: AgentCreateRequest,
+    ) -> Result<AgentSnapshot, (Option<String>, String)> {
+        let failed = |error: String| (None, error);
+        if request.fields.initial_prompt.is_some() {
+            let error = "Idempotent creation requires sending the initial prompt separately";
+            return Err(failed(error.to_owned()));
+        }
+        validate_public_create(&request).map_err(failed)?;
+        let service = self.clone();
+        let publisher = self.inner.workspace_updates.clone();
+        let connection = ctx.clone();
+        let creation = self
+            .run_creation_task(async move {
+                publisher
+                    .create_standalone_agent(service, request, None, None, Some(connection))
+                    .await
+            })
+            .await
+            .map_err(failed)?;
+        if let Some(error) = creation.error.into_option() {
+            return Err((creation.error_code, error));
+        }
+        let agent = creation.agent.ok_or_else(|| {
+            let error = "Agent creation failed";
+            failed(error.to_owned())
+        })?;
+        let record = lookup_agent_record(&self.inner, &agent.id)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| failed("Previously created agent no longer exists".to_owned()))?;
+        Ok(snapshot_from_record_live(self.inner.clone(), &record).await)
     }
 
     async fn send_create_error_for_reply(
@@ -6006,9 +6068,6 @@ fn parse_claude_permission_mode(mode: &str) -> Result<ClaudePermissionMode, Stri
 // Compatibility gate only for legacy creation and the embedded workspace agent.
 // Modern standalone requests have their own receipt and progress stream.
 fn validate_create_request_supported(request: &AgentCreateRequest) -> Result<(), String> {
-    if request.idempotency_key.is_some() {
-        return Err("create agent idempotency keys are not supported by paseo-rs MVP".into());
-    }
     if request.fields.caller_agent_id.is_some() {
         return Err(
             "create agent caller-agent workspace inheritance is not supported by paseo-rs MVP"

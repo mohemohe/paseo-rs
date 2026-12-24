@@ -16,6 +16,7 @@ mod daemon_lifecycle;
 mod daemon_pair;
 mod daemon_password;
 pub mod hooks;
+pub mod hub;
 pub mod permit;
 pub mod plugin;
 mod plugin_scaffold;
@@ -96,6 +97,7 @@ pub fn root_command() -> Command {
         .subcommand(auth::command())
         .subcommand(daemon::command())
         .subcommand(hooks::command())
+        .subcommand(hub::command())
         .subcommand(permit::command())
         .subcommand(provider::command())
         .subcommand(schedule::command())
@@ -120,20 +122,25 @@ async fn stop() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-pub async fn daemon_request(
-    global: &GlobalOptions,
-    message: paseo_protocol::SessionInboundMessage,
-    request_id: &str,
-) -> Result<SessionOutboundMessage, CliError> {
+/// Connects to the daemon that `global` names.
+async fn connect(global: &GlobalOptions) -> Result<DaemonClient, CliError> {
     let target = select_daemon_target(global, false)?;
     let connection = resolve_connection_target(&target)?;
-    let mut client = DaemonClient::connect(
+    DaemonClient::connect(
         &connection.listen,
         &connection.client_home,
         DEFAULT_REQUEST_TIMEOUT,
     )
     .await
-    .map_err(crate::client::ClientError::into_cli_error)?;
+    .map_err(crate::client::ClientError::into_cli_error)
+}
+
+pub async fn daemon_request(
+    global: &GlobalOptions,
+    message: paseo_protocol::SessionInboundMessage,
+    request_id: &str,
+) -> Result<SessionOutboundMessage, CliError> {
+    let mut client = connect(global).await?;
     let result = client
         .request(message, request_id)
         .await

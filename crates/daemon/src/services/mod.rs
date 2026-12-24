@@ -32,6 +32,7 @@ pub(crate) mod file_explorer;
 pub(crate) mod fs_entries;
 pub(crate) mod fs_watch;
 pub(crate) mod git;
+pub(crate) mod hub;
 mod mcp_http;
 pub(crate) mod mcp_server;
 pub(crate) mod network_tunnel;
@@ -109,6 +110,7 @@ pub(crate) struct DaemonServices {
     launch: LaunchState,
     started: std::time::Instant,
     pub(crate) network: network_tunnel::Network,
+    pub(crate) hub: hub::HubService,
     listen: String,
     pub(crate) clients: Arc<clients::Registry>,
     pub(crate) browser: browser::BrowserToolsBroker,
@@ -298,6 +300,11 @@ impl DaemonServices {
                 integrations.network_interfaces,
                 listen.parse().ok(),
                 launch.main_dual_stack,
+            ),
+            hub: hub::HubService::open(
+                paseo_home.clone(),
+                &launch.server_info,
+                Arc::clone(&launch.password),
             ),
             clients: {
                 launch.password.clients.set_home(&paseo_home);

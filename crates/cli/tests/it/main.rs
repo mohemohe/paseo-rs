@@ -4,6 +4,9 @@ mod binary;
 mod daemon;
 #[path = "../../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
+#[allow(dead_code)]
+#[path = "../../../daemon/tests/support/hub.rs"]
+mod fake_hub;
 #[path = "../../../desktop/tests/support/upstream.rs"]
 mod interop;
 #[path = "../../../desktop/tests/support/offline_integrations.rs"]
@@ -29,6 +32,7 @@ mod daemon_lifecycle;
 mod daemon_listen;
 mod frame_interop;
 mod hooks;
+mod hub_cli;
 mod output_format;
 mod permit;
 mod provider_cli;

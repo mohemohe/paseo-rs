@@ -128,7 +128,7 @@ pub(super) fn from_this_computer(peer: Peer, headers: &BTreeMap<String, String>)
     let loopback = |ip: IpAddr| ip.to_canonical().is_loopback();
     match peer {
         Peer::LocalIpc => true,
-        Peer::Relay => false,
+        Peer::Relay | Peer::Hub => false,
         Peer::Ip(ip) => {
             let forwarded = |name: &&str| {
                 headers
@@ -154,7 +154,7 @@ fn describe(peer: Peer, headers: &BTreeMap<String, String>) -> Value {
         "peer": match peer {
             Peer::LocalIpc => "local_ipc",
             Peer::Ip(ip) if ip.is_loopback() => "loopback",
-            Peer::Relay | Peer::Ip(_) => "external",
+            Peer::Relay | Peer::Hub | Peer::Ip(_) => "external",
         },
         "headers": headers,
     });

@@ -27,6 +27,7 @@ use paseo_protocol::{
     read_ws_inbound,
 };
 use serde_json::Value;
+mod hub;
 pub(crate) mod listener;
 mod relay;
 mod rights;
@@ -947,6 +948,14 @@ async fn start_daemon_internal(
         let enabled = services.daemon_config.relay_enabled.clone();
         tasks.accept_tasks.spawn(relay.run(enabled));
     }
+    let hub = hub::Hub {
+        services: services.clone(),
+        signals: signals.clone(),
+        hello_timeout,
+        connections: connections.clone(),
+        websocket_config,
+    };
+    tasks.accept_tasks.spawn(hub.run());
     tasks.accept_tasks.spawn(accept_loop(
         listener,
         incoming,
@@ -1562,6 +1571,9 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("backgroundAgents".to_owned(), Value::Bool(true)),
                 ("toolPolicyEvaluation".to_owned(), Value::Bool(true)),
                 ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
+                ("agentRequestReceipts".to_owned(), Value::Bool(true)),
+                ("hubAgentRpc".to_owned(), Value::Bool(true)),
+                ("hubRelationship".to_owned(), Value::Bool(true)),
                 ("workspaceLabels".to_owned(), Value::Bool(true)),
                 ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
                 (
@@ -1834,6 +1846,8 @@ pub(crate) struct SessionAdmission {
     via_session_id: Option<String>,
     /// The limits of the session it belongs to.
     limits: Limits,
+    /// Whom the Hub acts for. The daemon knows it, as it called.
+    hub: Option<String>,
 }
 
 impl SessionAdmission {
@@ -2275,7 +2289,7 @@ struct ConnectionState {
 
 fn via<'a>(services: &'a DaemonServices, ctx: &SessionContext) -> Via<'a> {
     match ctx.peer {
-        Peer::Relay => Via::Relay,
+        Peer::Relay | Peer::Hub => Via::Relay,
         Peer::LocalIpc | Peer::Ip(_) => Via::Session(&services.network, ctx.local_endpoint),
     }
 }
@@ -2349,6 +2363,7 @@ async fn receive_hello(
     // Before the device has to prove anything: the plugins may know the client already.
     let unknown = proof.is_none()
         && ctx.plugin_id.is_none()
+        && connection.admission.hub.is_none()
         && connection.admission.parent.is_none()
         && connection.admission.pre_admitted.is_none();
     let asks_plugins = unknown
@@ -2383,6 +2398,7 @@ async fn receive_hello(
         // Whoever was admitted already has nothing to prove.
         None if authenticated.is_some()
             || connection.admission.parent.is_some()
+            || connection.admission.hub.is_some()
             || ctx.plugin_id.is_some()
             || matches!(auth, Some(HelloAuth::LocalCredential { .. })) =>
         {
@@ -2452,6 +2468,15 @@ async fn receive_hello(
                     principal: Principal::owner(None),
                     hash: None,
                 })
+            } else if let Some(account_id) = connection.admission.hub.take() {
+                Ok(admission::Admitted {
+                    method: AuthMethod::Hub,
+                    principal: Principal {
+                        account_id,
+                        device: None,
+                    },
+                    hash: None,
+                })
             } else if let Some((admitted, limits)) = authenticated {
                 known_limits = limits;
                 Ok(admitted)
@@ -2481,7 +2506,10 @@ async fn receive_hello(
             let current = password.register(id, key, method, relay, hash.as_deref(), evict);
             (method, principal, current)
         };
-    let account = services.password.access.account(&principal.account_id);
+    let account = match method {
+        AuthMethod::Hub => services.hub.account(&principal.account_id),
+        _ => services.password.access.account(&principal.account_id),
+    };
     let Some(account) = account.filter(|_| current) else {
         // The password or the account changed in the meantime.
         let reason = match method {

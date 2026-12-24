@@ -201,14 +201,23 @@ impl Caller {
             Some(AuthMethod::LocalCredential) => {
                 caller.origin.transport = Some("local_ipc".to_owned());
             }
+            // It has no account of this daemon.
+            Some(AuthMethod::Hub) => {
+                let permissions = std::mem::take(&mut caller.account.permissions);
+                caller.account = Self::system().account;
+                caller.account.permissions = permissions;
+                caller.origin.transport = Some("hub".to_owned());
+            }
             _ => return caller.connected_from(ctx.peer),
         }
         caller
     }
 
     pub(crate) fn connected_from(mut self, peer: Peer) -> Self {
-        if peer == Peer::Relay {
-            self.origin.transport = Some("relay".to_owned());
+        match peer {
+            Peer::Relay => self.origin.transport = Some("relay".to_owned()),
+            Peer::Hub => self.origin.transport = Some("hub".to_owned()),
+            Peer::LocalIpc | Peer::Ip(_) => {}
         }
         self
     }

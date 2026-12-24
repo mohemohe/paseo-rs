@@ -2,6 +2,9 @@
 mod base64;
 #[path = "../../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
+#[allow(dead_code)]
+#[path = "../support/hub.rs"]
+mod fake_hub;
 #[cfg(unix)]
 #[path = "../../../../tests/support/isolated.rs"]
 mod isolated;
@@ -65,6 +68,7 @@ mod gitea_status;
 mod github_batch;
 mod gitlab_status;
 mod hosts_interop;
+mod hub;
 #[allow(dead_code)]
 #[path = "../../../desktop/tests/support/upstream.rs"]
 mod interop;

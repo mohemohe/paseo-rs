@@ -1724,7 +1724,13 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AccessCredentialRevoke(_) => {
             InboundPermissionRequirement::Any(ACCOUNT_PERMISSIONS)
         }
+        SessionInboundMessage::HubConnect(_)
+        | SessionInboundMessage::HubGetStatus(_)
+        | SessionInboundMessage::HubDisconnect(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::TunnelManage])
+        }
         SessionInboundMessage::DaemonGetPairingOffer(_)
+        | SessionInboundMessage::HubPermissionsUpdate(_)
         | SessionInboundMessage::AccessPolicySet(_)
         | SessionInboundMessage::AccessAccountRevoke(_)
         | SessionInboundMessage::AccessAccountUpsertExternal(_)
@@ -2139,6 +2145,12 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::AccessSessionSetScope(_) => "access.session.set_scope.request",
         SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
             "daemon.auth.password.set.request"
+        }
+        SessionInboundMessage::HubConnect(_) => "hub.management.daemon.connect.request",
+        SessionInboundMessage::HubGetStatus(_) => "hub.management.daemon.get_status.request",
+        SessionInboundMessage::HubDisconnect(_) => "hub.management.daemon.disconnect.request",
+        SessionInboundMessage::HubPermissionsUpdate(_) => {
+            "hub.management.daemon.permissions.update.request"
         }
         SessionInboundMessage::ScheduleList(_) => "schedule/list",
         SessionInboundMessage::ScheduleCreate(_) => "schedule/create",
@@ -3836,6 +3848,12 @@ fn request_handler(
         | SessionInboundMessage::AccessSessionEvict(_)
         | SessionInboundMessage::AccessSessionSetScope(_) => {
             crate::services::access::session::handle(&ctx, &services, message).await;
+        }
+        SessionInboundMessage::HubConnect(_)
+        | SessionInboundMessage::HubGetStatus(_)
+        | SessionInboundMessage::HubDisconnect(_)
+        | SessionInboundMessage::HubPermissionsUpdate(_) => {
+            Box::pin(crate::services::hub::handle(&ctx, &services, message)).await;
         }
         SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {
             crate::services::password::set(&ctx, &services, *request).await;

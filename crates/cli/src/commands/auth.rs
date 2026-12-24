@@ -16,6 +16,7 @@ use crate::client::{ClientError, DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_requ
 use crate::home::{GlobalOptions, resolve_connection_target, select_daemon_target};
 use crate::output::{CliError, QuietId, print_output, print_table};
 
+pub(super) use flow::open_browser;
 use flow::{Follow, Receipt};
 
 const MAX_INPUT_CHARACTERS: usize = 16384;

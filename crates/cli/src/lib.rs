@@ -83,6 +83,7 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
         Some(("access", m)) => commands::access::run(m, global).await,
         Some(("auth", m)) => commands::auth::run(m, global).await,
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
+        Some(("hub", m)) => commands::hub::run(m, global).await,
         Some(("permit", m)) => commands::permit::run(m, global).await,
         Some(("provider", m)) => commands::provider::run(m, global).await,
         Some(("schedule", m)) => commands::schedule::run(m, global).await,

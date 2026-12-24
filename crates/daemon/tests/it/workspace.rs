@@ -63,7 +63,6 @@ async fn connect_with_hello(handle: &DaemonHandle) -> ClientWebSocket {
             ] {
                 assert_eq!(features.get(key), Some(&json!(true)), "{key}");
             }
-            assert!(!features.contains_key("agentRequestReceipts"));
         }
         other => panic!("expected server_info status first, received {other:?}"),
     }

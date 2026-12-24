@@ -187,7 +187,7 @@ impl Lines {
     }
 }
 
-fn open_browser(url: &str) -> io::Result<()> {
+pub(in crate::commands) fn open_browser(url: &str) -> io::Result<()> {
     let mut command = match std::env::consts::OS {
         "windows" => {
             let mut command = Command::new("rundll32.exe");

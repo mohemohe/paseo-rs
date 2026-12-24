@@ -29,6 +29,8 @@ pub(crate) enum AuthMethod {
     Plugin,
     /// Someone a plugin signed in.
     PluginAccount,
+    /// The Hub of this daemon, which the daemon called.
+    Hub,
 }
 
 impl AuthMethod {
@@ -40,6 +42,7 @@ impl AuthMethod {
             Self::Unprotected => "unprotected",
             Self::LocalCredential => "local_credential",
             Self::Plugin | Self::PluginAccount => "plugin",
+            Self::Hub => "hub",
         }
     }
 }
@@ -405,10 +408,21 @@ impl PasswordStore {
 
     /// Gives the sessions of an account the permissions it has now.
     pub(crate) fn account_updated(&self, account_id: &str) {
-        // Locked before the account is read, so the latest permissions are the last to be set.
+        self.permissions_updated(account_id, || {
+            let account = self.access.account(account_id);
+            account.map_or_else(Vec::new, |account| account.permissions)
+        });
+    }
+
+    /// Gives the sessions that act for `account_id` the permissions that `read` finds.
+    pub(crate) fn permissions_updated(
+        &self,
+        account_id: &str,
+        read: impl FnOnce() -> Vec<DaemonPermission>,
+    ) {
+        // Locked before the permissions are read, so the latest are the last to be set.
         let mut state = self.state.lock().expect("password state poisoned");
-        let account = self.access.account(account_id);
-        let permissions = account.map_or_else(Vec::new, |account| account.permissions);
+        let permissions = read();
         if !permissions.contains(&DaemonPermission::WorkspaceWrite) {
             state.revoke_tunnels(|grant| grant.key.account_id() == account_id);
         }

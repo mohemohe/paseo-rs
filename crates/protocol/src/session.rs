@@ -10,6 +10,7 @@ use crate::checkout::*;
 use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
 use crate::hosts::*;
+use crate::hub::*;
 use crate::json::{OptionalNullable, RequiredNullable, parse_wire_json};
 use crate::mcp_server::*;
 use crate::paseo_worktree::*;
@@ -1500,6 +1501,14 @@ pub enum SessionInboundMessage {
     AccessSessionSetScope(Box<AccessSessionSetScopeRequest>),
     #[serde(rename = "daemon.auth.password.set.request")]
     DaemonAuthPasswordSetRequest(Box<DaemonAuthPasswordSetRequest>),
+    #[serde(rename = "hub.management.daemon.connect.request")]
+    HubConnect(Box<HubConnectRequest>),
+    #[serde(rename = "hub.management.daemon.get_status.request")]
+    HubGetStatus(Box<HubGetStatusRequest>),
+    #[serde(rename = "hub.management.daemon.disconnect.request")]
+    HubDisconnect(Box<HubDisconnectRequest>),
+    #[serde(rename = "hub.management.daemon.permissions.update.request")]
+    HubPermissionsUpdate(Box<HubPermissionsUpdateRequest>),
     #[serde(rename = "subscription.release.request")]
     SubscriptionRelease {
         request_id: String,
@@ -2260,6 +2269,22 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "daemon.auth.password.set.response")]
     DaemonAuthPasswordSetResponse {
         payload: Box<DaemonAuthPasswordSetResponsePayload>,
+    },
+    #[serde(rename = "hub.management.daemon.connect.response")]
+    HubConnectResponse {
+        payload: Box<HubStatusResponsePayload>,
+    },
+    #[serde(rename = "hub.management.daemon.get_status.response")]
+    HubGetStatusResponse {
+        payload: Box<HubStatusResponsePayload>,
+    },
+    #[serde(rename = "hub.management.daemon.disconnect.response")]
+    HubDisconnectResponse {
+        payload: Box<HubDisconnectResponsePayload>,
+    },
+    #[serde(rename = "hub.management.daemon.permissions.update.response")]
+    HubPermissionsUpdateResponse {
+        payload: Box<HubStatusResponsePayload>,
     },
     #[serde(rename = "daemon.clients.changed")]
     DaemonClientsChanged {
@@ -5645,6 +5670,10 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "browser.automation.execute.response"
                         | "daemon.clients.list.request"
                         | "daemon.auth.password.set.request"
+                        | "hub.management.daemon.connect.request"
+                        | "hub.management.daemon.get_status.request"
+                        | "hub.management.daemon.disconnect.request"
+                        | "hub.management.daemon.permissions.update.request"
                         | "access.status.get.request"
                         | "access.policy.set.request"
                         | "access.accounts.list.request"
@@ -5935,6 +5964,10 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "browser.automation.execute.request"
                     | "daemon.clients.list.response"
                     | "daemon.auth.password.set.response"
+                    | "hub.management.daemon.connect.response"
+                    | "hub.management.daemon.get_status.response"
+                    | "hub.management.daemon.disconnect.response"
+                    | "hub.management.daemon.permissions.update.response"
                     | "access.status.get.response"
                     | "access.policy.set.response"
                     | "access.accounts.list.response"
@@ -6483,6 +6516,10 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::DaemonClientsListRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::DaemonAuthPasswordSetRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HubConnect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HubGetStatus(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HubDisconnect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HubPermissionsUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessStatusGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessPolicySet(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessAccountsList(payload) => Some(&payload.request_id),

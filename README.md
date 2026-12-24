@@ -10,14 +10,14 @@ The MVP vertical slice for macOS contains:
 
 - a WebSocket daemon (`paseo-daemon`) with TCP and Unix socket listeners, a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login, including live agents using that login (see [External tools and accounts](#external-tools-and-accounts));
 - connected hosts with routed WebSocket sessions, ticket-based TCP tunnels, and public tunnels for services and workspace scripts through `cloudflared` or Tailscale Funnel;
-- the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, usage, and plugin operations;
+- the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, usage, plugin, and Hub operations;
 - a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (検索 and 新しいワークスペース buttons at the top, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and a footer with usage meters above the add-project, hosts, スケジュール, アーカイブ済み, help and settings icons), header split buttons for open-in-editor and Git actions, a searchable timeline with a prompt outline, Markdown replies, collapsible turns, Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, チャットとペイン with timeline preferences, a host picker, connected host management under デーモン, プロバイダー with model and provider controls, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
 - daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
 - multi-provider support matching upstream Paseo defaults (`claude`, `codex`, `copilot`, `opencode`, `pi`, `omp` disabled by default, `antigravity`, `muse`), opt-in bundled ACP providers (`fx`, `goose`, `hermes`, `hoplite`), adding/removing catalog ACP providers via Settings → プロバイダー, and custom providers via `config.json` or `paseo-rs provider add` / `paseo-rs provider remove`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugins that register a provider or a usage source, or use Node.js built-ins or the Node-side SDK run in an embedded Node-compatible host. Plugin RPCs support subscriptions and binary results and events; the host API covers the upstream lifecycle hooks, settings, providers, usage sources, tunnel providers, React hooks and components, React Native primitives, React Query `useMutation`, AbortController/AbortSignal, and a broad Zod subset. `paseo-harness` and the upstream bundled server plugins compile and load.
 
-Not implemented: computed dynamic imports, full React/React Native parity, Hub, daemon-side TLS, and Windows named pipes.
+Not implemented: computed dynamic imports, full React/React Native parity, Hub deployments and runs from the CLI, daemon-side TLS, and Windows named pipes.
 
 ## Dependency pins
 
@@ -246,6 +246,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `agent stop (<id> | --all | --cwd <path>)`, `agent wait <id> [--timeout <duration>]`
 - `permit ls`, `permit allow <agent> (<request-id> | --all) [--input <json>]`, `permit deny <agent> (<request-id> | --all) [--message <text>] [--interrupt]`
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
+- `hub login [origin]`, `hub logout [--disconnect-daemon] [--force]`, `hub connect [origin] [--api-key <secret>] [--permission <permission>…]`, `hub status`, `hub disconnect [--force]`, `hub permissions list|grant <permission>|revoke <permission>`
 - `auth ls`, `auth login|start <source-id> [--method <id>] [--no-open]`, `auth observe <attempt-id> [--wait] [--no-open]`, `auth input <attempt-id> --prompt <id> (--stdin | --file <path>)`, `auth cancel <attempt-id>`, `auth disconnect <source-id>`, `auth revoke <source-id>`
 - `usage [ls] [--agent <id>] [--refresh]`
 - `usage inspect <report-id> [--refresh]`

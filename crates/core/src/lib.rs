@@ -24,6 +24,7 @@ pub mod database;
 pub mod device_key;
 pub mod git_remote;
 pub mod home;
+pub mod http_client;
 pub mod http_url;
 pub mod listeners;
 pub mod machine_kind;

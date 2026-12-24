@@ -108,6 +108,36 @@ async fn progress_replay_and_key_conflict() {
     daemon.shutdown().await.unwrap();
 }
 
+/// How a Hub creates its agents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_of_the_old_request_names_one_agent() {
+    let Some(home) = home() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut hub = Client::connect(&daemon, Some(json!(["hub.execute"]))).await;
+    let mut request = create(dir.path(), "conversation");
+    request["type"] = json!("create_agent_request");
+    let created = hub.request(request.clone(), "status").await;
+    assert_eq!(created["status"], "agent_created", "{created}");
+    let again = hub.request(request.clone(), "status").await;
+    assert_eq!(again["agentId"], created["agentId"], "{again}");
+    assert_eq!(again["agent"]["id"], created["agentId"]);
+    let mut other = request.clone();
+    other["config"]["model"] = json!("claude-opus-4-5");
+    let conflict = hub.request(other, "status").await;
+    assert_eq!(conflict["status"], "agent_create_failed", "{conflict}");
+    assert_eq!(conflict["error"], "agent_request_key_conflict");
+    request["initialPrompt"] = json!("hello");
+    let prompted = hub.request(request, "status").await;
+    assert_eq!(
+        prompted["error"],
+        "Idempotent creation requires sending the initial prompt separately"
+    );
+    daemon.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleted_agent_ids_conflict_even_without_a_creation_claim() {
     let Some(home) = home() else {

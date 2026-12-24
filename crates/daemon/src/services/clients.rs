@@ -26,6 +26,8 @@ pub(crate) enum Peer {
     #[default]
     LocalIpc,
     Relay,
+    /// The Hub of this daemon.
+    Hub,
     Ip(IpAddr),
 }
 
@@ -56,7 +58,10 @@ impl Key {
     pub(crate) fn new(method: AuthMethod, client_id: &str, principal: &Principal) -> Self {
         let device = principal.device.as_ref();
         Self {
-            password_exempt: matches!(method, AuthMethod::LocalCredential | AuthMethod::Plugin),
+            password_exempt: matches!(
+                method,
+                AuthMethod::LocalCredential | AuthMethod::Plugin | AuthMethod::Hub
+            ),
             client_id: client_id.to_owned(),
             account_id: principal.account_id.clone(),
             device: device.map(|device| device.public_key_b64.clone()),
@@ -630,13 +635,14 @@ impl Session {
             _ if s.via_session_id.is_some() => DaemonSessionTransport::Via,
             Peer::LocalIpc => DaemonSessionTransport::LocalIpc,
             Peer::Relay => DaemonSessionTransport::Relay,
+            Peer::Hub => DaemonSessionTransport::Hub,
             Peer::Ip(ip) if ip.is_loopback() => DaemonSessionTransport::Local,
             Peer::Ip(_) => DaemonSessionTransport::Direct,
         };
         if s.via_session_id.is_none() {
             let ip = match socket.peer {
                 Peer::Ip(ip) => Some(ip.to_string()),
-                Peer::LocalIpc | Peer::Relay => None,
+                Peer::LocalIpc | Peer::Relay | Peer::Hub => None,
             };
             s.ip_source = nullable(ip.as_ref().map(|_| DaemonSessionIpSource::Direct));
             s.remote_ip = nullable(ip);
