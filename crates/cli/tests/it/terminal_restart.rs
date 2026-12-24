@@ -264,3 +264,49 @@ async fn stopping_ends_terminals_unless_told_otherwise() {
     assert_eq!(home.daemon(&["stop"])["action"], "not_running");
     assert_eq!(home.hosts(), Vec::<PathBuf>::new());
 }
+
+#[tokio::test]
+async fn a_terminal_that_does_not_end_is_reported_and_ended_later() {
+    let home = Home::new();
+    let dir = tempfile::tempdir().unwrap();
+    home.daemon(&["start"]);
+    let mut client = home.connect().await;
+    client.open_terminal(dir.path()).await;
+    let record = home
+        .hosts()
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .unwrap();
+    let record: Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    let signal = |name: &str| {
+        let pid = record["pid"].to_string();
+        let sent = Command::new("/bin/kill").args([name, &pid]).status();
+        assert!(sent.unwrap().success());
+    };
+    signal("-STOP");
+    let output = home
+        .command(&["restart", "--kill-terminals"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    let status = home.command(&["status"]).output().unwrap();
+    let mut client = home.connect().await;
+    let listed = client.terminals().await;
+    signal("-CONT");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(error.contains("TERMINAL_CLEANUP_NOT_CONFIRMED"), "{error}");
+    assert!(error.contains(&record["pid"].to_string()), "{error}");
+    assert!(status.status.success(), "{status:?}");
+    let shown: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        shown["terminalCleanupUnconfirmed"][0]["pid"], record["pid"],
+        "{shown}"
+    );
+    assert_eq!(
+        listed,
+        json!([]),
+        "a terminal told to end does not come back"
+    );
+    home.daemon(&["stop"]);
+    assert_eq!(home.hosts(), Vec::<PathBuf>::new());
+}

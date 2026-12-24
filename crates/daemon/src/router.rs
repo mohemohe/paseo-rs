@@ -3342,6 +3342,12 @@ fn request_handler(
                 services.agent.status_providers().await
             };
             let (tailscale, extras) = services.network.status(&services, &ctx).await;
+            #[cfg(unix)]
+            let unconfirmed = Some(serde_json::json!(
+                services.workspace.terminals().unconfirmed().await
+            ));
+            #[cfg(not(unix))]
+            let unconfirmed = None;
             ctx.send_session(SessionOutboundMessage::DaemonGetStatusResponse {
                 payload: Box::new(DaemonGetStatusResponsePayload {
                     request_id: payload.request_id,
@@ -3359,7 +3365,7 @@ fn request_handler(
                     providers,
                     tailscale: Some(serde_json::json!(tailscale)),
                     extra_listeners: Some(serde_json::json!(extras)),
-                    terminal_cleanup_unconfirmed: None,
+                    terminal_cleanup_unconfirmed: unconfirmed,
                     terminals_unavailable: None,
                     password_configured: Some(services.password.configured().into()),
                     password_managed_by_env: Some(services.password.managed_by_env().into()),

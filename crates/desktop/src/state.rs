@@ -2558,6 +2558,10 @@ pub struct State {
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
     pub(crate) restart_deadline: Option<std::time::Instant>,
+    /// The restart also closes the terminals, which the new daemon has to confirm.
+    pub(crate) restart_closes_terminals: bool,
+    /// The new daemon answered. It is asked about the terminals once it takes requests.
+    pub(crate) restart_unconfirmed: bool,
     pub(crate) provider_generation: Cell<u64>,
     /// Pending writes by host. The flag records reads sent before acknowledgement.
     pub(crate) provider_writes: std::cell::RefCell<BTreeMap<String, bool>>,
@@ -3061,6 +3065,8 @@ impl Default for State {
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
+            restart_closes_terminals: false,
+            restart_unconfirmed: false,
             provider_generation: Cell::new(0),
             provider_writes: Default::default(),
             provider_settings: ProviderSettings::default(),
@@ -8542,7 +8548,15 @@ fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host
             acknowledged: state.restart_deadline.take().is_some(),
         };
         match crate::bridge::restart_complete(expected, &info.server_id, evidence) {
-            Ok(true) => state.daemon_action = DaemonAction::Restarted,
+            Ok(true) => {
+                if state.restart_closes_terminals {
+                    state.restart_unconfirmed = true;
+                    state.restart_deadline =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                } else {
+                    state.daemon_action = DaemonAction::Restarted;
+                }
+            }
             Ok(false) => {}
             Err(error) => state.daemon_action = DaemonAction::Error(tr(lang, error).into()),
         }
@@ -8602,6 +8616,16 @@ pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
     sent
 }
 
+/// Asks the restarted host whether the terminals ended, once it is connected.
+pub(crate) fn confirm_daemon_restart(state: &mut State) {
+    if std::mem::take(&mut state.restart_unconfirmed)
+        && let DaemonAction::Restarting(server_id) = &state.daemon_action
+    {
+        let server_id = server_id.clone();
+        send_host_command(state, BridgeCommand::ConfirmRestart { server_id });
+    }
+}
+
 pub(crate) fn request_daemon_restart(state: &mut State, kill_terminals: bool) {
     state.confirm_restart = false;
     let Some(server_id) = state.settings_target_server_id().map(str::to_owned) else {
@@ -8610,6 +8634,8 @@ pub(crate) fn request_daemon_restart(state: &mut State, kill_terminals: bool) {
     if !state.settings_online() || state.daemon_action.busy() {
         return;
     }
+    state.restart_closes_terminals = kill_terminals;
+    state.restart_unconfirmed = false;
     state.daemon_action = if send_host_command(
         state,
         BridgeCommand::RestartDaemon {

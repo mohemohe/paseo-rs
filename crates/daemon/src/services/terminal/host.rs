@@ -12,16 +12,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as blocking};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use paseo_core::private_files::{
     ensure_private_directory, shared_private_directory, write_private_file_atomic,
 };
+use paseo_core::process::process_exists;
 use paseo_protocol::{TerminalActivity, TerminalDefaultColors};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 
+use super::screen::SCROLLBACK_LINES;
 use super::session::{
     Identity, KILL_WAIT, PtyEvent, STRIPPED_ENV, Start, StreamEvent, TerminalSession,
 };
@@ -34,6 +36,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the last output may take to reach the daemon once the program ended.
 const EXIT_FLUSH: Duration = Duration::from_secs(5);
+/// How long a host may take to exit after its program ended.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
 /// How often a host without a daemon checks that its home still exists.
 const HOME_CHECK: Duration = Duration::from_secs(60);
 
@@ -348,12 +352,107 @@ fn is_gone(error: &io::Error) -> bool {
 fn forget(path: &Path, record: &Record) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(&record.socket);
+    let _ = std::fs::remove_file(closing(path));
+}
+
+/// Beside the record of a terminal that was asked to end and is not known to have: no daemon
+/// takes it back, and each start and stop tries again (upstream's closing records).
+fn closing(record: &Path) -> PathBuf {
+    record.with_extension("closing")
+}
+
+pub(super) fn mark_closing(home: &Path, id: &str) {
+    let record = directory(home).join(format!("{id}.json"));
+    if record.exists() {
+        let _ = write_private_file_atomic(&closing(&record), b"");
+    }
+}
+
+/// A terminal that may still run although it was asked to end.
+#[derive(Debug, Serialize)]
+pub struct UnconfirmedTerminal {
+    pub pid: u32,
+    pub role: &'static str,
+    pub reason: &'static str,
+    pub detail: String,
+}
+
+impl UnconfirmedTerminal {
+    fn new(pid: u32, detail: String) -> Self {
+        Self {
+            pid,
+            role: "terminal",
+            reason: "still running",
+            detail,
+        }
+    }
+}
+
+/// The terminals of this home whose end nobody could confirm.
+pub(super) fn unconfirmed(home: &Path) -> Vec<UnconfirmedTerminal> {
+    records(&directory(home))
+        .into_iter()
+        .filter(|(path, record)| closing(path).exists() && process_exists(record.pid))
+        .map(|(_, record)| UnconfirmedTerminal::new(record.pid, "it did not end when asked".into()))
+        .collect()
+}
+
+/// Ends the terminal of a record, whichever version of Paseo started it.
+fn end(path: &Path, record: &Record) -> Result<(), UnconfirmedTerminal> {
+    let ended = UnixStream::connect(&record.socket).and_then(|mut stream| {
+        stream.set_read_timeout(Some(KILL_WAIT))?;
+        stream.write_all(&control(&Request::Kill))?;
+        // The host closes the connection once its program ended, and exits.
+        io::copy(&mut stream, &mut io::sink())?;
+        let deadline = Instant::now() + EXIT_WAIT;
+        while process_exists(record.pid) {
+            if Instant::now() > deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    });
+    let failure = match ended {
+        Err(error) if !is_gone(&error) => error,
+        _ => {
+            forget(path, record);
+            return Ok(());
+        }
+    };
+    let _ = write_private_file_atomic(&closing(path), b"");
+    let detail = match failure.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            "it did not end when asked".to_owned()
+        }
+        _ => failure.to_string(),
+    };
+    Err(UnconfirmedTerminal::new(record.pid, detail))
+}
+
+fn end_all(records: Vec<(PathBuf, Record)>) -> Vec<UnconfirmedTerminal> {
+    std::thread::scope(|scope| {
+        let ending: Vec<_> = records
+            .iter()
+            .map(|(path, record)| scope.spawn(move || end(path, record)))
+            .collect();
+        ending
+            .into_iter()
+            .filter_map(|ending| ending.join().ok()?.err())
+            .collect()
+    })
 }
 
 /// Connects to every terminal an earlier daemon of this home left running, oldest first.
 pub(super) fn surviving(home: &Path) -> Vec<Connection> {
     let mut connections = Vec::new();
-    for (path, record) in records(&directory(home)) {
+    let (ending, running): (Vec<_>, Vec<_>) = records(&directory(home))
+        .into_iter()
+        .partition(|(path, _)| closing(path).exists());
+    for terminal in end_all(ending) {
+        tracing::warn!(pid = terminal.pid, detail = %terminal.detail, "Cannot end a terminal");
+    }
+    for (path, record) in running {
         if record.protocol != PROTOCOL {
             tracing::warn!(
                 pid = record.pid,
@@ -377,28 +476,10 @@ pub(super) fn surviving(home: &Path) -> Vec<Connection> {
     connections
 }
 
-/// Ends the terminals that no daemon of this home holds (upstream `closeLeftoverTerminals`).
-pub fn close_leftover_terminals(home: &Path) {
-    std::thread::scope(|scope| {
-        for (path, record) in records(&directory(home)) {
-            scope.spawn(move || {
-                let mut stream = match UnixStream::connect(&record.socket) {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        if is_gone(&error) {
-                            forget(&path, &record);
-                        }
-                        return;
-                    }
-                };
-                // The host closes the connection once its program ended.
-                let _ = stream.set_read_timeout(Some(KILL_WAIT));
-                if stream.write_all(&control(&Request::Kill)).is_ok() {
-                    let _ = io::copy(&mut stream, &mut io::sink());
-                }
-            });
-        }
-    });
+/// Ends the terminals that no daemon of this home holds (upstream `closeLeftoverTerminals`),
+/// and returns those that may still run.
+pub fn close_leftover_terminals(home: &Path) -> Vec<UnconfirmedTerminal> {
+    end_all(records(&directory(home)))
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +496,7 @@ impl Drop for Published {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.record);
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(closing(&self.record));
     }
 }
 
@@ -472,8 +554,6 @@ fn start(protocol: &str, directory: &Path) -> Result<Running, String> {
         serde_json::to_vec(&record).expect("record serializes"),
     )
     .map_err(|error| error.to_string())?;
-    // The daemon reads all the time. Should it hang, the output waits here for it.
-    session.set_max_backlog(usize::MAX);
     Ok(Running {
         session,
         events,
@@ -587,7 +667,33 @@ async fn serve_daemon(session: Arc<TerminalSession>, stream: tokio::net::UnixStr
                     writer.write_all(&exit(&session)).await?;
                     break;
                 }
-                StreamEvent::Overflow => break,
+                // The daemon hung. Rather than hold all of its output here, start over from
+                // the screen, as upstream does when a daemon reconnects.
+                StreamEvent::Overflow => {
+                    let title = session.host_state();
+                    let live =
+                        session.resync_visible_snapshot(attached.subscriber, SCROLLBACK_LINES);
+                    let ended = live.is_none();
+                    let replay = if let Some((replay, events, backlog)) = live {
+                        (attached.events, attached.backlog) = (events, backlog);
+                        replay
+                    } else if let Some(replay) = session.final_screen(SCROLLBACK_LINES) {
+                        replay
+                    } else {
+                        break;
+                    };
+                    let mut data = b"\x1bc".to_vec();
+                    if let Some(title) = title.title.filter(|_| !title.manual_title) {
+                        let title: String = title.chars().filter(|c| !c.is_control()).collect();
+                        data.extend_from_slice(format!("\x1b]2;{title}\x07").as_bytes());
+                    }
+                    data.extend_from_slice(&replay.data);
+                    writer.write_all(&frame(DATA, &data)).await?;
+                    if ended {
+                        writer.write_all(&exit(&session)).await?;
+                        break;
+                    }
+                }
             }
         }
         io::Result::Ok(())
@@ -624,5 +730,98 @@ fn obey(session: &Arc<TerminalSession>, request: Request) {
             let session = Arc::clone(session);
             tokio::spawn(async move { session.kill_and_wait().await });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_daemon_that_fell_behind_starts_over_from_the_screen() {
+        falls_behind("; read x").await;
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_fell_behind_still_gets_the_end_of_the_program() {
+        falls_behind("; exit 3").await;
+    }
+
+    async fn falls_behind(then: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            identity: Identity {
+                id: "behind".into(),
+                name: "test".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                workspace_id: "w".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                is_script: false,
+                activity_token: "t".into(),
+            },
+            argv: [
+                "/bin/sh",
+                "-c",
+                &format!("yes 0123456789 | head -n 200000; printf '\\033]2;done\\007end'{then}"),
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            rows: 5,
+            cols: 40,
+            default_colors: None,
+            title: None,
+        };
+        let (session, events) =
+            TerminalSession::start(Start::of(launch), broadcast::channel(1).0).unwrap();
+        session.set_max_backlog(256 * 1024);
+        let ends = then.contains("exit");
+        let running = Arc::clone(&session);
+        tokio::spawn(async move {
+            Arc::clone(&running).run(events, || {}).await;
+            running.finish();
+        });
+        let (daemon, host) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(serve_daemon(Arc::clone(&session), host));
+        let printed = |session: &TerminalSession| session.capture().last().cloned();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while printed(&session).as_deref() != Some("end") || (ends && !session.has_exited()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the program prints everything although nobody reads");
+
+        let size = |cells| NonZeroU16::new(cells).unwrap();
+        let mut screen = vt100::Parser::new(size(5), size(40), SCROLLBACK_LINES);
+        let (mut reader, _writer) = daemon.into_split();
+        let mut received = 0;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !screen.screen().contents().ends_with("end") {
+                let (kind, payload) = read_frame_async(&mut reader).await.unwrap();
+                if kind == DATA {
+                    received += payload.len();
+                    screen.process(&payload);
+                }
+            }
+        })
+        .await
+        .expect("the daemon catches up");
+        // All of the output is more than 2 MB.
+        assert!(received < 1_500_000, "{received}");
+        if ends {
+            let (kind, payload) = read_frame_async(&mut reader).await.unwrap();
+            assert_eq!(kind, CONTROL);
+            let event: Event = serde_json::from_slice(&payload).unwrap();
+            assert!(matches!(event, Event::Exit { code: Some(3) }));
+            return;
+        }
+        assert_eq!(
+            super::super::screen::capture_lines(screen.screen_mut()),
+            session.capture()
+        );
+        session.kill_and_wait().await;
     }
 }

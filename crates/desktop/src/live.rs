@@ -482,6 +482,15 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            BridgeEvent::RestartConfirmed { server_id, result } => {
+                if state.settings_target_server_id() == Some(&server_id)
+                    && matches!(state.daemon_action, DaemonAction::Restarting(_))
+                {
+                    state.restart_deadline = None;
+                    state.daemon_action =
+                        result.map_or_else(DaemonAction::Error, |()| DaemonAction::Restarted);
+                }
+            }
             BridgeEvent::DaemonUpdateProgress { server_id, phase } => {
                 if state.settings_target_server_id() == Some(&server_id)
                     && let DaemonAction::Updating(current) = &mut state.daemon_action
@@ -884,6 +893,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
                 if connected {
                     use crate::state::SettingsSection;
+                    crate::state::confirm_daemon_restart(state);
                     if state.page == crate::state::Page::Settings
                         && state.settings_section == SettingsSection::Providers
                     {
@@ -2442,7 +2452,7 @@ mod host_tests {
         request_host_providers(&mut state);
         let snapshot = state.host_providers.take().unwrap();
         let (events, incoming) = std::sync::mpsc::channel();
-        let (commands, _requests) = std::sync::mpsc::channel();
+        let (commands, requests) = std::sync::mpsc::channel();
         state.live_mode = true;
         state.bridge_events = Some(incoming);
         state.bridge_commands = Some(commands);
@@ -2503,9 +2513,55 @@ mod host_tests {
         ));
         deliver(
             &mut rt,
-            BridgeEvent::ServerInfo(info, ServerInfoRole::Manager),
+            BridgeEvent::ServerInfo(info.clone(), ServerInfoRole::Manager),
         );
         assert_eq!(rt.state.daemon_action, DaemonAction::Restarted);
+
+        // The new daemon also has to say that the terminals ended.
+        for (result, expected) in [
+            (Ok(()), DaemonAction::Restarted),
+            (Err("left".to_owned()), DaemonAction::Error("left".into())),
+        ] {
+            rt.update(|state, _| request_daemon_restart(state, true));
+            deliver(
+                &mut rt,
+                BridgeEvent::DaemonRestart {
+                    server_id: "server".into(),
+                    result: Ok(()),
+                },
+            );
+            let connection = |status| BridgeEvent::ConnectionChanged(status);
+            deliver(
+                &mut rt,
+                connection(ConnectionStatus::Disconnected {
+                    reason: "restarting".into(),
+                }),
+            );
+            let _ = requests.try_iter().count();
+            deliver(
+                &mut rt,
+                BridgeEvent::ServerInfo(info.clone(), ServerInfoRole::Manager),
+            );
+            deliver(
+                &mut rt,
+                connection(ConnectionStatus::Connected {
+                    endpoint: "test".into(),
+                }),
+            );
+            assert!(requests.try_iter().any(|command| matches!(
+                command, BridgeCommand::ConfirmRestart { server_id } if server_id == "server"
+            )));
+            assert!(rt.state.daemon_action.busy());
+            deliver(
+                &mut rt,
+                BridgeEvent::RestartConfirmed {
+                    server_id: "server".into(),
+                    result,
+                },
+            );
+            assert_eq!(rt.state.daemon_action, expected);
+            assert!(rt.state.restart_deadline.is_none());
+        }
 
         rt.update(|state, _| request_daemon_restart(state, false));
         deliver(

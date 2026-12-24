@@ -510,7 +510,7 @@ async fn wait_for_replacement(
     server_id: &str,
     previous: WorkerInstance<'_>,
     expected_version: Option<&str>,
-) -> Result<(), String> {
+) -> Result<DaemonGetStatusResponsePayload, String> {
     time::timeout(Duration::from_secs(600), async {
         loop {
             time::sleep(Duration::from_millis(250)).await;
@@ -542,7 +542,7 @@ async fn wait_for_replacement(
                         ));
                     }
                 }
-                return Ok(());
+                return Ok(worker);
             }
         }
     })
@@ -576,15 +576,60 @@ pub(super) async fn restart_host(
     // The daemon restarts, so the connection is not returned to the idle pool.
     drop(client);
     if let Some(previous) = previous {
-        wait_for_replacement(
+        let worker = wait_for_replacement(
             connector,
             server_id,
             WorkerInstance::from_status(&previous),
             None,
         )
         .await?;
+        if kill_terminals {
+            confirm_terminals_closed(connector.lang.get(), &worker)?;
+        }
     }
     Ok(())
+}
+
+/// The rest of a restart that closed the terminals of the host the window is connected to.
+pub(super) async fn confirm_restart(
+    connector: &ComposerConnector,
+    server_id: &str,
+) -> Result<(), String> {
+    let mut client = host_client(connector, server_id).await?;
+    let worker = status(&connector.lang, &mut client).await?;
+    client.completed();
+    confirm_terminals_closed(connector.lang.get(), &worker)
+}
+
+/// Upstream `restartDaemonFromSettings`: the replacement also reports every terminal process
+/// that may still run.
+fn confirm_terminals_closed(
+    lang: Lang,
+    worker: &DaemonGetStatusResponsePayload,
+) -> Result<(), String> {
+    let left: Vec<String> = worker
+        .terminal_cleanup_unconfirmed
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            format!(
+                "pid {} ({}): {}",
+                entry["pid"],
+                entry["role"].as_str().unwrap_or_default(),
+                entry["detail"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(trf(
+        lang,
+        "デーモンは再起動しましたが、ターミナルが終了したことを確認できませんでした。まだ動いている可能性があります: {0}",
+        &[&left.join(", ")],
+    ))
 }
 
 pub(super) async fn update_host(
@@ -638,6 +683,24 @@ pub(super) async fn update_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_names_the_terminals_that_may_still_run() {
+        let worker = |left: serde_json::Value| {
+            serde_json::from_value::<DaemonGetStatusResponsePayload>(serde_json::json!({
+                "requestId": "r", "serverId": "s", "pid": 1, "nodePath": "", "listen": null,
+                "providers": [], "terminalCleanupUnconfirmed": left,
+            }))
+            .unwrap()
+        };
+        let empty = worker(serde_json::json!([]));
+        assert_eq!(confirm_terminals_closed(Lang::En, &empty), Ok(()));
+        let left = worker(serde_json::json!([
+            {"pid": 42, "role": "terminal", "reason": "still running", "detail": "hung"}
+        ]));
+        let error = confirm_terminals_closed(Lang::En, &left).unwrap_err();
+        assert!(error.ends_with("pid 42 (terminal): hung"), "{error}");
+    }
 
     #[test]
     fn routed_restart_requires_a_new_instance_of_the_selected_host() {

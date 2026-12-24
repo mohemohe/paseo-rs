@@ -908,7 +908,17 @@ impl TerminalSession {
         Some((replay, receiver, backlog))
     }
 
-    #[cfg(any(unix, test))]
+    /// The last screen of a terminal that ended.
+    #[cfg(unix)]
+    pub(super) fn final_screen(&self, scrollback_lines: usize) -> Option<Replay> {
+        let mut state = self.state();
+        let regions = state.scroll_regions;
+        state
+            .exited
+            .then(|| screen::serialize_replay(&mut state.parser, &regions, Some(scrollback_lines)))
+    }
+
+    #[cfg(test)]
     pub(super) fn set_max_backlog(&self, bytes: usize) {
         self.max_backlog.store(bytes, Ordering::Relaxed);
     }

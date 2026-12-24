@@ -336,6 +336,7 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
             "providers",
             "tailscale",
             "extraListeners",
+            "terminalCleanupUnconfirmed",
             "connectedDaemon",
             "note",
         ]) {
@@ -387,6 +388,9 @@ async fn probe(listen: &str, home: &Path, data: &mut Value) -> Result<(), CliErr
             }
             if let Some(listeners) = payload.extra_listeners {
                 data["extraListeners"] = listeners;
+            }
+            if let Some(left) = payload.terminal_cleanup_unconfirmed {
+                data["terminalCleanupUnconfirmed"] = left;
             }
         }
         result => {

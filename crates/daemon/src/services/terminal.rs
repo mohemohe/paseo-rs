@@ -39,7 +39,7 @@ use tokio::sync::{broadcast, watch};
 
 use self::activity::ActivityChange;
 #[cfg(unix)]
-pub use self::host::{close_leftover_terminals, run_terminal_host};
+pub use self::host::{UnconfirmedTerminal, close_leftover_terminals, run_terminal_host};
 use self::screen::Replay;
 pub(crate) use self::session::TerminalSession;
 use self::session::{PtyEvent, SpawnOptions, StreamEvent};
@@ -466,9 +466,26 @@ impl TerminalService {
                 session.release().await;
             } else {
                 session.kill_and_wait().await;
+                #[cfg(unix)]
+                if !session.has_exited()
+                    && let Some(home) = self.inner.home.get()
+                {
+                    host::mark_closing(home, &session.id);
+                }
             }
         }))
         .await;
+    }
+
+    /// The terminals a stop or a restart asked to end that may still run.
+    #[cfg(unix)]
+    pub(crate) async fn unconfirmed(&self) -> Vec<UnconfirmedTerminal> {
+        let Some(home) = self.inner.home.get().cloned() else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || host::unconfirmed(&home))
+            .await
+            .unwrap_or_default()
     }
 }
 

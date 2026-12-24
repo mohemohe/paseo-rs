@@ -915,6 +915,7 @@ static EN: &[(&str, &str)] = &[
     ("デーモンの起動に失敗しました: {0}", "daemon startup failed: {0}"),
     ("デーモンの起動に失敗しました（ブリッジスレッド）: {0}", "daemon startup failed: bridge thread: {0}"),
     ("デーモンの起動に失敗しました（ブリッジランタイム）: {0}", "daemon startup failed: bridge runtime: {0}"),
+    ("デーモンは再起動しましたが、ターミナルが終了したことを確認できませんでした。まだ動いている可能性があります: {0}", "The daemon restarted, but closing its terminals was not confirmed; these processes may still be running: {0}"),
     ("デーモンへのリクエストが拒否されました: {0}", "daemon request rejected: {0}"),
     ("デーモンへのリクエストに失敗しました", "Daemon request failed"),
     ("デーモンを {0} に更新しました", "Daemon updated to {0}"),

@@ -407,6 +407,43 @@ async fn worker_status(
     }
 }
 
+/// Fails with what the daemon or this process could not confirm gone.
+fn confirm_terminal_cleanup(
+    unconfirmed: Option<&serde_json::Value>,
+    global: &GlobalOptions,
+) -> Result<(), CliError> {
+    let Some(unconfirmed) = unconfirmed
+        .and_then(serde_json::Value::as_array)
+        .filter(|entries| !entries.is_empty())
+    else {
+        return Ok(());
+    };
+    let details = unconfirmed
+        .iter()
+        .map(|entry| {
+            format!(
+                "  pid {} ({}): {} ({})",
+                entry["pid"],
+                entry["role"].as_str().unwrap_or_default(),
+                entry["reason"].as_str().unwrap_or_default(),
+                entry["detail"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let error = CliError::new(
+        "TERMINAL_CLEANUP_NOT_CONFIRMED",
+        format!(
+            "Terminal cleanup was not confirmed.\nThese processes may still be running:\n{details}\nTheir record is kept; the next `paseo daemon stop` retries the cleanup."
+        ),
+    );
+    Err(if global.json {
+        error.with_details(details)
+    } else {
+        error
+    })
+}
+
 pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let target = select_daemon_target(global, false)?;
     let limit = timeout(args, "timeout")?;
@@ -518,35 +555,10 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
                             last = format!("Error: {}", supervisor_changed(home));
                             return Err(unconfirmed(acknowledged, &last));
                         }
-                    } else if kill_terminals
-                        && let Some(serde_json::Value::Array(unconfirmed)) =
-                            &current.terminal_cleanup_unconfirmed
-                        && !unconfirmed.is_empty()
-                    {
-                        let details = unconfirmed
-                            .iter()
-                            .map(|entry| {
-                                format!(
-                                    "  pid {} ({}): {} ({})",
-                                    entry["pid"],
-                                    entry["role"].as_str().unwrap_or_default(),
-                                    entry["reason"].as_str().unwrap_or_default(),
-                                    entry["detail"].as_str().unwrap_or_default(),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let error = CliError::new(
-                            "TERMINAL_CLEANUP_NOT_CONFIRMED",
-                            format!(
-                                "Terminal cleanup was not confirmed.\nThese processes may still be running:\n{details}\nTheir record is kept; the next `paseo daemon stop` retries the cleanup."
-                            ),
-                        );
-                        return Err(if global.json {
-                            error.with_details(details)
-                        } else {
-                            error
-                        });
+                    }
+                    if kill_terminals {
+                        let unconfirmed = current.terminal_cleanup_unconfirmed.as_ref();
+                        confirm_terminal_cleanup(unconfirmed, global)?;
                     }
                     return Ok((previous.pid, current.pid));
                 }
@@ -758,8 +770,11 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
     #[cfg(unix)]
     if !keep_terminals {
         let home = home.clone();
-        let _ = tokio::task::spawn_blocking(move || paseo_daemon::close_leftover_terminals(&home))
-            .await;
+        let unconfirmed =
+            tokio::task::spawn_blocking(move || paseo_daemon::close_leftover_terminals(&home))
+                .await
+                .unwrap_or_default();
+        confirm_terminal_cleanup(Some(&json!(unconfirmed)), global)?;
     }
     let action = if lock.is_some() {
         "stopped"

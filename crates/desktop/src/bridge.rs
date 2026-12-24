@@ -817,6 +817,10 @@ pub enum BridgeCommand {
         kill_terminals: bool,
         server_id: String,
     },
+    /// Asks the restarted host whether every terminal ended.
+    ConfirmRestart {
+        server_id: String,
+    },
     UpdateDaemon {
         server_id: String,
     },
@@ -1530,6 +1534,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("RestartDaemon")
                 .field("server_id", server_id)
                 .finish(),
+            Self::ConfirmRestart { .. } => formatter.write_str("ConfirmRestart"),
             Self::UpdateDaemon { .. } => formatter.write_str("UpdateDaemon"),
             Self::SetHostDaemonConfig { .. } => formatter.write_str("SetHostDaemonConfig"),
             Self::SetHostDaemonPassword { .. } => formatter.write_str("SetHostDaemonPassword"),
@@ -2991,6 +2996,10 @@ pub enum BridgeEvent {
         home: PathBuf,
     },
     DaemonRestart {
+        server_id: String,
+        result: Result<(), String>,
+    },
+    RestartConfirmed {
         server_id: String,
         result: Result<(), String>,
     },
@@ -6417,6 +6426,7 @@ fn drain_disconnected_commands(
             }
             Ok(
                 command @ (BridgeCommand::RestartDaemon { .. }
+                | BridgeCommand::ConfirmRestart { .. }
                 | BridgeCommand::UpdateDaemon { .. }
                 | BridgeCommand::HostProjectRename { .. }
                 | BridgeCommand::HostProjectInspect { .. }
@@ -6448,6 +6458,10 @@ fn drain_disconnected_commands(
                 let message = tr(lang, "デーモンに接続されていません").to_owned();
                 let event = match command {
                     BridgeCommand::RestartDaemon { server_id, .. } => BridgeEvent::DaemonRestart {
+                        server_id,
+                        result: Err(message),
+                    },
+                    BridgeCommand::ConfirmRestart { server_id } => BridgeEvent::RestartConfirmed {
                         server_id,
                         result: Err(message),
                     },
@@ -9083,7 +9097,7 @@ async fn run_connected(
                                     let result = restart_host(&checkout_connector, &server_id, kill_terminals).await;
                                     emit(events, waker, BridgeEvent::DaemonRestart { server_id, result });
                                 }
-                                Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
+                                Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. } | BridgeCommand::ConfirmRestart { .. }
                                     | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectInspect { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
@@ -9102,6 +9116,10 @@ async fn run_connected(
                                             BridgeCommand::RestartDaemon { server_id, kill_terminals } => {
                                                 let result = restart_host(&connector, &server_id, kill_terminals).await;
                                                 BridgeEvent::DaemonRestart { server_id, result }
+                                            }
+                                            BridgeCommand::ConfirmRestart { server_id } => {
+                                                let result = host_settings::confirm_restart(&connector, &server_id).await;
+                                                BridgeEvent::RestartConfirmed { server_id, result }
                                             }
                                             BridgeCommand::UpdateDaemon { server_id } => {
                                                 let result = update_host(&connector, &server_id, |phase| {
