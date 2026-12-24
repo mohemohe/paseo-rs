@@ -23,6 +23,8 @@ pub use integrations::{
 };
 pub use paseo_core::agent_hooks::AgentHookFiles;
 pub use services::browser::{BrowserExecutionContext, BrowserToolsBroker};
+#[cfg(unix)]
+pub use services::terminal::{close_leftover_terminals, run_terminal_host};
 pub use transport::{
     DaemonConfig, DaemonError, DaemonHandle, DaemonLaunchOptions, start_daemon,
     start_daemon_with_hello_timeout, start_daemon_with_integrations,

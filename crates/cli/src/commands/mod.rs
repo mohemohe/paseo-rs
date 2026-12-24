@@ -20,11 +20,13 @@ mod plugin_update;
 pub mod project;
 pub mod provider;
 pub mod schedule;
+#[cfg(unix)]
+pub mod terminal_host;
 pub mod usage;
 pub mod workspace;
 
 pub fn root_command() -> Command {
-    Command::new("paseo-rs")
+    let command = Command::new("paseo-rs")
         .color(clap::ColorChoice::Never)
         .version(env!("CARGO_PKG_VERSION"))
         .about("Native Rust Paseo MVP command line")
@@ -95,7 +97,10 @@ pub fn root_command() -> Command {
         .subcommand(usage::command())
         .subcommand(plugin::command())
         .subcommand(project::command())
-        .subcommand(workspace::command())
+        .subcommand(workspace::command());
+    #[cfg(unix)]
+    let command = command.subcommand(terminal_host::command());
+    command
 }
 
 pub async fn daemon_request(

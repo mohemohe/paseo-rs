@@ -1,16 +1,20 @@
 //! Workspace terminals: the daemon-wide manager (upstream `terminal-manager.ts`) and the
 //! per-connection wire handlers (upstream `terminal-session-controller.ts`).
 //!
-//! Terminals run in the daemon process and end with it; they do not survive a restart.
+//! On Unix each terminal runs in a process of its own (see [`host`]) and survives a restart of
+//! the daemon. Without the command that runs those, and on Windows, terminals run in the daemon
+//! process and end with it.
 
 pub(crate) mod activity;
+#[cfg(unix)]
+mod host;
 mod screen;
 mod session;
 pub(crate) mod shell;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -34,9 +38,11 @@ use paseo_protocol::{
 use tokio::sync::{broadcast, watch};
 
 use self::activity::ActivityChange;
+#[cfg(unix)]
+pub use self::host::{close_leftover_terminals, run_terminal_host};
 use self::screen::Replay;
 pub(crate) use self::session::TerminalSession;
-use self::session::{SpawnOptions, StreamEvent};
+use self::session::{PtyEvent, SpawnOptions, StreamEvent};
 use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
 use crate::services::plugin::lifecycle;
 use crate::services::workspace::WorkspaceService;
@@ -67,6 +73,8 @@ struct Inner {
     host: OnceLock<Arc<shell::Host>>,
     /// The daemon's home, by which its plugins are found.
     home: OnceLock<PathBuf>,
+    /// The next shutdown leaves the terminals to the next daemon.
+    keep: AtomicBool,
     /// What terminals below a directory start with, such as a worktree's `PASEO_*` variables.
     directory_env: Mutex<HashMap<PathBuf, BTreeMap<String, String>>>,
     /// The terminal lists that connections without owned subscriptions follow.
@@ -104,6 +112,7 @@ impl Default for TerminalService {
                 activity: broadcast::channel(256).0,
                 host: OnceLock::new(),
                 home: OnceLock::new(),
+                keep: AtomicBool::new(false),
                 directory_env: Mutex::default(),
                 legacy_directories: Mutex::default(),
             }),
@@ -131,6 +140,11 @@ pub(crate) struct CreateTerminal {
 
 fn lock(sessions: &Mutex<Vec<Arc<TerminalSession>>>) -> MutexGuard<'_, Vec<Arc<TerminalSession>>> {
     sessions.lock().expect("terminal sessions poisoned")
+}
+
+/// Whether terminals run in processes that outlive the daemon.
+pub(crate) fn survive_restart() -> bool {
+    cfg!(unix) && shell::bundled_cli().is_some()
 }
 
 impl TerminalService {
@@ -263,15 +277,48 @@ impl TerminalService {
             extra_env: request.extra_env,
             remove_env: request.remove_env,
             host: self.inner.host.get().cloned(),
+            #[cfg(unix)]
+            program: self
+                .inner
+                .home
+                .get()
+                .and_then(|home| Some(host::Program::new(shell::bundled_cli()?, home))),
             activity: self.inner.activity.clone(),
         };
         let (session, events) =
             tokio::task::spawn_blocking(move || TerminalSession::spawn(options))
                 .await
                 .map_err(|error| error.to_string())??;
-        self.sessions().push(Arc::clone(&session));
+        self.run(&session, events);
+        Ok(session)
+    }
+
+    /// Takes back the terminals an earlier daemon of this home left running.
+    #[cfg(unix)]
+    pub(crate) async fn adopt(&self) {
+        let Some(home) = self.inner.home.get().cloned() else {
+            return;
+        };
+        let connections = tokio::task::spawn_blocking(move || host::surviving(&home))
+            .await
+            .unwrap_or_default();
+        for connection in connections {
+            match TerminalSession::connect(connection, None, self.inner.activity.clone()) {
+                Ok((session, events)) => self.run(&session, events),
+                Err(error) => tracing::warn!(%error, "Cannot take back a running terminal"),
+            }
+        }
+    }
+
+    /// Lists the terminal until its program ends.
+    fn run(
+        &self,
+        session: &Arc<TerminalSession>,
+        events: tokio::sync::mpsc::UnboundedReceiver<PtyEvent>,
+    ) {
+        self.sessions().push(Arc::clone(session));
         let inner = Arc::downgrade(&self.inner);
-        let running = Arc::clone(&session);
+        let running = Arc::clone(session);
         tokio::spawn(async move {
             let titles = inner.clone();
             let cwd = running.cwd.clone();
@@ -287,11 +334,12 @@ impl TerminalService {
                 lock(&inner.sessions).retain(|session| session.id != running.id);
                 let _ = inner.changes.send(running.cwd.clone());
             }
-            running.clear_activity();
+            if !running.is_released() {
+                running.clear_activity();
+            }
             running.finish();
         });
         self.notify(&session.cwd);
-        Ok(session)
     }
 
     /// Lets plugins change the environment or put the program behind a wrap.
@@ -404,11 +452,23 @@ impl TerminalService {
             .await;
     }
 
-    /// Daemon shutdown ends every terminal.
-    pub(crate) async fn kill_all(&self) {
+    /// Says whether the shutdown that follows leaves the terminals running.
+    pub(crate) fn keep_on_shutdown(&self, keep: bool) {
+        self.inner.keep.store(keep, Ordering::SeqCst);
+    }
+
+    /// Daemon shutdown ends every terminal, or leaves it to the next daemon when asked to.
+    pub(crate) async fn shut_down(&self) {
+        let keep = self.inner.keep.load(Ordering::SeqCst);
         let sessions = self.all();
-        futures_util::future::join_all(sessions.iter().map(|session| session.kill_and_wait()))
-            .await;
+        futures_util::future::join_all(sessions.iter().map(|session| async move {
+            if keep {
+                session.release().await;
+            } else {
+                session.kill_and_wait().await;
+            }
+        }))
+        .await;
     }
 }
 
@@ -1386,10 +1446,12 @@ mod tests {
                 extra_env: Vec::new(),
                 remove_env: Vec::new(),
                 host: None,
+                #[cfg(unix)]
+                program: None,
                 activity: broadcast::channel(1).0,
             })
             .unwrap();
-            session.set_max_backlog_for_test(4);
+            session.set_max_backlog(4);
             let mut attached = session.attach(None).unwrap();
             let runner = Arc::clone(&session);
             let task = tokio::spawn(async move {
@@ -1405,7 +1467,7 @@ mod tests {
                 .expect("should resync after overflow");
             let text = String::from_utf8_lossy(&replay.data);
             assert!(text.contains("line1") || text.contains("line2"), "{text:?}");
-            session.set_max_backlog_for_test(1024 * 1024);
+            session.set_max_backlog(1024 * 1024);
             session.kill_and_wait().await;
             let _ = task.await;
             // Channel stays valid and receives subsequent events or closes cleanly.

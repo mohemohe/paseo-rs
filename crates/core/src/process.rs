@@ -45,6 +45,13 @@ pub fn signal_process_group(pgid: u32, force: bool) -> io::Result<bool> {
     }
 }
 
+/// Leaves the session of the process that started this one, and with it its terminal and group.
+#[cfg(unix)]
+pub fn start_session() -> io::Result<()> {
+    rustix::process::setsid()?;
+    Ok(())
+}
+
 /// Permission denied still indicates a live process.
 pub fn process_exists(pid: u32) -> bool {
     use crate::{NativePidLockSystem, PidLockSystem};

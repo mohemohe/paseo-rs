@@ -15,6 +15,11 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
+    #[cfg(unix)]
+    pub(super) fn restored(current: Option<TerminalActivity>) -> Self {
+        Self { current }
+    }
+
     pub(super) fn current(&self) -> Option<&TerminalActivity> {
         self.current.as_ref()
     }

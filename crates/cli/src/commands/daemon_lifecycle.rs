@@ -754,6 +754,13 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
         }
         release_pid_lock(&home, Some(record.pid), Some(&record.started_at));
     }
+    // A daemon that was killed, or told to keep them, left its terminals to nobody.
+    #[cfg(unix)]
+    if !keep_terminals {
+        let home = home.clone();
+        let _ = tokio::task::spawn_blocking(move || paseo_daemon::close_leftover_terminals(&home))
+            .await;
+    }
     let action = if lock.is_some() {
         "stopped"
     } else {

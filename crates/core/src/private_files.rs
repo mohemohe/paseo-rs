@@ -42,6 +42,35 @@ pub fn ensure_private_directory(directory_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A directory of this user's own below a directory others can write to, such as the
+/// temporary one. What already has its name is only used when nobody else can get at it.
+#[cfg(unix)]
+pub fn shared_private_directory(root: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let user = rustix::process::getuid().as_raw();
+    let directory = root.join(format!("paseo-rs-{user}"));
+    match fs::DirBuilder::new()
+        .mode(PRIVATE_DIRECTORY_MODE)
+        .create(&directory)
+    {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let metadata = fs::symlink_metadata(&directory)?;
+    if metadata.is_dir()
+        && metadata.uid() == user
+        && metadata.mode() & 0o777 == PRIVATE_DIRECTORY_MODE
+    {
+        Ok(directory)
+    } else {
+        Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{} is not private", directory.display()),
+        ))
+    }
+}
+
 /// Best-effort tighten an existing file to 0600 on Unix.
 pub fn ensure_private_file(file_path: &Path) {
     apply_private_mode(file_path, PRIVATE_FILE_MODE);

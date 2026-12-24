@@ -82,6 +82,10 @@ fn cli_path() -> Option<PathBuf> {
     {
         return std::path::absolute(configured).ok();
     }
+    bundled_cli()
+}
+
+pub(super) fn bundled_cli() -> Option<PathBuf> {
     let cli = std::env::current_exe()
         .ok()?
         .with_file_name(format!("paseo-rs{}", std::env::consts::EXE_SUFFIX));

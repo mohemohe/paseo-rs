@@ -32,6 +32,10 @@ pub fn run() -> ExitCode {
         commands::hooks::run(arguments);
         return ExitCode::SUCCESS;
     }
+    #[cfg(unix)]
+    if let Some(("terminal-host", arguments)) = matches.subcommand() {
+        return commands::terminal_host::run(arguments);
+    }
     let output = match resolve_output(&matches) {
         Ok(output) => output,
         Err(error) => {

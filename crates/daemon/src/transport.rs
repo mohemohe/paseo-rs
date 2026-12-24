@@ -405,6 +405,16 @@ impl DaemonHandle {
             .expect("wait_for matched a restart request")
     }
 
+    /// Makes the shutdown that follows leave the terminals to the next daemon of this home,
+    /// where the platform can (upstream's desktop does so for an update of itself).
+    pub fn keep_terminals(&self) {
+        self.runtime
+            .services
+            .workspace
+            .terminals()
+            .keep_on_shutdown(true);
+    }
+
     pub async fn shutdown(self) -> Result<(), DaemonError> {
         teardown_daemon(Arc::clone(&self.runtime)).await;
         Ok(())
@@ -464,7 +474,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
         .finish_creations(SHUTDOWN_SOCKET_CLOSE_GRACE)
         .await;
 
-    runtime.services.workspace.terminals().kill_all().await;
+    runtime.services.workspace.terminals().shut_down().await;
     runtime.services.workspace.shutdown_scripts().await;
     runtime.services.workspace.tunnels().shutdown().await;
     runtime.services.workspace.shutdown_setups().await;
@@ -787,6 +797,8 @@ async fn start_daemon_internal(
         .configure_attention(acquisition.server_id.clone(), services.push.clone());
     services.plugin.attach_services(Arc::downgrade(&services));
     services.follow_terminal_activity();
+    #[cfg(unix)]
+    services.workspace.terminals().adopt().await;
     // Claim every restored queue before advertising readiness. No provider is launched
     // until we know the pid lock update succeeded.
     let recovery = match services.agent.prepare_queue_recovery().await {
@@ -1417,6 +1429,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 // Workspace terminals (upstream websocket-server.ts terminal features).
                 ("terminalCollection".to_owned(), Value::Bool(true)),
                 ("workspaceTerminals".to_owned(), Value::Bool(true)),
+                (
+                    "terminalsSurviveRestart".to_owned(),
+                    Value::Bool(crate::services::terminal::survive_restart()),
+                ),
                 ("terminal-restore-modes".to_owned(), Value::Bool(true)),
                 ("terminal-input-mode-replay".to_owned(), Value::Bool(true)),
                 ("terminal-size-ownership".to_owned(), Value::Bool(true)),

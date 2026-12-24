@@ -2925,11 +2925,17 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::RestartServer {
-            request_id, reason, ..
+            request_id,
+            reason,
+            kill_terminals,
         } => {
             let Some(client_id) = ctx.client_id.get() else {
                 return;
             };
+            services
+                .workspace
+                .terminals()
+                .keep_on_shutdown(kill_terminals != Some(true));
             ctx.outbound
                 .send_frame(
                     OutboundFrame::restart_ack(RestartRequestedAck {
@@ -3296,6 +3302,10 @@ fn request_handler(
             let Some(client_id) = ctx.client_id.get() else {
                 return;
             };
+            services
+                .workspace
+                .terminals()
+                .keep_on_shutdown(payload.keep_terminals == Some(true));
             ctx.outbound
                 .send_frame(
                     OutboundFrame::shutdown_ack(paseo_protocol::ShutdownRequestedAck {

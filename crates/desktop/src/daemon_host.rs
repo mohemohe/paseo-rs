@@ -44,6 +44,8 @@ pub trait OwnedDaemon: Send + Sync {
     fn wait_restart_request(&self) -> BoxFuture<'_, ()>;
     /// Resolves with the reason when the daemon stops itself because it cannot go on.
     fn wait_fatal(&self) -> BoxFuture<'_, String>;
+    /// Makes the shutdown that follows leave the terminals to the next daemon.
+    fn keep_terminals(&self);
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, Result<(), String>>;
 }
 

@@ -32,6 +32,8 @@ mod permit;
 mod provider_cli;
 mod schedule_cli;
 mod set_password;
+#[cfg(unix)]
+mod terminal_restart;
 mod usage_cli;
 mod workspace_agent;
 mod worktree_cli;

@@ -838,7 +838,7 @@ impl WorkspaceService {
             }
             // A shell can exit with background jobs still in its process group.
             #[cfg(unix)]
-            if let Some(pid) = pid {
+            if let Some(pid) = pid.filter(|_| !session.is_released()) {
                 let _ = Command::new("/bin/kill")
                     .arg("-KILL")
                     .arg(format!("-{pid}"))

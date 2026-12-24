@@ -5763,6 +5763,9 @@ async fn run_bridge(
     }
 
     if let Some(handle) = cache.daemon.owned.take() {
+        if crate::updates::flow::is_replaced() {
+            handle.keep_terminals();
+        }
         let _ = time::timeout(options.daemon_shutdown_timeout, handle.shutdown()).await;
     }
 }

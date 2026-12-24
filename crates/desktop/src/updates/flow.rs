@@ -1,5 +1,6 @@
 //! When to check for, download and install releases, following upstream's updater.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -395,6 +396,15 @@ pub(crate) fn cancelled(state: &mut State) {
     state.update.install_when_ready = false;
 }
 
+/// This app quits for the release that replaces it.
+static REPLACED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app comes back at once as another release, so its daemon leaves the terminals to
+/// the daemon of that one (upstream `keepsTerminalsOnStop`).
+pub(crate) fn is_replaced() -> bool {
+    REPLACED.load(Ordering::SeqCst)
+}
+
 /// Installs the downloaded release, or starts the installed one.
 fn restart(state: &mut State, tx: &mut Tx) {
     match std::mem::take(&mut state.update.stage) {
@@ -408,6 +418,9 @@ fn restart(state: &mut State, tx: &mut Tx) {
         }
         Stage::Installed => {
             state.update.stage = Stage::Installed;
+            if state.live_mode {
+                REPLACED.store(true, Ordering::SeqCst);
+            }
             let installation = state.update.available.as_ref();
             match installation.and_then(|update| update.install.as_ref()) {
                 Some((installation, _)) => installation.relaunch(tx),

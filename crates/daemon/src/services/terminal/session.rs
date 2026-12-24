@@ -12,10 +12,13 @@ use paseo_protocol::{
     TerminalActivity, TerminalActivityState, TerminalDefaultColors, TerminalSizeIntent,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
 use super::activity::{ActivityChange, Tracker};
+#[cfg(unix)]
+use super::host;
 use super::screen::{self, Callbacks, Palette, Replay, ScrollRegionTracker};
 
 /// Upstream `TERMINAL_TITLE_DEBOUNCE_MS`.
@@ -28,10 +31,12 @@ const READ_BUFFER_BYTES: usize = 64 * 1024;
 /// Upstream `killAndWait` defaults.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const FORCE_KILL_GRACE: Duration = Duration::from_secs(1);
+/// How long a terminal in another process may take to end, both graces included.
+pub(super) const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// Upstream `RUNTIME_CONTROL_ENV_KEYS` (`paseo-env.ts`) plus the daemon password, which no
 /// process the daemon starts may inherit.
-const STRIPPED_ENV: &[&str] = &[
+pub(super) const STRIPPED_ENV: &[&str] = &[
     "PASEO_NODE_ENV",
     "PASEO_DESKTOP_MANAGED",
     "PASEO_SUPERVISED",
@@ -57,7 +62,68 @@ pub(crate) struct SpawnOptions {
     pub(crate) extra_env: Vec<(String, String)>,
     pub(crate) remove_env: Vec<String>,
     pub(crate) host: Option<Arc<super::shell::Host>>,
+    /// Runs the terminal in a process that outlives the daemon.
+    #[cfg(unix)]
+    pub(crate) program: Option<host::Program>,
     pub(crate) activity: broadcast::Sender<ActivityChange>,
+}
+
+/// What stays the same for as long as the terminal runs, whichever daemon holds it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Identity {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) cwd: String,
+    pub(super) workspace_id: String,
+    pub(super) created_at: String,
+    pub(super) is_script: bool,
+    pub(super) activity_token: String,
+}
+
+/// A terminal about to start on a PTY of this process.
+pub(super) struct Start {
+    identity: Identity,
+    command: CommandBuilder,
+    rows: u16,
+    cols: u16,
+    palette: Palette,
+    palette_owner: Option<u64>,
+    title: Option<String>,
+}
+
+#[cfg(unix)]
+impl Start {
+    pub(super) fn of(launch: host::Launch) -> Self {
+        let argv = launch.argv.into_iter().map(Into::into).collect();
+        let mut command = CommandBuilder::from_argv(argv);
+        command.env_clear();
+        for (key, value) in launch.env {
+            command.env(key, value);
+        }
+        command.cwd(&launch.identity.cwd);
+        Self {
+            identity: launch.identity,
+            command,
+            rows: launch.rows,
+            cols: launch.cols,
+            palette: Palette::resolve(launch.default_colors.as_ref()),
+            palette_owner: None,
+            title: launch.title,
+        }
+    }
+}
+
+/// Where the program of a terminal runs.
+enum Backend {
+    Pty {
+        input: std::sync::mpsc::Sender<Vec<u8>>,
+        master: Mutex<Box<dyn MasterPty + Send>>,
+        killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    },
+    /// In a host process, which also answers what the program asks its terminal.
+    #[cfg(unix)]
+    Host(host::Controller),
 }
 
 /// What a stream subscriber receives after its replay cut.
@@ -123,9 +189,7 @@ pub(crate) struct TerminalSession {
     activity_changes: broadcast::Sender<ActivityChange>,
     max_backlog: AtomicUsize,
     state: Mutex<State>,
-    input: std::sync::mpsc::Sender<Vec<u8>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    backend: Backend,
     pid: Option<u32>,
     exited: watch::Sender<bool>,
 }
@@ -260,7 +324,8 @@ pub(super) fn humanize_process_title(raw: &str) -> Option<String> {
 }
 
 impl TerminalSession {
-    /// Starts the process on a new PTY. The returned receiver feeds [`Self::run`].
+    /// Starts the terminal, in a host process when there is one to run it. The returned
+    /// receiver feeds [`Self::run`].
     pub(super) fn spawn(
         options: SpawnOptions,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<PtyEvent>), String> {
@@ -297,18 +362,109 @@ impl TerminalSession {
         if let Some(host) = &options.host {
             host.apply(&mut builder, &program, &activity_token);
         }
-
-        let pair = native_pty_system()
-            .openpty(PtySize {
+        let title = options
+            .command
+            .as_deref()
+            .and_then(|command| process_title(command, &options.args));
+        let identity = Identity {
+            id: options.id,
+            name: options.name,
+            cwd: options.cwd,
+            workspace_id: options.workspace_id,
+            created_at: options.created_at,
+            is_script: options.is_script,
+            activity_token,
+        };
+        #[cfg(unix)]
+        if let Some(host) = &options.program {
+            let launch = host::Launch {
+                identity: identity.clone(),
+                argv: std::iter::once(program).chain(options.args).collect(),
+                env: builder
+                    .iter_full_env_as_str()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
                 rows: options.rows,
                 cols: options.cols,
+                default_colors: options.default_colors.clone(),
+                title: title.clone(),
+            };
+            let started = host::launch(host, &launch).and_then(|connection| {
+                Self::connect(
+                    connection,
+                    options.initial_palette_owner,
+                    options.activity.clone(),
+                )
+                .map_err(|error| error.to_string())
+            });
+            match started {
+                Ok(started) => return Ok(started),
+                // Starting it here reports what is wrong with the terminal itself.
+                Err(error) => tracing::warn!(
+                    %error,
+                    "Cannot start a terminal host; the terminal ends with the daemon"
+                ),
+            }
+        }
+        Self::start(
+            Start {
+                identity,
+                command: builder,
+                rows: options.rows,
+                cols: options.cols,
+                palette,
+                palette_owner: options.initial_palette_owner,
+                title,
+            },
+            options.activity,
+        )
+    }
+
+    /// Takes over a terminal that runs in a host process.
+    #[cfg(unix)]
+    pub(super) fn connect(
+        connection: host::Connection,
+        palette_owner: Option<u64>,
+        activity: broadcast::Sender<ActivityChange>,
+    ) -> std::io::Result<(Arc<Self>, mpsc::UnboundedReceiver<PtyEvent>)> {
+        let (stream, state, replay) = connection.into_parts();
+        let (controller, events) = host::Connection::run(stream)?;
+        let session = Self::new(
+            state.identity,
+            Backend::Host(controller),
+            state.pid,
+            (state.rows, state.cols),
+            Palette::resolve(None),
+            palette_owner,
+            activity,
+        );
+        {
+            let mut model = session.state();
+            model.parser.process(&replay);
+            model.scroll_regions.feed(&replay);
+            model.title = state.title;
+            model.manual_title = state.manual_title;
+            model.activity = Tracker::restored(state.activity);
+        }
+        Ok((session, events))
+    }
+
+    /// Starts the program on a new PTY of this process.
+    pub(super) fn start(
+        start: Start,
+        activity: broadcast::Sender<ActivityChange>,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<PtyEvent>), String> {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: start.rows,
+                cols: start.cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
             .map_err(|error| error.to_string())?;
         let mut child = pair
             .slave
-            .spawn_command(builder)
+            .spawn_command(start.command)
             .map_err(|error| error.to_string())?;
         // The master must see EOF once the program and its descendants close the terminal.
         drop(pair.slave);
@@ -373,21 +529,43 @@ impl TerminalSession {
             })
             .map_err(|error| error.to_string())?;
 
-        let title = options
-            .command
-            .as_deref()
-            .and_then(|command| process_title(command, &options.args));
-        let rows = NonZeroU16::new(options.rows).unwrap_or(NonZeroU16::MIN);
-        let cols = NonZeroU16::new(options.cols).unwrap_or(NonZeroU16::MIN);
-        let session = Arc::new(Self {
-            id: options.id,
-            name: options.name,
-            cwd: options.cwd,
-            workspace_id: options.workspace_id,
-            created_at: options.created_at,
-            is_script: options.is_script,
-            activity_token,
-            activity_changes: options.activity,
+        let session = Self::new(
+            start.identity,
+            Backend::Pty {
+                input,
+                master: Mutex::new(pair.master),
+                killer: Mutex::new(killer),
+            },
+            pid,
+            (start.rows, start.cols),
+            start.palette,
+            start.palette_owner,
+            activity,
+        );
+        session.state().title = start.title;
+        Ok((session, receiver))
+    }
+
+    fn new(
+        identity: Identity,
+        backend: Backend,
+        pid: Option<u32>,
+        (rows, cols): (u16, u16),
+        palette: Palette,
+        palette_owner: Option<u64>,
+        activity: broadcast::Sender<ActivityChange>,
+    ) -> Arc<Self> {
+        let rows = NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN);
+        let cols = NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN);
+        Arc::new(Self {
+            id: identity.id,
+            name: identity.name,
+            cwd: identity.cwd,
+            workspace_id: identity.workspace_id,
+            created_at: identity.created_at,
+            is_script: identity.is_script,
+            activity_token: identity.activity_token,
+            activity_changes: activity,
             max_backlog: AtomicUsize::new(DEFAULT_MAX_SUBSCRIBER_BACKLOG),
             state: Mutex::new(State {
                 parser: vt100::Parser::new_with_callbacks(
@@ -398,23 +576,71 @@ impl TerminalSession {
                 ),
                 scroll_regions: ScrollRegionTracker::new(rows.get()),
                 carry: Vec::new(),
-                title,
+                title: None,
                 manual_title: false,
                 exited: false,
                 exit_code: None,
                 subscribers: Vec::new(),
                 next_subscriber: 0,
                 size_owner: None,
-                palette_owner: options.initial_palette_owner,
+                palette_owner,
                 activity: Tracker::default(),
             }),
-            input,
-            master: Mutex::new(pair.master),
-            killer: Mutex::new(killer),
+            backend,
             pid,
             exited: watch::channel(false).0,
-        });
-        Ok((session, receiver))
+        })
+    }
+
+    /// What the next daemon learns about this terminal.
+    #[cfg(unix)]
+    pub(super) fn host_state(&self) -> host::HostState {
+        let state = self.state();
+        let (rows, cols) = state.parser.screen().size();
+        host::HostState {
+            identity: Identity {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                cwd: self.cwd.clone(),
+                workspace_id: self.workspace_id.clone(),
+                created_at: self.created_at.clone(),
+                is_script: self.is_script,
+                activity_token: self.activity_token.clone(),
+            },
+            pid: self.pid,
+            rows: rows.get(),
+            cols: cols.get(),
+            title: state.title.clone(),
+            manual_title: state.manual_title,
+            activity: state.activity.current().cloned(),
+        }
+    }
+
+    /// Keeps what the daemon knows for the next one.
+    #[cfg(unix)]
+    pub(super) fn restore_activity(&self, activity: Option<TerminalActivity>) {
+        self.state().activity = Tracker::restored(activity);
+    }
+
+    /// Ends the hold of this daemon on the terminal. Its program runs on when it lives in a
+    /// host process and ends otherwise.
+    pub(super) async fn release(&self) {
+        #[cfg(unix)]
+        if let Backend::Host(controller) = &self.backend {
+            controller.detach();
+            self.wait_exit(FORCE_KILL_GRACE).await;
+            return;
+        }
+        self.kill_and_wait().await;
+    }
+
+    /// The terminal was left to the next daemon: that it ended here says nothing about it.
+    pub(crate) fn is_released(&self) -> bool {
+        match &self.backend {
+            Backend::Pty { .. } => false,
+            #[cfg(unix)]
+            Backend::Host(controller) => controller.is_detached(),
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -511,8 +737,10 @@ impl TerminalSession {
             });
             (replies, title)
         };
-        if !replies.is_empty() {
-            let _ = self.input.send(replies);
+        if let Backend::Pty { input, .. } = &self.backend
+            && !replies.is_empty()
+        {
+            let _ = input.send(replies);
         }
         title
     }
@@ -566,6 +794,12 @@ impl TerminalSession {
         // Sent under the lock, so changes arrive in the order they happened.
         let mut state = self.state();
         if let Some(previous) = update(&mut state.activity) {
+            #[cfg(unix)]
+            if let Backend::Host(controller) = &self.backend {
+                controller.request(&host::Request::Activity {
+                    activity: state.activity.current().cloned(),
+                });
+            }
             let _ = self.activity_changes.send(ActivityChange {
                 terminal_id: self.id.clone(),
                 name: self.name.clone(),
@@ -594,6 +828,12 @@ impl TerminalSession {
             return false;
         }
         state.title = Some(title.to_owned());
+        #[cfg(unix)]
+        if let Backend::Host(controller) = &self.backend {
+            controller.request(&host::Request::Title {
+                title: title.to_owned(),
+            });
+        }
         true
     }
 
@@ -668,8 +908,8 @@ impl TerminalSession {
         Some((replay, receiver, backlog))
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_max_backlog_for_test(&self, bytes: usize) {
+    #[cfg(any(unix, test))]
+    pub(super) fn set_max_backlog(&self, bytes: usize) {
         self.max_backlog.store(bytes, Ordering::Relaxed);
     }
 
@@ -708,7 +948,13 @@ impl TerminalSession {
         if matches!(data, b"\x03" | b"\x1b") {
             self.update_activity(Tracker::interrupt);
         }
-        let _ = self.input.send(data.to_vec());
+        match &self.backend {
+            Backend::Pty { input, .. } => {
+                let _ = input.send(data.to_vec());
+            }
+            #[cfg(unix)]
+            Backend::Host(controller) => controller.input(data),
+        }
     }
 
     /// Upstream `applyTerminalSize`: `claim` (also an absent intent) takes the size, an
@@ -741,16 +987,24 @@ impl TerminalSession {
         }
         state.parser.set_size(rows, cols);
         state.scroll_regions.set_size(rows.get());
-        let _ = self
-            .master
-            .lock()
-            .expect("terminal pty poisoned")
-            .resize(PtySize {
+        match &self.backend {
+            Backend::Pty { master, .. } => {
+                let _ = master
+                    .lock()
+                    .expect("terminal pty poisoned")
+                    .resize(PtySize {
+                        rows: rows.get(),
+                        cols: cols.get(),
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+            }
+            #[cfg(unix)]
+            Backend::Host(controller) => controller.request(&host::Request::Resize {
                 rows: rows.get(),
                 cols: cols.get(),
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+            }),
+        }
         true
     }
 
@@ -773,6 +1027,12 @@ impl TerminalSession {
             TerminalSizeIntent::Claim => state.palette_owner = Some(owner),
         }
         state.parser.callbacks_mut().palette = Palette::resolve(Some(colors));
+        #[cfg(unix)]
+        if let Backend::Host(controller) = &self.backend {
+            controller.request(&host::Request::Palette {
+                colors: colors.clone(),
+            });
+        }
         true
     }
 
@@ -805,14 +1065,24 @@ impl TerminalSession {
     /// Hangs up the terminal (node-pty's `kill`), then force-kills a program that ignores
     /// it, and waits for the session to finish (upstream `killAndWait`).
     pub(crate) async fn kill_and_wait(&self) {
-        if self.has_exited() {
+        if self.has_exited() || self.is_released() {
             return;
         }
+        let killer = match &self.backend {
+            Backend::Pty { killer, .. } => killer,
+            // The host does the same with its own child.
+            #[cfg(unix)]
+            Backend::Host(controller) => {
+                controller.request(&host::Request::Kill);
+                self.wait_exit(KILL_WAIT).await;
+                return;
+            }
+        };
         if let Some(pid) = self.pid {
             #[cfg(unix)]
             let _ = paseo_core::process::signal_process_group(pid, false);
         }
-        let _ = self.killer.lock().expect("terminal killer poisoned").kill();
+        let _ = killer.lock().expect("terminal killer poisoned").kill();
         if self.wait_exit(KILL_GRACE).await {
             return;
         }

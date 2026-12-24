@@ -128,39 +128,6 @@ fn remote_shutdown_acknowledged_before_exit() {
     }
 }
 
-#[test]
-fn stop_keep_terminals_rejects_daemon_without_capability() {
-    let home = Home::new();
-    let (pid, _) = home.start();
-    let output = home.run(&["stop", "--keep-terminals", "--json"]);
-    assert!(!output.status.success(), "{output:?}");
-    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(
-        error["error"]["code"], "TERMINALS_KEEP_UNSUPPORTED",
-        "{error}"
-    );
-    let message = error["error"]["message"].as_str().unwrap();
-    assert!(
-        message.starts_with(&format!(
-            "The daemon at home {} (v",
-            home.0.path().display()
-        )),
-        "{message}"
-    );
-    assert!(
-        message.ends_with(
-            " closes terminals when it stops. Update it first, or run `paseo daemon stop` to stop it and close them."
-        ),
-        "{message}"
-    );
-    assert!(
-        process_exists(pid),
-        "daemon must remain running after rejection"
-    );
-    assert_eq!(home.json(&["stop"])["action"], "stopped");
-    assert!(!process_exists(pid));
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn stop_keep_terminals_requests_shutdown_only_when_capable() {
