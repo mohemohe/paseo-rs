@@ -30,6 +30,7 @@ paseo-core = { version = "0.1.0", path = "../core" }
 paseo-plugin-compiler = { version = "0.1.0", path = "../plugin-compiler" }
 paseo-plugin-runtime = { version = "0.1.0", path = "../plugin-runtime" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
+paseo-relay = { version = "0.1.0", path = "../relay" }
 portable-pty = { workspace = true }
 pulldown-cmark = { workspace = true }
 regex = { workspace = true }

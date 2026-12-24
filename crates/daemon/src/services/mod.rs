@@ -142,6 +142,16 @@ impl DaemonServices {
         paseo_core::auth::tokens_equal(&self.launch.local_credential, token)
     }
 
+    /// The link that pairs a client with this daemon. `None` while the relay is off.
+    pub(crate) fn pairing_offer(&self) -> Result<Option<String>, String> {
+        let Some(relay) = self.daemon_config.relay().filter(|relay| relay.enabled) else {
+            return Ok(None);
+        };
+        let key = self.password.access.keys.public_key_b64();
+        let offer = relay.offer(self.server_info().server_id.as_str(), key)?;
+        Ok(Some(offer.link(&relay.app_base_url)))
+    }
+
     pub(crate) fn launch_options(&self) -> &crate::DaemonLaunchOptions {
         &self.launch.options
     }

@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::router::SessionContext;
 use crate::services::access;
+use crate::services::clients::Peer;
 use crate::services::password::AuthMethod;
 
 pub(crate) type Metadata = Map<String, Value>;
@@ -200,9 +201,16 @@ impl Caller {
             Some(AuthMethod::LocalCredential) => {
                 caller.origin.transport = Some("local_ipc".to_owned());
             }
-            _ => {}
+            _ => return caller.connected_from(ctx.peer),
         }
         caller
+    }
+
+    pub(crate) fn connected_from(mut self, peer: Peer) -> Self {
+        if peer == Peer::Relay {
+            self.origin.transport = Some("relay".to_owned());
+        }
+        self
     }
 
     pub(crate) fn in_session(mut self, id: &str) -> Self {

@@ -5,21 +5,20 @@ use std::process::Stdio;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use paseo_relay::Io;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdout, Command};
+use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 #[cfg(test)]
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use crate::{ClientError, DaemonEndpoint, DaemonTransport, ssh_tunnel_args};
 
-pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Stream for T {}
-pub(crate) type DaemonWebSocket = WebSocketStream<Box<dyn Stream>>;
+pub(crate) type DaemonWebSocket = paseo_relay::Socket<paseo_relay::WebSocket>;
 
 // Tie kill_on_drop to the WebSocket lifetime, including cancellation during upgrade.
 struct SshOutput {
@@ -77,7 +76,7 @@ pub(crate) async fn open(
     config: WebSocketConfig,
 ) -> Result<DaemonWebSocket, ClientError> {
     let mut stderr = None;
-    let (request, stream): (_, Box<dyn Stream>) = match &endpoint.transport {
+    let (request, stream): (_, Box<dyn Io>) = match &endpoint.transport {
         DaemonTransport::Tcp {
             authority,
             path,
@@ -170,9 +169,19 @@ pub(crate) async fn open(
                 )),
             )
         }
+        DaemonTransport::Relay(offer) => {
+            // The relay learns nothing but the route. The daemon gets the password in the hello.
+            let socket =
+                paseo_relay::dial(&offer.client_url(), identity.tls_config.clone(), config)
+                    .await
+                    .map_err(ClientError::connect)?;
+            return DaemonWebSocket::connect(socket, &offer.daemon_public_key_b64)
+                .await
+                .map_err(|error| ClientError::connect(error.to_string()));
+        }
     };
     match client_async_with_config(request, stream, Some(config)).await {
-        Ok((socket, _)) => Ok(socket),
+        Ok((socket, _)) => Ok(DaemonWebSocket::plain(socket)),
         Err(error) => {
             let mut message = format!("cannot connect to daemon: {error}");
             if let Some(stderr) = stderr

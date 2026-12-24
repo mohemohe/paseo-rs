@@ -29,7 +29,7 @@ impl Drop for Home {
 impl Home {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let config = json!({"version":1,"daemon":{"listen":"127.0.0.1:0"},
+        let config = json!({"version":1,"daemon":{"listen":"127.0.0.1:0","relay":{"enabled":false}},
             "agents":{"providers":{"claude":{"enabled":false,"command":[home.path().join("missing-claude")]}}}});
         std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
         Self {

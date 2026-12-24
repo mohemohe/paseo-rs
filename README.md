@@ -17,7 +17,7 @@ The MVP vertical slice for macOS contains:
 - multi-provider support matching upstream Paseo defaults (`claude`, `codex`, `copilot`, `opencode`, `pi`, `omp` disabled by default, `antigravity`, `muse`), opt-in bundled ACP providers (`fx`, `goose`, `hermes`, `hoplite`), adding/removing catalog ACP providers via Settings → プロバイダー, and custom providers via `config.json` or `paseo-rs provider add` / `paseo-rs provider remove`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugins that register a provider or a usage source, or use Node.js built-ins or the Node-side SDK run in an embedded Node-compatible host. Plugin RPCs support subscriptions and binary results and events; the host API covers the upstream lifecycle hooks, settings, providers, usage sources, tunnel providers, React hooks and components, React Native primitives, React Query `useMutation`, AbortController/AbortSignal, and a broad Zod subset. `paseo-harness` and the upstream bundled server plugins compile and load.
 
-Not implemented: computed dynamic imports, full React/React Native parity, relay/Hub/pairing, E2EE, daemon-side TLS, and Windows named pipes.
+Not implemented: computed dynamic imports, full React/React Native parity, Hub, daemon-side TLS, and Windows named pipes.
 
 ## Dependency pins
 
@@ -81,7 +81,9 @@ Use `target/debug/paseo-rs daemon set-password` to protect the selected home, or
 
 A password turns access control on, and clearing it does not turn access control off. `target/debug/paseo-rs access` manages who may connect: `access enable` and `access disable` switch access control, `access invite --account <name>` creates a single-use invitation for a new person, `access invite --add-device <accountId>` invites one more device, and `access ls` and `access revoke <id>` list and revoke accounts, devices and invitations. An invited client connects once with `tcp://host:port?invite=<token>`; from then on the key in `<home>/client-keypair.json` signs it in. The command also works while the daemon is stopped. Settings → Devices in the desktop app does the same for the connected host, and when a host refuses the desktop app it asks for the password or an invitation link.
 
-Direct TCP connections are unencrypted and the daemon does not throttle password attempts. For remote access, keep the listener on loopback and use SSH, for example `target/debug/paseo-rs --host 'ssh://user@host?daemonPort=6768' daemon status`.
+Clients elsewhere can reach the daemon through a relay, which forwards end-to-end encrypted traffic it cannot read. `paseo-rs daemon pair --relay` turns `daemon.relay.enabled` on and prints a QR code, a pairing link and a `relay://` address. `--host` and the host form of the desktop accept both. The relay is `relay.paseo.sh:443` unless `daemon.relay.endpoint` names another. New homes start with the relay off; a `config.json` without the setting means on, as in upstream. Treat the link like a password: anyone with it can connect to a daemon without access control.
+
+Direct TCP connections are unencrypted and the daemon does not throttle password attempts. For remote access, keep the listener on loopback and pair over the relay, or use SSH, for example `target/debug/paseo-rs --host 'ssh://user@host?daemonPort=6768' daemon status`.
 
 To run in the background, use `target/debug/paseo-rs daemon start`. It appends output to `<home>/daemon.log` and waits up to 600 seconds for the child to publish its listener. Managed launches use `daemon.listen` or `127.0.0.1:6767` and ignore `PASEO_LISTEN` and `PORT`.
 
@@ -227,6 +229,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 
 - `daemon start [--timeout <seconds>]`, `daemon stop [--timeout <seconds>] [--force] [--kill-timeout <seconds>]`
 - `daemon run`, `daemon restart [--timeout <seconds>]`, `daemon status`
+- `daemon pair [--relay]`
 - `daemon set-password [--remove]` (local home only, rejects `--host`)
 - `access status|enable|disable|require-relay-invites|ls`, `access invite (--account <name> [--role collaborator|owner] | --add-device <accountId>) [--expires <duration>]`, `access revoke <id>`
 - `daemon config get [path]`, `daemon config set <path> <value> [--string]`, `daemon config unset <path>`, `daemon reload`

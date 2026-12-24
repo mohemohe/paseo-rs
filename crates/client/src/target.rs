@@ -283,6 +283,8 @@ pub enum DaemonTransport {
         ssh_port: Option<u16>,
         daemon_port: u16,
     },
+    /// End-to-end encrypted WebSocket over the relay of a pairing link.
+    Relay(Box<paseo_relay::Offer>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -301,6 +303,7 @@ impl fmt::Debug for DaemonTransport {
             Self::Tcp { .. } => "Tcp",
             Self::Unix { .. } => "Unix",
             Self::Ssh { .. } => "Ssh",
+            Self::Relay(_) => "Relay",
         })
     }
 }
@@ -387,7 +390,16 @@ fn parse_authority(raw: &str) -> Result<(String, Option<u16>), TargetError> {
     Ok((host.to_owned(), port))
 }
 
-/// Parse a direct daemon target without resolving DNS or opening a connection.
+/// A daemon target as others may see it: without credentials, or what else a pairing link holds.
+pub fn describe_target(target: &str) -> String {
+    match paseo_relay::Offer::parse(target) {
+        Some(Ok((offer, _))) => offer.description(),
+        Some(Err(_)) => "<invalid endpoint>".to_owned(),
+        None => target.split('?').next().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Parse a daemon target without resolving DNS or opening a connection.
 pub fn parse_daemon_endpoint(input: &str) -> Result<DaemonEndpoint, TargetError> {
     parse_endpoint_with_home(input, user_home)
 }
@@ -399,6 +411,15 @@ fn parse_endpoint_with_home(
     let input = input.trim();
     if input.contains(['\0', '\r', '\n']) {
         return Err(invalid_endpoint());
+    }
+    if let Some(offer) = paseo_relay::Offer::parse(input) {
+        let (mut offer, password) = offer.map_err(|_| invalid_endpoint())?;
+        return Ok(DaemonEndpoint {
+            invite: offer.invite.take(),
+            transport: DaemonTransport::Relay(Box::new(offer)),
+            password,
+            local: false,
+        });
     }
     if input.starts_with('/') || input.starts_with("~/") || input.starts_with("unix://") {
         let path = input.strip_prefix("unix://").unwrap_or(input);
@@ -760,7 +781,7 @@ mod tests {
             "pipe://test",
             r"\\.\pipe\paseo",
             r"C:\Users\socket",
-            "relay://host:42/server?key=secret",
+            "relay://host:42/server?password=secret",
             "https://app.paseo.sh/#offer=secret",
             "ws://host#connect=secret",
             "http://host:42",

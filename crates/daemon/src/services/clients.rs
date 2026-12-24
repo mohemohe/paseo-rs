@@ -20,6 +20,15 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 
+/// Where a connection comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Peer {
+    #[default]
+    LocalIpc,
+    Relay,
+    Ip(IpAddr),
+}
+
 pub(crate) struct Identity {
     pub client_id: String,
     pub via_session_id: Option<String>,
@@ -27,7 +36,7 @@ pub(crate) struct Identity {
     pub client_type: ClientType,
     pub client_info: Option<Box<HelloClientInfo>>,
     pub app_version: Option<String>,
-    pub peer_ip: Option<IpAddr>,
+    pub peer: Peer,
     pub user_agent: Option<String>,
     pub permissions: Vec<DaemonPermission>,
     pub limits: Limits,
@@ -77,11 +86,13 @@ impl Key {
 pub(crate) struct Held<'a> {
     pub(super) key: &'a Key,
     pub(super) method: AuthMethod,
+    /// Whether any of it goes over the relay.
+    pub(super) relay: bool,
     pub(super) session: Option<&'a DaemonSessionSummary>,
 }
 
 struct SocketIdentity {
-    peer_ip: Option<IpAddr>,
+    peer: Peer,
     user_agent: Option<String>,
     via_session_id: Option<String>,
     host_link: bool,
@@ -102,6 +113,12 @@ struct Session {
 }
 
 impl Session {
+    fn uses_relay(&self) -> bool {
+        let sockets = self.sockets.iter().map(|(_, socket)| socket);
+        let mut known = sockets.chain([&self.last_identity]);
+        known.any(|socket| socket.peer == Peer::Relay)
+    }
+
     /// Why nobody can resume the session anymore.
     fn ended(&self) -> Option<&'static str> {
         let deadline = self.expiry?;
@@ -268,6 +285,7 @@ impl Registry {
                 matches(Held {
                     key,
                     method: session.method,
+                    relay: session.uses_relay(),
                     session: Some(&session.summary),
                 })
             })
@@ -312,7 +330,7 @@ impl Registry {
             self.closed(previous.take(), reason);
         }
         let socket = Arc::new(SocketIdentity {
-            peer_ip: identity.peer_ip,
+            peer: identity.peer,
             user_agent: identity.user_agent.take(),
             via_session_id: identity.via_session_id.clone(),
             host_link: identity.host_link,
@@ -595,15 +613,20 @@ impl Session {
         if self.sockets.iter().any(|(_, socket)| socket.host_link) {
             s.serves_host_link = Some(true);
         }
-        s.transport = match socket.peer_ip {
+        s.transport = match socket.peer {
             _ if s.via_session_id.is_some() => DaemonSessionTransport::Via,
-            None => DaemonSessionTransport::LocalIpc,
-            Some(ip) if ip.is_loopback() => DaemonSessionTransport::Local,
-            Some(_) => DaemonSessionTransport::Direct,
+            Peer::LocalIpc => DaemonSessionTransport::LocalIpc,
+            Peer::Relay => DaemonSessionTransport::Relay,
+            Peer::Ip(ip) if ip.is_loopback() => DaemonSessionTransport::Local,
+            Peer::Ip(_) => DaemonSessionTransport::Direct,
         };
         if s.via_session_id.is_none() {
-            s.remote_ip = nullable(socket.peer_ip.map(|ip| ip.to_string()));
-            s.ip_source = nullable(socket.peer_ip.map(|_| DaemonSessionIpSource::Direct));
+            let ip = match socket.peer {
+                Peer::Ip(ip) => Some(ip.to_string()),
+                Peer::LocalIpc | Peer::Relay => None,
+            };
+            s.ip_source = nullable(ip.as_ref().map(|_| DaemonSessionIpSource::Direct));
+            s.remote_ip = nullable(ip);
         }
         if let Some(ua) = &socket.user_agent {
             apply_user_agent(&mut s, ua);
@@ -690,7 +713,7 @@ mod tests {
             client_type: ClientType::Browser,
             client_info: None,
             app_version: None,
-            peer_ip: None,
+            peer: Peer::LocalIpc,
             user_agent: None,
             permissions: vec![],
             limits: Limits::default(),
@@ -725,16 +748,16 @@ mod tests {
         let method = AuthMethod::Unprotected;
         let key = Key::new(method, "shared", &Principal::owner(None));
         let summary = identity(true).summary(method, "owner", None, None);
-        let socket = |peer_ip, host_link| {
+        let socket = |peer, host_link| {
             Arc::new(SocketIdentity {
-                peer_ip,
+                peer,
                 user_agent: None,
                 via_session_id: None,
                 host_link,
             })
         };
-        let tcp = socket(Some("127.0.0.1".parse().unwrap()), false);
-        let ipc = socket(None, true);
+        let tcp = socket(Peer::Ip("127.0.0.1".parse().unwrap()), false);
+        let ipc = socket(Peer::LocalIpc, true);
         registry.sessions.lock().unwrap().insert(
             key.clone(),
             Session {

@@ -5,7 +5,9 @@ use paseo_core::PidLockInfo;
 
 use crate::output::{CliError, OutputOptions};
 
-pub use paseo_client::{DaemonConnectionTarget, DaemonTarget, expand_user_path};
+pub use paseo_client::{
+    DaemonConnectionTarget, DaemonTarget, describe_target as display_host, expand_user_path,
+};
 
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct GlobalOptions {
@@ -32,11 +34,6 @@ pub fn select_daemon_target(
 /// `Fn(&str) -> Option<String>` so tests never mutate the real environment.
 pub fn env_var_raw(name: &str) -> Option<String> {
     env::var(name).ok()
-}
-
-/// Exclude query credentials from human-readable and structured output.
-pub fn display_host(host: &str) -> &str {
-    host.split_once('?').map_or(host, |(address, _)| address)
 }
 
 pub fn normalize_host_target(raw: &str) -> Result<String, CliError> {

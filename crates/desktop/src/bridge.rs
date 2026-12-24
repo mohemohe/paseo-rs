@@ -7095,7 +7095,7 @@ async fn establish_session(
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
     let (endpoint, local_daemon) = resolve_endpoint(lang, options, daemon).await?;
     // Keep query credentials out of connection events and server identity.
-    let display_endpoint = endpoint.split('?').next().unwrap_or_default().to_owned();
+    let display_endpoint = paseo_client::describe_target(&endpoint);
     let _ = emit(
         events,
         waker,

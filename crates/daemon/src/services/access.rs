@@ -13,6 +13,7 @@ use paseo_protocol::{
     AccessCurrentAccount, AccessInvitationCreateRequest, AccessInvitationSummary,
     AccessInvitationTargetKind, AccessMode, AccessPolicy, AccessPolicySetRequest, DaemonPermission,
 };
+use paseo_relay::DaemonKeyPair;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -110,6 +111,8 @@ pub(crate) struct Actor {
     pub(crate) device: Option<Device>,
     /// Started on this machine, by its owner.
     pub(crate) local: bool,
+    /// Connected over the relay.
+    pub(crate) relay: bool,
 }
 
 impl Actor {
@@ -119,6 +122,7 @@ impl Actor {
             permissions: DaemonPermission::ALL.to_vec(),
             device: None,
             local: true,
+            relay: false,
         }
     }
 
@@ -253,12 +257,14 @@ pub(crate) struct Access {
     store: Mutex<Store>,
     mirror: RwLock<Mirror>,
     changes: watch::Sender<()>,
-    /// Names this daemon in what a device signs.
-    pub(crate) daemon_key: String,
+    /// Clients pair with them over a relay. They also name this daemon in what a device signs.
+    pub(crate) keys: DaemonKeyPair,
 }
 
 impl Access {
     pub(crate) fn open(home: &Path, password: PasswordStatus) -> Result<Self, String> {
+        let keys = DaemonKeyPair::load_or_create(home)
+            .map_err(|error| format!("Failed to load the daemon keypair: {error}"))?;
         let load = || -> Result<Self, DatabaseError> {
             let store = Store::open(home)?;
             Ok(Self {
@@ -271,7 +277,7 @@ impl Access {
                 }),
                 store: Mutex::new(store),
                 changes: watch::channel(()).0,
-                daemon_key: daemon_key(home)?,
+                keys,
             })
         };
         let access = load().map_err(|error| error.to_string())?;
@@ -314,6 +320,12 @@ impl Access {
 
     pub(crate) fn is_protected(&self) -> bool {
         self.policy().mode == AccessMode::Protected
+    }
+
+    /// Whether whoever connects this way has to sign in.
+    pub(crate) fn requires_auth(&self, relay: bool) -> bool {
+        let policy = self.policy();
+        policy.mode == AccessMode::Protected || (relay && policy.relay_requires_auth)
     }
 
     pub(crate) fn password(&self) -> PasswordStatus {
@@ -458,11 +470,11 @@ impl Access {
             ));
         }
         // A remote caller that turns access control on would lock itself out.
-        if request.mode == Some(AccessMode::Protected)
-            && current.mode == AccessMode::Open
-            && !actor.local
-            && actor.device.is_none()
-        {
+        let locks_out = request.mode == Some(AccessMode::Protected)
+            || (actor.relay
+                && request.relay_requires_auth == Some(true)
+                && !current.relay_requires_auth);
+        if locks_out && current.mode == AccessMode::Open && !actor.local && actor.device.is_none() {
             return Err(AccessError::denied(
                 "Turning on authentication from a remote connection requires a proven device key",
                 Requirement::ProvenDevice,
@@ -862,22 +874,6 @@ impl Mirror {
             credentials: (account.id == actor.account_id).then(own),
             ..account.public_entry()
         }
-    }
-}
-
-/// Clients pair with this key over a relay. Without one, any key names the running daemon.
-fn daemon_key(home: &Path) -> Result<String, DatabaseError> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Stored {
-        public_key_b64: String,
-    }
-    let stored = std::fs::read(home.join("daemon-keypair.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Stored>(&raw).ok());
-    match stored {
-        Some(stored) => Ok(stored.public_key_b64),
-        None => store::random_base64(),
     }
 }
 

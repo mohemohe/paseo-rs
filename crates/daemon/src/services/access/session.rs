@@ -8,7 +8,7 @@ use paseo_protocol::{
     AccessAccountUpsertExternalResponsePayload, AccessAccountsChangedPayload,
     AccessAccountsListRequest, AccessAccountsListResponsePayload,
     AccessCredentialRevokeResponsePayload, AccessInvitationCreateResponsePayload,
-    AccessInvitationListResponsePayload, AccessInvitationRevokeResponsePayload, AccessMode,
+    AccessInvitationListResponsePayload, AccessInvitationRevokeResponsePayload,
     AccessPolicySetRequest, AccessPolicySetResponsePayload, AccessSessionEvictRequest,
     AccessSessionEvictResponsePayload, AccessSessionSetScopeResponsePayload,
     AccessStatusGetResponsePayload, OptionalNullable, SessionInboundMessage as Request,
@@ -20,7 +20,7 @@ use tokio::time::sleep;
 use super::{Access, AccessError, Actor, Change, Device, OWNER, Result, scope};
 use crate::router::{SessionContext, inbound_message_type, inbound_request_id};
 use crate::services::DaemonServices;
-use crate::services::clients::Key;
+use crate::services::clients::{Key, Peer};
 use crate::services::password::{AuthMethod, PasswordStore};
 use crate::services::plugin::caller::{self, Caller};
 use crate::services::plugin::lifecycle;
@@ -50,6 +50,7 @@ impl Actor {
             permissions: ctx.permissions(),
             device: principal.device,
             local: ctx.auth_method() == AuthMethod::LocalCredential,
+            relay: ctx.peer == Peer::Relay,
         }
     }
 }
@@ -437,11 +438,12 @@ pub(crate) fn publish(
                 policy,
                 enrolled,
             } => {
-                if policy.mode == AccessMode::Protected {
+                if policy.relay_requires_auth {
                     let spare = by.map(Key::of);
                     let reason = ("Authentication required", "policy_changed");
                     evicted += password.evict(reason.0, reason.1, |held| {
-                        Some(held.key) != spare.as_ref() && !access.admits(held.key, held.method)
+                        Some(held.key) != spare.as_ref()
+                            && !access.admits(held.key, held.method, held.relay)
                     });
                 }
                 let payload = json!({
@@ -507,13 +509,13 @@ pub(crate) fn publish(
 
 impl Access {
     /// Whether a connection that signed in this way would still be let in.
-    pub(crate) fn admits(&self, key: &Key, method: AuthMethod) -> bool {
+    pub(crate) fn admits(&self, key: &Key, method: AuthMethod, relay: bool) -> bool {
         let signs_in = || {
             key.device()
                 .is_some_and(|device| self.credential(key.account_id(), device).is_some())
         };
         match method {
-            AuthMethod::Unprotected => !self.is_protected() || signs_in(),
+            AuthMethod::Unprotected => !self.requires_auth(relay) || signs_in(),
             AuthMethod::DeviceKey => signs_in(),
             // The password store looks after the others.
             _ => true,

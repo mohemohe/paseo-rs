@@ -14,7 +14,7 @@ use tokio::task::spawn_blocking;
 
 use super::DaemonServices;
 use super::access::{Access, Actor, PasswordStatus, session::publish};
-use super::clients::{Attachment, Held, Identity, Key, Registry};
+use super::clients::{Attachment, Held, Identity, Key, Peer, Registry};
 use super::plugin::caller::Caller;
 use crate::router::SessionContext;
 
@@ -53,6 +53,7 @@ const RECONNECT: u16 = 1001;
 struct Connection {
     session: Key,
     method: AuthMethod,
+    relay: bool,
     evict: Evict,
 }
 
@@ -62,20 +63,28 @@ struct Connection {
 pub(crate) struct TunnelGrant {
     pub(crate) key: Key,
     method: AuthMethod,
+    /// Asked for over the relay.
+    relay: bool,
     revoked: watch::Sender<bool>,
 }
 
 impl TunnelGrant {
-    pub(crate) fn new(key: Key, method: AuthMethod) -> Self {
+    pub(crate) fn new(key: Key, method: AuthMethod, relay: bool) -> Self {
         Self {
             key,
             method,
+            relay,
             revoked: watch::Sender::new(false),
         }
     }
 
     pub(crate) fn revoked(&self) -> watch::Receiver<bool> {
         self.revoked.subscribe()
+    }
+
+    /// Whether whoever asked for it did not sign in.
+    pub(crate) fn is_unprotected(&self) -> bool {
+        self.method == AuthMethod::Unprotected
     }
 
     fn revoke(&self) {
@@ -221,6 +230,7 @@ impl PasswordStore {
         id: u64,
         session: Key,
         method: AuthMethod,
+        relay: bool,
         verified_hash: Option<&str>,
         evict: Evict,
     ) -> bool {
@@ -230,7 +240,7 @@ impl PasswordStore {
             AuthMethod::Password | AuthMethod::HeaderBearer => {
                 state.hash.is_none() || state.hash.as_deref() == verified_hash
             }
-            _ => self.access.admits(&session, method),
+            _ => self.access.admits(&session, method, relay),
         };
         if current {
             state.connections.insert(
@@ -238,6 +248,7 @@ impl PasswordStore {
                 Connection {
                     session,
                     method,
+                    relay,
                     evict,
                 },
             );
@@ -264,6 +275,7 @@ impl PasswordStore {
             Connection {
                 session,
                 method,
+                relay: false,
                 evict,
             },
         );
@@ -271,7 +283,8 @@ impl PasswordStore {
     }
 
     pub(super) fn grant_tunnel(&self, ctx: &SessionContext) -> Arc<TunnelGrant> {
-        let grant = Arc::new(TunnelGrant::new(Key::of(ctx), ctx.auth_method()));
+        let relay = ctx.peer == Peer::Relay;
+        let grant = Arc::new(TunnelGrant::new(Key::of(ctx), ctx.auth_method(), relay));
         let mut state = self.state.lock().expect("password state poisoned");
         if state.connections.contains_key(&ctx.connection_id()) {
             state.revoke_tunnels(|_| false);
@@ -363,6 +376,7 @@ impl PasswordStore {
                     || matches(Held {
                         key: &connection.session,
                         method: connection.method,
+                        relay: connection.relay,
                         session: None,
                     })
             })
@@ -377,6 +391,7 @@ impl PasswordStore {
                 || matches(Held {
                     key: &grant.key,
                     method: grant.method,
+                    relay: grant.relay,
                     session: None,
                 })
         });

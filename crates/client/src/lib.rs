@@ -78,8 +78,8 @@ pub use requests::{
 
 pub use target::{
     DaemonConnectionTarget, DaemonEndpoint, DaemonTarget, DaemonTransport, TargetError,
-    daemon_not_running, endpoint_matches_published_listen, expand_user_path, normalize_host_target,
-    parse_daemon_endpoint, read_running_lock, resolve_connection_target,
+    daemon_not_running, describe_target, endpoint_matches_published_listen, expand_user_path,
+    normalize_host_target, parse_daemon_endpoint, read_running_lock, resolve_connection_target,
     resolve_connection_target_with_env, resolve_home, running_daemon_listen, select_daemon_target,
     ssh_tunnel_args,
 };

@@ -47,6 +47,7 @@ fn remote(access: &Access, id: &str, device: Option<Device>) -> Actor {
         permissions: access.account(id).unwrap().permissions,
         device,
         local: false,
+        relay: false,
     }
 }
 

@@ -101,6 +101,10 @@ mod tests {
             Some("paseo_inv_x")
         );
         assert_eq!(invite_of_link("192.168.1.4:6767"), None);
+        assert_eq!(
+            invite_of_link("relay://relay.example:443/srv?key=k&invite=paseo_inv_x").as_deref(),
+            Some("paseo_inv_x")
+        );
     }
 
     #[test]

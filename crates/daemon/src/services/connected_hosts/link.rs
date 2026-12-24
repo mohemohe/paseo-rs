@@ -2,6 +2,7 @@ use super::*;
 use crate::router::{iso8601_utc_from_unix_ms, iso8601_utc_now, unix_time_ms};
 use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
+use paseo_relay::Io as Stream;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -14,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, ReadBuf},
     net::TcpStream,
     process::{Child, ChildStdout, Command},
     sync::{mpsc, oneshot, watch},
@@ -22,7 +23,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
-    WebSocketStream, client_async_with_config,
+    client_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
@@ -74,9 +75,7 @@ fn is_pong(frame: &Message) -> bool {
     matches!(frame, Message::Text(text) if serde_json::from_str::<Value>(text).is_ok_and(|value| value["type"] == "pong"))
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
-type Socket = WebSocketStream<Box<dyn Stream>>;
+type Socket = paseo_relay::Socket<paseo_relay::WebSocket>;
 type Handler = mpsc::Sender<Result<Message, Error>>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -569,6 +568,22 @@ impl ConnectedHostsService {
         ssh_slot: &StdMutex<Option<Arc<SshProcess>>>,
     ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
         let target = target::parse(connection)?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        if let Some(offer) = &target.relay {
+            let socket = paseo_relay::dial(&target.url, self.tls_config.clone(), config)
+                .await
+                .map_err(|_| offline())?;
+            let socket = Socket::connect(socket, &offer.daemon_public_key_b64)
+                .await
+                .map_err(|failure| match failure.security {
+                    true => error("authentication_failed", failure.to_string()),
+                    false => offline(),
+                })?;
+            let (socket, info) = self.greet(id, socket, target.password, None).await?;
+            return Ok((socket, info, None));
+        }
         let mut request = target
             .dial_url()
             .into_client_request()
@@ -582,9 +597,6 @@ impl ConnectedHostsService {
                 request.headers_mut().insert(name, header);
             }
         }
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
         let (stream, ssh_process): (Box<dyn Stream>, Option<Arc<SshProcess>>) =
             if let Some(ssh) = &target.ssh {
                 let (stream, process) = spawn_ssh(ssh, &self.ssh_program)?;
@@ -627,65 +639,72 @@ impl ConnectedHostsService {
                 };
                 (stream, None)
             };
-        let exchange = async {
-            let (mut socket, _) =
-                match client_async_with_config(request, stream, Some(config)).await {
-                    Ok(value) => value,
-                    Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
-                };
-            if socket
-                .send(Message::text(self.hello(id, target.password).to_string()))
-                .await
-                .is_err()
-            {
-                return Err(dial_failure(ssh_process.as_ref(), offline()).await);
-            }
-            loop {
-                let frame = match socket.next().await {
-                    Some(Ok(frame)) => frame,
-                    Some(Err(_)) | None => break,
-                };
-                let text = match frame {
-                    Message::Text(text) => text,
-                    Message::Close(Some(close)) if u16::from(close.code) == 4401 => {
-                        return Err(
-                            dial_failure(ssh_process.as_ref(), authentication_failed()).await
-                        );
-                    }
-                    _ => continue,
-                };
-                let value: Value = match serde_json::from_str(&text) {
-                    Ok(value) => value,
-                    Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
-                };
-                if value["type"] == "hello.rejected" {
-                    return Err(dial_failure(ssh_process.as_ref(), authentication_failed()).await);
-                }
-                if value["type"] == "session"
-                    && value["message"]["type"] == "status"
-                    && value["message"]["payload"]["status"] == "server_info"
-                {
-                    let info = match serde_json::from_value(value["message"]["payload"].clone()) {
-                        Ok(info) => info,
-                        Err(_) => {
-                            return Err(dial_failure(
-                                ssh_process.as_ref(),
-                                error("host_offline", "No daemon identity received"),
-                            )
-                            .await);
-                        }
-                    };
-                    return Ok((socket, info));
-                }
-            }
-            Err(dial_failure(ssh_process.as_ref(), offline()).await)
-        };
         // Upstream classifies SSH stderr only after the connection attempt fails. A
         // live ssh process may print "permission denied" (for example from verbose
         // logging) while still forwarding a healthy connection, so stderr alone must
         // not abort the dial.
-        let (socket, info) = exchange.await?;
+        let socket = match client_async_with_config(request, stream, Some(config)).await {
+            Ok((socket, _)) => Socket::plain(socket),
+            Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
+        };
+        let (socket, info) = self
+            .greet(id, socket, target.password, ssh_process.as_ref())
+            .await?;
         Ok((socket, info, ssh_process))
+    }
+
+    /// Says hello to the daemon and waits for what it says about itself.
+    async fn greet(
+        &self,
+        id: &str,
+        mut socket: Socket,
+        password: Option<String>,
+        ssh_process: Option<&Arc<SshProcess>>,
+    ) -> Result<(Socket, ServerInfoStatusPayload), Error> {
+        if socket
+            .send(Message::text(self.hello(id, password).to_string()))
+            .await
+            .is_err()
+        {
+            return Err(dial_failure(ssh_process, offline()).await);
+        }
+        loop {
+            let frame = match socket.next().await {
+                Some(Ok(frame)) => frame,
+                Some(Err(_)) | None => break,
+            };
+            let text = match frame {
+                Message::Text(text) => text,
+                Message::Close(Some(close)) if u16::from(close.code) == 4401 => {
+                    return Err(dial_failure(ssh_process, authentication_failed()).await);
+                }
+                _ => continue,
+            };
+            let value: Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(_) => return Err(dial_failure(ssh_process, offline()).await),
+            };
+            if value["type"] == "hello.rejected" {
+                return Err(dial_failure(ssh_process, authentication_failed()).await);
+            }
+            if value["type"] == "session"
+                && value["message"]["type"] == "status"
+                && value["message"]["payload"]["status"] == "server_info"
+            {
+                let info = match serde_json::from_value(value["message"]["payload"].clone()) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        return Err(dial_failure(
+                            ssh_process,
+                            error("host_offline", "No daemon identity received"),
+                        )
+                        .await);
+                    }
+                };
+                return Ok((socket, info));
+            }
+        }
+        Err(dial_failure(ssh_process, offline()).await)
     }
 
     async fn accept(

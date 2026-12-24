@@ -82,6 +82,8 @@ pub(crate) struct TunnelAccess<'a> {
     /// Live password state; read on every dial so clearing the password after
     /// a tunnel starts still blocks new self-listener connections.
     pub(crate) password: Arc<PasswordStore>,
+    /// Opened over the relay.
+    pub(crate) relay: bool,
 }
 
 pub(super) enum TargetResolution {

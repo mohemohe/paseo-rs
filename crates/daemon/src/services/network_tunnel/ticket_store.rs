@@ -84,6 +84,7 @@ mod tests {
                     grant: Arc::new(TunnelGrant::new(
                         Key::new(AuthMethod::Unprotected, "client", &Principal::owner(None)),
                         AuthMethod::Unprotected,
+                        false,
                     )),
                     permissions: vec![DaemonPermission::WorkspaceWrite],
                     session_id: 7,

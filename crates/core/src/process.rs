@@ -52,6 +52,19 @@ pub fn start_session() -> io::Result<()> {
     Ok(())
 }
 
+/// How wide the terminal on standard output is, when that is one.
+pub fn terminal_columns() -> Option<u16> {
+    #[cfg(unix)]
+    {
+        let size = rustix::termios::tcgetwinsize(io::stdout()).ok()?;
+        (size.ws_col > 0).then_some(size.ws_col)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Permission denied still indicates a live process.
 pub fn process_exists(pid: u32) -> bool {
     use crate::{NativePidLockSystem, PidLockSystem};

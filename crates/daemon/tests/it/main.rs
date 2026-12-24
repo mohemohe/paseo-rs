@@ -14,6 +14,8 @@ mod paseo_tools;
 mod plugin_activity;
 #[path = "../support/ports.rs"]
 mod ports;
+#[path = "../support/relay.rs"]
+mod relay_server;
 #[path = "../../../../tests/support/paths.rs"]
 mod test_paths;
 #[path = "../support/workspace_rpc.rs"]
@@ -107,6 +109,7 @@ mod provider_installation;
 mod provider_snapshot;
 mod provider_switch;
 mod provider_work;
+mod relay;
 mod request_survives_disconnect;
 mod restart;
 mod schedule_runs;

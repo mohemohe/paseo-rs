@@ -28,6 +28,7 @@ use paseo_protocol::{
 };
 use serde_json::Value;
 pub(crate) mod listener;
+mod relay;
 use listener::Listener;
 use tokio::io::DuplexStream;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
@@ -40,6 +41,7 @@ use crate::router::{
     outbound_connection_channel, physical_socket_has_capacity,
 };
 use crate::services::access::{Device, Principal};
+use crate::services::clients::Peer;
 use crate::services::file_download;
 use crate::services::password::{AuthMethod, PasswordStore};
 use crate::services::plugin::caller::Caller;
@@ -126,6 +128,9 @@ pub struct DaemonLaunchOptions {
     /// Lets the OpenCode service of the user run agents, which installs a plugin in the user's
     /// OpenCode configuration. Off for the same reason.
     pub opencode_service: bool,
+    /// Lets clients reach the daemon over the relay that the config and these overrides name.
+    /// Without them it never connects to one, so tests do not either.
+    pub relay: Option<paseo_relay::Overrides>,
 }
 
 impl fmt::Debug for DaemonLaunchOptions {
@@ -927,6 +932,18 @@ async fn start_daemon_internal(
             .accept_tasks
             .spawn(listener::serve_agent_endpoint(listener, services.clone()));
     }
+    if let Some(settings) = services.daemon_config.relay() {
+        let relay = relay::Relay {
+            settings,
+            services: services.clone(),
+            signals: signals.clone(),
+            hello_timeout,
+            connections: connections.clone(),
+            websocket_config,
+        };
+        let enabled = services.daemon_config.relay_enabled.clone();
+        tasks.accept_tasks.spawn(relay.run(enabled));
+    }
     tasks.accept_tasks.spawn(accept_loop(
         listener,
         incoming,
@@ -1112,6 +1129,22 @@ async fn cleanup_daemon_lock_async(home: PathBuf, started_at: Option<String>) {
         cleanup_daemon_lock(&home, started_at.as_deref());
     })
     .await;
+}
+
+/// The link that pairs a client with the daemon of `home` while that is stopped, from its saved
+/// configuration. `None` while the relay is off.
+pub fn offline_pairing_link(home: &Path) -> Result<Option<String>, String> {
+    let config =
+        paseo_core::read_persisted_config(home, true).map_err(|error| error.to_string())?;
+    let relay = paseo_relay::Settings::resolve(&config, &paseo_relay::Overrides::default());
+    if !relay.enabled {
+        return Ok(None);
+    }
+    let server_id = get_or_create_server_id(home);
+    let keys =
+        paseo_relay::DaemonKeyPair::load_or_create(home).map_err(|error| error.to_string())?;
+    let offer = relay.offer(&server_id, keys.public_key_b64())?;
+    Ok(Some(offer.link(&relay.app_base_url)))
 }
 
 fn get_or_create_server_id(home: &Path) -> String {
@@ -1429,6 +1462,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("hopliteProvider".into(), Value::Bool(true)),
                 ("connectedHosts".into(), Value::Bool(true)),
                 ("hostMultiplexing".into(), Value::Bool(true)),
+                ("relayConfig".into(), Value::Bool(true)),
+                ("relayProtectedSecurity".into(), Value::Bool(true)),
                 ("networkTunnel".into(), Value::Bool(true)),
                 ("routedNetworkTunnel".into(), Value::Bool(true)),
                 ("tunnelProviders".into(), Value::Bool(true)),
@@ -1675,16 +1710,16 @@ async fn run_connection(
     websocket_config: WebSocketConfig,
 ) {
     let mut signals = signals;
-    let peer_ip = match &stream {
+    let peer = match &stream {
         listener::Incoming::Tcp(socket) => match socket.peer_addr() {
             Ok(addr) => {
                 signals.endpoint = socket.local_addr().ok();
-                Some(addr.ip().to_canonical())
+                Peer::Ip(addr.ip().to_canonical())
             }
             Err(_) => return,
         },
         #[cfg(unix)]
-        listener::Incoming::Unix(_) => None,
+        listener::Incoming::Unix(_) => Peer::LocalIpc,
     };
     let mut headers = BTreeMap::new();
     let Some(stream) = stream.websocket(&services).await else {
@@ -1775,7 +1810,7 @@ async fn run_connection(
         hello_timeout,
         SessionAdmission {
             pre_admitted,
-            peer_ip,
+            peer,
             headers,
             ..Default::default()
         },
@@ -1787,7 +1822,7 @@ async fn run_connection(
 pub(crate) struct SessionAdmission {
     plugin_id: Option<PluginId>,
     pre_admitted: Option<String>,
-    peer_ip: Option<std::net::IpAddr>,
+    peer: Peer,
     headers: BTreeMap<String, String>,
     parent: Option<(u64, AuthMethod, Principal)>,
     via_session_id: Option<String>,
@@ -1838,6 +1873,7 @@ pub(crate) async fn run_session(
     let mut ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
     ctx.plugin_id = admission.plugin_id.take();
     ctx.local_endpoint = signals.endpoint;
+    ctx.peer = admission.peer;
     ctx.hosts.attach(host_signals);
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
@@ -1959,6 +1995,7 @@ pub(crate) async fn run_session(
                                 .as_deref()
                                 .unwrap_or_default(),
                             password: Arc::clone(&services.password),
+                            relay: ctx.peer == Peer::Relay,
                         },
                         &mut reader,
                         &outbound,
@@ -2233,6 +2270,13 @@ struct ConnectionState {
     uploads: ConnectionUploads,
 }
 
+fn via<'a>(services: &'a DaemonServices, ctx: &SessionContext) -> Via<'a> {
+    match ctx.peer {
+        Peer::Relay => Via::Relay,
+        Peer::LocalIpc | Peer::Ip(_) => Via::Session(&services.network, ctx.local_endpoint),
+    }
+}
+
 /// Admits a connection or refuses it. `proof` answers the challenge this sends to a device.
 async fn receive_hello(
     message: WSInboundMessage,
@@ -2317,9 +2361,9 @@ async fn receive_hello(
     let mut authenticated = None;
     if asks_plugins {
         let client = (client_id, client_type);
-        let endpoint = ctx.local_endpoint;
+        let via = via(services, ctx);
         let known = &connection.admission;
-        match admission::authenticate(services, known, endpoint, client, auth.as_ref()).await {
+        match admission::authenticate(services, known, via, client, auth.as_ref()).await {
             Ok(known) => authenticated = known,
             Err(denied) => {
                 reject.deny(outbound, services, denied).await;
@@ -2413,6 +2457,7 @@ async fn receive_hello(
                     pre_admitted: connection.admission.pre_admitted.take(),
                     auth,
                     invite,
+                    relay: ctx.peer == Peer::Relay,
                 };
                 admission::resolve(services, offer, device).await
             };
@@ -2429,7 +2474,8 @@ async fn receive_hello(
             };
             let key = key(method, &principal);
             let password = &services.password;
-            let current = password.register(id, key, method, hash.as_deref(), evict);
+            let relay = ctx.peer == Peer::Relay;
+            let current = password.register(id, key, method, relay, hash.as_deref(), evict);
             (method, principal, current)
         };
     let account = services.password.access.account(&principal.account_id);
@@ -2471,9 +2517,9 @@ async fn receive_hello(
             access.credential(&principal.account_id, &device.public_key_b64)
         });
         let admitted = services.plugin.admit(
-            Via::Session(&services.network, ctx.local_endpoint),
+            via(services, ctx),
             Connecting {
-                account: Caller::account(account.clone()),
+                account: Caller::account(account.clone()).connected_from(ctx.peer),
                 method,
                 credential_id,
                 session_id,
@@ -2543,7 +2589,7 @@ async fn receive_hello(
             client_type,
             client_info,
             app_version,
-            peer_ip: connection.admission.peer_ip,
+            peer: ctx.peer,
             user_agent: connection.admission.headers.remove("user-agent"),
             permissions: negotiated_permissions.clone(),
             limits,

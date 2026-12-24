@@ -18,7 +18,7 @@ icu_collator = { version = "=2.3.1", default-features = false, features = ["comp
 icu_locale_core = { version = "=2.3.0", features = ["alloc"] }
 ring = "0.17.14"
 rusqlite = { workspace = true }
-rustix = { version = "1.1", features = ["fs", "process", "system"] }
+rustix = { version = "1.1", features = ["fs", "process", "system", "termios"] }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }

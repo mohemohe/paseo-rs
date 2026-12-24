@@ -28,22 +28,17 @@ fn now() -> u64 {
 }
 
 #[tokio::test]
-async fn pairing_requires_access_manage_and_replies_when_unsupported() {
+async fn pairing_requires_access_manage() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;
     let kind = "daemon.get_pairing_offer.request";
-    for (permission, code) in [
-        ("access.manage", "mvp_unsupported"),
-        ("daemon.manage", "access_denied"),
-    ] {
-        let mut client = Client::connect(&daemon, Some(json!([permission]))).await;
-        let reply = client
-            .request(json!({"type": kind, "requestId": "pair"}), "rpc_error")
-            .await;
-        assert_eq!(reply["requestId"], "pair");
-        assert_eq!(reply["requestType"], kind);
-        assert_eq!(reply["code"], code);
-    }
+    let mut client = Client::connect(&daemon, Some(json!(["daemon.manage"]))).await;
+    let reply = client
+        .request(json!({"type": kind, "requestId": "pair"}), "rpc_error")
+        .await;
+    assert_eq!(reply["requestId"], "pair");
+    assert_eq!(reply["requestType"], kind);
+    assert_eq!(reply["code"], "access_denied");
     daemon.shutdown().await.unwrap();
 }
 

@@ -692,6 +692,7 @@ pub(crate) struct SessionContext {
     pub(crate) hosts: Arc<crate::services::connected_hosts::HostSession>,
     receipt: u64,
     pub(crate) local_endpoint: Option<std::net::SocketAddr>,
+    pub(crate) peer: crate::services::clients::Peer,
     connection_id: u64,
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
@@ -723,6 +724,7 @@ impl SessionContext {
             hosts: Arc::default(),
             receipt: 0,
             local_endpoint: None,
+            peer: Default::default(),
             connection_id,
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
@@ -3438,13 +3440,29 @@ fn request_handler(
             .expect("reload task panicked");
         }
         SessionInboundMessage::DaemonGetPairingOffer(payload) => {
-            ctx.send_rpc_error(
-                payload.request_id,
-                Some("daemon.get_pairing_offer.request".into()),
-                "Pairing offers are not supported by paseo-rs MVP",
-                Some("mvp_unsupported".into()),
-            )
-            .await;
+            use paseo_protocol::OptionalNullable;
+            match services.pairing_offer() {
+                Ok(link) => {
+                    let link = link.unwrap_or_default();
+                    ctx.send_session(SessionOutboundMessage::DaemonGetPairingOfferResponse {
+                        payload: Box::new(paseo_protocol::DaemonGetPairingOfferResponsePayload {
+                            request_id: payload.request_id,
+                            qr: paseo_relay::terminal_qr(&link)
+                                .filter(|_| !link.is_empty())
+                                .map_or(OptionalNullable::Null, OptionalNullable::Value),
+                            relay_enabled: !link.is_empty(),
+                            url: link,
+                            extra: Default::default(),
+                        }),
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    let request_type = Some("daemon.get_pairing_offer.request".to_owned());
+                    ctx.send_rpc_error(payload.request_id, request_type, error, None)
+                        .await;
+                }
+            }
         }
         SessionInboundMessage::DaemonGetStatus(payload) => {
             use paseo_protocol::{DaemonGetStatusResponsePayload, OptionalNullable};
@@ -3482,7 +3500,12 @@ fn request_handler(
                     terminals_unavailable: None,
                     password_configured: Some(services.password.configured().into()),
                     password_managed_by_env: Some(services.password.managed_by_env().into()),
-                    relay: None,
+                    relay: Some(
+                        services
+                            .daemon_config
+                            .relay()
+                            .map_or(serde_json::Value::Null, |relay| relay.status()),
+                    ),
                 }),
             })
             .await;

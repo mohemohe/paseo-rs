@@ -12,6 +12,7 @@ members = [
     "crates/desktop-app",
     "crates/cli",
     "crates/client",
+    "crates/relay",
 ]
 
 [workspace.package]

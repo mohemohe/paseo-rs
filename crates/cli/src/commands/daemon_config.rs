@@ -238,6 +238,9 @@ fn restart_hint_host(host: &str) -> String {
     if host.starts_with('/') || host.starts_with("~/") || host.starts_with("unix://") {
         return host.to_owned();
     }
+    if matches!(paseo_relay::Offer::parse(host), Some(Ok(_))) {
+        return paseo_client::describe_target(host);
+    }
     let (address, query) = host.split_once('?').unwrap_or((host, ""));
     let mut hint = address.to_owned();
     let ssh = address.starts_with("ssh://");
@@ -290,6 +293,10 @@ mod tests {
         assert_eq!(
             restart_hint_host("ws://host?ssl=secret"),
             "ws://host?ssl=REDACTED"
+        );
+        assert_eq!(
+            restart_hint_host("relay://relay.example:443/srv?key=k&password=secret"),
+            "relay://relay.example:443/srv"
         );
     }
 }

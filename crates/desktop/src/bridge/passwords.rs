@@ -20,12 +20,12 @@ fn read(home: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-fn address(endpoint: &str) -> &str {
-    endpoint.split('?').next().unwrap_or_default()
+fn address(endpoint: &str) -> String {
+    paseo_client::describe_target(endpoint)
 }
 
 pub(super) fn saved(home: &Path, endpoint: &str) -> Option<String> {
-    read(home).remove(address(endpoint))
+    read(home).remove(&address(endpoint))
 }
 
 /// The host at `endpoint` accepted `identity`. Keeps the password when it was typed: one from
@@ -62,12 +62,12 @@ pub(super) fn changed(
 fn keep(home: &Path, endpoint: &str, password: Option<&String>, info: &ServerInfoStatusPayload) {
     let password = password.filter(|_| !info.extra.contains_key("currentAccount"));
     let mut passwords = read(home);
-    if passwords.get(address(endpoint)) == password {
+    if passwords.get(&address(endpoint)) == password {
         return;
     }
     match password {
-        Some(password) => passwords.insert(address(endpoint).to_owned(), password.clone()),
-        None => passwords.remove(address(endpoint)),
+        Some(password) => passwords.insert(address(endpoint), password.clone()),
+        None => passwords.remove(&address(endpoint)),
     };
     let json = serde_json::to_vec(&passwords).unwrap_or_default();
     if let Err(error) = paseo_core::write_private_file_atomic(&file(home), json) {

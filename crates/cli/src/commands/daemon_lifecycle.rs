@@ -457,7 +457,7 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
             })?;
             (format!("home {}", home.display()), Some((home, lock)))
         }
-        DaemonTarget::Endpoint { host } => (display_host(host).to_owned(), None),
+        DaemonTarget::Endpoint { host } => (display_host(host), None),
     };
     let supervisor_pid = supervisor.as_ref().map(|(_, lock)| lock.pid);
     let supervisor_start = supervisor_pid.and_then(process_start);
@@ -674,7 +674,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             request_shutdown(
                 &connection.listen,
                 &connection.client_home,
-                crate::home::display_host(host),
+                &crate::home::display_host(host),
                 keep_terminals,
                 deadline,
                 None,

@@ -12,6 +12,7 @@ pub mod agent_support;
 pub mod daemon;
 mod daemon_config;
 mod daemon_lifecycle;
+mod daemon_pair;
 mod daemon_password;
 pub mod hooks;
 pub mod permit;

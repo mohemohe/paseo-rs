@@ -16,6 +16,8 @@ pub(super) struct Target {
     pub ssh: Option<SshTarget>,
     pub socket_path: Option<String>,
     pub pipe: bool,
+    /// How to reach a daemon that waits at a relay.
+    pub relay: Option<paseo_relay::Offer>,
 }
 
 impl Target {
@@ -202,6 +204,7 @@ fn parse_ssh(raw: &str) -> Result<Target, Error> {
         }),
         socket_path: None,
         pipe: false,
+        relay: None,
     })
 }
 
@@ -231,6 +234,7 @@ fn parse_socket(raw: &str) -> Result<Option<Target>, Error> {
         ssh: None,
         socket_path: Some(socket_path.to_owned()),
         pipe: pipe_prefix,
+        relay: None,
     }))
 }
 
@@ -238,6 +242,19 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     let raw = connection.trim();
     if raw.starts_with("ssh://") {
         return parse_ssh(raw);
+    }
+    if let Some(offer) = paseo_relay::Offer::parse(raw) {
+        let (offer, password) = offer.map_err(|_| invalid())?;
+        return Ok(Target {
+            url: offer.client_url(),
+            tls: false,
+            origin: offer.description(),
+            password,
+            ssh: None,
+            socket_path: None,
+            pipe: false,
+            relay: Some(offer),
+        });
     }
     if let Some(target) = parse_socket(raw)? {
         return Ok(target);
@@ -349,6 +366,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         ssh: None,
         socket_path: None,
         pipe: false,
+        relay: None,
     })
 }
 
@@ -514,6 +532,28 @@ mod tests {
             "host",
             "host:65536",
             "0",
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn relay_targets() {
+        let uri = "relay://relay.example:443/srv?key=k&ssl=true&password=secret&invite=other";
+        let target = parse(uri).unwrap();
+        assert_eq!(
+            target.url,
+            "wss://relay.example/ws?serverId=srv&role=client&v=2"
+        );
+        assert_eq!(target.origin, "relay://relay.example:443/srv");
+        assert_eq!(target.password.as_deref(), Some("secret"));
+        let offer = target.relay.unwrap();
+        let link = parse(&offer.link("https://app.example")).unwrap();
+        assert_eq!(link.origin, target.origin);
+        assert_eq!(link.password, None);
+        for raw in [
+            "relay://relay.example:443/srv",
+            "https://app.example/#offer=e30",
         ] {
             assert!(parse(raw).is_err(), "{raw}");
         }

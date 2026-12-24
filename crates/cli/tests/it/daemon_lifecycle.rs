@@ -8,7 +8,8 @@ use paseo_core::process::{process_exists, signal_process};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-struct Home(TempDir);
+/// The daemon's home, and what stands in for the user's, where it looks for agent settings.
+struct Home(TempDir, TempDir);
 
 impl Drop for Home {
     fn drop(&mut self) {
@@ -25,25 +26,42 @@ impl Drop for Home {
 impl Home {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let config = json!({"version":1,"daemon":{"listen":"127.0.0.1:0"},
+        // Nothing may leave this machine, even once the relay is on.
+        let relay = json!({"enabled":false,"endpoint":"127.0.0.1:1"});
+        let config = json!({"version":1,"daemon":{"listen":"127.0.0.1:0","relay":relay},
             "agents":{"providers":{"claude":{"enabled":false,"command":[home.path().join("missing-claude")]}}}});
         fs::write(home.path().join("config.json"), config.to_string()).unwrap();
-        Self(home)
+        Self(home, tempfile::tempdir().unwrap())
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(binary::paseo_rs());
+        command
+            .env("HOME", self.1.path())
+            .env("PASEO_HOME", self.0.path());
+        for name in [
+            "PASEO_HOST",
+            "PASEO_DESKTOP_MANAGED",
+            "PORT",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "OPENCODE_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            command.env_remove(name);
+        }
+        command
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(binary::paseo_rs());
+        let mut command = self.command();
         if self.0.path().join("ps").exists() {
             command.env("PASEO_TEST_PS_COMMAND", self.0.path().join("ps"));
         } else if self.0.path().join("native-only").exists() {
             command.env("PASEO_TEST_PS_COMMAND", "");
         }
         let mut child = command
-            .env("PASEO_HOME", self.0.path())
-            .env_remove("PASEO_HOST")
-            .env_remove("PASEO_DESKTOP_MANAGED")
             .env("PASEO_LISTEN", "127.0.0.1:1")
-            .env_remove("PORT")
             .arg("daemon")
             .args(args)
             .stdin(Stdio::null())
@@ -99,6 +117,49 @@ fn managed_lifecycle_ignores_environment_listen() {
     let stopped = home.run(&["status"]);
     assert!(stopped.status.success());
     assert!(String::from_utf8_lossy(&stopped.stdout).contains("localDaemon: stopped"));
+}
+
+#[test]
+fn pairing_needs_the_relay() {
+    for running in [false, true] {
+        let home = Home::new();
+        if running {
+            home.start();
+            let relay = &home.json(&["status"])["relay"];
+            assert_eq!(relay["enabled"], false);
+            assert_eq!(relay["endpoint"], "127.0.0.1:1");
+        }
+        let output = home.run(&["pair", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let errors = String::from_utf8(output.stderr).unwrap();
+        let error: Value = serde_json::from_str(errors.lines().last().unwrap()).unwrap();
+        assert_eq!(error["code"], "RELAY_DISABLED");
+        assert_eq!(errors.starts_with("Offline pairing offer."), !running);
+
+        let offer = home.json(&["pair", "--relay"]);
+        assert_eq!(offer["relayEnabled"], true);
+        let link = offer["url"].as_str().unwrap();
+        assert!(link.starts_with("https://app.paseo.sh/#offer="), "{link}");
+        let id = fs::read_to_string(home.0.path().join("server-id")).unwrap();
+        let uri = offer["connectionUri"].as_str().unwrap();
+        assert!(
+            uri.starts_with(&format!("relay://127.0.0.1:1/{}?key=", id.trim())),
+            "{uri}"
+        );
+        // It is on now, whoever asks.
+        assert_eq!(home.json(&["pair"])["url"], link);
+        let output = home.run(&["pair"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "\nScan to pair:\nQR code not shown because terminal width could not be detected.\n\n\
+                 Pairing link:\n{link}\n\nConnection URI:\n{uri}\n\n\
+                 Treat this pairing link like a password. Anyone with it can access this daemon.\n"
+            )
+        );
+    }
 }
 
 #[test]
@@ -338,12 +399,9 @@ fn removed_launch_options_and_stopped_restart() {
 }
 
 fn foreground(home: &Home) -> std::process::Child {
-    let mut child = Command::new(binary::paseo_rs())
-        .env("PASEO_HOME", home.0.path())
-        .env_remove("PASEO_HOST")
-        .env_remove("PASEO_DESKTOP_MANAGED")
+    let mut child = home
+        .command()
         .env("PASEO_LISTEN", "127.0.0.1:0")
-        .env_remove("PORT")
         .args(["daemon", "run", "--home"])
         .arg(home.0.path())
         .stdin(Stdio::null())
@@ -418,12 +476,9 @@ fn foreground_restart_applies_saved_listener() {
     let b = second.local_addr().unwrap().to_string();
     home.json(&["config", "set", "daemon.listen", &a]);
     drop(first);
-    let mut child = Command::new(binary::paseo_rs())
-        .env("PASEO_HOME", home.0.path())
-        .env_remove("PASEO_HOST")
-        .env_remove("PASEO_DESKTOP_MANAGED")
+    let mut child = home
+        .command()
         .env_remove("PASEO_LISTEN")
-        .env_remove("PORT")
         .args(["daemon", "run"])
         .stdin(Stdio::null())
         .spawn()

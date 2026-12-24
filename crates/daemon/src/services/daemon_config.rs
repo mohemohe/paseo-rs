@@ -41,9 +41,20 @@ pub(crate) struct DaemonConfigStore {
     server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
     agent_hooks: Option<paseo_core::agent_hooks::AgentHookFiles>,
     pub(super) opencode_service: bool,
+    /// As at the start of the daemon, which only ever follows `relay_enabled`.
+    relay: Option<paseo_relay::Settings>,
+    pub(crate) relay_enabled: tokio::sync::watch::Receiver<bool>,
+}
+
+struct Relay {
+    enabled: tokio::sync::watch::Sender<bool>,
+    overrides: paseo_relay::Overrides,
+    /// What a config without the setting means.
+    fallback: bool,
 }
 
 struct Snapshots {
+    relay: Relay,
     policy: tokio::sync::watch::Sender<RequestPolicy>,
     archive_after_merge: tokio::sync::watch::Sender<bool>,
     idle_runtime_cleanup: tokio::sync::watch::Sender<bool>,
@@ -159,20 +170,36 @@ impl DaemonConfigStore {
             tokio::sync::watch::channel(initial.view["autoArchiveAfterMerge"] == true);
         let (cleanup, idle_runtime_cleanup) =
             tokio::sync::watch::channel(initial.view["idleRuntimeCleanup"] == true);
+        let overrides = launch.options.relay.clone();
+        let relay = overrides
+            .as_ref()
+            .map(|overrides| paseo_relay::Settings::resolve(&initial.persisted, overrides));
+        let (enabled, relay_enabled) =
+            tokio::sync::watch::channel(relay.as_ref().is_some_and(|relay| relay.enabled));
         let agent_hooks = launch.options.agent_hooks.clone();
         let hooks_enabled = initial.view["enableTerminalAgentHooks"] == true;
         if hooks_enabled {
             apply_agent_hooks(agent_hooks.as_ref(), true);
         }
+        let relay_state = Relay {
+            enabled,
+            overrides: overrides.unwrap_or_default(),
+            fallback: paseo_relay::saved_enabled(&initial.persisted).is_none(),
+        };
+        let mut view = initial.view;
+        relay_state.show(&mut view, &initial.persisted);
         Self {
             agent_hooks,
             opencode_service: launch.options.opencode_service,
+            relay,
+            relay_enabled,
             provider_changes: Arc::default(),
             policy,
             archive_after_merge,
             idle_runtime_cleanup,
             home,
             state: Arc::new(Mutex::new(Snapshots {
+                relay: relay_state,
                 launched_agents: HashMap::new(),
                 policy: sender,
                 archive_after_merge: merge,
@@ -183,13 +210,20 @@ impl DaemonConfigStore {
                 agent_hooks: hooks_enabled,
                 last: json!(initial.persisted),
                 startup: initial.persisted,
-                view: initial.view,
+                view,
             })),
             config_gate,
             events,
             password: launch.password.clone(),
             server_info: launch.server_info.clone(),
         }
+    }
+
+    /// How clients reach the daemon over a relay. `None` when it was started without one.
+    pub(crate) fn relay(&self) -> Option<paseo_relay::Settings> {
+        let mut relay = self.relay.clone()?;
+        relay.enabled = *self.relay_enabled.borrow();
+        Some(relay)
     }
 
     pub(super) async fn restart_prompt(&self) -> Option<String> {
@@ -374,7 +408,8 @@ impl DaemonConfigStore {
         let config_store = self.clone();
         let request_id = id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let doc = Document::read(&home)?;
+            let mut doc = Document::read(&home)?;
+            state.relay.show(&mut doc.view, &doc.persisted);
             let mut toggle = false;
             let mut password_update = None;
             let (response, changed) = match op {
@@ -589,6 +624,17 @@ fn apply_agent_hooks(files: Option<&paseo_core::agent_hooks::AgentHookFiles>, in
     }
 }
 
+impl Relay {
+    fn is_enabled(&self, config: &PersistedConfig) -> bool {
+        self.overrides.enabled(config, self.fallback)
+    }
+
+    /// Clients see what is in effect, which is not always what is saved.
+    fn show(&self, view: &mut Value, config: &PersistedConfig) {
+        view["relay"]["enabled"] = json!(self.is_enabled(config));
+    }
+}
+
 impl Snapshots {
     fn switch_agent_hooks(
         &mut self,
@@ -615,6 +661,10 @@ impl Snapshots {
             .unwrap_or(true);
         self.idle_runtime_cleanup
             .send_if_modified(|current| std::mem::replace(current, enabled) != enabled);
+        let relay = self.relay.is_enabled(config);
+        self.relay
+            .enabled
+            .send_if_modified(|current| std::mem::replace(current, relay) != relay);
         self.policy.send_replace(RequestPolicy::resolve(
             config,
             self.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
@@ -628,9 +678,17 @@ impl Snapshots {
         mut doc: Document,
         patch: Value,
     ) -> Result<(Value, bool), String> {
+        if self.relay.overrides.enabled.is_some() && patch["relay"].get("enabled").is_some() {
+            return Err(
+                "Relay is controlled by a daemon launch override. Remove PASEO_RELAY_ENABLED or \
+                 the relay CLI flag before changing it here."
+                    .to_owned(),
+            );
+        }
         patch::apply(&mut doc.raw, &patch, &doc.view)?;
         let (data, parsed) = doc.validated_data()?;
-        let next = wire_config(&parsed);
+        let mut next = wire_config(&parsed);
+        self.relay.show(&mut next, &parsed);
         if self.plugins_enabled && next["pluginsEnabled"] != true {
             patch::may_disable_plugins(&json!(self.startup.plugins))?;
         }
@@ -678,8 +736,10 @@ impl Snapshots {
             applied.insert("agents.providers".to_owned());
         }
         diff(&self.last, &persisted, "", &mut paths);
+        let overridden = self.relay.overrides.controlled();
         for path in paths {
             if (path == "daemon.listen" && listen_override)
+                || overridden.contains(&&*path)
                 || (path == "daemon.auth.password" && password_override)
             {
                 controlled.push(path);
@@ -703,7 +763,8 @@ impl Snapshots {
             if matches!(
                 path.as_str(),
                 "$schema" | "version" | "daemon.listen" | "daemon.auth.password" | "pluginsEnabled"
-            ) || live_owner(&path).is_some()
+            ) || overridden.contains(&&*path)
+                || live_owner(&path).is_some()
             {
                 continue;
             }
@@ -763,6 +824,8 @@ fn live_owner(path: &str) -> Option<&str> {
         | "daemon.hostnames"
         | "daemon.cors.allowedOrigins"
         | "daemon.usage.enabled"
+        | "daemon.relay.enabled"
+        | "daemon.relay.requireProtectedSecurity"
         | "agents.idleRuntimeCleanup"
         | "agents.resumeOnStartup"
         | "agents.resumePrompt"

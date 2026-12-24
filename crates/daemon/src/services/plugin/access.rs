@@ -410,6 +410,7 @@ impl Admission {
 pub(crate) enum Via<'a> {
     /// A session, and the address it came in on.
     Session(&'a Network, Option<SocketAddr>),
+    Relay,
     Http,
 }
 
@@ -420,6 +421,7 @@ impl Via<'_> {
                 "tailscale"
             }
             Self::Session(..) => "direct",
+            Self::Relay => "relay",
             Self::Http => "http",
         }
     }

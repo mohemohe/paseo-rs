@@ -16,6 +16,7 @@ use paseo_desktop::daemon_host::{
 pub struct InProcessDaemonLauncher {
     integrations: DaemonIntegrations,
     agent_hooks: bool,
+    relay: bool,
 }
 
 impl InProcessDaemonLauncher {
@@ -24,6 +25,7 @@ impl InProcessDaemonLauncher {
         Self {
             integrations,
             agent_hooks: false,
+            relay: false,
         }
     }
 
@@ -31,6 +33,12 @@ impl InProcessDaemonLauncher {
     /// plugin for a running OpenCode service.
     pub fn with_agent_hooks(mut self) -> Self {
         self.agent_hooks = true;
+        self
+    }
+
+    /// Lets the daemon wait for clients at a relay when its configuration says so.
+    pub fn with_relay(mut self) -> Self {
+        self.relay = true;
         self
     }
 }
@@ -57,6 +65,7 @@ impl DaemonLauncher for InProcessDaemonLauncher {
                     desktop_managed: true,
                     agent_hooks: self.agent_hooks.then(AgentHookFiles::of_user).flatten(),
                     opencode_service: self.agent_hooks,
+                    relay: self.relay.then(Default::default),
                     ..Default::default()
                 },
                 self.integrations.clone(),
@@ -117,7 +126,9 @@ pub fn shell_env_hooks() -> ShellEnvHooks {
 pub fn host() -> DesktopHost {
     DesktopHost {
         daemon_launcher: Arc::new(
-            InProcessDaemonLauncher::new(DaemonIntegrations::default()).with_agent_hooks(),
+            InProcessDaemonLauncher::new(DaemonIntegrations::default())
+                .with_agent_hooks()
+                .with_relay(),
         ),
         shell_env: Some(shell_env_hooks()),
     }

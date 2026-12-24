@@ -23,6 +23,7 @@ paseo-client = { version = "0.1.0", path = "../client" }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-daemon = { version = "0.1.0", path = "../daemon" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
+paseo-relay = { version = "0.1.0", path = "../relay" }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }

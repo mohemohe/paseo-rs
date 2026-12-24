@@ -164,12 +164,6 @@ pub(crate) struct Pending {
     pub(crate) account_id: Option<String>,
 }
 
-/// Random bytes the size of a public key.
-pub(super) fn random_base64() -> DatabaseResult<String> {
-    let random: [u8; 32] = random_bytes().map_err(random_failed)?;
-    Ok(crate::services::upload::base64_encode(&random))
-}
-
 pub(super) struct Store(DaemonDatabase);
 
 fn permissions(raw: Option<&str>) -> Vec<DaemonPermission> {

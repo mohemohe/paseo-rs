@@ -61,6 +61,7 @@ pub fn command() -> Command {
         .subcommand(launch_command(super::daemon_lifecycle::restart_command()))
         .subcommand(super::daemon_lifecycle::stop_command())
         .subcommand(Command::new("status").about("Observe the selected daemon"))
+        .subcommand(super::daemon_pair::command())
         .subcommand(super::daemon_config::command())
         .subcommand(
             Command::new("set-password")
@@ -94,6 +95,7 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
         Some(("start", args)) => super::daemon_lifecycle::start(args, global).await,
         Some(("stop", args)) => super::daemon_lifecycle::stop(args, global).await,
         Some(("status", _)) => status(global).await,
+        Some(("pair", args)) => super::daemon_pair::run(args.get_flag("relay"), global).await,
         Some(("config", args)) => super::daemon_config::run(args, global).await,
         Some(("set-password", args)) => {
             super::daemon_password::run(args.get_flag("remove"), global).await
@@ -103,11 +105,20 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
     }
 }
 
-fn launch_options(managed: bool, env: impl Fn(&str) -> Option<String>) -> DaemonLaunchOptions {
+fn launch_options(
+    managed: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<DaemonLaunchOptions, CliError> {
     if managed {
-        return DaemonLaunchOptions::default();
+        return Ok(DaemonLaunchOptions {
+            relay: Some(paseo_relay::Overrides::default()),
+            ..Default::default()
+        });
     }
-    DaemonLaunchOptions {
+    let relay = paseo_relay::Overrides::from_env(&env)
+        .map_err(|message| CliError::new("CONFIG_INVALID", message))?;
+    Ok(DaemonLaunchOptions {
+        relay: Some(relay),
         listen_override: env("PASEO_LISTEN").is_some(),
         password_env: env("PASEO_PASSWORD"),
         request_policy_env: RequestPolicyEnv {
@@ -115,7 +126,7 @@ fn launch_options(managed: bool, env: impl Fn(&str) -> Option<String>) -> Daemon
             cors_origins: env("PASEO_CORS_ORIGINS"),
         },
         ..Default::default()
-    }
+    })
 }
 
 async fn run_foreground(
@@ -134,7 +145,7 @@ async fn run_foreground(
     let options = DaemonLaunchOptions {
         agent_hooks: AgentHookFiles::of_user(),
         opencode_service: true,
-        ..launch_options(managed, env_var_raw)
+        ..launch_options(managed, env_var_raw)?
     };
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
@@ -334,6 +345,7 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
             "workerPid",
             "daemonNode",
             "providers",
+            "relay",
             "tailscale",
             "extraListeners",
             "terminalCleanupUnconfirmed",
@@ -383,6 +395,9 @@ async fn probe(listen: &str, home: &Path, data: &mut Value) -> Result<(), CliErr
             data["workerPid"] = json!(payload.pid);
             data["daemonNode"] = json!(payload.node_path);
             data["providers"] = json!(payload.providers);
+            if let Some(relay) = payload.relay {
+                data["relay"] = relay;
+            }
             if let Some(tailscale) = payload.tailscale {
                 data["tailscale"] = tailscale;
             }
@@ -441,13 +456,14 @@ mod tests {
             ("PASEO_ALLOWED_HOSTS", "fallback.example"),
             ("PASEO_CORS_ORIGINS", "*"),
         ]);
-        let managed = launch_options(true, &vars).request_policy_env;
+        let managed = launch_options(true, &vars).unwrap().request_policy_env;
         assert!(managed.hostnames.is_none());
         assert!(managed.cors_origins.is_none());
-        let run = launch_options(false, vars).request_policy_env;
+        let run = launch_options(false, vars).unwrap().request_policy_env;
         assert_eq!(run.hostnames.as_deref(), Some("primary.example"));
         assert_eq!(run.cors_origins.as_deref(), Some("*"));
-        let fallback = launch_options(false, env(&[("PASEO_ALLOWED_HOSTS", "fallback.example")]));
+        let fallback =
+            launch_options(false, env(&[("PASEO_ALLOWED_HOSTS", "fallback.example")])).unwrap();
         assert_eq!(
             fallback.request_policy_env.hostnames.as_deref(),
             Some("fallback.example")

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use paseo_core::auth::random_bytes;
@@ -17,6 +17,7 @@ use super::{
 };
 use crate::services::access::session::{check, publish, run};
 use crate::services::access::{Access, AccessError, Device, Principal, SignIn};
+use crate::services::clients::Peer;
 use crate::services::password::HttpRejection;
 use crate::services::plugin::caller::Caller;
 
@@ -98,6 +99,7 @@ pub(super) struct Offer {
     pub(super) pre_admitted: Option<String>,
     pub(super) auth: Option<HelloAuth>,
     pub(super) invite: Option<InviteToken>,
+    pub(super) relay: bool,
 }
 
 /// The headers of the request, as plugins read them.
@@ -115,16 +117,16 @@ pub(super) fn headers(request: &HandshakeRequest) -> BTreeMap<String, String> {
 }
 
 /// What the plugins read about a connection.
-fn describe(peer: Option<IpAddr>, headers: &BTreeMap<String, String>) -> Value {
+fn describe(peer: Peer, headers: &BTreeMap<String, String>) -> Value {
     let mut connection = json!({
         "peer": match peer {
-            None => "local_ipc",
-            Some(ip) if ip.is_loopback() => "loopback",
-            Some(_) => "external",
+            Peer::LocalIpc => "local_ipc",
+            Peer::Ip(ip) if ip.is_loopback() => "loopback",
+            Peer::Relay | Peer::Ip(_) => "external",
         },
         "headers": headers,
     });
-    if let Some(ip) = peer {
+    if let Peer::Ip(ip) = peer {
         connection["remoteAddress"] = json!(ip);
     }
     for (name, header) in [
@@ -171,7 +173,7 @@ pub(crate) async fn http(
         let body = json!({"error": "Internal server error"});
         (StatusCode::INTERNAL_SERVER_ERROR, body)
     };
-    let known = identify(services, Via::Http, describe(Some(peer), &headers))
+    let known = identify(services, Via::Http, describe(Peer::Ip(peer), &headers))
         .await
         .map_err(|denied| match denied {
             Denied::Refused { refusal, .. } => refused(refusal.status, *refusal),
@@ -251,18 +253,17 @@ async fn identify(
 pub(super) async fn authenticate(
     services: &Arc<DaemonServices>,
     connection: &SessionAdmission,
-    endpoint: Option<SocketAddr>,
+    via: Via<'_>,
     (client_id, client_type): (&str, ClientType),
     auth: Option<&HelloAuth>,
 ) -> Result<Option<(Admitted, Limits)>, Denied> {
-    let mut asked = describe(connection.peer_ip, &connection.headers);
+    let mut asked = describe(connection.peer, &connection.headers);
     asked["clientId"] = json!(client_id);
     asked["clientType"] = json!(client_type);
     let explicit = matches!(auth, Some(HelloAuth::Plugin { .. }));
     if explicit {
         asked["auth"] = json!(auth);
     }
-    let via = Via::Session(&services.network, endpoint);
     let known = identify(services, via, asked).await?;
     if known.is_none() && explicit {
         let message = "No authenticator accepted plugin credentials";
@@ -281,6 +282,7 @@ pub(super) async fn resolve(
         pre_admitted,
         auth,
         invite,
+        relay,
     } = offer;
     let admitted = |method, principal, hash| {
         Ok(Admitted {
@@ -337,7 +339,7 @@ pub(super) async fn resolve(
         }
         return admitted(AuthMethod::Password, Principal::owner(device), Some(hash));
     }
-    if access.is_protected() {
+    if access.requires_auth(relay) {
         let offered = if device.is_some() {
             "device_key"
         } else {
@@ -458,7 +460,7 @@ impl Challenge {
     pub(super) fn frame(&self, services: &DaemonServices) -> WSOutboundMessage {
         WSOutboundMessage::HelloChallenge {
             nonce: self.nonce.clone(),
-            daemon_public_key_b64: services.password.access.daemon_key.clone(),
+            daemon_public_key_b64: services.password.access.keys.public_key_b64().to_owned(),
             server_id: Some(services.server_info().server_id.as_str().to_owned()),
         }
     }
@@ -466,7 +468,7 @@ impl Challenge {
     pub(super) fn answered(&self, services: &DaemonServices, signature_b64: &str) -> bool {
         let signed = device_auth_transcript(
             services.server_info().server_id.as_str(),
-            &services.password.access.daemon_key,
+            services.password.access.keys.public_key_b64(),
             &self.nonce,
         );
         device_key::verify_b64(&self.device.public_key_b64, &signed, signature_b64)

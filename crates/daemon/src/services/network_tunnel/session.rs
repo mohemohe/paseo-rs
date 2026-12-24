@@ -66,6 +66,16 @@ impl Network {
                 "Tunnel ticket is invalid, expired, or already used",
             )),
             Some(id)
+                if access.relay
+                    && id.grant.is_unprotected()
+                    && access.password.access.requires_auth(true) =>
+            {
+                Some((
+                    "unauthorized",
+                    "The relay requires authentication to open network tunnels",
+                ))
+            }
+            Some(id)
                 if !id.permissions.contains(&write)
                     || access.ceiling.is_some_and(|p| !p.contains(&write)) =>
             {
@@ -652,6 +662,7 @@ mod tests {
             ceiling,
             unprotected_permissions: ALL_PERMISSIONS,
             password,
+            relay: false,
         };
         SelfListenerPolicy {
             restricted: restricts_self_listener(permissions, &access),
